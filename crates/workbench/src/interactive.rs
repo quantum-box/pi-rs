@@ -44,6 +44,9 @@ use unicode_width::UnicodeWidthStr;
 
 use super::{Cli, Provider, TuiMode, changelog, process::Worker, radius_auth, sessions};
 
+mod durable;
+pub(super) use durable::run as run_durable;
+
 fn plain_notice_text(text: &str) -> String {
     // Keep U+0085 for transcript search. Span rendering strips it from terminal output.
     text.chars()
