@@ -1453,6 +1453,7 @@ struct View {
     thinking_settings: Option<ThinkingSettings>,
     toggle_settings_parent: Option<Picker>,
     settings_initial_wheel_lines: Option<u64>,
+    settings_wheel_selection: Option<Option<u64>>,
     // An explicit live selection may temporarily override the project layer.
     // The inner None is the automatic scrolling mode.
     live_fullscreen_wheel_lines: Option<Option<u64>>,
@@ -6864,6 +6865,7 @@ pub(super) async fn run(
                     | pi_rs::SessionStartReason::Resume
                     | pi_rs::SessionStartReason::Fork
             ) {
+                view.live_fullscreen_wheel_lines = None;
                 reset_extension_theme_for_rebind(&args, &mut view, &mut theme);
             }
             if let Err(error) = Worker::transition(&mut worker, &args, reason) {
@@ -8856,7 +8858,10 @@ pub(super) async fn run(
                         } else if input.trim() == "/changelog" {
                             view.append_entry(Entry::Changelog(changelog::full()));
                         } else if input.trim() == "/settings" {
-                            view.settings_initial_wheel_lines = view.fullscreen_wheel_lines(&args);
+                            view.settings_initial_wheel_lines = settings_wheel_lines(
+                                &args.settings.value()["fullscreenWheelScrollLines"],
+                            );
+                            view.settings_wheel_selection = None;
                             view.picker = Some(Picker::new(
                                 "Settings",
                                 settings_items(&args, &view, worker.as_ref()),
@@ -10506,7 +10511,9 @@ fn settings_items(args: &Cli, view: &View, worker: Option<&Worker>) -> Vec<Item>
         .string("sessionShareDestination")
         .unwrap_or("auto");
     let trust = args.settings.string("defaultProjectTrust").unwrap_or("ask");
-    let wheel_lines = view.fullscreen_wheel_lines(args);
+    let wheel_lines = view.settings_wheel_selection.unwrap_or_else(|| {
+        settings_wheel_lines(&args.settings.value()["fullscreenWheelScrollLines"])
+    });
     let escape = args.settings.string("doubleEscapeAction").unwrap_or("tree");
     let next_escape = match escape {
         "tree" => "fork",
@@ -11255,7 +11262,9 @@ fn select(
                 "expandTools" => view.set_expand_tools(value.as_bool().unwrap_or(false)),
                 "hideThinkingBlock" => view.set_hide_thinking(value.as_bool().unwrap_or(false)),
                 "fullscreenWheelScrollLines" => {
-                    view.live_fullscreen_wheel_lines = Some(settings_wheel_lines(&value));
+                    let lines = settings_wheel_lines(&value);
+                    view.settings_wheel_selection = Some(lines);
+                    view.live_fullscreen_wheel_lines = Some(lines);
                     view.wheel = Wheel::default();
                 }
                 "tuiMode" => {
@@ -11422,7 +11431,6 @@ fn apply_session(args: &mut Cli, view: &mut View, mut next: Cli) -> Result<()> {
         initialize_session(&mut next)?;
     }
     view.restore(&next)?;
-    view.live_fullscreen_wheel_lines = None;
     view.clear_extension_chrome();
     for warning in next.settings.diagnostics() {
         view.append(warning);

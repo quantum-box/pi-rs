@@ -4073,6 +4073,138 @@ fn settings_applies_fullscreen_wheel_choice_over_a_trusted_project_value() {
     }
 }
 
+#[test]
+fn settings_reopen_shows_project_wheel_speed_without_resetting_live_scroll() {
+    let (_root, mut master, _process, _) = fullscreen_wheel_project_terminal();
+    choose_live_fullscreen_wheel_speed(&mut master);
+
+    master.write_all(b"/settings\r").unwrap();
+    output_until(&mut master, |text| text.contains("Auto-compact"));
+    master.write_all(b"Fullscreen wheel scrolling").unwrap();
+    output_until(&mut master, |text| {
+        settings_row_shows(text, "Fullscreen wheel scrolling", "7")
+    });
+    master.write_all(b"\x1b").unwrap();
+    assert_fullscreen_wheel_scroll(&mut master, 10, |frame| frame.contains("history-row-79"));
+}
+
+#[test]
+fn settings_live_wheel_speed_resets_when_forking_or_cloning() {
+    for command in ["fork", "clone"] {
+        let (root, mut master, _process, last) = fullscreen_wheel_project_terminal();
+        choose_live_fullscreen_wheel_speed(&mut master);
+        let input = if command == "fork" {
+            format!("/fork {last}\r")
+        } else {
+            "/clone\r".into()
+        };
+        master.write_all(input.as_bytes()).unwrap();
+        assert_fullscreen_wheel_scroll(&mut master, 7, |frame| {
+            frame.contains("history-row-78")
+                && std::fs::read_dir(root.path().join("copies")).is_ok_and(|mut entries| {
+                    entries.any(|entry| {
+                        entry.is_ok_and(|entry| {
+                            entry
+                                .path()
+                                .extension()
+                                .is_some_and(|extension| extension == "jsonl")
+                        })
+                    })
+                })
+        });
+    }
+}
+
+fn fullscreen_wheel_project_terminal() -> (tempfile::TempDir, File, Process, u64) {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::create_dir(root.path().join(".pi")).unwrap();
+    std::fs::write(
+        root.path().join(".pi/settings.json"),
+        r#"{"fullscreenWheelScrollLines":7}"#,
+    )
+    .unwrap();
+    let session_path = root.path().join("wheel-session.jsonl");
+    let last = seed_wheel_history(&session_path);
+    let (mut master, process) = spawn_capability_test_terminal(
+        Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(root.path())
+            .env("PI_RS_HOME", &home)
+            .env("TERM", "xterm-256color")
+            .args([
+                "--trust",
+                "--offline",
+                "--no-mcp",
+                "--no-extensions",
+                "--no-context-files",
+                "--model",
+                "fixture",
+                "--tui-mode",
+                "fullscreen",
+                "--session",
+            ])
+            .arg(session_path)
+            .arg("--session-dir")
+            .arg(root.path().join("copies")),
+    );
+    output_until(&mut master, |text| text.contains("Enter to send"));
+    (root, master, process, last)
+}
+
+fn seed_wheel_history(path: &std::path::Path) -> u64 {
+    let mut session = pi_rs::Session::open(path).unwrap();
+    for index in 0..80 {
+        session
+            .append_user_with_images(format!("history-row-{index:02}"), vec![], None)
+            .unwrap();
+    }
+    session.head()
+}
+
+fn choose_live_fullscreen_wheel_speed(master: &mut File) {
+    master.write_all(b"/settings\r").unwrap();
+    output_until(master, |text| text.contains("Auto-compact"));
+    master.write_all(b"Fullscreen wheel scrolling").unwrap();
+    output_until(master, |text| {
+        settings_row_shows(text, "Fullscreen wheel scrolling", "7")
+    });
+    master.write_all(b"\r").unwrap();
+    output_until(master, |text| {
+        settings_row_shows(text, "Fullscreen wheel scrolling", "10")
+    });
+    master.write_all(b"\x1b").unwrap();
+    wait_for_widget_frame(master, |frame| {
+        frame.contains("history-row-79") && !frame.contains("Fullscreen wheel scrolling")
+    });
+}
+
+fn assert_fullscreen_wheel_scroll(master: &mut File, lines: u16, ready: impl Fn(&str) -> bool) {
+    let history =
+        regex::Regex::new(r"\x1b\[(\d+);1H(?:\x1b\[[0-9;]*m| )*history-row-(\d+)").unwrap();
+    let anchor = std::cell::Cell::new(None);
+    wait_for_widget_frame(master, |frame| {
+        if !ready(frame) || frame.contains("Fullscreen wheel scrolling") {
+            return false;
+        }
+        anchor.set(history.captures(frame).map(|captures| {
+            (
+                captures[1].parse::<u16>().unwrap(),
+                captures[2].parse::<u16>().unwrap(),
+            )
+        }));
+        anchor.get().is_some()
+    });
+    let (row, record) = anchor.get().unwrap();
+    master.write_all(b"\x1b[<64;5;10M").unwrap();
+    wait_for_widget_frame(master, |frame| {
+        history.captures_iter(frame).any(|captures| {
+            captures[1].parse::<u16>().unwrap() == row + lines
+                && captures[2].parse::<u16>().unwrap() == record
+        })
+    });
+}
+
 fn check_setting_cycle(
     mode: &str,
     settings: &str,
@@ -4109,12 +4241,7 @@ fn check_setting_cycle(
         command.arg("--trust");
         if mode == "fullscreen" {
             let session_path = root.path().join("wheel-session.jsonl");
-            let mut session = pi_rs::Session::open(&session_path).unwrap();
-            for index in 0..80 {
-                session
-                    .append_user_with_images(format!("history-row-{index:02}"), vec![], None)
-                    .unwrap();
-            }
+            seed_wheel_history(&session_path);
             command.arg("--session").arg(session_path);
         }
     } else {
@@ -4166,28 +4293,8 @@ fn check_setting_cycle(
         assert_eq!(std::fs::read_to_string(project_path).unwrap(), project);
         master.write_all(b"\x1b").unwrap();
         if mode == "fullscreen" {
-            let history =
-                regex::Regex::new(r"\x1b\[(\d+);1H(?:\x1b\[[0-9;]*m| )*history-row-(\d+)").unwrap();
-            let anchor = std::cell::Cell::new(None);
-            wait_for_widget_frame(&mut master, |frame| {
-                if !frame.contains("history-row-79") || frame.contains(label) {
-                    return false;
-                }
-                anchor.set(history.captures(frame).map(|captures| {
-                    (
-                        captures[1].parse::<u16>().unwrap(),
-                        captures[2].parse::<u16>().unwrap(),
-                    )
-                }));
-                anchor.get().is_some()
-            });
-            let (row, record) = anchor.get().unwrap();
-            master.write_all(b"\x1b[<64;5;10M").unwrap();
-            wait_for_widget_frame(&mut master, |frame| {
-                history.captures_iter(frame).any(|captures| {
-                    captures[1].parse::<u16>().unwrap() == row + 10
-                        && captures[2].parse::<u16>().unwrap() == record
-                })
+            assert_fullscreen_wheel_scroll(&mut master, 10, |frame| {
+                frame.contains("history-row-79")
             });
         } else {
             wait_for_widget_frame(&mut master, |frame| {
