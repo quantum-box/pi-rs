@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use pi_rs::{Error, Event, Record, Result, Session};
+use pi_rs_extensions::codemode::ModelUsage;
 use serde::Serialize;
 
 pub fn validate_name(value: &str) -> std::result::Result<String, String> {
@@ -213,13 +214,14 @@ pub struct SessionSummary {
     pub messages: usize,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operation_usage: Option<ModelUsage>,
 }
 pub(super) fn model_operation_usage(
     records: impl IntoIterator<Item = impl std::borrow::Borrow<pi_rs::Record>>,
-) -> pi_rs_extensions::codemode::ModelUsage {
-    use pi_rs_extensions::codemode::ModelUsage;
+) -> Option<ModelUsage> {
     let mut pending = std::collections::HashSet::new();
-    let mut usage = ModelUsage::default();
+    let mut usage = None;
     for record in records {
         match &record.borrow().event {
             Event::ToolPlanned { invocation, .. }
@@ -237,7 +239,7 @@ pub(super) fn model_operation_usage(
                 outcome,
             } if pending.remove(operation_id) => {
                 if let Some(measured) = ModelUsage::from_outcome(outcome) {
-                    usage.add(&measured);
+                    ModelUsage::accumulate(&mut usage, measured);
                 }
             }
             _ => {}
@@ -256,6 +258,7 @@ pub fn summary(path: &Path, session: &Session) -> SessionSummary {
         messages: 0,
         input_tokens: 0,
         output_tokens: 0,
+        operation_usage: None,
     };
     for record in session.branch() {
         match &record.event {
@@ -273,13 +276,15 @@ pub fn summary(path: &Path, session: &Session) -> SessionSummary {
             _ => {}
         }
     }
-    let operations = model_operation_usage(session.branch());
-    summary.input_tokens = summary
-        .input_tokens
-        .saturating_add(operations.input)
-        .saturating_add(operations.cache_read)
-        .saturating_add(operations.cache_write);
-    summary.output_tokens = summary.output_tokens.saturating_add(operations.output);
+    if let Some(operations) = model_operation_usage(session.branch()) {
+        summary.input_tokens = summary
+            .input_tokens
+            .saturating_add(operations.input)
+            .saturating_add(operations.cache_read)
+            .saturating_add(operations.cache_write);
+        summary.output_tokens = summary.output_tokens.saturating_add(operations.output);
+        summary.operation_usage = Some(operations);
+    }
     summary
 }
 

@@ -69,7 +69,7 @@ pub(super) fn parse_image(value: &Value) -> Result<pi_rs::ImageContent> {
     Ok(image)
 }
 
-fn image_url(image: &pi_rs::ImageContent) -> String {
+pub(super) fn image_url(image: &pi_rs::ImageContent) -> String {
     format!("data:{};base64,{}", image.mime_type, image.data)
 }
 
@@ -329,7 +329,7 @@ pub(super) fn usage(entry: &Entry, raw: &Value) -> Option<Value> {
                 cache_write,
             )
         }
-        Api::OpenRouterImages => {
+        Api::OpenRouterImages | Api::OpenRouterImageGeneration => {
             let prompt = count("prompt_tokens");
             let detail = value.get("prompt_tokens_details");
             let cached = detail
@@ -349,28 +349,49 @@ pub(super) fn usage(entry: &Entry, raw: &Value) -> Option<Value> {
             )
         }
     };
+    let openrouter_image = matches!(
+        entry.api,
+        Api::OpenRouterImages | Api::OpenRouterImageGeneration
+    );
     let details = &raw["completion_tokens_details"];
     let image_output = details["image_tokens"].as_u64();
-    let priced_image_tokens =
-        if matches!(entry.api, Api::OpenRouterImages) && entry.model.cost.image_output.is_some() {
-            image_output.unwrap_or(output).min(output)
-        } else {
-            0
-        };
+    let priced_image_tokens = if openrouter_image && entry.model.cost.image_output.is_some() {
+        image_output.unwrap_or(output).min(output)
+    } else {
+        0
+    };
+    let measured_total = input + output + cache_read + cache_write;
+    let total_tokens = if openrouter_image {
+        measured_total.max(count("total_tokens"))
+    } else {
+        measured_total
+    };
     let mut usage = json!({
         "input":input,"output":output,"cacheRead":cache_read,"cacheWrite":cache_write,
-        "totalTokens":input+output+cache_read+cache_write,
+        "totalTokens":total_tokens,
         "cost": token_cost(&entry.model.cost, [input, output, cache_read, cache_write].map(|count| count as f64), priced_image_tokens as f64),
     });
-    if matches!(entry.api, Api::OpenRouterImages) {
+    if openrouter_image {
         usage["reasoning"] = json!(details["reasoning_tokens"].as_u64().unwrap_or_default());
         if let Some(tokens) = image_output {
             usage["imageOutput"] = json!(tokens);
         }
-        if raw["is_byok"].is_boolean()
-            && let Ok(reported) = pi_rs::ReportedUsageCost::deserialize(raw)
-            && let Some(total) = reported.total()
-        {
+        let reported_total = if raw["is_byok"].is_boolean() {
+            pi_rs::ReportedUsageCost::deserialize(raw)
+                .ok()
+                .and_then(|reported| reported.total())
+        } else if matches!(entry.api, Api::OpenRouterImageGeneration) {
+            raw["cost"]
+                .as_number()
+                .filter(|cost| {
+                    cost.as_f64()
+                        .is_some_and(|value| value.is_finite() && value >= 0.0)
+                })
+                .cloned()
+        } else {
+            None
+        };
+        if let Some(total) = reported_total {
             usage["cost"]["total"] = json!(total);
             usage["cost"]["totalFromProvider"] = json!(true);
         }

@@ -22,6 +22,7 @@ mod decisions;
 mod image_acceptance;
 mod llama_cpp;
 mod llama_discovery;
+mod openrouter_image_generation;
 mod pi_classifier;
 mod wire;
 use wire::{
@@ -55,8 +56,10 @@ enum Api {
     SystemOne,
     #[serde(rename = "cloudflare-workers-ai-system-one")]
     WorkersAiSystemOne,
-    #[serde(rename = "openrouter-images")]
+    #[serde(rename = "openrouter-images", alias = "openrouter-chat-images")]
     OpenRouterImages,
+    #[serde(rename = "openrouter-image-generation")]
+    OpenRouterImageGeneration,
     #[serde(rename = "llama-cpp-classify")]
     LlamaCppClassifier,
 }
@@ -70,7 +73,7 @@ impl Api {
             | Self::PiClassifier
             | Self::PiDecision
             | Self::LlamaCppClassifier => Kind::Classifier,
-            Self::OpenRouterImages => Kind::Image,
+            Self::OpenRouterImages | Self::OpenRouterImageGeneration => Kind::Image,
         }
     }
 
@@ -82,6 +85,7 @@ impl Api {
             Self::SystemOne => "systemone",
             Self::WorkersAiSystemOne => "run",
             Self::OpenRouterImages => "chat/completions",
+            Self::OpenRouterImageGeneration => "images",
             Self::LlamaCppClassifier => "completion",
         }
     }
@@ -1697,6 +1701,10 @@ impl Operations {
             Api::OpenAiDecisions => (decisions::payload(entry, context)?, false),
             Api::PiClassifier | Api::PiDecision => (pi_classifier::payload(entry, context)?, false),
             Api::OpenRouterImages => (image_payload(entry, context, options)?, false),
+            Api::OpenRouterImageGeneration => (
+                openrouter_image_generation::payload(entry, context, options)?,
+                false,
+            ),
         };
         let (endpoint, mut headers) = if let Some((token, configured)) = radius_auth {
             let mut authorization = HeaderValue::from_str(&format!("Bearer {token}"))
@@ -1764,6 +1772,12 @@ impl Operations {
                     .as_array_mut()
                     .expect("image operation output is initialized as an array");
                 image_output(&body, output)?;
+            }
+            Api::OpenRouterImageGeneration => {
+                let output = data["output"]
+                    .as_array_mut()
+                    .expect("image operation output is initialized as an array");
+                openrouter_image_generation::response(&body, output)?;
             }
             Api::LlamaCppClassifier => unreachable!("handled before the single request"),
         }
@@ -4079,7 +4093,7 @@ mod tests {
     }
 
     #[test]
-    fn pinned_openrouter_and_vercel_catalogues_match_pi_v160() {
+    fn pinned_openrouter_catalogue_routes_images_and_includes_image_rates() {
         let catalogue = Catalogue::parse(&Map::new()).unwrap();
         for (provider, kind, expected) in [
             ("openrouter", Kind::Classifier, 44),
@@ -4100,6 +4114,11 @@ mod tests {
             (
                 "openrouter",
                 "openai/gpt-image-2.6-sunburst",
+                "openrouter-image-generation",
+            ),
+            (
+                "openrouter",
+                "google/gemini-2.5-flash-image",
                 "openrouter-images",
             ),
             (
@@ -4116,6 +4135,14 @@ mod tests {
             assert_eq!(entry.descriptor()["api"], api);
             assert!(entry.is_official());
         }
+        let image = catalogue
+            .0
+            .iter()
+            .find(|entry| {
+                entry.provider == "openrouter" && entry.model.id == "google/gemini-2.5-flash-image"
+            })
+            .unwrap();
+        assert_eq!(image.model.cost.image_output, Some(30.0));
         assert!(
             !catalogue
                 .0

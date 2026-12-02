@@ -2018,21 +2018,23 @@ pub(super) fn snapshot_response(
             entries.ensure_valid()?;
             entries.apply_message_counts(&mut native);
             let operations = super::sessions::model_operation_usage(session.records());
-            native.tokens.input = native.tokens.input.saturating_add(operations.input);
-            native.tokens.output = native.tokens.output.saturating_add(operations.output);
-            native.tokens.cache_read = native
-                .tokens
-                .cache_read
-                .saturating_add(operations.cache_read);
-            native.tokens.cache_write = native
-                .tokens
-                .cache_write
-                .saturating_add(operations.cache_write);
-            native.tokens.total = native.tokens.total.saturating_add(operations.total_tokens);
-            native.cost = native.cost.map(|cost| cost + operations.cost.total);
+            if let Some(operations) = &operations {
+                native.tokens.input = native.tokens.input.saturating_add(operations.input);
+                native.tokens.output = native.tokens.output.saturating_add(operations.output);
+                native.tokens.cache_read = native
+                    .tokens
+                    .cache_read
+                    .saturating_add(operations.cache_read);
+                native.tokens.cache_write = native
+                    .tokens
+                    .cache_write
+                    .saturating_add(operations.cache_write);
+                native.tokens.total = native.tokens.total.saturating_add(operations.total_tokens);
+                native.cost = native.cost.map(|cost| cost + operations.cost.total);
+            }
             let mut stats = serde_json::to_value(native)?;
             stats["sessionId"] = json!(session.external_session_id());
-            if operations.measured() {
+            if let Some(operations) = operations {
                 stats["operationUsage"] = serde_json::to_value(operations)?;
             }
             if state.get("sessionFile").is_some() || request["includeNative"] == true {
@@ -2858,6 +2860,105 @@ fn emit(value: Value) -> Result<()> {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn image_operation_history_preserves_usage_without_double_counting() {
+        use pi_rs::{Event, Invocation, Outcome, Record, ToolCall};
+
+        let script = uuid::Uuid::new_v4();
+        let image = uuid::Uuid::new_v4();
+        let invocation = |operation_id, name: &str| Invocation {
+            operation_id,
+            call: ToolCall {
+                id: operation_id.to_string(),
+                name: name.into(),
+                arguments: "{}".into(),
+            },
+        };
+        let usage = json!({
+            "input":1,"output":3,"cacheRead":1,"cacheWrite":0,"totalTokens":9,
+            "imageOutput":2,"reasoning":0,"cacheWrite1h":0,
+            "cost":{"input":0.0,"output":0.0,"cacheRead":0.0,"cacheWrite":0.0,"total":0.125,"totalFromProvider":true}
+        });
+        let outcome = |data| Outcome::Structured {
+            data,
+            attachments: Vec::new(),
+        };
+        let mut records = Session::with_store(pi_rs::MemoryStore::default())
+            .unwrap()
+            .records()
+            .to_vec();
+        for event in [
+            Event::Assistant {
+                content: String::new(),
+                invocations: vec![invocation(script, "codemode")],
+                usage: None,
+                request_id: None,
+            },
+            Event::ToolStarted {
+                operation_id: script,
+                tool_execution: None,
+            },
+            Event::ToolPlanned {
+                invocation: invocation(image, super::super::operation_models::TOOL),
+                parent_operation: script,
+            },
+            Event::ToolStarted {
+                operation_id: image,
+                tool_execution: None,
+            },
+            Event::ToolFinished {
+                operation_id: image,
+                outcome: outcome(json!({"usage":usage})),
+                states: Default::default(),
+            },
+            Event::ToolFinished {
+                operation_id: script,
+                outcome: outcome(
+                    json!({"content":[{"type":"text","text":"created"}],"usage":usage}),
+                ),
+                states: Default::default(),
+            },
+        ] {
+            let parent = records.last().unwrap();
+            records.push(Record {
+                id: parent.id + 1,
+                parent: Some(parent.id),
+                version: parent.version,
+                timestamp: None,
+                run_id: None,
+                event,
+            });
+        }
+        let session = Session::from_records(records).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("history.jsonl");
+        session.export_jsonl(&path).unwrap();
+        let session = Session::snapshot(&path).unwrap();
+        let stats = snapshot_response(
+            &json!({"type":"get_session_stats"}),
+            &session,
+            &path,
+            None,
+            json!({}),
+        )
+        .unwrap();
+        assert_eq!(stats["operationUsage"], usage);
+        assert_eq!(stats["tokens"]["total"], 9);
+        assert_eq!(stats["tokens"]["output"], 3);
+        assert_eq!(stats["cost"], 0.125);
+        let summary =
+            serde_json::to_value(super::super::sessions::summary(&path, &session)).unwrap();
+        assert_eq!(summary["operation_usage"], usage);
+        assert_eq!(summary["output_tokens"], 3);
+        let (messages, _) = super::super::rpc_messages::snapshot(&session);
+        let results: Vec<_> = messages
+            .iter()
+            .filter(|message| message["role"] == "toolResult")
+            .collect();
+        assert_eq!(results.len(), 1, "{messages:?}");
+        assert_eq!(results[0]["usage"], usage);
+    }
 
     #[test]
     fn snapshot_state_uses_selected_modes_and_preserves_other_fallbacks() {

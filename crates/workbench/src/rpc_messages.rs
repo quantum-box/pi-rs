@@ -836,6 +836,7 @@ impl Projection {
                         .expect("result object")
                         .remove("structuredContent");
                 }
+                super::rpc_events::add_codemode_usage(&mut value, name, outcome);
                 value["role"] = json!("toolResult");
                 value["toolCallId"] = json!(call_id);
                 value["toolName"] = json!(name);
