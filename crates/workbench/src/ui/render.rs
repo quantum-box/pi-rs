@@ -2834,6 +2834,9 @@ fn markdown_plain_at_depth(
                             .last()
                             .map_or(0, |prefix| UnicodeWidthStr::width(prefix.text.as_str())),
                     );
+                    if fenced && terminal_block && range.end == text.len() {
+                        trim_partial_closing_fence(&text[range.clone()], &mut code_text);
+                    }
                     let (art, warning) = if depth == 0
                         && lists.is_empty()
                         && language.eq_ignore_ascii_case("mermaid")
@@ -2846,9 +2849,6 @@ fn markdown_plain_at_depth(
                         lines.extend(art);
                         code_text.clear();
                         continue;
-                    }
-                    if fenced && terminal_block && range.end == text.len() {
-                        trim_partial_closing_fence(&text[range.clone()], &mut code_text);
                     }
                     lines.extend(wrap(
                         &[Span::themed(
@@ -4875,6 +4875,52 @@ mod tests {
                     .any(|row| row.trim_start_matches(['│', ' ']) == literal),
                 "{source:?}"
             );
+        }
+    }
+
+    #[test]
+    fn mermaid_partial_closing_fences_render_like_complete_fences() {
+        use super::super::mermaid::Mermaid;
+
+        let theme = Theme::system();
+        for (open, partial) in [("```", "``"), ("~~~~~", "~~~~")] {
+            let body = format!("{open}mermaid\nflowchart LR\nA[Build] --> B[Ship]\n");
+            for (name, mode) in [("final", Mermaid::Final), ("streaming", Mermaid::Streaming)] {
+                let render = |source: String| {
+                    Entry::Assistant(source.into())
+                        .render(
+                            &theme,
+                            80,
+                            false,
+                            true,
+                            TranscriptOptions {
+                                mermaid: mode,
+                                ..TranscriptOptions::default()
+                            },
+                        )
+                        .iter()
+                        .map(|line| {
+                            line.spans
+                                .iter()
+                                .map(|span| span.text.as_str())
+                                .collect::<String>()
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let complete = render(format!("{body}{open}"));
+                assert!(
+                    complete
+                        .iter()
+                        .any(|row| row.contains("Build") && row.contains("Ship"))
+                );
+                assert!(!complete.iter().any(|row| row.contains("mermaid")));
+                assert_eq!(render(body.clone()), complete, "{name}, unclosed {open}");
+                assert_eq!(
+                    render(format!("{body}{partial}")),
+                    complete,
+                    "{name}, partial {open}"
+                );
+            }
         }
     }
 
