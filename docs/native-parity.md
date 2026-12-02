@@ -1313,7 +1313,8 @@ approval for an empty project carries a metadata identity into settings and
 resource loading. Scoped project settings reads start from a verified directory
 handle, including worker bootstrap and reloads. Resolving a settings symlink
 back through the workspace path returns to that handle, including absolute
-links and relative links that leave and re-enter. External targets retain
+links and relative links that leave and re-enter. Each path component uses its
+parent directory's case policy. External targets retain
 ordinary filesystem resolution, and a single lookup follows at most 40 links.
 This binds the workspace path, while independent mount aliases and external
 targets remain part of the surrounding filesystem. If the directory is

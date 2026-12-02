@@ -1,7 +1,7 @@
 //! Resolve scoped project settings without following a link through a replaced
 //! public workspace entry. External directories still use normal filesystem paths.
 use std::collections::VecDeque;
-use std::ffi::{CStr, CString, OsString};
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
@@ -18,17 +18,26 @@ const DIRECTORY_ACCESS: libc::c_int = libc::O_PATH | libc::O_DIRECTORY;
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 const DIRECTORY_ACCESS: libc::c_int = libc::O_RDONLY | libc::O_DIRECTORY;
 
+struct Directory {
+    path: PathBuf,
+    handle: File,
+    workspace_depth: Option<usize>,
+}
+
 pub(super) fn read(workspace: &Path, anchor: &File) -> io::Result<Vec<u8>> {
-    let mut directories = vec![(workspace.to_owned(), anchor.try_clone()?)];
+    let workspace_components: Vec<_> = workspace.iter().skip(1).collect();
+    let anchored = || {
+        Ok::<_, io::Error>(Directory {
+            path: workspace.to_owned(),
+            handle: anchor.try_clone()?,
+            workspace_depth: Some(workspace_components.len()),
+        })
+    };
+    let mut directories = vec![anchored()?];
     let mut pending = VecDeque::from([OsString::from(".pi"), OsString::from("settings.json")]);
     let mut symlinks = 0;
-    #[cfg(target_os = "macos")]
-    let case_insensitive =
-        unsafe { libc::fpathconf(anchor.as_raw_fd(), libc::_PC_CASE_SENSITIVE) } == 0;
-    #[cfg(not(target_os = "macos"))]
-    let case_insensitive = false;
     while let Some(component) = pending.pop_front() {
-        let (path, directory) = directories
+        let directory = directories
             .last()
             .expect("directory stack starts at a root");
         if component == "." {
@@ -37,16 +46,22 @@ pub(super) fn read(workspace: &Path, anchor: &File) -> io::Result<Vec<u8>> {
         if component == ".." {
             if directories.len() > 1 {
                 directories.pop();
-            } else if let Some(parent) = path.parent() {
+            } else if let Some(parent) = directory.path.parent() {
                 prepend_path(parent, &mut pending);
                 directories = root_directory(workspace, anchor)?;
             }
             continue;
         }
 
-        let next = path.join(&component);
-        if workspace_path_matches(&next, workspace, case_insensitive) {
-            directories.push((workspace.to_owned(), anchor.try_clone()?));
+        let next = directory.path.join(&component);
+        let workspace_depth = advance_workspace_match(
+            &workspace_components,
+            directory.workspace_depth,
+            &component,
+            || case_insensitive(&directory.handle),
+        );
+        if workspace_depth == Some(workspace_components.len()) {
+            directories.push(anchored()?);
             continue;
         }
 
@@ -57,15 +72,19 @@ pub(super) fn read(workspace: &Path, anchor: &File) -> io::Result<Vec<u8>> {
         } else {
             DIRECTORY_ACCESS
         };
-        match open_at(directory.as_raw_fd(), &name, access) {
+        match open_at(directory.handle.as_raw_fd(), &name, access) {
             Ok(mut file) if final_component => {
                 let mut bytes = Vec::new();
                 file.read_to_end(&mut bytes)?;
                 return Ok(bytes);
             }
-            Ok(directory) => directories.push((next, directory)),
+            Ok(handle) => directories.push(Directory {
+                path: next,
+                handle,
+                workspace_depth,
+            }),
             Err(open_error) => {
-                let target = match read_link_at(directory.as_raw_fd(), &name)? {
+                let target = match read_link_at(directory.handle.as_raw_fd(), &name)? {
                     Some(target) => target,
                     None => return Err(open_error),
                 };
@@ -83,29 +102,53 @@ pub(super) fn read(workspace: &Path, anchor: &File) -> io::Result<Vec<u8>> {
     Err(io::Error::from_raw_os_error(libc::EISDIR))
 }
 
-fn workspace_path_matches(candidate: &Path, workspace: &Path, case_insensitive: bool) -> bool {
+fn advance_workspace_match(
+    workspace: &[&OsStr],
+    depth: Option<usize>,
+    component: &OsStr,
+    parent_case_insensitive: impl FnOnce() -> bool,
+) -> Option<usize> {
     use unicode_normalization::UnicodeNormalization;
 
-    candidate == workspace
-        || (case_insensitive
-            && candidate
+    let depth = depth?;
+    let expected = *workspace.get(depth)?;
+    (component == expected
+        || (parent_case_insensitive()
+            && component
                 .to_str()
-                .zip(workspace.to_str())
+                .zip(expected.to_str())
                 .is_some_and(|(a, b)| {
                     a.nfd()
                         .flat_map(char::to_lowercase)
                         .eq(b.nfd().flat_map(char::to_lowercase))
-                }))
+                })))
+    .then_some(depth + 1)
 }
 
-fn root_directory(workspace: &Path, anchor: &File) -> io::Result<Vec<(PathBuf, File)>> {
+fn case_insensitive(directory: &File) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        (unsafe { libc::fpathconf(directory.as_raw_fd(), libc::_PC_CASE_SENSITIVE) }) == 0
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = directory;
+        false
+    }
+}
+
+fn root_directory(workspace: &Path, anchor: &File) -> io::Result<Vec<Directory>> {
     let root = PathBuf::from(ROOT);
-    let directory = if root == workspace {
+    let handle = if root == workspace {
         anchor.try_clone()?
     } else {
         open_at(libc::AT_FDCWD, c"/", DIRECTORY_ACCESS)?
     };
-    Ok(vec![(root, directory)])
+    Ok(vec![Directory {
+        path: root,
+        handle,
+        workspace_depth: Some(0),
+    }])
 }
 
 fn prepend_path(path: &Path, pending: &mut VecDeque<OsString>) {
@@ -161,6 +204,39 @@ fn read_link_at(directory: RawFd, name: &CStr) -> io::Result<Option<PathBuf>> {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn project_trust_workspace_match_uses_each_parent_case_policy() {
+        let workspace = [OsStr::new("Outer"), OsStr::new("Workspace")];
+        let matching_parent =
+            advance_workspace_match(&workspace, Some(0), OsStr::new("outer"), || true);
+        assert_eq!(matching_parent, Some(1));
+        assert_eq!(
+            advance_workspace_match(&workspace, matching_parent, OsStr::new("workspace"), || {
+                false
+            }),
+            None
+        );
+        assert_eq!(
+            advance_workspace_match(&workspace, matching_parent, OsStr::new("Workspace"), || {
+                false
+            }),
+            Some(2)
+        );
+
+        let different_parent =
+            advance_workspace_match(&workspace, Some(0), OsStr::new("outer"), || false);
+        assert_eq!(different_parent, None);
+        assert_eq!(
+            advance_workspace_match(
+                &workspace,
+                different_parent,
+                OsStr::new("Workspace"),
+                || true
+            ),
+            None
+        );
+    }
 
     #[test]
     fn project_trust_settings_links_reenter_the_verified_workspace() {
