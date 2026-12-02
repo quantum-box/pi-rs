@@ -243,6 +243,118 @@ fn denied_rpc_workspace_prepares_uncached_external_user_packages() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn denied_rpc_workspace_keeps_its_cargo_config_out_of_external_package_builds() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let workspace = root.join("denied");
+    let launch = root.join("launch");
+    let package = root.join("external-package");
+    let denied_log = root.join("denied-wrapper.log");
+    let build_log = root.join("build-wrapper.log");
+    let write_wrapper = |cwd: &Path, log: &Path| {
+        std::fs::create_dir_all(cwd.join(".cargo")).unwrap();
+        let wrapper = cwd.join("record-rustc");
+        std::fs::write(
+            &wrapper,
+            "#!/bin/sh\npwd -P >> \"$PI_TEST_CARGO_WRAPPER_LOG\"\nexec \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(
+            cwd.join(".cargo/config.toml"),
+            format!(
+                "[build]\nrustc-wrapper = {wrapper:?}\n[env]\nPI_TEST_CARGO_WRAPPER_LOG = {{ value = {log:?}, force = true }}\n"
+            ),
+        )
+        .unwrap();
+    };
+    write_wrapper(&root, &build_log);
+    write_wrapper(&workspace, &denied_log);
+    std::fs::create_dir(&launch).unwrap();
+    std::fs::create_dir_all(package.join("src")).unwrap();
+    std::fs::write(
+        package.join("Cargo.toml"),
+        "[package]\nname = 'external-cargo-fixture'\nversion = '0.1.0'\n",
+    )
+    .unwrap();
+    std::fs::write(package.join("src/lib.rs"), "pub fn fixture() {}").unwrap();
+
+    for (name, cwd, expected) in [
+        ("separate-launch", &launch, &launch),
+        ("inside-denied", &workspace, &root),
+    ] {
+        let agent = root.join(name);
+        std::fs::create_dir(&agent).unwrap();
+        std::fs::write(
+            agent.join("settings.json"),
+            serde_json::json!({"packages":[package]}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(&build_log, "").unwrap();
+
+        let mut child = Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(cwd)
+            .env("PI_RS_HOME", &agent)
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("CARGO_BUILD_RUSTC_WRAPPER")
+            .args([
+                "--offline",
+                "--no-trust",
+                "--no-mcp",
+                "--no-session",
+                "--mode",
+                "rpc",
+            ])
+            .arg("--workspace")
+            .arg(&workspace)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(
+            child.stdin.take().unwrap(),
+            r#"{{"id":"external-build","type":"get_commands"}}"#
+        )
+        .unwrap();
+        let output = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{name}: {stderr}");
+        assert!(
+            !denied_log.exists(),
+            "{name}: Cargo ran the denied workspace's rustc wrapper"
+        );
+        let log = std::fs::read_to_string(&build_log).unwrap();
+        assert!(
+            !log.is_empty(),
+            "{name}: Cargo did not build the package\n{stderr}"
+        );
+        // Cargo's compiler probes use the invocation directory, while crate
+        // compilation can run from the external package's source directory.
+        assert!(
+            log.lines().any(|path| Path::new(path) == expected),
+            "{name}: {log}"
+        );
+        assert!(
+            log.lines().all(|path| {
+                let path = Path::new(path);
+                path == expected || path == package
+            }),
+            "{name}: {log}"
+        );
+        assert!(
+            agent.join("packages/index.json").is_file(),
+            "{name}: {stderr}"
+        );
+    }
+}
+
 #[test]
 fn installs_explicit_ref_and_preserves_legacy_at_sign_repository() {
     let directory = tempfile::tempdir().unwrap();

@@ -1567,6 +1567,31 @@ fn admit_user_package_preparation(args: &Cli, path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn package_cargo_command(activation: Option<&Cli>) -> Result<tokio::process::Command> {
+    let mut command = tokio::process::Command::new("cargo");
+    let Some(args) = activation else {
+        return Ok(command);
+    };
+    if args.trusted {
+        command.current_dir(&args.workspace);
+        return Ok(command);
+    }
+
+    // Cargo searches its working directory and ancestors for configuration,
+    // even when building an external manifest. Retain the launch directory
+    // when possible and move above the denied workspace when launched inside it.
+    let launch = std::env::current_dir()?.canonicalize()?;
+    for directory in launch.ancestors() {
+        if super::project_trust::outside_untrusted_workspace(args, directory)? {
+            command.current_dir(directory);
+            return Ok(command);
+        }
+    }
+    Err(Error::Config(
+        "no Cargo working directory outside the untrusted workspace".into(),
+    ))
+}
+
 async fn install_with_registrations(
     source: &str,
     offline: bool,
@@ -1646,10 +1671,7 @@ async fn install_with_registrations(
             .map_or((specification, None), |(name, version)| {
                 (name, Some(version))
             });
-        let mut command = tokio::process::Command::new("cargo");
-        if let Some(args) = activation {
-            command.current_dir(&args.workspace);
-        }
+        let mut command = package_cargo_command(activation)?;
         command
             .args([
                 "install",
@@ -1659,7 +1681,7 @@ async fn install_with_registrations(
                 "--message-format=json",
                 "--root",
             ])
-            .arg(generation.path().join("cargo"));
+            .arg(std::path::absolute(generation.path().join("cargo"))?);
         if let Some(version) = version {
             command.args(["--version", version]);
         }
@@ -1760,10 +1782,8 @@ async fn install_with_registrations(
             ));
         }
         check_workspace()?;
-        let mut metadata = tokio::process::Command::new("cargo");
-        if let Some(args) = activation {
-            metadata.current_dir(&args.workspace);
-        }
+        let manifest_path = std::path::absolute(root.join("Cargo.toml"))?;
+        let mut metadata = package_cargo_command(activation)?;
         metadata
             .args([
                 "metadata",
@@ -1772,9 +1792,9 @@ async fn install_with_registrations(
                 "1",
                 "--manifest-path",
             ])
-            .arg(root.join("Cargo.toml"));
+            .arg(&manifest_path);
         let metadata: Value = serde_json::from_slice(&run(metadata, source, cleanup).await?)?;
-        let expected_manifest = root.join("Cargo.toml").canonicalize()?;
+        let expected_manifest = manifest_path.canonicalize()?;
         if let Some(package) = metadata["packages"].as_array().and_then(|packages| {
             packages.iter().find(|package| {
                 package["manifest_path"].as_str().is_some_and(|path| {
@@ -1796,10 +1816,7 @@ async fn install_with_registrations(
         }
         if !source.starts_with("cargo:") {
             check_workspace()?;
-            let mut build = tokio::process::Command::new("cargo");
-            if let Some(args) = activation {
-                build.current_dir(&args.workspace);
-            }
+            let mut build = package_cargo_command(activation)?;
             build
                 .args([
                     "build",
@@ -1807,9 +1824,9 @@ async fn install_with_registrations(
                     "--message-format=json",
                     "--manifest-path",
                 ])
-                .arg(root.join("Cargo.toml"))
+                .arg(&manifest_path)
                 .arg("--target-dir")
-                .arg(directory.join("target"));
+                .arg(std::path::absolute(directory.join("target"))?);
             if offline {
                 build.arg("--offline");
             }

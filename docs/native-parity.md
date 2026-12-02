@@ -1302,7 +1302,9 @@ excludes targets that resolve into an unresolved or denied workspace. Cached
 package roots and candidate executables are checked too. Automatic user-package
 Cargo preparation and uncached remote installs wait for project trust during
 terminal activations and their managed workers. Print and RPC retain
-user-package preparation for external sources. On macOS, terminal startup pins
+user-package preparation for external sources. Cargo runs from the launch
+directory when it is outside the denied workspace, or from an ancestor outside
+the workspace when launched inside it. On macOS, terminal startup pins
 the workspace when it can dispatch an admitted voter or uses a remembered
 native vote, even when fresh voting is disabled. If a searchable destination
 cannot be opened for reading, a valid inherited native vote can still use a
