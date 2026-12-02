@@ -11504,15 +11504,10 @@ fn restore_workspace_with_trust(args: &mut Cli, initial_terminal: bool) -> Resul
         }
         args.workspace = path;
     }
-    if !initial_terminal && let Some(previous) = &args.project_workspace {
-        let identity = previous.capture_replacement(&args.workspace)?;
-        args.workspace = identity.path().into();
-        args.project_workspace = Some(identity);
-    }
-    let decision = if initial_terminal {
-        crate::project_trust::resolve_initial(args)?
-    } else {
+    let decision = if args.mode == Some(super::OutputMode::Rpc) {
         args.project_trust()?
+    } else {
+        super::project_trust::resolve_terminal(args, initial_terminal)?
     };
     args.trusted = decision.unwrap_or(false);
     args.trust_pending = decision.is_none();
@@ -14886,6 +14881,49 @@ exit {exit}
         if let Err(panic) = result {
             std::panic::resume_unwind(panic);
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn project_trust_session_switch_uses_destination_policy_for_a_search_only_workspace() {
+        use clap::Parser;
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let destination = root.path().join("destination");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir_all(destination.join(".pi")).unwrap();
+        std::fs::write(
+            destination.join(".pi/settings.json"),
+            r#"{"defaultThinkingLevel":"high"}"#,
+        )
+        .unwrap();
+        let mut args = super::Cli::parse_from(["pi", "--trust"]);
+        args.workspace = source.clone();
+        args.project_workspace =
+            Some(super::super::project_trust::WorkspaceIdentity::capture(&source).unwrap());
+        args.session = root.path().join("destination.jsonl");
+        let mut session = pi_rs::Session::open(&args.session).unwrap();
+        session.set_working_directory(&destination).unwrap();
+        drop(session);
+        std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(0o100)).unwrap();
+        let result = super::restore_workspace(&mut args);
+        std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        result.unwrap();
+        assert!(args.trusted);
+        assert_eq!(args.settings.string("defaultThinkingLevel"), Some("high"));
+        let identity = args.project_workspace.as_ref().unwrap();
+        assert_eq!(identity.path(), destination.canonicalize().unwrap());
+        assert_eq!(
+            serde_json::to_value(identity).unwrap()["metadata_only"],
+            true
+        );
+
+        std::fs::rename(&destination, root.path().join("old-destination")).unwrap();
+        std::fs::create_dir(&destination).unwrap();
+        assert!(super::restore_workspace(&mut args).is_err());
     }
 
     #[test]

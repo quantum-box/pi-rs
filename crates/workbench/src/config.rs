@@ -1036,7 +1036,7 @@ pub(super) enum ResolvedProjectTrust {
 }
 
 impl ResolvedProjectTrust {
-    fn trusted(self) -> bool {
+    pub(super) fn trusted(self) -> bool {
         match self {
             Self::Host(trusted) | Self::Native(trusted) => trusted,
             Self::NoProjectResources => true,

@@ -72,7 +72,7 @@ impl WorkspaceIdentity {
         self.reopen(path).map(drop)
     }
 
-    pub(super) fn capture_replacement(&self, path: &Path) -> Result<Self> {
+    fn capture_replacement(&self, path: &Path) -> Result<Self> {
         if self.metadata_only {
             Self::capture_with_mode(path, true)
         } else {
@@ -202,12 +202,14 @@ impl Registrations {
     }
 }
 
-pub(super) fn resolve_initial(args: &mut super::Cli) -> Result<Option<bool>> {
+pub(super) fn resolve_terminal(args: &mut super::Cli, initial: bool) -> Result<Option<bool>> {
     #[cfg(target_os = "macos")]
-    if args.explicit_project_trust().is_none() {
-        return macos::resolve(args, &super::config::agent_dir());
+    if args.explicit_project_trust().is_none() || args.project_workspace.is_some() {
+        let decision = macos::resolve(args, &super::config::agent_dir(), initial)?;
+        return args.check_resume_project_approval(decision);
     }
-    super::config::project_trust(&args.workspace, args.explicit_project_trust())
+    let _ = initial;
+    args.project_trust()
 }
 
 #[cfg(target_os = "macos")]
@@ -240,7 +242,11 @@ mod macos {
         (deny file-read* (subpath (param "WORKSPACE")))
     "#;
 
-    pub(super) fn resolve(args: &mut crate::Cli, agent: &Path) -> Result<Option<bool>> {
+    pub(super) fn resolve(
+        args: &mut crate::Cli,
+        agent: &Path,
+        initial: bool,
+    ) -> Result<Option<bool>> {
         let cancelled = &args.command_cancel;
         let check_cancelled = || {
             if cancelled.is_cancelled() {
@@ -251,44 +257,53 @@ mod macos {
         check_cancelled()?;
         let observed = WorkspaceIdentity::capture_with_mode(&args.workspace, true)?;
         let workspace = observed.path();
+        let previous = args.project_workspace.as_ref();
+        if let Some(identity) = previous
+            .filter(|identity| identity.path() == workspace || identity.path() == args.workspace)
+        {
+            identity.check_same_directory(&observed)?;
+        }
         let disabled = &args.disable_extension;
-        let allow_voting = !args.no_extensions && args.extension_flags.is_empty();
-        let decision = config::project_trust_before_preflight(workspace, agent)?;
+        let allow_voting = initial && !args.no_extensions && args.extension_flags.is_empty();
+        let explicit = args.explicit_project_trust();
+        let decision = match explicit {
+            Some(trusted) => Some(ResolvedProjectTrust::Host(trusted)),
+            None => config::project_trust_before_preflight(workspace, agent)?,
+        };
         check_cancelled()?;
-        match decision {
-            Some(ResolvedProjectTrust::Host(trusted)) => {
-                if allow_voting {
-                    args.workspace = workspace.into();
-                }
-                return Ok(Some(trusted));
-            }
-            Some(ResolvedProjectTrust::NoProjectResources) => {
-                observed.verify(&args.workspace)?;
-                args.workspace = workspace.into();
-                args.project_workspace = Some(observed);
-                return Ok(Some(true));
-            }
-            Some(ResolvedProjectTrust::Native(trusted)) if !allow_voting => {
-                return Ok(Some(trusted));
-            }
-            Some(ResolvedProjectTrust::Native(_)) => {}
-            None if !allow_voting => return Ok(None),
-            None => {
+        let pin_workspace = match decision {
+            Some(ResolvedProjectTrust::Native(_)) => true,
+            None if allow_voting => {
                 let sources = admission_sources(agent, workspace, disabled);
                 check_cancelled()?;
                 match sources {
-                    Ok(sources) if sources.is_empty() => {
-                        args.workspace = workspace.into();
-                        return Ok(None);
-                    }
-                    Ok(_) => {}
+                    Ok(sources) => !sources.is_empty(),
                     Err(error) => {
                         warn(error.to_string());
-                        args.workspace = workspace.into();
-                        return Ok(None);
+                        false
                     }
                 }
             }
+            _ => false,
+        };
+        if !pin_workspace {
+            let identity = if matches!(decision, Some(ResolvedProjectTrust::NoProjectResources))
+                || previous.is_some()
+                || !args.trust_registrations.is_empty()
+            {
+                observed.verify(&args.workspace)?;
+                Some(observed)
+            } else {
+                if allow_voting {
+                    args.workspace = workspace.into();
+                }
+                None
+            };
+            if let Some(identity) = &identity {
+                args.workspace = identity.path().into();
+            }
+            args.project_workspace = identity;
+            return Ok(decision.map(ResolvedProjectTrust::trusted));
         }
 
         let identity = match WorkspaceIdentity::capture(workspace) {
@@ -313,14 +328,19 @@ mod macos {
         let registrations = &mut args.trust_registrations.0;
         let decision = config::resolve_project_trust_guarded(
             identity.path(),
-            None,
+            explicit,
             agent,
             Some(&identity),
             |workspace| {
                 let workspace = workspace.to_owned();
                 // Recheck admission after pinning the workspace. The probe above
                 // only determines whether pinning is needed.
-                let (sources, error) = match admission_sources(agent, &workspace, disabled) {
+                let sources = if allow_voting {
+                    admission_sources(agent, &workspace, disabled)
+                } else {
+                    Ok(Vec::new())
+                };
+                let (sources, error) = match sources {
                     Ok(sources) => (sources, None),
                     Err(error) => (Vec::new(), Some(Err(error.to_string()))),
                 };
@@ -377,7 +397,7 @@ mod macos {
                     if disabled {
                         args.disable_extension.push("test-voter".into());
                     }
-                    assert_eq!(resolve(&mut args, &agent).unwrap(), expected);
+                    assert_eq!(resolve(&mut args, &agent, true).unwrap(), expected);
                     assert_eq!(
                         args.project_workspace
                             .as_ref()
@@ -435,7 +455,7 @@ mod macos {
             std::fs::set_permissions(&workspace, std::fs::Permissions::from_mode(0o100)).unwrap();
             let mut args = crate::Cli::parse_from(["pi"]);
             args.workspace = workspace.clone();
-            let decision = resolve(&mut args, &agent);
+            let decision = resolve(&mut args, &agent, true);
             std::fs::set_permissions(&workspace, std::fs::Permissions::from_mode(0o700)).unwrap();
 
             assert_eq!(decision.unwrap(), Some(true));
@@ -468,13 +488,33 @@ mod macos {
                 .to_string(),
             )
             .unwrap();
-            let mut args = crate::Cli::parse_from(["pi"]);
-            args.workspace = workspace.clone();
-            assert_eq!(resolve(&mut args, &agent).unwrap(), Some(true));
-            assert!(args.project_workspace.is_some());
+            let mut launches = Vec::new();
+            for (initial, no_extensions, extension_flags) in [
+                (true, false, false),
+                (true, true, false),
+                (true, false, true),
+                (false, false, false),
+            ] {
+                let mut args = crate::Cli::parse_from(["pi"]);
+                args.workspace = workspace.clone();
+                args.no_extensions = no_extensions;
+                if extension_flags {
+                    args.extension_flags
+                        .insert("fixture".into(), pi_rs::ExtensionFlagValue::Boolean(true));
+                }
+                assert_eq!(resolve(&mut args, &agent, initial).unwrap(), Some(true));
+                let identity = args.project_workspace.as_ref().unwrap();
+                assert!(!identity.metadata_only);
+                let worker_identity: WorkspaceIdentity =
+                    serde_json::from_value(serde_json::to_value(identity).unwrap()).unwrap();
+                launches.push((args, worker_identity));
+            }
             std::fs::rename(&workspace, root.path().join("old-workspace")).unwrap();
             std::fs::create_dir(&workspace).unwrap();
-            assert!(args.verify_project_workspace().is_err());
+            for (args, worker_identity) in launches {
+                assert!(args.verify_project_workspace().is_err());
+                assert!(worker_identity.reopen(&args.workspace).is_err());
+            }
         }
     }
 

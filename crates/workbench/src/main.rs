@@ -451,6 +451,10 @@ impl Cli {
 
     fn project_trust(&self) -> Result<Option<bool>> {
         let decision = config::project_trust(&self.workspace, self.explicit_project_trust())?;
+        self.check_resume_project_approval(decision)
+    }
+
+    fn check_resume_project_approval(&self, decision: Option<bool>) -> Result<Option<bool>> {
         if decision == Some(true) && program_resume::needs_fresh_approval(self) {
             if self.terminal_resume_worker {
                 return Err(Error::Config(
@@ -2105,7 +2109,12 @@ async fn run_cli(resume_token: Option<String>) -> i32 {
                 _ = &mut signal_rx => Err(Error::Cancelled),
             };
         }
-        let decision = args.project_trust()?;
+        let decision = if cfg!(target_os = "macos") && args.terminal_resume {
+            project_trust::resolve_terminal(&mut args, false)?
+        } else {
+            args.project_trust()?
+        };
+        args.verify_project_workspace()?;
         args.trusted = decision.unwrap_or(false);
         args.trust_pending = decision.is_none();
         args.settings = if matches!(args.command, Some(Command::Serve))
@@ -2124,6 +2133,7 @@ async fn run_cli(resume_token: Option<String>) -> i32 {
         } else {
             config::Settings::load(&args.workspace, args.trusted)?
         };
+        args.verify_project_workspace()?;
         if !matches!(args.command, Some(Command::Serve)) || !args.worker_settings_stdin {
             for warning in args.settings.diagnostics() {
                 eprintln!("{warning}");

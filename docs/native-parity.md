@@ -1304,8 +1304,9 @@ Cargo preparation and uncached remote installs wait for project trust during
 terminal activations and their managed workers. Print and RPC retain
 user-package preparation for external sources. On macOS, terminal startup pins
 the workspace when it can dispatch an admitted voter or uses a remembered
-native vote. Host policy and an empty voter list can resolve startup without
-opening the workspace directory for reading. Implicit approval for an empty
+native vote, even when fresh voting is disabled. Session switches use the
+destination's trust policy and skip fresh voting. Host policy and an empty
+voter list can resolve startup without opening the workspace directory for reading. Implicit approval for an empty
 project carries a metadata identity into settings and resource loading. If the
 directory is searchable but cannot be opened for a configured voter, startup
 offers manual approval.
