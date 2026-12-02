@@ -45,6 +45,7 @@ mod mcp_resource_compat;
 pub mod model_factory;
 pub mod model_file;
 mod model_thinking_levels;
+mod models_json;
 #[doc(hidden)]
 pub mod native_pi_messages;
 #[doc(hidden)]
@@ -63,6 +64,8 @@ pub mod session_html;
 mod session_html_output;
 mod shell_config;
 mod shell_output;
+#[doc(hidden)]
+pub use shell_output::shell_progress_notice;
 pub mod skill_resources;
 pub mod template_resources;
 mod text_edit;

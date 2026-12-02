@@ -3445,7 +3445,9 @@ when another program takes over the terminal.
 Suspension can interrupt the terminal's wait during `/reload`. Package
 preparation resumes with the foreground job.
 Windows and WSL use Pi's Ctrl+Q follow-up, Alt+P reverse-model and Alt+V paste
-bindings. Unix suspension remains available on WSL.
+bindings. On Linux, WSL detection uses nonempty WSL environment markers and
+falls back to the kernel signature in `/proc/version` for service-launched
+terminals. WSL also keeps Ctrl+V for image paste and supports Unix suspension.
 Windows uses Ctrl+Z for undo; WSL uses Alt+Z so Ctrl+Z remains suspend.
 Both use Ctrl+F for fullscreen transcript search and their prompt-jump
 defaults omit the redundant Ctrl+Shift variants, matching Pi.
@@ -3797,6 +3799,8 @@ Kitty committed-history and active-region placements use separate placement
 IDs, and active redraws delete only the active placements. Visible-row counts
 stop at image boundaries so cropped images do not cover following widgets.
 The implementation follows the [Kitty placement deletion protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol.html).
+Image IDs stay in the positive signed 32-bit range so Konsole can parse
+uploads, placements, and deletions.
 
 PTY fixtures verified blocked model turns with user and tool images for Kitty
 and iTerm2, transition into committed history, draft edits, resize reuse and
@@ -5209,6 +5213,46 @@ original provider and endpoint. A profile key is used only for that profile's
 endpoint. Named custom providers, per-model overrides and credential
 commands remain in progress.
 
+Native `models.json` accepts the same optional UTF-8 BOM, `//` line comments,
+and trailing commas as Pi. Quoted strings retain their contents. Unlike Pi’s
+normalizer, native rejects bare or repeated commas in empty containers instead of
+repairing malformed JSON; strict credential and granted SDK reads reject them too.
+
+If the CLI's user-level `models.json` is malformed or unreadable, model listing
+and session startup warn and use the built-in catalog. Reload uses that fallback
+only when active, scoped, and original selection routes retain their endpoints,
+adapters, and effective authorization. Workers check the parent profile revision
+and fallback status before using its selection or inline key. Unscoped listing
+ignores saved model and provider selections during fallback, while explicit
+provider routes still require validation. An explicit built-in model can
+override an unavailable saved provider and scope. Saved defaults and
+enabled-model scopes require a confirmed route during fallback because the
+discarded profile may have overridden a bundled ID. Retired saved defaults
+follow the same confirmation rules.
+Use `--model` to select a built-in route, or `--endpoint` to
+confirm a route for a saved model even when the server has no catalog. An
+unauthenticated catalog request to the selected loopback Chat Completions
+endpoint can also confirm an exact ID outside the bundled catalog. Repeating a
+saved provider with `--provider` alone leaves its route unconfirmed. An explicit
+`--models` scope takes precedence over the saved default. Listing on an explicit
+endpoint and discovery needed to resolve its scope use the ordinary endpoint-bound
+credentials and offline rules. A scope already resolved against confirmed choices
+skips discovery, including literal model IDs with bracket characters. Fallback
+suppresses auxiliary model probes. With both
+`--provider` and `--endpoint`, fallback preserves the full model namespace.
+In the TUI, `/model` accepts an exact discovered or scoped model ID such as
+`company/private-model` on its confirmed route. When profiles change, the TUI
+rebuilds its configured catalog and retains discovered IDs whose catalog and
+model routes are unchanged. Explicit provider qualification takes precedence,
+followed by unambiguous literal IDs, including IDs that end in a thinking
+suffix. Before parsing a thinking suffix, `/model` checks configured IDs even
+with an empty picker cache. A literal ID shared by multiple providers requires
+qualification.
+An unmatched ID with an unknown provider prefix still triggers an error.
+Credential-management commands and the host-granted SDK model file loader retain
+strict file handling.
+[Pi's model file loader](https://github.com/earendil-works/pi/blob/db79712854e5154f48f10564c3f235abadfcefdc/packages/coding-agent/src/core/model-config.ts#L169-L199)
+
 Loopback RPC and PTY checks switched providers in one session, verified
 conversation continuity and credential isolation between the endpoints,
 and reopened a session with its saved provider.
@@ -6162,6 +6206,16 @@ Codemode lists classifier and image entries using `models.getModelsOfType`,
 One classifiers with `models.classify` and OpenRouter image models with
 `models.generateImages`. Model credentials remain in the native host and
 provider responses enter the same journal as other nested tool calls.
+Pass `{ aspectRatio: "16:9", size: "2K" }` as an optional third argument to
+`models.generateImages`. Codemode resolves the model and checks the input
+before validating options. It trims non-empty strings and rejects unknown
+keys. OpenRouter receives `image_config.aspect_ratio` and
+`image_config.image_size` for the fields supplied. Omitted, null, or empty
+options leave the payload without `image_config`. The provider determines
+supported ratios and sizes and can return a normal image error result.
+[Pinned Pi validation](https://github.com/earendil-works/pi/blob/c863bdf19c4b18af6491935248972e763e10ef33/packages/coding-agent/src/extensions/codemode/execute.ts#L261-L290)
+· [Pinned OpenRouter mapping](https://github.com/earendil-works/pi/blob/c863bdf19c4b18af6491935248972e763e10ef33/packages/ai/src/api/openrouter-images.ts#L165-L181)
+
 Codemode also lists and runs GitHub Copilot's `microsoft-decision-1` classifier
 from Pi 1.6.0 via `/v1/systemone`. A saved Copilot subscription, a key saved
 for the official Copilot chat endpoint, or `COPILOT_GITHUB_TOKEN` makes it available. Discovery does not refresh the
@@ -6571,6 +6625,49 @@ continuations and session restarts. Text and summary fragments are combined
 into their logical blocks, and encrypted blocks stay separate. Replay is
 bound to the original endpoint and model. A loopback RPC check exercised
 restart, encrypted-only thinking and a switch to a different model endpoint.
+
+### Terminal session restoration
+
+An interactive native session can report an OSC 7577 resume command when
+a supporting terminal supplies `OSC7577_TOKEN`. The report binds the native
+executable, canonical journal path, and canonical workspace. Automatic restore
+checks that workspace before reading the journal or evaluating project trust.
+A journal with a different saved workspace is rejected. Ordinary `--session`
+and `--resume` retain their existing workspace behavior.
+
+The command carries restrictive options such as `--no-trust`, `--no-mcp`,
+`--no-extensions`, `--offline`, and explicit tool selections, including
+`--coding-tools`. The command carries the model scope, terminal mode, theme
+name, and explicit request, output-token, output-budget, model-time, and
+context-window limits. Pi skips reporting for ephemeral sessions and pending
+trust decisions. It also skips reporting for credentials, connection options,
+project directories, explicitly selected extension, skill, prompt-template
+or theme resources, extension flags, external order or evaluation endpoints,
+system prompt overrides, and extra instructions. Interactive mode adds its
+default extensions again on restore. Automatic restore
+accepts an owner-only regular journal under protected directories on an
+allowlisted local filesystem. Linux accepts ext-family, XFS, Btrfs, and tmpfs.
+macOS accepts local APFS, HFS, and tmpfs
+with ownership enforced and without extended ACL grants. The checks reject
+unknown filesystem semantics, network filesystems, and mounts that ignore
+ownership. The session picker keeps the canonical journal and original
+workspace when a path resolves through an alias. Workers and the picker use
+existing-only opens for that journal, including later reopens. An explicit
+new session can create a journal.
+
+If Pi cannot verify protection for the workspace or its project configuration
+and resource paths at report or restore time, the normal project trust prompt
+requires fresh approval before loading trusted project configuration. Project
+package declarations and project MCP configuration that starts a local
+process also require approval. This includes enabled stdio servers and HTTP
+servers with command-backed headers, as well as project overrides or settings
+that enable those user servers. A previously denied workspace remains
+untrusted. These safeguards are native restrictions on unattended restore.
+
+Session switches replace the report. Returning from suspend refreshes it
+immediately, including during package reload. A missing journal or a normal
+quit clears the record. Pi removes the token before starting the runtime or
+child processes and keeps it out of the journal. [Pinned upstream reporter](https://github.com/earendil-works/pi/blob/db79712854e5154f48f10564c3f235abadfcefdc/packages/coding-agent/src/modes/interactive/program-resume-reporter.ts).
 
 ### Terminal hyperlink capability
 
@@ -7337,8 +7434,74 @@ normalized name, including a cleared name.
 The first model operation, tree navigation, or hook-aware rename
 delivers the start hook. An embedder can call `AgentSession::start`
 explicitly. An owned fork reports the fork reason and the source path
-when the SDK opened the source file. Closing a started
-session delivers its shutdown hook before releasing registry resources.
+when the SDK opened the source file. Awaiting `AgentSession::close` delivers
+Quit to extensions whose startup hooks completed, including the completed
+prefix after interrupted startup. Each fork receives its own Quit for that
+prefix. The last session sharing the registry connections owns their cleanup.
+
+### Owned SDK extension reload
+
+An owned Rust `AgentSession::reload(&RegistryUpdate)` installs a host-prepared
+extension registry and optional base prompt together. A native host can load
+its candidates with `NativeExtensionLoader` and `ResourceFactory`, then
+compose the prompt with `ResourceSnapshot::system_prompt` before calling reload.
+The host keeps the rest of the resource snapshot for its own presentation.
+Core uses the supplied snapshot and performs no settings, package, filesystem,
+or provider discovery.
+
+Reload preserves the journal, branch, controls, limits, UI, and existing
+MCP-disable policy. Named model bindings and the exact clients selected by
+model cycling remain available. The SDK can still read the last assistant
+reply from the active branch. The candidate supplies the extension declarations
+and any request-time registry refresher under its current grants. An explicit candidate tool selection takes precedence.
+Otherwise an existing explicit selection carries forward for names still
+registered. Branch checkpoints still constrain the effective request.
+
+Reload rejects active operations, unfinished journal work, and live forks
+that share the current extension connections. Hosts can retry the same
+candidate after the session is idle, recovery finishes, or the forks close.
+Forks created after reload inherit the installed registry and prompt. Ordinary
+SDK builders and registration still support shared extension instances.
+Each session still receives its own Quit hooks. Connection shutdown waits
+for the last live SDK installation, including forks, and for in-flight
+registrations to settle within the configured tool timeout. An installation
+that races a claimed connection shutdown can retry after close finishes.
+Reload requires both registries to use instances that have never been installed
+in another SDK session, even if that session has closed. The first accepted
+reload claims those instances for the installing session and its forks. The host
+can retain a prepared snapshot for inspection.
+
+For a started session, the old registry finishes shutdown with the reload
+reason before the new registry receives startup. Aborting an accepted reload
+or dropping its future leaves the replacement installed and lets old shutdown
+finish under the lifecycle timeout. Abort remains active while the reload
+waits to reacquire admission for replacement startup. New input waits for
+old shutdown. An instance reused by the same session receives both lifecycle
+notifications and keeps its connection. Existing regular event and tool
+progress subscriptions continue across reload.
+
+Reload and close shut down SDK-owned retired connections in reverse
+registration order on each pass. Renderer snapshots and prepared registry
+copies can keep individual connections alive. Release them before close to
+let the SDK shut down those connections. After an interrupted startup, the
+next owned start or eligible cloned-control input retries the unfinished hook
+and continues with the remaining hooks. Hooks that completed before
+cancellation run once.
+
+Await `close()` to wait for accepted reload shutdown, drain in-flight
+session-name callbacks, and deliver Quit. Close releases the journal writer
+after Quit and bounds each active connection shutdown by the configured tool
+timeout. Tool progress subscriptions close when teardown begins, with buffered
+updates still available to drain. The regular `Closed` event follows connection
+cleanup, including when a connection times out. Once close begins teardown,
+dropping its waiter leaves that work running. A later call joins the outstanding
+teardown and receives its result. Dropping `AgentSession` also lets accepted
+cleanup finish while its executor is running.
+Startup hook errors are published as each hook finishes, so cancellation
+during a later hook preserves earlier diagnostics.
+
+Pi also reloads settings, resets API providers, and discovers resources
+automatically. [Pinned Pi session reload](https://github.com/earendil-works/pi/blob/b882d08f34f8a245c8d3ea8b057759e1b8b2054c/packages/coding-agent/src/core/agent-session.ts#L3831).
 
 ### Session transition extension hooks
 
@@ -7589,6 +7752,14 @@ the search temporarily finds no entries.
 Tree search also matches the first 200 UTF-16 units of tool-result text.
 Focused selector tests cover linear chains, branches, hidden records, search,
 and fold/unfold behavior. Other tree layout and navigation differences remain.
+
+### Live shell output notices
+
+Bash and PowerShell tool progress renders the current truncation warning
+alongside the bounded output in both native terminal modes. A later
+snapshot replaces the previous warning. The final result clears the live
+warning and renders its own output. The terminal displays a retained path
+or save error when the progress event supplies one.
 
 ### Shell output without a retained file
 
@@ -7965,7 +8136,22 @@ with `AgentSession::set_system_prompt`.
 `ResourceFactory::load_with_packages` adds skill metadata, prompt templates and
 themes from host-granted local package directories to the combined snapshot.
 `PackageResourcePaths::discover` also exposes the selected paths for hosts that
-load individual resource kinds. Discovery shares the native CLI's manifest
+load individual resource kinds. `PackageResourcePaths::discover_with_provenance`
+reports the original host-granted root that selected each path, including
+executable candidates. The first grant that selects an equal path supplies its
+root. An earlier root that excludes a path does not prevent a later grant from
+selecting it. Symlink aliases retain their selected paths and granted root.
+
+`ResourceFactory::load_with_package_provenance` returns the combined snapshot
+and provenance from the same traversal. Exact direct skill, template and theme
+files appear first with `DirectFile` origin and take precedence over identical
+package paths. Provenance describes the selected inputs to those file loaders.
+Separately granted resource directories and loader-level validation or name
+collisions follow the existing loader rules. Pi associates resource paths with
+package-manager source and settings scope. Native provenance records the
+explicit host grants. [Pi package manager](https://github.com/earendil-works/pi/blob/524f015b3c951abc4b853ffe4ebd879a9aedd43f/packages/coding-agent/src/core/package-manager.ts)
+
+Discovery shares the native CLI's manifest
 precedence of `pi-package.json`, Cargo metadata and Pi `package.json`. Explicit
 Pi `package.json` resource lists contribute themes only, as in the native CLI.
 Without an explicit resource list, discovery uses the conventional resource

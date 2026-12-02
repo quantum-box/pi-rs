@@ -1544,6 +1544,55 @@ impl View {
             self.picker = None;
         }
     }
+    fn reload_model_profiles(&mut self, args: &mut Cli) -> Result<()> {
+        let previous = args.clone();
+        args.reload_model_profiles()?;
+        if previous.model_profiles.revision() == args.model_profiles.revision() {
+            return Ok(());
+        }
+        let mut models = std::mem::take(&mut self.available_models);
+        self.invalidate_model_catalog();
+        if models.is_empty() {
+            return Ok(());
+        }
+        models.retain(|reference| {
+            let Some((provider, model)) =
+                super::model_selection::qualified_model(reference, &previous.model_profiles)
+            else {
+                return false;
+            };
+            args.model_profiles.provider(provider.id()).as_ref() == Some(&provider)
+                && !previous
+                    .model_profiles
+                    .has_model_definition(&provider, model)
+                && previous.model_profiles.model_adapter(&provider, model)
+                    == args.model_profiles.model_adapter(&provider, model)
+                && [None, Some(model)].into_iter().all(|model| {
+                    let endpoint = previous.model_endpoint_for(&provider, model);
+                    endpoint == args.model_endpoint_for(&provider, model)
+                        && previous.model_request_authorization(
+                            &previous.model_profiles,
+                            &provider,
+                            endpoint,
+                            model,
+                        ) == args.model_request_authorization(
+                            &args.model_profiles,
+                            &provider,
+                            endpoint,
+                            model,
+                        )
+                })
+        });
+        // Configured IDs come from the new profiles. Keep discovery-only IDs
+        // on their revalidated routes and include newly configured providers.
+        for reference in super::model_selection::configured_model_references(args) {
+            if !models.contains(&reference) {
+                models.push(reference);
+            }
+        }
+        self.available_models = models;
+        Ok(())
+    }
     fn streaming_tool_entries(&self) -> impl Iterator<Item = Entry> + '_ {
         self.streaming_tools.values().filter_map(|tool| {
             if tool.name == super::operation_models::TOOL {
@@ -2794,6 +2843,18 @@ impl View {
             .unwrap_or_else(|| text.clone().into())
     }
 
+    fn set_shell_progress_notice(tool_name: &str, update: &Value, parts: &mut Vec<ToolPart>) {
+        if !matches!(tool_name, "bash" | "powershell") {
+            return;
+        }
+        parts.retain(|part| !matches!(part, ToolPart::TruncationNotice(_)));
+        if let Some(notice) = pi_rs_workbench::shell_progress_notice(&update["details"]) {
+            parts.push(ToolPart::TruncationNotice(
+                crate::ui::render::strip_shell_ansi(&notice),
+            ));
+        }
+    }
+
     fn render_tool_progress(&mut self, event: &Value) -> bool {
         let (Some(call_id), Some(name)) =
             (event["toolCallId"].as_str(), event["toolName"].as_str())
@@ -2824,6 +2885,7 @@ impl View {
         };
         *output = crate::ui::render::strip_shell_ansi(&display_tool_blocks(blocks));
         *parts = tool_result_parts(&update["content"]);
+        Self::set_shell_progress_notice(name, update, parts);
         if name == "codemode"
             && let Some(text) = codemode_progress_text(&update["details"])
         {
@@ -3438,7 +3500,7 @@ impl View {
     }
 
     fn restore(&mut self, args: &Cli) -> Result<()> {
-        let session = Session::open(&args.session)?;
+        let session = args.open_session()?;
         self.restore_session(args, &session)
     }
     fn restore_session(&mut self, args: &Cli, session: &Session) -> Result<()> {
@@ -3856,7 +3918,7 @@ impl View {
         ) else {
             return;
         };
-        if let Some(Entry::Tool { output, .. }) = self.lines.iter_mut().rev().find(|entry| {
+        if let Some(Entry::Tool { output, parts, .. }) = self.lines.iter_mut().rev().find(|entry| {
             matches!(entry,
                 Entry::Tool { call_id: Some(id), name, finished: false, .. }
                 if id == call_id && name == tool_name
@@ -3869,6 +3931,7 @@ impl View {
                 .collect::<Vec<_>>()
                 .join("\n");
             *output = crate::ui::render::strip_shell_ansi(&text);
+            Self::set_shell_progress_notice(tool_name, &event["partialResult"], parts);
         }
     }
 
@@ -4764,13 +4827,17 @@ render_call_id: None,
     fn suspend_terminal(
         &mut self,
         terminal: &mut Option<Terminal>,
-        mode: Option<TuiMode>,
+        args: &Cli,
+        resume: Option<&mut super::program_resume::Reporter>,
     ) -> Result<()> {
-        if mode == Some(TuiMode::Regular) {
+        if args.tui_mode == Some(TuiMode::Regular) {
             self.finish_regular()?;
         }
-        if let Err(error) = Terminal::suspend(terminal, mode, self.graphics.cleanup()) {
+        if let Err(error) = Terminal::suspend(terminal, args.tui_mode, self.graphics.cleanup()) {
             self.append(&error.to_string());
+        }
+        if let Some(reporter) = resume {
+            reporter.report(args, true)?;
         }
         if self.graphics.enabled() {
             images::query_cell_size()?;
@@ -5392,7 +5459,7 @@ fn slash(
             }
         }
         "/name" => {
-            let mut session = Session::open(&args.session)?;
+            let mut session = args.open_session()?;
             if !rest.is_empty() {
                 let name = pi_rs::sanitize_session_name(rest);
                 if session.name().unwrap_or_default() != name {
@@ -5413,12 +5480,12 @@ fn slash(
             } else {
                 Some(pi_rs::ContextContent::Text(content.into()))
             };
-            Session::open(&args.session)?.edit_context(target, replacement)?;
+            args.open_session()?.edit_context(target, replacement)?;
             view.append("Updated future model context");
         }
         "/label" => {
             let (id, label) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
-            let mut session = Session::open(&args.session)?;
+            let mut session = args.open_session()?;
             let target = id
                 .parse()
                 .map_err(|_| Error::Config("use /label <record-id> [label]".into()))?;
@@ -5426,7 +5493,7 @@ fn slash(
             view.append("Label saved");
         }
         "/fork" if rest.is_empty() => {
-            let session = Session::open(&args.session)?;
+            let session = args.open_session()?;
             let items: Vec<_> = session
                 .branch()
                 .iter()
@@ -5452,7 +5519,7 @@ fn slash(
             }
         }
         "/clone" | "/fork" => {
-            let session = Session::open(&args.session)?;
+            let session = args.open_session()?;
             let (entry_id, position, target, input) = if name == "/fork" {
                 let target = rest
                     .parse::<u64>()
@@ -5499,7 +5566,7 @@ fn slash(
             )?;
             drop(session);
             args.session = destination;
-            args.restore_session_model(&Session::open(&args.session)?)?;
+            args.restore_session_model(&args.open_session()?)?;
             view.restore(args)?;
             view.clear_extension_chrome();
             args.session_transition = Some(pi_rs::SessionStartReason::Fork);
@@ -5519,7 +5586,7 @@ fn slash(
                     args.workspace.join(path)
                 }
             };
-            let session = Session::open(&args.session)?;
+            let session = args.open_session()?;
             sessions::export(&session, &destination)?;
             view.append(&format!("Exported {}", destination.display()));
         }
@@ -5565,7 +5632,7 @@ fn slash(
             switch_session(args, view, destination)?;
         }
         "/copy" => {
-            sessions::copy_last(&Session::open(&args.session)?)?;
+            sessions::copy_last(&args.open_session()?)?;
             view.append("Copied last response");
         }
         "/share" => {
@@ -5593,20 +5660,41 @@ fn slash(
                 .and_then(|slot| slot.as_mut())
                 .filter(|worker| worker.busy);
             if active.is_none() {
-                args.reload_model_profiles()?;
+                view.reload_model_profiles(args)?;
+                if let Some(warning) = args.model_profiles.warning() {
+                    view.append(warning);
+                }
             }
-            if super::model_selection::qualified_model(rest, &args.model_profiles).is_some()
-                || super::model_selection::thinking_suffix(rest).is_some()
-            {
+            if super::model_selection::qualified_model(rest, &args.model_profiles).is_some() {
                 select_model_input(args, view, active, rest, false)?;
-            } else if let Some(model) = exact_model_query(args, rest, &view.available_models) {
-                select_model_input(args, view, active, &model, false)?;
+            } else if let Some((provider, model)) =
+                exact_model_query(args, rest, &view.available_models)?
+            {
+                select_model(
+                    args,
+                    view,
+                    active,
+                    provider,
+                    super::model_selection::Choice {
+                        model,
+                        thinking: None,
+                    },
+                    false,
+                )?;
             } else {
-                start_model_picker(args, view, ModelListIntent::Select { query: rest.into() });
+                args.model_profiles.ensure_model_reference_available(rest)?;
+                if super::model_selection::thinking_suffix(rest).is_some() {
+                    select_model_input(args, view, active, rest, false)?;
+                } else {
+                    start_model_picker(args, view, ModelListIntent::Select { query: rest.into() });
+                }
             }
         }
         "/scoped-models" => {
-            args.reload_model_profiles()?;
+            view.reload_model_profiles(args)?;
+            if let Some(warning) = args.model_profiles.warning() {
+                view.append(warning);
+            }
             start_model_picker(args, view, ModelListIntent::Scope);
         }
         "/login" if rest.eq_ignore_ascii_case("anthropic") => show_anthropic_methods(view),
@@ -5938,7 +6026,11 @@ fn slash(
             let workspace = args.workspace.canonicalize()?;
             if let Some(parent) = args.session.parent() {
                 for path in sessions::stored_paths(parent)? {
-                    if let Ok(session) = Session::open(&path) {
+                    let path = args.canonical_resume_path(path);
+                    if documents.contains_key(&path) {
+                        continue;
+                    }
+                    if let Ok(session) = open_picker_session(args, &path) {
                         if session.host_binding().is_some() {
                             continue;
                         }
@@ -6009,22 +6101,7 @@ fn slash(
             view.picker = Some(picker);
         }
         "/resume" => {
-            let path = PathBuf::from(rest);
-            if !path.is_file() {
-                return Err(Error::Config("session file not found".into()));
-            }
-            if Worker::check_session_transition(
-                worker,
-                args,
-                pi_rs::BeforeSessionTransition::Switch {
-                    reason: pi_rs::SessionSwitchReason::Resume,
-                    target_session_file: Some(path.clone()),
-                },
-            )? {
-                view.append("Session resume cancelled");
-                return Ok(None);
-            }
-            switch_session(args, view, path)?;
+            resume_session(args, view, worker, PathBuf::from(rest))?;
         }
         "/compact" => {
             view.pending_request = Some(
@@ -6084,7 +6161,7 @@ fn slash(
             } else {
                 "todo-list"
             };
-            let session = Session::open(&args.session)?;
+            let session = args.open_session()?;
             let states = session.extension_states();
             view.append(
                 &states
@@ -6131,7 +6208,7 @@ fn slash(
             let id = rest
                 .parse()
                 .map_err(|_| Error::Config("use /checkout <record-id>".into()))?;
-            let mut session = Session::open(&args.session)?;
+            let mut session = args.open_session()?;
             session.checkout(id)?;
             args.restore_session_model(&session)?;
             drop(session);
@@ -6459,6 +6536,7 @@ pub(super) async fn run(
     mut args: Cli,
     follow_up_prompts: Vec<String>,
     mut ready: Option<tokio::sync::oneshot::Sender<()>>,
+    resume_token: Option<String>,
 ) -> Result<()> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         return Err(Error::Config(
@@ -6480,6 +6558,12 @@ pub(super) async fn run(
     }
     let reported_settings = args.settings.diagnostics().to_vec();
     args = prepare_initial_session_async(args).await?;
+    if args.trusted && super::program_resume::needs_fresh_approval(&args) {
+        args.trusted = false;
+        args.trust_pending = true;
+        args.settings = super::config::Settings::load(&args.workspace, false)?;
+        args.refresh_workspace_selection();
+    }
     for warning in args.settings.diagnostics() {
         if !reported_settings.contains(warning) {
             eprintln!("{warning}");
@@ -6514,7 +6598,7 @@ pub(super) async fn run(
     };
     let changelog_path = super::config::agent_dir().join("pi-rs-changelog.json");
     let mut extension_changelog_session = {
-        let session = Session::open(&args.session)?;
+        let session = args.open_session()?;
         view.restore_session(&args, &session)?;
         let empty = session.current_messages().is_empty();
         if empty
@@ -6568,6 +6652,7 @@ pub(super) async fn run(
                 .map(|prompt| (prompt, Vec::new())),
         )
         .collect();
+    let mut resume = resume_token.and_then(super::program_resume::Reporter::new);
     let mut dirty = true;
     let frame_interval = Duration::from_millis(16);
     let mut last_frame = Instant::now() - frame_interval;
@@ -6590,7 +6675,7 @@ pub(super) async fn run(
         if SUSPEND_REQUESTED.swap(false, std::sync::atomic::Ordering::Relaxed)
             && _terminal.is_some()
         {
-            view.suspend_terminal(&mut _terminal, args.tui_mode)?;
+            view.suspend_terminal(&mut _terminal, &args, resume.as_mut())?;
             dirty = true;
         }
         #[cfg(any(unix, windows))]
@@ -6610,8 +6695,13 @@ pub(super) async fn run(
             match task.receiver.try_recv() {
                 Ok(Ok(keys)) => {
                     if args.model_keys.revision() == task.revision {
+                        let credentials_changed = keys.revision() != task.revision;
+                        let profile_revision = args.model_profiles.revision().to_owned();
                         let result = args.replace_model_keys(keys);
-                        view.invalidate_model_catalog();
+                        if credentials_changed || args.model_profiles.revision() != profile_revision
+                        {
+                            view.invalidate_model_catalog();
+                        }
                         match result {
                             Ok(()) => view.append("Provider credentials reloaded"),
                             Err(error) => view.append(&format!("Model profile reload: {error}")),
@@ -6741,7 +6831,7 @@ pub(super) async fn run(
         }
         if !is_busy(&worker)
             && let Some(pending) = &view.pending_thinking
-            && persist_pending_thinking(pending).is_ok()
+            && persist_pending_thinking(pending, &args).is_ok()
         {
             if pending.session == args.session && pending.previous_level != pending.level {
                 args.selection_events
@@ -6832,19 +6922,30 @@ pub(super) async fn run(
                             }
                             ModelListIntent::Select { query } => {
                                 view.available_models = models.clone();
-                                let selection = exact_model_query(&args, &query, &models);
-                                if let Some(model) = selection {
-                                    if let Err(error) = select_model_input(
-                                        &mut args,
-                                        &mut view,
-                                        worker.as_mut(),
-                                        &model,
-                                        false,
-                                    ) {
-                                        view.append(&error.to_string());
+                                match exact_model_query(&args, &query, &models) {
+                                    Ok(Some((provider, model))) => {
+                                        if let Err(error) = select_model(
+                                            &mut args,
+                                            &mut view,
+                                            worker.as_mut(),
+                                            provider,
+                                            super::model_selection::Choice {
+                                                model,
+                                                thinking: None,
+                                            },
+                                            false,
+                                        ) {
+                                            view.append(&error.to_string());
+                                        }
+                                        dirty = true;
+                                        continue;
                                     }
-                                    dirty = true;
-                                    continue;
+                                    Err(error) => {
+                                        view.append(&error.to_string());
+                                        dirty = true;
+                                        continue;
+                                    }
+                                    Ok(None) => {}
                                 }
                                 let mut picker = Picker::new(
                                     "Select model",
@@ -7436,6 +7537,9 @@ pub(super) async fn run(
                     dirty = true;
                 }
             }
+        }
+        if let Some(reporter) = &mut resume {
+            reporter.report(&args, false)?;
         }
         if let Some(title) = view.pending_terminal_title.take() {
             execute!(std::io::stdout(), crossterm::terminal::SetTitle(title))?;
@@ -8056,7 +8160,7 @@ pub(super) async fn run(
                                     "type":"set_session_label","target":id,"label":label,"id":request,
                                 })).map(|()| picker.track_tree_label(request, id))
                             } else {
-                                Session::open(&args.session).and_then(|mut session| {
+                                args.open_session().and_then(|mut session| {
                                     session.set_label(id, label)?;
                                     picker.refresh_tree(
                                         session_tree::picker(&session, TreeFilter::Default),
@@ -8449,7 +8553,9 @@ pub(super) async fn run(
                 match action {
                     "app.suspend" => {
                         #[cfg(unix)]
-                        view.suspend_terminal(&mut _terminal, args.tui_mode)?;
+                        {
+                            view.suspend_terminal(&mut _terminal, &args, resume.as_mut())?;
+                        }
                         #[cfg(not(unix))]
                         view.append("Suspending the terminal is unavailable on this platform");
                     }
@@ -8750,7 +8856,10 @@ pub(super) async fn run(
                             auth_reload =
                                 Some(AuthReload::start(args.model_keys.revision().to_owned()));
                             view.append("Reloading provider credentials (Esc to cancel)");
-                            args.reload_model_profiles()?;
+                            view.reload_model_profiles(&mut args)?;
+                            if let Some(warning) = args.model_profiles.warning() {
+                                view.append(warning);
+                            }
                             {
                                 let preparation = super::packages::prepare(&args);
                                 tokio::pin!(preparation);
@@ -8764,7 +8873,7 @@ pub(super) async fn run(
                                             }
                                             #[cfg(unix)]
                                             if SUSPEND_REQUESTED.swap(false, std::sync::atomic::Ordering::Relaxed) {
-                                                view.suspend_terminal(&mut _terminal, args.tui_mode)?;
+                                                view.suspend_terminal(&mut _terminal, &args, resume.as_mut())?;
                                             }
                                         },
                                     }
@@ -8881,6 +8990,12 @@ pub(super) async fn run(
     #[cfg(all(unix, debug_assertions))]
     test_input_drain_barrier();
     let _ = input.drain(Duration::from_secs(1), Duration::from_millis(50));
+    if !interrupted
+        && !super::process::TERMINAL_INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst)
+        && let Some(reporter) = &mut resume
+    {
+        reporter.clear()?;
+    }
     let finish = if args.tui_mode == Some(TuiMode::Regular) {
         view.finish_regular()
     } else {
@@ -8893,7 +9008,7 @@ pub(super) async fn run(
         drop(worker.take());
     }
     if let Some(pending) = view.pending_thinking.take() {
-        persist_pending_thinking(&pending)?;
+        persist_pending_thinking(&pending, &args)?;
         if pending.session == args.session && pending.previous_level != pending.level {
             args.selection_events
                 .push(pi_rs::LifecycleEvent::ThinkingLevelSelect {
@@ -8967,12 +9082,13 @@ fn is_busy(worker: &Option<Worker>) -> bool {
         .is_some_and(|worker| worker.busy || worker.bashing)
 }
 
-fn persist_pending_thinking(pending: &PendingThinking) -> Result<()> {
-    Session::open(&pending.session)?.select_thinking_level(
-        pending.provider.as_deref(),
-        &pending.model,
-        &pending.level,
-    )
+fn persist_pending_thinking(pending: &PendingThinking, args: &Cli) -> Result<()> {
+    let mut session = if args.bound_resume_paths(&pending.session).is_some() {
+        super::program_resume::open_bound_session_at(args, &pending.session)?
+    } else {
+        Session::open(&pending.session)?
+    };
+    session.select_thinking_level(pending.provider.as_deref(), &pending.model, &pending.level)
 }
 
 fn start_prompt(
@@ -9208,29 +9324,45 @@ fn remove_provider_key(provider: super::Provider, args: &mut Cli, view: &mut Vie
     result
 }
 
-fn exact_model_query(args: &Cli, query: &str, catalog: &[String]) -> Option<String> {
+fn exact_model_query(
+    args: &Cli,
+    query: &str,
+    catalog: &[String],
+) -> Result<Option<(super::Provider, String)>> {
     if query.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let scoped;
-    let models = if args.model_scope.is_empty() {
-        catalog
-    } else {
-        scoped = args
+    let local;
+    let models = if !args.model_scope.is_empty() {
+        local = args
             .model_scope
             .iter()
             .map(super::model_selection::ScopedChoice::qualified)
             .collect::<Vec<_>>();
-        &scoped
+        &local
+    } else if catalog.is_empty() && super::model_selection::thinking_suffix(query).is_some() {
+        // A cold picker still knows configured literal IDs before suffix parsing.
+        local = super::model_selection::configured_model_references(args);
+        &local
+    } else {
+        catalog
     };
-    let mut matches = models.iter().filter(|reference| {
-        super::model_selection::qualified_model(reference, &args.model_profiles)
-            .is_some_and(|(_, id)| id.eq_ignore_ascii_case(query))
+    let mut matches = models.iter().filter_map(|reference| {
+        let (provider, model) =
+            super::model_selection::qualified_model(reference, &args.model_profiles)?;
+        model
+            .eq_ignore_ascii_case(query)
+            .then_some((provider, model))
     });
-    let first = matches.next()?;
-    matches
-        .all(|reference| reference == first)
-        .then(|| first.clone())
+    let Some(first) = matches.next() else {
+        return Ok(None);
+    };
+    if matches.any(|candidate| candidate != first) {
+        return Err(Error::Config(format!(
+            "Model {query:?} is ambiguous. Use provider/model to choose one."
+        )));
+    }
+    Ok(Some((first.0, first.1.to_owned())))
 }
 
 fn select_model_input(
@@ -9256,6 +9388,17 @@ fn select_model_input(
         &provider,
         &current.model_profiles,
     )?;
+    select_model(args, view, worker, provider, selection, save_default)
+}
+
+fn select_model(
+    args: &mut Cli,
+    view: &mut View,
+    worker: Option<&mut Worker>,
+    provider: super::Provider,
+    selection: super::model_selection::Choice,
+    save_default: bool,
+) -> Result<()> {
     let status = if save_default {
         format!("Default model: {}/{}", provider.id(), selection.model)
     } else {
@@ -9973,15 +10116,15 @@ fn confirm_tree(view: &mut View, id: u64) {
 }
 
 fn restore_tree_position(args: &mut Cli, view: &mut View, id: u64) -> Result<()> {
-    let input = Session::open(&args.session)?
-        .records()
-        .get(id.saturating_sub(1) as usize)
-        .and_then(|record| match &record.event {
-            pi_rs::Event::User { content, .. } | pi_rs::Event::UserWithImages { content, .. } => {
-                Some(content.clone())
-            }
-            _ => None,
-        });
+    let input =
+        args.open_session()?
+            .records()
+            .get(id.saturating_sub(1) as usize)
+            .and_then(|record| match &record.event {
+                pi_rs::Event::User { content, .. }
+                | pi_rs::Event::UserWithImages { content, .. } => Some(content.clone()),
+                _ => None,
+            });
     restore_workspace(args)?;
     let images = std::mem::take(&mut view.draft_images);
     let restored = view.restore(args);
@@ -10689,6 +10832,14 @@ fn settings_items(args: &Cli, view: &View, worker: Option<&Worker>) -> Vec<Item>
     items
 }
 
+fn open_picker_session(args: &Cli, path: &Path) -> Result<Session> {
+    if args.bound_resume_paths(path).is_some() {
+        super::program_resume::open_bound_session_at(args, path)
+    } else {
+        Session::open_existing(path)
+    }
+}
+
 fn select(
     selection: Selection,
     args: &mut Cli,
@@ -10717,7 +10868,8 @@ fn select(
         }
         Selection::CancelBugReport => view.append("Bug report cancelled"),
         Selection::RenameSession(path, name) => {
-            let mut session = Session::open(&path)?;
+            let path = args.canonical_resume_path(path);
+            let mut session = open_picker_session(args, &path)?;
             if session.host_binding().is_some() {
                 return Err(Error::Session(
                     "managed sessions must be renamed by their host".into(),
@@ -10738,10 +10890,11 @@ fn select(
             slash("/resume", args, view, None)?;
         }
         Selection::DeleteSession(path) => {
+            let path = args.canonical_resume_path(path);
             if path.canonicalize().ok() == args.session.canonicalize().ok() {
                 return Err(Error::Config("Cannot delete the active session".into()));
             }
-            let session = Session::open(&path)?;
+            let session = open_picker_session(args, &path)?;
             if session.host_binding().is_some() {
                 return Err(Error::Session(
                     "managed sessions must be deleted by their host".into(),
@@ -10752,12 +10905,7 @@ fn select(
             slash("/resume", args, view, None)?;
         }
         Selection::Resume(path) => {
-            slash(
-                &format!("/resume {}", path.display()),
-                args,
-                view,
-                Some(worker),
-            )?;
+            resume_session(args, view, Some(worker), path)?;
         }
         Selection::Checkout(id) => {
             if id == Session::snapshot(&args.session)?.head() {
@@ -11042,6 +11190,7 @@ fn select(
         Selection::Trust(decision) => {
             crate::config::save_trust(&args.workspace, decision)?;
             args.trusted = decision;
+            args.terminal_resume_approved = decision && args.resume_requires_existing();
             args.trust_pending = false;
             args.settings = args.settings.reload_latest(&args.workspace, decision)?;
             for warning in args.settings.diagnostics() {
@@ -11135,10 +11284,34 @@ fn queued_transition_cancel(
     Ok(false)
 }
 
+fn resume_session(
+    args: &mut Cli,
+    view: &mut View,
+    worker: Option<&mut Option<Worker>>,
+    path: PathBuf,
+) -> Result<()> {
+    let path = args.canonical_resume_path(path);
+    if !path.is_file() {
+        return Err(Error::Config("session file not found".into()));
+    }
+    if Worker::check_session_transition(
+        worker,
+        args,
+        pi_rs::BeforeSessionTransition::Switch {
+            reason: pi_rs::SessionSwitchReason::Resume,
+            target_session_file: Some(path.clone()),
+        },
+    )? {
+        view.append("Session resume cancelled");
+        return Ok(());
+    }
+    switch_session(args, view, path)
+}
+
 fn switch_session(args: &mut Cli, view: &mut View, path: PathBuf) -> Result<()> {
     let mut next = args.clone();
     next.settings.fork_worker_history();
-    next.session = path;
+    next.session = args.canonical_resume_path(path);
     next.session_transition = Some(pi_rs::SessionStartReason::Resume);
     if view.async_transitions {
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -11179,7 +11352,12 @@ fn apply_session(args: &mut Cli, view: &mut View, mut next: Cli) -> Result<()> {
     Ok(())
 }
 
-async fn prepare_initial_session_async(args: Cli) -> Result<Cli> {
+async fn prepare_initial_session_async(mut args: Cli) -> Result<Cli> {
+    if std::mem::take(&mut args.terminal_resume) {
+        let mut session = args.open_session()?;
+        initialize_open_session(&mut args, &mut session)?;
+        return Ok(args);
+    }
     let (sender, receiver) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
         let mut args = args;
@@ -11228,7 +11406,11 @@ fn prepare_initial_session(args: &mut Cli) -> Result<()> {
 }
 
 fn initialize_session(args: &mut Cli) -> Result<()> {
-    let mut session = Session::open(&args.session)?;
+    let mut session = args.open_session()?;
+    initialize_open_session(args, &mut session)
+}
+
+fn initialize_open_session(args: &mut Cli, session: &mut Session) -> Result<()> {
     if session.host_binding().is_some() {
         return Err(Error::Session(
             "a managed session must be opened by its host".into(),
@@ -11240,14 +11422,16 @@ fn initialize_session(args: &mut Cli) -> Result<()> {
     if let Some(name) = &args.name {
         session.set_name(name)?;
     }
-    args.restore_session_model(&session)?;
+    args.restore_session_model(session)?;
     super::thinking::adjust(args);
-    args.record_automatic_model_selection(&mut session)?;
+    args.record_automatic_model_selection(session)?;
     Ok(())
 }
 pub(super) fn restore_workspace(args: &mut Cli) -> Result<()> {
-    let session = Session::open(&args.session)?;
-    if let Some(cwd) = session.working_directory() {
+    let session = args.open_session()?;
+    if let Some((_, workspace)) = args.bound_resume_paths(&args.session) {
+        args.workspace = workspace.to_owned();
+    } else if let Some(cwd) = session.working_directory() {
         let path = PathBuf::from(cwd);
         if !path.is_dir() {
             return Err(Error::Config(
@@ -11256,16 +11440,7 @@ pub(super) fn restore_workspace(args: &mut Cli) -> Result<()> {
         }
         args.workspace = path;
     }
-    let decision = crate::config::project_trust(
-        &args.workspace,
-        if args.no_trust {
-            Some(false)
-        } else if args.trust || args.project.is_some() {
-            Some(true)
-        } else {
-            None
-        },
-    )?;
+    let decision = args.project_trust()?;
     args.trusted = decision.unwrap_or(false);
     args.trust_pending = decision.is_none();
     args.settings = args.settings.reload_latest(&args.workspace, args.trusted)?;
@@ -12064,14 +12239,23 @@ mod tests {
             "ollama/chat-model",
             "openai/chat-model",
             "openai/other-model",
+            "ollama/company/literal:high",
+            "openai/company/literal:high",
         ]
         .map(str::to_owned);
-        assert_eq!(super::exact_model_query(&args, "chat", &models), None);
-        assert_eq!(super::exact_model_query(&args, "chat-model", &models), None);
         assert_eq!(
-            super::exact_model_query(&args, "OTHER-MODEL", &models).as_deref(),
-            Some("openai/other-model")
+            super::exact_model_query(&args, "chat", &models).unwrap(),
+            None
         );
+        assert!(super::exact_model_query(&args, "chat-model", &models).is_err());
+        assert_eq!(
+            super::exact_model_query(&args, "OTHER-MODEL", &models).unwrap(),
+            Some((
+                super::super::Provider::named("openai").unwrap(),
+                "other-model".into()
+            ))
+        );
+        assert!(super::exact_model_query(&args, "company/literal:high", &models).is_err());
         args.model_scope
             .push(super::super::model_selection::ScopedChoice {
                 provider: super::super::Provider::Ollama,
@@ -12079,8 +12263,8 @@ mod tests {
                 thinking: Some("low".into()),
             });
         assert_eq!(
-            super::exact_model_query(&args, "chat-model", &models).as_deref(),
-            Some("ollama/chat-model")
+            super::exact_model_query(&args, "chat-model", &models).unwrap(),
+            Some((super::super::Provider::Ollama, "chat-model".into()))
         );
     }
 
@@ -14971,6 +15155,91 @@ exit {exit}
     }
 
     #[test]
+    fn shell_progress_warns_without_hiding_output_and_replaces_stale_paths() {
+        use super::*;
+
+        for (tool_name, tracked) in [("bash", true), ("powershell", false)] {
+            let mut view = View::default();
+            let operation_id = uuid::Uuid::new_v4();
+            let operation = operation_id.to_string();
+            view.add_tool(
+                &pi_rs::Invocation {
+                    operation_id,
+                    call: pi_rs::ToolCall {
+                        id: "shell-call".into(),
+                        name: tool_name.into(),
+                        arguments: "{}".into(),
+                    },
+                },
+                tracked.then_some(1),
+            );
+            if tracked {
+                view.track_tool_render(&operation, 2, true);
+            }
+            let update = |details| {
+                json!({
+                    "type":"tool_execution_update",
+                    "toolCallId":"shell-call",
+                    "toolName":tool_name,
+                    "partialResult":{"content":[{"type":"text","text":"working"}],"details":details}
+                })
+            };
+            let text = |view: &View, expanded| {
+                view.lines[0]
+                    .render(&Theme::system(), 120, expanded, true, Default::default())
+                    .into_iter()
+                    .flat_map(|line| line.spans)
+                    .map(|span| span.text)
+                    .collect::<String>()
+            };
+            view.receive(&update(json!({
+                "fullOutputPath":"/tmp/spill",
+                "truncation":{"truncated":true,"truncatedBy":"lines","outputLines":10,"totalLines":14}
+            })));
+            for expanded in [false, true] {
+                let rendered = text(&view, expanded);
+                assert!(rendered.contains("working"), "{rendered}");
+                assert!(
+                    rendered
+                        .contains("[Full output: /tmp/spill. Truncated: showing 10 of 14 lines]"),
+                    "{rendered}"
+                );
+            }
+            view.receive(&update(json!({
+                "fullOutputError":"missing file",
+                "truncation":{"truncated":true,"truncatedBy":"bytes","outputLines":10,"maxBytes":51200}
+            })));
+            let rendered = text(&view, false);
+            assert!(rendered.contains("[Could not save the full output: missing file. Truncated: 10 lines shown (50.0KB limit)]"), "{rendered}");
+            assert!(!rendered.contains("/tmp/spill"), "{rendered}");
+
+            let Entry::Tool { rendered, .. } = &mut view.lines[0] else {
+                unreachable!("the progress update belongs to the shell row");
+            };
+            *rendered = Some(std::sync::Arc::new(pi_rs::RenderedTool {
+                result: Some(pi_rs::RenderedExtensionRows {
+                    lines: vec![vec![pi_rs::UiComponentSpan {
+                        text: "missing file (custom renderer)".into(),
+                        ..Default::default()
+                    }]],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }));
+            assert_eq!(text(&view, false).matches("missing file").count(), 1);
+
+            let Entry::Tool { rendered, .. } = &mut view.lines[0] else {
+                unreachable!("the custom result belongs to the shell row");
+            };
+            *rendered = None;
+            view.finish_tool(&operation, &pi_rs::Outcome::Succeeded("done".into()), None);
+            let finished = text(&view, false);
+            assert!(finished.contains("done"), "{finished}");
+            assert!(!finished.contains("missing file"), "{finished}");
+        }
+    }
+
+    #[test]
     fn mcp_tool_progress_renders_in_pending_row_until_final_result() {
         use super::*;
 
@@ -16430,6 +16699,105 @@ exit {exit}
         assert!(
             matches!(&shown[..], [super::Entry::CustomMessage { custom_type, text, .. }] if custom_type == "fixture" && text == "**live**")
         );
+    }
+
+    #[test]
+    fn program_resume_picker_cannot_recreate_a_removed_journal() {
+        use clap::Parser;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut args = super::Cli::parse_from(["pi"]);
+        args.workspace = directory.path().canonicalize().unwrap();
+        args.session = args.workspace.join("restored.jsonl");
+        args.bind_existing_session();
+        let path = args.session.clone();
+        drop(pi_rs::Session::open(&path).unwrap());
+        std::fs::remove_file(&path).unwrap();
+
+        assert!(super::open_picker_session(&args, &path).is_err());
+        let mut view = super::View::default();
+        let result = super::select(
+            super::Selection::RenameSession(path.clone(), "new label".into()),
+            &mut args,
+            &mut view,
+            &mut super::Theme::system(),
+            &mut None,
+        );
+        assert!(result.is_err());
+        assert!(!path.exists());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn program_resume_picker_carries_bound_identity_through_an_alias() {
+        use clap::Parser;
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let original = root.join("original");
+        let other = root.join("other");
+        fs::create_dir(&original).unwrap();
+        fs::create_dir(&other).unwrap();
+        let mut args = super::Cli::parse_from(["pi", "--offline", "--no-trust", "--no-extensions"]);
+        args.workspace = original.clone();
+        args.session = root.join("restored.jsonl");
+        let journal = args.session.clone();
+        pi_rs::Session::open(&journal)
+            .unwrap()
+            .set_working_directory(&original)
+            .unwrap();
+        let snapshot = super::super::program_resume::snapshot_bound_session(&args);
+        if cfg!(target_os = "linux") && snapshot.is_err() {
+            // Linux containers can place every temporary directory on overlayfs.
+            return;
+        }
+        snapshot.unwrap();
+        args.bind_existing_session();
+
+        let alias = root.join("directory alias");
+        symlink(&root, &alias).unwrap();
+        let aliased_journal = alias.join("restored.jsonl");
+        let file_alias = root.join("journal alias.jsonl");
+        symlink(&journal, &file_alias).unwrap();
+        assert_eq!(args.canonical_resume_path(file_alias.clone()), journal);
+
+        args.workspace = other.clone();
+        args.session = root.join("other.jsonl");
+        let mut view = super::View::default();
+        super::select(
+            super::Selection::Resume(aliased_journal.clone()),
+            &mut args,
+            &mut view,
+            &mut super::Theme::system(),
+            &mut None,
+        )
+        .unwrap();
+        assert_eq!(args.session, journal);
+        assert_eq!(args.workspace, original);
+
+        pi_rs::Session::open_existing(&journal)
+            .unwrap()
+            .set_working_directory(&other)
+            .unwrap();
+        let error = super::open_picker_session(&args, &aliased_journal)
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("differs from the registered workspace")
+        );
+
+        fs::remove_file(&journal).unwrap();
+        assert!(args.open_session().is_err());
+        assert_eq!(args.canonical_resume_path(aliased_journal.clone()), journal);
+        args.session = aliased_journal;
+        assert!(args.open_session().is_err());
+        args.session = file_alias;
+        assert!(args.open_session().is_err());
+        assert!(!journal.exists());
     }
 
     #[test]
