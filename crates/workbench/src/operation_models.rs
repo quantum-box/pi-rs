@@ -1173,31 +1173,48 @@ impl Operations {
             .clone()
     }
 
-    async fn radius_client(&self, cached_only: bool) -> Result<Option<PiMessages>> {
+    async fn cached_radius_catalog(
+        &self,
+        kind: Kind,
+        available_only: bool,
+    ) -> Result<Option<Arc<radius_catalog::Catalog>>> {
         let http = self.current_http();
         let mut args = self.args.clone();
         args.settings = http.settings;
         args.model_keys = Keys::load_async().await?;
-        if cached_only {
-            let gateway = super::radius_auth::Gateway::configured_with_settings(&args.settings)?;
-            let endpoint = args.model_endpoint_for(&Provider::Radius, None);
-            if endpoint != gateway.model_endpoint().as_str() {
-                return Ok(None);
-            }
-            // Cache access needs the account identity. Header commands are
-            // irrelevant, and an unresolved credential command has no identity.
-            let token = match args.model_credential_for(&Provider::Radius, endpoint) {
-                Some(credential) => match credential.literal() {
-                    Some(token) => Some(token.to_owned()),
-                    None => return Ok(None),
-                },
-                None => None,
-            };
-            let client = PiMessages::radius(endpoint, token, gateway)?
-                .with_context_probe(false)
-                .with_radius_catalog_cache(http.radius);
-            return Ok(Some(client));
+        let gateway = super::radius_auth::Gateway::configured_with_settings(&args.settings)?;
+        let endpoint = args.model_endpoint_for(&Provider::Radius, None);
+        if endpoint != gateway.model_endpoint().as_str() {
+            return Ok(None);
         }
+        let origin = gateway.url("/");
+        let public_baseline = || {
+            if kind == Kind::Image && !available_only {
+                radius_catalog::baseline(&origin)
+            } else {
+                None
+            }
+        };
+        // An unresolved credential has no account identity. It must not be
+        // executed or used to select a cached catalogue for a general listing.
+        let token = match args.model_credential_for(&Provider::Radius, endpoint) {
+            Some(credential) => match credential.literal() {
+                Some(token) => Some(token.to_owned()),
+                None => return Ok(public_baseline()),
+            },
+            None => None,
+        };
+        let client = PiMessages::radius(endpoint, token, gateway)?
+            .with_context_probe(false)
+            .with_radius_catalog_cache(http.radius);
+        Ok(client.catalog().await?.or_else(public_baseline))
+    }
+
+    async fn radius_client(&self) -> Result<Option<PiMessages>> {
+        let http = self.current_http();
+        let mut args = self.args.clone();
+        args.settings = http.settings;
+        args.model_keys = Keys::load_async().await?;
         let client = args
             .connect_provider(&Provider::Radius, None)?
             .with_context_probes(!args.offline);
@@ -1214,15 +1231,12 @@ impl Operations {
         available_only: bool,
     ) -> Result<Vec<Entry>> {
         let discover = async {
-            let Ok(Some(radius)) = self
-                .radius_client(self.args.offline || !available_only)
-                .await
-            else {
-                return Vec::new();
-            };
-            let catalog = if kind == Kind::Image {
-                radius.image_catalog().await
+            let catalog = if self.args.offline || !available_only {
+                self.cached_radius_catalog(kind, available_only).await
             } else {
+                let Ok(Some(radius)) = self.radius_client().await else {
+                    return Vec::new();
+                };
                 radius.catalog().await
             };
             let Ok(Some(catalog)) = catalog else {
@@ -1242,7 +1256,7 @@ impl Operations {
         kind: Kind,
         model_id: Option<&str>,
     ) -> Result<Option<(Entry, String, HeaderMap)>> {
-        let Some(radius) = self.radius_client(false).await? else {
+        let Some(radius) = self.radius_client().await? else {
             return Ok(None);
         };
         let Some((catalog, token)) = radius.operation_catalog_with_token().await? else {
@@ -2148,19 +2162,27 @@ mod tests {
         const CHILD: &str = "PI_RS_RADIUS_IMAGE_BASELINE_FIXTURE";
         const KEY: &str = "image-baseline-fixture";
         if let Ok(mode) = std::env::var(CHILD) {
-            let mut args = Cli::parse_from(["pi"]);
+            let mut args = Cli::parse_from(["pi", "--offline"]);
             args.model_profiles =
                 super::super::model_profiles::Profiles::load(&Keys::default()).unwrap();
+            if mode == "command" {
+                let endpoint = args.model_endpoint_for(&Provider::Radius, None);
+                assert!(
+                    args.model_credential_for(&Provider::Radius, endpoint)
+                        .is_some_and(|credential| credential.is_command())
+                );
+            }
             let operations = Operations::new(&args).unwrap();
             let list = json!({"action":"list","type":"image","provider":"radius"});
             let context = || ToolContext {
                 operation_id: uuid::Uuid::nil(),
                 cancellation: Default::default(),
             };
-            let Outcome::Structured { data, .. } = operations.invoke(list, context()).await else {
+            let Outcome::Structured { data, .. } = operations.invoke(list.clone(), context()).await
+            else {
                 panic!("expected image catalogue");
             };
-            if mode == "default" {
+            if matches!(mode.as_str(), "default" | "command") {
                 assert!(
                     data.as_array().unwrap().iter().any(|model| {
                         model["id"] == "gemini-nano-banana-2.1" && model["api"] == "pi-image"
@@ -2170,16 +2192,35 @@ mod tests {
             } else {
                 assert_eq!(data, json!([]));
             }
+            let mut available = list;
+            available["available"] = json!(true);
+            assert!(matches!(
+                operations.invoke(available, context()).await,
+                Outcome::Structured { data, .. } if data == json!([])
+            ));
             return;
         }
 
         for (mode, gateway) in [
             ("default", "https://radius.pi.dev/"),
             ("cached-empty", "https://radius.pi.dev/"),
+            ("command", "https://radius.pi.dev/"),
             ("custom", "https://custom.example/"),
         ] {
             let profile = tempfile::tempdir().unwrap();
-            if mode == "cached-empty" {
+            let marker = profile.path().join("command-ran");
+            if mode == "command" {
+                let command = format!(
+                    "!touch {} && printf %s {KEY}",
+                    shell_words::quote(&marker.to_string_lossy())
+                );
+                std::fs::write(
+                    profile.path().join("models.json"),
+                    json!({"providers": {"radius": {"apiKey": command}}}).to_string(),
+                )
+                .unwrap();
+            }
+            if matches!(mode, "cached-empty" | "command") {
                 std::fs::write(
                     profile.path().join("radius-models.json"),
                     json!({
@@ -2202,6 +2243,10 @@ mod tests {
                 output.status.success(),
                 "{mode}: {}",
                 String::from_utf8_lossy(&output.stdout)
+            );
+            assert!(
+                !marker.exists(),
+                "discovery executed the credential command"
             );
         }
     }

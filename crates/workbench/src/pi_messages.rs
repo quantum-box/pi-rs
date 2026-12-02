@@ -147,13 +147,6 @@ impl PiMessages {
         self.catalog_for(&binding, Some(&token)).await
     }
 
-    pub(super) async fn image_catalog(&self) -> Result<Option<Arc<radius_catalog::Catalog>>> {
-        Ok(self.catalog().await?.or_else(|| {
-            let gateway = self.radius.as_ref()?.gateway.url("/");
-            radius_catalog::baseline(&gateway)
-        }))
-    }
-
     pub(super) async fn operation_catalog_with_token(
         &self,
     ) -> Result<Option<(Arc<radius_catalog::Catalog>, String)>> {
