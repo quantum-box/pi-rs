@@ -57,7 +57,7 @@ pub use lifecycle::{
     notify_filtered_with_ui as notify_extension_lifecycle_filtered_with_ui,
     notify_in_session as notify_extension_lifecycle_in_session, notify_session_start_with_entries,
 };
-pub use live_model::{LiveModelControl, LiveModelSelection};
+pub use live_model::{LiveModelControl, LiveModelSelection, observed_request_thinking};
 pub use mcp_registration::{McpRegistryHost, McpServerDeclaration, RegisteredMcpServer};
 pub use message_hooks::{
     AssistantMessageUpdate, CustomMessageLifecycleEvent, MessageLifecycleEvent, MessageStatus,

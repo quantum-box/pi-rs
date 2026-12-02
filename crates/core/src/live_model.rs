@@ -13,19 +13,130 @@ pub struct LiveModelSelection {
     pub limits: Limits,
 }
 
+type SelectionCompletion = Box<dyn FnOnce(Result<crate::ExtensionStates>) + Send>;
+type PendingSelection = (Arc<LiveModelSelection>, SelectionCompletion);
+
+#[derive(Clone)]
+pub(crate) struct StagedSelection {
+    pub selection: Arc<LiveModelSelection>,
+    pub journaled: bool,
+}
+
+#[derive(Default)]
+struct LiveModelState {
+    selection: Mutex<Option<StagedSelection>>,
+    pending: Mutex<Option<PendingSelection>>,
+    ready: tokio::sync::Notify,
+}
+
 /// Shared with the host while the agent owns the session journal.
 #[derive(Clone, Default)]
-pub struct LiveModelControl(Arc<Mutex<Option<Arc<LiveModelSelection>>>>);
+pub struct LiveModelControl(Arc<LiveModelState>);
 
 impl LiveModelControl {
     /// Replace any selection that has not reached a request boundary yet.
     pub fn select(&self, selection: Arc<LiveModelSelection>) {
-        *self.0.lock().expect("live model control") = Some(selection);
+        self.stage(selection, false);
     }
 
-    pub(crate) fn selection(&self) -> Option<Arc<LiveModelSelection>> {
-        self.0.lock().expect("live model control").clone()
+    fn stage(&self, selection: Arc<LiveModelSelection>, journaled: bool) {
+        *self.0.selection.lock().expect("live model control") = Some(StagedSelection {
+            selection,
+            journaled,
+        });
     }
+
+    pub(crate) fn selection(&self) -> Option<StagedSelection> {
+        self.0.selection.lock().expect("live model control").clone()
+    }
+
+    /// Submit a thinking-only update to the owner of the active session's journal.
+    #[doc(hidden)]
+    pub fn submit_thinking(
+        &self,
+        selection: Arc<LiveModelSelection>,
+        complete: impl FnOnce(Result<crate::ExtensionStates>) + Send + 'static,
+    ) -> Result<()> {
+        let mut pending = self.0.pending.lock().expect("pending live model");
+        if pending.is_some() {
+            return Err(crate::Error::Config(
+                "a model selection is already pending".into(),
+            ));
+        }
+        *pending = Some((selection, Box::new(complete)));
+        self.0.ready.notify_one();
+        Ok(())
+    }
+
+    pub(crate) async fn ready(control: Option<&Self>) -> &Self {
+        match control {
+            Some(control) => {
+                control.0.ready.notified().await;
+                control
+            }
+            None => std::future::pending().await,
+        }
+    }
+
+    /// Commit a submitted change in the agent or as the run settles.
+    #[doc(hidden)]
+    pub fn commit_pending(&self, session: &mut Session, observe: &mut dyn FnMut(Notification<'_>)) {
+        let Some((selection, complete)) = self.take_pending() else {
+            return;
+        };
+        let result = if session.host_binding().is_some() {
+            Err(crate::Error::Session(
+                "managed session model changes require their host".into(),
+            ))
+        } else {
+            let before = session.records().len();
+            let result = session.select_thinking_level(
+                selection.provider.as_deref(),
+                &selection.model,
+                selection.thinking.as_deref().unwrap_or("off"),
+            );
+            for record in &session.records()[before..] {
+                observe(Notification::Committed(record));
+            }
+            result
+        };
+        complete(result.map(|()| {
+            self.stage(selection, true);
+            session.extension_states()
+        }));
+    }
+
+    #[doc(hidden)]
+    pub fn reject_pending(&self, error: crate::Error) {
+        if let Some((_, complete)) = self.take_pending() {
+            complete(Err(error));
+        }
+    }
+
+    fn take_pending(&self) -> Option<PendingSelection> {
+        self.0.pending.lock().expect("pending live model").take()
+    }
+}
+
+thread_local! {
+    static REQUEST_THINKING: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The live selection captured by the request currently being observed.
+#[doc(hidden)]
+pub fn observed_request_thinking() -> Option<String> {
+    REQUEST_THINKING.with(|level| level.borrow().clone())
+}
+
+pub(crate) fn with_request_thinking(level: Option<String>, observe: impl FnOnce()) {
+    struct Restore(Option<String>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            REQUEST_THINKING.with(|level| level.replace(self.0.take()));
+        }
+    }
+    let _restore = Restore(REQUEST_THINKING.with(|current| current.replace(level)));
+    observe();
 }
 
 impl Session {

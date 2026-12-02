@@ -132,6 +132,9 @@ impl Stream {
     pub fn observe(&mut self, event: &Value, args: &Cli) -> Vec<Value> {
         let mut events = Vec::new();
         match event["type"].as_str() {
+            Some("internal_request_thinking") => {
+                self.set_request_thinking(event["level"].as_str().map(str::to_owned));
+            }
             Some("internal_tool_result_metadata") => {
                 if let Some(id) = event["operationId"].as_str().and_then(|id| id.parse().ok()) {
                     self.result_metadata.insert(
@@ -384,9 +387,6 @@ impl Stream {
                 content, images, ..
             } => {
                 self.user(user_content(&content, &images), events);
-            }
-            Event::ModelSelected { thinking, .. } if self.rpc_agent_active => {
-                self.set_request_thinking(Some(thinking.unwrap_or_else(|| "off".into())));
             }
             Event::ModelRequested { .. } if self.summary => {}
             Event::ModelRequested {

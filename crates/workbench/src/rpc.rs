@@ -184,7 +184,7 @@ pub(super) fn run(
                 mode_worker_pid = Some(active.child.id());
             }
             for mut event in active.drain_events() {
-                if live_thinking_event(&mut pending_thinking, active, &mut args, &event)?
+                if live_thinking_event(&mut pending_thinking, &mut args, &event)?
                     || mode_event(&mut pending_modes, active, &mut event)
                 {
                     continue;
@@ -221,7 +221,7 @@ pub(super) fn run(
                     let _ = reader.join();
                 }
                 for mut event in finished.drain_events() {
-                    if live_thinking_event(&mut pending_thinking, &mut finished, &mut args, &event)?
+                    if live_thinking_event(&mut pending_thinking, &mut args, &event)?
                         || mode_event(&mut pending_modes, &mut finished, &mut event)
                     {
                         continue;
@@ -831,20 +831,9 @@ fn begin_live_thinking(
 
 fn live_thinking_event(
     pending: &mut Option<PendingThinking>,
-    worker: &mut Worker,
     args: &mut Cli,
     event: &Value,
 ) -> Result<bool> {
-    if event["type"] == "selection_notified" {
-        return Ok(true);
-    }
-    if event["type"] == "live_model_reverted" {
-        args.thinking = event["thinking"].as_str().map(str::to_owned);
-        emit(
-            json!({"type":"thinking_level_changed","level":args.thinking.as_deref().unwrap_or("off")}),
-        )?;
-        return Ok(false);
-    }
     if event["type"] != "response" || event["command"] != "select_live_model" {
         return Ok(false);
     }
@@ -861,16 +850,8 @@ fn live_thinking_event(
     }
     let selection = pending.take().expect("pending thinking");
     if event["success"] == true {
-        super::thinking::select(args, &selection.level);
-        emit(json!({"type":"thinking_level_changed","level":selection.level}))?;
-        for event in std::mem::take(&mut args.selection_events) {
-            let id = uuid::Uuid::new_v4();
-            if let Err(error) = worker.send(json!({
-                "type":"selection_changed", "id":id, "session":args.session, "event":event,
-            })) {
-                eprintln!("Extension selection notification: {error}");
-            }
-        }
+        args.thinking = Some(selection.level);
+        emit(json!({"type":"thinking_level_changed","level":args.thinking}))?;
         response(&selection.request, Ok(None))?;
     } else {
         let mut event = event.clone();
@@ -2876,6 +2857,7 @@ fn forward_event(
                         | "summary_request_start"
                         | "auto_retry_start"
                         | "auto_retry_end"
+                        | "internal_request_thinking"
                         | "internal_tool_result_metadata"
                         | "internal_tool_attempt"
                 )

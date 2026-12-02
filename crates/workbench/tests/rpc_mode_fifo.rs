@@ -970,7 +970,7 @@ fn rpc_sets_thinking_during_stream_and_uses_it_on_the_next_request() {
     let (release, wait) = mpsc::channel::<()>();
     let (wire, requests) = mpsc::channel();
     let server = std::thread::spawn(move || {
-        for turn in 0..3 {
+        for turn in 0..5 {
             let (mut socket, _) = listener.accept().unwrap();
             socket
                 .set_read_timeout(Some(Duration::from_secs(10)))
@@ -1007,26 +1007,56 @@ fn rpc_sets_thinking_during_stream_and_uses_it_on_the_next_request() {
         }
     });
     let session = dir.path().join("session.jsonl");
-    let mut rpc = Rpc::start_inner(
-        dir.path(),
-        false,
-        &[
-            "--offline",
-            "--no-skills",
-            "--endpoint",
-            &endpoint,
-            "--provider",
-            "fixture",
-            "--model",
-            "fixture-thinking",
-            "--api-key",
-            "loopback-fixture",
-            "--thinking",
-            "low",
-            "--session",
-            session.to_str().unwrap(),
-        ],
-    );
+    let args = [
+        "--offline",
+        "--no-skills",
+        "--endpoint",
+        &endpoint,
+        "--provider",
+        "fixture",
+        "--model",
+        "fixture-thinking",
+        "--api-key",
+        "loopback-fixture",
+        "--thinking",
+        "low",
+        "--session",
+        session.to_str().unwrap(),
+    ];
+    #[cfg(unix)]
+    let extension = dir.path().join("selection.py");
+    #[cfg(unix)]
+    let args = {
+        use std::os::unix::fs::PermissionsExt;
+        let mut args = args.to_vec();
+        std::fs::write(
+            &extension,
+            r#"#!/usr/bin/env python3
+import json, os, pathlib, sys, time
+request = json.load(sys.stdin)
+result = None
+if request["type"] == "describe":
+    result = {"id":"selection","dependencies":[],"commands":[],"tools":[],
+              "lifecycle_hook":True,"model_selection_hook":True}
+elif request["type"] in ("context", "before_request"):
+    result = request["request"]
+elif request["type"] == "lifecycle" and request["event"]["type"] == "thinking_level_select":
+    event = request["event"]
+    root = pathlib.Path(os.environ["PI_RS_HOME"])
+    with (root / "selections.jsonl").open("a") as log:
+        log.write(json.dumps(event) + "\n")
+    if event["level"] == "high":
+        while not (root / "release-hook").exists():
+            time.sleep(0.02)
+print(json.dumps({"version":1,"response":{"Ok":result}}))
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
+        args.extend(["--extension", extension.to_str().unwrap()]);
+        args
+    };
+    let mut rpc = Rpc::start_inner(dir.path(), false, &args);
     let response = |rpc: &Rpc, id: &Value| loop {
         let event = rpc.next();
         if event["type"] == "response" && event.get("id") == Some(id) {
@@ -1066,16 +1096,70 @@ fn rpc_sets_thinking_during_stream_and_uses_it_on_the_next_request() {
     );
     assert_eq!(response(&rpc, &json!("busy-model"))["success"], false);
     rpc.send(json!({"type":"set_thinking_level","id":id,"level":"max"}));
-    let change = rpc.next();
-    assert_eq!(
-        change,
-        json!({"type":"thinking_level_changed","level":"high"})
-    );
-    let selected = response(&rpc, &id);
-    assert_eq!(
-        selected,
-        json!({"type":"response","command":"set_thinking_level","id":id,"success":true})
-    );
+    let assert_selection = |rpc: &Rpc, id: Value, level: &str| {
+        let mut entries = 0;
+        let mut changes = 0;
+        loop {
+            let event = rpc.next();
+            assert_ne!(event["type"], "agent_settled", "{event}");
+            if event["type"] == "entry_appended"
+                && event["entry"]["type"] == "thinking_level_change"
+            {
+                assert_eq!(event["entry"]["thinkingLevel"], level, "{event}");
+                entries += 1;
+            }
+            if event["type"] == "thinking_level_changed" {
+                assert_eq!(event["level"], level);
+                changes += 1;
+            }
+            if event["type"] == "response" && event["id"] == id {
+                assert_eq!(
+                    event,
+                    json!({"type":"response","command":"set_thinking_level","id":id,"success":true})
+                );
+                assert_eq!((entries, changes), (1, 1));
+                break;
+            }
+        }
+    };
+    assert_selection(&rpc, id.clone(), "high");
+    #[cfg(unix)]
+    {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let hook_log = dir.path().join("selections.jsonl");
+        loop {
+            let events = std::fs::read_to_string(&hook_log).unwrap_or_default();
+            if let Some(event) = events.lines().next() {
+                let event: Value = serde_json::from_str(event).unwrap();
+                assert_eq!(
+                    event,
+                    json!({"type":"thinking_level_select","previousLevel":"low","level":"high"})
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "hook did not start while the stream was gated"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    rpc.send(json!({"type":"set_thinking_level","id":"lower","level":"low"}));
+    assert_selection(&rpc, json!("lower"), "low");
+    rpc.send(json!({"type":"set_thinking_level","id":"raise","level":"high"}));
+    assert_selection(&rpc, json!("raise"), "high");
+    let snapshot = pi_rs::Session::snapshot(&session).unwrap();
+    let levels = snapshot
+        .records()
+        .iter()
+        .filter_map(|record| match &record.event {
+            pi_rs::Event::ModelSelected { thinking, .. } => thinking.as_deref(),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(levels.ends_with(&["high", "low", "high"]), "{levels:?}");
+    #[cfg(unix)]
+    std::fs::write(dir.path().join("release-hook"), "").unwrap();
     rpc.send(json!({"type":"set_thinking_level","id":"duplicate","level":"high"}));
     assert_eq!(
         rpc.next(),
@@ -1113,27 +1197,50 @@ fn rpc_sets_thinking_during_stream_and_uses_it_on_the_next_request() {
             break;
         }
     }
-    // Race the selection against the natural end of the stream.
-    rpc.send(json!({"type":"set_thinking_level","id":"at-end","level":"low"}));
+    rpc.send(json!({"type":"follow_up","id":"queued","message":"queued follow-up"}));
+    assert_eq!(response(&rpc, &json!("queued"))["success"], true);
+    rpc.send(json!({"type":"set_thinking_level","id":"next-follow-up","level":"low"}));
+    assert_selection(&rpc, json!("next-follow-up"), "low");
     release.send(()).unwrap();
-    let mut settled = false;
-    let mut acknowledged = false;
-    while !(settled && acknowledged) {
+    let follow_up = requests.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(follow_up["reasoning_effort"], "low");
+    loop {
         let event = rpc.next();
-        if event["type"] == "agent_settled" {
-            assert_eq!(event["aborted"], false);
-            settled = true;
+        assert_ne!(event["type"], "agent_settled", "{event}");
+        if event["type"] == "message_end" && event["message"]["role"] == "assistant" {
+            assert_eq!(event["message"]["thinkingLevel"], "high", "{event}");
         }
-        if event["type"] == "response" && event["id"] == "at-end" {
-            assert_eq!(event["success"], true, "{event}");
-            acknowledged = true;
+        if event["type"] == "message_start"
+            && event["message"]["role"] == "assistant"
+            && event["message"]["thinkingLevel"] == "low"
+        {
+            break;
         }
     }
+    // Cancel while the follow-up stream is open and a change is pending.
+    rpc.send(json!({"type":"set_thinking_level","id":"at-end","level":"high"}));
+    rpc.send(json!({"type":"abort","id":"abort-follow-up"}));
+    let mut changed = false;
+    loop {
+        let event = rpc.next();
+        if event["type"] == "response" && event["id"] == "at-end" {
+            assert_eq!(event["success"], true, "{event}");
+            changed = true;
+        }
+        if event["type"] == "response" && event["id"] == "abort-follow-up" {
+            assert_eq!(event["success"], true, "{event}");
+            break;
+        }
+    }
+    if !changed {
+        assert_eq!(response(&rpc, &json!("at-end"))["success"], true);
+    }
+    release.send(()).unwrap();
     assert_eq!(
         pi_rs::Session::snapshot(&session)
             .unwrap()
             .model_selection(),
-        Some(("fixture-thinking".into(), Some("low".into()))),
+        Some(("fixture-thinking".into(), Some("high".into()))),
     );
 
     rpc.send(
@@ -1144,6 +1251,30 @@ fn rpc_sets_thinking_during_stream_and_uses_it_on_the_next_request() {
     let plain = response(&rpc, &json!("plain"));
     assert_eq!(plain["data"]["model"]["id"], "fixture-plain");
     assert_eq!(plain["data"]["thinkingLevel"], "off");
+    rpc.send(json!({"type":"prompt","id":"plain-run","message":"plain model"}));
+    loop {
+        let event = rpc.next();
+        assert_ne!(event["type"], "agent_settled", "{event}");
+        if event["type"] == "text_delta" || event["assistantMessageEvent"]["type"] == "text_delta" {
+            break;
+        }
+    }
+    let plain_wire = requests.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(plain_wire["model"], "fixture-plain");
+    assert!(plain_wire.get("reasoning_effort").is_none());
+    let record_count = pi_rs::Session::snapshot(&session).unwrap().records().len();
+    rpc.send(json!({"type":"set_thinking_level","id":"unsupported","level":"max"}));
+    assert_eq!(
+        rpc.next(),
+        json!({"type":"response","command":"set_thinking_level","id":"unsupported","success":true})
+    );
+    assert_eq!(
+        pi_rs::Session::snapshot(&session).unwrap().records().len(),
+        record_count
+    );
+    rpc.send(json!({"type":"abort","id":"abort-plain"}));
+    assert_eq!(response(&rpc, &json!("abort-plain"))["success"], true);
+    release.send(()).unwrap();
     rpc.send(json!({"type":"set_model","id":"think-model","provider":"fixture","modelId":"fixture-thinking"}));
     assert_eq!(response(&rpc, &json!("think-model"))["success"], true);
     rpc.send(json!({"type":"prompt","id":"third","message":"shutdown race"}));
@@ -1158,7 +1289,7 @@ fn rpc_sets_thinking_during_stream_and_uses_it_on_the_next_request() {
         requests.recv_timeout(Duration::from_secs(10)).unwrap()["model"],
         "fixture-thinking"
     );
-    rpc.send(json!({"type":"set_thinking_level","id":"before-stop","level":"high"}));
+    rpc.send(json!({"type":"set_thinking_level","id":"before-stop","level":"low"}));
     rpc.send(json!({"type":"shutdown","id":"stop"}));
     assert_eq!(response(&rpc, &json!("before-stop"))["success"], true);
     assert_eq!(response(&rpc, &json!("stop"))["success"], true);
@@ -1169,6 +1300,6 @@ fn rpc_sets_thinking_during_stream_and_uses_it_on_the_next_request() {
         pi_rs::Session::snapshot(&session)
             .unwrap()
             .model_selection(),
-        Some(("fixture-thinking".into(), Some("high".into()))),
+        Some(("fixture-thinking".into(), Some("low".into()))),
     );
 }

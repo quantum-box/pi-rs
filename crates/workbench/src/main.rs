@@ -3728,6 +3728,11 @@ fn observe_with_stream(event: Notification<'_>, trace: bool, json_stream: bool) 
             output(json!({"type":"queue_update","steering":steering,"followUp":follow_up}))
         }
         Notification::Committed(record) if trace => {
+            if matches!(record.event, pi_rs::Event::ModelRequested { .. })
+                && let Some(level) = pi_rs::observed_request_thinking()
+            {
+                output(json!({"type":"internal_request_thinking","level":level}));
+            }
             output(json!({"type": "record", "record": record}))
         }
         Notification::Committed(record) => output(metadata(record)),

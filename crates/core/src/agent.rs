@@ -2109,6 +2109,9 @@ impl Agent<'_> {
             if cancel.is_cancelled() {
                 return Err(Error::Cancelled);
             }
+            if let Some(control) = session.live_model.clone() {
+                control.commit_pending(session, observer);
+            }
             // Use one adapter and its limits for the entire request and tool
             // dispatch. A selection received during streaming is used only
             // once this turn reaches a new request boundary.
@@ -2118,13 +2121,15 @@ impl Agent<'_> {
                 .and_then(crate::LiveModelControl::selection)
                 && selected
                     .as_ref()
-                    .is_none_or(|current| !Arc::ptr_eq(current, &next))
+                    .is_none_or(|current| !Arc::ptr_eq(current, &next.selection))
                 && pending.is_none()
                 && overflow_recovery_state(session, run_id)
                     .is_none_or(|recovery| recovery.compacted)
             {
-                session.apply_live_model_selection(&next, observer)?;
-                selected = Some(next);
+                if !next.journaled {
+                    session.apply_live_model_selection(&next.selection, observer)?;
+                }
+                selected = Some(next.selection);
             }
             let (model, model_name, limits) = selected.as_ref().map_or_else(
                 || (self.model, self.model_name, self.limits.clone()),
@@ -2424,12 +2429,16 @@ impl Agent<'_> {
                         }));
                         let sleep = platform_time::sleep(Duration::from_millis(delay_ms));
                         tokio::pin!(sleep);
+                        let live_model = session.live_model.clone();
                         let waited = loop {
                             tokio::select! {
                                 biased;
                                 _ = cancel.cancelled() => break Err(Error::Cancelled),
                                 _ = retry_wait.cancel.cancelled() => break Err(Error::Cancelled),
                                 _ = &mut sleep => break Ok(()),
+                                control = crate::LiveModelControl::ready(live_model.as_ref()) => {
+                                    control.commit_pending(session, observer);
+                                }
                                 Some(input) = followups.recv() => {
                                     if let Err(error) = queue_input(session, input.into(), observer) { break Err(error); }
                                 }
@@ -2496,12 +2505,16 @@ impl Agent<'_> {
                         }));
                         let sleep = platform_time::sleep(Duration::from_millis(delay_ms));
                         tokio::pin!(sleep);
+                        let live_model = session.live_model.clone();
                         let waited = loop {
                             tokio::select! {
                                 biased;
                                 _ = cancel.cancelled() => break Err(Error::Cancelled),
                                 _ = retry_wait.cancel.cancelled() => break Err(Error::Cancelled),
                                 _ = &mut sleep => break Ok(()),
+                                control = crate::LiveModelControl::ready(live_model.as_ref()) => {
+                                    control.commit_pending(session, observer);
+                                }
                                 Some(input) = followups.recv() => {
                                     if let Err(error) = queue_input(session, input.into(), observer) { break Err(error); }
                                 }
@@ -2625,6 +2638,9 @@ impl Agent<'_> {
                     .iter()
                     .map(|spec| spec.name.clone())
                     .collect();
+                attempt.thinking_level = selected
+                    .as_ref()
+                    .map(|selection| selection.thinking.as_deref().unwrap_or("off").to_owned());
                 let allowance = attempt.request.max_output_tokens;
                 if lifecycle && retry_attempt == 0 {
                     active
@@ -2688,12 +2704,16 @@ impl Agent<'_> {
                     }));
                     let sleep = platform_time::sleep(Duration::from_millis(delay_ms));
                     tokio::pin!(sleep);
+                    let live_model = session.live_model.clone();
                     let waited = loop {
                         tokio::select! {
                             biased;
                             _ = cancel.cancelled() => break Err(Error::Cancelled),
                             _ = retry_wait.cancel.cancelled() => break Err(Error::Cancelled),
                             _ = &mut sleep => break Ok(()),
+                            control = crate::LiveModelControl::ready(live_model.as_ref()) => {
+                                control.commit_pending(session, observer);
+                            }
                             Some(input) = followups.recv() => {
                                 if let Err(error) = queue_input(session, input.into(), observer) { break Err(error); }
                             }
@@ -3793,11 +3813,15 @@ impl Agent<'_> {
                     .prepare_tool_dispatch(&request, &declarations, &dispatch_context),
             );
             tokio::pin!(preparing);
+            let live_model = session.live_model.clone();
             let prepared = loop {
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Err(Error::Cancelled),
                     result = &mut preparing => break result.map_err(|_| Error::RetryableModel("tool dispatch preparation timed out".into()))??,
+                    control = crate::LiveModelControl::ready(live_model.as_ref()) => {
+                        control.commit_pending(session, observer);
+                    }
                     Some(input) = receive_input(&mut inputs) => queue_input(session, input.into(), observer)?,
                 }
             };
@@ -3824,6 +3848,7 @@ impl Agent<'_> {
             transformed,
             known_loadout: !transformed,
             configuration,
+            thinking_level: None,
         })
     }
 
@@ -3845,6 +3870,7 @@ impl Agent<'_> {
             transformed,
             known_loadout,
             configuration,
+            thinking_level,
         } = attempt;
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
@@ -3878,23 +3904,25 @@ impl Agent<'_> {
             context_configuration_sha256: configuration,
             tool_decision: None,
         };
-        if let Some(prepared) = &prepared {
+        let record = if let Some(prepared) = &prepared {
             let decision = prepared
                 .decision_snapshot()
                 .clone()
                 .with_registered_tools(self.registry)
                 .map_err(|error| Error::Session(error.to_string()))?;
-            let record = session.append_tool_decision_request(
+            session.append_tool_decision_request(
                 requested,
                 &decision,
                 &request,
                 prepared.dispatch_request(),
                 &declarations,
-            )?;
-            observer(Notification::Committed(record));
+            )?
         } else {
-            commit(session, requested, observer)?;
-        }
+            session.append(requested)?
+        };
+        crate::live_model::with_request_thinking(thinking_level, || {
+            observer(Notification::Committed(record));
+        });
         observer(Notification::Request(&portable_request(&request)));
         const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
         const MAX_ENRICHED_ITEMS: usize = 256;
@@ -3933,6 +3961,7 @@ impl Agent<'_> {
             })
             .flatten();
         let mut input_failed = false;
+        let live_model = session.live_model.clone();
         let collect = async {
             macro_rules! notify_content {
                 ($event:expr) => {
@@ -3974,6 +4003,9 @@ impl Agent<'_> {
             let mut stream = loop {
                 tokio::select! {
                     opened = &mut opening => break opened?,
+                    control = crate::LiveModelControl::ready(live_model.as_ref()) => {
+                        control.commit_pending(session, observer);
+                    }
                     Some(input) = receive_input(&mut inputs) => {
                         queue_input(session, input.into(), observer).inspect_err(|_| input_failed = true)?;
                     }
@@ -3982,6 +4014,10 @@ impl Agent<'_> {
             loop {
                 let event = tokio::select! {
                     event = crate::provider_hooks::ProviderHooks::scope(provider_hooks.clone(), stream.next()) => event,
+                    control = crate::LiveModelControl::ready(live_model.as_ref()) => {
+                        control.commit_pending(session, observer);
+                        continue;
+                    }
                     Some(input) = receive_input(&mut inputs) => {
                         queue_input(session, input.into(), observer).inspect_err(|_| input_failed = true)?;
                         continue;
@@ -7985,6 +8021,7 @@ struct PreparedAttempt<'a> {
     transformed: bool,
     known_loadout: bool,
     configuration: Option<String>,
+    thinking_level: Option<String>,
 }
 
 impl PreparedAttempt<'_> {

@@ -2847,14 +2847,13 @@ Forking returns the selected user text and starts its copy before that message.
 Source journals remain intact. `get_entries` accepts a native record ID in
 `since`; entries and tree nodes retain the native journal schema.
 
-During an RPC prompt, `set_thinking_level` acknowledges the effective
-selection and updates RPC state while the stream is active. An in-flight model
-request keeps its original options. The next model request uses the selection,
-including a follow-up within the same run. The worker commits the selection at
-a request boundary or when the run settles, including after an abort. Upstream
-appends the session entry at selection time. RPC selection leaves the global
-default alone and retains native validation for invalid input and model-specific
-clamping.
+During an RPC prompt, `set_thinking_level` records each effective change in
+the session journal before the success response. It starts the extension hook
+asynchronously, without waiting for the hook to finish. An in-flight model
+request and its response metadata keep the original level. The next model
+request, including a follow-up within the same run, uses the new selection.
+RPC selection leaves the global default alone and retains native validation
+for invalid input and model-specific clamping.
 
 The reported thinking levels are the native selectable levels. Provider-specific
 capability filtering and full upstream RPC message/event schemas remain open.
