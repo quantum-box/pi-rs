@@ -145,12 +145,12 @@
     const checkImagesOptions = options => {
         if (options == null) return undefined;
         const fail = problem => {
-            throw new Error(`models.generateImages() ${problem}. Expected options: { aspectRatio?, size? }.`);
+            throw new Error(`models.generateImages() ${problem}. Expected options: { aspectRatio?, size?, sessionId?, metadata? }.`);
         };
         if (!record(options))
             fail(`expects an options object as its third argument, got ${describeModelArg(options)}`);
         const keys = Object.keys(options);
-        const unknown = keys.find(key => key !== "aspectRatio" && key !== "size");
+        const unknown = keys.find(key => !["aspectRatio", "size", "sessionId", "metadata"].includes(key));
         if (unknown !== undefined) fail(`does not accept options.${unknown}`);
         if (!keys.length) return undefined;
         const checked = {};
@@ -160,6 +160,16 @@
             if (typeof value !== "string" || !value.trim())
                 fail(`options.${key} must be a non-empty string, got ${describeModelArg(value)}`);
             checked[key] = value.trim();
+        }
+        if (Object.hasOwn(options, "sessionId")) {
+            if (typeof options.sessionId !== "string")
+                fail(`options.sessionId must be a string, got ${describeModelArg(options.sessionId)}`);
+            checked.sessionId = options.sessionId;
+        }
+        if (Object.hasOwn(options, "metadata")) {
+            if (!record(options.metadata))
+                fail(`options.metadata must be an object, got ${describeModelArg(options.metadata)}`);
+            checked.metadata = options.metadata;
         }
         return checked;
     };

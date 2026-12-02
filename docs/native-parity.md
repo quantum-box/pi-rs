@@ -6491,6 +6491,30 @@ spills the generated text to a file. No live OpenRouter account was used.
 [Pinned OpenRouter image request](https://github.com/earendil-works/pi/blob/8d9408574325a12e2e34898bb8fa22784120e479/packages/ai/src/api/openrouter-images.ts#L68-L85)
 [Pinned Codemode image calls](https://github.com/earendil-works/pi/blob/8d9408574325a12e2e34898bb8fa22784120e479/packages/coding-agent/src/extensions/codemode/execute.ts#L792-L810)
 
+### Radius image generation
+
+Codemode lists Radius image models from the authenticated gateway catalogue
+and ignores unknown input and output modalities. Before the first catalogue
+is available, the default Radius gateway uses the bundled image models.
+A fetched or cached catalogue replaces that fallback, including when it has
+no images. Custom gateways use their own catalogues. The local cache is bound
+to the gateway and account and supports offline listing. The bundled image
+snapshot comes from the default gateway's public `/v1/config`. Offline
+availability listing requires a known account identity. General listing can
+show the public fallback when a configured credential command is unresolved,
+without running the command or reading that account's catalogue cache.
+
+Generation sends a single `POST <baseUrl>/image` with the declared model,
+ordered input blocks, and supplied image options. Native Codemode also accepts
+a string `sessionId` and an object `metadata` in the third argument and passes
+them to Pi Image. The authenticated route uses the same origin check as Radius
+chat and decision discovery, and the request is never retried or redirected.
+Responses preserve ordered text and image blocks, the response ID, and usage,
+including a provider-reported cost without token counts. Native Codemode
+validates image MIME types and base64 and rejects malformed output without
+publishing a partial image result.
+[Pinned Pi Image protocol](https://github.com/earendil-works/pi/blob/2126569de40d5595dd3f41f7af126001f04c1de0/packages/ai/src/api/pi-image.ts)
+
 ### Chat model connection and compatibility
 
 Codemode's chat-model catalogue includes declared input modalities, reasoning
