@@ -917,6 +917,7 @@ impl Runtime {
         args: &Cli,
         session: &mut Session,
         event: pi_rs::LifecycleEvent,
+        json_session: bool,
     ) -> Result<()> {
         if self.registry.has_session_lifecycle_hooks() && session.host_binding().is_none() {
             pi_rs::notify_extension_lifecycle_in_session(
@@ -924,7 +925,18 @@ impl Runtime {
                 session,
                 event,
                 args.tool_timeout(),
-                &mut |notification| super::observe(notification, args.trace),
+                &mut |notification| {
+                    if !json_session {
+                        super::observe(notification, args.trace);
+                    } else if let pi_rs::Notification::ExtensionLifecycleError {
+                        extension,
+                        message,
+                        ..
+                    } = notification
+                    {
+                        eprintln!("Extension error ({extension}): {message}");
+                    }
+                },
             )
             .await?;
         }

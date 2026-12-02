@@ -3159,6 +3159,7 @@ async fn execute(
                 reason: pi_rs::SessionStartReason::Startup,
                 previous_session_file: None,
             },
+            json_session,
         )
         .await;
     if json_session {
@@ -3448,6 +3449,7 @@ async fn execute(
                 reason: pi_rs::SessionShutdownReason::Quit,
                 target_session_file: None,
             },
+            json_session,
         ),
         runtime.close(),
     )

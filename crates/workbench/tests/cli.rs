@@ -10280,11 +10280,22 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
 #[cfg(unix)]
 #[test]
 fn json_session_start_emits_committed_custom_entry_before_first_turn() {
+    json_session_start_entry_case(false);
+}
+
+#[cfg(unix)]
+#[test]
+fn json_session_start_reports_extension_failure_only_on_stderr() {
+    json_session_start_entry_case(true);
+}
+
+#[cfg(unix)]
+fn json_session_start_entry_case(fail_startup: bool) {
     use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let extension = root.path().join("lifecycle.py");
     std::fs::write(&extension, r##"#!/usr/bin/env python3
-import json, sys
+import json, os, sys
 if '--pi-rs-extension-v1' in sys.argv:
     request=json.load(sys.stdin)
     if request['type']=='describe': result={'id':'lifecycle','dependencies':[],'commands':[],'tools':[],'lifecycle_hook':True,'session_lifecycle_hook':True,'lifecycle_host_calls':True}
@@ -10301,7 +10312,8 @@ else:
         assert len(previous)==(0 if event=='session_start' else 1)
         print(json.dumps({'type':'append_entry','entry':{'customType':'lifecycle','data':{'event':event}}}),flush=True)
         assert json.loads(sys.stdin.readline())=={'Ok':None}
-    print(json.dumps({'type':'complete','response':{'Ok':None}}),flush=True)
+    response={'Err':'startup fixture failure'} if event=='session_start' and os.environ.get('FAIL_STARTUP')=='1' else {'Ok':None}
+    print(json.dumps({'type':'complete','response':response}),flush=True)
 "##).unwrap();
     std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
     let session_path = root.path().join("session.jsonl");
@@ -10376,6 +10388,7 @@ else:
     let output = Command::new(env!("CARGO_BIN_EXE_pi"))
         .current_dir(root.path())
         .env("PI_RS_HOME", root.path().join("home"))
+        .env("FAIL_STARTUP", if fail_startup { "1" } else { "0" })
         .arg("--session")
         .arg(&session_path)
         .args([
@@ -10401,17 +10414,19 @@ else:
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(events[0]["type"], "session");
-    let startup_events: Vec<_> = events
-        .iter()
-        .filter_map(|event| event["type"].as_str())
-        .filter(|kind| matches!(*kind, "session" | "entry_appended" | "agent_start"))
-        .collect();
+    let stderr = String::from_utf8(output.stderr).unwrap();
     assert_eq!(
-        startup_events,
-        ["session", "entry_appended", "agent_start"],
-        "{events:?}"
+        stderr.contains("startup fixture failure"),
+        fail_startup,
+        "{stderr}"
     );
+    assert_eq!(events[0]["type"], "session");
+    assert_eq!(events[1]["type"], "entry_appended");
+    assert_eq!(events[2]["type"], "agent_start", "{events:?}");
+    for event in &events {
+        assert_ne!(event["event"], "custom_entry", "{events:?}");
+        assert_ne!(event["type"], "extension_error", "{events:?}");
+    }
     let appended: Vec<_> = events
         .iter()
         .filter(|event| event["type"] == "entry_appended")
