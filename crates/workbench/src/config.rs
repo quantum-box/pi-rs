@@ -4,6 +4,9 @@ use serde_json::{Map, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
+mod settings_path;
+
 pub(super) const DEFAULT_CODE_BLOCK_INDENT: &str = "  ";
 
 pub fn agent_dir() -> PathBuf {
@@ -126,7 +129,9 @@ impl Settings {
             trusted,
             &agent_dir().join("settings.json"),
             None,
-            directory.as_deref(),
+            identity
+                .zip(directory.as_deref())
+                .map(|(identity, directory)| (identity.path(), directory)),
         )
     }
     pub(super) fn reload_latest(
@@ -162,7 +167,9 @@ impl Settings {
             trusted,
             &user_path,
             Some(fallback),
-            directory.as_deref(),
+            identity
+                .zip(directory.as_deref())
+                .map(|(identity, directory)| (identity.path(), directory)),
         )?;
         settings.worker_history = self.worker_history.clone();
         settings.live_auto_retry = self.live_auto_retry;
@@ -334,7 +341,7 @@ impl Settings {
         trusted: bool,
         user_path: &Path,
         previous: Option<&Self>,
-        directory: Option<&std::fs::File>,
+        directory: Option<(&Path, &std::fs::File)>,
     ) -> Result<Self> {
         let mut diagnostics = Vec::new();
         let old_layer = |base: &Path| {
@@ -357,10 +364,15 @@ impl Settings {
         if trusted {
             let project_path = workspace.join(".pi/settings.json");
             let previous_project = old_layer(&workspace.join(".pi"));
-            let mut project = if let Some(directory) = directory {
+            let mut project = if let Some((anchor_path, directory)) = directory {
                 read_settings_layer_result(
                     &project_path,
-                    parse_json_object(&project_path, read_project_settings(directory), true, true),
+                    parse_json_object(
+                        &project_path,
+                        read_project_settings(anchor_path, directory),
+                        true,
+                        true,
+                    ),
                     previous_project,
                     &mut diagnostics,
                 )
@@ -810,31 +822,14 @@ fn read_settings_layer(
     )
 }
 
-// Start resolution at the verified directory, even if its public path moves.
-fn read_project_settings(directory: &std::fs::File) -> std::io::Result<Vec<u8>> {
+fn read_project_settings(workspace: &Path, directory: &std::fs::File) -> std::io::Result<Vec<u8>> {
     #[cfg(unix)]
     {
-        use std::io::Read;
-        use std::os::fd::{AsRawFd, FromRawFd};
-
-        let fd = unsafe {
-            libc::openat(
-                directory.as_raw_fd(),
-                c".pi/settings.json".as_ptr(),
-                libc::O_RDONLY | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
-        Ok(bytes)
+        settings_path::read(workspace, directory)
     }
     #[cfg(not(unix))]
     {
-        let _ = directory;
+        let _ = (workspace, directory);
         Err(std::io::ErrorKind::Unsupported.into())
     }
 }
@@ -2230,7 +2225,7 @@ mod tests {
             true,
             &user,
             Some(&previous),
-            Some(&directory),
+            Some((identity.path(), &directory)),
         )
         .unwrap();
 

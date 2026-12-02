@@ -1311,8 +1311,14 @@ trust policy and skip fresh voting. Host policy and an empty voter list can
 resolve startup without opening the workspace directory for reading. Implicit
 approval for an empty project carries a metadata identity into settings and
 resource loading. Scoped project settings reads start from a verified directory
-handle, including worker bootstrap and reloads. If the directory is searchable
-but cannot be opened for a configured voter, startup offers manual approval.
+handle, including worker bootstrap and reloads. Resolving a settings symlink
+back through the workspace path returns to that handle, including absolute
+links and relative links that leave and re-enter. External targets retain
+ordinary filesystem resolution, and a single lookup follows at most 40 links.
+This binds the workspace path, while independent mount aliases and external
+targets remain part of the surrounding filesystem. If the directory is
+searchable but cannot be opened for a configured voter, startup offers manual
+approval.
 Explicit CLI extension and package requests retain their separate authorization.
 
 Voter errors and undecided votes fall through to the next voter. If all abstain
