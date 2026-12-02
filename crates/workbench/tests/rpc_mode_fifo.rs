@@ -947,6 +947,39 @@ else:
     assert_eq!(reply, json!({"Ok":true}));
 }
 
+#[cfg(unix)]
+fn selection_hook(root: &std::path::Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let extension = root.join("selection.py");
+    std::fs::write(
+        &extension,
+        r#"#!/usr/bin/env python3
+import json, os, pathlib, sys, time
+request = json.load(sys.stdin)
+result = None
+if request["type"] == "describe":
+    result = {"id":"selection","dependencies":[],"commands":[],"tools":[],
+              "lifecycle_hook":True,"model_selection_hook":True}
+elif request["type"] in ("context", "before_request"):
+    result = request["request"]
+elif request["type"] == "before_tool":
+    result = {"allow":True,"reason":None}
+elif request["type"] == "lifecycle" and request["event"]["type"] == "thinking_level_select":
+    event = request["event"]
+    root = pathlib.Path(os.environ["PI_RS_HOME"])
+    with (root / "selections.jsonl").open("a") as log:
+        log.write(json.dumps(event) + "\n")
+    if event["level"] == "high":
+        while not (root / "release-hook").exists():
+            time.sleep(0.02)
+print(json.dumps({"version":1,"response":{"Ok":result}}))
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
+    extension
+}
+
 #[test]
 fn rpc_sets_thinking_during_stream_and_uses_it_on_the_next_request() {
     use std::io::Read;
@@ -1024,35 +1057,10 @@ fn rpc_sets_thinking_during_stream_and_uses_it_on_the_next_request() {
         session.to_str().unwrap(),
     ];
     #[cfg(unix)]
-    let extension = dir.path().join("selection.py");
+    let extension = selection_hook(dir.path());
     #[cfg(unix)]
     let args = {
-        use std::os::unix::fs::PermissionsExt;
         let mut args = args.to_vec();
-        std::fs::write(
-            &extension,
-            r#"#!/usr/bin/env python3
-import json, os, pathlib, sys, time
-request = json.load(sys.stdin)
-result = None
-if request["type"] == "describe":
-    result = {"id":"selection","dependencies":[],"commands":[],"tools":[],
-              "lifecycle_hook":True,"model_selection_hook":True}
-elif request["type"] in ("context", "before_request"):
-    result = request["request"]
-elif request["type"] == "lifecycle" and request["event"]["type"] == "thinking_level_select":
-    event = request["event"]
-    root = pathlib.Path(os.environ["PI_RS_HOME"])
-    with (root / "selections.jsonl").open("a") as log:
-        log.write(json.dumps(event) + "\n")
-    if event["level"] == "high":
-        while not (root / "release-hook").exists():
-            time.sleep(0.02)
-print(json.dumps({"version":1,"response":{"Ok":result}}))
-"#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
         args.extend(["--extension", extension.to_str().unwrap()]);
         args
     };
@@ -1302,4 +1310,222 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
             .model_selection(),
         Some(("fixture-thinking".into(), Some("low".into()))),
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn rpc_journals_thinking_while_a_tool_is_blocked() {
+    use std::io::Read;
+    use std::net::TcpListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    std::fs::write(
+        dir.path().join("models.json"),
+        json!({"providers":{"fixture":{
+            "api":"openai-completions","baseUrl":endpoint,"apiKey":"loopback-fixture",
+            "models":[{"id":"fixture-thinking","reasoning":true,"thinkingLevelMap":{"low":"low","high":"high"}}]
+        }}}).to_string(),
+    ).unwrap();
+    let (wire, requests) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        for turn in 0..3 {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut reader = BufReader::new(socket.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.starts_with("POST /v1/chat/completions "), "{line}");
+            let mut length = 0;
+            loop {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            wire.send(serde_json::from_slice::<Value>(&body).unwrap())
+                .unwrap();
+            let (delta, finish) = if turn == 1 {
+                (json!({"content":"tool finished"}), "stop")
+            } else {
+                let command = format!(
+                    "touch tool-started-{turn}; while [ ! -f tool-release-{turn} ]; do sleep 0.02; done; echo released"
+                );
+                (
+                    json!({"tool_calls":[{"index":0,"id":format!("call-{turn}"),"type":"function",
+                    "function":{"name":"bash","arguments":json!({"command":command}).to_string()}}]}),
+                    "tool_calls",
+                )
+            };
+            let chunk = json!({"choices":[{"index":0,"delta":delta,"finish_reason":null}]});
+            let end = json!({"choices":[{"index":0,"delta":{},"finish_reason":finish}]});
+            let events = format!("data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n");
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}", events.len()).unwrap();
+        }
+    });
+    let session = dir.path().join("session.jsonl");
+    let extension = selection_hook(dir.path());
+    let mut rpc = Rpc::start_inner(
+        dir.path(),
+        false,
+        &[
+            "--offline",
+            "--no-skills",
+            "--tool-timeout-secs",
+            "30",
+            "--endpoint",
+            &endpoint,
+            "--provider",
+            "fixture",
+            "--model",
+            "fixture-thinking",
+            "--thinking",
+            "low",
+            "--session",
+            session.to_str().unwrap(),
+            "--extension",
+            extension.to_str().unwrap(),
+        ],
+    );
+    let wait_file = |rpc: &Rpc, name: &str| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !dir.path().join(name).exists() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {name}: {:?}",
+                rpc.events
+                    .try_iter()
+                    .filter(|e| matches!(
+                        e["type"].as_str(),
+                        Some("error" | "tool_execution_end" | "extension_error" | "agent_end")
+                    ))
+                    .collect::<Vec<_>>()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+
+    rpc.send(json!({"type":"prompt","id":"first","message":"run the tool"}));
+    assert_eq!(
+        requests.recv_timeout(Duration::from_secs(10)).unwrap()["reasoning_effort"],
+        "low"
+    );
+    wait_file(&rpc, "tool-started-0");
+    rpc.send(json!({"type":"set_thinking_level","id":"live","level":"high"}));
+    rpc.send(json!({"type":"get_state","id":"state"}));
+    let mut recorded = false;
+    let mut acknowledged = false;
+    let mut original_assistant = false;
+    loop {
+        let event = rpc.next();
+        assert_ne!(event["type"], "tool_execution_end", "{event}");
+        assert_ne!(event["type"], "agent_settled", "{event}");
+        if event["type"] == "message_end" && event["message"]["role"] == "assistant" {
+            assert_eq!(event["message"]["thinkingLevel"], "low", "{event}");
+            original_assistant = true;
+        }
+        if event["type"] == "entry_appended"
+            && event["entry"]["type"] == "thinking_level_change"
+            && event["entry"]["thinkingLevel"] == "high"
+        {
+            recorded = true;
+        }
+        if event["type"] == "response" && event["id"] == "live" {
+            assert!(recorded && original_assistant);
+            assert_eq!(event["success"], true, "{event}");
+            assert_eq!(
+                pi_rs::Session::snapshot(&session)
+                    .unwrap()
+                    .model_selection(),
+                Some(("fixture-thinking".into(), Some("high".into())))
+            );
+            acknowledged = true;
+        }
+        if event["type"] == "response" && event["id"] == "state" {
+            assert!(acknowledged);
+            assert_eq!(event["data"]["isStreaming"], true, "{event}");
+            assert_eq!(event["data"]["thinkingLevel"], "high", "{event}");
+            break;
+        }
+    }
+    wait_file(&rpc, "selections.jsonl");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let log = std::fs::read_to_string(dir.path().join("selections.jsonl")).unwrap();
+        if let Some(event) = log
+            .lines()
+            .find_map(|line| serde_json::from_str::<Value>(line).ok())
+        {
+            assert_eq!(
+                event,
+                json!({"type":"thinking_level_select","previousLevel":"low","level":"high"})
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline, "hook did not log its selection");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(matches!(
+        requests.try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    ));
+    std::fs::write(dir.path().join("release-hook"), "").unwrap();
+    std::fs::write(dir.path().join("tool-release-0"), "").unwrap();
+    let next = requests.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(next["reasoning_effort"], "high");
+    assert!(
+        next["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message["role"] == "tool")
+    );
+    loop {
+        if rpc.next()["type"] == "agent_settled" {
+            break;
+        }
+    }
+
+    rpc.send(json!({"type":"prompt","id":"last","message":"run another tool"}));
+    assert_eq!(
+        requests.recv_timeout(Duration::from_secs(10)).unwrap()["reasoning_effort"],
+        "high"
+    );
+    wait_file(&rpc, "tool-started-2");
+    rpc.send(json!({"type":"set_thinking_level","id":"before-stop","level":"low"}));
+    rpc.send(json!({"type":"shutdown","id":"stop"}));
+    let mut picked = false;
+    loop {
+        let event = rpc.next();
+        if event["type"] == "response" && event["id"] == "before-stop" {
+            assert_eq!(event["success"], true, "{event}");
+            picked = true;
+        }
+        if event["type"] == "response" && event["id"] == "stop" {
+            assert!(picked);
+            assert_eq!(event["success"], true, "{event}");
+            break;
+        }
+    }
+    assert!(rpc.child.wait().unwrap().success());
+    assert!(!dir.path().join("tool-release-2").exists());
+    assert_eq!(
+        pi_rs::Session::snapshot(&session)
+            .unwrap()
+            .model_selection(),
+        Some(("fixture-thinking".into(), Some("low".into())))
+    );
+    server.join().unwrap();
 }
