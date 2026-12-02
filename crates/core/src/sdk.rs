@@ -5485,7 +5485,6 @@ impl AgentSession {
 
         let Some(shutdown) = &mut self.close_shutdown else {
             return Ok(());
-
         };
         let result = shutdown.await;
         self.close_shutdown = None;
