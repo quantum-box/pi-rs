@@ -724,9 +724,19 @@ for dispatch.
 JSON and RPC `message_update` events include Pi's top-level `usage` object.
 Its counters start at zero and use the reported totals once the provider
 finishes. Providers that report usage incrementally in Pi can therefore expose
-nonzero counts earlier there. Native retains cumulative `message` and `partial`
-snapshots, which grow with streamed content. Fragmented provider
-IDs or names can be incomplete in `toolcall_start`; the final call is authoritative.
+nonzero counts earlier there. Native RPC, `--mode json --trace`, and
+`--mode json run` retain cumulative `message` and
+`assistantMessageEvent.partial` snapshots. Native RPC retains these snapshots
+to preserve the [#400 redaction contract](https://github.com/quantum-box/pi-rs/pull/400):
+the redacted placeholder and `redacted: true` are visible in the
+`thinking_start` snapshot.
+
+Default Pi-style `--mode json` omits both cumulative fields. To migrate a
+consumer that reads them, build live previews from indexed
+`assistantMessageEvent` deltas and use `message_end.message` as the
+authoritative completed message. Consumers that need cumulative snapshots can
+use `--mode json --trace` or `--mode json run`. Fragmented provider IDs or names
+can be incomplete in `toolcall_start`; the final call is authoritative.
 Failed live assistant messages include a fixed `errorMessage` based on the
 native failure classification, including cancellation and retryable failures.
 Unlike Pi, native live failures do not retain provider error text in the journal
@@ -5751,6 +5761,16 @@ message and tool lifecycle events. It shares the RPC projection for
 text, reasoning and fragmented tool arguments. Existing native record
 metadata and the final `answer` remain available. The full request
 trace stays behind `--trace`.
+
+Pi-style JSON `message_update` events carry `usage` and `assistantMessageEvent` without
+the repeated `message` and `assistantMessageEvent.partial` snapshots. Consumers
+can build previews from indexed deltas and read the full message from
+`message_end.message`. For snapshot consumers, `--trace` in JSON mode or
+`--mode json run` retains the detailed shape. Native RPC also retains that
+shape for existing consumers, including the redaction marker available inside
+its in-flight reasoning blocks. Rust SDK and extension callback events keep
+their existing in-process contracts.
+[Upstream JSON and RPC event contract](https://github.com/earendil-works/pi/blob/496964a41c7ae7b47de8ba9a5b6333b64b538b70/packages/coding-agent/docs/json.md)
 
 Visible reasoning is a transient model and SDK event. Print mode still
 writes the answer as text. Loopback tests covered the JSON header,
