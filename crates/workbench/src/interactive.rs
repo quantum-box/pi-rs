@@ -8902,13 +8902,17 @@ pub(super) async fn run(
                             view.append("Wait for the shell command to finish");
                             view.editor.replace(input);
                         } else if input.trim() == "/reload" {
+                            args.verify_project_workspace()?;
                             view.cache_warming_status = None;
                             view.dialogs.clear();
                             view.ui_status.clear();
                             view.widgets.clear();
                             view.clear_extension_chrome();
-                            args.settings =
-                                args.settings.reload_latest(&args.workspace, args.trusted)?;
+                            args.settings = args.settings.reload_latest(
+                                &args.workspace,
+                                args.trusted,
+                                args.project_workspace.as_ref(),
+                            )?;
                             args.extension_theme = None;
                             // Fullscreen exit replay uses the new protocol even
                             // if reload preparation is interrupted.
@@ -11251,11 +11255,17 @@ fn select(
             }
         }
         Selection::Trust(decision) => {
-            crate::config::save_trust(&args.workspace, decision)?;
+            crate::config::save_trust_guarded(&args.workspace, decision, || {
+                args.verify_project_workspace()
+            })?;
             args.trusted = decision;
             args.terminal_resume_approved = decision && args.resume_requires_existing();
             args.trust_pending = false;
-            args.settings = args.settings.reload_latest(&args.workspace, decision)?;
+            args.settings = args.settings.reload_latest(
+                &args.workspace,
+                decision,
+                args.project_workspace.as_ref(),
+            )?;
             for warning in args.settings.diagnostics() {
                 view.append(warning);
             }
@@ -11421,15 +11431,14 @@ async fn prepare_initial_session_async(mut args: Cli) -> Result<Cli> {
         initialize_open_session(&mut args, &mut session)?;
         return Ok(args);
     }
-    let (sender, receiver) = tokio::sync::oneshot::channel();
-    std::thread::spawn(move || {
+    // Runtime shutdown joins started blocking tasks even when the startup
+    // future is dropped after a signal.
+    let mut args = tokio::task::spawn_blocking(move || {
         let mut args = args;
-        let result = restore_workspace(&mut args).map(|()| args);
-        let _ = sender.send(result);
-    });
-    let mut args = receiver
-        .await
-        .map_err(|_| Error::Config("workspace discovery stopped".into()))??;
+        restore_workspace_with_trust(&mut args, true).map(|()| args)
+    })
+    .await
+    .map_err(|_| Error::Config("workspace discovery stopped".into()))??;
     initialize_session(&mut args)?;
     Ok(args)
 }
@@ -11491,6 +11500,10 @@ fn initialize_open_session(args: &mut Cli, session: &mut Session) -> Result<()> 
     Ok(())
 }
 pub(super) fn restore_workspace(args: &mut Cli) -> Result<()> {
+    restore_workspace_with_trust(args, false)
+}
+
+fn restore_workspace_with_trust(args: &mut Cli, initial_terminal: bool) -> Result<()> {
     let session = args.open_session()?;
     if let Some((_, workspace)) = args.bound_resume_paths(&args.session) {
         args.workspace = workspace.to_owned();
@@ -11503,10 +11516,20 @@ pub(super) fn restore_workspace(args: &mut Cli) -> Result<()> {
         }
         args.workspace = path;
     }
-    let decision = args.project_trust()?;
+    let decision = if args.mode == Some(super::OutputMode::Rpc) {
+        args.project_trust()?
+    } else {
+        super::project_trust::resolve_terminal(args, initial_terminal)?
+    };
     args.trusted = decision.unwrap_or(false);
     args.trust_pending = decision.is_none();
-    args.settings = args.settings.reload_latest(&args.workspace, args.trusted)?;
+    args.verify_project_workspace()?;
+    args.settings = args.settings.reload_latest(
+        &args.workspace,
+        args.trusted,
+        args.project_workspace.as_ref(),
+    )?;
+    args.verify_project_workspace()?;
     args.refresh_workspace_selection();
     args.restore_session_model(&session)?;
     drop(session);
@@ -14831,6 +14854,94 @@ exit {exit}
         server.join().unwrap();
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn startup_without_native_voting_accepts_a_search_only_workspace() {
+        use clap::Parser;
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("known"), "").unwrap();
+        std::fs::set_permissions(&workspace, std::fs::Permissions::from_mode(0o100)).unwrap();
+        let exercise = || {
+            assert!(workspace.join("known").is_file());
+            if unsafe { libc::geteuid() } != 0 {
+                assert!(matches!(
+                    super::super::project_trust::WorkspaceIdentity::capture(&workspace),
+                    Err(pi_rs::Error::Io(error))
+                        if error.kind() == std::io::ErrorKind::PermissionDenied
+                ));
+            }
+            for flag in ["--no-trust", "--no-extensions"] {
+                let mut args = super::Cli::parse_from(["pi", flag]);
+                args.workspace = workspace.clone();
+                args.session = directory.path().join("session.jsonl");
+                super::restore_workspace_with_trust(&mut args, true).unwrap();
+                if flag == "--no-trust" {
+                    assert!(args.project_workspace.is_none());
+                    assert!(!args.trusted);
+                    assert!(
+                        super::super::project_trust::outside_untrusted_workspace(
+                            &args,
+                            directory.path(),
+                        )
+                        .unwrap()
+                    );
+                }
+            }
+        };
+        let result = std::panic::catch_unwind(exercise);
+        std::fs::set_permissions(&workspace, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn project_trust_session_switch_uses_destination_policy_for_a_search_only_workspace() {
+        use clap::Parser;
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let destination = root.path().join("destination");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir_all(destination.join(".pi")).unwrap();
+        std::fs::write(
+            destination.join(".pi/settings.json"),
+            r#"{"defaultThinkingLevel":"high"}"#,
+        )
+        .unwrap();
+        let mut args = super::Cli::parse_from(["pi", "--trust"]);
+        args.workspace = source.clone();
+        args.project_workspace =
+            Some(super::super::project_trust::WorkspaceIdentity::capture(&source).unwrap());
+        args.session = root.path().join("destination.jsonl");
+        let mut session = pi_rs::Session::open(&args.session).unwrap();
+        session.set_working_directory(&destination).unwrap();
+        drop(session);
+        std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(0o100)).unwrap();
+        let result = super::restore_workspace(&mut args);
+        std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        result.unwrap();
+        assert!(args.trusted);
+        assert_eq!(args.settings.string("defaultThinkingLevel"), Some("high"));
+        let identity = args.project_workspace.as_ref().unwrap();
+        assert_eq!(identity.path(), destination.canonicalize().unwrap());
+        assert_eq!(
+            serde_json::to_value(identity).unwrap()["metadata_only"],
+            true
+        );
+
+        std::fs::rename(&destination, root.path().join("old-destination")).unwrap();
+        std::fs::create_dir(&destination).unwrap();
+        assert!(super::restore_workspace(&mut args).is_err());
+    }
+
     #[test]
     fn startup_loads_saved_workspace_settings_before_recording_selection() {
         use clap::Parser;
@@ -17223,6 +17334,7 @@ exit {exit}
             "package-theme"
         );
         args.trusted = false;
+        std::fs::remove_file(project.join("settings.json")).unwrap();
 
         // Cargo metadata is parsed as data: even a build script is never run.
         let cargo_source = home.join("cargo-package");
@@ -17873,7 +17985,7 @@ exit {exit}
             }
         }
 
-        // A regular Cargo manifest still follows the normal offline build path.
+        // The picker can read Cargo theme metadata without granting permission to build.
         let valid_cargo = home.join("valid-cargo");
         std::fs::create_dir_all(valid_cargo.join("src")).unwrap();
         std::fs::create_dir_all(valid_cargo.join("palette")).unwrap();
@@ -17888,10 +18000,23 @@ exit {exit}
         .unwrap();
         args.offline = true;
         args.use_theme = Some("prepared-cargo-theme".into());
-        tokio::runtime::Builder::new_current_thread()
+        let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .unwrap()
+            .unwrap();
+        assert_eq!(
+            super::startup_picker_theme(&args).unwrap().name,
+            "prepared-cargo-theme"
+        );
+        let before = std::fs::read(&index).unwrap();
+        runtime
+            .block_on(super::super::packages::prepare(&args))
+            .unwrap();
+        assert_eq!(std::fs::read(&index).unwrap(), before);
+
+        // The same package follows the offline build path after the fixture grants trust.
+        args.trusted = true;
+        runtime
             .block_on(super::super::packages::prepare(&args))
             .unwrap();
         assert!(

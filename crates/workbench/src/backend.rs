@@ -1201,10 +1201,12 @@ async fn run_worker(
             continue;
         }
         if matches!(request, Request::TransportChanged) {
-            match args
-                .settings
-                .reload_with_fallback(&args.workspace, args.trusted, &args.settings)
-            {
+            match args.settings.reload_with_fallback(
+                &args.workspace,
+                args.trusted,
+                &args.settings,
+                args.project_workspace.as_ref(),
+            ) {
                 Ok(settings) => {
                     args.settings
                         .apply_worker_settings(&settings, &["transport"]);
@@ -1220,6 +1222,7 @@ async fn run_worker(
                     &args.workspace,
                     args.trusted,
                     &args.settings,
+                    args.project_workspace.as_ref(),
                 )?;
                 let mut updated = args.clone();
                 updated
@@ -2906,6 +2909,7 @@ pub(super) fn initialize_queue_modes(session: &mut Session, args: &mut Cli) -> R
         &args.workspace,
         args.trusted,
         fallback.as_ref().unwrap_or(&args.settings),
+        args.project_workspace.as_ref(),
     )?;
     initialize_queue_modes_from_settings(session, &settings)?;
     let diagnostics = settings.diagnostics().to_vec();
