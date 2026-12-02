@@ -3151,8 +3151,7 @@ async fn execute(
     session.set_auto_compaction_control(runtime.auto_compaction.clone());
     session.set_retry_control(runtime.retry.clone());
     let result = async {
-    let before_start = session.records().len();
-    let startup = runtime.session_lifecycle_owned(
+    runtime.session_lifecycle_owned(
             &args,
             &mut session,
             pi_rs::LifecycleEvent::SessionStart {
@@ -3161,22 +3160,7 @@ async fn execute(
             },
             json_session,
         )
-        .await;
-    if json_session {
-        let custom_ids: std::collections::HashSet<_> = session.records()[before_start..]
-            .iter()
-            .filter(|record| matches!(record.event, Event::CustomEntry { .. }))
-            .map(|record| record.id.to_string())
-            .collect();
-        if !custom_ids.is_empty() {
-            for entry in rpc_entries::changes(&session, before_start)? {
-                if entry["id"].as_str().is_some_and(|id| custom_ids.contains(id)) {
-                    output(json!({"type":"entry_appended","entry":entry}));
-                }
-            }
-        }
-    }
-    startup?;
+        .await?;
     runtime
         .discover_resources(&args, &mut session, pi_rs::ResourceDiscoveryReason::Startup)
         .await?;

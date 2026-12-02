@@ -920,25 +920,52 @@ impl Runtime {
         json_session: bool,
     ) -> Result<()> {
         if self.registry.has_session_lifecycle_hooks() && session.host_binding().is_none() {
-            pi_rs::notify_extension_lifecycle_in_session(
-                &self.registry,
-                session,
-                event,
-                args.tool_timeout(),
-                &mut |notification| {
-                    if !json_session {
-                        super::observe(notification, args.trace);
-                    } else if let pi_rs::Notification::ExtensionLifecycleError {
-                        extension,
-                        message,
-                        ..
-                    } = notification
-                    {
-                        eprintln!("Extension error ({extension}): {message}");
-                    }
-                },
-            )
-            .await?;
+            let mut observer = |notification: pi_rs::Notification<'_>| {
+                if !json_session {
+                    super::observe(notification, args.trace);
+                } else if let pi_rs::Notification::ExtensionLifecycleError {
+                    extension,
+                    message,
+                    ..
+                } = notification
+                {
+                    eprintln!("Extension error ({extension}): {message}");
+                }
+            };
+            if json_session
+                && let pi_rs::LifecycleEvent::SessionStart {
+                    reason,
+                    previous_session_file,
+                } = event
+            {
+                let mut cursor = super::rpc_entries::Cursor::default();
+                cursor.set_verified_counts(&session.validated_pi_conversion_counts()?);
+                pi_rs::notify_session_start_with_entries(
+                    &self.registry,
+                    session,
+                    reason,
+                    previous_session_file,
+                    args.tool_timeout(),
+                    &mut observer,
+                    |session, record| {
+                        for entry in cursor.committed_in_session(session, record) {
+                            super::output(
+                                serde_json::json!({"type":"entry_appended","entry":entry}),
+                            );
+                        }
+                    },
+                )
+                .await?;
+            } else {
+                pi_rs::notify_extension_lifecycle_in_session(
+                    &self.registry,
+                    session,
+                    event,
+                    args.tool_timeout(),
+                    &mut observer,
+                )
+                .await?;
+            }
         }
         Ok(())
     }
