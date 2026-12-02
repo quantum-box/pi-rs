@@ -6870,7 +6870,10 @@ Native packages accept local `file:` URLs, including encoded spaces and
 Unicode, and recognize HTTP, HTTPS, SSH, and Git repository transports.
 Default transport ports and revision selectors are excluded from repository
 identity. A local install and removal check verified that a file URL and its
-equivalent path resolve to the same package.
+equivalent path resolve to the same package. Reinstalling a configured
+package, including with a different Git ref, retains the declaration's
+position and resource filters. Only new sources append.
+[Pi package settings updates](https://github.com/earendil-works/pi/blob/496964a41c7ae7b47de8ba9a5b6333b64b538b70/packages/coding-agent/src/core/package-manager.ts#L935-L962)
 
 ### Native extension flags
 

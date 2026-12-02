@@ -213,8 +213,10 @@ fn installs_explicit_ref_and_preserves_legacy_at_sign_repository() {
             .any(|value| value == &source)
     );
     let mut settings = settings;
-    settings["packages"] =
-        serde_json::json!([{ "source": source, "prompts": ["+prompts/selected.md"] }]);
+    settings["packages"] = serde_json::json!([
+        { "source": source, "prompts": ["+prompts/selected.md"] },
+        "git:https://example.invalid/other"
+    ]);
     std::fs::write(
         home.join("settings.json"),
         serde_json::to_vec(&settings).unwrap(),
@@ -248,8 +250,9 @@ fn installs_explicit_ref_and_preserves_legacy_at_sign_repository() {
     let settings: serde_json::Value =
         serde_json::from_slice(&std::fs::read(home.join("settings.json")).unwrap()).unwrap();
     let packages = settings["packages"].as_array().unwrap();
-    assert_eq!(packages.len(), 1, "same repository retains one declaration");
+    assert_eq!(packages.len(), 2, "same repository retains one declaration");
     assert_eq!(packages[0]["source"], legacy_source);
+    assert_eq!(packages[1], "git:https://example.invalid/other");
     assert_eq!(
         packages[0]["prompts"],
         serde_json::json!(["+prompts/selected.md"])
