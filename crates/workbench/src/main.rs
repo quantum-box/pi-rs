@@ -1754,6 +1754,10 @@ impl Cli {
             };
         let keep_fallback = provider == fallback.provider
             && eligible(&provider, &fallback.model)
+            && (&provider != requested_provider
+                || preferred_fallback
+                    .as_ref()
+                    .is_none_or(|models| models.contains(&fallback.model)))
             && !(missing_retired_default
                 && model_selection::is_unconfigured_retired_builtin_model(
                     &self.model_profiles,

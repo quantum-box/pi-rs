@@ -10305,6 +10305,15 @@ fn together_relay_fallback_respects_case_insensitive_model_route_ownership() {
 
 #[test]
 fn together_retired_default_discovers_again_after_rpc_workspace_switch() {
+    for (initial_catalogue, initial_model) in [
+        (json!([{"id":"relay-before-switch"}]), "relay-before-switch"),
+        (json!([]), "moonshotai/Kimi-K3"),
+    ] {
+        check_together_workspace_catalogue_refresh(initial_catalogue, initial_model);
+    }
+}
+
+fn check_together_workspace_catalogue_refresh(initial_catalogue: Value, initial_model: &str) {
     let root = tempfile::tempdir().unwrap();
     let launch = root.path().join("launch");
     let target = root.path().join("target");
@@ -10329,7 +10338,7 @@ fn together_retired_default_discovers_again_after_rpc_workspace_switch() {
     )
     .unwrap();
     let server = std::thread::spawn(move || {
-        for id in ["relay-before-switch", "relay-after-switch"] {
+        for models in [initial_catalogue, json!([{"id":"relay-replacement"}])] {
             loop {
                 let (mut socket, mut reader, first) =
                     accept_proxy_request(listener.try_clone().unwrap());
@@ -10349,7 +10358,7 @@ fn together_retired_default_discovers_again_after_rpc_workspace_switch() {
                     continue;
                 }
                 assert!(first.starts_with("GET /v1/models "), "{first}");
-                let body = json!({"data":[{"id":id}]}).to_string();
+                let body = json!({"data":models}).to_string();
                 write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
                 break;
             }
@@ -10390,9 +10399,9 @@ fn together_retired_default_discovers_again_after_rpc_workspace_switch() {
         assert_eq!(reply(id)["success"], true, "{events:?}");
     }
     for (id, model) in [
-        ("start", "relay-before-switch"),
-        ("switched", "relay-after-switch"),
-        ("after", "relay-after-switch"),
+        ("start", initial_model),
+        ("switched", "relay-replacement"),
+        ("after", "relay-replacement"),
     ] {
         assert_eq!(reply(id)["data"]["model"]["provider"], "together");
         assert_eq!(reply(id)["data"]["model"]["id"], model, "{events:?}");
