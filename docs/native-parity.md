@@ -1191,9 +1191,10 @@ non-trace CLI output.
 User settings and keybindings use the existing `~/.pi-rs` agent directory (or
 `PI_RS_HOME` / `PI_CODING_AGENT_DIR`). Pi v1.7's `--agent-dir <dir>` overrides
 both environment variables, accepts relative, home-relative and file URL paths,
-and selects the last occurrence before `--`. It requires a separate directory
-argument; native rejects the unsupported `--agent-dir=...` spelling before loading
-a profile. Without the flag, the native
+and selects the last global occurrence before `--`. Native requires a separate
+directory argument and rejects a global `--agent-dir=...`. In `mcp add`, both
+spellings pass through after the stdio command, with or without a `--`
+separator. Without the flag, the native
 `PI_RS_HOME` precedence and default directory remain unchanged. The resolved
 profile is inherited by children and included in terminal resume commands.
 [Pi v1.7 agent-dir parsing](https://github.com/earendil-works/pi/blob/2126569de40d5595dd3f41f7af126001f04c1de0/packages/coding-agent/src/cli/agent-dir-arg.ts)

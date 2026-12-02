@@ -94,7 +94,7 @@ type RpcModelImages = std::sync::Arc<std::sync::Mutex<rpc::ModelImageCache>>;
 )]
 struct Cli {
     /// Config directory for settings, authentication, and resources.
-    #[arg(long, value_name = "DIR")]
+    #[arg(long, global = true, value_name = "DIR")]
     agent_dir: Option<PathBuf>,
     #[arg(skip = Ok(None))]
     resume_agent_dir: std::result::Result<Option<PathBuf>, std::io::ErrorKind>,
@@ -173,7 +173,9 @@ struct Cli {
     #[arg(long, visible_alias = "no-approve", global = true)]
     no_trust: bool,
     /// Path to the private append-only session journal.
-    #[arg(long, default_value_os_t = interactive::new_session_path())]
+    // The argument scanner can build a command before the profile is set.
+    // Compute this per command instead of using Clap's cached typed default.
+    #[arg(long, default_value = interactive::new_session_path().into_os_string())]
     session: PathBuf,
     /// Internal OSC restore with an explicit journal and workspace binding.
     #[arg(long, hide = true, requires_all = ["session", "workspace"])]

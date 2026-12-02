@@ -3,38 +3,48 @@ use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
 pub(super) fn take(argv: Vec<OsString>) -> Result<(Vec<OsString>, Option<PathBuf>), String> {
+    let trailing =
+        if argv.iter().any(|arg| arg == "mcp") && argv.iter().any(|arg| is_profile_option(arg)) {
+            super::cli_compat::trailing_subcommand_args(&argv)
+        } else {
+            0
+        };
+    let scan_len = argv.len() - trailing;
     let mut input = argv.into_iter();
+    let mut scan = (&mut input).take(scan_len);
     let mut rest = Vec::new();
-    if let Some(program) = input.next() {
+    if let Some(program) = scan.next() {
         rest.push(program);
     }
     let mut selected = None;
-    while let Some(arg) = input.next() {
+    while let Some(arg) = scan.next() {
         if arg == "--" {
             rest.push(arg);
-            rest.extend(input);
+            rest.extend(scan);
             break;
         }
         if arg == "--agent-dir" {
-            let value = input
+            let value = scan
                 .next()
                 .filter(|value| !value.is_empty())
                 .ok_or("--agent-dir requires a directory")?;
             selected = Some(value);
-        } else if arg
-            .to_str()
-            .is_some_and(|value| value.starts_with("--agent-dir="))
-        {
+        } else if is_profile_option(&arg) {
             return Err("--agent-dir requires a separate directory argument".into());
         } else {
             rest.push(arg);
         }
     }
+    rest.extend(input);
     let selected = selected
         .map(|value| resolve(Path::new(&value)))
         .transpose()
         .map_err(|_| "cannot resolve --agent-dir")?;
     Ok((rest, selected))
+}
+
+fn is_profile_option(arg: &std::ffi::OsStr) -> bool {
+    arg == "--agent-dir" || arg.as_encoded_bytes().starts_with(b"--agent-dir=")
 }
 
 pub(super) fn resolve(path: &Path) -> std::io::Result<PathBuf> {
