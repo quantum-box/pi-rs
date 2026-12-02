@@ -946,3 +946,229 @@ else:
         serde_json::from_slice(&std::fs::read(dir.path().join("ui-reply")).unwrap()).unwrap();
     assert_eq!(reply, json!({"Ok":true}));
 }
+
+#[test]
+fn rpc_sets_thinking_during_stream_and_uses_it_on_the_next_request() {
+    use std::io::Read;
+    use std::net::TcpListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    std::fs::write(
+        dir.path().join("models.json"),
+        json!({"providers":{"fixture":{"api":"openai-completions","baseUrl":endpoint,"apiKey":"loopback-fixture","models":[
+            {"id":"fixture-thinking","api":"openai-completions","reasoning":true,"thinkingLevelMap":{"low":"low","high":"high"}},
+            {"id":"fixture-plain","api":"openai-completions","reasoning":false}
+        ]}}})
+        .to_string(),
+    )
+    .unwrap();
+    let (release, wait) = mpsc::channel::<()>();
+    let (wire, requests) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        for turn in 0..3 {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut reader = BufReader::new(socket.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.starts_with("POST /v1/chat/completions "), "{line}");
+            let mut length = 0;
+            loop {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            wire.send(serde_json::from_slice::<Value>(&body).unwrap())
+                .unwrap();
+
+            let start = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"working\"},\"finish_reason\":null}]}\n\n";
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{start}\r\n", start.len()).unwrap();
+            socket.flush().unwrap();
+            wait.recv_timeout(Duration::from_secs(20)).unwrap();
+            // Only the second request finishes without interruption.
+            if turn == 1 {
+                let end = "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                write!(socket, "{:x}\r\n{end}\r\n0\r\n\r\n", end.len()).unwrap();
+            }
+        }
+    });
+    let session = dir.path().join("session.jsonl");
+    let mut rpc = Rpc::start_inner(
+        dir.path(),
+        false,
+        &[
+            "--offline",
+            "--no-skills",
+            "--endpoint",
+            &endpoint,
+            "--provider",
+            "fixture",
+            "--model",
+            "fixture-thinking",
+            "--api-key",
+            "loopback-fixture",
+            "--thinking",
+            "low",
+            "--session",
+            session.to_str().unwrap(),
+        ],
+    );
+    let response = |rpc: &Rpc, id: &Value| loop {
+        let event = rpc.next();
+        if event["type"] == "response" && event.get("id") == Some(id) {
+            return event;
+        }
+    };
+
+    rpc.send(json!({"type":"prompt","id":"first","message":"start"}));
+    loop {
+        let event = rpc.next();
+        assert_ne!(event["type"], "error", "{event}");
+        assert_ne!(event["type"], "agent_settled", "{event}");
+        if event["type"] == "text_delta" || event["assistantMessageEvent"]["type"] == "text_delta" {
+            break;
+        }
+    }
+    let first = requests.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(first["model"], "fixture-thinking");
+    assert_eq!(first["reasoning_effort"], "low");
+
+    let id = json!(17);
+    for level in [json!("invalid"), json!(10)] {
+        rpc.send(json!({"type":"set_thinking_level","id":id,"level":level}));
+        let error = response(&rpc, &id);
+        assert_eq!(error["command"], "set_thinking_level");
+        assert_eq!(error["success"], false);
+        assert!(
+            error["error"]
+                .as_str()
+                .unwrap()
+                .contains("invalid thinking level"),
+            "{error}"
+        );
+    }
+    rpc.send(
+        json!({"type":"set_model","id":"busy-model","provider":"fixture","modelId":"fixture-plain"}),
+    );
+    assert_eq!(response(&rpc, &json!("busy-model"))["success"], false);
+    rpc.send(json!({"type":"set_thinking_level","id":id,"level":"max"}));
+    let change = rpc.next();
+    assert_eq!(
+        change,
+        json!({"type":"thinking_level_changed","level":"high"})
+    );
+    let selected = response(&rpc, &id);
+    assert_eq!(
+        selected,
+        json!({"type":"response","command":"set_thinking_level","id":id,"success":true})
+    );
+    rpc.send(json!({"type":"set_thinking_level","id":"duplicate","level":"high"}));
+    assert_eq!(
+        rpc.next(),
+        json!({"type":"response","command":"set_thinking_level","id":"duplicate","success":true})
+    );
+    rpc.send(json!({"type":"get_state","id":"live"}));
+    let live = response(&rpc, &json!("live"));
+    assert_eq!(live["data"]["isStreaming"], true);
+    assert_eq!(live["data"]["thinkingLevel"], "high");
+    assert_eq!(live["data"]["model"]["id"], "fixture-thinking");
+
+    rpc.send(json!({"type":"abort","id":"abort"}));
+    let mut saw_aborted_assistant = false;
+    loop {
+        let event = rpc.next();
+        if event["type"] == "message_end" && event["message"]["role"] == "assistant" {
+            assert_eq!(event["message"]["thinkingLevel"], "low", "{event}");
+            saw_aborted_assistant = true;
+        }
+        if event["id"] == "abort" {
+            assert_eq!(event["success"], true, "{event}");
+            break;
+        }
+    }
+    assert!(saw_aborted_assistant);
+    release.send(()).unwrap();
+    rpc.send(json!({"type":"prompt","id":"second","message":"continue"}));
+    let second = requests.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(second["model"], "fixture-thinking");
+    assert_eq!(second["reasoning_effort"], "high");
+    loop {
+        let event = rpc.next();
+        assert_ne!(event["type"], "agent_settled", "{event}");
+        if event["type"] == "text_delta" || event["assistantMessageEvent"]["type"] == "text_delta" {
+            break;
+        }
+    }
+    // Race the selection against the natural end of the stream.
+    rpc.send(json!({"type":"set_thinking_level","id":"at-end","level":"low"}));
+    release.send(()).unwrap();
+    let mut settled = false;
+    let mut acknowledged = false;
+    while !(settled && acknowledged) {
+        let event = rpc.next();
+        if event["type"] == "agent_settled" {
+            assert_eq!(event["aborted"], false);
+            settled = true;
+        }
+        if event["type"] == "response" && event["id"] == "at-end" {
+            assert_eq!(event["success"], true, "{event}");
+            acknowledged = true;
+        }
+    }
+    assert_eq!(
+        pi_rs::Session::snapshot(&session)
+            .unwrap()
+            .model_selection(),
+        Some(("fixture-thinking".into(), Some("low".into()))),
+    );
+
+    rpc.send(
+        json!({"type":"set_model","id":"idle-model","provider":"fixture","modelId":"fixture-plain"}),
+    );
+    assert_eq!(response(&rpc, &json!("idle-model"))["success"], true);
+    rpc.send(json!({"type":"get_state","id":"plain"}));
+    let plain = response(&rpc, &json!("plain"));
+    assert_eq!(plain["data"]["model"]["id"], "fixture-plain");
+    assert_eq!(plain["data"]["thinkingLevel"], "off");
+    rpc.send(json!({"type":"set_model","id":"think-model","provider":"fixture","modelId":"fixture-thinking"}));
+    assert_eq!(response(&rpc, &json!("think-model"))["success"], true);
+    rpc.send(json!({"type":"prompt","id":"third","message":"shutdown race"}));
+    loop {
+        let event = rpc.next();
+        assert_ne!(event["type"], "agent_settled", "{event}");
+        if event["type"] == "text_delta" || event["assistantMessageEvent"]["type"] == "text_delta" {
+            break;
+        }
+    }
+    assert_eq!(
+        requests.recv_timeout(Duration::from_secs(10)).unwrap()["model"],
+        "fixture-thinking"
+    );
+    rpc.send(json!({"type":"set_thinking_level","id":"before-stop","level":"high"}));
+    rpc.send(json!({"type":"shutdown","id":"stop"}));
+    assert_eq!(response(&rpc, &json!("before-stop"))["success"], true);
+    assert_eq!(response(&rpc, &json!("stop"))["success"], true);
+    release.send(()).unwrap();
+    server.join().unwrap();
+    assert!(rpc.child.wait().unwrap().success());
+    assert_eq!(
+        pi_rs::Session::snapshot(&session)
+            .unwrap()
+            .model_selection(),
+        Some(("fixture-thinking".into(), Some("high".into()))),
+    );
+}

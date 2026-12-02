@@ -22,6 +22,7 @@ pub(super) struct Stream {
     messages: Vec<Value>,
     assistant: Value,
     request_id: Option<Uuid>,
+    request_thinking: Option<String>,
     started: bool,
     ended: bool,
     turn: bool,
@@ -89,6 +90,10 @@ impl Stream {
         self.reset();
         self.rpc_agent_active = true;
         image.map_or_else(Vec::new, |event| self.observe(&event, args))
+    }
+
+    pub fn set_request_thinking(&mut self, thinking: Option<String>) {
+        self.request_thinking = thinking;
     }
 
     pub fn defer_rpc_initial_image(&mut self, event: &Value) -> bool {
@@ -380,6 +385,9 @@ impl Stream {
             } => {
                 self.user(user_content(&content, &images), events);
             }
+            Event::ModelSelected { thinking, .. } if self.rpc_agent_active => {
+                self.set_request_thinking(Some(thinking.unwrap_or_else(|| "off".into())));
+            }
             Event::ModelRequested { .. } if self.summary => {}
             Event::ModelRequested {
                 model, request_id, ..
@@ -397,7 +405,7 @@ impl Stream {
                     "role":"assistant", "content":[],
                     "api": args.model_profiles.model_adapter(&args.provider, &args.model).api(),
                     "provider":args.provider.id(), "model":model,
-                    "thinkingLevel":args.thinking.as_deref().unwrap_or("off"),
+                    "thinkingLevel":self.request_thinking.as_deref().or(args.thinking.as_deref()).unwrap_or("off"),
                     "timestamp":timestamp(), "stopReason":"stop",
                     "usage": usage_value(Usage::default(), &self.metadata),
                 });

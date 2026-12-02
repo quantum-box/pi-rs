@@ -1458,8 +1458,8 @@ async fn run_worker(
         let live_model = {
             let mut state = active.lock().expect("worker control");
             state.token = Some(cancel.clone());
-            state.live_model = (args.terminal_managed_worker
-                && matches!(&request, Request::Prompt { .. }))
+            state.live_model = (rpc_agent
+                || (args.terminal_managed_worker && matches!(&request, Request::Prompt { .. })))
             .then(|| LiveModelRun::new(&args));
             if scheduled {
                 state.queued = state.queued.saturating_sub(1);
@@ -1472,7 +1472,9 @@ async fn run_worker(
         if rpc_agent {
             output(json!({"type":"agent_preparing"}));
         } else {
-            output(json!({"type":"agent_started"}));
+            output(
+                json!({"type":"agent_started","thinking":args.thinking.as_deref().unwrap_or("off")}),
+            );
         }
         let mut completed_shells = Vec::new();
         let mut run_session = None;
@@ -1559,7 +1561,7 @@ async fn run_worker(
                         &mut |_| {
                             if rpc_agent && !started {
                                 started = true;
-                                output(json!({"type":"agent_started"}));
+                                output(json!({"type":"agent_started","thinking":args.thinking.as_deref().unwrap_or("off")}));
                             }
                         },
                         &mut |event| match event {
@@ -1713,7 +1715,7 @@ async fn run_worker(
                                     );
                                 }
                                 started = true;
-                                output(json!({"type":"agent_started"}));
+                                output(json!({"type":"agent_started","thinking":args.thinking.as_deref().unwrap_or("off")}));
                             }
                         },
                         &mut |event| match event {
@@ -1985,7 +1987,9 @@ async fn run_worker(
             ) {
                 Ok(()) => Some((live.args, adapter, reported_thinking)),
                 Err(error) => {
-                    output(json!({"type":"live_model_reverted","error":error.to_string()}));
+                    output(
+                        json!({"type":"live_model_reverted","error":error.to_string(),"thinking":args.thinking}),
+                    );
                     None
                 }
             }
@@ -2729,7 +2733,7 @@ fn read_requests(
                     reported_reasoning,
                     reported_thinking,
                 } => {
-                    if let Err(error) = select_live_model(
+                    match select_live_model(
                         &active,
                         id,
                         &provider,
@@ -2738,7 +2742,15 @@ fn read_requests(
                         reported_reasoning,
                         reported_thinking,
                     ) {
-                        control_response("select_live_model", Some(json!(id)), Err(error));
+                        Ok(true) => {}
+                        Ok(false) => output(json!({
+                            "type":"response", "command":"select_live_model", "id":id,
+                            "success":false, "retryWhenIdle":true,
+                            "error":"No active prompt can change models",
+                        })),
+                        Err(error) => {
+                            control_response("select_live_model", Some(json!(id)), Err(error))
+                        }
                     }
                 }
                 Request::ExtensionUiThemeClaim { id } => {
@@ -2822,11 +2834,12 @@ fn select_live_model(
     thinking: Option<String>,
     reported_reasoning: Option<bool>,
     reported_thinking: bool,
-) -> Result<()> {
-    let unavailable = || Error::Config("No active prompt can change models".into());
+) -> Result<bool> {
     let (id, mut args) = {
         let state = active.lock().expect("worker control");
-        let live = state.live_model.as_ref().ok_or_else(unavailable)?;
+        let Some(live) = state.live_model.as_ref() else {
+            return Ok(false);
+        };
         (live.id, live.args.clone())
     };
     let provider = args
@@ -2854,11 +2867,9 @@ fn select_live_model(
         },
     });
     let mut state = active.lock().expect("worker control");
-    let live = state
-        .live_model
-        .as_mut()
-        .filter(|live| live.id == id)
-        .ok_or_else(unavailable)?;
+    let Some(live) = state.live_model.as_mut().filter(|live| live.id == id) else {
+        return Ok(false);
+    };
     live.control.select(selection.clone());
     live.latest = Some((selection, adapter, reported_thinking));
     live.args = args;
@@ -2868,7 +2879,7 @@ fn select_live_model(
         Some(json!(request_id)),
         Ok(serde_json::Value::Null),
     );
-    Ok(())
+    Ok(true)
 }
 
 fn control_response(
