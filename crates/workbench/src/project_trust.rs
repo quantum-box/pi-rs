@@ -86,10 +86,19 @@ pub(super) fn outside_untrusted_workspace(args: &super::Cli, path: &Path) -> Res
     if path.starts_with(&workspace) {
         return Ok(false);
     }
-    let workspace = same_file::Handle::from_path(workspace)?;
+    #[cfg(unix)]
+    let directory_key = |path: &Path| {
+        use std::os::unix::fs::MetadataExt;
+        // Comparing identities only needs metadata on searchable directories.
+        std::fs::metadata(path).map(|metadata| (metadata.dev(), metadata.ino()))
+    };
+    #[cfg(not(unix))]
+    let directory_key = |path: &Path| same_file::Handle::from_path(path);
+
+    let workspace = directory_key(&workspace)?;
     let ancestors = path.ancestors().skip(usize::from(!path.is_dir()));
     for ancestor in ancestors {
-        if same_file::Handle::from_path(ancestor)? == workspace {
+        if directory_key(ancestor)? == workspace {
             return Ok(false);
         }
     }
@@ -168,11 +177,13 @@ impl Registrations {
 
 pub(super) fn resolve_initial(args: &mut super::Cli) -> Result<Option<bool>> {
     #[cfg(target_os = "macos")]
-    if !args.no_extensions && args.extension_flags.is_empty() {
-        let identity = args
-            .project_workspace
-            .clone()
-            .ok_or_else(|| Error::Config("missing workspace identity for project trust".into()))?;
+    if args.explicit_project_trust().is_none()
+        && !args.no_extensions
+        && args.extension_flags.is_empty()
+    {
+        let identity = WorkspaceIdentity::capture(&args.workspace)?;
+        args.workspace = identity.path().into();
+        args.project_workspace = Some(identity.clone());
         return macos::resolve(args, &identity);
     }
     super::config::project_trust(&args.workspace, args.explicit_project_trust())

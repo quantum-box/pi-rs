@@ -11504,7 +11504,7 @@ fn restore_workspace_with_trust(args: &mut Cli, initial_terminal: bool) -> Resul
         }
         args.workspace = path;
     }
-    if cfg!(target_os = "macos") && (initial_terminal || args.project_workspace.is_some()) {
+    if !initial_terminal && args.project_workspace.is_some() {
         let identity = super::project_trust::WorkspaceIdentity::capture(&args.workspace)?;
         args.workspace = identity.path().into();
         args.project_workspace = Some(identity);
@@ -14843,6 +14843,51 @@ exit {exit}
         server.join().unwrap();
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn startup_without_native_voting_accepts_a_search_only_workspace() {
+        use clap::Parser;
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("known"), "").unwrap();
+        std::fs::set_permissions(&workspace, std::fs::Permissions::from_mode(0o100)).unwrap();
+        let exercise = || {
+            assert!(workspace.join("known").is_file());
+            if unsafe { libc::geteuid() } != 0 {
+                assert!(matches!(
+                    super::super::project_trust::WorkspaceIdentity::capture(&workspace),
+                    Err(pi_rs::Error::Io(error))
+                        if error.kind() == std::io::ErrorKind::PermissionDenied
+                ));
+            }
+            for flag in ["--no-trust", "--no-extensions"] {
+                let mut args = super::Cli::parse_from(["pi", flag]);
+                args.workspace = workspace.clone();
+                args.session = directory.path().join("session.jsonl");
+                super::restore_workspace_with_trust(&mut args, true).unwrap();
+                assert!(args.project_workspace.is_none());
+                if flag == "--no-trust" {
+                    assert!(!args.trusted);
+                    assert!(
+                        super::super::project_trust::outside_untrusted_workspace(
+                            &args,
+                            directory.path(),
+                        )
+                        .unwrap()
+                    );
+                }
+            }
+        };
+        let result = std::panic::catch_unwind(exercise);
+        std::fs::set_permissions(&workspace, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
     #[test]
     fn startup_loads_saved_workspace_settings_before_recording_selection() {
         use clap::Parser;
@@ -17905,11 +17950,11 @@ exit {exit}
             .enable_all()
             .build()
             .unwrap();
-        let before = std::fs::read(&index).unwrap();
         assert_eq!(
             super::startup_picker_theme(&args).unwrap().name,
             "prepared-cargo-theme"
         );
+        let before = std::fs::read(&index).unwrap();
         runtime
             .block_on(super::super::packages::prepare(&args))
             .unwrap();

@@ -163,6 +163,87 @@ fn unavailable_transient_git_package_warns_and_keeps_rpc_available() {
 }
 
 #[test]
+fn denied_rpc_workspace_prepares_uncached_external_user_packages() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = directory.path().join("workspace");
+    let home = directory.path().join("agent");
+    let repo = directory.path().join("repo");
+    let cargo = directory.path().join("cargo-package");
+    for path in [&workspace, &home, &repo, &cargo.join("src")] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    git(&repo, &["init", "--quiet"]);
+    std::fs::create_dir(repo.join("prompts")).unwrap();
+    std::fs::write(repo.join("prompts/hello.md"), "Hello").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "--quiet", "-m", "fixture"]);
+    let url = reqwest::Url::from_directory_path(&repo).unwrap();
+    let git_source = format!("git:{}#HEAD", url.as_str().trim_end_matches('/'));
+    std::fs::write(
+        cargo.join("Cargo.toml"),
+        "[package]\nname = 'user-package-fixture'\nversion = '0.1.0'\n",
+    )
+    .unwrap();
+    std::fs::write(cargo.join("src/lib.rs"), "pub fn fixture() {}").unwrap();
+    std::fs::write(
+        home.join("settings.json"),
+        serde_json::json!({"packages":[git_source, cargo]}).to_string(),
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pi"))
+        .current_dir(&workspace)
+        .env("PI_RS_HOME", &home)
+        .env_remove("PI_OFFLINE")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", directory.path().join("gitconfig"))
+        .args(["--no-trust", "--no-mcp", "--no-session", "--mode", "rpc"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(
+        child.stdin.take().unwrap(),
+        r#"{{"id":"user-packages","type":"get_commands"}}"#
+    )
+    .unwrap();
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.lines().any(|line| {
+            let response: serde_json::Value = serde_json::from_str(line).unwrap();
+            response["id"] == "user-packages" && response["success"] == true
+        }),
+        "{stdout}\n{stderr}"
+    );
+    let index: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(home.join("packages/index.json"))
+            .unwrap_or_else(|error| panic!("{error}\n{stderr}")),
+    )
+    .unwrap();
+    let packages = index.as_object().unwrap();
+    assert!(
+        packages
+            .values()
+            .any(|package| package["source"] == git_source),
+        "{index}\n{stderr}"
+    );
+    assert!(
+        packages.values().any(|package| {
+            package["root"].as_str().is_some_and(|root| {
+                Path::new(root).canonicalize().ok() == cargo.canonicalize().ok()
+            }) && package["version"] == "0.1.0"
+        }),
+        "{index}\n{stderr}"
+    );
+}
+
+#[test]
 fn installs_explicit_ref_and_preserves_legacy_at_sign_repository() {
     let directory = tempfile::tempdir().unwrap();
     let repo = directory.path().join("org@team/repo");

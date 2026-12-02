@@ -225,10 +225,14 @@ pub async fn command(args: &Cli, command: PackageCommand) -> Result<()> {
 }
 
 pub async fn prepare(args: &Cli) -> Result<()> {
-    prepare_with_cleanup(args, None).await
+    prepare_packages(args, None, true).await
 }
 
 pub(super) async fn prepare_with_cleanup(args: &Cli, cleanup: Option<&Children>) -> Result<()> {
+    prepare_packages(args, cleanup, args.terminal_managed_worker).await
+}
+
+async fn prepare_packages(args: &Cli, cleanup: Option<&Children>, terminal: bool) -> Result<()> {
     args.verify_project_workspace()?;
     let mut installed = index()?;
     let mut plan = resource_declarations(args, false)?;
@@ -265,9 +269,10 @@ pub(super) async fn prepare_with_cleanup(args: &Cli, cleanup: Option<&Children>)
         }
         if declaration.transient || !cached {
             let restricted = declaration.scope_order == 1 && !args.trusted;
+            let restrict_builds = restricted && terminal;
             // Cargo can read ambient workspace config and transitively build
-            // local dependencies. No automatic remote build is scoped here.
-            if is_remote && restricted {
+            // local dependencies. The terminal trust gate defers automatic builds.
+            if is_remote && restrict_builds {
                 continue;
             }
             eprintln!(
@@ -280,6 +285,7 @@ pub(super) async fn prepare_with_cleanup(args: &Cli, cleanup: Option<&Children>)
                 cleanup,
                 Some(args),
                 restricted,
+                restrict_builds,
             )
             .await
             {
@@ -1517,7 +1523,7 @@ fn remote(source: &str) -> bool {
 }
 
 async fn install(source: &str, offline: bool, cleanup: Option<&Children>) -> Result<Installed> {
-    install_with_registrations(source, offline, cleanup, None, false)
+    install_with_registrations(source, offline, cleanup, None, false, false)
         .await?
         .ok_or_else(deferred_preflight_package)
 }
@@ -1552,23 +1558,11 @@ async fn validate_package_executable(
     }
 }
 
-fn admit_user_package_preparation(args: &Cli, source: &str) -> Result<()> {
-    let path = Path::new(source);
-    if remote(source) || !super::project_trust::outside_untrusted_workspace(args, path)? {
+fn admit_user_package_preparation(args: &Cli, path: &Path) -> Result<()> {
+    if !super::project_trust::outside_untrusted_workspace(args, path)? {
         return Err(Error::Config(
             "package preparation requires a trusted source".into(),
         ));
-    }
-    if path.is_dir() {
-        match path.join("Cargo.toml").symlink_metadata() {
-            Ok(_) => {
-                return Err(Error::Config(
-                    "automatic Cargo preparation requires project trust".into(),
-                ));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
     }
     Ok(())
 }
@@ -1579,11 +1573,15 @@ async fn install_with_registrations(
     cleanup: Option<&Children>,
     activation: Option<&Cli>,
     restricted: bool,
+    restrict_builds: bool,
 ) -> Result<Option<Installed>> {
     let check_workspace = || activation.map_or(Ok(()), Cli::verify_project_workspace);
     check_workspace()?;
-    if restricted {
-        admit_user_package_preparation(activation.expect("automatic preparation"), source)?;
+    if restricted && !remote(source) {
+        admit_user_package_preparation(
+            activation.expect("automatic preparation"),
+            Path::new(source),
+        )?;
     }
     if offline && remote(source) {
         return Err(Error::Config(format!(
@@ -1739,11 +1737,7 @@ async fn install_with_registrations(
         root = root.parent().unwrap_or(Path::new(".")).into();
     }
     if restricted {
-        admit_user_package_preparation(
-            activation.expect("automatic preparation"),
-            root.to_str()
-                .ok_or_else(|| Error::Config("invalid package directory".into()))?,
-        )?;
+        admit_user_package_preparation(activation.expect("automatic preparation"), &root)?;
     }
     // Check both files before executable discovery or local/Git Cargo builds.
     // Registry `cargo install` above has already built the crate in order to
@@ -1760,7 +1754,7 @@ async fn install_with_registrations(
         .and_then(Value::as_str)
         .map(str::to_owned);
     if has_cargo_manifest {
-        if restricted {
+        if restrict_builds {
             return Err(Error::Config(
                 "automatic Cargo preparation requires project trust".into(),
             ));
@@ -2614,14 +2608,8 @@ mod tests {
         args.workspace = workspace;
         args.project_workspace =
             Some(super::super::project_trust::WorkspaceIdentity::capture(&args.workspace).unwrap());
-        assert!(admit_user_package_preparation(&args, alias.to_str().unwrap()).is_err());
-        assert!(admit_user_package_preparation(&args, user_packages.to_str().unwrap()).is_ok());
-        std::fs::write(
-            user_packages.join("Cargo.toml"),
-            "[package]\nname = 'fixture'\n",
-        )
-        .unwrap();
-        assert!(admit_user_package_preparation(&args, user_packages.to_str().unwrap()).is_err());
+        assert!(admit_user_package_preparation(&args, &alias).is_err());
+        assert!(admit_user_package_preparation(&args, &user_packages).is_ok());
     }
 
     #[test]
