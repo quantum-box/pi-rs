@@ -199,16 +199,17 @@ pub(super) fn user_trust_root(agent: &Path, workspace: &Path) -> Option<PathBuf>
     {
         return None;
     }
-    let agent_handle = same_file::Handle::from_path(&agent).ok()?;
-    let workspace_handle = same_file::Handle::from_path(workspace).ok()?;
-    let contains = |path: &Path, target: &same_file::Handle| {
-        path.ancestors().any(|ancestor| {
-            same_file::Handle::from_path(ancestor)
-                .as_ref()
-                .is_ok_and(|handle| handle == target)
+    let agent_key = (metadata.dev(), metadata.ino());
+    let workspace_metadata = workspace.metadata().ok()?;
+    let workspace_key = (workspace_metadata.dev(), workspace_metadata.ino());
+    let disjoint = |path: &Path, target| {
+        path.ancestors().all(|ancestor| {
+            ancestor
+                .metadata()
+                .is_ok_and(|metadata| (metadata.dev(), metadata.ino()) != target)
         })
     };
-    (!contains(workspace, &agent_handle) && !contains(&agent, &workspace_handle)).then_some(agent)
+    (disjoint(workspace, agent_key) && disjoint(&agent, workspace_key)).then_some(agent)
 }
 
 #[cfg(target_os = "macos")]

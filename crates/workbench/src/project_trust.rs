@@ -181,10 +181,7 @@ pub(super) fn resolve_initial(args: &mut super::Cli) -> Result<Option<bool>> {
         && !args.no_extensions
         && args.extension_flags.is_empty()
     {
-        let identity = WorkspaceIdentity::capture(&args.workspace)?;
-        args.workspace = identity.path().into();
-        args.project_workspace = Some(identity.clone());
-        return macos::resolve(args, &identity);
+        return macos::resolve(args, &super::config::agent_dir());
     }
     super::config::project_trust(&args.workspace, args.explicit_project_trust())
 }
@@ -192,7 +189,7 @@ pub(super) fn resolve_initial(args: &mut super::Cli) -> Result<Option<bool>> {
 #[cfg(target_os = "macos")]
 mod macos {
     use super::*;
-    use crate::config::{self, ProjectTrustVote};
+    use crate::config::{self, ProjectTrustVote, ResolvedProjectTrust};
     use crate::resource_paths::{UserTrustExtension, user_trust_extensions, user_trust_root};
     use pi_rs::Extension;
     use pi_rs_extensions::project_trust::{Decision, Vote};
@@ -219,56 +216,174 @@ mod macos {
         (deny file-read* (subpath (param "WORKSPACE")))
     "#;
 
-    pub(super) fn resolve(
-        args: &mut crate::Cli,
-        identity: &WorkspaceIdentity,
-    ) -> Result<Option<bool>> {
-        let agent = config::agent_dir();
-        let explicit = args.explicit_project_trust();
-        let registrations = &mut args.trust_registrations.0;
+    pub(super) fn resolve(args: &mut crate::Cli, agent: &Path) -> Result<Option<bool>> {
         let cancelled = &args.command_cancel;
+        let check_cancelled = || {
+            if cancelled.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            Ok(())
+        };
+        check_cancelled()?;
+        let workspace = args.workspace.canonicalize()?;
         let disabled = &args.disable_extension;
+        let decision = config::project_trust_before_preflight(&workspace, agent)?;
+        check_cancelled()?;
+        match decision {
+            Some(ResolvedProjectTrust::Host(trusted)) => {
+                args.workspace = workspace;
+                return Ok(Some(trusted));
+            }
+            Some(ResolvedProjectTrust::Native(_)) => {}
+            None => {
+                let sources = admission_sources(agent, &workspace, disabled);
+                check_cancelled()?;
+                match sources {
+                    Ok(sources) if sources.is_empty() => {
+                        args.workspace = workspace;
+                        return Ok(None);
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        warn(error.to_string());
+                        args.workspace = workspace;
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+
+        let identity = WorkspaceIdentity::capture(&workspace)?;
+        let check = || {
+            check_cancelled()?;
+            identity.verify(&args.workspace)
+        };
+        let registrations = &mut args.trust_registrations.0;
         let decision = config::resolve_project_trust_guarded(
-            &args.workspace,
-            explicit,
-            &agent,
-            Some(identity),
+            identity.path(),
+            None,
+            agent,
+            Some(&identity),
             |workspace| {
                 let workspace = workspace.to_owned();
-                let sources = admission_sources(&agent, &workspace, disabled);
-                let (sources, error) = match sources {
+                // Recheck admission after pinning the workspace. The probe above
+                // only determines whether pinning is needed.
+                let (sources, error) = match admission_sources(agent, &workspace, disabled) {
                     Ok(sources) => (sources, None),
                     Err(error) => (Vec::new(), Some(Err(error.to_string()))),
                 };
+                let check = &check;
                 error
                     .into_iter()
                     .chain(sources.into_iter().map(move |source| {
+                        check().map_err(|error| error.to_string())?;
                         let id = source.id.clone();
                         dispatch(&workspace, source, cancelled, registrations)
                             .map_err(|error| format!("{id}: {error}"))
                     }))
             },
-            |error| {
-                eprintln!(
-                    "Warning: project_trust: {}",
-                    error
-                        .chars()
-                        .take(400)
-                        .flat_map(char::escape_default)
-                        .collect::<String>()
-                )
-            },
-            || {
-                if cancelled.is_cancelled() {
-                    return Err(Error::Cancelled);
-                }
-                identity.verify(&args.workspace)
-            },
+            warn,
+            &check,
         )?;
-        if cancelled.is_cancelled() {
-            return Err(Error::Cancelled);
-        }
+        check()?;
+        args.workspace = identity.path().into();
+        args.project_workspace = Some(identity);
         Ok(decision)
+    }
+
+    fn warn(error: String) {
+        eprintln!(
+            "Warning: project_trust: {}",
+            error
+                .chars()
+                .take(400)
+                .flat_map(char::escape_default)
+                .collect::<String>()
+        );
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use clap::Parser;
+        use std::os::unix::fs::PermissionsExt;
+
+        #[test]
+        fn project_trust_host_decisions_and_empty_admission_skip_the_workspace_open() {
+            let root = tempfile::tempdir().unwrap();
+            let workspace = root.path().join("workspace");
+            let agent = root.path().join("agent");
+            std::fs::create_dir(&workspace).unwrap();
+            std::fs::create_dir_all(agent.join("extensions")).unwrap();
+            let settings = agent.join("settings.json");
+            let saved = agent.join("trust.json");
+            std::fs::set_permissions(&workspace, std::fs::Permissions::from_mode(0o100)).unwrap();
+            let result = std::panic::catch_unwind(|| {
+                let run = |expected, disabled| {
+                    let mut args = crate::Cli::parse_from(["pi"]);
+                    args.workspace = workspace.clone();
+                    if disabled {
+                        args.disable_extension.push("test-voter".into());
+                    }
+                    assert_eq!(resolve(&mut args, &agent).unwrap(), expected);
+                    assert!(args.project_workspace.is_none());
+                    assert!(args.trust_registrations.is_empty());
+                };
+                run(Some(true), false);
+                // An ancestor skill makes the host ask without reading the workspace.
+                std::fs::create_dir_all(root.path().join(".agents/skills")).unwrap();
+                run(None, false);
+                let mut admission = serde_json::json!({
+                    "extensions": ["extensions/voter"],
+                    "projectTrustExtensions": [{
+                        "path": "extensions/voter",
+                        "id": "test-voter",
+                        "sha256": "a".repeat(64)
+                    }]
+                });
+                std::fs::write(&settings, admission.to_string()).unwrap();
+                run(None, true);
+                admission["defaultProjectTrust"] = serde_json::json!("always");
+                std::fs::write(&settings, admission.to_string()).unwrap();
+                run(Some(true), false);
+                let path = workspace.canonicalize().unwrap();
+                std::fs::write(
+                    &saved,
+                    serde_json::json!({(path.to_string_lossy()): false}).to_string(),
+                )
+                .unwrap();
+                run(Some(false), false);
+            });
+            std::fs::set_permissions(&workspace, std::fs::Permissions::from_mode(0o700)).unwrap();
+            if let Err(panic) = result {
+                std::panic::resume_unwind(panic);
+            }
+        }
+
+        #[test]
+        fn project_trust_remembered_native_vote_keeps_the_workspace_pinned() {
+            let root = tempfile::tempdir().unwrap();
+            let workspace = root.path().join("workspace");
+            let agent = root.path().join("agent");
+            std::fs::create_dir(&workspace).unwrap();
+            std::fs::create_dir(&agent).unwrap();
+            let identity = WorkspaceIdentity::capture(&workspace).unwrap();
+            std::fs::write(
+                agent.join("native-project-trust.json"),
+                serde_json::json!({
+                    (identity.path().to_string_lossy()): {"trusted": true, "workspace": identity}
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let mut args = crate::Cli::parse_from(["pi"]);
+            args.workspace = workspace.clone();
+            assert_eq!(resolve(&mut args, &agent).unwrap(), Some(true));
+            assert!(args.project_workspace.is_some());
+            std::fs::rename(&workspace, root.path().join("old-workspace")).unwrap();
+            std::fs::create_dir(&workspace).unwrap();
+            assert!(args.verify_project_workspace().is_err());
+        }
     }
 
     fn admission_sources(

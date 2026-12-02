@@ -1302,9 +1302,10 @@ excludes targets that resolve into an unresolved or denied workspace. Cached
 package roots and candidate executables are checked too. Automatic user-package
 Cargo preparation and uncached remote installs wait for project trust during
 terminal activations and their managed workers. Print and RPC retain
-user-package preparation for external sources. The workspace
-is pinned on macOS when terminal startup can use native voting. Explicit trust
-overrides and disabled extensions skip this step.
+user-package preparation for external sources. On macOS, terminal startup pins
+the workspace when it can dispatch an admitted voter or uses a remembered
+native vote. Host policy and an empty voter list can resolve startup without
+opening the workspace directory for reading.
 Explicit CLI extension and package requests retain their separate authorization.
 
 Voter errors and undecided votes fall through to the next voter. If all abstain

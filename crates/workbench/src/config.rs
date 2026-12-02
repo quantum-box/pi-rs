@@ -986,16 +986,13 @@ where
         return Ok(explicit);
     }
     let workspace = workspace.canonicalize()?;
-    if let Some(decision) = existing_project_trust(&workspace, agent)? {
-        return Ok(Some(decision));
-    }
-    if !has_trust_requiring_project_resources(&workspace) {
-        return Ok(Some(true));
+    if let Some(decision) = project_trust_before_preflight(&workspace, agent)? {
+        return Ok(Some(decision.trusted()));
     }
     for vote in preflight(&workspace) {
         check()?;
         if let Some(decision) = existing_project_trust(&workspace, agent)? {
-            return Ok(Some(decision));
+            return Ok(Some(decision.trusted()));
         }
         match vote {
             Ok(Some(vote)) => {
@@ -1032,20 +1029,43 @@ where
 
 const NATIVE_TRUST_FILE: &str = "native-project-trust.json";
 
+pub(super) enum ResolvedProjectTrust {
+    Host(bool),
+    Native(bool),
+}
+
+impl ResolvedProjectTrust {
+    fn trusted(self) -> bool {
+        match self {
+            Self::Host(trusted) | Self::Native(trusted) => trusted,
+        }
+    }
+}
+
+pub(super) fn project_trust_before_preflight(
+    workspace: &Path,
+    agent: &Path,
+) -> Result<Option<ResolvedProjectTrust>> {
+    Ok(existing_project_trust(workspace, agent)?.or_else(|| {
+        (!has_trust_requiring_project_resources(workspace))
+            .then_some(ResolvedProjectTrust::Host(true))
+    }))
+}
+
 fn stored_project_trust(
     workspace: &Path,
     decisions: &Value,
     native_votes: Option<&Value>,
-) -> Option<bool> {
+) -> Option<ResolvedProjectTrust> {
     workspace.ancestors().find_map(|directory| {
         let key = directory.to_string_lossy();
         if let Some(value) = legacy_project_trust(directory, decisions) {
-            return Some(value);
+            return Some(ResolvedProjectTrust::Host(value));
         }
         let vote: SavedVote =
             serde_json::from_value(native_votes?.get(key.as_ref())?.clone()).ok()?;
         vote.workspace.verify(directory).ok()?;
-        Some(vote.trusted)
+        Some(ResolvedProjectTrust::Native(vote.trusted))
     })
 }
 
@@ -1061,10 +1081,10 @@ struct SavedVote {
     workspace: super::project_trust::WorkspaceIdentity,
 }
 
-fn existing_project_trust(workspace: &Path, agent: &Path) -> Result<Option<bool>> {
+fn existing_project_trust(workspace: &Path, agent: &Path) -> Result<Option<ResolvedProjectTrust>> {
     let decisions = read_object(&agent.join("trust.json"))?;
     if let Some(decision) = legacy_project_trust(workspace, &decisions) {
-        return Ok(Some(decision));
+        return Ok(Some(ResolvedProjectTrust::Host(decision)));
     }
     let native_votes = match read_object(&agent.join(NATIVE_TRUST_FILE)) {
         Ok(votes) => Some(votes),
@@ -1075,7 +1095,7 @@ fn existing_project_trust(workspace: &Path, agent: &Path) -> Result<Option<bool>
     };
     Ok(
         stored_project_trust(workspace, &decisions, native_votes.as_ref())
-            .or_else(|| default_project_trust(agent)),
+            .or_else(|| default_project_trust(agent).map(ResolvedProjectTrust::Host)),
     )
 }
 
@@ -1220,6 +1240,7 @@ fn record_canonical_trust(
     if preserve_saved
         && matches!(&native_votes, Ok(_) | Err(Error::Config(_)))
         && let Some(saved) = stored_project_trust(workspace, &decisions, native_votes.as_ref().ok())
+            .map(ResolvedProjectTrust::trusted)
             .or_else(|| default_project_trust(agent))
     {
         return Ok(saved);
@@ -2432,26 +2453,34 @@ mod tests {
             .unwrap()
         );
         assert_eq!(
-            super::existing_project_trust(current.path(), &agent).unwrap(),
+            super::existing_project_trust(current.path(), &agent)
+                .unwrap()
+                .map(super::ResolvedProjectTrust::trusted),
             Some(true)
         );
         super::save_canonical_trust(&agent, current.path().parent().unwrap(), false).unwrap();
         let child = current.path().join("child");
         std::fs::create_dir(&child).unwrap();
         assert_eq!(
-            super::existing_project_trust(&child, &agent).unwrap(),
+            super::existing_project_trust(&child, &agent)
+                .unwrap()
+                .map(super::ResolvedProjectTrust::trusted),
             Some(true)
         );
         super::save_canonical_trust(&agent, current.path(), false).unwrap();
         assert_eq!(
-            super::existing_project_trust(&child, &agent).unwrap(),
+            super::existing_project_trust(&child, &agent)
+                .unwrap()
+                .map(super::ResolvedProjectTrust::trusted),
             Some(false)
         );
         std::fs::remove_file(agent.join("trust.json")).unwrap();
         std::fs::rename(&workspace, root.path().join("remembered")).unwrap();
         std::fs::create_dir(&workspace).unwrap();
         assert_eq!(
-            super::existing_project_trust(current.path(), &agent).unwrap(),
+            super::existing_project_trust(current.path(), &agent)
+                .unwrap()
+                .map(super::ResolvedProjectTrust::trusted),
             None
         );
     }
