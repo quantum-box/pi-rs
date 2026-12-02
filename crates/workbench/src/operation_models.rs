@@ -1774,10 +1774,7 @@ impl Operations {
                 image_output(&body, output)?;
             }
             Api::OpenRouterImageGeneration => {
-                let output = data["output"]
-                    .as_array_mut()
-                    .expect("image operation output is initialized as an array");
-                openrouter_image_generation::response(&body, output)?;
+                data["output"] = Value::Array(openrouter_image_generation::response(&body)?);
             }
             Api::LlamaCppClassifier => unreachable!("handled before the single request"),
         }

@@ -365,6 +365,10 @@ async fn dedicated_route_preserves_provider_and_estimated_usage() {
     let server = tokio::spawn(async move {
         for body in [
             json!({"error":{"message":"fixture charged failure"},"usage":{"cost":0.125}}),
+            json!({"data":[{"b64_json":IMAGE,"media_type":"image/png"},{"b64_json":IMAGE}],
+                "usage":{"cost":0.25}}),
+            json!({"data":[{"b64_json":IMAGE,"media_type":"image/png"},
+                {"b64_json":"invalid!","media_type":"image/png"}],"usage":{"cost":0.5}}),
             json!({"data":[{"b64_json":IMAGE,"media_type":"image/png"}],"usage":{
                 "prompt_tokens":2,"completion_tokens":3,"total_tokens":9,
                 "completion_tokens_details":{"image_tokens":2,"reasoning_tokens":0}
@@ -388,9 +392,25 @@ async fn dedicated_route_preserves_provider_and_estimated_usage() {
         }
     });
     let call = generate(Some(r#"{aspectRatio:"16:9",size:"2K"}"#));
-    let reply = host.run(format!(
-        "{{ {call} text(result.stopReason); text(result.usage.cost.totalFromProvider); }}         {{ {call} text(result.output[0].mimeType); }}"
-    ), Default::default()).await;
+    let reply = host
+        .run(
+            format!(
+                r#"
+                {{ {call} text(result.stopReason); text(result.usage.cost.totalFromProvider); }}
+                for (const [cost, error] of [[0.25, "media type"], [0.5, "base64"]]) {{
+                    {call}
+                    if (result.stopReason !== "error" || result.output.length !== 0 ||
+                        !result.errorMessage.includes(error) ||
+                        result.usage?.cost.total !== cost || !result.usage.cost.totalFromProvider) {{
+                        throw new Error("invalid image response: " + JSON.stringify(result));
+                    }}
+                }}
+                {{ {call} text(result.output[0].mimeType); }}
+                "#
+            ),
+            Default::default(),
+        )
+        .await;
     assert!(!reply.outcome.is_error(), "{:?}", reply.outcome);
     assert!(reply.outcome.tool_content().contains("image/png"));
     assert!(reply.outcome.tool_content().contains("true"));
@@ -400,6 +420,6 @@ async fn dedicated_route_preserves_provider_and_estimated_usage() {
     assert_eq!(usage.image_output, Some(2));
     assert_eq!(usage.reasoning, Some(0));
     assert_eq!(usage.cost.total_from_provider, Some(false));
-    assert!((usage.cost.total - (0.125 + 0.000018)).abs() < 1e-12);
+    assert!((usage.cost.total - (0.125 + 0.25 + 0.5 + 0.000018)).abs() < 1e-12);
     server.await.unwrap();
 }

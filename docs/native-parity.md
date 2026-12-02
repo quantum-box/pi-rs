@@ -6414,11 +6414,11 @@ Usage estimates identify their total as locally calculated.
 The published OpenRouter catalog marks 56 of the 74 pinned image models as
 `/images`-only. Native sends these to `POST /images` with the prompt, optional
 references, aspect ratio and resolution. It accepts inline base64 images with
-an explicit media type and keeps provider-reported cost, including cost-only
-responses and responses with invalid image output. The pinned catalog also
-includes the published `imageOutput` rate for 65 of its image models. When a
-split is reported, its image tokens are priced separately within the existing
-output total. Native keeps configured `openrouter-images` entries on
+an explicit media type and publishes the images only after all inline blocks
+validate. Provider-reported cost survives a cost-only response or invalid image
+output. The pinned catalog includes the published `imageOutput` rate for 65
+of its image models. When a split is reported, its image tokens are priced
+separately within the existing output total. Native keeps configured `openrouter-images` entries on
 `/chat/completions` and accepts Pi's `openrouter-chat-images` spelling for that
 route. Configured entries can select `/images` with
 `openrouter-image-generation`.

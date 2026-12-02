@@ -49,7 +49,7 @@ pub(super) fn payload(entry: &Entry, context: &Value, options: &Value) -> Result
     Ok(payload)
 }
 
-pub(super) fn response(body: &Value, output: &mut Vec<Value>) -> Result<()> {
+pub(super) fn response(body: &Value) -> Result<Vec<Value>> {
     if body["error"].is_object() {
         if let Some(message) = body["error"]["message"]
             .as_str()
@@ -70,6 +70,7 @@ pub(super) fn response(body: &Value, output: &mut Vec<Value>) -> Result<()> {
         .as_array()
         .filter(|images| !images.is_empty())
         .ok_or_else(|| Error::Model("image provider returned no images".into()))?;
+    let mut output = Vec::new();
     for image in images {
         let Some(data) = image["b64_json"].as_str().filter(|data| !data.is_empty()) else {
             continue;
@@ -96,5 +97,5 @@ pub(super) fn response(body: &Value, output: &mut Vec<Value>) -> Result<()> {
             "image provider returned no inline image data".into(),
         ));
     }
-    Ok(())
+    Ok(output)
 }
