@@ -2387,19 +2387,14 @@ mod tests {
                 assert!(matches!(operation.invoke(unsupported, context()).await,
                     Outcome::Structured { data, .. } if data["stopReason"] == "error" &&
                         data["errorMessage"].as_str().unwrap().contains("does not support image input")));
-                let Outcome::Structured { data, .. } =
-                    operation.invoke(image_request.clone(), context()).await
-                else {
-                    panic!("Radius image invocation failed");
-                };
-                assert_eq!(data["stopReason"], "stop", "{data}");
-                assert_eq!(data["responseId"], "fixture-image");
-                assert_eq!(
-                    data["output"],
-                    json!([{"type":"text","text":"caption"},
-                    {"type":"image","mimeType":"image/png","data":"YQ=="}])
+                let reply = image_acceptance::run_radius_image_options(operation.clone()).await;
+                assert!(!reply.outcome.is_error(), "{:?}", reply.outcome);
+                assert!(
+                    reply
+                        .outcome
+                        .tool_content()
+                        .contains("Radius image options reached the gateway")
                 );
-                assert_eq!(data["usage"]["cost"]["total"], 0.25);
                 for diagnostic in [
                     "Pi Image returned an invalid image block",
                     "Pi Image returned HTTP 503 (service_unavailable)",
@@ -2623,11 +2618,17 @@ mod tests {
                     assert!(tenant);
                     let mut body = vec![0; length];
                     request.read_exact(&mut body).await.unwrap();
+                    let mut options = json!({"size":"1K"});
+                    if status == 200 {
+                        options["sessionId"] = json!("fixture-session");
+                        options["metadata"] =
+                            json!({"nested":{"enabled":true},"labels":["fixture"]});
+                    }
                     assert_eq!(
                         serde_json::from_slice::<Value>(&body).unwrap(),
                         json!({
                             "model":"radius-paint","context":{"input":[{"type":"text","text":"draw"}]},
-                            "options":{"size":"1K"}
+                            "options":options
                         })
                     );
                     if status == 206 {

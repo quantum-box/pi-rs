@@ -174,6 +174,33 @@ async fn fixture() -> (TcpListener, Arc<ImageHost>) {
     (listener, host)
 }
 
+pub(super) async fn run_radius_image_options(operations: Operations) -> ToolReply {
+    Arc::new(ImageHost {
+        operations,
+        progress: Mutex::default(),
+    })
+    .run(
+        r#"
+const result = await models.generateImages(
+    {provider:"radius", id:"radius-paint"},
+    {input:[{type:"text", text:"draw"}]},
+    {size:" 1K ", sessionId:"fixture-session", metadata:{nested:{enabled:true}, labels:["fixture"]}}
+);
+if (result.stopReason !== "stop" || result.responseId !== "fixture-image" ||
+    result.usage.cost.total !== 0.25 || result.output.length !== 2 ||
+    result.output[0].type !== "text" || result.output[0].text !== "caption" ||
+    result.output[1].type !== "image" || result.output[1].mimeType !== "image/png" ||
+    result.output[1].data !== "YQ==") {
+    throw new Error("unexpected Radius image result: " + JSON.stringify(result));
+}
+text("Radius image options reached the gateway");
+"#
+        .into(),
+        CancellationToken::new(),
+    )
+    .await
+}
+
 #[tokio::test]
 async fn codemode_openrouter_image_loopback_acceptance() {
     const CHILD: &str = "PI_RS_CODEMODE_IMAGE_ACCEPTANCE_CHILD";

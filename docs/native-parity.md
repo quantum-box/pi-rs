@@ -6496,13 +6496,14 @@ show the public fallback when a configured credential command is unresolved,
 without running the command or reading that account's catalogue cache.
 
 Generation sends a single `POST <baseUrl>/image` with the declared model,
-ordered input blocks, and supplied image options. The
-authenticated route uses the same origin check as Radius chat and decision
-discovery, and the request is never retried or redirected. Responses preserve
-ordered text and image blocks, the response ID, and usage, including a
-provider-reported cost without token counts. Native Codemode validates image
-MIME types and base64 and rejects malformed output without publishing a
-partial image result.
+ordered input blocks, and supplied image options. Native Codemode also accepts
+a string `sessionId` and an object `metadata` in the third argument and passes
+them to Pi Image. The authenticated route uses the same origin check as Radius
+chat and decision discovery, and the request is never retried or redirected.
+Responses preserve ordered text and image blocks, the response ID, and usage,
+including a provider-reported cost without token counts. Native Codemode
+validates image MIME types and base64 and rejects malformed output without
+publishing a partial image result.
 [Pinned Pi Image protocol](https://github.com/earendil-works/pi/blob/2126569de40d5595dd3f41f7af126001f04c1de0/packages/ai/src/api/pi-image.ts)
 
 ### Chat model connection and compatibility
