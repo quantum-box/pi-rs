@@ -10279,7 +10279,7 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
 
 #[cfg(unix)]
 #[test]
-fn single_command_session_lifecycle_persists_custom_entries() {
+fn json_session_start_emits_committed_custom_entry_before_first_turn() {
     use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let extension = root.path().join("lifecycle.py");
@@ -10305,6 +10305,13 @@ else:
 "##).unwrap();
     std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
     let session_path = root.path().join("session.jsonl");
+    Session::open(&session_path)
+        .unwrap()
+        .append_custom_entry(pi_rs::CustomEntry {
+            custom_type: "existing".into(),
+            data: Some(json!("already in history")),
+        })
+        .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let endpoint = format!(
@@ -10379,7 +10386,7 @@ else:
             "--extension",
         ])
         .arg(&extension)
-        .args(["--print", "same input"])
+        .args(["--mode", "json", "same input"])
         .stdin(Stdio::null())
         .output()
         .unwrap();
@@ -10389,6 +10396,35 @@ else:
         String::from_utf8_lossy(&output.stderr)
     );
     server.join().unwrap();
+    let events: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events[0]["type"], "session");
+    let startup_events: Vec<_> = events
+        .iter()
+        .filter_map(|event| event["type"].as_str())
+        .filter(|kind| matches!(*kind, "session" | "entry_appended" | "agent_start"))
+        .collect();
+    assert_eq!(
+        startup_events,
+        ["session", "entry_appended", "agent_start"],
+        "{events:?}"
+    );
+    let appended: Vec<_> = events
+        .iter()
+        .filter(|event| event["type"] == "entry_appended")
+        .collect();
+    assert_eq!(appended.len(), 1);
+    assert_eq!(appended[0]["entry"]["type"], "custom");
+    assert_eq!(appended[0]["entry"]["customType"], "lifecycle");
+    assert_eq!(
+        appended[0]["entry"]["data"],
+        json!({"event":"session_start"})
+    );
+    assert!(appended[0]["entry"]["id"].is_string());
+    assert!(appended[0]["entry"]["timestamp"].is_string());
     let session = Session::open(session_path).unwrap();
     let entries: Vec<_> = session
         .branch()
