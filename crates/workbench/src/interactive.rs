@@ -1452,6 +1452,7 @@ struct View {
     terminal_closed: bool,
     thinking_settings: Option<ThinkingSettings>,
     toggle_settings_parent: Option<Picker>,
+    settings_initial_wheel_lines: Option<u64>,
     anthropic_subscription_warning_shown: bool,
     pending_thinking: Option<PendingThinking>,
     session_name: Option<String>,
@@ -8849,6 +8850,7 @@ pub(super) async fn run(
                         } else if input.trim() == "/changelog" {
                             view.append_entry(Entry::Changelog(changelog::full()));
                         } else if input.trim() == "/settings" {
+                            view.settings_initial_wheel_lines = settings_wheel_lines(&args);
                             view.picker = Some(Picker::new(
                                 "Settings",
                                 settings_items(&args, &view, worker.as_ref()),
@@ -10445,6 +10447,12 @@ fn toggle_settings_items(args: &Cli, title: &str) -> Vec<Item> {
     .collect()
 }
 
+fn settings_wheel_lines(args: &Cli) -> Option<u64> {
+    args.settings.value()["fullscreenWheelScrollLines"]
+        .as_f64()
+        .map(|value| value.clamp(1.0, 100.0).floor() as u64)
+}
+
 fn settings_items(args: &Cli, view: &View, worker: Option<&Worker>) -> Vec<Item> {
     let cache_mode = args.settings.cache_warming_mode();
     let next_cache_mode = match cache_mode {
@@ -10491,10 +10499,7 @@ fn settings_items(args: &Cli, view: &View, worker: Option<&Worker>) -> Vec<Item>
         .string("sessionShareDestination")
         .unwrap_or("auto");
     let trust = args.settings.string("defaultProjectTrust").unwrap_or("ask");
-    let wheel = &args.settings.value()["fullscreenWheelScrollLines"];
-    let wheel_lines = wheel
-        .as_f64()
-        .map(|value| value.clamp(1.0, 100.0).floor() as u64);
+    let wheel_lines = settings_wheel_lines(args);
     let escape = args.settings.string("doubleEscapeAction").unwrap_or("tree");
     let next_escape = match escape {
         "tree" => "fork",
@@ -10806,7 +10811,9 @@ fn settings_items(args: &Cli, view: &View, worker: Option<&Worker>) -> Vec<Item>
                     None => json!(1),
                     Some(current) => [1, 2, 3, 5, 10]
                         .into_iter()
-                        .find(|value| *value > current)
+                        .chain(view.settings_initial_wheel_lines)
+                        .filter(|value| *value > current)
+                        .min()
                         .map_or_else(|| json!("auto"), |value| json!(value)),
                 },
             ),

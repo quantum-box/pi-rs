@@ -3991,13 +3991,17 @@ fn follow_up_confirms_a_file_completion_and_leaves_the_draft_editable() {
 #[test]
 fn autocomplete_settings_cycle_starts_at_first_preset_for_custom_value() {
     for mode in ["regular", "fullscreen"] {
-        check_numeric_setting_cycle(
+        check_setting_cycle(
             mode,
             r#"{"autocompleteMaxVisible":4}"#,
             "Autocomplete max items",
             "autocompleteMaxVisible",
             "4",
-            &[3, 5, 7],
+            &[
+                serde_json::json!(3),
+                serde_json::json!(5),
+                serde_json::json!(7),
+            ],
         );
     }
 }
@@ -4005,24 +4009,48 @@ fn autocomplete_settings_cycle_starts_at_first_preset_for_custom_value() {
 #[test]
 fn settings_treats_integer_equivalent_editor_padding_as_the_same_preset() {
     for mode in ["regular", "fullscreen"] {
-        check_numeric_setting_cycle(
+        check_setting_cycle(
             mode,
             r#"{"editorPaddingX":2.0}"#,
             "Editor padding",
             "editorPaddingX",
             "2",
-            &[3, 0],
+            &[serde_json::json!(3), serde_json::json!(0)],
         );
     }
 }
 
-fn check_numeric_setting_cycle(
+#[test]
+fn settings_keeps_custom_fullscreen_wheel_speed_in_the_cycle() {
+    use serde_json::json;
+
+    for mode in ["regular", "fullscreen"] {
+        check_setting_cycle(
+            mode,
+            r#"{"fullscreenWheelScrollLines":7}"#,
+            "Fullscreen wheel scrolling",
+            "fullscreenWheelScrollLines",
+            "7",
+            &[
+                json!(10),
+                json!("auto"),
+                json!(1),
+                json!(2),
+                json!(3),
+                json!(5),
+                json!(7),
+            ],
+        );
+    }
+}
+
+fn check_setting_cycle(
     mode: &str,
     settings: &str,
     label: &str,
     key: &str,
     initial_value: &str,
-    expected: &[u64],
+    expected: &[serde_json::Value],
 ) {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
@@ -4109,8 +4137,11 @@ fn check_numeric_setting_cycle(
     });
     for expected in expected {
         master.write_all(b"\r").unwrap();
+        let display = expected
+            .as_str()
+            .map_or_else(|| expected.to_string(), str::to_owned);
         output_until(&mut master, |text| {
-            settings_row_shows(text, label, &expected.to_string())
+            settings_row_shows(text, label, &display)
         });
         let saved: serde_json::Value =
             serde_json::from_slice(&std::fs::read(home.join("settings.json")).unwrap()).unwrap();
