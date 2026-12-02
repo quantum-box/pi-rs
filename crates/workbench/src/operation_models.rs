@@ -1220,7 +1220,12 @@ impl Operations {
             else {
                 return Vec::new();
             };
-            let Ok(Some(catalog)) = radius.catalog().await else {
+            let catalog = if kind == Kind::Image {
+                radius.image_catalog().await
+            } else {
+                radius.catalog().await
+            };
+            let Ok(Some(catalog)) = catalog else {
                 return Vec::new();
             };
             radius_entries(&catalog, kind)
@@ -2133,6 +2138,72 @@ mod tests {
             operation.invoke(args, context()).await,
             Outcome::Failed(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn radius_image_listing_uses_baseline_only_before_default_catalog_exists() {
+        use clap::Parser;
+        use sha2::{Digest, Sha256};
+
+        const CHILD: &str = "PI_RS_RADIUS_IMAGE_BASELINE_FIXTURE";
+        const KEY: &str = "image-baseline-fixture";
+        if let Ok(mode) = std::env::var(CHILD) {
+            let mut args = Cli::parse_from(["pi"]);
+            args.model_profiles =
+                super::super::model_profiles::Profiles::load(&Keys::default()).unwrap();
+            let operations = Operations::new(&args).unwrap();
+            let list = json!({"action":"list","type":"image","provider":"radius"});
+            let context = || ToolContext {
+                operation_id: uuid::Uuid::nil(),
+                cancellation: Default::default(),
+            };
+            let Outcome::Structured { data, .. } = operations.invoke(list, context()).await else {
+                panic!("expected image catalogue");
+            };
+            if mode == "default" {
+                assert!(
+                    data.as_array().unwrap().iter().any(|model| {
+                        model["id"] == "gemini-nano-banana-2.1" && model["api"] == "pi-image"
+                    }),
+                    "{data}"
+                );
+            } else {
+                assert_eq!(data, json!([]));
+            }
+            return;
+        }
+
+        for (mode, gateway) in [
+            ("default", "https://radius.pi.dev/"),
+            ("cached-empty", "https://radius.pi.dev/"),
+            ("custom", "https://custom.example/"),
+        ] {
+            let profile = tempfile::tempdir().unwrap();
+            if mode == "cached-empty" {
+                std::fs::write(
+                    profile.path().join("radius-models.json"),
+                    json!({
+                        "origin": gateway, "account": format!("key:{:x}", Sha256::digest(KEY)),
+                        "baseUrl": "https://radius.pi.dev/v1", "models": [], "images": []
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+            }
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "operation_models::tests::radius_image_listing_uses_baseline_only_before_default_catalog_exists"])
+                .env(CHILD, mode)
+                .env("PI_RS_HOME", profile.path())
+                .env("PI_RADIUS_GATEWAY", gateway)
+                .env("RADIUS_API_KEY", if mode == "cached-empty" { KEY } else { "" })
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{mode}: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+        }
     }
 
     #[tokio::test]

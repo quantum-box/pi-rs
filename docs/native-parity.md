@@ -6484,10 +6484,16 @@ spills the generated text to a file. No live OpenRouter account was used.
 
 ### Radius image generation
 
-Codemode lists Radius image models from the authenticated gateway catalogue.
-The local catalogue cache is bound to the gateway and account, and supports
-offline listing. Generation sends a single `POST <baseUrl>/image` with the
-declared model, ordered input blocks, and supplied image options. The
+Codemode lists Radius image models from the authenticated gateway catalogue
+and ignores unknown input and output modalities. Before the first catalogue
+is available, the default Radius gateway uses the bundled image models.
+A fetched or cached catalogue replaces that fallback, including when it has
+no images. Custom gateways use their own catalogues. The local cache is bound
+to the gateway and account and supports offline listing. The bundled image
+snapshot comes from the default gateway's public `/v1/config`.
+
+Generation sends a single `POST <baseUrl>/image` with the declared model,
+ordered input blocks, and supplied image options. The
 authenticated route uses the same origin check as Radius chat and decision
 discovery, and the request is never retried or redirected. Responses preserve
 ordered text and image blocks, the response ID, and usage, including a
