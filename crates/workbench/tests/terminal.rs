@@ -1825,6 +1825,7 @@ fn terminal_reports_persistent_resume_command_and_keeps_token_out_of_children() 
     }
     let session_path = workspace.join("session with spaces.jsonl");
     let session_dir = workspace.join("new journals");
+    let profile = workspace.join("profile with spaces");
     pi_rs::Session::open(&session_path)
         .unwrap()
         .append_user_with_images("resume test transcript".into(), vec![], None)
@@ -1880,6 +1881,8 @@ fn terminal_reports_persistent_resume_command_and_keeps_token_out_of_children() 
                 "--workspace",
             ])
             .arg(&workspace)
+            .arg("--agent-dir")
+            .arg(&profile)
             .arg("--session")
             .arg(&session_path)
             .arg("--session-dir")
@@ -1898,6 +1901,8 @@ fn terminal_reports_persistent_resume_command_and_keeps_token_out_of_children() 
             path.to_str().unwrap(),
             "--workspace",
             workspace.to_str().unwrap(),
+            "--agent-dir",
+            profile.to_str().unwrap(),
             "--no-trust",
             "--no-mcp",
             "--offline",
@@ -1937,11 +1942,15 @@ fn terminal_reports_persistent_resume_command_and_keeps_token_out_of_children() 
         verify(text, &new_path)
     });
     master
-        .write_all(b"!test -z \"${OSC7577_TOKEN+x}\" && touch child-token-absent\r")
+        .write_all(b"!test -z \"${OSC7577_TOKEN+x}\" && test \"$PI_RS_HOME\" = \"$PI_CODING_AGENT_DIR\" && printf %s \"$PI_RS_HOME\" > child-profile && touch child-token-absent\r")
         .unwrap();
     output_until_with_timeout(&mut master, Duration::from_secs(20), |_| {
         workspace.join("child-token-absent").is_file()
     });
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("child-profile")).unwrap(),
+        profile.to_str().unwrap()
+    );
     master.write_all(b"/quit\r").unwrap();
     output_until(&mut master, |text| {
         resume_report_bodies(text, TOKEN).any(|body| body.ends_with(":clear=1"))
@@ -2445,7 +2454,7 @@ fn terminal_image_interrupt_during_reload_keeps_regular_transcript() {
     );
     output_until(&mut master, |text| {
         record_erase(text);
-        text.contains("Resume this session with pi --session")
+        text.contains("Resume this session with pi --agent-dir") && text.contains(" --session ")
     });
     let deadline = Instant::now() + Duration::from_secs(5);
     let status = loop {
@@ -6002,6 +6011,20 @@ fn exit_during_shell_restores_terminal_and_drains_late_key_release() {
         0
     );
     let original = unsafe { original.assume_init() };
+    // Open the slave separately so nonblocking reads in the test cannot
+    // change the file status flags of the child's inherited stdio.
+    use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
+    let mut slave_name = [0; libc::PATH_MAX as usize];
+    assert_eq!(
+        unsafe { libc::ttyname_r(slave.as_raw_fd(), slave_name.as_mut_ptr(), slave_name.len()) },
+        0
+    );
+    let slave_name = unsafe { std::ffi::CStr::from_ptr(slave_name.as_ptr()) };
+    let mut input_probe = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
+        .open(std::ffi::OsStr::from_bytes(slave_name.to_bytes()))
+        .unwrap();
     #[cfg(debug_assertions)]
     let barrier_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     #[cfg(debug_assertions)]
@@ -6080,19 +6103,13 @@ fn exit_during_shell_restores_terminal_and_drains_late_key_release() {
         );
         std::thread::sleep(Duration::from_millis(5));
     }
-    let flags = unsafe { libc::fcntl(slave.as_raw_fd(), libc::F_GETFL) };
-    assert_eq!(
-        unsafe { libc::fcntl(slave.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
-        0
-    );
     // Canonical input is released only after a newline, so complete the line
     // to reveal any escape bytes that the shutdown left for the parent shell.
     master.write_all(b"\n").unwrap();
     let mut remaining = [0; 64];
-    let mut slave = slave;
     let deadline = Instant::now() + Duration::from_secs(1);
     loop {
-        match slave.read(&mut remaining) {
+        match input_probe.read(&mut remaining) {
             Ok(count) if count > 0 => {
                 assert_eq!(
                     &remaining[..count],
@@ -6111,14 +6128,28 @@ fn exit_during_shell_restores_terminal_and_drains_late_key_release() {
         std::thread::sleep(Duration::from_millis(5));
     }
     let deadline = Instant::now() + Duration::from_secs(15);
+    let mut shutdown_output = Vec::new();
     loop {
-        if let Some(status) = process.0.try_wait().unwrap() {
-            assert!(status.success(), "interactive process failed: {status}");
+        let status = process.0.try_wait().unwrap();
+        // Both child output streams share the PTY. Drain after try_wait as
+        // well, so the final panic message is captured even on a quick exit.
+        // The nonblocking read retains any bytes read before WouldBlock.
+        let _ = (&mut master)
+            .take(64 * 1024)
+            .read_to_end(&mut shutdown_output);
+        if let Some(status) = status {
+            assert!(
+                status.success(),
+                "interactive process failed: {status}\nchild PTY shutdown output:\n{}",
+                String::from_utf8_lossy(&shutdown_output).escape_debug()
+            );
             break;
         }
-        assert!(Instant::now() < deadline, "worker shutdown did not finish");
-        let mut output = [0; 8192];
-        let _ = master.read(&mut output);
+        assert!(
+            Instant::now() < deadline,
+            "worker shutdown did not finish\nchild PTY shutdown output:\n{}",
+            String::from_utf8_lossy(&shutdown_output).escape_debug()
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
 }
