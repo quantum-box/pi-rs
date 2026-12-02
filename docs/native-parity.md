@@ -724,9 +724,19 @@ for dispatch.
 JSON and RPC `message_update` events include Pi's top-level `usage` object.
 Its counters start at zero and use the reported totals once the provider
 finishes. Providers that report usage incrementally in Pi can therefore expose
-nonzero counts earlier there. Native retains cumulative `message` and `partial`
-snapshots, which grow with streamed content. Fragmented provider
-IDs or names can be incomplete in `toolcall_start`; the final call is authoritative.
+nonzero counts earlier there. Native RPC, `--mode json --trace`, and
+`--mode json run` retain cumulative `message` and
+`assistantMessageEvent.partial` snapshots. Native RPC retains these snapshots
+to preserve the [#400 redaction contract](https://github.com/quantum-box/pi-rs/pull/400):
+the redacted placeholder and `redacted: true` are visible in the
+`thinking_start` snapshot.
+
+Default Pi-style `--mode json` omits both cumulative fields. To migrate a
+consumer that reads them, build live previews from indexed
+`assistantMessageEvent` deltas and use `message_end.message` as the
+authoritative completed message. Consumers that need cumulative snapshots can
+use `--mode json --trace` or `--mode json run`. Fragmented provider IDs or names
+can be incomplete in `toolcall_start`; the final call is authoritative.
 Failed live assistant messages include a fixed `errorMessage` based on the
 native failure classification, including cancellation and retryable failures.
 Unlike Pi, native live failures do not retain provider error text in the journal
