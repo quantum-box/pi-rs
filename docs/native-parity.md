@@ -1305,7 +1305,10 @@ terminal activations and their managed workers. Print and RPC retain
 user-package preparation for external sources. On macOS, terminal startup pins
 the workspace when it can dispatch an admitted voter or uses a remembered
 native vote. Host policy and an empty voter list can resolve startup without
-opening the workspace directory for reading.
+opening the workspace directory for reading. Implicit approval for an empty
+project carries a metadata identity into settings and resource loading. If the
+directory is searchable but cannot be opened for a configured voter, startup
+offers manual approval.
 Explicit CLI extension and package requests retain their separate authorization.
 
 Voter errors and undecided votes fall through to the next voter. If all abstain

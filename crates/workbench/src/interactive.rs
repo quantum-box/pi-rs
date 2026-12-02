@@ -11504,8 +11504,8 @@ fn restore_workspace_with_trust(args: &mut Cli, initial_terminal: bool) -> Resul
         }
         args.workspace = path;
     }
-    if !initial_terminal && args.project_workspace.is_some() {
-        let identity = super::project_trust::WorkspaceIdentity::capture(&args.workspace)?;
+    if !initial_terminal && let Some(previous) = &args.project_workspace {
+        let identity = previous.capture_replacement(&args.workspace)?;
         args.workspace = identity.path().into();
         args.project_workspace = Some(identity);
     }
@@ -14868,8 +14868,8 @@ exit {exit}
                 args.workspace = workspace.clone();
                 args.session = directory.path().join("session.jsonl");
                 super::restore_workspace_with_trust(&mut args, true).unwrap();
-                assert!(args.project_workspace.is_none());
                 if flag == "--no-trust" {
+                    assert!(args.project_workspace.is_none());
                     assert!(!args.trusted);
                     assert!(
                         super::super::project_trust::outside_untrusted_workspace(

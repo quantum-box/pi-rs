@@ -1032,12 +1032,14 @@ const NATIVE_TRUST_FILE: &str = "native-project-trust.json";
 pub(super) enum ResolvedProjectTrust {
     Host(bool),
     Native(bool),
+    NoProjectResources,
 }
 
 impl ResolvedProjectTrust {
     fn trusted(self) -> bool {
         match self {
             Self::Host(trusted) | Self::Native(trusted) => trusted,
+            Self::NoProjectResources => true,
         }
     }
 }
@@ -1048,7 +1050,7 @@ pub(super) fn project_trust_before_preflight(
 ) -> Result<Option<ResolvedProjectTrust>> {
     Ok(existing_project_trust(workspace, agent)?.or_else(|| {
         (!has_trust_requiring_project_resources(workspace))
-            .then_some(ResolvedProjectTrust::Host(true))
+            .then_some(ResolvedProjectTrust::NoProjectResources)
     }))
 }
 

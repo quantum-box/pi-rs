@@ -13,21 +13,34 @@ pub(super) struct WorkspaceIdentity {
     device: u64,
     inode: u64,
     created: Option<std::time::SystemTime>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    metadata_only: bool,
     #[serde(skip)]
     _directory: Option<std::sync::Arc<std::fs::File>>,
 }
 
 impl WorkspaceIdentity {
     pub(super) fn capture(path: &Path) -> Result<Self> {
+        Self::capture_with_mode(path, false)
+    }
+
+    fn capture_with_mode(path: &Path, metadata_only: bool) -> Result<Self> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
             let path = path.canonicalize()?;
-            let directory = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-                .open(&path)?;
-            let metadata = directory.metadata()?;
+            let (metadata, directory) = if metadata_only {
+                (path.symlink_metadata()?, None)
+            } else {
+                let directory = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                    .open(&path)?;
+                (directory.metadata()?, Some(directory.into()))
+            };
+            if !metadata.is_dir() {
+                return Err(Error::Config("project workspace is not a directory".into()));
+            }
             let created = if cfg!(target_os = "macos") {
                 Some(metadata.created()?)
             } else {
@@ -38,12 +51,13 @@ impl WorkspaceIdentity {
                 device: metadata.dev(),
                 inode: metadata.ino(),
                 created,
-                _directory: Some(directory.into()),
+                metadata_only,
+                _directory: directory,
             })
         }
         #[cfg(not(unix))]
         {
-            let _ = path;
+            let _ = (path, metadata_only);
             Err(Error::Config(
                 "project workspace identity is unsupported".into(),
             ))
@@ -58,8 +72,21 @@ impl WorkspaceIdentity {
         self.reopen(path).map(drop)
     }
 
+    pub(super) fn capture_replacement(&self, path: &Path) -> Result<Self> {
+        if self.metadata_only {
+            Self::capture_with_mode(path, true)
+        } else {
+            Self::capture(path)
+        }
+    }
+
     pub(super) fn reopen(&self, path: &Path) -> Result<Self> {
-        let current = Self::capture(path)?;
+        let current = self.capture_replacement(path)?;
+        self.check_same_directory(&current)?;
+        Ok(current)
+    }
+
+    fn check_same_directory(&self, current: &Self) -> Result<()> {
         if current.path != self.path
             || current.device != self.device
             || current.inode != self.inode
@@ -69,7 +96,7 @@ impl WorkspaceIdentity {
                 "project workspace changed; reopen it to resolve trust again".into(),
             ));
         }
-        Ok(current)
+        Ok(())
     }
 }
 
@@ -177,10 +204,7 @@ impl Registrations {
 
 pub(super) fn resolve_initial(args: &mut super::Cli) -> Result<Option<bool>> {
     #[cfg(target_os = "macos")]
-    if args.explicit_project_trust().is_none()
-        && !args.no_extensions
-        && args.extension_flags.is_empty()
-    {
+    if args.explicit_project_trust().is_none() {
         return macos::resolve(args, &super::config::agent_dir());
     }
     super::config::project_trust(&args.workspace, args.explicit_project_trust())
@@ -225,35 +249,63 @@ mod macos {
             Ok(())
         };
         check_cancelled()?;
-        let workspace = args.workspace.canonicalize()?;
+        let observed = WorkspaceIdentity::capture_with_mode(&args.workspace, true)?;
+        let workspace = observed.path();
         let disabled = &args.disable_extension;
-        let decision = config::project_trust_before_preflight(&workspace, agent)?;
+        let allow_voting = !args.no_extensions && args.extension_flags.is_empty();
+        let decision = config::project_trust_before_preflight(workspace, agent)?;
         check_cancelled()?;
         match decision {
             Some(ResolvedProjectTrust::Host(trusted)) => {
-                args.workspace = workspace;
+                if allow_voting {
+                    args.workspace = workspace.into();
+                }
+                return Ok(Some(trusted));
+            }
+            Some(ResolvedProjectTrust::NoProjectResources) => {
+                observed.verify(&args.workspace)?;
+                args.workspace = workspace.into();
+                args.project_workspace = Some(observed);
+                return Ok(Some(true));
+            }
+            Some(ResolvedProjectTrust::Native(trusted)) if !allow_voting => {
                 return Ok(Some(trusted));
             }
             Some(ResolvedProjectTrust::Native(_)) => {}
+            None if !allow_voting => return Ok(None),
             None => {
-                let sources = admission_sources(agent, &workspace, disabled);
+                let sources = admission_sources(agent, workspace, disabled);
                 check_cancelled()?;
                 match sources {
                     Ok(sources) if sources.is_empty() => {
-                        args.workspace = workspace;
+                        args.workspace = workspace.into();
                         return Ok(None);
                     }
                     Ok(_) => {}
                     Err(error) => {
                         warn(error.to_string());
-                        args.workspace = workspace;
+                        args.workspace = workspace.into();
                         return Ok(None);
                     }
                 }
             }
         }
 
-        let identity = WorkspaceIdentity::capture(&workspace)?;
+        let identity = match WorkspaceIdentity::capture(workspace) {
+            Ok(identity) => identity,
+            Err(Error::Io(error))
+                if decision.is_none() && error.kind() == std::io::ErrorKind::PermissionDenied =>
+            {
+                check_cancelled()?;
+                observed.verify(&args.workspace)?;
+                warn(format!("cannot open workspace for native voting: {error}"));
+                args.workspace = workspace.into();
+                args.project_workspace = Some(observed);
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        observed.check_same_directory(&identity)?;
         let check = || {
             check_cancelled()?;
             identity.verify(&args.workspace)
@@ -319,20 +371,24 @@ mod macos {
             let saved = agent.join("trust.json");
             std::fs::set_permissions(&workspace, std::fs::Permissions::from_mode(0o100)).unwrap();
             let result = std::panic::catch_unwind(|| {
-                let run = |expected, disabled| {
+                let run = |expected, disabled, metadata_only: bool| {
                     let mut args = crate::Cli::parse_from(["pi"]);
                     args.workspace = workspace.clone();
                     if disabled {
                         args.disable_extension.push("test-voter".into());
                     }
                     assert_eq!(resolve(&mut args, &agent).unwrap(), expected);
-                    assert!(args.project_workspace.is_none());
+                    assert_eq!(
+                        args.project_workspace
+                            .as_ref()
+                            .map(|identity| identity.metadata_only),
+                        metadata_only.then_some(true)
+                    );
                     assert!(args.trust_registrations.is_empty());
                 };
-                run(Some(true), false);
                 // An ancestor skill makes the host ask without reading the workspace.
                 std::fs::create_dir_all(root.path().join(".agents/skills")).unwrap();
-                run(None, false);
+                run(None, false, false);
                 let mut admission = serde_json::json!({
                     "extensions": ["extensions/voter"],
                     "projectTrustExtensions": [{
@@ -342,22 +398,58 @@ mod macos {
                     }]
                 });
                 std::fs::write(&settings, admission.to_string()).unwrap();
-                run(None, true);
+                run(None, true, false);
+                if Path::new(SANDBOX).is_file() && unsafe { libc::geteuid() } != 0 {
+                    assert_eq!(
+                        admission_sources(&agent, &workspace.canonicalize().unwrap(), &[])
+                            .unwrap()
+                            .len(),
+                        1
+                    );
+                    run(None, false, true);
+                }
                 admission["defaultProjectTrust"] = serde_json::json!("always");
                 std::fs::write(&settings, admission.to_string()).unwrap();
-                run(Some(true), false);
+                run(Some(true), false, false);
                 let path = workspace.canonicalize().unwrap();
                 std::fs::write(
                     &saved,
                     serde_json::json!({(path.to_string_lossy()): false}).to_string(),
                 )
                 .unwrap();
-                run(Some(false), false);
+                run(Some(false), false, false);
             });
             std::fs::set_permissions(&workspace, std::fs::Permissions::from_mode(0o700)).unwrap();
             if let Err(panic) = result {
                 std::panic::resume_unwind(panic);
             }
+        }
+
+        #[test]
+        fn project_trust_implicit_approval_rejects_replacement_before_settings_reload() {
+            let root = tempfile::tempdir().unwrap();
+            let workspace = root.path().join("workspace");
+            let agent = root.path().join("agent");
+            std::fs::create_dir(&workspace).unwrap();
+            std::fs::create_dir(&agent).unwrap();
+            std::fs::set_permissions(&workspace, std::fs::Permissions::from_mode(0o100)).unwrap();
+            let mut args = crate::Cli::parse_from(["pi"]);
+            args.workspace = workspace.clone();
+            let decision = resolve(&mut args, &agent);
+            std::fs::set_permissions(&workspace, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+            assert_eq!(decision.unwrap(), Some(true));
+            let identity = args.project_workspace.as_ref().unwrap();
+            assert!(identity.metadata_only);
+            let snapshot: WorkspaceIdentity =
+                serde_json::from_value(serde_json::to_value(identity).unwrap()).unwrap();
+            assert!(snapshot.reopen(&args.workspace).unwrap().metadata_only);
+
+            std::fs::rename(&workspace, root.path().join("old-workspace")).unwrap();
+            std::fs::create_dir_all(workspace.join(".pi")).unwrap();
+            std::fs::write(workspace.join(".pi/settings.json"), "{}").unwrap();
+            assert!(args.verify_project_workspace().is_err());
+            assert!(snapshot.reopen(&args.workspace).is_err());
         }
 
         #[test]
