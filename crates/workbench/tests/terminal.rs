@@ -5948,6 +5948,20 @@ fn exit_during_shell_restores_terminal_and_drains_late_key_release() {
         0
     );
     let original = unsafe { original.assume_init() };
+    // Open the slave separately so nonblocking reads in the test cannot
+    // change the file status flags of the child's inherited stdio.
+    use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
+    let mut slave_name = [0; libc::PATH_MAX as usize];
+    assert_eq!(
+        unsafe { libc::ttyname_r(slave.as_raw_fd(), slave_name.as_mut_ptr(), slave_name.len()) },
+        0
+    );
+    let slave_name = unsafe { std::ffi::CStr::from_ptr(slave_name.as_ptr()) };
+    let mut input_probe = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
+        .open(std::ffi::OsStr::from_bytes(slave_name.to_bytes()))
+        .unwrap();
     #[cfg(debug_assertions)]
     let barrier_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     #[cfg(debug_assertions)]
@@ -6026,19 +6040,13 @@ fn exit_during_shell_restores_terminal_and_drains_late_key_release() {
         );
         std::thread::sleep(Duration::from_millis(5));
     }
-    let flags = unsafe { libc::fcntl(slave.as_raw_fd(), libc::F_GETFL) };
-    assert_eq!(
-        unsafe { libc::fcntl(slave.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
-        0
-    );
     // Canonical input is released only after a newline, so complete the line
     // to reveal any escape bytes that the shutdown left for the parent shell.
     master.write_all(b"\n").unwrap();
     let mut remaining = [0; 64];
-    let mut slave = slave;
     let deadline = Instant::now() + Duration::from_secs(1);
     loop {
-        match slave.read(&mut remaining) {
+        match input_probe.read(&mut remaining) {
             Ok(count) if count > 0 => {
                 assert_eq!(
                     &remaining[..count],
@@ -6057,14 +6065,28 @@ fn exit_during_shell_restores_terminal_and_drains_late_key_release() {
         std::thread::sleep(Duration::from_millis(5));
     }
     let deadline = Instant::now() + Duration::from_secs(15);
+    let mut shutdown_output = Vec::new();
     loop {
-        if let Some(status) = process.0.try_wait().unwrap() {
-            assert!(status.success(), "interactive process failed: {status}");
+        let status = process.0.try_wait().unwrap();
+        // Both child output streams share the PTY. Drain after try_wait as
+        // well, so the final panic message is captured even on a quick exit.
+        // The nonblocking read retains any bytes read before WouldBlock.
+        let _ = (&mut master)
+            .take(64 * 1024)
+            .read_to_end(&mut shutdown_output);
+        if let Some(status) = status {
+            assert!(
+                status.success(),
+                "interactive process failed: {status}\nchild PTY shutdown output:\n{}",
+                String::from_utf8_lossy(&shutdown_output).escape_debug()
+            );
             break;
         }
-        assert!(Instant::now() < deadline, "worker shutdown did not finish");
-        let mut output = [0; 8192];
-        let _ = master.read(&mut output);
+        assert!(
+            Instant::now() < deadline,
+            "worker shutdown did not finish\nchild PTY shutdown output:\n{}",
+            String::from_utf8_lossy(&shutdown_output).escape_debug()
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
 }
