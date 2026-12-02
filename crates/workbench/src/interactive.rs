@@ -15993,6 +15993,79 @@ exit {exit}
     }
 
     #[test]
+    fn transformed_partial_closing_fence_changes_display_only() {
+        use super::*;
+        use clap::Parser;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut args = Cli::parse_from(["pi"]);
+        args.workspace = directory.path().to_owned();
+        args.session = directory.path().join("session.jsonl");
+        let source = "```text\noriginal journal text\n``";
+        {
+            let mut session = Session::open(&args.session).unwrap();
+            session
+                .append_user_with_images(source.into(), Vec::new(), None)
+                .unwrap();
+        }
+        let journal = std::fs::read(&args.session).unwrap();
+        let mut view = View::default();
+        view.restore(&args).unwrap();
+        let (target, context, original) = view.markdown_candidate(80).unwrap();
+        assert_eq!(original, source);
+        assert_eq!(
+            markdown_input(&original, context.message_type),
+            Some(source)
+        );
+        let request = uuid::Uuid::new_v4();
+        view.markdown_pending = Some(MarkdownPending {
+            request,
+            target,
+            context,
+            original,
+        });
+
+        let transformed = "```rust\nfn main() {}\n``";
+        assert!(view.receive_markdown_transform(&json!({"id":request,"transformed":transformed})));
+        let entry = view
+            .lines
+            .iter()
+            .find(|entry| entry.markdown(false).is_some())
+            .unwrap();
+        let (_, markdown) = entry.markdown(false).unwrap();
+        assert_eq!(markdown.original, source);
+        assert_eq!(markdown.rendering, Some((80, Some(transformed.into()))));
+        let theme = Theme::parse(include_str!("../assets/themes/dark.json"), None).unwrap();
+        let lines = entry.render(
+            &theme,
+            80,
+            false,
+            true,
+            TranscriptOptions {
+                code_block_indent: Some("· "),
+                ..TranscriptOptions::default()
+            },
+        );
+        let rows: Vec<String> = lines
+            .iter()
+            .map(|line| line.spans.iter().map(|span| span.text.as_str()).collect())
+            .collect();
+        assert!(
+            rows.iter().any(|row| row.trim_end() == "· fn main() {}"),
+            "{rows:?}"
+        );
+        assert!(!rows.iter().any(|row| row.contains("· ``")), "{rows:?}");
+        assert!(
+            lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .any(|span| { span.text == "fn" && span.color == theme.color("syntaxKeyword") })
+        );
+        assert_eq!(view.markdown_candidate(79).unwrap().2, source);
+        assert_eq!(std::fs::read(&args.session).unwrap(), journal);
+    }
+
+    #[test]
     fn debug_log_includes_rendered_transcript_and_session_messages() {
         use clap::Parser;
         let directory = tempfile::tempdir().unwrap();

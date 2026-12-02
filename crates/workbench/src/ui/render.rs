@@ -2066,6 +2066,7 @@ struct MarkdownOptions<'a> {
     hyperlinks: bool,
     preserve_source: bool,
     code_block_indent: &'a str,
+    terminal_block: bool,
 }
 
 fn transcript_markdown(
@@ -2087,6 +2088,7 @@ fn transcript_markdown(
             code_block_indent: options
                 .code_block_indent
                 .unwrap_or(crate::config::DEFAULT_CODE_BLOCK_INDENT),
+            terminal_block: true,
         },
     )
 }
@@ -2110,6 +2112,7 @@ fn markdown_at_depth(
             hyperlinks,
             preserve_source,
             code_block_indent: crate::config::DEFAULT_CODE_BLOCK_INDENT,
+            terminal_block: true,
         },
     )
 }
@@ -2472,6 +2475,26 @@ fn insert_list_math(
     output
 }
 
+// The parser treats a short closing fence as code until its final marker
+// arrives. Ignore that last display row only at the end of the document.
+fn trim_partial_closing_fence(source: &str, code: &mut String) {
+    let Some(marker @ (b'`' | b'~')) = source.bytes().next() else {
+        return;
+    };
+    let Some((_, tail)) = source.rsplit_once('\n') else {
+        return;
+    };
+    let pending = code.rsplit('\n').next().unwrap_or("");
+    let opening_len = source.bytes().take_while(|&byte| byte == marker).count();
+    if !pending.is_empty()
+        && pending.len() < opening_len
+        && pending == tail.trim_start_matches(' ')
+        && pending.bytes().all(|byte| byte == marker)
+    {
+        code.truncate(code.len() - pending.len());
+    }
+}
+
 fn markdown_plain_at_depth(
     (text, parsed, reference_source): (&str, &str, &str),
     theme: &Theme,
@@ -2484,6 +2507,7 @@ fn markdown_plain_at_depth(
         hyperlinks,
         preserve_source,
         code_block_indent,
+        terminal_block,
     } = markdown;
     let mut lines = Vec::new();
     let mut spans = Vec::new();
@@ -2492,7 +2516,7 @@ fn markdown_plain_at_depth(
     let mut strikethrough = 0usize;
     let mut heading = 0usize;
     let mut quote_skip = 0usize;
-    let mut code: Option<String> = None;
+    let mut code: Option<(String, bool)> = None;
     let mut code_text = String::new();
     let mut tilde_indent = None;
     let mut lists: Vec<(Option<u64>, bool, bool)> = Vec::new();
@@ -2796,14 +2820,15 @@ fn markdown_plain_at_depth(
                 })
                 .filter(|&(_, indent)| indent != 0);
                 code = Some(match kind {
-                    CodeBlockKind::Fenced(language) => {
-                        language.split_whitespace().next().unwrap_or("").to_owned()
-                    }
-                    CodeBlockKind::Indented => String::new(),
+                    CodeBlockKind::Fenced(language) => (
+                        language.split_whitespace().next().unwrap_or("").to_owned(),
+                        true,
+                    ),
+                    CodeBlockKind::Indented => (String::new(), false),
                 });
             }
             Event::End(TagEnd::CodeBlock) => {
-                if let Some(language) = code.take() {
+                if let Some((language, fenced)) = code.take() {
                     let block_width = width.saturating_sub(
                         item_prefixes
                             .last()
@@ -2821,6 +2846,9 @@ fn markdown_plain_at_depth(
                         lines.extend(art);
                         code_text.clear();
                         continue;
+                    }
+                    if fenced && terminal_block && range.end == text.len() {
+                        trim_partial_closing_fence(&text[range.clone()], &mut code_text);
                     }
                     lines.extend(wrap(
                         &[Span::themed(
@@ -3036,7 +3064,12 @@ fn markdown_plain_at_depth(
                         theme,
                         content_width,
                         depth + 1,
-                        markdown,
+                        MarkdownOptions {
+                            terminal_block: terminal_block
+                                && range.end == text.len()
+                                && !text.ends_with('\n'),
+                            ..markdown
+                        },
                     )
                 } else {
                     wrap(&[Span::themed(body, theme, "mdQuote")], content_width)
@@ -4794,6 +4827,57 @@ mod tests {
                 .any(|span| span.hyperlink.as_deref() == Some("https://example.com"))
         );
     }
+    #[test]
+    fn markdown_partial_closing_fences_keep_their_rows_when_completed() {
+        let theme = Theme::parse(include_str!("../../assets/themes/dark.json"), None).unwrap();
+        let rows = |source| {
+            markdown(source, &theme, 80)
+                .iter()
+                .map(|line| {
+                    line.spans
+                        .iter()
+                        .map(|span| span.text.as_str())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+        };
+        for (partial, complete) in [
+            ("```ts\nconst x = 1;\n``", "```ts\nconst x = 1;\n```"),
+            ("```ts\n``", "```ts\n```"),
+            ("````\n```", "````\n````"),
+            ("~~~~~\n~~~~", "~~~~~\n~~~~~"),
+            (
+                "> ```ts\n> const x = 1;\n> ``",
+                "> ```ts\n> const x = 1;\n> ```",
+            ),
+            (
+                "- item\n  ~~~\n  sample\n  ~~",
+                "- item\n  ~~~\n  sample\n  ~~~",
+            ),
+            (
+                "> - item\n>   ```\n>   sample\n>   ``",
+                "> - item\n>   ```\n>   sample\n>   ```",
+            ),
+        ] {
+            assert_eq!(rows(partial), rows(complete), "{partial:?}");
+        }
+        for (source, literal) in [
+            ("```ts\nconst x = 1;\n``\n```", "``"),
+            ("    ```\n    ``", "``"),
+            ("~~~~~\n~~~~\n~~~~~", "~~~~"),
+            ("```ts\n``\n", "``"),
+            ("> ```ts\n> ``\n\nafter", "``"),
+            ("- item\n  ```ts\n  ``\n- another item", "``"),
+        ] {
+            assert!(
+                rows(source)
+                    .iter()
+                    .any(|row| row.trim_start_matches(['│', ' ']) == literal),
+                "{source:?}"
+            );
+        }
+    }
+
     #[test]
     fn transcript_code_block_indent_changes_only_code_rows() {
         let source =

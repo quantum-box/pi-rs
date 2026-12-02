@@ -3043,6 +3043,14 @@ legacy metadata hooks retain their existing bounded execution.
 
 ### Markdown presentation checkpoint
 
+Terminal Markdown keeps the code block height stable while a closing fence
+streams in. A short final run of matching backticks or tildes is hidden in
+the last unclosed block, including in quotes and lists. The same characters
+remain visible as code when a complete closing fence follows. This happens
+during rendering after Markdown transformers, with the original text retained
+for hooks, journals, and model context.
+[Pi closing fence rendering](https://github.com/earendil-works/pi/blob/b6489a01dea6a2558f2f9af1f2b18953902a3818/packages/tui/src/components/markdown.ts#L180-L203)
+
 Terminal Markdown expands tabs to three spaces before parsing, matching Pi.
 This applies to block marker indentation, reference definitions, and inline and
 fenced code.
