@@ -150,8 +150,23 @@ pub async fn command(args: &Cli, command: PackageCommand) -> Result<()> {
                 } else {
                     entry = json!(source);
                 }
-                packages.retain(|entry| !matches_source(entry, &source, base));
-                packages.push(entry);
+                let mut replacement = Some(entry);
+                packages.retain_mut(|entry| {
+                    if !matches_source(entry, &source, base) {
+                        return true;
+                    }
+                    // Keep the first position and the last declaration's filters
+                    // when collapsing duplicate sources.
+                    if let Some(updated) = replacement.take() {
+                        *entry = updated;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if let Some(entry) = replacement {
+                    packages.push(entry);
+                }
                 Ok(())
             })?;
             output(json!({"type":"package_installed","source":display_source(&source)}));
