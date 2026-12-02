@@ -4099,8 +4099,13 @@ fn settings_live_wheel_speed_resets_when_forking_or_cloning() {
             "/clone\r".into()
         };
         master.write_all(input.as_bytes()).unwrap();
+        // The destination file can exist while a pre-fork frame is still
+        // buffered. Anchor scrolling to a frame drawn after the new input.
+        let marker = "wheel-transition-ready";
+        master.write_all(marker.as_bytes()).unwrap();
         assert_fullscreen_wheel_scroll(&mut master, 7, |frame| {
-            frame.contains("history-row-78")
+            frame.contains(marker)
+                && frame.contains("history-row-78")
                 && std::fs::read_dir(root.path().join("copies")).is_ok_and(|mut entries| {
                     entries.any(|entry| {
                         entry.is_ok_and(|entry| {
