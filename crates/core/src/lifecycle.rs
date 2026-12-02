@@ -566,6 +566,32 @@ pub async fn notify_in_session(
     notify_idle_with_host(registry, session, event, timeout, observer).await
 }
 
+/// Deliver a session-start event and expose each custom entry with its
+/// committed journal before acknowledging the append to the extension.
+pub async fn notify_session_start_with_entries(
+    registry: &Registry,
+    session: &mut Session,
+    reason: SessionStartReason,
+    previous_session_file: Option<std::path::PathBuf>,
+    timeout: Duration,
+    observer: &mut Observer<'_>,
+    mut on_entry: impl FnMut(&Session, &crate::Record) + Send,
+) -> crate::Result<()> {
+    notify_idle_session_entries(
+        registry,
+        session,
+        LifecycleEvent::SessionStart {
+            reason,
+            previous_session_file,
+        },
+        timeout,
+        observer,
+        None,
+        Some(&mut on_entry),
+    )
+    .await
+}
+
 pub(crate) async fn notify_session_with_host(
     registry: &Registry,
     session: &mut Session,
@@ -596,8 +622,10 @@ pub(crate) async fn notify_session_compaction_with_host(
                 | LifecycleEvent::SessionInfoChanged { .. }
         )
     {
-        return notify_idle_session_entries(registry, session, event, timeout, observer, None)
-            .await;
+        return notify_idle_session_entries(
+            registry, session, event, timeout, observer, None, None,
+        )
+        .await;
     }
     notify_session_callback(
         registry,
@@ -700,6 +728,8 @@ async fn notify_session_callback(
     }
 }
 
+type CommittedEntryObserver<'a> = dyn FnMut(&Session, &crate::Record) + Send + 'a;
+
 pub(crate) async fn notify_idle_session_entries(
     registry: &Registry,
     session: &mut Session,
@@ -707,6 +737,7 @@ pub(crate) async fn notify_idle_session_entries(
     timeout: Duration,
     observer: &mut Observer<'_>,
     limit: Option<usize>,
+    mut on_entry: Option<&mut CommittedEntryObserver<'_>>,
 ) -> crate::Result<()> {
     use crate::extension::{SessionEntryHost, SessionEntryRequest, branch_custom_entries};
     let states = session.extension_states();
@@ -771,7 +802,13 @@ pub(crate) async fn notify_idle_session_entries(
                         Request::Entry(SessionEntryRequest::Append(entry, reply)) => {
                             if reply.is_closed() { continue; }
                             if let Err(error) = session.ensure_settled() { let _ = reply.send(Err(error.to_string())); continue; }
-                            let result = session.append_custom_entry(entry).map(|()| observer(Notification::Committed(session.records().last().expect("appended custom entry"))));
+                            let result = session.append_custom_entry(entry).map(|()| {
+                                let record = session.records().last().expect("appended custom entry");
+                                if let Some(on_entry) = &mut on_entry {
+                                    on_entry(session, record);
+                                }
+                                observer(Notification::Committed(record));
+                            });
                             match result {
                                 Ok(()) => { let _ = reply.send(Ok(())); }
                                 Err(error) => { let _ = reply.send(Err(error.to_string())); if host_error.is_none() { host_error = Some(error); } }

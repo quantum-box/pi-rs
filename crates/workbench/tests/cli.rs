@@ -10337,9 +10337,21 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
 }
 
 #[cfg(unix)]
-#[test]
-fn single_command_session_lifecycle_persists_custom_entries() {
+#[tokio::test]
+async fn json_session_start_emits_committed_custom_entry_before_first_turn() {
+    json_session_start_entry_case(false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn json_session_start_reports_extension_failure_only_on_stderr() {
+    json_session_start_entry_case(true).await;
+}
+
+#[cfg(unix)]
+async fn json_session_start_entry_case(fail_startup: bool) {
     use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
     let root = tempfile::tempdir().unwrap();
     let extension = root.path().join("lifecycle.py");
     std::fs::write(&extension, r##"#!/usr/bin/env python3
@@ -10363,7 +10375,40 @@ else:
     print(json.dumps({'type':'complete','response':{'Ok':None}}),flush=True)
 "##).unwrap();
     std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let delayed_extension = root.path().join("delayed.py");
+    std::fs::write(&delayed_extension, r##"#!/usr/bin/env python3
+import json, os, pathlib, sys, time
+if '--pi-rs-extension-v1' in sys.argv:
+    request=json.load(sys.stdin)
+    if request['type']=='describe': result={'id':'delayed','dependencies':['lifecycle'],'commands':[],'tools':[],'lifecycle_hook':True,'session_lifecycle_hook':True,'lifecycle_host_calls':True}
+    elif request['type']=='before_request': result=request['request']
+    else: result=None
+    print(json.dumps({'version':1,'response':{'Ok':result}}))
+else:
+    frame=json.loads(sys.stdin.readline())
+    event=frame['request']['event']['type']
+    response={'Ok':None}
+    if event=='session_start':
+        gate=pathlib.Path(os.environ['PI_TEST_STARTUP_GATE'])
+        gate.with_suffix('.waiting').touch()
+        while not gate.exists():
+            time.sleep(0.01)
+        print(json.dumps({'type':'append_entry','entry':{'customType':'delayed','data':{'event':event}}}),flush=True)
+        assert json.loads(sys.stdin.readline())=={'Ok':None}
+        if os.environ['PI_TEST_FAIL_STARTUP']=='1':
+            response={'Err':'startup fixture failure'}
+    print(json.dumps({'type':'complete','response':response}),flush=True)
+"##).unwrap();
+    std::fs::set_permissions(&delayed_extension, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let gate = root.path().join("startup.release");
     let session_path = root.path().join("session.jsonl");
+    Session::open(&session_path)
+        .unwrap()
+        .append_custom_entry(pi_rs::CustomEntry {
+            custom_type: "existing".into(),
+            data: Some(json!("already in history")),
+        })
+        .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let endpoint = format!(
@@ -10425,9 +10470,11 @@ else:
             break;
         }
     });
-    let output = Command::new(env!("CARGO_BIN_EXE_pi"))
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_pi"))
         .current_dir(root.path())
         .env("PI_RS_HOME", root.path().join("home"))
+        .env("PI_TEST_FAIL_STARTUP", if fail_startup { "1" } else { "0" })
+        .env("PI_TEST_STARTUP_GATE", &gate)
         .arg("--session")
         .arg(&session_path)
         .args([
@@ -10438,16 +10485,85 @@ else:
             "--extension",
         ])
         .arg(&extension)
-        .args(["--print", "same input"])
+        .arg("--extension")
+        .arg(&delayed_extension)
+        .args(["--mode", "json", "same input"])
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
         .unwrap();
+    let mut stdout = tokio::io::BufReader::new(child.stdout.take().unwrap());
+    // The second hook cannot finish until stdout has delivered the first
+    // commit. A post-startup batch would block here with the gate still shut.
+    let mut transcript = String::new();
+    tokio::time::timeout(Duration::from_secs(7), async {
+        while !gate.with_extension("waiting").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        for _ in 0..2 {
+            assert_ne!(stdout.read_line(&mut transcript).await.unwrap(), 0);
+        }
+    })
+    .await
+    .expect("session header and first entry must arrive while the next hook is blocked");
+    let startup: Vec<Value> = transcript
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(startup[0]["type"], "session");
+    assert_eq!(startup[1]["type"], "entry_appended");
+    assert_eq!(startup[1]["entry"]["customType"], "lifecycle");
+    std::fs::write(&gate, "").unwrap();
+    let (_, output) = tokio::time::timeout(Duration::from_secs(25), async {
+        tokio::try_join!(
+            stdout.read_to_string(&mut transcript),
+            child.wait_with_output()
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap();
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
     server.join().unwrap();
+    let events: Vec<Value> = transcript
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(
+        stderr.contains("startup fixture failure"),
+        fail_startup,
+        "{stderr}"
+    );
+    assert_eq!(events[0]["type"], "session");
+    assert_eq!(events[1]["type"], "entry_appended");
+    assert_eq!(events[2]["type"], "entry_appended", "{events:?}");
+    assert_eq!(events[3]["type"], "agent_start", "{events:?}");
+    for event in &events {
+        assert_ne!(event["event"], "custom_entry", "{events:?}");
+        assert_ne!(event["type"], "extension_error", "{events:?}");
+    }
+    let appended: Vec<_> = events
+        .iter()
+        .filter(|event| event["type"] == "entry_appended")
+        .collect();
+    assert_eq!(appended.len(), 2);
+    assert_eq!(appended[1]["entry"]["customType"], "delayed");
+    assert_eq!(appended[1]["entry"]["parentId"], appended[0]["entry"]["id"]);
+    assert_eq!(appended[0]["entry"]["type"], "custom");
+    assert_eq!(appended[0]["entry"]["customType"], "lifecycle");
+    assert_eq!(
+        appended[0]["entry"]["data"],
+        json!({"event":"session_start"})
+    );
+    assert!(appended[0]["entry"]["id"].is_string());
+    assert!(appended[0]["entry"]["timestamp"].is_string());
     let session = Session::open(session_path).unwrap();
     let entries: Vec<_> = session
         .branch()

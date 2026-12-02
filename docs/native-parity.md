@@ -313,6 +313,11 @@ Input hooks identify command-line print and JSON prompts as `interactive`, as
 Pi does, while RPC and extension-originated submissions retain their own source.
 Pi-style `--mode json` emits the session header and agent events without an
 additional native `answer` record; native `run` output retains that record.
+Committed custom entries from `session_start` emit `entry_appended` after the
+header, as each append commits, with one event per entry. Lifecycle errors
+go to stderr. Existing session entries and shutdown entries stay out of the
+JSON lifecycle stream.
+[Upstream JSON startup ordering](https://github.com/earendil-works/pi/blob/496964a41c7ae7b47de8ba9a5b6333b64b538b70/packages/coding-agent/test/suite/print-mode-session-start-events.test.ts)
 An input hook failure is reported without discarding earlier transformations or
 preventing later hooks from processing the input. Invalid replacement images
 still fail validation before submission.

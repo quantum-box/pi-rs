@@ -3135,12 +3135,12 @@ async fn execute(
         thinking::adjust(&mut args);
         args.record_automatic_model_selection(&mut session)?;
     }
-    if args.mode == Some(OutputMode::Json)
+    let json_session = args.mode == Some(OutputMode::Json)
         && matches!(
             command,
             Command::Run { .. } | Command::Resume | Command::Extension { .. }
-        )
-    {
+        );
+    if json_session {
         let mut header = rpc_entries::session_header(&session, &args.workspace);
         if let Some(parent) = session.parent_session() {
             header["parentSession"] = json!(parent);
@@ -3158,6 +3158,7 @@ async fn execute(
                 reason: pi_rs::SessionStartReason::Startup,
                 previous_session_file: None,
             },
+            json_session,
         )
         .await?;
     runtime
@@ -3437,6 +3438,7 @@ async fn execute(
                 reason: pi_rs::SessionShutdownReason::Quit,
                 target_session_file: None,
             },
+            json_session,
         ),
         runtime.close(),
     )

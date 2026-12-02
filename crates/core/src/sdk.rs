@@ -5442,6 +5442,7 @@ impl AgentSession {
                                 }
                             },
                             completed,
+                            None,
                         )
                         .await
                     } else {
