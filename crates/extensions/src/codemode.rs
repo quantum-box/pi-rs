@@ -1091,7 +1091,7 @@ fn install_globals(
                             output.generated_images =
                                 output.generated_images.saturating_add(generated_images);
                             if let Some(usage) = usage {
-                                output.model_usage.add(&usage);
+                                ModelUsage::accumulate(&mut output.model_usage, usage);
                             }
                         }
                         if let Some((progress, index)) = progress.as_ref().zip(index) {
@@ -1412,6 +1412,12 @@ pub struct ModelUsage {
     pub output: u64,
     pub cache_read: u64,
     pub cache_write: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_write_1h: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_output: Option<u64>,
     pub total_tokens: u64,
     pub cost: ModelCost,
 }
@@ -1424,17 +1430,38 @@ pub struct ModelCost {
     pub cache_read: f64,
     pub cache_write: f64,
     pub total: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_from_provider: Option<bool>,
 }
 
 impl ModelUsage {
     pub fn from_outcome(outcome: &Outcome) -> Option<Self> {
-        let Outcome::Structured { data, .. } = outcome else {
-            return None;
+        let data = match outcome {
+            Outcome::Structured { data, .. } | Outcome::StructuredWithDetails { data, .. } => data,
+            _ => return None,
         };
         serde_json::from_value(data.get("usage")?.clone()).ok()
     }
 
+    pub fn accumulate(total: &mut Option<Self>, usage: Self) {
+        let Some(total) = total else {
+            *total = Some(usage);
+            return;
+        };
+        total.add(&usage);
+    }
+
     pub fn add(&mut self, usage: &Self) {
+        let sum_optional = |first: Option<u64>, second: Option<u64>| {
+            first.or(second).map(|_| {
+                first
+                    .unwrap_or_default()
+                    .saturating_add(second.unwrap_or_default())
+            })
+        };
+        self.cache_write_1h = sum_optional(self.cache_write_1h, usage.cache_write_1h);
+        self.reasoning = sum_optional(self.reasoning, usage.reasoning);
+        self.image_output = sum_optional(self.image_output, usage.image_output);
         self.input = self.input.saturating_add(usage.input);
         self.output = self.output.saturating_add(usage.output);
         self.cache_read = self.cache_read.saturating_add(usage.cache_read);
@@ -1445,8 +1472,11 @@ impl ModelUsage {
         self.cost.cache_read += usage.cost.cache_read;
         self.cost.cache_write += usage.cost.cache_write;
         self.cost.total += usage.cost.total;
+        self.cost.total_from_provider = Some(
+            self.cost.total_from_provider == Some(true)
+                && usage.cost.total_from_provider == Some(true),
+        );
     }
-
     pub fn measured(&self) -> bool {
         self.total_tokens != 0 || self.cost.total != 0.0
     }
@@ -1459,7 +1489,7 @@ struct Output {
     utf16_units: usize,
     calls: usize,
     limit_exceeded: bool,
-    model_usage: ModelUsage,
+    model_usage: Option<ModelUsage>,
     generated_images: usize,
     saved_images: std::collections::BTreeMap<String, std::result::Result<String, String>>,
 }
@@ -1839,8 +1869,8 @@ impl Output {
         }
         Self::append_image_omissions(&mut content, omitted, omitted_locations);
         let mut result = json!({"content":content,"isError":!success,"full_output_path":path,"wall_time_seconds":elapsed.as_secs_f64()});
-        if self.model_usage.measured() {
-            result["usage"] = json!(self.model_usage);
+        if let Some(usage) = &self.model_usage {
+            result["usage"] = json!(usage);
         }
         Some(FormattedOutput {
             value: result,
@@ -2011,8 +2041,8 @@ impl Output {
             return None;
         }
         let mut result = json!({"content":content,"isError":!success,"full_output_path":path,"wall_time_seconds":elapsed.as_secs_f64()});
-        if self.model_usage.measured() {
-            result["usage"] = json!(self.model_usage);
+        if let Some(usage) = &self.model_usage {
+            result["usage"] = json!(usage);
         }
         Some(FormattedOutput {
             value: result,

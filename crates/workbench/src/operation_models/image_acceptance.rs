@@ -30,12 +30,12 @@ struct ImageHost {
 }
 
 impl ImageHost {
-    fn new(address: SocketAddr) -> Arc<Self> {
+    fn new(address: SocketAddr, api: &str) -> Arc<Self> {
         let mut args = Cli::parse_from(["pi", "--offline"]);
         args.model_profiles = super::super::model_profiles::Profiles::parse(&json!({
             "providers":{"relay":{"baseUrl":format!("http://{address}/v1"),"apiKey":"fixture-key",
-                "models":[{"type":"image","id":"image-fixture","api":"openrouter-images",
-                    "input":["text"],"output":["image","text"]}]}}
+                "models":[{"type":"image","id":"image-fixture","api":api,
+                    "input":["text","image"],"output":["image","text"],"cost":{"output":2,"imageOutput":8}}]}}
         }))
         .unwrap();
         let client = reqwest::Client::builder()
@@ -128,12 +128,12 @@ impl ToolHost for ImageHost {
     }
 }
 
-async fn receive(listener: &TcpListener, image_config: Option<Value>) -> TcpStream {
+async fn receive_request(listener: &TcpListener, route: &str, expected: Value) -> TcpStream {
     let (mut socket, _) = timeout(WAIT, listener.accept()).await.unwrap().unwrap();
     let mut reader = BufReader::new(&mut socket);
     let mut line = String::new();
     reader.read_line(&mut line).await.unwrap();
-    assert_eq!(line, "POST /v1/chat/completions HTTP/1.1\r\n");
+    assert_eq!(line, format!("POST /v1/{route} HTTP/1.1\r\n"));
     let mut length = None;
     let mut authorization = None;
     loop {
@@ -153,6 +153,11 @@ async fn receive(listener: &TcpListener, image_config: Option<Value>) -> TcpStre
     let mut body = vec![0; length.unwrap()];
     reader.read_exact(&mut body).await.unwrap();
     assert_eq!(authorization.as_deref(), Some("Bearer fixture-key"));
+    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), expected);
+    socket
+}
+
+async fn receive(listener: &TcpListener, image_config: Option<Value>) -> TcpStream {
     let mut expected = json!({
         "model":"image-fixture","stream":false,"modalities":["image","text"],
         "messages":[{"role":"user","content":[{"type":"text","text":"private fixture prompt"}]}]
@@ -160,13 +165,12 @@ async fn receive(listener: &TcpListener, image_config: Option<Value>) -> TcpStre
     if let Some(image_config) = image_config {
         expected["image_config"] = image_config;
     }
-    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), expected);
-    socket
+    receive_request(listener, "chat/completions", expected).await
 }
 
 async fn fixture() -> (TcpListener, Arc<ImageHost>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let host = ImageHost::new(listener.local_addr().unwrap());
+    let host = ImageHost::new(listener.local_addr().unwrap(), "openrouter-images");
     (listener, host)
 }
 
@@ -348,5 +352,74 @@ async fn codemode_openrouter_image_loopback_acceptance() {
     );
     std::fs::remove_file(label).unwrap();
     host.assert_progress("ok");
+    server.await.unwrap();
+    dedicated_route_preserves_provider_and_estimated_usage().await;
+}
+
+async fn dedicated_route_preserves_provider_and_estimated_usage() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = ImageHost::new(
+        listener.local_addr().unwrap(),
+        "openrouter-image-generation",
+    );
+    let server = tokio::spawn(async move {
+        for body in [
+            json!({"error":{"message":"fixture charged failure"},"usage":{"cost":0.125}}),
+            json!({"data":[{"b64_json":IMAGE,"media_type":"image/png"},{"b64_json":IMAGE}],
+                "usage":{"cost":0.25}}),
+            json!({"data":[{"b64_json":IMAGE,"media_type":"image/png"},
+                {"b64_json":"invalid!","media_type":"image/png"}],"usage":{"cost":0.5}}),
+            json!({"data":[{"b64_json":IMAGE,"media_type":"image/png"}],"usage":{
+                "prompt_tokens":2,"completion_tokens":3,"total_tokens":9,
+                "completion_tokens_details":{"image_tokens":2,"reasoning_tokens":0}
+            }}),
+        ] {
+            let mut socket = receive_request(&listener, "images", json!({
+                "model":"image-fixture","prompt":"private fixture prompt","response_format":"b64_json",
+                "aspect_ratio":"16:9","resolution":"2K"
+            })).await;
+            let body = body.to_string();
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        }
+    });
+    let call = generate(Some(r#"{aspectRatio:"16:9",size:"2K"}"#));
+    let reply = host
+        .run(
+            format!(
+                r#"
+                {{ {call} text(result.stopReason); text(result.usage.cost.totalFromProvider); }}
+                for (const [cost, error] of [[0.25, "media type"], [0.5, "base64"]]) {{
+                    {call}
+                    if (result.stopReason !== "error" || result.output.length !== 0 ||
+                        !result.errorMessage.includes(error) ||
+                        result.usage?.cost.total !== cost || !result.usage.cost.totalFromProvider) {{
+                        throw new Error("invalid image response: " + JSON.stringify(result));
+                    }}
+                }}
+                {{ {call} text(result.output[0].mimeType); }}
+                "#
+            ),
+            Default::default(),
+        )
+        .await;
+    assert!(!reply.outcome.is_error(), "{:?}", reply.outcome);
+    assert!(reply.outcome.tool_content().contains("image/png"));
+    assert!(reply.outcome.tool_content().contains("true"));
+    let usage = pi_rs_extensions::codemode::ModelUsage::from_outcome(&reply.outcome).unwrap();
+    assert_eq!(usage.total_tokens, 9);
+    assert_eq!(usage.output, 3);
+    assert_eq!(usage.image_output, Some(2));
+    assert_eq!(usage.reasoning, Some(0));
+    assert_eq!(usage.cost.total_from_provider, Some(false));
+    assert!((usage.cost.total - (0.125 + 0.25 + 0.5 + 0.000018)).abs() < 1e-12);
     server.await.unwrap();
 }

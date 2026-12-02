@@ -6306,10 +6306,11 @@ provider responses enter the same journal as other nested tool calls.
 Pass `{ aspectRatio: "16:9", size: "2K" }` as an optional third argument to
 `models.generateImages`. Codemode resolves the model and checks the input
 before validating options. It trims non-empty strings and rejects unknown
-keys. OpenRouter receives `image_config.aspect_ratio` and
-`image_config.image_size` for the fields supplied. Omitted, null, or empty
-options leave the payload without `image_config`. The provider determines
-supported ratios and sizes and can return a normal image error result.
+keys. OpenRouter chat completions receives `image_config.aspect_ratio` and
+`image_config.image_size`. The dedicated image route receives top-level
+`aspect_ratio` and `resolution`. Omitted, null, or empty options add no fields.
+The provider determines supported ratios and sizes and can return a normal
+image error result.
 [Pinned Pi validation](https://github.com/earendil-works/pi/blob/c863bdf19c4b18af6491935248972e763e10ef33/packages/coding-agent/src/extensions/codemode/execute.ts#L261-L290)
 · [Pinned OpenRouter mapping](https://github.com/earendil-works/pi/blob/c863bdf19c4b18af6491935248972e763e10ef33/packages/ai/src/api/openrouter-images.ts#L165-L181)
 
@@ -6448,6 +6449,27 @@ emitted no image, Codemode tells the model to pass each generated block to
 The note follows the script's output budget, as in Pi. When the budget is
 zero, it appears in the saved full output.
 Usage estimates identify their total as locally calculated.
+The published OpenRouter catalog marks 56 of the 74 pinned image models as
+`/images`-only. Native sends these to `POST /images` with the prompt, optional
+references, aspect ratio and resolution. It accepts inline base64 images with
+an explicit media type and publishes the images only after all inline blocks
+validate. Provider-reported cost survives a cost-only response or invalid image
+output. The pinned catalog includes the published `imageOutput` rate for 65
+of its image models. When a split is reported, its image tokens are priced
+separately within the existing output total. Native keeps configured `openrouter-images` entries on
+`/chat/completions` and accepts Pi's `openrouter-chat-images` spelling for that
+route. Configured entries can select `/images` with
+`openrouter-image-generation`.
+[Upstream OpenRouter routing](https://github.com/earendil-works/pi/blob/496964a41c7ae7b47de8ba9a5b6333b64b538b70/packages/ai/catalog/sources/openrouter.ts)
+· [Upstream image usage](https://github.com/earendil-works/pi/blob/496964a41c7ae7b47de8ba9a5b6333b64b538b70/packages/ai/src/api/openrouter-images-shared.ts)
+
+Codemode tool results and native operation history retain optional image,
+reasoning and one-hour cache-write token counts. Combined cost is marked
+provider-reported only when each component was reported. RPC tool messages
+expose the combined usage, and session statistics count the recorded nested
+operations once. `/session` includes the operation usage for the selected
+branch.
+[Upstream usage aggregation](https://github.com/earendil-works/pi/blob/496964a41c7ae7b47de8ba9a5b6333b64b538b70/packages/coding-agent/src/core/usage-totals.ts)
 Non-data URLs and structurally incomplete data URLs are ignored. Unlike Pi,
 pi-rs validates generated image MIME types and base64 before exposing them and
 retains its response-size limit. Provider-level operation headers are bound to

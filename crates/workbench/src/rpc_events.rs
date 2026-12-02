@@ -572,6 +572,7 @@ impl Stream {
                         Some(&outcome),
                         Some(outcome.is_structured()),
                     );
+                    add_codemode_usage(&mut result, &invocation.call.name, Some(&outcome));
                     if let Some(content) = &metadata.structured_content {
                         result["structuredContent"] = content.clone();
                     }
@@ -1004,6 +1005,14 @@ pub(super) fn tool_result_value(
         result["structuredContent"] = structured_content.clone();
     }
     result
+}
+
+pub(super) fn add_codemode_usage(result: &mut Value, name: &str, outcome: Option<&Outcome>) {
+    if name == "codemode"
+        && let Some(usage) = outcome.and_then(pi_rs_extensions::codemode::ModelUsage::from_outcome)
+    {
+        result["usage"] = json!(usage);
+    }
 }
 
 /// Project native content-block results as Pi events without changing the
