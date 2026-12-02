@@ -340,3 +340,34 @@ async fn cloned_control_can_publish_items_and_does_not_own_the_stream() {
     assert_eq!(content.try_recv().unwrap_err(), TryRecvError::Closed);
     drop(control);
 }
+
+#[tokio::test]
+async fn closing_session_ends_content_stream_during_cloned_control_run() {
+    let release = Arc::new(Notify::new());
+    let mut model = ScriptedModel::new(vec![vec![delta(4, "partial"), complete()]]);
+    model.complete_after = Some(release);
+    let mut session = SessionBuilder::new(Arc::new(model), "fixture")
+        .extension(Arc::new(Trigger))
+        .unwrap()
+        .in_memory()
+        .unwrap();
+    let control = session.controls().clone();
+    let mut content = session.subscribe_assistant_content();
+    let run = tokio::spawn(async move { control.follow_up("trigger a turn").await });
+    tokio::time::timeout(Duration::from_secs(5), content.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), session.close())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), content.recv()).await,
+        Ok(Err(tokio::sync::broadcast::error::RecvError::Closed))
+    ));
+    let _run_result = tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .unwrap()
+        .unwrap();
+}
