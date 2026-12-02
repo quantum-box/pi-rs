@@ -108,7 +108,10 @@ TUI mode changes take effect immediately, including during streaming, without
 closing the settings list. Quiet startup, share destination, default project
 trust and fullscreen wheel speed can also be cycled directly in the list.
 The fullscreen wheel speed configured when the list opens remains in its
-cycle until the list closes, matching Pi's selector.
+cycle until the list closes, matching Pi's selector. A selection is saved to
+user settings and takes effect immediately in the picker and fullscreen
+renderer, even when a trusted project specifies a different speed. Reloading
+settings or switching sessions applies the merged settings again.
 The Settings search field supports cursor movement, insertion and deletion
 within the query. Cursor movement preserves the selected row. Editing the
 query resets selection to the first matching row.

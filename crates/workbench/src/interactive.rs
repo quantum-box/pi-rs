@@ -1453,6 +1453,9 @@ struct View {
     thinking_settings: Option<ThinkingSettings>,
     toggle_settings_parent: Option<Picker>,
     settings_initial_wheel_lines: Option<u64>,
+    // An explicit live selection may temporarily override the project layer.
+    // The inner None is the automatic scrolling mode.
+    live_fullscreen_wheel_lines: Option<Option<u64>>,
     anthropic_subscription_warning_shown: bool,
     pending_thinking: Option<PendingThinking>,
     session_name: Option<String>,
@@ -4337,6 +4340,12 @@ render_call_id: None,
         }
     }
 
+    fn fullscreen_wheel_lines(&self, args: &Cli) -> Option<u64> {
+        self.live_fullscreen_wheel_lines.unwrap_or_else(|| {
+            settings_wheel_lines(&args.settings.value()["fullscreenWheelScrollLines"])
+        })
+    }
+
     fn fullscreen_mouse(&mut self, event: MouseEvent, args: &Cli) -> bool {
         if self.picker.is_some() || self.dialog().is_some() {
             return false;
@@ -4358,11 +4367,8 @@ render_call_id: None,
                 } else {
                     1
                 };
-                let lines = self.wheel.lines(
-                    direction,
-                    args.settings.value()["fullscreenWheelScrollLines"].as_f64(),
-                    now,
-                );
+                let fixed_lines = self.fullscreen_wheel_lines(args).map(|lines| lines as f64);
+                let lines = self.wheel.lines(direction, fixed_lines, now);
                 let multiplier = if event.modifiers.contains(KeyModifiers::ALT) {
                     5
                 } else {
@@ -8850,7 +8856,7 @@ pub(super) async fn run(
                         } else if input.trim() == "/changelog" {
                             view.append_entry(Entry::Changelog(changelog::full()));
                         } else if input.trim() == "/settings" {
-                            view.settings_initial_wheel_lines = settings_wheel_lines(&args);
+                            view.settings_initial_wheel_lines = view.fullscreen_wheel_lines(&args);
                             view.picker = Some(Picker::new(
                                 "Settings",
                                 settings_items(&args, &view, worker.as_ref()),
@@ -8911,6 +8917,7 @@ pub(super) async fn run(
                             view.clear_extension_chrome();
                             args.settings =
                                 args.settings.reload_latest(&args.workspace, args.trusted)?;
+                            view.live_fullscreen_wheel_lines = None;
                             args.extension_theme = None;
                             // Fullscreen exit replay uses the new protocol even
                             // if reload preparation is interrupted.
@@ -10447,8 +10454,8 @@ fn toggle_settings_items(args: &Cli, title: &str) -> Vec<Item> {
     .collect()
 }
 
-fn settings_wheel_lines(args: &Cli) -> Option<u64> {
-    args.settings.value()["fullscreenWheelScrollLines"]
+fn settings_wheel_lines(value: &Value) -> Option<u64> {
+    value
         .as_f64()
         .map(|value| value.clamp(1.0, 100.0).floor() as u64)
 }
@@ -10499,7 +10506,7 @@ fn settings_items(args: &Cli, view: &View, worker: Option<&Worker>) -> Vec<Item>
         .string("sessionShareDestination")
         .unwrap_or("auto");
     let trust = args.settings.string("defaultProjectTrust").unwrap_or("ask");
-    let wheel_lines = settings_wheel_lines(args);
+    let wheel_lines = view.fullscreen_wheel_lines(args);
     let escape = args.settings.string("doubleEscapeAction").unwrap_or("tree");
     let next_escape = match escape {
         "tree" => "fork",
@@ -11247,6 +11254,10 @@ fn select(
             match key.as_str() {
                 "expandTools" => view.set_expand_tools(value.as_bool().unwrap_or(false)),
                 "hideThinkingBlock" => view.set_hide_thinking(value.as_bool().unwrap_or(false)),
+                "fullscreenWheelScrollLines" => {
+                    view.live_fullscreen_wheel_lines = Some(settings_wheel_lines(&value));
+                    view.wheel = Wheel::default();
+                }
                 "tuiMode" => {
                     args.tui_mode = Some(if value == "regular" {
                         TuiMode::Regular
@@ -11263,6 +11274,7 @@ fn select(
             args.terminal_resume_approved = decision && args.resume_requires_existing();
             args.trust_pending = false;
             args.settings = args.settings.reload_latest(&args.workspace, decision)?;
+            view.live_fullscreen_wheel_lines = None;
             for warning in args.settings.diagnostics() {
                 view.append(warning);
             }
@@ -11410,6 +11422,7 @@ fn apply_session(args: &mut Cli, view: &mut View, mut next: Cli) -> Result<()> {
         initialize_session(&mut next)?;
     }
     view.restore(&next)?;
+    view.live_fullscreen_wheel_lines = None;
     view.clear_extension_chrome();
     for warning in next.settings.diagnostics() {
         view.append(warning);
