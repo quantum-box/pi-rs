@@ -938,9 +938,9 @@ impl Runtime {
                     previous_session_file,
                 } = event
             {
-                let mut cursor = super::rpc_entries::Cursor::default();
-                cursor.set_verified_counts(&session.validated_pi_conversion_counts()?);
-                pi_rs::notify_session_start_with_entries(
+                // Only the entry stream needs to validate the entire history.
+                let mut projection = None;
+                let startup = pi_rs::notify_session_start_with_entries(
                     &self.registry,
                     session,
                     reason,
@@ -948,14 +948,27 @@ impl Runtime {
                     args.tool_timeout(),
                     &mut observer,
                     |session, record| {
-                        for entry in cursor.committed_in_session(session, record) {
-                            super::output(
-                                serde_json::json!({"type":"entry_appended","entry":entry}),
-                            );
+                        let projection = projection.get_or_insert_with(|| {
+                            session.validated_pi_conversion_counts().map(|counts| {
+                                let mut cursor = super::rpc_entries::Cursor::default();
+                                cursor.set_verified_counts(&counts);
+                                cursor
+                            })
+                        });
+                        if let Ok(cursor) = projection {
+                            for entry in cursor.committed_in_session(session, record) {
+                                super::output(
+                                    serde_json::json!({"type":"entry_appended","entry":entry}),
+                                );
+                            }
                         }
                     },
                 )
-                .await?;
+                .await;
+                if let Some(Err(error)) = projection {
+                    return Err(error);
+                }
+                startup?;
             } else {
                 pi_rs::notify_extension_lifecycle_in_session(
                     &self.registry,
@@ -2032,6 +2045,140 @@ impl pi_rs::Extension for LocalCommandPolicy {
 
 #[cfg(test)]
 mod live_mcp_catalog_tests;
+
+#[cfg(test)]
+mod session_lifecycle_tests {
+    use super::*;
+    use clap::Parser;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct StartupHook {
+        ran: Arc<AtomicBool>,
+        append: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl Extension for StartupHook {
+        fn id(&self) -> &str {
+            "startup-hook"
+        }
+
+        fn handles_lifecycle(&self) -> bool {
+            true
+        }
+
+        fn handles_session_lifecycle(&self) -> bool {
+            true
+        }
+
+        async fn lifecycle_with_host(
+            &self,
+            event: &pi_rs::LifecycleEvent,
+            _: Option<&pi_rs::ExtensionState>,
+            host: Arc<dyn pi_rs::ToolHost>,
+        ) -> pi_rs::ExtensionResult<()> {
+            assert!(matches!(event, pi_rs::LifecycleEvent::SessionStart { .. }));
+            self.ran.store(true, Ordering::Relaxed);
+            if self.append {
+                host.append_entry(pi_rs::CustomEntry {
+                    custom_type: "startup-test".into(),
+                    data: None,
+                })
+                .await?;
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn json_startup_validates_unused_imported_branch_only_when_emitting_entries() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("source.jsonl");
+        std::fs::write(&path, concat!(
+            "{\"type\":\"session\",\"version\":3}\n",
+            "{\"type\":\"message\",\"id\":\"unused\",\"parentId\":null,\"message\":{\"role\":\"user\",\"content\":\"unused branch\"}}\n",
+            "{\"type\":\"message\",\"id\":\"active\",\"parentId\":null,\"message\":{\"role\":\"user\",\"content\":\"active branch\"}}\n",
+        )).unwrap();
+        let imported = crate::session_import::read(&path).unwrap();
+        imported.validated_pi_conversion_counts().unwrap();
+        let mut records = imported.records().to_vec();
+        let source = records
+            .iter_mut()
+            .find_map(|record| match &mut record.event {
+                pi_rs::Event::SourceEntry { entry, .. } if entry["id"] == "unused" => Some(entry),
+                _ => None,
+            })
+            .unwrap();
+        source["message"]["content"] = json!("corrupt source");
+        let metadata: std::collections::BTreeMap<_, _> = imported
+            .records()
+            .iter()
+            .filter_map(|record| {
+                imported
+                    .record_metadata(record.id)
+                    .map(|value| (record.id, value.clone()))
+            })
+            .collect();
+        let mut args = Cli::try_parse_from([
+            "pi",
+            "--offline",
+            "--no-trust",
+            "--no-mcp",
+            "--no-extensions",
+        ])
+        .unwrap();
+        args.workspace = directory.path().to_owned();
+
+        for append in [false, true] {
+            let mut session =
+                Session::from_records_with_metadata(records.clone(), metadata.clone()).unwrap();
+            assert!(matches!(
+                session.current_messages().last(),
+                Some(pi_rs::Message::User { content }) if content == "active branch"
+            ));
+            let validation_error = session
+                .validated_pi_conversion_counts()
+                .unwrap_err()
+                .to_string();
+            assert!(validation_error.contains("invalid imported Pi conversion provenance"));
+
+            let ran = Arc::new(AtomicBool::new(false));
+            let mut runtime = configure(&args, false).await.unwrap();
+            runtime
+                .registry
+                .register(Arc::new(StartupHook {
+                    ran: ran.clone(),
+                    append,
+                }))
+                .unwrap();
+            let result = runtime
+                .session_lifecycle_owned(
+                    &args,
+                    &mut session,
+                    pi_rs::LifecycleEvent::SessionStart {
+                        reason: pi_rs::SessionStartReason::Startup,
+                        previous_session_file: None,
+                    },
+                    true,
+                )
+                .await;
+            assert!(ran.load(Ordering::Relaxed), "{result:?}");
+            if append {
+                assert_eq!(result.unwrap_err().to_string(), validation_error);
+            } else {
+                result.unwrap();
+            }
+            assert_eq!(
+                session.records().iter().any(|record| matches!(
+                    &record.event,
+                    pi_rs::Event::CustomEntry { entry } if entry.custom_type == "startup-test"
+                )),
+                append
+            );
+            runtime.close().await.unwrap();
+        }
+    }
+}
 
 #[cfg(test)]
 mod standalone_share_tests {
