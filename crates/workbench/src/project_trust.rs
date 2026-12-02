@@ -309,6 +309,14 @@ mod macos {
         let identity = match WorkspaceIdentity::capture(workspace) {
             Ok(identity) => identity,
             Err(Error::Io(error))
+                if matches!(decision, Some(ResolvedProjectTrust::Native(_)))
+                    && error.kind() == std::io::ErrorKind::PermissionDenied =>
+            {
+                // The remembered directory was already verified. Bind the
+                // searchable destination without opening it for a fresh vote.
+                observed.clone()
+            }
+            Err(Error::Io(error))
                 if decision.is_none() && error.kind() == std::io::ErrorKind::PermissionDenied =>
             {
                 check_cancelled()?;
@@ -335,7 +343,7 @@ mod macos {
                 let workspace = workspace.to_owned();
                 // Recheck admission after pinning the workspace. The probe above
                 // only determines whether pinning is needed.
-                let sources = if allow_voting {
+                let sources = if allow_voting && !identity.metadata_only {
                     admission_sources(agent, &workspace, disabled)
                 } else {
                     Ok(Vec::new())
@@ -470,6 +478,61 @@ mod macos {
             std::fs::write(workspace.join(".pi/settings.json"), "{}").unwrap();
             assert!(args.verify_project_workspace().is_err());
             assert!(snapshot.reopen(&args.workspace).is_err());
+        }
+
+        #[test]
+        fn project_trust_inherited_native_vote_binds_a_search_only_workspace() {
+            let root = tempfile::tempdir().unwrap();
+            let ancestor = root.path().join("ancestor");
+            let workspace = ancestor.join("workspace");
+            let agent = root.path().join("agent");
+            std::fs::create_dir_all(workspace.join(".pi")).unwrap();
+            std::fs::write(workspace.join(".pi/settings.json"), "{}").unwrap();
+            std::fs::create_dir(&agent).unwrap();
+            let saved = WorkspaceIdentity::capture(&ancestor).unwrap();
+            std::fs::write(
+                agent.join("native-project-trust.json"),
+                serde_json::json!({
+                    (saved.path().to_string_lossy()): {"trusted": true, "workspace": saved}
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+            std::fs::set_permissions(&workspace, std::fs::Permissions::from_mode(0o100)).unwrap();
+            let result = std::panic::catch_unwind(|| {
+                let must_use_metadata = unsafe { libc::geteuid() } != 0;
+                for initial in [true, false] {
+                    let mut args = crate::Cli::parse_from(["pi"]);
+                    args.workspace = workspace.clone();
+                    assert_eq!(resolve(&mut args, &agent, initial).unwrap(), Some(true));
+                    assert!(args.trust_registrations.is_empty());
+                    let identity = args.project_workspace.unwrap();
+                    assert_eq!(identity.path(), workspace.canonicalize().unwrap());
+                    if must_use_metadata {
+                        assert!(identity.metadata_only);
+                    }
+                    let worker: WorkspaceIdentity =
+                        serde_json::from_value(serde_json::to_value(&identity).unwrap()).unwrap();
+                    worker.reopen(&workspace).unwrap();
+                    if !initial {
+                        std::fs::rename(&workspace, ancestor.join("old-workspace")).unwrap();
+                        std::fs::create_dir(&workspace).unwrap();
+                        assert!(identity.verify(&workspace).is_err());
+                        assert!(worker.reopen(&workspace).is_err());
+                    }
+                }
+            });
+            let old_workspace = ancestor.join("old-workspace");
+            let original = if old_workspace.exists() {
+                &old_workspace
+            } else {
+                &workspace
+            };
+            std::fs::set_permissions(original, std::fs::Permissions::from_mode(0o700)).unwrap();
+            if let Err(panic) = result {
+                std::panic::resume_unwind(panic);
+            }
         }
 
         #[test]
