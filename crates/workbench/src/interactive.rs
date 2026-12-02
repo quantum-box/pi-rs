@@ -318,6 +318,8 @@ impl Terminal {
                 EnableMouseCapture,
                 EnableFocusChange
             )?;
+            view.live_fullscreen_wheel_lines = None;
+            view.wheel = Wheel::default();
         } else {
             execute!(
                 std::io::stdout(),
@@ -1483,6 +1485,11 @@ struct View {
     terminal_closed: bool,
     thinking_settings: Option<ThinkingSettings>,
     toggle_settings_parent: Option<Picker>,
+    settings_initial_wheel_lines: Option<u64>,
+    settings_wheel_selection: Option<Option<u64>>,
+    // An explicit live selection may temporarily override the project layer.
+    // The inner None is the automatic scrolling mode.
+    live_fullscreen_wheel_lines: Option<Option<u64>>,
     anthropic_subscription_warning_shown: bool,
     pending_thinking: Option<PendingThinking>,
     session_name: Option<String>,
@@ -4487,6 +4494,12 @@ render_call_id: None,
         }
     }
 
+    fn fullscreen_wheel_lines(&self, args: &Cli) -> Option<u64> {
+        self.live_fullscreen_wheel_lines.unwrap_or_else(|| {
+            settings_wheel_lines(&args.settings.value()["fullscreenWheelScrollLines"])
+        })
+    }
+
     fn fullscreen_mouse(&mut self, event: MouseEvent, args: &Cli) -> bool {
         if self.picker.is_some() || self.dialog().is_some() {
             return false;
@@ -4508,11 +4521,8 @@ render_call_id: None,
                 } else {
                     1
                 };
-                let lines = self.wheel.lines(
-                    direction,
-                    args.settings.value()["fullscreenWheelScrollLines"].as_f64(),
-                    now,
-                );
+                let fixed_lines = self.fullscreen_wheel_lines(args).map(|lines| lines as f64);
+                let lines = self.wheel.lines(direction, fixed_lines, now);
                 let multiplier = if event.modifiers.contains(KeyModifiers::ALT) {
                     5
                 } else {
@@ -7008,6 +7018,7 @@ pub(super) async fn run(
                     | pi_rs::SessionStartReason::Resume
                     | pi_rs::SessionStartReason::Fork
             ) {
+                view.live_fullscreen_wheel_lines = None;
                 reset_extension_theme_for_rebind(&args, &mut view, &mut theme);
             }
             if let Err(error) = Worker::transition(&mut worker, &args, reason) {
@@ -8974,6 +8985,10 @@ pub(super) async fn run(
                         } else if input.trim() == "/changelog" {
                             view.append_entry(Entry::Changelog(changelog::full()));
                         } else if input.trim() == "/settings" {
+                            view.settings_initial_wheel_lines = settings_wheel_lines(
+                                &args.settings.value()["fullscreenWheelScrollLines"],
+                            );
+                            view.settings_wheel_selection = None;
                             view.picker = Some(Picker::new(
                                 "Settings",
                                 settings_items(&args, &view, worker.as_ref()),
@@ -9035,6 +9050,7 @@ pub(super) async fn run(
                             view.clear_extension_chrome();
                             args.settings =
                                 args.settings.reload_latest(&args.workspace, args.trusted)?;
+                            view.live_fullscreen_wheel_lines = None;
                             args.extension_theme = None;
                             // Fullscreen exit replay uses the new protocol even
                             // if reload preparation is interrupted.
@@ -10597,6 +10613,12 @@ fn toggle_settings_items(args: &Cli, title: &str) -> Vec<Item> {
     .collect()
 }
 
+fn settings_wheel_lines(value: &Value) -> Option<u64> {
+    value
+        .as_f64()
+        .map(|value| value.clamp(1.0, 100.0).floor() as u64)
+}
+
 fn settings_items(args: &Cli, view: &View, worker: Option<&Worker>) -> Vec<Item> {
     let cache_mode = args.settings.cache_warming_mode();
     let next_cache_mode = match cache_mode {
@@ -10643,10 +10665,9 @@ fn settings_items(args: &Cli, view: &View, worker: Option<&Worker>) -> Vec<Item>
         .string("sessionShareDestination")
         .unwrap_or("auto");
     let trust = args.settings.string("defaultProjectTrust").unwrap_or("ask");
-    let wheel = &args.settings.value()["fullscreenWheelScrollLines"];
-    let wheel_lines = wheel
-        .as_f64()
-        .map(|value| value.clamp(1.0, 100.0).floor() as u64);
+    let wheel_lines = view.settings_wheel_selection.unwrap_or_else(|| {
+        settings_wheel_lines(&args.settings.value()["fullscreenWheelScrollLines"])
+    });
     let escape = args.settings.string("doubleEscapeAction").unwrap_or("tree");
     let next_escape = match escape {
         "tree" => "fork",
@@ -10958,7 +10979,9 @@ fn settings_items(args: &Cli, view: &View, worker: Option<&Worker>) -> Vec<Item>
                     None => json!(1),
                     Some(current) => [1, 2, 3, 5, 10]
                         .into_iter()
-                        .find(|value| *value > current)
+                        .chain(view.settings_initial_wheel_lines)
+                        .filter(|value| *value > current)
+                        .min()
                         .map_or_else(|| json!("auto"), |value| json!(value)),
                 },
             ),
@@ -11392,6 +11415,12 @@ fn select(
             match key.as_str() {
                 "expandTools" => view.set_expand_tools(value.as_bool().unwrap_or(false)),
                 "hideThinkingBlock" => view.set_hide_thinking(value.as_bool().unwrap_or(false)),
+                "fullscreenWheelScrollLines" => {
+                    let lines = settings_wheel_lines(&value);
+                    view.settings_wheel_selection = Some(lines);
+                    view.live_fullscreen_wheel_lines = Some(lines);
+                    view.wheel = Wheel::default();
+                }
                 "tuiMode" => {
                     args.tui_mode = Some(if value == "regular" {
                         TuiMode::Regular
@@ -11408,6 +11437,7 @@ fn select(
             args.terminal_resume_approved = decision && args.resume_requires_existing();
             args.trust_pending = false;
             args.settings = args.settings.reload_latest(&args.workspace, decision)?;
+            view.live_fullscreen_wheel_lines = None;
             for warning in args.settings.diagnostics() {
                 view.append(warning);
             }

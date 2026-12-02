@@ -4004,13 +4004,18 @@ fn follow_up_confirms_a_file_completion_and_leaves_the_draft_editable() {
 #[test]
 fn autocomplete_settings_cycle_starts_at_first_preset_for_custom_value() {
     for mode in ["regular", "fullscreen"] {
-        check_numeric_setting_cycle(
+        check_setting_cycle(
             mode,
             r#"{"autocompleteMaxVisible":4}"#,
+            None,
             "Autocomplete max items",
             "autocompleteMaxVisible",
             "4",
-            &[3, 5, 7],
+            &[
+                serde_json::json!(3),
+                serde_json::json!(5),
+                serde_json::json!(7),
+            ],
         );
     }
 }
@@ -4018,79 +4023,288 @@ fn autocomplete_settings_cycle_starts_at_first_preset_for_custom_value() {
 #[test]
 fn settings_treats_integer_equivalent_editor_padding_as_the_same_preset() {
     for mode in ["regular", "fullscreen"] {
-        check_numeric_setting_cycle(
+        check_setting_cycle(
             mode,
             r#"{"editorPaddingX":2.0}"#,
+            None,
             "Editor padding",
             "editorPaddingX",
             "2",
-            &[3, 0],
+            &[serde_json::json!(3), serde_json::json!(0)],
         );
     }
 }
 
-fn check_numeric_setting_cycle(
-    mode: &str,
-    settings: &str,
-    label: &str,
-    key: &str,
-    initial_value: &str,
-    expected: &[u64],
-) {
+#[test]
+fn settings_keeps_custom_fullscreen_wheel_speed_in_the_cycle() {
+    use serde_json::json;
+
+    for mode in ["regular", "fullscreen"] {
+        check_setting_cycle(
+            mode,
+            r#"{"fullscreenWheelScrollLines":7}"#,
+            None,
+            "Fullscreen wheel scrolling",
+            "fullscreenWheelScrollLines",
+            "7",
+            &[
+                json!(10),
+                json!("auto"),
+                json!(1),
+                json!(2),
+                json!(3),
+                json!(5),
+                json!(7),
+            ],
+        );
+    }
+}
+
+#[test]
+fn settings_applies_fullscreen_wheel_choice_over_a_trusted_project_value() {
+    use serde_json::json;
+
+    for mode in ["regular", "fullscreen"] {
+        check_setting_cycle(
+            mode,
+            r#"{"fullscreenWheelScrollLines":2}"#,
+            Some(r#"{"fullscreenWheelScrollLines":7}"#),
+            "Fullscreen wheel scrolling",
+            "fullscreenWheelScrollLines",
+            "7",
+            &[
+                json!(10),
+                json!("auto"),
+                json!(1),
+                json!(2),
+                json!(3),
+                json!(5),
+                json!(7),
+                json!(10),
+            ],
+        );
+    }
+}
+
+#[test]
+fn settings_reopen_shows_project_wheel_speed_without_resetting_live_scroll() {
+    let (_root, mut master, _process, _) = wheel_project_terminal("fullscreen");
+    choose_live_fullscreen_wheel_speed(&mut master);
+
+    master.write_all(b"/settings\r").unwrap();
+    output_until(&mut master, |text| text.contains("Auto-compact"));
+    master.write_all(b"Fullscreen wheel scrolling").unwrap();
+    output_until(&mut master, |text| {
+        settings_row_shows(text, "Fullscreen wheel scrolling", "7")
+    });
+    master.write_all(b"\x1b").unwrap();
+    assert_fullscreen_wheel_scroll(&mut master, 10, |frame| frame.contains("history-row-79"));
+}
+
+#[test]
+fn settings_live_wheel_speed_resets_when_forking_or_cloning() {
+    for command in ["fork", "clone"] {
+        let (root, mut master, _process, last) = wheel_project_terminal("fullscreen");
+        choose_live_fullscreen_wheel_speed(&mut master);
+        let input = if command == "fork" {
+            format!("/fork {last}\r")
+        } else {
+            "/clone\r".into()
+        };
+        master.write_all(input.as_bytes()).unwrap();
+        // The destination file can exist while a pre-fork frame is still
+        // buffered. Anchor scrolling to a frame drawn after the new input.
+        let marker = "wheel-transition-ready";
+        master.write_all(marker.as_bytes()).unwrap();
+        assert_fullscreen_wheel_scroll(&mut master, 7, |frame| {
+            frame.contains(marker)
+                && frame.contains("history-row-78")
+                && std::fs::read_dir(root.path().join("copies")).is_ok_and(|mut entries| {
+                    entries.any(|entry| {
+                        entry.is_ok_and(|entry| {
+                            entry
+                                .path()
+                                .extension()
+                                .is_some_and(|extension| extension == "jsonl")
+                        })
+                    })
+                })
+        });
+    }
+}
+
+#[test]
+fn settings_switching_into_fullscreen_reapplies_project_wheel_speed() {
+    let label = "Fullscreen wheel scrolling";
+    for initial in ["regular", "fullscreen"] {
+        let (_root, mut master, _process, _) = wheel_project_terminal(initial);
+        master.write_all(b"/settings\r").unwrap();
+        output_until(&mut master, |text| text.contains("Auto-compact"));
+        master.write_all(label.as_bytes()).unwrap();
+        output_until(&mut master, |text| settings_row_shows(text, label, "7"));
+        master.write_all(b"\r").unwrap();
+        output_until(&mut master, |text| settings_row_shows(text, label, "10"));
+
+        master.write_all(b"\x15TUI mode").unwrap();
+        output_until(&mut master, |text| {
+            settings_row_shows(text, "TUI mode", initial)
+        });
+        if initial == "fullscreen" {
+            master.write_all(b"\r").unwrap();
+            output_until(&mut master, |text| {
+                text.contains("\x1b[?1049l") && settings_row_shows(text, "TUI mode", "regular")
+            });
+            master.write_all(b"\x15Fullscreen wheel scrolling").unwrap();
+            output_until(&mut master, |text| settings_row_shows(text, label, "10"));
+            master.write_all(b"\x15TUI mode").unwrap();
+            output_until(&mut master, |text| {
+                settings_row_shows(text, "TUI mode", "regular")
+            });
+        }
+        master.write_all(b"\r").unwrap();
+        output_until(&mut master, |text| {
+            text.contains("\x1b[?1049h") && settings_row_shows(text, "TUI mode", "fullscreen")
+        });
+        master.write_all(b"\x15Fullscreen wheel scrolling").unwrap();
+        output_until(&mut master, |text| settings_row_shows(text, label, "10"));
+        master.write_all(b"\x1b").unwrap();
+        assert_fullscreen_wheel_scroll(&mut master, 7, |frame| frame.contains("history-row-79"));
+    }
+}
+
+fn wheel_project_terminal(mode: &str) -> (tempfile::TempDir, File, Process, u64) {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
-    std::fs::create_dir_all(&home).unwrap();
-    std::fs::write(home.join("settings.json"), settings).unwrap();
-    let mut master_fd = -1;
-    let mut slave_fd = -1;
-    let mut size = libc::winsize {
-        ws_row: 32,
-        ws_col: 110,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    assert_eq!(
-        unsafe {
-            libc::openpty(
-                &mut master_fd,
-                &mut slave_fd,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::addr_of_mut!(size),
-            )
-        },
-        0
-    );
-    let mut master = unsafe { File::from_raw_fd(master_fd) };
-    let slave = unsafe { File::from_raw_fd(slave_fd) };
-    let flags = unsafe { libc::fcntl(master.as_raw_fd(), libc::F_GETFL) };
-    assert_eq!(
-        unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
-        0
-    );
-    let _process = Process(
+    std::fs::create_dir(&home).unwrap();
+    std::fs::create_dir(root.path().join(".pi")).unwrap();
+    std::fs::write(
+        root.path().join(".pi/settings.json"),
+        r#"{"fullscreenWheelScrollLines":7}"#,
+    )
+    .unwrap();
+    let session_path = root.path().join("wheel-session.jsonl");
+    let last = seed_wheel_history(&session_path);
+    let (mut master, process) = spawn_capability_test_terminal(
         Command::new(env!("CARGO_BIN_EXE_pi"))
             .current_dir(root.path())
             .env("PI_RS_HOME", &home)
             .env("TERM", "xterm-256color")
             .args([
-                "--no-trust",
+                "--trust",
+                "--offline",
                 "--no-mcp",
-                "--no-skills",
                 "--no-extensions",
                 "--no-context-files",
-                "--offline",
                 "--model",
                 "fixture",
                 "--tui-mode",
                 mode,
+                "--session",
             ])
-            .stdin(Stdio::from(slave.try_clone().unwrap()))
-            .stdout(Stdio::from(slave.try_clone().unwrap()))
-            .stderr(Stdio::from(slave))
-            .spawn()
-            .unwrap(),
+            .arg(session_path)
+            .arg("--session-dir")
+            .arg(root.path().join("copies")),
     );
+    output_until(&mut master, |text| text.contains("Enter to send"));
+    (root, master, process, last)
+}
+
+fn seed_wheel_history(path: &std::path::Path) -> u64 {
+    let mut session = pi_rs::Session::open(path).unwrap();
+    for index in 0..80 {
+        session
+            .append_user_with_images(format!("history-row-{index:02}"), vec![], None)
+            .unwrap();
+    }
+    session.head()
+}
+
+fn choose_live_fullscreen_wheel_speed(master: &mut File) {
+    master.write_all(b"/settings\r").unwrap();
+    output_until(master, |text| text.contains("Auto-compact"));
+    master.write_all(b"Fullscreen wheel scrolling").unwrap();
+    output_until(master, |text| {
+        settings_row_shows(text, "Fullscreen wheel scrolling", "7")
+    });
+    master.write_all(b"\r").unwrap();
+    output_until(master, |text| {
+        settings_row_shows(text, "Fullscreen wheel scrolling", "10")
+    });
+    master.write_all(b"\x1b").unwrap();
+    wait_for_widget_frame(master, |frame| {
+        frame.contains("history-row-79") && !frame.contains("Fullscreen wheel scrolling")
+    });
+}
+
+fn assert_fullscreen_wheel_scroll(master: &mut File, lines: u16, ready: impl Fn(&str) -> bool) {
+    let history =
+        regex::Regex::new(r"\x1b\[(\d+);1H(?:\x1b\[[0-9;]*m| )*history-row-(\d+)").unwrap();
+    let anchor = std::cell::Cell::new(None);
+    wait_for_widget_frame(master, |frame| {
+        if !ready(frame) || frame.contains("Fullscreen wheel scrolling") {
+            return false;
+        }
+        anchor.set(history.captures(frame).map(|captures| {
+            (
+                captures[1].parse::<u16>().unwrap(),
+                captures[2].parse::<u16>().unwrap(),
+            )
+        }));
+        anchor.get().is_some()
+    });
+    let (row, record) = anchor.get().unwrap();
+    master.write_all(b"\x1b[<64;5;10M").unwrap();
+    wait_for_widget_frame(master, |frame| {
+        history.captures_iter(frame).any(|captures| {
+            captures[1].parse::<u16>().unwrap() == row + lines
+                && captures[2].parse::<u16>().unwrap() == record
+        })
+    });
+}
+
+fn check_setting_cycle(
+    mode: &str,
+    settings: &str,
+    project_settings: Option<&str>,
+    label: &str,
+    key: &str,
+    initial_value: &str,
+    expected: &[serde_json::Value],
+) {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("settings.json"), settings).unwrap();
+    let project_path = root.path().join(".pi/settings.json");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+    command
+        .current_dir(root.path())
+        .env("PI_RS_HOME", &home)
+        .env("TERM", "xterm-256color")
+        .args([
+            "--no-mcp",
+            "--no-skills",
+            "--no-extensions",
+            "--no-context-files",
+            "--offline",
+            "--model",
+            "fixture",
+            "--tui-mode",
+            mode,
+        ]);
+    if let Some(project) = project_settings {
+        std::fs::create_dir(root.path().join(".pi")).unwrap();
+        std::fs::write(&project_path, project).unwrap();
+        command.arg("--trust");
+        if mode == "fullscreen" {
+            let session_path = root.path().join("wheel-session.jsonl");
+            seed_wheel_history(&session_path);
+            command.arg("--session").arg(session_path);
+        }
+    } else {
+        command.arg("--no-trust");
+    }
+    let (mut master, _process) = spawn_capability_test_terminal(&mut command);
     output_until(&mut master, |text| text.contains("Enter to send"));
     for name in ["sample-a", "sample-b"] {
         std::fs::File::create(root.path().join(name)).unwrap();
@@ -4122,12 +4336,34 @@ fn check_numeric_setting_cycle(
     });
     for expected in expected {
         master.write_all(b"\r").unwrap();
+        let display = expected
+            .as_str()
+            .map_or_else(|| expected.to_string(), str::to_owned);
         output_until(&mut master, |text| {
-            settings_row_shows(text, label, &expected.to_string())
+            settings_row_shows(text, label, &display)
         });
         let saved: serde_json::Value =
             serde_json::from_slice(&std::fs::read(home.join("settings.json")).unwrap()).unwrap();
         assert_eq!(saved[key], *expected);
+    }
+    if let Some(project) = project_settings {
+        assert_eq!(std::fs::read_to_string(project_path).unwrap(), project);
+        master.write_all(b"\x1b").unwrap();
+        if mode == "fullscreen" {
+            assert_fullscreen_wheel_scroll(&mut master, 10, |frame| {
+                frame.contains("history-row-79")
+            });
+        } else {
+            wait_for_widget_frame(&mut master, |frame| {
+                frame.contains("tokens") && !frame.contains("Settings")
+            });
+        }
+        master.write_all(b"/reload\r").unwrap();
+        output_until(&mut master, |text| text.contains("Reloaded settings"));
+        master.write_all(b"/settings\r").unwrap();
+        output_until(&mut master, |text| text.contains("Auto-compact"));
+        master.write_all(label.as_bytes()).unwrap();
+        output_until(&mut master, |text| settings_row_shows(text, label, "7"));
     }
 }
 
