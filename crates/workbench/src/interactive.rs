@@ -318,6 +318,8 @@ impl Terminal {
                 EnableMouseCapture,
                 EnableFocusChange
             )?;
+            view.live_fullscreen_wheel_lines = None;
+            view.wheel = Wheel::default();
         } else {
             execute!(
                 std::io::stdout(),

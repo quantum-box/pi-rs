@@ -113,7 +113,9 @@ user settings and takes effect immediately in the picker and fullscreen
 renderer, even when a trusted project specifies a different speed. Reopening
 the picker starts from the merged settings while the fullscreen renderer keeps
 the last selection. Reloading settings or replacing the session, including
-fork and clone, reapplies the merged settings to the renderer.
+fork and clone, reapplies the merged settings to the renderer. Entering
+fullscreen also starts scrolling from the merged settings, while an open
+settings list retains its current selection.
 The Settings search field supports cursor movement, insertion and deletion
 within the query. Cursor movement preserves the selected row. Editing the
 query resets selection to the first matching row.

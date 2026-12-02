@@ -4075,7 +4075,7 @@ fn settings_applies_fullscreen_wheel_choice_over_a_trusted_project_value() {
 
 #[test]
 fn settings_reopen_shows_project_wheel_speed_without_resetting_live_scroll() {
-    let (_root, mut master, _process, _) = fullscreen_wheel_project_terminal();
+    let (_root, mut master, _process, _) = wheel_project_terminal("fullscreen");
     choose_live_fullscreen_wheel_speed(&mut master);
 
     master.write_all(b"/settings\r").unwrap();
@@ -4091,7 +4091,7 @@ fn settings_reopen_shows_project_wheel_speed_without_resetting_live_scroll() {
 #[test]
 fn settings_live_wheel_speed_resets_when_forking_or_cloning() {
     for command in ["fork", "clone"] {
-        let (root, mut master, _process, last) = fullscreen_wheel_project_terminal();
+        let (root, mut master, _process, last) = wheel_project_terminal("fullscreen");
         choose_live_fullscreen_wheel_speed(&mut master);
         let input = if command == "fork" {
             format!("/fork {last}\r")
@@ -4115,7 +4115,46 @@ fn settings_live_wheel_speed_resets_when_forking_or_cloning() {
     }
 }
 
-fn fullscreen_wheel_project_terminal() -> (tempfile::TempDir, File, Process, u64) {
+#[test]
+fn settings_switching_into_fullscreen_reapplies_project_wheel_speed() {
+    let label = "Fullscreen wheel scrolling";
+    for initial in ["regular", "fullscreen"] {
+        let (_root, mut master, _process, _) = wheel_project_terminal(initial);
+        master.write_all(b"/settings\r").unwrap();
+        output_until(&mut master, |text| text.contains("Auto-compact"));
+        master.write_all(label.as_bytes()).unwrap();
+        output_until(&mut master, |text| settings_row_shows(text, label, "7"));
+        master.write_all(b"\r").unwrap();
+        output_until(&mut master, |text| settings_row_shows(text, label, "10"));
+
+        master.write_all(b"\x15TUI mode").unwrap();
+        output_until(&mut master, |text| {
+            settings_row_shows(text, "TUI mode", initial)
+        });
+        if initial == "fullscreen" {
+            master.write_all(b"\r").unwrap();
+            output_until(&mut master, |text| {
+                text.contains("\x1b[?1049l") && settings_row_shows(text, "TUI mode", "regular")
+            });
+            master.write_all(b"\x15Fullscreen wheel scrolling").unwrap();
+            output_until(&mut master, |text| settings_row_shows(text, label, "10"));
+            master.write_all(b"\x15TUI mode").unwrap();
+            output_until(&mut master, |text| {
+                settings_row_shows(text, "TUI mode", "regular")
+            });
+        }
+        master.write_all(b"\r").unwrap();
+        output_until(&mut master, |text| {
+            text.contains("\x1b[?1049h") && settings_row_shows(text, "TUI mode", "fullscreen")
+        });
+        master.write_all(b"\x15Fullscreen wheel scrolling").unwrap();
+        output_until(&mut master, |text| settings_row_shows(text, label, "10"));
+        master.write_all(b"\x1b").unwrap();
+        assert_fullscreen_wheel_scroll(&mut master, 7, |frame| frame.contains("history-row-79"));
+    }
+}
+
+fn wheel_project_terminal(mode: &str) -> (tempfile::TempDir, File, Process, u64) {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
     std::fs::create_dir(&home).unwrap();
@@ -4141,7 +4180,7 @@ fn fullscreen_wheel_project_terminal() -> (tempfile::TempDir, File, Process, u64
                 "--model",
                 "fixture",
                 "--tui-mode",
-                "fullscreen",
+                mode,
                 "--session",
             ])
             .arg(session_path)
