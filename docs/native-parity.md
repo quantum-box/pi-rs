@@ -1310,9 +1310,9 @@ metadata identity for that destination. Session switches use the destination's
 trust policy and skip fresh voting. Host policy and an empty voter list can
 resolve startup without opening the workspace directory for reading. Implicit
 approval for an empty project carries a metadata identity into settings and
-resource loading. If the
-directory is searchable but cannot be opened for a configured voter, startup
-offers manual approval.
+resource loading. Scoped project settings reads start from a verified directory
+handle, including worker bootstrap and reloads. If the directory is searchable
+but cannot be opened for a configured voter, startup offers manual approval.
 Explicit CLI extension and package requests retain their separate authorization.
 
 Voter errors and undecided votes fall through to the next voter. If all abstain

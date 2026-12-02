@@ -110,10 +110,38 @@ impl Settings {
         let user_path = agent_dir().join("settings.json");
         Self::load_from_paths(workspace, trusted, &user_path)
     }
-    pub(super) fn reload_latest(&self, workspace: &Path, trusted: bool) -> Result<Self> {
+    pub(super) fn load_scoped(
+        workspace: &Path,
+        trusted: bool,
+        identity: Option<&super::project_trust::WorkspaceIdentity>,
+    ) -> Result<Self> {
+        if !trusted || identity.is_none() {
+            return Self::load(workspace, trusted);
+        }
+        let directory = identity
+            .map(|identity| identity.settings_directory(workspace))
+            .transpose()?;
+        Self::load_from_paths_with_directory(
+            workspace,
+            trusted,
+            &agent_dir().join("settings.json"),
+            None,
+            directory.as_deref(),
+        )
+    }
+    pub(super) fn reload_latest(
+        &self,
+        workspace: &Path,
+        trusted: bool,
+        identity: Option<&super::project_trust::WorkspaceIdentity>,
+    ) -> Result<Self> {
         let fallback = self.worker_fallback(workspace, trusted);
-        let settings =
-            self.reload_with_fallback(workspace, trusted, fallback.as_ref().unwrap_or(self))?;
+        let settings = self.reload_with_fallback(
+            workspace,
+            trusted,
+            fallback.as_ref().unwrap_or(self),
+            identity,
+        )?;
         self.remember_worker_snapshot(workspace, trusted, &settings);
         Ok(settings)
     }
@@ -122,10 +150,20 @@ impl Settings {
         workspace: &Path,
         trusted: bool,
         fallback: &Self,
+        identity: Option<&super::project_trust::WorkspaceIdentity>,
     ) -> Result<Self> {
         let user_path = agent_dir().join("settings.json");
-        let mut settings =
-            Self::load_from_paths_with_previous(workspace, trusted, &user_path, Some(fallback))?;
+        let directory = identity
+            .filter(|_| trusted)
+            .map(|identity| identity.settings_directory(workspace))
+            .transpose()?;
+        let mut settings = Self::load_from_paths_with_directory(
+            workspace,
+            trusted,
+            &user_path,
+            Some(fallback),
+            directory.as_deref(),
+        )?;
         settings.worker_history = self.worker_history.clone();
         settings.live_auto_retry = self.live_auto_retry;
         settings.live_auto_compaction = self.live_auto_compaction;
@@ -288,6 +326,16 @@ impl Settings {
         user_path: &Path,
         previous: Option<&Self>,
     ) -> Result<Self> {
+        Self::load_from_paths_with_directory(workspace, trusted, user_path, previous, None)
+    }
+
+    fn load_from_paths_with_directory(
+        workspace: &Path,
+        trusted: bool,
+        user_path: &Path,
+        previous: Option<&Self>,
+        directory: Option<&std::fs::File>,
+    ) -> Result<Self> {
         let mut diagnostics = Vec::new();
         let old_layer = |base: &Path| {
             previous.and_then(|settings| {
@@ -308,11 +356,17 @@ impl Settings {
         )];
         if trusted {
             let project_path = workspace.join(".pi/settings.json");
-            let mut project = read_settings_layer(
-                &project_path,
-                old_layer(&workspace.join(".pi")),
-                &mut diagnostics,
-            );
+            let previous_project = old_layer(&workspace.join(".pi"));
+            let mut project = if let Some(directory) = directory {
+                read_settings_layer_result(
+                    &project_path,
+                    parse_json_object(&project_path, read_project_settings(directory), true, true),
+                    previous_project,
+                    &mut diagnostics,
+                )
+            } else {
+                read_settings_layer(&project_path, previous_project, &mut diagnostics)
+            };
             migrate_legacy_settings(&mut project);
             let user_only = project.as_object_mut().expect("object");
             user_only.remove("defaultProjectTrust");
@@ -748,7 +802,50 @@ fn read_settings_layer(
         .and_then(|parent| parent.canonicalize().ok())
         .and_then(|parent| absolute.file_name().map(|name| parent.join(name)))
         .unwrap_or(absolute);
-    match read_json_object(&absolute, true, true) {
+    read_settings_layer_result(
+        &absolute,
+        read_json_object(&absolute, true, true),
+        previous,
+        diagnostics,
+    )
+}
+
+// Start resolution at the verified directory, even if its public path moves.
+fn read_project_settings(directory: &std::fs::File) -> std::io::Result<Vec<u8>> {
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        use std::os::fd::{AsRawFd, FromRawFd};
+
+        let fd = unsafe {
+            libc::openat(
+                directory.as_raw_fd(),
+                c".pi/settings.json".as_ptr(),
+                libc::O_RDONLY | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = directory;
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
+fn read_settings_layer_result(
+    path: &Path,
+    result: std::result::Result<Value, JsonObjectError>,
+    previous: Option<&Value>,
+    diagnostics: &mut Vec<String>,
+) -> Value {
+    match result {
         Ok(value) => value,
         Err(error) => {
             let reason = match error {
@@ -758,7 +855,7 @@ fn read_settings_layer(
             };
             diagnostics.push(format!(
                 "Warning: Invalid settings file {}: {reason}",
-                absolute.display()
+                path.display()
             ));
             previous
                 .cloned()
@@ -1481,7 +1578,16 @@ fn read_json_object(
     empty_is_object: bool,
     allow_bom: bool,
 ) -> std::result::Result<Value, JsonObjectError> {
-    match std::fs::read(path) {
+    parse_json_object(path, std::fs::read(path), empty_is_object, allow_bom)
+}
+
+fn parse_json_object(
+    path: &Path,
+    bytes: std::io::Result<Vec<u8>>,
+    empty_is_object: bool,
+    allow_bom: bool,
+) -> std::result::Result<Value, JsonObjectError> {
+    match bytes {
         Ok(bytes) => {
             // Pi treats an empty settings file as an empty settings scope.
             if bytes.is_empty() && empty_is_object {
@@ -2084,6 +2190,58 @@ mod tests {
         assert_eq!(value["enableSkillCommands"], true);
         assert!(value.get("skills").is_none());
         super::validate_settings(&value, std::path::Path::new("settings.json")).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_trust_settings_reload_uses_the_verified_directory_during_a_path_swap() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        let original = root.path().join("original");
+        let replacement = root.path().join("replacement");
+        let user = root.path().join("settings.json");
+        std::fs::write(&user, r#"{"followUpMode":"all"}"#).unwrap();
+        for (path, mode) in [(&workspace, "one-at-a-time"), (&replacement, "all")] {
+            std::fs::create_dir_all(path.join(".pi")).unwrap();
+            std::fs::write(
+                path.join("project-settings.json"),
+                format!("\u{feff}{{\"steeringMode\":\"{mode}\"}}"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink("../project-settings.json", path.join(".pi/settings.json"))
+                .unwrap();
+        }
+
+        let identity = crate::project_trust::WorkspaceIdentity::capture(&workspace).unwrap();
+        let directory = identity.settings_directory(&workspace).unwrap();
+        let previous = super::Settings::load_from_paths(&workspace, true, &user).unwrap();
+        std::fs::rename(&workspace, &original).unwrap();
+        std::fs::rename(&replacement, &workspace).unwrap();
+
+        let unguarded = super::Settings::load_from_paths_with_previous(
+            &workspace,
+            true,
+            &user,
+            Some(&previous),
+        )
+        .unwrap();
+        let scoped = super::Settings::load_from_paths_with_directory(
+            &workspace,
+            true,
+            &user,
+            Some(&previous),
+            Some(&directory),
+        )
+        .unwrap();
+
+        std::fs::rename(&workspace, &replacement).unwrap();
+        std::fs::rename(&original, &workspace).unwrap();
+        identity.verify(&workspace).unwrap();
+        assert_eq!(unguarded.string("steeringMode"), Some("all"));
+        assert_eq!(scoped.string("steeringMode"), Some("one-at-a-time"));
+        assert_eq!(scoped.string("followUpMode"), Some("all"));
+        assert_eq!(scoped.resource_layers[1].0, workspace.join(".pi"));
+        assert!(scoped.diagnostics().is_empty());
     }
 
     #[test]

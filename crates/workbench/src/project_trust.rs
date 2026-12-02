@@ -64,6 +64,45 @@ impl WorkspaceIdentity {
         }
     }
 
+    pub(super) fn settings_directory(
+        &self,
+        workspace: &Path,
+    ) -> Result<std::sync::Arc<std::fs::File>> {
+        self.verify(workspace)?;
+        if let Some(directory) = &self._directory {
+            return Ok(directory.clone());
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+            #[cfg(target_os = "macos")]
+            let access = libc::O_SEARCH;
+            #[cfg(not(target_os = "macos"))]
+            let access = libc::O_DIRECTORY;
+            let directory = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(access | libc::O_NOFOLLOW)
+                .open(&self.path)?;
+            let metadata = directory.metadata()?;
+            let current = Self {
+                path: self.path.clone(),
+                device: metadata.dev(),
+                inode: metadata.ino(),
+                created: metadata.created().ok(),
+                metadata_only: self.metadata_only,
+                _directory: None,
+            };
+            self.check_same_directory(&current)?;
+            Ok(directory.into())
+        }
+        #[cfg(not(unix))]
+        Err(Error::Config(
+            "project workspace identity is unsupported".into(),
+        ))
+    }
+
     pub(super) fn path(&self) -> &Path {
         &self.path
     }
@@ -514,7 +553,11 @@ mod macos {
                     }
                     let worker: WorkspaceIdentity =
                         serde_json::from_value(serde_json::to_value(&identity).unwrap()).unwrap();
-                    worker.reopen(&workspace).unwrap();
+                    worker
+                        .reopen(&workspace)
+                        .unwrap()
+                        .settings_directory(&workspace)
+                        .unwrap();
                     if !initial {
                         std::fs::rename(&workspace, ancestor.join("old-workspace")).unwrap();
                         std::fs::create_dir(&workspace).unwrap();

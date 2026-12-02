@@ -2131,7 +2131,11 @@ async fn run_cli(resume_token: Option<String>) -> i32 {
             args.trust_registrations = bootstrap.trust_registrations;
             bootstrap.settings
         } else {
-            config::Settings::load(&args.workspace, args.trusted)?
+            config::Settings::load_scoped(
+                &args.workspace,
+                args.trusted,
+                args.project_workspace.as_ref(),
+            )?
         };
         args.verify_project_workspace()?;
         if !matches!(args.command, Some(Command::Serve)) || !args.worker_settings_stdin {

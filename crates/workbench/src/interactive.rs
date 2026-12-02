@@ -8903,8 +8903,11 @@ pub(super) async fn run(
                             view.ui_status.clear();
                             view.widgets.clear();
                             view.clear_extension_chrome();
-                            args.settings =
-                                args.settings.reload_latest(&args.workspace, args.trusted)?;
+                            args.settings = args.settings.reload_latest(
+                                &args.workspace,
+                                args.trusted,
+                                args.project_workspace.as_ref(),
+                            )?;
                             args.extension_theme = None;
                             // Fullscreen exit replay uses the new protocol even
                             // if reload preparation is interrupted.
@@ -11253,7 +11256,11 @@ fn select(
             args.trusted = decision;
             args.terminal_resume_approved = decision && args.resume_requires_existing();
             args.trust_pending = false;
-            args.settings = args.settings.reload_latest(&args.workspace, decision)?;
+            args.settings = args.settings.reload_latest(
+                &args.workspace,
+                decision,
+                args.project_workspace.as_ref(),
+            )?;
             for warning in args.settings.diagnostics() {
                 view.append(warning);
             }
@@ -11512,7 +11519,11 @@ fn restore_workspace_with_trust(args: &mut Cli, initial_terminal: bool) -> Resul
     args.trusted = decision.unwrap_or(false);
     args.trust_pending = decision.is_none();
     args.verify_project_workspace()?;
-    args.settings = args.settings.reload_latest(&args.workspace, args.trusted)?;
+    args.settings = args.settings.reload_latest(
+        &args.workspace,
+        args.trusted,
+        args.project_workspace.as_ref(),
+    )?;
     args.verify_project_workspace()?;
     args.refresh_workspace_selection();
     args.restore_session_model(&session)?;

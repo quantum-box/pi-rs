@@ -243,6 +243,7 @@ impl Worker {
             &args.workspace,
             args.trusted,
             history.as_ref().or(fallback).unwrap_or(&args.settings),
+            args.project_workspace.as_ref(),
         )?;
         let mut snapshot_args = args.clone();
         snapshot_args.settings = settings.clone();
