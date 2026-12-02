@@ -6872,7 +6872,11 @@ Default transport ports and revision selectors are excluded from repository
 identity. A local install and removal check verified that a file URL and its
 equivalent path resolve to the same package. Reinstalling a configured
 package, including with a different Git ref, retains the declaration's
-position and resource filters. Only new sources append.
+position and resource filters. Only new sources append. For duplicate sources
+in the same settings file, pi-rs intentionally keeps the first position,
+takes the last matching declaration's filters, and removes the remaining
+duplicates. Upstream Pi updates the first matching declaration and preserves
+later duplicates.
 [Pi package settings updates](https://github.com/earendil-works/pi/blob/496964a41c7ae7b47de8ba9a5b6333b64b538b70/packages/coding-agent/src/core/package-manager.ts#L935-L962)
 
 ### Native extension flags
