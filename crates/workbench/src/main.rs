@@ -3293,8 +3293,13 @@ async fn execute(
     let inputs = std::iter::once(input).chain(follow_up_prompts.into_iter().map(Some));
     for (index, mut input) in inputs.enumerate() {
         let mut images = std::mem::take(&mut initial_images);
-        let mut stream = (args.mode == Some(OutputMode::Json))
-            .then(rpc_events::Stream::default);
+        let mut stream = (args.mode == Some(OutputMode::Json)).then(|| {
+            if pi_style_invocation && !args.trace {
+                rpc_events::Stream::compact_json()
+            } else {
+                rpc_events::Stream::default()
+            }
+        });
         let mut truncated = false;
         let mut event_observer = |event: pi_rs::AgentEvent<'_>| {
             match event {

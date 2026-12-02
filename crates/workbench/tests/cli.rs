@@ -7950,8 +7950,11 @@ fn print_and_json_modes_accept_positional_prompts() {
             {
                 let usage = &update["usage"];
                 assert!(usage.is_object(), "{update:?}");
-                assert_eq!(*usage, update["message"]["usage"]);
-                assert_eq!(*usage, update["assistantMessageEvent"]["partial"]["usage"]);
+                assert!(update.get("message").is_none(), "{update:?}");
+                assert!(
+                    update["assistantMessageEvent"].get("partial").is_none(),
+                    "{update:?}"
+                );
                 if update["assistantMessageEvent"]["type"] == "text_end" {
                     assert_eq!(usage["input"], 12);
                     assert_eq!(usage["output"], 2);
@@ -7974,6 +7977,17 @@ fn print_and_json_modes_accept_positional_prompts() {
             assert_eq!(updates.len(), 2);
             assert_eq!(updates[0]["type"], "thinking_delta");
             assert_eq!(updates[1]["type"], "text_delta");
+            assert_eq!(updates[1]["delta"], "fixture answer");
+            let final_message = records
+                .iter()
+                .find(|event| {
+                    event["type"] == "message_end" && event["message"]["role"] == "assistant"
+                })
+                .unwrap();
+            assert_eq!(
+                final_message["message"]["content"][1]["text"],
+                "fixture answer"
+            );
             assert!(
                 records
                     .iter()
@@ -7981,6 +7995,51 @@ fn print_and_json_modes_accept_positional_prompts() {
             );
             assert!(!records.iter().any(|record| record["type"] == "answer"));
         }
+    }
+    server.join().unwrap();
+}
+
+#[test]
+fn trace_and_native_run_preserve_json_message_update_snapshots() {
+    let root = tempfile::tempdir().unwrap();
+    let (endpoint, server) = model_fixture();
+    for mode in ["--trace", "run"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(root.path())
+            .env("PI_RS_HOME", root.path())
+            .args([
+                "--no-session",
+                "--no-mcp",
+                "--no-trust",
+                "--endpoint",
+                &endpoint,
+                "--mode",
+                "json",
+                mode,
+                "same input",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let events: Vec<Value> = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let end = events
+            .iter()
+            .find(|event| {
+                event["type"] == "message_update"
+                    && event["assistantMessageEvent"]["type"] == "text_end"
+            })
+            .unwrap();
+        assert_eq!(end["usage"]["totalTokens"], 21);
+        assert_eq!(end["message"]["usage"], end["usage"]);
+        assert_eq!(end["assistantMessageEvent"]["partial"], end["message"]);
     }
     server.join().unwrap();
 }

@@ -16,6 +16,7 @@ use super::Cli;
 
 #[derive(Default)]
 pub(super) struct Stream {
+    compact_message_updates: bool,
     rpc_agent_active: bool,
     rpc_initial_image: Option<Value>,
     messages: Vec<Value>,
@@ -65,8 +66,18 @@ struct PendingTool {
 }
 
 impl Stream {
+    pub(super) fn compact_json() -> Self {
+        Self {
+            compact_message_updates: true,
+            ..Self::default()
+        }
+    }
+
     pub fn reset(&mut self) {
-        *self = Self::default();
+        *self = Self {
+            compact_message_updates: self.compact_message_updates,
+            ..Self::default()
+        };
     }
 
     pub fn rpc_agent_active(&self) -> bool {
@@ -694,13 +705,21 @@ impl Stream {
             update["id"] = call["id"].clone();
             update["toolName"] = call["name"].clone();
         }
-        update["partial"] = self.assistant.clone();
-        events.push(json!({
-            "type":"message_update",
-            "usage":self.assistant["usage"],
-            "message":self.assistant,
-            "assistantMessageEvent":update,
-        }));
+        if self.compact_message_updates {
+            events.push(json!({
+                "type":"message_update",
+                "usage":self.assistant["usage"],
+                "assistantMessageEvent":update,
+            }));
+        } else {
+            update["partial"] = self.assistant.clone();
+            events.push(json!({
+                "type":"message_update",
+                "usage":self.assistant["usage"],
+                "message":self.assistant,
+                "assistantMessageEvent":update,
+            }));
+        }
     }
 
     fn delta(&mut self, kind: &'static str, delta: &str, events: &mut Vec<Value>) {
@@ -2390,7 +2409,7 @@ mod streaming_tool_tests {
     fn toolcall_start_reports_identity_available_at_that_event() {
         let mut stream = Stream {
             assistant: json!({"role":"assistant","content":[]}),
-            ..Stream::default()
+            ..Stream::compact_json()
         };
         let mut events = Vec::new();
         stream.tool_delta(
@@ -2415,6 +2434,8 @@ mod streaming_tool_tests {
             .iter()
             .find(|event| event["assistantMessageEvent"]["type"] == "toolcall_start")
             .unwrap();
+        assert!(start.get("message").is_none());
+        assert!(start["assistantMessageEvent"].get("partial").is_none());
         assert_eq!(start["assistantMessageEvent"]["id"], "call-");
         assert_eq!(start["assistantMessageEvent"]["toolName"], "re");
         assert_eq!(stream.assistant["content"][0]["id"], "call-a");
