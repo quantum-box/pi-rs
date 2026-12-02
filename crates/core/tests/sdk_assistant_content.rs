@@ -366,8 +366,9 @@ async fn closing_session_ends_content_stream_during_cloned_control_run() {
         tokio::time::timeout(Duration::from_secs(5), content.recv()).await,
         Ok(Err(tokio::sync::broadcast::error::RecvError::Closed))
     ));
-    let _run_result = tokio::time::timeout(Duration::from_secs(5), run)
+    let run_result = tokio::time::timeout(Duration::from_secs(5), run)
         .await
         .unwrap()
         .unwrap();
+    assert!(matches!(run_result, Err(Error::Cancelled)));
 }
