@@ -4042,6 +4042,62 @@ elif event['type'] == 'thinking_level_select' and event['level'] == 'low':
 }
 
 #[test]
+fn quoted_attachment_directory_completion_continues_in_both_terminal_modes() {
+    for mode in ["regular", "fullscreen"] {
+        for wrapped in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::create_dir(root.path().join("reports")).unwrap();
+            std::fs::write(root.path().join("reports/annual note.txt"), "").unwrap();
+            let handler = if wrapped {
+                r#"
+if event['type'] == 'session_start':
+    assert ui('setAutocompleteCallback', key='paths', extension='theme-extension') is True
+    notify('Quoted completion ready')
+"#
+            } else {
+                r#"
+if event['type'] == 'session_start':
+    notify('Quoted completion ready')
+"#
+            };
+            let (mut master, _process) = start_ui_extension(
+                root.path(),
+                &["--tui-mode", mode],
+                handler,
+                r#"
+def autocomplete(request):
+    call = request['call']
+    if call['method'] == 'afterNext':
+        return call['result']
+    return {'type':'next'}
+"#,
+            );
+            output_until(&mut master, |text| text.contains("Quoted completion ready"));
+            master.write_all(b"@\"re\" END").unwrap();
+            for _ in 0..5 {
+                master.write_all(b"\x1b[D").unwrap();
+            }
+            master.write_all(b"p").unwrap();
+            output_until(&mut master, |text| text.contains("reports/"));
+            master.write_all(b"\tan").unwrap();
+            output_until(&mut master, |text| {
+                let text = completion_terminal_text(text);
+                text.contains(r#"@"reports/an" END"#) && text.contains("annual note.txt")
+            });
+            master.write_all(b"\tX").unwrap();
+            let expected = if wrapped {
+                r#"@"reports/annual note.txt" X END"#
+            } else {
+                r#"@"reports/annual note.txt"X END"#
+            };
+            output_until(&mut master, |text| {
+                completion_terminal_text(text).contains(expected)
+            });
+        }
+    }
+}
+
+#[test]
 fn native_dynamic_completion_and_widget_share_the_editor_in_both_modes() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();

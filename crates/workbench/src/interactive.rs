@@ -12542,6 +12542,7 @@ fn builtin_candidates(
         Builtin,
         Skill,
         Prompt(Option<String>),
+        QuotedDirectory(String),
         Other,
     }
     let (boundary, prefix) = editor.completion_prefix()?;
@@ -12611,10 +12612,12 @@ fn builtin_candidates(
                     return None;
                 }
                 let parent = if ends_in_separator { path } else { parent };
-                let suffix = if entry.file_type().ok()?.is_dir() {
-                    "/"
+                let directory = entry.file_type().ok()?.is_dir();
+                let suffix = if directory { "/" } else { "" };
+                let source = if quoted && directory {
+                    CompletionSource::QuotedDirectory(format!("{file_name}/"))
                 } else {
-                    ""
+                    CompletionSource::Other
                 };
                 Some((
                     format!(
@@ -12624,7 +12627,7 @@ fn builtin_candidates(
                         parent.join(file_name).display(),
                         if quoted { "\"" } else { "" }
                     ),
-                    CompletionSource::Other,
+                    source,
                 ))
             })
             .take(100)
@@ -12672,13 +12675,14 @@ fn builtin_candidates(
     let items = candidates
         .into_iter()
         .map(|(value, source)| {
-            let description = match source {
-                CompletionSource::Prompt(description) => description,
-                _ => None,
+            let (label, description) = match source {
+                CompletionSource::Prompt(description) => (None, description),
+                CompletionSource::QuotedDirectory(label) => (Some(label), None),
+                _ => (None, None),
             };
             pi_rs::UiAutocompleteItem {
                 value,
-                label: None,
+                label,
                 description,
             }
         })

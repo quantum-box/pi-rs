@@ -3363,7 +3363,9 @@ fallback for the forwarded snapshot and keeps a delegated null distinct from
 falling through on the original snapshot. Application of a callback's
 suggestions uses Pi's combined provider semantics on the supplied draft and
 cursor, including virtual prefixes. Built-in slash candidates passed to a callback carry bare command names,
-which the combined application prefixes with a slash. Unmodified native
+which the combined application prefixes with a slash. Quoted built-in directory
+candidates carry slash-terminated labels, so forwarded application leaves the
+cursor inside the closing quote for continued completion. Unmodified native
 built-in and catalog results retain their native display and insertion behavior. Native UTF-8 drafts retain their
 text if the upstream operation would split a UTF-16 surrogate pair. The
 dynamic default remaps intact paste payloads into forwarded drafts, computes
