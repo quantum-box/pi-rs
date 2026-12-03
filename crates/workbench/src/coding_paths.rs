@@ -13,6 +13,49 @@ pub fn normalize_plain(value: &str) -> Result<PathBuf> {
     plain_input(value, home().as_deref().map(Path::new))
 }
 
+/// Normalize an upstream Pi session-directory override.
+pub fn normalize_session_directory(value: &str) -> Result<PathBuf> {
+    if !is_home_relative(value) {
+        return normalize_plain(value);
+    }
+
+    // Like Node's os.homedir(), fall back to the OS account when there
+    // is no environment override.
+    let home = std::env::home_dir();
+    let path = plain_input(value, home.as_deref())?;
+    if value == "~" {
+        return Ok(path);
+    }
+
+    // Pi uses path.join for the tilde suffix. Resolve its dot components
+    // lexically, before the filesystem has a chance to follow symlinks.
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(
+                    normalized.components().next_back(),
+                    Some(Component::Normal(_))
+                ) {
+                    normalized.pop();
+                } else if !normalized.has_root() {
+                    normalized.push(component.as_os_str());
+                }
+            }
+            component => normalized.push(component.as_os_str()),
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        normalized.push(".");
+    }
+    Ok(normalized)
+}
+
+fn is_home_relative(value: &str) -> bool {
+    value == "~" || value.starts_with("~/") || (cfg!(windows) && value.starts_with("~\\"))
+}
+
 fn home() -> Option<std::ffi::OsString> {
     #[cfg(windows)]
     let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
@@ -49,7 +92,7 @@ fn plain_input_with_policy(value: &str, home: Option<&Path>, remote: bool) -> Re
     let windows_value = windows_shell_path(value);
     #[cfg(windows)]
     let value = windows_value.as_str();
-    if value == "~" || value.starts_with("~/") || (cfg!(windows) && value.starts_with("~\\")) {
+    if is_home_relative(value) {
         let home = home.ok_or_else(|| Error::Config("home directory is unavailable".into()))?;
         return Ok(if value == "~" {
             home.to_path_buf()

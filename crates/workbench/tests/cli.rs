@@ -6221,6 +6221,81 @@ async fn headless_streams_delimit_retried_model_attempts() {
     }
 }
 
+fn session_directory_probe(workspace: &std::path::Path, agent: &std::path::Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+    command
+        .current_dir(workspace)
+        .env("PI_RS_HOME", agent)
+        .env_remove("PI_CODING_AGENT_SESSION_DIR")
+        .args(["--mode", "rpc", "--offline", "--no-extensions", "--no-mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
+fn assert_session_directory_save_and_continue(
+    command: impl Fn() -> Command,
+    workspace: &std::path::Path,
+    expected: &std::path::Path,
+) {
+    let run = |continuing| {
+        let mut command = command();
+        if continuing {
+            command.arg("--continue");
+        }
+        let mut child = command.spawn().unwrap();
+        let mut input = child.stdin.take().unwrap();
+        if !continuing {
+            writeln!(
+                input,
+                "{}",
+                json!({"type": "set_session_name", "id": "name", "name": "Path parity"})
+            )
+            .unwrap();
+        }
+        writeln!(
+            input,
+            "{}",
+            json!({"type": "get_state", "id": "state", "includeNative": true})
+        )
+        .unwrap();
+        drop(input);
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{expected:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let state = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|reply| reply["id"] == "state")
+            .unwrap();
+        assert_eq!(state["success"], true, "{state}");
+        state["data"].clone()
+    };
+
+    let created = run(false);
+    let reported = workspace.join(created["sessionFile"].as_str().unwrap());
+    assert!(reported.is_file(), "{reported:?}");
+    let parent = reported.parent().unwrap().canonicalize().unwrap();
+    assert!(
+        expected.is_dir(),
+        "expected {expected:?}, actual {parent:?}"
+    );
+    assert_eq!(parent, expected.canonicalize().unwrap());
+    let resumed = run(true);
+    assert_eq!(resumed["sessionId"], created["sessionId"]);
+    assert_eq!(resumed["sessionName"], "Path parity");
+    let resumed_file = workspace.join(resumed["sessionFile"].as_str().unwrap());
+    assert_eq!(
+        resumed_file.canonicalize().unwrap(),
+        reported.canonicalize().unwrap()
+    );
+}
+
 #[test]
 fn session_directory_paths_save_and_continue_with_pi_precedence() {
     let root = tempfile::tempdir().unwrap();
@@ -6267,88 +6342,92 @@ fn session_directory_paths_save_and_continue_with_pi_precedence() {
             home.join("empty-overrides"),
         ),
         ("~", None, None, home.clone()),
+        (
+            "~/legacy-sessions",
+            None,
+            Some("./~/legacy-sessions"),
+            workspace.join("~/legacy-sessions"),
+        ),
     ] {
         std::fs::write(
             agent.join("settings.json"),
             json!({"sessionDir": setting}).to_string(),
         )
         .unwrap();
-        let run = |continuing| {
-            let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
-            command
-                .current_dir(&workspace)
-                .env("PI_RS_HOME", &agent)
-                .env("HOME", &home)
-                .env("USERPROFILE", &home)
-                .env_remove("PI_CODING_AGENT_SESSION_DIR")
-                .args(["--mode", "rpc", "--offline", "--no-extensions", "--no-mcp"])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            if let Some(value) = environment {
-                command.env("PI_CODING_AGENT_SESSION_DIR", value);
-            }
-            if let Some(value) = cli {
-                command.args(["--session-dir", value]);
-            }
-            if continuing {
-                command.arg("--continue");
-            }
-            let mut child = command.spawn().unwrap();
-            let mut input = child.stdin.take().unwrap();
-            if !continuing {
-                writeln!(
-                    input,
-                    "{}",
-                    json!({
-                        "type": "set_session_name", "id": "name", "name": "Path parity"
-                    })
-                )
-                .unwrap();
-            }
-            writeln!(
-                input,
-                "{}",
-                json!({
-                    "type": "get_state", "id": "state", "includeNative": true
-                })
-            )
-            .unwrap();
-            drop(input);
-            let output = child.wait_with_output().unwrap();
-            assert!(
-                output.status.success(),
-                "{setting:?} {environment:?} {cli:?}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            let state = String::from_utf8(output.stdout)
-                .unwrap()
-                .lines()
-                .map(|line| serde_json::from_str::<Value>(line).unwrap())
-                .find(|reply| reply["id"] == "state")
-                .unwrap();
-            assert_eq!(state["success"], true, "{state}");
-            state["data"].clone()
-        };
-
-        let created = run(false);
-        let reported = workspace.join(created["sessionFile"].as_str().unwrap());
-        assert!(reported.is_file(), "{reported:?}");
-        let parent = reported.parent().unwrap().canonicalize().unwrap();
-        assert!(
-            expected.is_dir(),
-            "expected {expected:?}, actual {parent:?}"
-        );
-        assert_eq!(parent, expected.canonicalize().unwrap());
-        let resumed = run(true);
-        assert_eq!(resumed["sessionId"], created["sessionId"]);
-        assert_eq!(resumed["sessionName"], "Path parity");
-        let resumed_file = workspace.join(resumed["sessionFile"].as_str().unwrap());
-        assert_eq!(
-            resumed_file.canonicalize().unwrap(),
-            reported.canonicalize().unwrap()
+        assert_session_directory_save_and_continue(
+            || {
+                let mut command = session_directory_probe(&workspace, &agent);
+                command.env("HOME", &home).env("USERPROFILE", &home);
+                if let Some(value) = environment {
+                    command.env("PI_CODING_AGENT_SESSION_DIR", value);
+                }
+                if let Some(value) = cli {
+                    command.args(["--session-dir", value]);
+                }
+                command
+            },
+            &workspace,
+            &expected,
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn session_directory_home_join_removes_parent_components_before_following_links() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let workspace = root.path().join("project");
+    let agent = root.path().join("agent");
+    let target = root.path().join("other/nested");
+    for directory in [&home, &workspace, &agent, &target] {
+        std::fs::create_dir_all(directory).unwrap();
+    }
+    std::os::unix::fs::symlink(&target, home.join("alias")).unwrap();
+    std::fs::write(
+        agent.join("settings.json"),
+        json!({"sessionDir": "~/alias/../sessions"}).to_string(),
+    )
+    .unwrap();
+    assert_session_directory_save_and_continue(
+        || {
+            let mut command = session_directory_probe(&workspace, &agent);
+            command.env("HOME", &home).env("USERPROFILE", &home);
+            command
+        },
+        &workspace,
+        &home.join("sessions"),
+    );
+    assert!(!root.path().join("other/sessions").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn session_directory_uses_account_home_without_home_environment() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("project");
+    let agent = root.path().join("agent");
+    let expected = root.path().join("sessions");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::create_dir(&agent).unwrap();
+    // Anchor the expanded account home at the filesystem root before
+    // descending into the fixture, so the test writes only to its temp dir.
+    let relative = expected.strip_prefix("/").unwrap();
+    let setting = format!("~/{}/{}", "../".repeat(64), relative.display());
+    std::fs::write(
+        agent.join("settings.json"),
+        json!({"sessionDir": setting}).to_string(),
+    )
+    .unwrap();
+    assert_session_directory_save_and_continue(
+        || {
+            let mut command = session_directory_probe(&workspace, &agent);
+            command.env_remove("HOME").env_remove("USERPROFILE");
+            command
+        },
+        &workspace,
+        &expected,
+    );
 }
 
 #[test]

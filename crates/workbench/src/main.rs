@@ -2558,7 +2558,7 @@ async fn run_cli(
                     .map(PathBuf::from)
             })
             .map(|path| match path.to_str() {
-                Some(value) => pi_rs_workbench::normalize_path(value),
+                Some(value) => pi_rs_workbench::normalize_session_directory(value),
                 None => Ok(path),
             })
             .transpose()?;
