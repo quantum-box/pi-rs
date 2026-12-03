@@ -766,17 +766,17 @@
         "max": "max"
       },
       "cost": {
-        "input": 4,
-        "output": 20,
-        "cacheRead": 0.4,
-        "cacheWrite": 5,
+        "input": 5,
+        "output": 30,
+        "cacheRead": 0.5,
+        "cacheWrite": 6.25,
         "tiers": [
           {
             "inputTokensAbove": 272000,
-            "input": 8,
-            "output": 30,
-            "cacheRead": 0.8,
-            "cacheWrite": 10
+            "input": 10,
+            "output": 45,
+            "cacheRead": 1,
+            "cacheWrite": 12.5
           }
         ]
       },
@@ -1387,17 +1387,17 @@
         "max": "max"
       },
       "cost": {
-        "input": 4,
-        "output": 20,
-        "cacheRead": 0.4,
-        "cacheWrite": 5,
+        "input": 5,
+        "output": 30,
+        "cacheRead": 0.5,
+        "cacheWrite": 6.25,
         "tiers": [
           {
             "inputTokensAbove": 272000,
-            "input": 8,
-            "output": 30,
-            "cacheRead": 0.8,
-            "cacheWrite": 10
+            "input": 10,
+            "output": 45,
+            "cacheRead": 1,
+            "cacheWrite": 12.5
           }
         ]
       },
@@ -1420,13 +1420,13 @@
         "text"
       ],
       "contextWindow": 262144,
-      "maxTokens": 65536,
+      "maxTokens": 235929,
       "thinkingLevelMap": {
         "off": null,
         "minimal": null,
         "low": "low",
-        "medium": null,
-        "high": null,
+        "medium": "medium",
+        "high": "high",
         "xhigh": null,
         "max": null
       },
@@ -1435,6 +1435,42 @@
         "output": 0,
         "cacheRead": 0,
         "cacheWrite": 0
+      }
+    },
+    {
+      "id": "glm-5.4",
+      "name": "GLM-5.4",
+      "reasoning": true,
+      "thinkingLevelMap": {
+        "off": null,
+        "minimal": null,
+        "low": "low",
+        "medium": null,
+        "high": "high",
+        "xhigh": null,
+        "max": "max"
+      },
+      "input": [
+        "text",
+        "image"
+      ],
+      "contextWindow": 1048576,
+      "maxTokens": 131072,
+      "cost": {
+        "input": 1.4,
+        "output": 4.4,
+        "cacheRead": 0.26,
+        "cacheWrite": 0
+      },
+      "inputLimits": {
+        "images": {
+          "resize": {
+            "maxWidth": 2000,
+            "maxHeight": 2000,
+            "maxBytes": 4718592,
+            "jpegQuality": 80
+          }
+        }
       }
     }
   ]

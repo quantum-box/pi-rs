@@ -216,6 +216,63 @@ fn model_listing_reports_unknown_options_before_showing_results() {
 }
 
 #[test]
+fn json_model_listing_exposes_nix_chat_catalog_delta_offline() {
+    let home = tempfile::tempdir().unwrap();
+    let list = |provider| {
+        let output = Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(home.path())
+            .env("PI_RS_HOME", home.path())
+            .env("OPENROUTER_API_KEY", "fixture")
+            .env("AWS_BEARER_TOKEN_BEDROCK", "fixture")
+            .args([
+                "--offline",
+                "--no-approve",
+                "--no-extensions",
+                "--no-mcp",
+                "--provider",
+                provider,
+                "--mode",
+                "json",
+                "--list-models",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .map(|row| (row["model"].as_str().unwrap().to_owned(), row))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+
+    let openrouter = list("openrouter");
+    let glm = &openrouter["~z-ai/glm-latest"];
+    assert_eq!(glm["maxTokens"], 943_718);
+    assert_eq!(glm["images"], true);
+    assert_eq!(glm["cost"]["input"], 0.7);
+    assert_eq!(glm["inputLimits"]["images"]["resize"]["maxWidth"], 2000);
+    assert_eq!(
+        openrouter["~z-ai/glm-flash-latest:tee"]["maxTokens"],
+        943_718
+    );
+    assert_eq!(
+        openrouter["openai/gpt-5.6-sol"]["cost"]["tiers"][0]["output"],
+        45.0
+    );
+    assert!(!openrouter.contains_key("recursive/flint-v1.0:free"));
+    assert!(!openrouter.contains_key("~perplexity/pplx-decider-latest:free"));
+    assert!(openrouter.contains_key("openrouter/fusion"));
+
+    let bedrock = list("amazon-bedrock");
+    assert_eq!(
+        bedrock["global.amazon.ergo-1.0"]["contextWindow"],
+        1_048_576
+    );
+    assert_eq!(bedrock["us.amazon.ergo-1.0"]["cost"]["input"], 1.1);
+}
+
+#[test]
 fn json_model_listing_exposes_radius_cost_and_image_limits_offline() {
     let home = tempfile::tempdir().unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_pi"))
