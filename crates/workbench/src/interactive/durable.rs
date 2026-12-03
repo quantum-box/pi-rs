@@ -349,6 +349,34 @@ fn terminal_color_reply(
     Ok(dirty)
 }
 
+fn durable_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+}
+
+fn viewport_action(keys: &Keys, key: KeyEvent, mode: Option<TuiMode>) -> Option<&'static str> {
+    (mode != Some(TuiMode::Regular))
+        .then(|| keys.viewport_action(key))
+        .flatten()
+}
+
+fn prepare_view(args: &mut Cli) -> Result<View> {
+    args.theme_paths = crate::resources::Resources::load(args)?.themes;
+    Ok(View {
+        graphics: Renderer::new(args.settings.terminal_image_override()),
+        ..View::default()
+    })
+}
+
+fn finish_terminal(view: &mut View, mode: Option<TuiMode>) -> Result<()> {
+    if mode == Some(TuiMode::Regular) {
+        view.finish_regular()?;
+    }
+    Ok(())
+}
+
 pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         return Err(Error::Config(
@@ -368,10 +396,12 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
     } else {
         Some(TuiMode::Fullscreen)
     };
+    let runtime = durable_runtime()?;
+    let _runtime_guard = runtime.enter();
     let mut worker = Companion::spawn(executable, options)?;
     worker.send(json!({"type":"get_state"}))?;
     worker.send(json!({"type":"get_messages"}))?;
-    let mut view = View::default();
+    let mut view = prepare_view(&mut args)?;
     let mut conversation = Conversation::default();
     #[cfg(any(unix, windows))]
     let _pending_colors = crate::ui::theme::PendingTerminalColors::new();
@@ -398,150 +428,238 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
     }
     let mut dirty = true;
     let mut last_theme_check = Instant::now();
-    loop {
+    let outcome = (|| -> Result<()> {
         loop {
-            match worker.events.try_recv() {
-                Ok(event) => conversation.event(&mut view, &mut args, event?),
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    let status = worker.child.wait()?;
-                    return Err(Error::Config(format!(
-                        "Durable companion exited ({status})"
-                    )));
+            loop {
+                match worker.events.try_recv() {
+                    Ok(event) => conversation.event(&mut view, &mut args, event?),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        let status = worker.child.wait()?;
+                        return Err(Error::Config(format!(
+                            "Durable companion exited ({status})"
+                        )));
+                    }
                 }
+                dirty = true;
             }
-            dirty = true;
-        }
-        dirty |= view.poll_clipboard();
-        if last_theme_check.elapsed() >= Duration::from_millis(500) {
-            dirty |= watcher.poll(&mut theme)?;
-            last_theme_check = Instant::now();
-        }
-        #[cfg(any(unix, windows))]
-        {
-            terminal.colors.poll_color_timeout()?;
-            dirty |= apply_color_snapshot(
-                terminal.colors.timeout_color_batch(Instant::now()),
-                &args,
-                &mut view,
-                &mut theme,
-            );
-            dirty |= expire_initial_terminal_colors(&terminal.colors, &mut theme);
-        }
-        terminal.update_progress(args.settings.terminal_progress() && conversation.busy())?;
-        if dirty {
-            view.draw(&args, &theme, conversation.busy(), &keys)?;
-        }
-        dirty = true;
-        match input.next(Duration::from_millis(32))? {
-            Some(InputEvent::Event(Event::Key(key))) if key.kind != KeyEventKind::Release => {
-                if let Some(action) = keys.viewport_action(key) {
-                    view.viewport.navigate(action);
-                    view.scrollbar_activity = Some(Instant::now());
-                    continue;
-                }
-                let action = keys
-                    .action(
-                        key,
-                        view.editor.text.is_empty() && view.draft_images.is_empty(),
-                    )
-                    .unwrap_or("");
-                if view.editor.jump_key(action, key)
-                    || view.editor.action(action)
-                    || view.editor_vertical_action(action)
-                {
-                    continue;
-                }
-                match action {
-                    "app.exit" => return Ok(()),
-                    "app.clear" => {
-                        view.editor.take();
-                        view.draft_images.clear();
-                    }
-                    "app.clipboard.pasteImage" => view.paste_clipboard(&args),
-                    "app.message.dequeue" => {
-                        worker.send(json!({"type":"clear_queue","includeContent":true}))?
-                    }
-                    "app.interrupt" if conversation.busy() => {
-                        worker.send(json!({"type":"clear_queue","includeContent":true}))?;
-                        worker.send(json!({"type":"abort"}))?;
-                    }
-                    "tui.input.submit" if view.editor.continued_line() => {}
-                    "tui.input.submit" | "app.message.followUp" => {
-                        conversation.submit(
-                            &mut view,
-                            action == "app.message.followUp",
-                            |request| worker.send_json(request),
-                        )?;
-                    }
-                    _ => {
-                        if let KeyCode::Char(character) = key.code
-                            && !key.modifiers.intersects(
-                                KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
-                            )
-                        {
-                            view.editor.type_character(character);
-                        }
-                    }
-                }
+            dirty |= view.poll_clipboard();
+            if last_theme_check.elapsed() >= Duration::from_millis(500) {
+                dirty |= watcher.poll(&mut theme)?;
+                last_theme_check = Instant::now();
             }
-            Some(InputEvent::Event(Event::Mouse(mouse)))
-                if args.tui_mode != Some(TuiMode::Regular) =>
+            #[cfg(any(unix, windows))]
             {
-                dirty = view.fullscreen_mouse(mouse, &args);
-            }
-            Some(InputEvent::Event(Event::Paste(text))) => view.paste_editor_text(&text),
-            Some(InputEvent::Event(Event::Resize(_, _))) => (),
-            #[cfg(any(unix, windows))]
-            Some(InputEvent::CellSize { width, height }) => {
-                images::set_cell_dimensions(width, height);
-            }
-            #[cfg(unix)]
-            Some(InputEvent::KeyboardEnhancementFlags(_)) => {
-                terminal.keyboard_reply(true)?;
-            }
-            #[cfg(any(unix, windows))]
-            Some(
-                event @ (InputEvent::PrimaryDeviceAttributes
-                | InputEvent::TerminalColorInvalid { .. }
-                | InputEvent::TerminalPalette { .. }
-                | InputEvent::TerminalColor { .. }),
-            ) => {
-                #[cfg(unix)]
-                let keyboard_marker = matches!(event, InputEvent::PrimaryDeviceAttributes);
-                dirty = terminal_color_reply(
-                    event,
-                    &mut terminal.colors,
+                terminal.colors.poll_color_timeout()?;
+                dirty |= apply_color_snapshot(
+                    terminal.colors.timeout_color_batch(Instant::now()),
                     &args,
                     &mut view,
                     &mut theme,
-                    &mut std::io::stdout(),
-                )?;
+                );
+                dirty |= expire_initial_terminal_colors(&terminal.colors, &mut theme);
+            }
+            terminal.update_progress(args.settings.terminal_progress() && conversation.busy())?;
+            if dirty {
+                view.draw(&args, &theme, conversation.busy(), &keys)?;
+            }
+            dirty = true;
+            match input.next(Duration::from_millis(32))? {
+                Some(InputEvent::Event(Event::Key(key))) if key.kind != KeyEventKind::Release => {
+                    if let Some(action) = viewport_action(&keys, key, args.tui_mode) {
+                        view.viewport.navigate(action);
+                        view.scrollbar_activity = Some(Instant::now());
+                        continue;
+                    }
+                    let action = keys
+                        .action(
+                            key,
+                            view.editor.text.is_empty() && view.draft_images.is_empty(),
+                        )
+                        .unwrap_or("");
+                    if view.editor.jump_key(action, key)
+                        || view.editor.action(action)
+                        || view.editor_vertical_action(action)
+                    {
+                        continue;
+                    }
+                    match action {
+                        "app.exit" => return Ok(()),
+                        "app.clear" => {
+                            view.editor.take();
+                            view.draft_images.clear();
+                        }
+                        "app.clipboard.pasteImage" => view.paste_clipboard(&args),
+                        "app.message.dequeue" => {
+                            worker.send(json!({"type":"clear_queue","includeContent":true}))?
+                        }
+                        "app.interrupt" if conversation.busy() => {
+                            worker.send(json!({"type":"clear_queue","includeContent":true}))?;
+                            worker.send(json!({"type":"abort"}))?;
+                        }
+                        "tui.input.submit" if view.editor.continued_line() => {}
+                        "tui.input.submit" | "app.message.followUp" => {
+                            conversation.submit(
+                                &mut view,
+                                action == "app.message.followUp",
+                                |request| worker.send_json(request),
+                            )?;
+                        }
+                        _ => {
+                            if let KeyCode::Char(character) = key.code
+                                && !key.modifiers.intersects(
+                                    KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
+                                )
+                            {
+                                view.editor.type_character(character);
+                            }
+                        }
+                    }
+                }
+                Some(InputEvent::Event(Event::Mouse(mouse)))
+                    if args.tui_mode != Some(TuiMode::Regular) =>
+                {
+                    dirty = view.fullscreen_mouse(mouse, &args);
+                }
+                Some(InputEvent::Event(Event::Paste(text))) => view.paste_editor_text(&text),
+                Some(InputEvent::Event(Event::Resize(_, _))) => (),
+                #[cfg(any(unix, windows))]
+                Some(InputEvent::CellSize { width, height }) => {
+                    images::set_cell_dimensions(width, height);
+                }
                 #[cfg(unix)]
-                if keyboard_marker {
-                    terminal.keyboard_reply(false)?;
+                Some(InputEvent::KeyboardEnhancementFlags(_)) => {
+                    terminal.keyboard_reply(true)?;
                 }
-            }
-            #[cfg(any(unix, windows))]
-            Some(InputEvent::Appearance { dark }) if terminal.appearance_notifications => {
-                let (changed, _) = handle_terminal_appearance(
-                    &mut terminal.colors,
-                    &mut theme,
-                    dark,
-                    &mut std::io::stdout(),
-                )?;
-                if changed {
-                    refresh_terminal_theme_selection(&args, &mut view, &mut theme);
+                #[cfg(any(unix, windows))]
+                Some(
+                    event @ (InputEvent::PrimaryDeviceAttributes
+                    | InputEvent::TerminalColorInvalid { .. }
+                    | InputEvent::TerminalPalette { .. }
+                    | InputEvent::TerminalColor { .. }),
+                ) => {
+                    #[cfg(unix)]
+                    let keyboard_marker = matches!(event, InputEvent::PrimaryDeviceAttributes);
+                    dirty = terminal_color_reply(
+                        event,
+                        &mut terminal.colors,
+                        &args,
+                        &mut view,
+                        &mut theme,
+                        &mut std::io::stdout(),
+                    )?;
+                    #[cfg(unix)]
+                    if keyboard_marker {
+                        terminal.keyboard_reply(false)?;
+                    }
                 }
+                #[cfg(any(unix, windows))]
+                Some(InputEvent::Appearance { dark }) if terminal.appearance_notifications => {
+                    let (changed, _) = handle_terminal_appearance(
+                        &mut terminal.colors,
+                        &mut theme,
+                        dark,
+                        &mut std::io::stdout(),
+                    )?;
+                    if changed {
+                        refresh_terminal_theme_selection(&args, &mut view, &mut theme);
+                    }
+                }
+                _ => dirty = false,
             }
-            _ => dirty = false,
         }
-    }
+    })();
+    let finish = finish_terminal(&mut view, args.tui_mode);
+    outcome.and(finish)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_drives_spawned_terminal_tasks() {
+        let runtime = durable_runtime().unwrap();
+        let _guard = runtime.enter();
+        let (send, receive) = std::sync::mpsc::channel();
+        tokio::spawn(async move { send.send(()).unwrap() });
+        receive.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
+    fn regular_paging_reaches_the_editor_and_exit_finishes_its_region() {
+        let keys = Keys::default();
+        for code in [KeyCode::PageUp, KeyCode::PageDown] {
+            let key = KeyEvent::new(code, KeyModifiers::NONE);
+            assert!(viewport_action(&keys, key, Some(TuiMode::Regular)).is_none());
+            assert!(viewport_action(&keys, key, Some(TuiMode::Fullscreen)).is_some());
+            assert!(
+                keys.action(key, false)
+                    .unwrap()
+                    .starts_with("tui.editor.page")
+            );
+        }
+        let mut view = View::default();
+        view.regular.started = true;
+        view.regular.region_height = 3;
+        view.regular.cursor_row = 0;
+        finish_terminal(&mut view, Some(TuiMode::Regular)).unwrap();
+        assert!(!view.regular.started);
+    }
+
+    #[test]
+    fn configured_theme_and_image_protocol_are_used() {
+        const CHILD: &str = "PI_DURABLE_THEME_IMAGE_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let root = tempfile::tempdir().unwrap();
+            let agent = root.path().join("agent");
+            let workspace = root.path().join("workspace");
+            std::fs::create_dir_all(agent.join("themes")).unwrap();
+            std::fs::create_dir_all(&workspace).unwrap();
+            let mut theme: Value =
+                serde_json::from_str(include_str!("../../assets/themes/dark.json")).unwrap();
+            theme["name"] = json!("durable-fixture");
+            std::fs::write(agent.join("themes/custom.json"), theme.to_string()).unwrap();
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "interactive::durable::tests::configured_theme_and_image_protocol_are_used",
+                ])
+                .env(CHILD, "1")
+                .env("PI_RS_HOME", &agent)
+                .current_dir(&workspace)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let workspace = std::env::current_dir().unwrap();
+        let settings_path = crate::config::agent_dir().join("settings.json");
+        for (value, expected) in [
+            (json!(false), None),
+            (json!("kitty"), Some(images::Protocol::Kitty)),
+            (json!("iterm2"), Some(images::Protocol::Iterm2)),
+        ] {
+            std::fs::write(
+                &settings_path,
+                json!({"theme":"durable-fixture", "terminal":{"images":value}}).to_string(),
+            )
+            .unwrap();
+            let mut args = Cli::try_parse_from(["pi", "--no-session"]).unwrap();
+            args.workspace = workspace.clone();
+            args.settings = crate::config::Settings::load(&workspace, false).unwrap();
+            let view = prepare_view(&mut args).unwrap();
+            assert_eq!(view.graphics.protocol(), expected);
+            let theme = load_resolved_theme(
+                args.theme_setting().unwrap_or("system"),
+                &args.theme_paths,
+                &args.workspace,
+                false,
+            )
+            .unwrap();
+            assert_eq!(theme.name, "durable-fixture");
+        }
+    }
 
     #[cfg(any(unix, windows))]
     #[test]
