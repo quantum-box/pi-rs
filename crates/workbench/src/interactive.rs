@@ -13295,6 +13295,50 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn wait_for_editor_job_stop(
+        deadline: std::time::Instant,
+        mut read_jobs: impl FnMut(std::time::Instant) -> String,
+    ) -> std::result::Result<(), String> {
+        let mut last_jobs = String::new();
+        while std::time::Instant::now() < deadline {
+            let jobs = read_jobs(deadline);
+            if !jobs.contains("PI_TEST_PROMPT> ") {
+                break;
+            }
+            if jobs.lines().any(|line| {
+                line.trim_start().strip_prefix("[1]").is_some_and(|state| {
+                    state
+                        .trim_start_matches(['+', '-'])
+                        .split_whitespace()
+                        .next()
+                        == Some("Stopped")
+                })
+            }) {
+                return Ok(());
+            }
+            last_jobs = jobs;
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        Err(last_jobs)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inherited_editor_timeout_keeps_the_last_complete_jobs_response() {
+        use std::time::{Duration, Instant};
+
+        let running = "jobs %1\r\n[1]+  Running  editor\r\nPI_TEST_PROMPT> ";
+        for incomplete in ["", "jobs %1\r\n[1]+  Stopped  editor\r\n"] {
+            let mut responses = [running, incomplete].into_iter();
+            let result = wait_for_editor_job_stop(Instant::now() + Duration::from_secs(5), |_| {
+                responses.next().unwrap().to_owned()
+            });
+            assert_eq!(result, Err(running.to_owned()));
+            assert!(responses.next().is_none());
+        }
+    }
+
+    #[cfg(unix)]
     fn inherited_editor_shell_case(wrapped: bool) {
         use std::io::{Read, Write};
         use std::os::fd::{AsRawFd, FromRawFd};
@@ -13419,30 +13463,14 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
             // The SIGCONT trap runs before the editor's next background read can stop the job.
-            let deadline = Instant::now() + Duration::from_secs(5);
-            let mut jobs = String::new();
-            loop {
-                assert!(
-                    Instant::now() < deadline,
-                    "job %1 did not stop after bg {count}; last jobs output:\n{jobs}"
-                );
-                master.write_all(b"jobs %1\n").unwrap();
-                jobs = read_until(&mut master, "PI_TEST_PROMPT> ", deadline);
-                if jobs.contains("PI_TEST_PROMPT> ")
-                    && jobs.lines().any(|line| {
-                        line.trim_start().strip_prefix("[1]").is_some_and(|state| {
-                            state
-                                .trim_start_matches(['+', '-'])
-                                .split_whitespace()
-                                .next()
-                                == Some("Stopped")
-                        })
-                    })
-                {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            let stopped =
+                wait_for_editor_job_stop(Instant::now() + Duration::from_secs(5), |deadline| {
+                    master.write_all(b"jobs %1\n").unwrap();
+                    read_until(&mut master, "PI_TEST_PROMPT> ", deadline)
+                });
+            stopped.unwrap_or_else(|jobs| {
+                panic!("job %1 did not stop after bg {count}; last jobs output:\n{jobs}")
+            });
         }
         master.write_all(b"fg\n").unwrap();
         std::thread::sleep(Duration::from_millis(150));
