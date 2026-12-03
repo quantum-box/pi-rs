@@ -1065,8 +1065,11 @@ For OpenAI Responses function calls, `function_call_arguments.done` sets the
 provisional arguments. Later deltas can still extend them until a valid
 `output_item.done` finalizes the call. Once finalized, the item snapshot
 is authoritative for SDK End, model completion, and provider replay, even
-if the terminal response repeats different arguments. Corrections that
-replace earlier bytes have no append-only delta. Legacy stream consumers
+if the terminal response repeats different arguments. A missing, null, or
+empty item argument field uses the accumulated bytes when they form complete
+JSON. Otherwise, the terminal fallback remains available. Other non-string
+item values are invalid. Corrections that replace earlier bytes have no
+append-only delta. Legacy stream consumers
 can read the final value from `ModelEvent::Complete`.
 
 For servers that omit a valid item snapshot, pi-rs also accepts arguments

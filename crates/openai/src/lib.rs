@@ -2577,28 +2577,37 @@ impl OpenAiResponses {
                         let call = calls.get_mut(&index).ok_or_else(|| Error::Model("unknown OpenAI tool call".into()))?;
                         if item.get("call_id").is_some_and(|id| id != &call.id) || item.get("name").is_some_and(|name| name != &call.name) { Err(Error::Model("OpenAI tool call changed during stream".into()))?; }
                         if closed_function_calls.contains(&index) { continue; }
-                        if let Some(value) = item.get("arguments") {
-                            let arguments = value.as_str().ok_or_else(|| Error::Model("invalid OpenAI tool arguments".into()))?;
-                            let complete = serde_json::from_str::<&serde_json::value::RawValue>(arguments).is_ok();
-                            let item_done = kind == "response.output_item.done";
-                            // Some compatible servers only supply complete arguments at
-                            // response.completed. A partial item snapshot cannot close a call.
-                            if arguments.is_empty() || (item_done && !complete) { continue; }
-
+                        let item_done = kind == "response.output_item.done";
+                        let replacement = match item.get("arguments") {
+                            None => None,
+                            Some(Value::Null) if item_done => None,
+                            Some(Value::String(arguments)) if item_done && arguments.is_empty() => None,
+                            Some(value) => Some(value.as_str().ok_or_else(|| Error::Model("invalid OpenAI tool arguments".into()))?),
+                        };
+                        let arguments = replacement.unwrap_or(&call.arguments);
+                        let complete = serde_json::from_str::<&serde_json::value::RawValue>(arguments).is_ok();
+                        // A closed item can omit its arguments. In that case, finalize the
+                        // accumulated bytes only when they form a complete JSON value.
+                        // Some compatible servers supply the rest at response.completed.
+                        if item_done && !complete { continue; }
+                        if let Some(arguments) = replacement.filter(|arguments| !arguments.is_empty()) {
                             let suffix = arguments.strip_prefix(&call.arguments).unwrap_or_default();
                             call.arguments.clear();
                             call.arguments.push_str(arguments);
-                            if item_done {
-                                closed_function_calls.insert(index);
-                            } else if complete {
-                                function_snapshots.insert(index);
-                            } else {
-                                function_snapshots.remove(&index);
+                            if !item_done {
+                                if complete {
+                                    function_snapshots.insert(index);
+                                } else {
+                                    function_snapshots.remove(&index);
+                                }
                             }
                             // A replacement has no append-only delta. Complete and the
                             // detailed End carry the provider's authoritative snapshot.
                             if !suffix.is_empty() { yield (pi_rs_core::EnrichedModelEvent::Legacy(ModelEvent::ToolCallDelta(ToolCallDelta { index, id:String::new(), name:String::new(), arguments:suffix.to_owned() }))).into(); }
-                            if item_done && tool_call_boundaries {
+                        }
+                        if item_done {
+                            closed_function_calls.insert(index);
+                            if tool_call_boundaries {
                                 yield pi_rs_core::DetailedModelEvent::tool_call_end(index, call.clone());
                             }
                         }
@@ -5172,54 +5181,179 @@ mod tests {
         }
     }
 
+    fn with_item_arguments(mut events: Vec<Value>, arguments: Option<Value>) -> Vec<Value> {
+        let item = events
+            .iter_mut()
+            .find(|event| event["type"] == "response.output_item.done")
+            .unwrap()["item"]
+            .as_object_mut()
+            .unwrap();
+        if let Some(arguments) = arguments {
+            item.insert("arguments".into(), arguments);
+        } else {
+            item.remove("arguments");
+        }
+        events
+    }
+
     #[tokio::test]
-    async fn sdk_reports_corrected_item_arguments_even_at_the_output_limit() {
+    async fn omitted_item_arguments_use_complete_streamed_json_or_terminal_fallback() {
+        use pi_rs_core::EnrichedModelEvent::Legacy;
+        const PRIOR: &str = r#"{"path":"prior"}"#;
+        const TERMINAL: &str = r#"{"path":"terminal"}"#;
+        for field in [None, Some(Value::Null), Some(json!(""))] {
+            for prior in [PRIOR, r#"{"path":"#, ""] {
+                for limited in [false, true] {
+                    for detailed in [false, true] {
+                        let wire = ArgumentEvents {
+                            initial: prior,
+                            item_done: Some(""),
+                            terminal: TERMINAL,
+                            limited,
+                            ..Default::default()
+                        };
+                        let events = with_item_arguments(wire.events(), field.clone());
+                        let (model, server) = tool_argument_fixture(vec![events]);
+                        let mut stream = open_argument_fixture(&model, detailed).await;
+                        let mut boundary = None;
+                        let mut completed = None;
+                        let mut metadata = None;
+                        while let Some(event) = stream.next().await {
+                            let event = event.unwrap();
+                            if let Some((index, call)) = event.tool_call_end_ref() {
+                                assert_eq!(index, 0);
+                                assert!(completed.is_none());
+                                assert!(boundary.replace(call.arguments.clone()).is_none());
+                            }
+                            match event.event {
+                                Legacy(ModelEvent::Complete { calls, .. }) => {
+                                    completed = Some(calls)
+                                }
+                                Legacy(ModelEvent::Metadata(value)) => metadata = Some(value),
+                                _ => {}
+                            }
+                        }
+                        server.join().unwrap();
+                        let expected = if prior == PRIOR { PRIOR } else { TERMINAL };
+                        assert_eq!(completed.unwrap()[0].arguments, expected);
+                        assert_eq!(
+                            boundary.as_deref(),
+                            (detailed && prior == PRIOR).then_some(PRIOR)
+                        );
+                        let metadata = metadata.unwrap();
+                        assert_eq!(
+                            metadata.finish_reason.as_deref(),
+                            Some(if limited { "length" } else { "stop" })
+                        );
+                        if limited {
+                            assert!(metadata.replay.is_none());
+                        } else {
+                            assert_eq!(metadata.replay.unwrap().blocks[0]["arguments"], expected);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn non_string_item_arguments_remain_invalid() {
+        for field in [json!(false), json!(0), json!({}), json!([])] {
+            for detailed in [false, true] {
+                let wire = ArgumentEvents {
+                    initial: r#"{"path":"prior"}"#,
+                    item_done: Some(""),
+                    terminal: "{}",
+                    ..Default::default()
+                };
+                let (model, server) = tool_argument_fixture(vec![with_item_arguments(
+                    wire.events(),
+                    Some(field.clone()),
+                )]);
+                let events = open_argument_fixture(&model, detailed)
+                    .await
+                    .collect::<Vec<_>>()
+                    .await;
+                assert!(
+                    matches!(events.last(), Some(Err(error)) if error.to_string().contains("invalid OpenAI tool arguments"))
+                );
+                server.join().unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sdk_reports_item_or_fallback_arguments_even_at_the_output_limit() {
         use pi_rs_core::{Event, ModelToolCallUpdate, Outcome, SessionBuilder};
         const BEFORE: &str = r#"{"n":18446744073709551616}"#;
         const CORRECTED: &str = r#"{ "n": 18446744073709551617 }"#;
-        for limited in [false, true] {
-            let wire = ArgumentEvents {
-                arguments_done: Some(BEFORE),
-                late_delta: Some(" "),
-                item_done: Some(CORRECTED),
-                terminal: r#"{"n":0}"#,
-                limited,
-                ..Default::default()
-            };
-            let answer = vec![
-                json!({"type":"response.output_text.delta","output_index":0,"delta":"done"}),
-                json!({"type":"response.completed","response":{"status":"completed","output":[]}}),
-            ];
-            let (model, server) = tool_argument_fixture(vec![wire.events(), answer]);
-            let mut session = SessionBuilder::new(Arc::new(model), "fixture")
-                .in_memory()
-                .unwrap();
-            let mut updates = session.subscribe_model_tool_calls();
-            assert_eq!(session.prompt("fixture").await.unwrap(), "done");
-            let [start, delta, late, end] = std::array::from_fn(|_| updates.try_recv().unwrap());
-            assert_eq!(start.request_id, end.request_id);
-            assert!(matches!(&start.update, ModelToolCallUpdate::Start { id, .. } if id == "c1"));
-            assert!(
-                matches!(&delta.update, ModelToolCallUpdate::Delta { arguments, .. } if arguments == BEFORE)
-            );
-            assert!(
-                matches!(&late.update, ModelToolCallUpdate::Delta { arguments, .. } if arguments == " ")
-            );
-            assert!(
-                matches!(&end.update, ModelToolCallUpdate::End { call } if call.arguments == CORRECTED)
-            );
-            assert!(matches!(
-                updates.try_recv(),
-                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
-            ));
-            assert_eq!(
+        const TERMINAL: &str = r#"{"n": 0}"#;
+        for (arguments, early, terminal_delta, expected) in [
+            (json!(CORRECTED), BEFORE, None, CORRECTED),
+            (
+                Value::Null,
+                BEFORE,
+                None,
+                concat!(r#"{"n":18446744073709551616}"#, " "),
+            ),
+            (Value::Null, r#"{"n":"#, Some("0}"), TERMINAL),
+        ] {
+            for limited in [false, true] {
+                let wire = ArgumentEvents {
+                    arguments_done: Some(early),
+                    late_delta: Some(" "),
+                    item_done: Some(CORRECTED),
+                    terminal: TERMINAL,
+                    limited,
+                    ..Default::default()
+                };
+                let answer = vec![
+                    json!({"type":"response.output_text.delta","output_index":0,"delta":"done"}),
+                    json!({"type":"response.completed","response":{"status":"completed","output":[]}}),
+                ];
+                let (model, server) = tool_argument_fixture(vec![
+                    with_item_arguments(wire.events(), Some(arguments.clone())),
+                    answer,
+                ]);
+                let mut session = SessionBuilder::new(Arc::new(model), "fixture")
+                    .in_memory()
+                    .unwrap();
+                let mut updates = session.subscribe_model_tool_calls();
+                assert_eq!(session.prompt("fixture").await.unwrap(), "done");
+                let [start, delta, late] = std::array::from_fn(|_| updates.try_recv().unwrap());
+                assert!(
+                    matches!(&start.update, ModelToolCallUpdate::Start { id, .. } if id == "c1")
+                );
+                assert!(
+                    matches!(&delta.update, ModelToolCallUpdate::Delta { arguments, .. } if arguments == early)
+                );
+                assert!(
+                    matches!(&late.update, ModelToolCallUpdate::Delta { arguments, .. } if arguments == " ")
+                );
+                if let Some(suffix) = terminal_delta {
+                    let delta = updates.try_recv().unwrap();
+                    assert!(
+                        matches!(&delta.update, ModelToolCallUpdate::Delta { arguments, .. } if arguments == suffix)
+                    );
+                }
+                let end = updates.try_recv().unwrap();
+                assert_eq!(start.request_id, end.request_id);
+                assert!(
+                    matches!(&end.update, ModelToolCallUpdate::End { call } if call.arguments == expected)
+                );
+                assert!(matches!(
+                    updates.try_recv(),
+                    Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+                ));
+                assert_eq!(
                 session.journal().unwrap().records().iter().any(|record|
                     matches!(&record.event, Event::ToolFinished { outcome: Outcome::Failed(message), .. }
                         if message.contains("hit the output token limit"))
                 ),
                 limited
             );
-            server.join().unwrap();
+                server.join().unwrap();
+            }
         }
     }
 
