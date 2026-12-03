@@ -5730,3 +5730,100 @@ fn local_reservation_fails_closed_on_malformed_signal_storage() {
     );
     assert!(store.get(binding.as_bytes()).unwrap().is_none());
 }
+
+struct StageInputEntry;
+impl Handler for StageInputEntry {
+    fn run(&self, _: &Task) -> Result<Step, String> {
+        unreachable!()
+    }
+    fn run_with_documents(
+        &self,
+        task: &Task,
+        docs: &mut TaskDocuments<'_>,
+    ) -> Result<Step, String> {
+        if task.checkpoint().phase == "waiting" {
+            return Ok(Step::Succeed(json!(null)));
+        }
+        docs.submit_input_with_entry(
+            Some("entry-request".into()),
+            "task input".into(),
+            AdmissionOptions::default(),
+            Some(SubmissionNotify {
+                task_id: task.id(),
+                key: "entry-settled".into(),
+            }),
+            pi_rs_durable::input_entry::InputEntry {
+                kind: "app.task".into(),
+                data: Some(json!(null)),
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        docs.put(
+            &address(),
+            json!({"committed":true}).as_object().unwrap().clone(),
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(Step::Wait {
+            checkpoint: Checkpoint {
+                phase: "waiting".into(),
+                data: json!(null),
+            },
+            condition: WaitFor::TypedSleep {
+                until_millis: None,
+                signals: vec![submission_settled_signal().key("entry-settled").unwrap()],
+            },
+            children: vec![],
+        })
+    }
+}
+
+#[tokio::test]
+async fn task_input_entry_and_document_commit_atomically_and_reopen() {
+    use std::num::NonZeroUsize;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let (mut h, id) = setup(&path);
+    h.submit(id, None, "first".into()).unwrap();
+    let root = task(id, "hold");
+    let child = descendant(root.id(), "input-entry");
+    let mut registry = Registry::default();
+    registry.register(
+        "hold",
+        true,
+        Hold(std::collections::HashMap::from([(
+            root.id(),
+            vec![child.clone()],
+        )])),
+    );
+    registry.register("input-entry", true, StageInputEntry);
+    let driver = h.start_tasks(registry).unwrap();
+    driver.submit(&root).unwrap();
+    wait_task(&path, child.id(), |s| matches!(s, TaskState::Waiting(_)));
+    let state = h.conversation(id).unwrap();
+    assert_eq!(state.submissions.len(), 2);
+    assert_eq!(state.submissions[1].status, Status::Queued);
+    let store = Store::open(&path).unwrap();
+    assert!(Documents::new(&store).get(&address()).unwrap().is_some());
+    h.resume_conversation(id, &CancellationToken::new())
+        .await
+        .unwrap();
+    wait_task(&path, child.id(), |s| matches!(s, TaskState::Succeeded(_)));
+    driver.shutdown().unwrap();
+    drop(h);
+    let h = Harness::open_paused(&path, options()).unwrap();
+    let page = h
+        .session_messages(
+            &h.session_messages_start(id).unwrap(),
+            NonZeroUsize::new(32).unwrap(),
+        )
+        .unwrap();
+    let entry = page.entries.iter().find(|entry| matches!(&entry.message, pi_rs_core::Message::User { content } if content == "task input")).unwrap().input_entry.as_ref().unwrap();
+    assert_eq!(entry.kind, "app.task");
+    assert_eq!(entry.data, Some(json!(null)));
+    assert!(
+        TaskStore::new(&store)
+            .read_typed_signal(child.id(), &submission_settled_signal(), "entry-settled")
+            .unwrap()
+            .is_some()
+    );
+}

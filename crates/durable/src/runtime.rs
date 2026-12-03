@@ -5304,12 +5304,25 @@ fn admit_task_draft(
         crate::document::TaskSubmissionDraft::Continue => {
             tx.submit_continue(request_id.map(str::to_owned), notify.clone())
         }
-        crate::document::TaskSubmissionDraft::Input { content, options } => tx.submit_input(
-            request_id.map(str::to_owned),
-            content.clone(),
-            *options,
-            notify.clone(),
-        ),
+        crate::document::TaskSubmissionDraft::Input {
+            content,
+            options,
+            entry,
+        } => match entry {
+            Some(entry) => tx.submit_input_with_entry(
+                request_id.map(str::to_owned),
+                content.clone(),
+                *options,
+                notify.clone(),
+                entry.clone(),
+            ),
+            None => tx.submit_input(
+                request_id.map(str::to_owned),
+                content.clone(),
+                *options,
+                notify.clone(),
+            ),
+        },
         crate::document::TaskSubmissionDraft::Write { kind, data } => tx.submit_write(
             request_id.map(str::to_owned),
             kind.clone(),

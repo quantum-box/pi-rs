@@ -2314,6 +2314,7 @@ pub(crate) enum TaskSubmissionDraft {
     Input {
         content: String,
         options: crate::state::AdmissionOptions,
+        entry: Option<crate::input_entry::InputEntry>,
     },
     Write {
         kind: String,
@@ -3042,7 +3043,36 @@ impl<'a> TaskDocuments<'a> {
         self.stage_session_submission(
             target,
             Some(request_id),
-            TaskSubmissionDraft::Input { content, options },
+            TaskSubmissionDraft::Input {
+                content,
+                options,
+                entry: None,
+            },
+            notify,
+        )
+    }
+
+    /// Stage a same-session input carrying application entry metadata.
+    pub fn submit_input_entry_to_session_conversation(
+        &mut self,
+        target: uuid::Uuid,
+        request_id: Option<String>,
+        content: String,
+        options: crate::state::AdmissionOptions,
+        notify: Option<crate::runtime::SubmissionNotify>,
+        entry: crate::input_entry::InputEntry,
+    ) -> Result<(), Error> {
+        entry
+            .validate()
+            .map_err(|error| Error::InvalidSessionAdmission(error.to_string()))?;
+        self.stage_session_submission(
+            target,
+            request_id,
+            TaskSubmissionDraft::Input {
+                content,
+                options,
+                entry: Some(entry),
+            },
             notify,
         )
     }
@@ -3090,7 +3120,11 @@ impl<'a> TaskDocuments<'a> {
         self.stage_session_submission(
             target,
             None,
-            TaskSubmissionDraft::Input { content, options },
+            TaskSubmissionDraft::Input {
+                content,
+                options,
+                entry: None,
+            },
             notify,
         )
     }
@@ -3160,7 +3194,36 @@ impl<'a> TaskDocuments<'a> {
         self.stage_submission(
             None,
             Some(request_id),
-            TaskSubmissionDraft::Input { content, options },
+            TaskSubmissionDraft::Input {
+                content,
+                options,
+                entry: None,
+            },
+            notify,
+            || {},
+        )
+    }
+
+    /// Stage an input carrying application entry metadata for the owning conversation.
+    pub fn submit_input_with_entry(
+        &mut self,
+        request_id: Option<String>,
+        content: String,
+        options: crate::state::AdmissionOptions,
+        notify: Option<crate::runtime::SubmissionNotify>,
+        entry: crate::input_entry::InputEntry,
+    ) -> Result<(), Error> {
+        entry
+            .validate()
+            .map_err(|error| Error::InvalidSessionAdmission(error.to_string()))?;
+        self.stage_submission(
+            None,
+            request_id,
+            TaskSubmissionDraft::Input {
+                content,
+                options,
+                entry: Some(entry),
+            },
             notify,
             || {},
         )
@@ -3192,7 +3255,11 @@ impl<'a> TaskDocuments<'a> {
         self.stage_submission(
             None,
             None,
-            TaskSubmissionDraft::Input { content, options },
+            TaskSubmissionDraft::Input {
+                content,
+                options,
+                entry: None,
+            },
             notify,
             || {},
         )
@@ -3252,6 +3319,7 @@ impl<'a> TaskDocuments<'a> {
             TaskSubmissionDraft::Input {
                 content,
                 options: crate::state::AdmissionOptions::default(),
+                entry: None,
             },
             None,
             hook,
