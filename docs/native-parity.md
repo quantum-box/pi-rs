@@ -1545,6 +1545,13 @@ the same process continues with the next small ID. On HTTP, server requests
 on that request's SSE stream retain their association after ID translation.
 SEP-2260 still rejects restricted requests on unrelated streams. Stdio
 continues to use rmcp's pending-request check because it shares one stream.
+Cancellation preserves the sender's request ID space on both transports.
+For stateless discovery, an untagged server cancellation targets a live
+server-originated request first, while an explicitly tagged cancellation
+can end the matching client subscription. When they share a wire ID,
+a repeated untagged cancellation cannot end that subscription. Stdio
+client cancellations send the original outbound wire ID. Modern HTTP
+cancellations close the corresponding response stream.
 Native accepts the upstream legacy revisions and retains 2025-01-01 for
 existing servers that advertise it. An initialize result selecting any
 other unrecognized revision fails before `notifications/initialized`.

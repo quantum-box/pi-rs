@@ -32,7 +32,7 @@ use uuid::Uuid;
 
 use crate::mcp_lifecycle::{
     DiscoveryTransport, InitializeObservation, InitializeTransport, Protocol, Rejection,
-    STARTUP_LIMIT,
+    STARTUP_LIMIT, ServerRequestCancellation,
 };
 use crate::mcp_progress::{self, ProgressTransport, ToolProgress};
 use crate::mcp_provider_auth::ProviderClient;
@@ -318,6 +318,13 @@ impl rmcp::ClientHandler for NativeClient {
         let Some(interaction) = interaction.filter(|interaction| interaction.host.has_ui()) else {
             return Ok(ElicitResult::new(ElicitationAction::Decline));
         };
+        let peer_cancellation = async {
+            match context.extensions.get::<ServerRequestCancellation>() {
+                Some(cancellation) => cancellation.0.cancelled().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::pin!(peer_cancellation);
         let (message, requested_schema) = match request {
             ElicitRequestParams::FormElicitationParams {
                 message,
@@ -329,6 +336,7 @@ impl rmcp::ClientHandler for NativeClient {
                     biased;
                     _ = interaction.cancellation.cancelled() => Ok(ElicitResult::new(ElicitationAction::Cancel)),
                     _ = context.ct.cancelled() => Ok(ElicitResult::new(ElicitationAction::Cancel)),
+                    _ = &mut peer_cancellation => Ok(ElicitResult::new(ElicitationAction::Cancel)),
                     result = elicit_url(&interaction, message, url) => result,
                 };
             }
@@ -357,6 +365,7 @@ impl rmcp::ClientHandler for NativeClient {
                 biased;
                 _ = interaction.cancellation.cancelled() => return Ok(ElicitResult::new(ElicitationAction::Cancel)),
                 _ = context.ct.cancelled() => return Ok(ElicitResult::new(ElicitationAction::Cancel)),
+                _ = &mut peer_cancellation => return Ok(ElicitResult::new(ElicitationAction::Cancel)),
                 response = interaction.host.ui(pi_rs::UiRequest::Editor {
                     title: title.clone(), initial_value: Some(text.clone()), timeout: None,
                 }) => response,
@@ -3579,3 +3588,7 @@ mod tests {
         assert_eq!(resolve_value("!printf fixture").await.unwrap(), "fixture");
     }
 }
+
+#[cfg(test)]
+#[path = "mcp_cancellation_tests.rs"]
+mod cancellation_tests;

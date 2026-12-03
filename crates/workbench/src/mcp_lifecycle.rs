@@ -1,5 +1,6 @@
 //! Pi's initialize-first negotiation on top of rmcp's explicit lifecycle modes.
 use std::{
+    collections::HashMap,
     future::Future,
     sync::{Arc, Mutex},
     time::Duration,
@@ -259,6 +260,10 @@ pub(super) struct DiscoveryTransport<T> {
     after_initialize: bool,
     version_rejection: Arc<Mutex<Option<ErrorData>>>,
     discover_id: Option<RequestId>,
+    server_requests: HashMap<RequestId, ServerRequestCancellation>,
+    // Remember ambiguous IDs for the lifetime of the subscription so a
+    // repeated, untagged server-request cancellation cannot end it later.
+    subscriptions: HashMap<RequestId, bool>,
 }
 
 impl<T> DiscoveryTransport<T> {
@@ -272,7 +277,58 @@ impl<T> DiscoveryTransport<T> {
             after_initialize,
             version_rejection,
             discover_id: None,
+            server_requests: HashMap::new(),
+            subscriptions: HashMap::new(),
         }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct ServerRequestCancellation(pub(super) pi_rs::CancellationToken);
+
+fn client_request_id(id: &RequestId) -> RequestId {
+    match id {
+        RequestId::String(text) => text
+            .parse::<i64>()
+            .map_or_else(|_| id.clone(), RequestId::Number),
+        RequestId::Number(_) => id.clone(),
+    }
+}
+
+impl<T> DiscoveryTransport<T> {
+    /// Modern rmcp only routes inbound cancellation to subscriptions.
+    /// Intercept server-request cancellation before it reaches that namespace.
+    fn route_cancellation(&mut self, notification: &mut ServerNotification) -> bool {
+        let subscription = notification.get_meta().subscription_id();
+        let ServerNotification::CancelledNotification(cancelled) = notification else {
+            return true;
+        };
+        let Some(id) = cancelled.params.request_id.as_mut() else {
+            return false;
+        };
+        if subscription.is_none()
+            && let Some(request) = self.server_requests.get(id)
+        {
+            request.0.cancel();
+            return false;
+        }
+        let wire_id = client_request_id(id);
+        let Some(&ambiguous) = self.subscriptions.get(&wire_id) else {
+            return false;
+        };
+        if let Some(subscription) = subscription {
+            if client_request_id(&subscription) != wire_id {
+                return false;
+            }
+        } else if ambiguous {
+            return false;
+        }
+        self.subscriptions.remove(&wire_id);
+        *id = wire_id;
+        if self.after_initialize {
+            retreat(id);
+        }
+        true
     }
 }
 
@@ -316,25 +372,84 @@ impl<T: Transport<RoleClient>> Transport<RoleClient> for DiscoveryTransport<T> {
                 if self.after_initialize {
                     advance(&mut request.id);
                 }
-                if matches!(request.request, ClientRequest::DiscoverRequest(_)) {
-                    self.discover_id = Some(request.id.clone());
+                match request.request {
+                    ClientRequest::DiscoverRequest(_) => {
+                        self.discover_id = Some(request.id.clone())
+                    }
+                    ClientRequest::SubscriptionsListenRequest(_) => {
+                        self.subscriptions.insert(
+                            request.id.clone(),
+                            self.server_requests
+                                .keys()
+                                .any(|id| client_request_id(id) == request.id),
+                        );
+                    }
+                    _ => {}
                 }
             }
-            ClientJsonRpcMessage::Notification(notification) if self.after_initialize => {
+            ClientJsonRpcMessage::Notification(notification) => {
                 if let ClientNotification::CancelledNotification(cancelled) =
                     &mut notification.notification
                     && let Some(id) = &mut cancelled.params.request_id
                 {
-                    advance(id);
+                    if self.after_initialize {
+                        advance(id);
+                    }
+                    self.subscriptions.remove(id);
                 }
             }
-            _ => {}
+            ClientJsonRpcMessage::Response(response) => {
+                self.server_requests.remove(&response.id);
+            }
+            ClientJsonRpcMessage::Error(error) => {
+                if let Some(id) = &error.id {
+                    self.server_requests.remove(id);
+                }
+            }
         }
         self.inner.send(message)
     }
 
     async fn receive(&mut self) -> Option<ServerJsonRpcMessage> {
-        let mut message = self.inner.receive().await?;
+        let mut message = loop {
+            let mut message = self.inner.receive().await?;
+            match &mut message {
+                ServerJsonRpcMessage::Request(request) if self.discover_id.is_none() => {
+                    let std::collections::hash_map::Entry::Vacant(entry) =
+                        self.server_requests.entry(request.id.clone())
+                    else {
+                        // A duplicate outstanding ID cannot replace the original handler.
+                        continue;
+                    };
+                    let cancellation =
+                        entry.insert(ServerRequestCancellation(pi_rs::CancellationToken::new()));
+                    request
+                        .request
+                        .extensions_mut()
+                        .insert(cancellation.clone());
+                    if let Some(ambiguous) =
+                        self.subscriptions.get_mut(&client_request_id(&request.id))
+                    {
+                        *ambiguous = true;
+                    }
+                }
+                ServerJsonRpcMessage::Notification(notification) => {
+                    if !self.route_cancellation(&mut notification.notification) {
+                        continue;
+                    }
+                }
+                ServerJsonRpcMessage::Response(response) => {
+                    self.subscriptions.remove(&client_request_id(&response.id));
+                }
+                ServerJsonRpcMessage::Error(error) => {
+                    if let Some(id) = &error.id {
+                        self.subscriptions.remove(&client_request_id(id));
+                    }
+                }
+                ServerJsonRpcMessage::Request(_) => {}
+            }
+            break message;
+        };
         if let ServerJsonRpcMessage::Error(error) = &mut message
             && let Some(expected) = &self.discover_id
             && error
@@ -377,11 +492,6 @@ impl<T: Transport<RoleClient>> Transport<RoleClient> for DiscoveryTransport<T> {
                     if let Some(mut id) = meta.subscription_id() {
                         retreat(&mut id);
                         meta.set_subscription_id(id);
-                    }
-                    if let ServerNotification::CancelledNotification(cancelled) = notification
-                        && let Some(id) = &mut cancelled.params.request_id
-                    {
-                        retreat(id);
                     }
                 }
                 ServerJsonRpcMessage::Request(request) => {
