@@ -3028,7 +3028,7 @@ impl AgentSession {
             .map_err(|_| Error::Session("session input is in use".into()))?;
         Ok(input.len() + self.journal()?.queued_inputs().len())
     }
-    /// Clear pending input while this owned session is idle, retaining each removal in the journal.
+    /// Clear pending input while idle and emit a queue snapshot after recording any removals.
     pub fn clear_queued_inputs(&mut self) -> Result<Vec<QueuedMessage>> {
         self.ensure_open()?;
         let events = self.events.as_ref().expect("open session").clone();
@@ -3036,36 +3036,13 @@ impl AgentSession {
             .input
             .try_lock()
             .map_err(|_| Error::Session("session input is in use".into()))?;
-        crate::agent::queue_inputs(
-            &mut *self
-                .session
-                .try_lock()
-                .map_err(|_| Error::Session("session journal is in use".into()))?,
-            &mut *input,
-            &mut |event| emit(&events, &event),
-        )?;
-        let count = self
+        let mut journal = self
             .session
             .try_lock()
-            .map_err(|_| Error::Session("session journal is in use".into()))?
-            .records()
-            .len();
-        let pending = self
-            .session
-            .try_lock()
-            .map_err(|_| Error::Session("session journal is in use".into()))?
-            .clear_queued_inputs()?;
-        if self
-            .session
-            .try_lock()
-            .map_err(|_| Error::Session("session journal is in use".into()))?
-            .records()
-            .len()
-            > count
-        {
-            self.emit_last()?;
-        }
-        Ok(pending)
+            .map_err(|_| Error::Session("session journal is in use".into()))?;
+        let mut observe = |event: Notification<'_>| emit(&events, &event);
+        crate::agent::queue_inputs(&mut journal, &mut input, &mut observe)?;
+        crate::agent::clear_queued_inputs(&mut journal, &mut observe)
     }
     pub fn set_queue_mode(&mut self, kind: InputKind, mode: crate::QueueMode) -> Result<()> {
         self.ensure_open()?;
@@ -21121,6 +21098,94 @@ mod tests {
         session.close().await.unwrap();
     }
     #[tokio::test]
+    async fn idle_clear_publishes_the_committed_empty_queue() {
+        let mut session = SessionBuilder::new(Arc::new(WaitingModel), "waiting")
+            .in_memory()
+            .unwrap();
+        let mut events = session.subscribe();
+        let id = session.controls().follow_up("pending").await.unwrap();
+
+        let removed = session.clear_queued_inputs().unwrap();
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].input.id, id);
+        assert!(session.queued_inputs().unwrap().is_empty());
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            SessionEvent::Record(record)
+                if matches!(&record.event, crate::Event::InputQueued { input } if input.id == id)
+        ));
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            SessionEvent::QueueUpdated { steering, follow_up }
+                if steering.is_empty() && follow_up == ["pending"]
+        ));
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            SessionEvent::Record(record)
+                if matches!(&record.event, crate::Event::InputQueueCleared { ids } if ids == &[id])
+        ));
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            SessionEvent::QueueUpdated { steering, follow_up }
+                if steering.is_empty() && follow_up.is_empty()
+        ));
+        assert!(matches!(
+            events.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+
+        assert!(session.clear_queued_inputs().unwrap().is_empty());
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            SessionEvent::QueueUpdated { steering, follow_up }
+                if steering.is_empty() && follow_up.is_empty()
+        ));
+        assert!(matches!(
+            events.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn idle_clear_does_not_publish_on_a_failed_journal_append() {
+        let mut original = Session::with_store(MemoryStore::default()).unwrap();
+        let id = Uuid::new_v4();
+        original
+            .append(crate::Event::InputQueued {
+                input: QueuedInput {
+                    id,
+                    kind: InputKind::FollowUp,
+                    content: "pending".into(),
+                },
+            })
+            .unwrap();
+        let journal = Session::with_store(SeededStore {
+            records: Arc::new(Mutex::new(original.records().to_vec())),
+            writes: Arc::new(AtomicUsize::new(0)),
+            fail_on: 1,
+        })
+        .unwrap();
+        let mut session = SessionBuilder::new(Arc::new(WaitingModel), "waiting")
+            .build(journal)
+            .unwrap();
+        let mut events = session.subscribe();
+        assert!(
+            session
+                .clear_queued_inputs()
+                .unwrap_err()
+                .to_string()
+                .contains("fixture append failure")
+        );
+        let pending = session.queued_inputs().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].input.id, id);
+        assert!(matches!(
+            events.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
     async fn active_controls_clear_and_change_mode_before_the_model_finishes() {
         let mut session = SessionBuilder::new(Arc::new(WaitingModel), "waiting")
             .in_memory()
@@ -21138,6 +21203,18 @@ mod tests {
             .unwrap()
             .unwrap();
             assert_eq!(removed[0].input.content, "pending");
+            let mut updates = std::iter::from_fn(|| events.try_recv().ok()).filter(|event| {
+                matches!(event, SessionEvent::QueueUpdated { .. })
+                    || matches!(event, SessionEvent::Record(record)
+                        if matches!(record.event, crate::Event::InputQueueCleared { .. }))
+            });
+            assert!(matches!(updates.next(), Some(SessionEvent::Record(_))));
+            assert!(matches!(
+                updates.next(),
+                Some(SessionEvent::QueueUpdated { steering, follow_up })
+                    if steering.is_empty() && follow_up.is_empty()
+            ));
+            assert!(updates.next().is_none());
             control
                 .set_queue_mode(InputKind::FollowUp, crate::QueueMode::OneAtATime)
                 .await

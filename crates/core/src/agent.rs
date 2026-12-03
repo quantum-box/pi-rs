@@ -8948,15 +8948,7 @@ pub(crate) fn queue_input(
             return reply_to_control(queue_custom_message(session, message, observer), reply);
         }
         AgentInput::ClearQueue { reply } => {
-            let count = session.records().len();
-            let result = session.clear_queued_inputs();
-            for record in &session.records()[count..] {
-                observer(Notification::Committed(record));
-            }
-            if result.is_ok() {
-                notify_queue(session, observer);
-            }
-            return reply_to_control(result, reply);
+            return reply_to_control(clear_queued_inputs(session, observer), reply);
         }
         AgentInput::SetQueueMode { kind, mode, reply } => {
             let count = session.records().len();
@@ -8993,6 +8985,21 @@ pub(crate) fn queue_input(
         }
     };
     queue_message(session, input, observer)
+}
+
+pub(crate) fn clear_queued_inputs(
+    session: &mut Session,
+    observer: &mut Observer<'_>,
+) -> Result<Vec<QueuedMessage>> {
+    let count = session.records().len();
+    let result = session.clear_queued_inputs();
+    for record in &session.records()[count..] {
+        observer(Notification::Committed(record));
+    }
+    if result.is_ok() {
+        notify_queue(session, observer);
+    }
+    result
 }
 
 fn notify_queue(session: &Session, observer: &mut Observer<'_>) {
