@@ -237,6 +237,9 @@ terminal column count and effective theme. Its styled rows use the same
 semantic theme roles as header and footer renderers. The terminal requests
 fresh rows when the width or theme changes. The owning extension can also
 send `UiRequest::InvalidateWidgetRenderer { key }` when its data changes.
+The terminal retains the current rows for the same width and theme during
+refresh. Invalidation during a render queues one follow-up, and the current
+render can still publish its result.
 Empty rows or `None` hide the widget. Renders have a 500 ms deadline and a
 16-row limit.
 
@@ -245,8 +248,12 @@ limit. Setting a key again replaces it and appends it at the selected
 position. Either `enabled: false` or `SetWidget { lines: None, .. }` removes
 the keyed widget from either position. Replacement, removal, session changes,
 and reload cancel outstanding renders and release the mounted renderer. An
-in-process renderer can use `Drop` to release resources when the host drops
-its last reference.
+in-process renderer can use `Drop` to release resources owned by the mount.
+Replacement waits for render cleanup and releases the old mount before
+calling the new factory. If the factory returns no renderer, the request
+returns an error and the key stays empty. A static update for a new key
+beyond the limit is ignored with a terminal diagnostic, and the extension
+callback continues.
 
 Executable extensions use `setWidgetRenderer` with `widgetKey`, `enabled`,
 and optional `widgetPlacement`, or `invalidateWidgetRenderer` with

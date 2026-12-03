@@ -475,15 +475,16 @@ impl ToolHost for LifecycleUiHost {
                     enabled,
                     placement,
                 } => {
-                    let renderer = enabled
-                        .then(|| {
-                            extension
-                                .widget_renderer(&key)
-                                .ok_or("extension has no renderer for this widget")
-                        })
-                        .transpose()?;
+                    let factory = || extension.widget_renderer(&key);
                     self.ui
-                        .set_widget_renderer(owner, &key, placement, renderer, cancellation)?;
+                        .set_widget_renderer(
+                            owner,
+                            &key,
+                            placement,
+                            enabled.then_some(&factory as &crate::WidgetRendererFactory<'_>),
+                            cancellation,
+                        )
+                        .await?;
                 }
                 InvalidateWidgetRenderer { key } => {
                     self.ui

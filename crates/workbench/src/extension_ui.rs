@@ -4,6 +4,7 @@ use pi_rs::{
     CancellationToken, ExtensionResult, ExtensionUi, FooterRenderContext, FooterRenderer,
     HeaderRenderContext, HeaderRenderer, RenderedExtensionRows, UiRequest, UiResponse,
     UiThemePalette, UiThemeSelection, WidgetPlacement, WidgetRenderContext, WidgetRenderer,
+    WidgetRendererFactory,
 };
 use pi_rs_workbench::theme_resources::{ExtensionThemeSnapshot, extension_theme_snapshot};
 use serde::{Deserialize, Serialize};
@@ -63,6 +64,7 @@ pub struct Broker {
     themes: Option<Mutex<ExtensionResult<ExtensionThemeSnapshot>>>,
     chrome: [ChromeSlot; 2],
     widgets: Mutex<BTreeMap<String, WidgetRegistration>>,
+    widget_updates: tokio::sync::Mutex<()>,
     widget_renders: Arc<tokio::sync::RwLock<()>>,
 }
 
@@ -150,6 +152,7 @@ struct ChromeSlot {
 enum WidgetRegistration {
     Static,
     Dynamic(MountedChrome),
+    Retiring(Arc<tokio::sync::Mutex<()>>),
 }
 
 struct MountedChrome {
@@ -274,7 +277,7 @@ impl Broker {
                 let WidgetRegistration::Dynamic(mount) = widgets.get(key)? else {
                     return None;
                 };
-                if mount.id != id {
+                if mount.id != id || mount.cancellation.is_cancelled() {
                     return None;
                 }
                 let slot = mount.rendering.clone().try_lock_owned().ok()?;
@@ -353,6 +356,7 @@ impl Broker {
                 );
             }
         }
+        let _updates = self.widget_updates.lock().await;
         let widgets = {
             let mut registered = self.widgets.lock().expect("extension widgets");
             let widgets = std::mem::take(&mut *registered);
@@ -373,32 +377,52 @@ impl Broker {
         }
     }
 
-    fn update_widget(
-        &self,
-        key: &str,
-        registration: Option<WidgetRegistration>,
-        cancellation: &CancellationToken,
-        event: serde_json::Value,
-    ) -> ExtensionResult<()> {
+    fn widget_limit_reached(&self, key: &str) -> bool {
         let mut widgets = self.widgets.lock().expect("extension widgets");
-        if cancellation.is_cancelled() {
-            return Err("extension UI cancelled".into());
-        }
-        let previous = if let Some(registration) = registration {
-            if widgets.len() >= 64 && !widgets.contains_key(key) {
-                return Err("too many extension widgets".into());
+        // A dropped setter can leave a cleanup slot until its render exits.
+        widgets.retain(|_, registration| {
+            !matches!(registration, WidgetRegistration::Retiring(rendering) if rendering.try_lock().is_ok())
+        });
+        !matches!(
+            widgets.get(key),
+            Some(WidgetRegistration::Static | WidgetRegistration::Dynamic(_))
+        ) && widgets
+            .values()
+            .filter(|registration| !matches!(registration, WidgetRegistration::Retiring(_)))
+            .count()
+            >= 64
+    }
+
+    // Call while holding widget_updates. Keep the cleanup slot across a
+    // cancelled setter so any later factory still waits for the old render.
+    async fn remove_widget(&self, key: &str, notify_static: bool) {
+        let (previous, rendering) = {
+            let mut widgets = self.widgets.lock().expect("extension widgets");
+            let previous = widgets.remove(key);
+            let rendering = match &previous {
+                Some(WidgetRegistration::Dynamic(mount)) => {
+                    mount.cancellation.cancel();
+                    Some(mount.rendering.clone())
+                }
+                Some(WidgetRegistration::Retiring(rendering)) => Some(rendering.clone()),
+                _ => None,
+            };
+            if let Some(rendering) = &rendering {
+                widgets.insert(key.into(), WidgetRegistration::Retiring(rendering.clone()));
             }
-            widgets.insert(key.into(), registration)
-        } else {
-            widgets.remove(key)
+            if matches!(previous, Some(WidgetRegistration::Dynamic(_)))
+                || (notify_static && matches!(previous, Some(WidgetRegistration::Static)))
+            {
+                super::output(json!({"type":"chrome_renderer_changed",
+                    "section":ChromeSection::Widget(key.into()),"renderer":null}));
+            }
+            (previous, rendering)
         };
-        if let Some(WidgetRegistration::Dynamic(mount)) = &previous {
-            mount.cancellation.cancel();
-        }
-        super::output(event);
-        drop(widgets);
         drop(previous);
-        Ok(())
+        if let Some(rendering) = rendering {
+            let _rendering = rendering.lock().await;
+            self.widgets.lock().expect("extension widgets").remove(key);
+        }
     }
 
     fn theme_response(&self, request: &UiRequest) -> ExtensionResult<Option<UiResponse>> {
@@ -487,34 +511,49 @@ impl Broker {
 }
 #[async_trait::async_trait]
 impl ExtensionUi for Broker {
-    fn set_widget_renderer(
+    async fn set_widget_renderer(
         &self,
         owner: &str,
         key: &str,
         placement: WidgetPlacement,
-        renderer: Option<Arc<dyn WidgetRenderer>>,
+        factory: Option<&WidgetRendererFactory<'_>>,
         cancellation: &CancellationToken,
     ) -> ExtensionResult<()> {
         if self.themes.is_none() {
             return Ok(());
         }
-        let mount = renderer.map(|renderer| MountedChrome {
-            id: Uuid::new_v4(),
+        let _updates = self.widget_updates.lock().await;
+        if cancellation.is_cancelled() {
+            return Err("extension UI cancelled".into());
+        }
+        if factory.is_some() && self.widget_limit_reached(key) {
+            return Err("too many extension widgets".into());
+        }
+        self.remove_widget(key, true).await;
+        let Some(factory) = factory else {
+            return Ok(());
+        };
+        if cancellation.is_cancelled() {
+            return Err("extension UI cancelled".into());
+        }
+        let renderer = factory().ok_or("extension has no renderer for this widget")?;
+        let id = Uuid::new_v4();
+        let mount = MountedChrome {
+            id,
             owner: owner.into(),
             renderer: ChromeRenderer::Widget(renderer),
             cancellation: CancellationToken::new(),
             rendering: Arc::default(),
-        });
-        let id = mount.as_ref().map(|mount| mount.id);
-        self.update_widget(
-            key,
-            mount.map(WidgetRegistration::Dynamic),
-            cancellation,
-            json!({
-                "type":"chrome_renderer_changed", "section":ChromeSection::Widget(key.into()),
-                "renderer":id, "placement":placement,
-            }),
-        )
+        };
+        self.widgets
+            .lock()
+            .expect("extension widgets")
+            .insert(key.into(), WidgetRegistration::Dynamic(mount));
+        super::output(json!({
+            "type":"chrome_renderer_changed", "section":ChromeSection::Widget(key.into()),
+            "renderer":id, "placement":placement,
+        }));
+        Ok(())
     }
 
     fn invalidate_widget_renderer(
@@ -529,6 +568,7 @@ impl ExtensionUi for Broker {
         }
         if let Some(WidgetRegistration::Dynamic(mount)) = widgets.get(key)
             && mount.owner == owner
+            && !mount.cancellation.is_cancelled()
         {
             super::output(json!({"type":"chrome_renderer_invalidated",
                 "section":ChromeSection::Widget(key.into()),"renderer":mount.id}));
@@ -668,12 +708,22 @@ impl ExtensionUi for Broker {
         } = request
             && self.themes.is_some()
         {
-            self.update_widget(
-                key,
-                lines.as_ref().map(|_| WidgetRegistration::Static),
-                &cancellation,
-                event,
-            )?;
+            let _updates = self.widget_updates.lock().await;
+            if cancellation.is_cancelled() {
+                return Err("extension UI cancelled".into());
+            }
+            if lines.is_none() || !self.widget_limit_reached(key) {
+                self.remove_widget(key, false).await;
+                if lines.is_some() {
+                    self.widgets
+                        .lock()
+                        .expect("extension widgets")
+                        .insert(key.clone(), WidgetRegistration::Static);
+                }
+            }
+            // The terminal reports overflow locally. SetWidget has no response
+            // and the calling extension must be free to continue.
+            super::output(event);
         } else if let Some(section) = static_section {
             let mut mounted = self
                 .slot(&section)
@@ -1000,7 +1050,10 @@ else:
 
     #[tokio::test]
     async fn dynamic_widget_replacement_and_removal_cancel_and_release_mounts() {
-        struct Renderer(Arc<tokio::sync::Notify>);
+        struct Renderer {
+            entered: Arc<tokio::sync::Notify>,
+            _resource: tokio::sync::OwnedMutexGuard<()>,
+        }
 
         #[async_trait::async_trait]
         impl WidgetRenderer for Renderer {
@@ -1008,7 +1061,7 @@ else:
                 &self,
                 _: &WidgetRenderContext,
             ) -> ExtensionResult<Option<RenderedExtensionRows>> {
-                self.0.notify_one();
+                self.entered.notify_one();
                 std::future::pending().await
             }
         }
@@ -1016,16 +1069,28 @@ else:
         let ui = Broker::new(true);
         let token = CancellationToken::new();
         let entered = Arc::new(tokio::sync::Notify::new());
-        let mount = |placement| {
-            let renderer = Arc::new(Renderer(entered.clone()));
-            let weak = Arc::downgrade(&renderer);
-            ui.set_widget_renderer("test", "progress", placement, Some(renderer), &token)
+        let resource = Arc::new(tokio::sync::Mutex::new(()));
+        let factory = || {
+            Some(Arc::new(Renderer {
+                entered: entered.clone(),
+                _resource: resource
+                    .clone()
+                    .try_lock_owned()
+                    .expect("old widget must release the resource before the factory"),
+            }) as Arc<dyn WidgetRenderer>)
+        };
+        let mount = async |placement| {
+            ui.set_widget_renderer("test", "progress", placement, Some(&factory), &token)
+                .await
                 .unwrap();
             let widgets = ui.widgets.lock().unwrap();
             let WidgetRegistration::Dynamic(mount) = &widgets["progress"] else {
                 panic!("expected dynamic widget");
             };
-            (mount.id, weak)
+            let ChromeRenderer::Widget(renderer) = &mount.renderer else {
+                panic!("expected widget renderer");
+            };
+            (mount.id, Arc::downgrade(renderer))
         };
         let context = ChromeRenderContext::Widget {
             key: "progress".into(),
@@ -1034,10 +1099,20 @@ else:
                 theme: crate::ui::theme::Theme::system().extension_render_theme(),
             },
         };
-        let (first, renderer) = mount(WidgetPlacement::AboveEditor);
+        let (first, renderer) = mount(WidgetPlacement::AboveEditor).await;
         let running = tokio::spawn(ui.admit_chrome_render(first, context.clone()).unwrap());
         entered.notified().await;
-        let (second, replacement) = mount(WidgetPlacement::BelowEditor);
+        {
+            let mut abandoned = std::pin::pin!(ui.set_widget_renderer(
+                "test",
+                "progress",
+                WidgetPlacement::BelowEditor,
+                Some(&factory),
+                &token,
+            ));
+            assert!(futures_util::poll!(&mut abandoned).is_pending());
+        }
+        let (second, replacement) = mount(WidgetPlacement::BelowEditor).await;
         assert_ne!(first, second);
         assert!(running.await.unwrap().is_none());
         assert!(renderer.upgrade().is_none());
@@ -1059,9 +1134,30 @@ else:
         assert!(replacement.upgrade().is_none());
         assert!(ui.admit_chrome_render(second, context.clone()).is_none());
 
-        let (third, renderer) = mount(WidgetPlacement::AboveEditor);
+        let (third, renderer) = mount(WidgetPlacement::AboveEditor).await;
         let running = tokio::spawn(ui.admit_chrome_render(third, context.clone()).unwrap());
         entered.notified().await;
+        let failing_factory = || {
+            assert!(resource.try_lock().is_ok());
+            None
+        };
+        assert_eq!(
+            ui.set_widget_renderer(
+                "test",
+                "progress",
+                WidgetPlacement::BelowEditor,
+                Some(&failing_factory),
+                &token,
+            )
+            .await
+            .unwrap_err(),
+            "extension has no renderer for this widget"
+        );
+        assert!(running.await.unwrap().is_none());
+        assert!(renderer.upgrade().is_none());
+        assert!(ui.admit_chrome_render(third, context).is_none());
+        assert!(ui.widgets.lock().unwrap().is_empty());
+        mount(WidgetPlacement::AboveEditor).await;
         ui.set_widget_renderer(
             "test",
             "progress",
@@ -1069,11 +1165,9 @@ else:
             None,
             &token,
         )
+        .await
         .unwrap();
-        // Clearing the session also waits for renders of already removed widgets.
-        ui.clear_chrome_renderers().await;
-        assert!(running.await.unwrap().is_none());
-        assert!(renderer.upgrade().is_none());
+        assert!(resource.try_lock().is_ok());
         assert!(ui.widgets.lock().unwrap().is_empty());
     }
 

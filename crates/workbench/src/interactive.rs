@@ -1252,6 +1252,8 @@ struct DynamicChrome {
     rows: Option<pi_rs::RenderedExtensionRows>,
     attempted: Option<(u16, Theme, Option<pi_rs::FooterRenderData>)>,
     pending: Option<uuid::Uuid>,
+    widget_refresh: bool,
+    widget_rendered_for: Option<(u16, Theme)>,
 }
 
 impl DynamicChrome {
@@ -1261,6 +1263,8 @@ impl DynamicChrome {
             rows: None,
             attempted: None,
             pending: None,
+            widget_refresh: false,
+            widget_rendered_for: None,
         }
     }
 
@@ -1280,12 +1284,17 @@ impl DynamicChrome {
         data: Option<&pi_rs::FooterRenderData>,
         widget: Option<&str>,
     ) -> Option<(uuid::Uuid, Value)> {
-        if self.pending.is_some() || self.was_requested(width, theme, data) {
+        if self.pending.is_some()
+            || (!self.widget_refresh && self.was_requested(width, theme, data))
+        {
             return None;
         }
         let id = uuid::Uuid::new_v4();
         self.pending = Some(id);
-        self.rows = None;
+        if widget.is_none() {
+            self.rows = None;
+        }
+        self.widget_refresh = false;
         self.attempted = Some((width, theme.clone(), data.cloned()));
         let theme = theme.extension_render_theme();
         let context = match (widget, data) {
@@ -1326,6 +1335,18 @@ impl DynamicChrome {
         // generation can no longer accept its response or display its rows.
         self.attempted = None;
         self.rows.take().is_some()
+    }
+
+    fn receive_widget(&mut self, event: &Value, width: u16, theme: &Theme) -> bool {
+        let compatible = self.pending.is_some_and(|id| event["id"] == json!(id))
+            && self.was_requested(width, theme, None);
+        let changed = self.receive(event, width, theme, None);
+        if !compatible {
+            return changed;
+        }
+        let layout_changed = self.widget_rendered_for.as_ref() != Some(&(width, theme.clone()));
+        self.widget_rendered_for = Some((width, theme.clone()));
+        changed || (layout_changed && self.rows.is_some())
     }
 
     fn receive(
@@ -2017,9 +2038,7 @@ impl View {
             if worker.pending_widget_renders.contains_key(key) {
                 continue;
             }
-            let had_rows = widget.rows.is_some();
             if let Some((id, request)) = widget.request_for(width.max(1), theme, None, Some(key)) {
-                changed |= had_rows;
                 if worker.send(request).is_ok() {
                     worker.pending_widget_renders.insert(key.clone(), id);
                 } else {
@@ -2123,9 +2142,13 @@ impl View {
         };
         match kind {
             Some("chrome_renderer_invalidated") => {
-                event["renderer"] == json!(widget.renderer) && widget.invalidate()
+                if event["renderer"] == json!(widget.renderer) {
+                    // Coalesce changes during a render into one follow-up request.
+                    widget.widget_refresh = true;
+                }
+                false
             }
-            Some("chrome_rendered") => widget.receive(event, width, theme, None),
+            Some("chrome_rendered") => widget.receive_widget(event, width, theme),
             _ => false,
         }
     }
@@ -2267,8 +2290,12 @@ impl View {
                     .rows
                     .as_ref()
                     .filter(|_| {
-                        u16::try_from(width)
-                            .is_ok_and(|width| widget.was_requested(width, theme, None))
+                        widget
+                            .widget_rendered_for
+                            .as_ref()
+                            .is_some_and(|(columns, palette)| {
+                                usize::from(*columns) == width && palette == theme
+                            })
                     })
                     .map_or_else(Vec::new, |rows| {
                         crate::ui::render::extension_rows_bounded(rows, theme, width, 16)
@@ -16603,6 +16630,79 @@ exit {exit}
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn dynamic_widget_keeps_rendering_with_100ms_invalidations_and_260ms_renders() {
+        use pi_rs::WidgetPlacement::AboveEditor;
+
+        let theme = Theme::system();
+        let mut view = View::default();
+        let mut pending = std::collections::BTreeMap::new();
+        let key = "clock";
+        let renderer = uuid::Uuid::new_v4();
+        view.receive_widget_event(
+            &mut pending,
+            key.into(),
+            &json!({
+                "type": "chrome_renderer_changed", "renderer": renderer, "placement": AboveEditor,
+            }),
+            80,
+            &theme,
+        );
+        let invalidate = json!({"type": "chrome_renderer_invalidated", "renderer": renderer});
+        let request = |view: &mut View| {
+            let (_, WidgetContent::Dynamic(widget), _) = &mut view.widgets[0] else {
+                panic!("expected dynamic widget");
+            };
+            widget
+                .request_for(80, &theme, None, Some(key))
+                .map(|(id, _)| id)
+        };
+        let visible = |view: &View| {
+            view.widget_lines(&theme, 80, AboveEditor)
+                .first()
+                .map(|row| row.spans[0].text.clone())
+        };
+        let start = tokio::time::Instant::now();
+        for (second, sample) in ["first", "latest"].into_iter().enumerate() {
+            let id = request(&mut view).expect("request after mount or coalesced invalidations");
+            pending.insert(key.into(), id);
+            let render_end = 260 * (second as u64 + 1);
+            let invalidations = if second == 0 { 1..=2 } else { 3..=5 };
+            for tick in invalidations {
+                tokio::time::sleep_until(start + Duration::from_millis(100 * tick)).await;
+                view.receive_widget_event(&mut pending, key.into(), &invalidate, 80, &theme);
+                assert!(request(&mut view).is_none());
+                assert_eq!(visible(&view).as_deref(), (second == 1).then_some("first"));
+            }
+            tokio::time::sleep_until(start + Duration::from_millis(render_end)).await;
+            assert!(view.receive_widget_event(
+                &mut pending,
+                key.into(),
+                &json!({
+                    "type": "chrome_rendered", "id": id,
+                    "rendered": {"lines": [[{"text": sample}]]},
+                }),
+                80,
+                &theme
+            ));
+            assert_eq!(visible(&view).as_deref(), Some(sample));
+        }
+        let id = request(&mut view).expect("one final refresh for the latest update");
+        pending.insert(key.into(), id);
+        assert_eq!(visible(&view).as_deref(), Some("latest"));
+        assert!(view.receive_widget_event(
+            &mut pending,
+            key.into(),
+            &json!({
+                "type": "chrome_rendered", "id": id, "rendered": {"lines": [[{"text": "settled"}]]},
+            }),
+            80,
+            &theme
+        ));
+        assert_eq!(visible(&view).as_deref(), Some("settled"));
+        assert!(request(&mut view).is_none());
+    }
+
     #[test]
     fn dynamic_widget_movement_preserves_order_and_discards_old_results() {
         use pi_rs::WidgetPlacement::{AboveEditor, BelowEditor};
@@ -16679,7 +16779,7 @@ exit {exit}
         assert_eq!(rows[1].spans[0].color, theme.color("accent"));
         assert!(view.widget_lines(&theme, 80, AboveEditor).is_empty());
         assert_eq!(view.widget_lines(&theme, 79, BelowEditor).len(), 1);
-        assert!(view.receive_widget_event(
+        assert!(!view.receive_widget_event(
             &mut pending,
             key.into(),
             &json!({
@@ -16688,7 +16788,7 @@ exit {exit}
             80,
             &theme
         ));
-        assert_eq!(view.widget_lines(&theme, 80, BelowEditor).len(), 1);
+        assert_eq!(view.widget_lines(&theme, 80, BelowEditor).len(), 2);
         view.receive_widget_event(
             &mut pending,
             key.into(),

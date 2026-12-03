@@ -3444,6 +3444,29 @@ elif event['type'] == 'model_select':
 }
 
 #[test]
+fn static_widget_overflow_keeps_executable_callback_running() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut master, process) = start_theme_extension(
+        root.path(),
+        &["--tui-mode", "fullscreen"],
+        r#"
+if event['type'] == 'session_start':
+    for i in range(65):
+        assert ui('setWidget', widgetKey=f'widget-{i}', widgetLines=[f'Static row {i}']) is None
+    assert ui('setWidget', widgetKey='widget-0', widgetLines=None) is None
+    assert ui('setWidget', widgetKey='widget-65', widgetLines=['Added after removal']) is None
+    notify('Static widget callback continued')
+"#,
+    );
+    resize_widget_terminal(&master, &process, 80, 110);
+    output_until(&mut master, |text| {
+        text.contains("too many extension widgets")
+            && text.contains("Static widget callback continued")
+            && text.contains("Added after removal")
+    });
+}
+
+#[test]
 fn final_selection_callback_can_read_but_cannot_change_theme() {
     let root = tempfile::tempdir().unwrap();
     let (mut master, mut process) = start_theme_extension(

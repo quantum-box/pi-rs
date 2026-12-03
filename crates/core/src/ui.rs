@@ -102,6 +102,10 @@ pub trait WidgetRenderer: Send + Sync {
     }
 }
 
+/// Constructs a widget after the previous renderer for its key has been released.
+pub type WidgetRendererFactory<'a> =
+    dyn Fn() -> Option<std::sync::Arc<dyn WidgetRenderer>> + Sync + 'a;
+
 /// Presentation data drawn from the current workspace and model snapshot.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -827,12 +831,12 @@ pub enum UiResponse {
 #[async_trait::async_trait]
 pub trait ExtensionUi: Send + Sync {
     /// Mount or clear the widget on behalf of a scoped extension callback.
-    fn set_widget_renderer(
+    async fn set_widget_renderer(
         &self,
         _owner: &str,
         _key: &str,
         _placement: WidgetPlacement,
-        _renderer: Option<std::sync::Arc<dyn WidgetRenderer>>,
+        _factory: Option<&WidgetRendererFactory<'_>>,
         _cancellation: &CancellationToken,
     ) -> ExtensionResult<()> {
         Err("dynamic widgets are unavailable in this UI".into())

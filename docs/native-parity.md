@@ -3289,8 +3289,13 @@ Pi. Native widgets retain the existing 64-widget and 128-line request limits,
 and their text styling can still differ. Native `SetWidgetRenderer` mounts a
 keyed styled-row renderer with the current terminal width and effective
 theme. Resize, theme change and explicit owner invalidation refresh its
-rows. Dynamic and static widgets share ordering and replacement semantics.
+rows. Same-layout refreshes retain the previous rows while rendering, and
+invalidation during a render schedules a follow-up. Dynamic and static
+widgets share ordering and replacement semantics.
 Replacement or deletion cancels the old render and releases its mount.
+A replacement factory runs after cleanup. A failed factory leaves the key
+empty. Static overflow reports a terminal diagnostic and lets the native
+callback continue.
 The terminal discards stale results and bounds dynamic renders to 16 rows
 and 500 ms. Native rendering runs asynchronously through the presentation
 host. Upstream calls a TypeScript component factory with live TUI and theme
