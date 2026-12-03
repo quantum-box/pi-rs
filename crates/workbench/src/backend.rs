@@ -72,6 +72,15 @@ enum Request {
         record_id: u64,
         options: pi_rs::CustomMessageRenderOptions,
     },
+    Autocomplete {
+        id: Uuid,
+        providers: Vec<pi_rs::AutocompleteCallback>,
+        call: pi_rs::AutocompleteCall,
+        fallback: Option<pi_rs::AutocompleteReply>,
+    },
+    CancelAutocomplete {
+        id: Uuid,
+    },
     TransformTranscriptMarkdown {
         id: Uuid,
         markdown: String,
@@ -1010,9 +1019,13 @@ async fn run_worker(
             json!({"type":"worker_extension_sources", "sources":runtime.extension_sources}),
         );
     }
-    let ui = Arc::new(super::extension_ui::Broker::new(
-        args.terminal_managed_worker,
-    ));
+    let mut ui = super::extension_ui::Broker::new(args.terminal_managed_worker);
+    ui.autocomplete_extensions = runtime
+        .registry
+        .autocomplete_extension_ids()
+        .map(str::to_owned)
+        .collect();
+    let ui = Arc::new(ui);
     let base_theme_paths = runtime.resources.themes.clone();
     ui.refresh_themes(&base_theme_paths);
     runtime.registry.set_ui(ui.clone());
@@ -2398,6 +2411,7 @@ fn read_requests(
     let (queue_requests, queue) = mpsc::channel(32);
     let queue = prepare_in_background.then(|| runtime.spawn(processor.clone().run(queue)));
     std::thread::spawn(move || {
+        let mut autocomplete: Option<(Uuid, tokio::task::JoinHandle<()>)> = None;
         for line in std::io::stdin().lock().lines() {
             if stopping.load(Ordering::SeqCst) {
                 break;
@@ -2546,6 +2560,45 @@ fn read_requests(
                         _ => output(
                             json!({"type":"transcript_extension_rendered","id":id,"rendered":null}),
                         ),
+                    }
+                }
+                Request::Autocomplete {
+                    id,
+                    providers,
+                    call,
+                    fallback,
+                } => {
+                    if let Some((_, old)) = autocomplete.take() {
+                        old.abort();
+                    }
+                    if !terminal_managed || providers.len() > 32 || !call.draft().valid() {
+                        output(json!({"type":"autocomplete_result","id":id,"reply":null}));
+                        continue;
+                    }
+                    let processor = processor.clone();
+                    autocomplete = Some((
+                        id,
+                        runtime.spawn(async move {
+                            let reply = tokio::time::timeout(
+                                std::time::Duration::from_secs(1),
+                                processor
+                                    .registry
+                                    .autocomplete_chain(&providers, &call, fallback),
+                            )
+                            .await
+                            .ok()
+                            .flatten();
+                            output(json!({"type":"autocomplete_result","id":id,"reply":reply}));
+                        }),
+                    ));
+                }
+                Request::CancelAutocomplete { id } => {
+                    if autocomplete
+                        .as_ref()
+                        .is_some_and(|(pending, _)| *pending == id)
+                        && let Some((_, task)) = autocomplete.take()
+                    {
+                        task.abort();
                     }
                 }
                 Request::TransformTranscriptMarkdown {
@@ -2830,6 +2883,9 @@ fn read_requests(
                     }
                 }
             }
+        }
+        if let Some((_, task)) = autocomplete {
+            task.abort();
         }
         if let Some(queue) = queue {
             queue.abort();

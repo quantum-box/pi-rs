@@ -463,6 +463,23 @@ pub struct UiAutocompleteItem {
     pub description: Option<String>,
 }
 
+impl UiAutocompleteItem {
+    pub(crate) fn valid(&self) -> bool {
+        fn single_line(text: &str, limit: usize) -> bool {
+            !text.is_empty() && text.len() <= limit && !text.chars().any(char::is_control)
+        }
+        single_line(&self.value, 4096)
+            && self
+                .label
+                .as_ref()
+                .is_none_or(|text| single_line(text, 512))
+            && self
+                .description
+                .as_ref()
+                .is_none_or(|text| single_line(text, 2048))
+    }
+}
+
 /// A replaceable catalog for a single trigger character in the main editor.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -473,23 +490,10 @@ pub struct UiAutocompleteProvider {
 
 impl UiAutocompleteProvider {
     fn valid(&self) -> bool {
-        fn single_line(text: &str, limit: usize) -> bool {
-            !text.is_empty() && text.len() <= limit && !text.chars().any(char::is_control)
-        }
         !self.trigger.is_control()
             && !self.trigger.is_whitespace()
             && self.items.len() <= 256
-            && self.items.iter().all(|item| {
-                single_line(&item.value, 4096)
-                    && item
-                        .label
-                        .as_ref()
-                        .is_none_or(|text| single_line(text, 512))
-                    && item
-                        .description
-                        .as_ref()
-                        .is_none_or(|text| single_line(text, 2048))
-            })
+            && self.items.iter().all(UiAutocompleteItem::valid)
     }
 }
 
@@ -635,6 +639,14 @@ pub enum UiRequest {
         #[serde(default)]
         provider: Option<UiAutocompleteProvider>,
     },
+    /// Mount a dynamic provider or release the provider with this key.
+    SetAutocompleteCallback {
+        key: String,
+        #[serde(default)]
+        extension: Option<String>,
+        #[serde(default)]
+        triggers: Vec<char>,
+    },
     /// Read the terminal's current tool output expansion state.
     GetToolsExpanded,
     /// Change tool output expansion for the current terminal session.
@@ -735,6 +747,20 @@ impl UiRequest {
                 "extension editor component exceeds its rendering or keybinding limits".into(),
             );
         }
+        if let Self::SetAutocompleteCallback {
+            key,
+            extension,
+            triggers,
+        } = self
+            && !(crate::AutocompleteCallback {
+                key: key.clone(),
+                extension: extension.as_deref().unwrap_or("-").into(),
+                triggers: triggers.clone(),
+            })
+            .valid()
+        {
+            return Err("invalid native autocomplete callback".into());
+        }
         if let Self::SetAutocompleteProvider { key, provider } = self
             && (key.trim().is_empty()
                 || key.len() > 128
@@ -768,7 +794,13 @@ impl UiRequest {
         match (self, response) {
             (_, UiResponse::Cancelled) => true,
             (Self::Select { options, .. }, UiResponse::Text(value)) => options.contains(value),
-            (Self::Confirm { .. } | Self::GetToolsExpanded, UiResponse::Confirmed(_)) => true,
+            (
+                Self::Confirm { .. }
+                | Self::GetToolsExpanded
+                | Self::SetAutocompleteProvider { .. }
+                | Self::SetAutocompleteCallback { .. },
+                UiResponse::Confirmed(_),
+            ) => true,
             (Self::GetAllThemes, UiResponse::Themes(themes)) => {
                 serde_json::to_vec(themes).is_ok_and(|value| value.len() <= 1024 * 1024)
             }
@@ -815,6 +847,8 @@ impl UiRequest {
                 | Self::GetActiveTheme
                 | Self::SetTheme { .. }
                 | Self::GetToolsExpanded
+                | Self::SetAutocompleteProvider { .. }
+                | Self::SetAutocompleteCallback { .. }
         )
     }
 }
@@ -913,7 +947,8 @@ mod tests {
         });
         let request: UiRequest = serde_json::from_value(wire.clone()).unwrap();
         request.validate().unwrap();
-        assert!(!request.needs_response());
+        assert!(request.needs_response());
+        assert!(request.accepts_response(&UiResponse::Confirmed(false)));
 
         let mut invalid = wire;
         invalid["provider"]["items"][0]["value"] = serde_json::json!("#1\n#2");

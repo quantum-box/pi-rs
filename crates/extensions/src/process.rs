@@ -310,6 +310,10 @@ enum ProtocolRequest {
         entry: pi_rs_core::CustomEntryRecord,
         options: pi_rs_core::CustomEntryRenderOptions,
     },
+    Autocomplete {
+        key: String,
+        call: pi_rs_core::AutocompleteCall,
+    },
     TransformMarkdown {
         markdown: String,
         context: pi_rs_core::MarkdownTransformContext,
@@ -455,6 +459,8 @@ struct Description {
     custom_entry_renderers: Vec<String>,
     #[serde(default)]
     markdown_transform_hook: bool,
+    #[serde(default)]
+    autocomplete_hook: bool,
     tools: Vec<DescriptionTool>,
     #[serde(default)]
     host_calls: bool,
@@ -1384,6 +1390,22 @@ impl Extension for ExecutableExtension {
         })
         .await
     }
+    fn handles_autocomplete(&self) -> bool {
+        self.description.autocomplete_hook
+    }
+
+    async fn autocomplete(
+        &self,
+        key: &str,
+        call: &pi_rs_core::AutocompleteCall,
+    ) -> ExtensionResult<Option<pi_rs_core::AutocompleteReply>> {
+        self.request_async(ProtocolRequest::Autocomplete {
+            key: key.to_owned(),
+            call: call.clone(),
+        })
+        .await
+    }
+
     fn handles_markdown_transform(&self) -> bool {
         self.description.markdown_transform_hook
     }
@@ -4370,6 +4392,7 @@ async fn dispatch_inner(
                 .map(str::to_owned)
                 .collect(),
             markdown_transform_hook: extension.handles_markdown_transform(),
+            autocomplete_hook: extension.handles_autocomplete(),
             custom_entry_renderers: extension
                 .custom_entry_renderer_types()
                 .into_iter()
@@ -4723,6 +4746,12 @@ async fn dispatch_inner(
                 return encode(Ok(Option::<pi_rs_core::RenderedExtensionContent>::None));
             }
             encode(extension.render_custom_entry(&entry, &options).await)
+        }
+        ProtocolRequest::Autocomplete { key, call } => {
+            if !extension.handles_autocomplete() || !call.draft().valid() {
+                return Ok(Value::Null);
+            }
+            encode(extension.autocomplete(&key, &call).await)
         }
         ProtocolRequest::TransformMarkdown { markdown, context } => {
             if !extension.handles_markdown_transform() {
@@ -5989,6 +6018,67 @@ mod tests {
         .await
         .unwrap();
         assert!(response.is_null());
+    }
+
+    #[tokio::test]
+    async fn native_autocomplete_capability_and_continuation_round_trip() {
+        use pi_rs_core::{AutocompleteCall, AutocompleteReply};
+
+        struct Provider;
+        #[async_trait::async_trait]
+        impl Extension for Provider {
+            fn id(&self) -> &str {
+                "completion-provider"
+            }
+            fn handles_autocomplete(&self) -> bool {
+                true
+            }
+
+            async fn autocomplete(
+                &self,
+                key: &str,
+                call: &AutocompleteCall,
+            ) -> ExtensionResult<Option<AutocompleteReply>> {
+                assert_eq!(key, "example");
+                assert_eq!(call.draft().text, "#x right");
+                if let AutocompleteCall::AfterNext { result, .. } = call {
+                    assert!(matches!(
+                        result.as_deref(),
+                        Some(AutocompleteReply::Edit { cursor: 2, .. })
+                    ));
+                    Ok(Some(AutocompleteReply::Edit {
+                        start: 0,
+                        end: 2,
+                        text: "ok".into(),
+                        cursor: 1,
+                    }))
+                } else {
+                    Ok(Some(AutocompleteReply::Next))
+                }
+            }
+        }
+
+        let provider: Arc<dyn Extension> = Arc::new(Provider);
+        let description = dispatch(provider.clone(), ProtocolRequest::Describe)
+            .await
+            .unwrap();
+        assert_eq!(description["autocomplete_hook"], true);
+        let original = serde_json::json!({
+            "method":"applyCompletion", "draft":{"text":"#x right","cursor":2},
+            "prefix":"#x", "item":{"value":"#y"}
+        });
+        let continuation = serde_json::json!({
+            "method":"afterNext", "call":original,
+            "result":{"type":"edit","start":0,"end":2,"text":"#y","cursor":2}
+        });
+        for (call, expected) in [(original, "next"), (continuation, "edit")] {
+            let request = serde_json::from_value(serde_json::json!({
+                "type":"autocomplete","key":"example","call":call
+            }))
+            .unwrap();
+            let reply = dispatch(provider.clone(), request).await.unwrap();
+            assert_eq!(reply["type"], expected);
+        }
     }
 
     #[tokio::test]

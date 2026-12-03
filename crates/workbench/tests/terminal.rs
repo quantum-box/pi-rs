@@ -3249,6 +3249,15 @@ else:
 }
 
 fn start_theme_extension(root: &std::path::Path, args: &[&str], handler: &str) -> (File, Process) {
+    start_ui_extension(root, args, handler, "")
+}
+
+fn start_ui_extension(
+    root: &std::path::Path,
+    args: &[&str],
+    handler: &str,
+    autocomplete: &str,
+) -> (File, Process) {
     use std::os::unix::fs::PermissionsExt;
 
     let home = root.join("home");
@@ -3260,11 +3269,14 @@ fn start_theme_extension(root: &std::path::Path, args: &[&str], handler: &str) -
     )
     .unwrap();
     let extension = root.join("theme-extension.py");
-    let fixture = r#"#!/usr/bin/env python3
-import json, sys
+    let fixture = r#"import json, sys
 if '--pi-rs-extension-v1' in sys.argv:
     request = json.load(sys.stdin)
     result = {'id':'theme-extension','dependencies':[],'commands':[],'tools':[],'lifecycle_hook':True,'lifecycle_host_calls':True,'session_lifecycle_hook':True,'model_selection_hook':True} if request['type'] == 'describe' else None
+    if request['type'] == 'autocomplete':
+        result = autocomplete(request)
+    if request['type'] == 'describe':
+        result['autocomplete_hook'] = 'autocomplete' in globals()
     if request['type'] in ('render_header', 'render_footer'):
         context = request['context']
         section = request['type'].split('_', 1)[1]
@@ -3284,7 +3296,7 @@ def notify(message):
 "#;
     std::fs::write(
         &extension,
-        format!("{fixture}{handler}\nprint(json.dumps({{'type':'complete','response':{{'Ok':None}}}}), flush=True)\n"),
+        format!("#!/usr/bin/env python3\n{autocomplete}\n{fixture}{handler}\nprint(json.dumps({{'type':'complete','response':{{'Ok':None}}}}), flush=True)\n"),
     )
     .unwrap();
     std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -3342,10 +3354,17 @@ def notify(message):
     (master, process)
 }
 
+fn completion_terminal_text(text: &str) -> std::borrow::Cow<'_, str> {
+    static CSI: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    CSI.get_or_init(|| regex::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").unwrap())
+        .replace_all(text, "")
+}
+
 #[test]
 fn native_autocomplete_renders_and_applies_in_both_terminal_modes() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("report draft.md"), "").unwrap();
         let (mut master, _process) = start_theme_extension(
             root.path(),
             &["--tui-mode", mode],
@@ -3356,7 +3375,12 @@ if event['type'] == 'session_start':
             {'value':'#123', 'label':'First issue', 'description':'First description'},
             {'value':'#456', 'label':'Second issue', 'description':'Second description'},
         ],
-    }) is None
+    }) is True
+    for index in range(31):
+        assert ui('setAutocompleteProvider', key=f'slot-{index}', provider={'trigger':'~','items':[]}) is True
+    assert ui('setAutocompleteProvider', key='overflow', provider={'trigger':'~','items':[]}) is False
+    assert ui('setAutocompleteProvider', key='slot-0') is True
+    assert ui('setAutocompleteProvider', key='overflow', provider={'trigger':'~','items':[]}) is True
     notify('Autocomplete fixture ready')
 "#,
         );
@@ -3373,6 +3397,138 @@ if event['type'] == 'session_start':
         });
         master.write_all(b"\t").unwrap();
         output_until(&mut master, |text| text.contains("#456"));
+        master.write_all(b"\x15#1").unwrap();
+        output_until(&mut master, |text| text.contains("First issue"));
+        master.write_all(b"\x1b[D\x1b").unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        master.write_all(b"\x7fZ").unwrap();
+        output_until(&mut master, |text| {
+            completion_terminal_text(text).contains("Z1")
+        });
+
+        master.write_all(b"\x05\x15(#4").unwrap();
+        output_until(&mut master, |text| text.contains("Second issue"));
+        master.write_all(b"\t").unwrap();
+        output_until(&mut master, |text| {
+            completion_terminal_text(text).contains("(#456")
+        });
+
+        master.write_all(b"\x15/hotk").unwrap();
+        output_until(&mut master, |text| text.contains("/hotkeys"));
+
+        master.write_all(b"\x15(@\"report d").unwrap();
+        output_until(&mut master, |text| text.contains("report draft.md"));
+        master.write_all(b"\t").unwrap();
+        output_until(&mut master, |text| {
+            completion_terminal_text(text).contains("(@\"report draft.md\"")
+        });
+    }
+}
+
+#[test]
+fn native_dynamic_autocomplete_wraps_applies_and_cancels_in_both_terminal_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut master, _process) = start_ui_extension(
+            root.path(),
+            &["--tui-mode", mode],
+            r#"
+if event['type'] == 'session_start':
+    for key in ('inner', 'outer'):
+        assert ui('setAutocompleteCallback', key=key, extension='theme-extension', triggers=['#']) is True
+    assert ui('setAutocompleteCallback', key='unknown', extension='missing') is False
+    notify('Dynamic completion ready')
+elif event['type'] == 'thinking_level_select' and event['level'] == 'low':
+    assert ui('setAutocompleteCallback', key='outer') is True
+    notify('Outer completion released')
+"#,
+            r#"
+def autocomplete(request):
+    import time
+    from pathlib import Path
+    key = request['key']
+    call = request['call']
+    method = call['method']
+    if key == 'outer':
+        if method != 'afterNext':
+            return {'type':'next'}
+        result = call['result']
+        if result and result['type'] == 'suggestions':
+            for item in result['items']:
+                item['label'] = 'Wrapped ' + item.get('label', item['value'])
+        if result and result['type'] == 'edit' and result['text'].startswith('['):
+            assert call['call']['item']['label'].startswith('Wrapped ')
+            result['text'] = '<' + result['text'][1:-1] + '>'
+        return result
+    draft = call['draft']
+    cursor = draft['cursor']
+    left = draft['text'].encode()[:cursor].decode()
+    if method == 'getSuggestions':
+        if left.endswith('#s'):
+            Path('autocomplete-slow-started').touch()
+            time.sleep(0.25)
+            Path('autocomplete-slow-finished').touch()
+            return {'type':'suggestions','prefix':'#s','items':[{'value':'#stale','label':'Stale result'}]}
+        if left.endswith('#sf'):
+            return {'type':'suggestions','prefix':'#sf','items':[{'value':'#fast','label':'Fresh result'}]}
+        if left.endswith('#r'):
+            return {'type':'suggestions','prefix':'#r','items':[{'value':'#right','label':'Right result'}]}
+        return None
+    if method == 'applyCompletion' and call['prefix'].startswith('#'):
+        text = '[' + call['item']['value'] + ']'
+        start = cursor - len(call['prefix'].encode())
+        return {'type':'edit','start':start,'end':cursor,'text':text,'cursor':start+len(text)-1}
+    return None
+"#,
+        );
+        output_until(&mut master, |text| {
+            text.contains("Dynamic completion ready")
+        });
+        master.write_all(b"tail\x01(#r").unwrap();
+        output_until(&mut master, |text| text.contains("Wrapped Right result"));
+        master.write_all(b"\t").unwrap();
+        output_until(&mut master, |text| {
+            completion_terminal_text(text).contains("(<#right>tail")
+        });
+        master.write_all(b"X").unwrap();
+        output_until(&mut master, |text| {
+            completion_terminal_text(text).contains("(<#rightX>tail")
+        });
+
+        master.write_all(b"\x05\x15#s").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !root.path().join("autocomplete-slow-started").exists() {
+            assert!(
+                Instant::now() < deadline,
+                "slow completion did not start in {mode}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        master.write_all(b"f").unwrap();
+        output_until(&mut master, |text| {
+            assert!(!text.contains("Stale result"));
+            text.contains("Wrapped Fresh result")
+        });
+        assert!(!root.path().join("autocomplete-slow-finished").exists());
+
+        master.write_all(b"\x15/hotk").unwrap();
+        output_until(&mut master, |text| text.contains("Wrapped /hotkeys"));
+        master.write_all(b"\t").unwrap();
+        output_until(&mut master, |text| text.contains("/hotkeys"));
+
+        master.write_all(b"\x15/thinking low\r").unwrap();
+        output_until(&mut master, |text| {
+            text.contains("Outer completion released")
+        });
+        master.write_all(b"#r").unwrap();
+        output_until(&mut master, |text| {
+            assert!(!text.contains("Wrapped Right result"));
+            text.contains("Right result")
+        });
+        master.write_all(b"\t").unwrap();
+        output_until(&mut master, |text| {
+            completion_terminal_text(text).contains("[#right]")
+        });
     }
 }
 
@@ -4000,7 +4156,7 @@ fn follow_up_submits_the_selected_command_with_a_remapped_key() {
             ]),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
-    master.write_all(b"/re\t").unwrap();
+    master.write_all(b"/re").unwrap();
     output_until(&mut master, |text| {
         text.contains("/reload") && text.contains("/resume")
     });
@@ -4027,7 +4183,7 @@ fn follow_up_confirms_a_file_completion_and_leaves_the_draft_editable() {
             ]),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
-    master.write_all(b"check @follow-up-\t").unwrap();
+    master.write_all(b"check @follow-up-").unwrap();
     output_until(&mut master, |text| {
         text.contains("@follow-up-a.txt") && text.contains("@follow-up-b.txt")
     });
@@ -4351,14 +4507,14 @@ fn check_setting_cycle(
     master.write_all(b"\r-draft").unwrap();
     output_until(&mut master, |text| text.contains("sample-a-draft"));
 
-    master.write_all(b"\x15/se\t").unwrap();
+    master.write_all(b"\x15/se").unwrap();
     output_until(&mut master, |text| {
         text.contains("Autocomplete") && text.contains("/settings")
     });
     master.write_all(b"\x1b[B\t suffix").unwrap();
     output_until(&mut master, |text| text.contains("/settings suffix"));
 
-    master.write_all(b"\x15/se\t").unwrap();
+    master.write_all(b"\x15/se").unwrap();
     output_until(&mut master, |text| {
         text.contains("Autocomplete") && text.contains("/settings")
     });

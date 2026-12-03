@@ -1704,6 +1704,20 @@ pub trait Extension: Send + Sync {
         Ok(None)
     }
 
+    /// Advertise dynamic main-editor autocomplete callbacks.
+    fn handles_autocomplete(&self) -> bool {
+        false
+    }
+
+    /// Return a suggestion list or an editor edit. Return `None` to delegate.
+    async fn autocomplete(
+        &self,
+        _key: &str,
+        _call: &crate::AutocompleteCall,
+    ) -> ExtensionResult<Option<crate::AutocompleteReply>> {
+        Ok(None)
+    }
+
     /// Opt in to display-only Markdown transformations.
     fn handles_markdown_transform(&self) -> bool {
         false

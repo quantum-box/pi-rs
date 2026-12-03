@@ -62,6 +62,7 @@ pub struct Broker {
     pending: PendingRequests,
     themes: Option<Mutex<ExtensionResult<ExtensionThemeSnapshot>>>,
     chrome: [ChromeSlot; 2],
+    pub(super) autocomplete_extensions: std::collections::BTreeSet<String>,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -431,6 +432,22 @@ impl ExtensionUi for Broker {
         cancellation: CancellationToken,
     ) -> ExtensionResult<UiResponse> {
         request.validate()?;
+        match &request {
+            UiRequest::SetAutocompleteProvider { .. }
+            | UiRequest::SetAutocompleteCallback { .. }
+                if self.themes.is_none() =>
+            {
+                return Ok(UiResponse::Confirmed(false));
+            }
+            UiRequest::SetAutocompleteCallback {
+                extension: Some(extension),
+                ..
+            } if !self.autocomplete_extensions.contains(extension) => {
+                return Ok(UiResponse::Confirmed(false));
+            }
+            _ => {}
+        }
+
         if self.themes.is_none()
             && matches!(
                 request,

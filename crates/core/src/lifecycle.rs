@@ -479,6 +479,8 @@ impl ToolHost for LifecycleUiHost {
                     | crate::UiRequest::GetTheme { .. }
                     | crate::UiRequest::GetActiveTheme
                     | crate::UiRequest::SetTheme { .. }
+                    | crate::UiRequest::SetAutocompleteProvider { .. }
+                    | crate::UiRequest::SetAutocompleteCallback { .. }
             )
         {
             return Err("lifecycle presentation does not support prompts".into());

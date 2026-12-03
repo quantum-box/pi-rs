@@ -250,40 +250,62 @@ submission, and the external editor receive the full text.
 
 ## Register main-editor completions
 
-Use `host.ui(UiRequest::SetAutocompleteProvider { .. })` from a callback
-with UI access. Register a catalog on session start, or update it from a
-later callback. The interactive terminal opens the completion menu as the
-user types a matching token. Tab also requests completion, and inserts a sole
-match directly. An item can carry a display label and description in addition
-to the value that replaces the token.
+Use `host.ui(UiRequest::SetAutocompleteCallback { .. })` to install a
+dynamic provider from a callback with UI access. Return `true` from
+`Extension::handles_autocomplete` and implement `Extension::autocomplete`.
+Qualify the provider key with your extension ID. Supply the loaded extension
+ID and the trigger characters when mounting. Tab also queries providers
+without a trigger. An omitted extension releases the key. Acknowledgements
+are `UiResponse::Confirmed(true)` when the terminal accepts the operation and
+`Confirmed(false)` when the registry is full or the capability is unavailable.
 
 ```rust,ignore
-host.ui(pi_rs::UiRequest::SetAutocompleteProvider {
+let registered = host.ui(pi_rs::UiRequest::SetAutocompleteCallback {
     key: "my-extension:issues".into(),
-    provider: Some(pi_rs::UiAutocompleteProvider {
-        trigger: '#',
-        items: vec![pi_rs::UiAutocompleteItem {
-            value: "#123".into(),
-            label: Some("Issue 123".into()),
-            description: Some("Track editor completions".into()),
-        }],
-    }),
+    extension: Some("my-extension".into()),
+    triggers: vec!['#'],
 }).await?;
+assert_eq!(registered, pi_rs::UiResponse::Confirmed(true));
 ```
 
-Choose a key qualified by your extension ID. New catalogs are tried newest
-first for the current token, with fallback to earlier catalogs and then to
-built-in Tab completion. Updating a key keeps its position. Send
-`provider: None` to release a catalog. The terminal clears the catalogs when
-it resets the extension UI.
+- `GetSuggestions` receives the draft, including text after the cursor.
+  Return `Suggestions` with items and the prefix immediately before the cursor.
+- `ApplyCompletion` receives the chosen item and prefix. Return an `Edit`
+  with a range in the original draft and a cursor offset in the resulting text.
+  Offsets are UTF-8 byte offsets. The host preserves the text outside the range
+  and records the edit as one undo step. A full-draft replacement uses the
+  entire original byte range.
+- Return `None` to delegate unchanged. Return `Next` to continue down the
+  chain and receive `AfterNext` with the original call and the downstream
+  result, including the built-in result at the bottom of the chain. Replace
+  that result or return `None` to keep it. The last registered provider runs
+  first. Updating an existing key preserves its position.
 
-The native executable protocol carries the same UI request as
-`setAutocompleteProvider`. For example, its fields are
-`{"key":"my-extension:issues","provider":{"trigger":"#","items":[{"value":"#123"}]}}`.
-An RPC frontend receives the UI request and can implement the same behavior.
-The native terminal accepts up to 32 catalogs of up to 256 items each. Replace
-a catalog when its data changes. Per-keystroke callbacks and custom application functions
-from Pi's JavaScript `addAutocompleteProvider` are still open.
+The terminal cancels outstanding work on draft changes, replacement requests,
+Escape, release, or extension UI reset. It checks the request ID and the
+draft before using a result. A failing or expired callback delegates when
+there is time left in the request budget. The native host bounds callback
+latency to 300 ms per invocation and one second per request.
+
+A native executable advertises `autocomplete_hook: true` in its description
+and handles the version-1 `autocomplete` request with `key` and `call`
+fields. For example, the get-suggestions call is
+`{"method":"getSuggestions","draft":{"text":"#2","cursor":2},"force":false}`.
+Transport replies use the existing response envelope. Return `null` to pass,
+`{"type":"next"}` to request the continuation, or a typed
+`suggestions` or `edit` result. An `afterNext` call can run in a fresh
+process. Store any required state outside the request process or compute it
+from the original call and the lower result.
+
+Use `SetAutocompleteProvider` for a bounded catalog with `trigger` and
+`items`. Each item has a `value` and can carry a display label and
+description. Catalogs are tried newest first below the callback chain and
+above built-in completion. Pass `provider: None` to release a catalog. The
+terminal accepts up to 32 callbacks and 32 catalogs with up to 256 items
+each. Both registration requests use the native executable UI channel and
+acknowledge capacity failures. Headless RPC returns `Confirmed(false)`. Embedded presentation hosts can
+track their own registrations and drive the chain through
+`AgentSession::autocomplete_chain`.
 
 ## Customize the native editor
 

@@ -23,6 +23,7 @@ pub enum Selection {
     Model(String),
     Completion {
         range: std::ops::Range<usize>,
+        label: Option<String>,
         text: String,
         description: Option<String>,
     },
@@ -258,6 +259,7 @@ impl Picker {
                 label: text.clone(),
                 selection: Selection::Completion {
                     range: range.clone(),
+                    label: None,
                     text,
                     description,
                 },
@@ -277,9 +279,10 @@ impl Picker {
         let items = candidates
             .into_iter()
             .map(|item| Item {
-                label: item.label.unwrap_or_else(|| item.value.clone()),
+                label: item.label.clone().unwrap_or_else(|| item.value.clone()),
                 selection: Selection::Completion {
                     range: range.clone(),
+                    label: item.label,
                     text: item.value,
                     description: item.description,
                 },
@@ -289,6 +292,16 @@ impl Picker {
             completion_limit: Some(limit),
             extension_completion: true,
             ..Self::new("Autocomplete", items)
+        }
+    }
+
+    pub fn focus_completion(&mut self, prefix: &str) {
+        if let Some(index) = self.items.iter().position(|item| {
+            matches!(&item.selection, Selection::Completion { text, .. } if text == prefix)
+        }).or_else(|| self.items.iter().position(|item| {
+            matches!(&item.selection, Selection::Completion { text, .. } if text.starts_with(prefix))
+        })) {
+            self.selected = index;
         }
     }
 

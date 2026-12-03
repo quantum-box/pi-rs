@@ -2066,9 +2066,9 @@ loading. Prompt templates accept Pi string `argument-hint` frontmatter; native m
 completion displays the hint before the description and inserts only the command
 name. Built-in and skill candidates take precedence over same-named templates. Completion
 descriptions use Pi's single-line normalization, selected and muted theme roles,
-and narrow-width visibility. Built-in native completion opens on explicit Tab and
-inserts a sole match directly, rather than reproducing Pi's continuously displayed
-autocomplete.
+and narrow-width visibility. The native editor opens command-name completion
+while typing a leading slash. Tab also opens completion. The editor handles
+cursor movement when a completion list is visible.
 Prompt template parsing strips one leading BOM and applies ECMAScript trim to
 the body after frontmatter. When no explicit description is present, the first
 nonblank line uses ECMAScript whitespace rules and the first 60 UTF-16 code
@@ -3309,14 +3309,19 @@ omitting `component` or sending `null`. A response-capable interactive callback
 can use `getEditorComponent` to read the descriptor or receive null for the
 default. Headless RPC treats both requests as local no-ops.
 
-Native extensions can register a bounded main-editor completion catalog with
-`setAutocompleteProvider` in both terminal modes. A matching trigger token
-opens the menu during typing. Tab also checks the catalogs before falling
-back to built-in command and path completion. Catalogs are tried in reverse
-registration order, can be updated or released by key, and are cleared on
-extension UI reset. Selecting an item replaces the token before the cursor
-with its value and preserves the rest of the draft. Pi's arbitrary
-`getSuggestions` and `applyCompletion` callbacks remain open.
+Native extensions can register dynamic autocomplete callbacks or a bounded
+catalog in both terminal modes. Callback registrations acknowledge acceptance
+and can be released by key. Typing a trigger token or requesting Tab completion
+runs asynchronous `GetSuggestions`; selection runs `ApplyCompletion` against
+the original draft. Older responses are discarded on edits and release.
+The last registered callback wraps earlier callbacks and the native fallback
+using `Next` and `AfterNext`. Catalogs remain below the callback chain in
+registration order. The executable protocol uses a new request for each
+callback stage. Native callbacks delegate the original input and return a
+single edit with an explicit UTF-8 byte cursor. Upstream JavaScript wrappers
+can call their continuation with modified input and retain closure state
+between stages. The native editor preserves its existing command and path
+insertion conventions outside the quoted-path cursor and closing-quote handling.
 
 Replacement and restoration use the existing draft buffer and callbacks.
 Expanded paste text, cursor, undo history, autocomplete, and open dialog
