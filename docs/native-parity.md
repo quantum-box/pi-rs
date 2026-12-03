@@ -566,6 +566,21 @@ models. The alternative level is `off`, and legacy custom
 `thinkingFormat: ant-ling` uses the same wire toggle. Live acceptance with an Ant
 Ling account remains open.
 
+### Baseten decision models
+
+Codemode exposes Baseten's bison-1, groundhog-1, elephant-1, mammoth-1,
+and joey-1 as classifiers through `models.classify()`. Their
+`decision-models/baseten-…-latest` IDs use
+`https://inference.baseten.co/v1/systemone` and `BASETEN_API_KEY` or the saved
+official Baseten provider key. Images go into the request state as data URLs
+without the TypeSafe opt-in header. Custom endpoints retain the wire format
+and require credentials scoped to their own route.
+
+The entries follow [Pi commit `1a6fcaeb09`](https://github.com/earendil-works/pi/commit/1a6fcaeb09e7f809daa6f35855515780cd24239f)
+and the [published Pi classifier catalog revision](https://pi.dev/api/models/revisions/sha256-3eedf0d8fcb16b2b3ef4ff8ac176e96daff98e9260638841025afbd5b020eb3a?types=classifier).
+Bison has a 135,168-token input window. The other four have 16,384-token
+input windows.
+
 ### OpenCode Zen and Go
 
 The pinned Pi CLI defaults to Kimi K2.6 for Zen and Kimi K3 for Go.

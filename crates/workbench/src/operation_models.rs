@@ -847,6 +847,7 @@ fn unambiguous_model_base(provider: &Value) -> Option<String> {
 pub(super) fn official_base(provider: &str) -> Option<&'static str> {
     match provider {
         "openai" => Some("https://api.openai.com/v1"),
+        "baseten" => Some("https://inference.baseten.co/v1"),
         "typesafe" => Some("https://api.typesafe.ai/v1"),
         "openrouter" => Some("https://openrouter.ai/api/v1"),
         "vercel-ai-gateway" => Some("https://ai-gateway.vercel.sh/typesafe/v1"),
@@ -1073,6 +1074,7 @@ impl Entry {
         }
         {
             let key = match (self.provider.as_str(), official) {
+                ("baseten", true) => "BASETEN_API_KEY",
                 ("typesafe", true) => "TYPESAFE_API_KEY",
                 ("openai", true) => "OPENAI_API_KEY",
                 ("openrouter", true) => "OPENROUTER_API_KEY",
@@ -2855,6 +2857,136 @@ mod tests {
                 assert!(overridden.credential_with_env(&saved, env).is_none());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn baseten_classifiers_keep_catalogue_credentials_and_system_one_image_format() {
+        use clap::Parser;
+
+        let catalog = Catalogue::parse(&Map::new()).unwrap();
+        let models: Vec<_> = catalog
+            .0
+            .iter()
+            .filter(|entry| entry.provider == "baseten")
+            .collect();
+        let expected = [
+            ("bison", "bison-1", 135168, 0.1),
+            ("elephant-9b", "elephant-1", 16384, 0.035),
+            ("groundhog", "groundhog-1", 16384, 0.035),
+            ("joey-2b", "joey-1", 16384, 0.01),
+            ("mammoth-27b", "mammoth-1", 16384, 0.1),
+        ];
+        assert_eq!(models.len(), expected.len());
+
+        let no_keys = Keys::parse(&json!({}));
+        let saved_chat_key = Keys::parse(&json!({"baseten":{
+            "type":"api_key","key":"saved-key",
+            "endpoint":"https://inference.baseten.co/v1/chat/completions",
+        }}));
+        assert_eq!(
+            catalog
+                .list(
+                    Kind::Classifier,
+                    Some("baseten"),
+                    None,
+                    true,
+                    &saved_chat_key
+                )
+                .await
+                .len(),
+            expected.len(),
+        );
+        let env = |name: &str| (name == "BASETEN_API_KEY").then(|| "environment-key".into());
+        for (id, name, context, price) in expected {
+            let id = format!("decision-models/baseten-{id}-latest");
+            let entry = models.iter().find(|entry| entry.model.id == id).unwrap();
+            assert_eq!(
+                entry.endpoint.as_str(),
+                "https://inference.baseten.co/v1/systemone"
+            );
+            let descriptor = entry.descriptor();
+            assert_eq!(descriptor["type"], "classifier");
+            assert_eq!(descriptor["api"], "typesafe-system-one");
+            assert_eq!(descriptor["name"], name);
+            assert_eq!(descriptor["contextWindow"], context);
+            assert_eq!(descriptor["cost"]["input"].as_f64(), Some(price));
+            assert_eq!(descriptor["input"], json!(["text", "image"]));
+            assert_eq!(
+                entry.credential_with_env(&no_keys, env).unwrap().literal(),
+                Some("environment-key"),
+            );
+            assert_eq!(
+                entry
+                    .credential_with_env(&saved_chat_key, |_| None)
+                    .unwrap()
+                    .literal(),
+                Some("saved-key"),
+            );
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let id = "decision-models/baseten-elephant-9b-latest";
+        let config = json!({"baseten":{"baseUrl":base}});
+        let overridden = Catalogue::parse(config.as_object().unwrap()).unwrap();
+        let entry = overridden
+            .0
+            .iter()
+            .find(|entry| entry.model.id == id)
+            .unwrap();
+        assert!(entry.credential_with_env(&saved_chat_key, env).is_none());
+
+        let config = json!({"baseten":{"baseUrl":base,"apiKey":"fixture-key"}});
+        let overridden = Catalogue::parse(config.as_object().unwrap()).unwrap();
+        let entry = overridden
+            .0
+            .iter()
+            .find(|entry| entry.model.id == id)
+            .unwrap();
+        let server = tokio::spawn(capture_system_one_request(listener));
+        let operations = Operations::with_client(
+            Cli::parse_from(["pi"]),
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+        );
+        let context = json!({
+            "state":{"text":"fixture"},
+            "questions":{"ok":{"type":"bool","instructions":"classify","criteria":{"true":"yes","false":"no"}}},
+            "images":[{"type":"image","mimeType":"image/webp","data":"aGVsbG8="}],
+        });
+        let mut result = json!({});
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            operations.perform(entry, &context, &no_keys, &mut result),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let request = tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .unwrap()
+            .unwrap();
+        let end = request
+            .windows(4)
+            .position(|bytes| bytes == b"\r\n\r\n")
+            .unwrap()
+            + 4;
+        let headers = std::str::from_utf8(&request[..end])
+            .unwrap()
+            .to_ascii_lowercase();
+        assert!(headers.starts_with("post /v1/systemone "));
+        assert!(headers.contains("authorization: bearer fixture-key"));
+        assert!(!headers.contains("typesafe-danger-zone-images:"));
+        let body: Value = serde_json::from_slice(&request[end..]).unwrap();
+        assert_eq!(body["model"], id);
+        assert_eq!(
+            body["state"],
+            json!([
+                {"type":"image_url","image_url":{"url":"data:image/webp;base64,aGVsbG8="}},
+                context["state"]
+            ]),
+        );
+        assert!(body.get("assets").is_none());
+        assert_eq!(result["answers"]["ok"]["probability"], 0.8);
     }
 
     #[tokio::test]
