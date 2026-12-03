@@ -25,8 +25,8 @@ pub struct AuthFileReadGrants {
 
 impl AuthFileReadGrants {
     /// Load a fresh snapshot from a bounded UTF-8 JSON file. A missing file,
-    /// absent key, unsupported credential, or mismatched saved endpoint leaves
-    /// the route unconfigured. Endpointless keys are bound only to the routes
+    /// absent or empty key, unsupported credential, or mismatched saved endpoint
+    /// leaves the route unconfigured. Endpointless keys are bound only to the routes
     /// supplied here. This performs no network I/O, shell execution, OAuth,
     /// or process-environment lookup. Run the file read off the UI thread.
     pub fn load(&self) -> Result<HostAuthSnapshot> {
@@ -103,6 +103,9 @@ fn api_key(
     let key = key
         .as_str()
         .ok_or_else(|| Error::Config("auth key must be a string".into()))?;
+    if key.is_empty() {
+        return Ok(None);
+    }
     let resolved = if saved["literal"] == true {
         Some(key.to_owned())
     } else {

@@ -20,10 +20,10 @@ mod cli_attachment_sniff;
 pub mod coding;
 pub mod coding_factories;
 mod coding_paths;
-pub use coding_paths::normalize_plain as normalize_path;
 #[cfg(windows)]
 #[doc(hidden)]
 pub use coding_paths::windows_shell_path;
+pub use coding_paths::{normalize_plain as normalize_path, normalize_session_directory};
 #[doc(hidden)]
 pub mod diff_sequence;
 mod file_search;
@@ -31,6 +31,7 @@ pub mod image_profile;
 mod locale;
 pub mod mcp;
 pub mod mcp_auth;
+mod mcp_lifecycle;
 mod mcp_log;
 mod mcp_login_config_lock;
 #[doc(hidden)]
@@ -45,6 +46,7 @@ mod mcp_resource_compat;
 pub mod model_factory;
 pub mod model_file;
 mod model_thinking_levels;
+mod models_json;
 #[doc(hidden)]
 pub mod native_pi_messages;
 #[doc(hidden)]
@@ -63,6 +65,8 @@ pub mod session_html;
 mod session_html_output;
 mod shell_config;
 mod shell_output;
+#[doc(hidden)]
+pub use shell_output::shell_progress_notice;
 pub mod skill_resources;
 pub mod template_resources;
 mod text_edit;

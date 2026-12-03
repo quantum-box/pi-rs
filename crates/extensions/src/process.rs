@@ -292,8 +292,15 @@ enum ProtocolRequest {
         context: ToolRenderContext,
         next: Option<RenderedExtensionRows>,
     },
+    RenderWidget {
+        key: String,
+        context: pi_rs_core::WidgetRenderContext,
+    },
     RenderHeader {
         context: pi_rs_core::HeaderRenderContext,
+    },
+    RenderFooter {
+        context: pi_rs_core::FooterRenderContext,
     },
     RenderToolSection {
         section: ToolSection,
@@ -306,6 +313,10 @@ enum ProtocolRequest {
     RenderCustomEntry {
         entry: pi_rs_core::CustomEntryRecord,
         options: pi_rs_core::CustomEntryRenderOptions,
+    },
+    Autocomplete {
+        key: String,
+        call: pi_rs_core::AutocompleteCall,
     },
     TransformMarkdown {
         markdown: String,
@@ -452,6 +463,8 @@ struct Description {
     custom_entry_renderers: Vec<String>,
     #[serde(default)]
     markdown_transform_hook: bool,
+    #[serde(default)]
+    autocomplete_hook: bool,
     tools: Vec<DescriptionTool>,
     #[serde(default)]
     host_calls: bool,
@@ -998,8 +1011,19 @@ impl ExecutableExtension {
 
 #[async_trait::async_trait]
 impl Extension for ExecutableExtension {
+    fn widget_renderer(&self, key: &str) -> Option<Arc<dyn pi_rs_core::WidgetRenderer>> {
+        Some(Arc::new(ExecutableWidgetRenderer {
+            endpoint: self.endpoint.clone(),
+            key: key.into(),
+        }))
+    }
+
     fn header_renderer(&self) -> Option<Arc<dyn pi_rs_core::HeaderRenderer>> {
-        Some(Arc::new(ExecutableHeaderRenderer(self.endpoint.clone())))
+        Some(Arc::new(ExecutableChromeRenderer(self.endpoint.clone())))
+    }
+
+    fn footer_renderer(&self) -> Option<Arc<dyn pi_rs_core::FooterRenderer>> {
+        Some(Arc::new(ExecutableChromeRenderer(self.endpoint.clone())))
     }
 
     fn handles_turn_end_boundary(&self) -> bool {
@@ -1377,6 +1401,22 @@ impl Extension for ExecutableExtension {
         })
         .await
     }
+    fn handles_autocomplete(&self) -> bool {
+        self.description.autocomplete_hook
+    }
+
+    async fn autocomplete(
+        &self,
+        key: &str,
+        call: &pi_rs_core::AutocompleteCall,
+    ) -> ExtensionResult<Option<pi_rs_core::AutocompleteReply>> {
+        self.request_async(ProtocolRequest::Autocomplete {
+            key: key.to_owned(),
+            call: call.clone(),
+        })
+        .await
+    }
+
     fn handles_markdown_transform(&self) -> bool {
         self.description.markdown_transform_hook
     }
@@ -2603,10 +2643,39 @@ impl ToolRendererOverrideCallback for ExecutableToolOverride {
     }
 }
 
-struct ExecutableHeaderRenderer(Endpoint);
+struct ExecutableChromeRenderer(Endpoint);
 
 #[async_trait::async_trait]
-impl pi_rs_core::HeaderRenderer for ExecutableHeaderRenderer {
+impl pi_rs_core::FooterRenderer for ExecutableChromeRenderer {
+    async fn render(
+        &self,
+        context: &pi_rs_core::FooterRenderContext,
+    ) -> ExtensionResult<Option<RenderedExtensionRows>> {
+        self.0
+            .request_async(ProtocolRequest::RenderFooter {
+                context: context.clone(),
+            })
+            .await
+    }
+
+    async fn render_with_cancellation(
+        &self,
+        context: &pi_rs_core::FooterRenderContext,
+        cancellation: &CancellationToken,
+    ) -> ExtensionResult<Option<RenderedExtensionRows>> {
+        self.0
+            .request_with_cancellation(
+                ProtocolRequest::RenderFooter {
+                    context: context.clone(),
+                },
+                cancellation.child_token(),
+            )
+            .await
+    }
+}
+
+#[async_trait::async_trait]
+impl pi_rs_core::HeaderRenderer for ExecutableChromeRenderer {
     async fn render(
         &self,
         context: &pi_rs_core::HeaderRenderContext,
@@ -2626,6 +2695,42 @@ impl pi_rs_core::HeaderRenderer for ExecutableHeaderRenderer {
         self.0
             .request_with_cancellation(
                 ProtocolRequest::RenderHeader {
+                    context: context.clone(),
+                },
+                cancellation.child_token(),
+            )
+            .await
+    }
+}
+
+struct ExecutableWidgetRenderer {
+    endpoint: Endpoint,
+    key: String,
+}
+
+#[async_trait::async_trait]
+impl pi_rs_core::WidgetRenderer for ExecutableWidgetRenderer {
+    async fn render(
+        &self,
+        context: &pi_rs_core::WidgetRenderContext,
+    ) -> ExtensionResult<Option<RenderedExtensionRows>> {
+        self.endpoint
+            .request_async(ProtocolRequest::RenderWidget {
+                key: self.key.clone(),
+                context: context.clone(),
+            })
+            .await
+    }
+
+    async fn render_with_cancellation(
+        &self,
+        context: &pi_rs_core::WidgetRenderContext,
+        cancellation: &CancellationToken,
+    ) -> ExtensionResult<Option<RenderedExtensionRows>> {
+        self.endpoint
+            .request_with_cancellation(
+                ProtocolRequest::RenderWidget {
+                    key: self.key.clone(),
                     context: context.clone(),
                 },
                 cancellation.child_token(),
@@ -4284,6 +4389,16 @@ async fn dispatch(
     dispatch_inner(extension, request, None, None).await
 }
 
+fn encode_chrome_rows(rows: Option<RenderedExtensionRows>) -> ExtensionResult<Value> {
+    if rows
+        .as_ref()
+        .is_some_and(|rows| !rows.within_chrome_limits())
+    {
+        return Err("extension header or footer exceeds its rendering limits".into());
+    }
+    encode(Ok(rows))
+}
+
 async fn dispatch_with_host(
     extension: Arc<dyn Extension>,
     request: ProtocolRequest,
@@ -4324,6 +4439,7 @@ async fn dispatch_inner(
                 .map(str::to_owned)
                 .collect(),
             markdown_transform_hook: extension.handles_markdown_transform(),
+            autocomplete_hook: extension.handles_autocomplete(),
             custom_entry_renderers: extension
                 .custom_entry_renderer_types()
                 .into_iter()
@@ -4629,18 +4745,26 @@ async fn dispatch_inner(
                 None => Ok(Value::Null),
             }
         }
+        ProtocolRequest::RenderWidget { key, context } => {
+            let rows = match extension.widget_renderer(&key) {
+                Some(renderer) => renderer.render(&context).await?,
+                None => None,
+            };
+            encode_chrome_rows(rows)
+        }
         ProtocolRequest::RenderHeader { context } => {
             let rows = match extension.header_renderer() {
                 Some(renderer) => renderer.render(&context).await?,
                 None => None,
             };
-            if rows
-                .as_ref()
-                .is_some_and(|rows| !rows.within_header_limits())
-            {
-                return Err("extension header exceeds its rendering limits".into());
-            }
-            encode(Ok(rows))
+            encode_chrome_rows(rows)
+        }
+        ProtocolRequest::RenderFooter { context } => {
+            let rows = match extension.footer_renderer() {
+                Some(renderer) => renderer.render(&context).await?,
+                None => None,
+            };
+            encode_chrome_rows(rows)
         }
         ProtocolRequest::RenderToolSection { section, context } => {
             let renderers = extension
@@ -4676,6 +4800,12 @@ async fn dispatch_inner(
                 return encode(Ok(Option::<pi_rs_core::RenderedExtensionContent>::None));
             }
             encode(extension.render_custom_entry(&entry, &options).await)
+        }
+        ProtocolRequest::Autocomplete { key, call } => {
+            if !extension.handles_autocomplete() || !call.draft().valid() {
+                return Ok(Value::Null);
+            }
+            encode(extension.autocomplete(&key, &call).await)
         }
         ProtocolRequest::TransformMarkdown { markdown, context } => {
             if !extension.handles_markdown_transform() {
@@ -5829,6 +5959,104 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dynamic_widget_dispatch_projects_width_theme_and_bounded_rows() {
+        struct Widget;
+        #[async_trait::async_trait]
+        impl pi_rs_core::WidgetRenderer for Widget {
+            async fn render(
+                &self,
+                context: &pi_rs_core::WidgetRenderContext,
+            ) -> ExtensionResult<Option<RenderedExtensionRows>> {
+                let text = format!("{}:{}", context.theme.name, context.width);
+                Ok(Some(RenderedExtensionRows {
+                    lines: vec![
+                        vec![pi_rs_core::UiComponentSpan {
+                            text,
+                            ..Default::default()
+                        }];
+                        if context.width == 1 { 17 } else { 1 }
+                    ],
+                    ..Default::default()
+                }))
+            }
+        }
+
+        struct Fixture;
+        impl Extension for Fixture {
+            fn id(&self) -> &str {
+                "dynamic-widget"
+            }
+            fn widget_renderer(&self, key: &str) -> Option<Arc<dyn pi_rs_core::WidgetRenderer>> {
+                (key == "progress").then(|| Arc::new(Widget) as Arc<dyn pi_rs_core::WidgetRenderer>)
+            }
+        }
+
+        let request = |key, width| {
+            serde_json::from_value(serde_json::json!({
+            "type":"render_widget", "key":key, "context":{"width":width,"theme":{"name":"dark","colors":{},"dimmed":[]}}
+        })).unwrap()
+        };
+        let output = dispatch(Arc::new(Fixture), request("progress", 73))
+            .await
+            .unwrap();
+        assert_eq!(output["lines"][0][0]["text"], "dark:73");
+        let error = dispatch(Arc::new(Fixture), request("progress", 1))
+            .await
+            .unwrap_err();
+        assert!(error.contains("rendering limits"));
+        assert_eq!(
+            dispatch(Arc::new(Fixture), request("unknown", 73))
+                .await
+                .unwrap(),
+            Value::Null
+        );
+    }
+
+    #[tokio::test]
+    async fn dynamic_footer_dispatch_reads_the_snapshot() {
+        struct Footer;
+        #[async_trait::async_trait]
+        impl pi_rs_core::FooterRenderer for Footer {
+            async fn render(
+                &self,
+                context: &pi_rs_core::FooterRenderContext,
+            ) -> ExtensionResult<Option<RenderedExtensionRows>> {
+                let text = format!(
+                    "{}:{}:{}:{}:{}",
+                    context.width,
+                    context.theme.name,
+                    context.data.git_branch.as_deref().unwrap(),
+                    context.data.extension_statuses["fixture"],
+                    context.data.available_provider_count
+                );
+                Ok(Some(RenderedExtensionRows {
+                    lines: vec![vec![pi_rs_core::UiComponentSpan {
+                        text,
+                        ..Default::default()
+                    }]],
+                    ..Default::default()
+                }))
+            }
+        }
+        struct Fixture;
+        impl Extension for Fixture {
+            fn id(&self) -> &str {
+                "dynamic-footer"
+            }
+            fn footer_renderer(&self) -> Option<Arc<dyn pi_rs_core::FooterRenderer>> {
+                Some(Arc::new(Footer))
+            }
+        }
+
+        let request = serde_json::from_value(serde_json::json!({
+            "type":"render_footer", "context":{"width":73,"theme":{"name":"dark","colors":{},"dimmed":[]},
+                "gitBranch":"main","extensionStatuses":{"fixture":"ready"},"availableProviderCount":2}
+        })).unwrap();
+        let output = dispatch(Arc::new(Fixture), request).await.unwrap();
+        assert_eq!(output["lines"][0][0]["text"], "73:dark:main:ready:2");
+    }
+
+    #[tokio::test]
     async fn lifecycle_dispatch_exposes_a_ui_only_host() {
         struct UiHost;
         #[async_trait::async_trait]
@@ -5898,6 +6126,67 @@ mod tests {
         .await
         .unwrap();
         assert!(response.is_null());
+    }
+
+    #[tokio::test]
+    async fn native_autocomplete_capability_and_continuation_round_trip() {
+        use pi_rs_core::{AutocompleteCall, AutocompleteReply};
+
+        struct Provider;
+        #[async_trait::async_trait]
+        impl Extension for Provider {
+            fn id(&self) -> &str {
+                "completion-provider"
+            }
+            fn handles_autocomplete(&self) -> bool {
+                true
+            }
+
+            async fn autocomplete(
+                &self,
+                key: &str,
+                call: &AutocompleteCall,
+            ) -> ExtensionResult<Option<AutocompleteReply>> {
+                assert_eq!(key, "example");
+                assert_eq!(call.draft().text, "#x right");
+                if let AutocompleteCall::AfterNext { result, .. } = call {
+                    assert!(matches!(
+                        result.as_deref(),
+                        Some(AutocompleteReply::Edit { cursor: 2, .. })
+                    ));
+                    Ok(Some(AutocompleteReply::Edit {
+                        start: 0,
+                        end: 2,
+                        text: "ok".into(),
+                        cursor: 1,
+                    }))
+                } else {
+                    Ok(Some(AutocompleteReply::Next))
+                }
+            }
+        }
+
+        let provider: Arc<dyn Extension> = Arc::new(Provider);
+        let description = dispatch(provider.clone(), ProtocolRequest::Describe)
+            .await
+            .unwrap();
+        assert_eq!(description["autocomplete_hook"], true);
+        let original = serde_json::json!({
+            "method":"applyCompletion", "draft":{"text":"#x right","cursor":2},
+            "prefix":"#x", "item":{"value":"#y"}
+        });
+        let continuation = serde_json::json!({
+            "method":"afterNext", "call":original,
+            "result":{"type":"edit","start":0,"end":2,"text":"#y","cursor":2}
+        });
+        for (call, expected) in [(original, "next"), (continuation, "edit")] {
+            let request = serde_json::from_value(serde_json::json!({
+                "type":"autocomplete","key":"example","call":call
+            }))
+            .unwrap();
+            let reply = dispatch(provider.clone(), request).await.unwrap();
+            assert_eq!(reply["type"], expected);
+        }
     }
 
     #[tokio::test]

@@ -13,6 +13,61 @@ pub fn normalize_plain(value: &str) -> Result<PathBuf> {
     plain_input(value, home().as_deref().map(Path::new))
 }
 
+/// Normalize an upstream Pi session-directory override.
+pub fn normalize_session_directory(value: &str) -> Result<PathBuf> {
+    if !is_home_relative(value) {
+        return normalize_plain(value);
+    }
+
+    // On Unix, Node's os.homedir() honors HOME even when it is empty.
+    #[cfg(unix)]
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .or_else(std::env::home_dir);
+    #[cfg(not(unix))]
+    let home = std::env::home_dir();
+    if value == "~" {
+        return plain_input(value, home.as_deref());
+    }
+    let path = if home
+        .as_deref()
+        .is_some_and(|home| home.as_os_str().is_empty())
+    {
+        // Joining an empty home leaves the suffix as supplied, including its root.
+        PathBuf::from(&value[2..])
+    } else {
+        plain_input(value, home.as_deref())?
+    };
+
+    // Pi uses path.join for the tilde suffix. Resolve its dot components
+    // lexically, before the filesystem has a chance to follow symlinks.
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(
+                    normalized.components().next_back(),
+                    Some(Component::Normal(_))
+                ) {
+                    normalized.pop();
+                } else if !normalized.has_root() {
+                    normalized.push(component.as_os_str());
+                }
+            }
+            component => normalized.push(component.as_os_str()),
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        normalized.push(".");
+    }
+    Ok(normalized)
+}
+
+fn is_home_relative(value: &str) -> bool {
+    value == "~" || value.starts_with("~/") || (cfg!(windows) && value.starts_with("~\\"))
+}
+
 fn home() -> Option<std::ffi::OsString> {
     #[cfg(windows)]
     let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
@@ -49,7 +104,7 @@ fn plain_input_with_policy(value: &str, home: Option<&Path>, remote: bool) -> Re
     let windows_value = windows_shell_path(value);
     #[cfg(windows)]
     let value = windows_value.as_str();
-    if value == "~" || value.starts_with("~/") || (cfg!(windows) && value.starts_with("~\\")) {
+    if is_home_relative(value) {
         let home = home.ok_or_else(|| Error::Config("home directory is unavailable".into()))?;
         return Ok(if value == "~" {
             home.to_path_buf()
@@ -60,6 +115,18 @@ fn plain_input_with_policy(value: &str, home: Option<&Path>, remote: bool) -> Re
                     || matches!(tail.components().next(), Some(Component::Prefix(_))))
             {
                 return Err(Error::Config("invalid backend home-relative path".into()));
+            }
+            let tail = if remote {
+                tail
+            } else {
+                Path::new(
+                    value[2..].trim_start_matches(|ch| ch == '/' || (cfg!(windows) && ch == '\\')),
+                )
+            };
+            if matches!(tail.components().next(), Some(Component::Prefix(_))) {
+                return Err(Error::Config(
+                    "home-relative path cannot include a drive prefix".into(),
+                ));
             }
             home.join(tail)
         });
@@ -194,6 +261,12 @@ mod tests {
         }
         assert!(validate_file_url_path("/tmp/a%20b/%E6%97%A5", false).is_ok());
         assert!(validate_file_url_path("/tmp/a%252Fb", false).is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn home_path_rejects_drive_prefix_after_repeated_separators() {
+        assert!(plain_input("~//D:/profile", Some(Path::new("C:/home"))).is_err());
     }
 
     #[cfg(windows)]

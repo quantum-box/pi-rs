@@ -1,8 +1,10 @@
 //! Owned session API for embedding the agent in long-lived native applications.
 use crate::journal::CycledModelSelection;
 use crate::runtime::time as platform_time;
+use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use tokio::sync::{broadcast, mpsc};
@@ -71,10 +73,321 @@ pub struct ToolProgressUpdate {
     pub parent_tool_call_id: Option<String>,
 }
 
+/// One live provider text or reasoning item update, scoped to its model request.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct AssistantContentEvent {
+    /// Changes on a retry or subsequent model request.
+    pub request_id: Uuid,
+    /// The provider's item index within this request.
+    pub index: u64,
+    pub update: AssistantContentUpdate,
+}
+
+/// Lifecycle update for a provider item.
+///
+/// When the final reasoning content exceeds the response budget, `ReasoningEnd`
+/// carries the reasoning already delivered as deltas for that item.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+#[non_exhaustive]
+pub enum AssistantContentUpdate {
+    TextStart,
+    TextDelta { delta: String },
+    TextEnd { content: String },
+    ReasoningStart { redacted: bool },
+    ReasoningDelta { delta: String },
+    ReasoningEnd { content: String },
+}
+
+/// Transient progress of a native SDK compaction.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum CompactionEvent {
+    Started {
+        reason: crate::CompactionTrigger,
+    },
+    Ended {
+        reason: crate::CompactionTrigger,
+        result: Option<Box<SdkCompactionResult>>,
+        aborted: bool,
+        will_retry: bool,
+        error_message: Option<String>,
+    },
+    RetryScheduled {
+        reason: crate::CompactionTrigger,
+        attempt: u32,
+        max_attempts: u32,
+        delay_ms: u64,
+        error_message: String,
+    },
+    RetryAttemptStarted {
+        reason: crate::CompactionTrigger,
+    },
+    RetryFinished {
+        reason: crate::CompactionTrigger,
+    },
+}
+
+/// A committed summary and its resulting context size. The record contains
+/// the summary, retention boundary, pre-compaction tokens and optional usage.
+#[derive(Clone, Debug)]
+pub struct SdkCompactionResult {
+    pub entry: Record,
+    pub estimated_tokens_after: u64,
+    pub details: Option<serde_json::Value>,
+}
+
+tokio::task_local! {
+    static COMPACTION_EVENTS: RefCell<CompactionPublication>;
+}
+
+// One scope covers one SDK operation. Its drop also runs when the operation
+// is abandoned during a provider call, a retry wait, or an extension hook.
+struct CompactionPublication {
+    sender: broadcast::WeakSender<Arc<CompactionEvent>>,
+    active: Option<crate::CompactionTrigger>,
+    committed: Option<Box<SdkCompactionResult>>,
+    retrying: bool,
+}
+
+impl CompactionPublication {
+    fn publish(&mut self, event: impl FnOnce() -> CompactionEvent) {
+        let Some(sender) = self.sender.upgrade() else {
+            return;
+        };
+        if self.active.is_none() && sender.receiver_count() == 0 {
+            return;
+        }
+        let mut event = event();
+        match &mut event {
+            CompactionEvent::Started { reason } => self.active = Some(*reason),
+            CompactionEvent::RetryScheduled { reason, .. } => {
+                self.active.get_or_insert(*reason);
+                self.retrying = true;
+            }
+            CompactionEvent::RetryFinished { .. } => self.retrying = false,
+            CompactionEvent::Ended {
+                result,
+                aborted,
+                error_message,
+                ..
+            } => {
+                if let Some(committed) = self.committed.take() {
+                    *result = Some(committed);
+                    *aborted = false;
+                    *error_message = None;
+                }
+                self.active = None;
+                self.retrying = false;
+            }
+            CompactionEvent::RetryAttemptStarted { .. } => {}
+        }
+        let _ = sender.send(Arc::new(event));
+    }
+}
+
+impl Drop for CompactionPublication {
+    fn drop(&mut self) {
+        let Some(reason) = self.active else {
+            return;
+        };
+        if self.retrying {
+            self.publish(|| CompactionEvent::RetryFinished { reason });
+        }
+        self.publish(|| CompactionEvent::Ended {
+            reason,
+            result: None,
+            aborted: true,
+            will_retry: false,
+            error_message: None,
+        });
+    }
+}
+
+pub(crate) fn publish_compaction_event(event: impl FnOnce() -> CompactionEvent) {
+    let _ = COMPACTION_EVENTS.try_with(|state| state.borrow_mut().publish(event));
+}
+
+// Keep the committed result across the asynchronous SessionCompact callbacks.
+pub(crate) fn capture_committed_compaction(session: &Session, entry: &Record) {
+    let _ = COMPACTION_EVENTS.try_with(|state| {
+        let mut state = state.borrow_mut();
+        if state.active.is_some() {
+            state.committed = Some(Box::new(SdkCompactionResult {
+                entry: entry.clone(),
+                details: session
+                    .record_metadata(entry.id)
+                    .and_then(|metadata| metadata.get("details"))
+                    .cloned(),
+                estimated_tokens_after: session.estimated_context_tokens(),
+            }));
+        }
+    });
+}
+
+pub(crate) fn publish_compaction_update(
+    reason: crate::CompactionTrigger,
+    update: &crate::AutoCompactionUpdate,
+) {
+    publish_compaction_event(|| match update {
+        crate::AutoCompactionUpdate::Started => CompactionEvent::Started { reason },
+        crate::AutoCompactionUpdate::Completed {
+            compaction_entry,
+            details,
+            estimated_tokens_after,
+            will_retry,
+        } => CompactionEvent::Ended {
+            reason,
+            result: Some(Box::new(SdkCompactionResult {
+                entry: (**compaction_entry).clone(),
+                details: details.clone(),
+                estimated_tokens_after: *estimated_tokens_after,
+            })),
+            aborted: false,
+            will_retry: *will_retry,
+            error_message: None,
+        },
+        crate::AutoCompactionUpdate::Failed {
+            aborted,
+            error_message,
+        } => CompactionEvent::Ended {
+            reason,
+            result: None,
+            aborted: *aborted,
+            will_retry: false,
+            error_message: error_message.clone(),
+        },
+    });
+}
+
+struct ManualCompaction;
+
+impl ManualCompaction {
+    fn start() -> Self {
+        publish_compaction_update(
+            crate::CompactionTrigger::Manual,
+            &crate::AutoCompactionUpdate::Started,
+        );
+        Self
+    }
+
+    fn finish(
+        self,
+        journal: &Session,
+        first_record: usize,
+        cancel: &CancellationToken,
+        result: &Result<()>,
+    ) {
+        let reason = crate::CompactionTrigger::Manual;
+        match result {
+            Ok(()) => {
+                if let Some(entry) = journal.records()[first_record..]
+                    .iter()
+                    .rev()
+                    .find(|record| matches!(record.event, crate::Event::Compacted { .. }))
+                {
+                    publish_compaction_event(|| CompactionEvent::Ended {
+                        reason,
+                        result: Some(Box::new(SdkCompactionResult {
+                            entry: entry.clone(),
+                            estimated_tokens_after: journal.estimated_context_tokens(),
+                            details: journal
+                                .record_metadata(entry.id)
+                                .and_then(|metadata| metadata.get("details"))
+                                .cloned(),
+                        })),
+                        aborted: false,
+                        will_retry: false,
+                        error_message: None,
+                    });
+                }
+            }
+            Err(error) => {
+                let aborted = cancel.is_cancelled() || matches!(error, Error::Cancelled);
+                publish_compaction_event(|| CompactionEvent::Ended {
+                    reason,
+                    result: None,
+                    aborted,
+                    will_retry: false,
+                    error_message: (!aborted).then(|| format!("Compaction failed: {error}")),
+                });
+            }
+        }
+    }
+}
+
+/// A live model tool-call block update, scoped to one request attempt.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct ModelToolCallEvent {
+    pub request_id: Uuid,
+    /// The provider's tool index, or a generated index for completion-only calls.
+    pub index: u64,
+    /// The position in the assistant content array, including text and reasoning.
+    pub content_index: u64,
+    pub update: ModelToolCallUpdate,
+}
+
+/// Generation lifecycle for a tool call, before tool execution.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+#[non_exhaustive]
+pub enum ModelToolCallUpdate {
+    Start {
+        id: String,
+        name: String,
+    },
+    Delta {
+        id: String,
+        name: String,
+        arguments: String,
+    },
+    End {
+        call: crate::ToolCall,
+    },
+}
+
 struct SessionEvents {
     regular: broadcast::Sender<SessionEvent>,
-    // In-flight observers can outlive close. Only the session owns this sender.
+    compaction: broadcast::WeakSender<Arc<CompactionEvent>>,
+    // In-flight observers can outlive close. Only the session owns these senders.
     tool_progress: broadcast::WeakSender<Arc<ToolProgressUpdate>>,
+    assistant_content: broadcast::WeakSender<Arc<AssistantContentEvent>>,
+    model_tool_calls: ModelToolCallSink,
+}
+
+impl SessionEvents {
+    async fn with_compaction_events<T>(&self, future: impl Future<Output = T>) -> T {
+        COMPACTION_EVENTS
+            .scope(
+                RefCell::new(CompactionPublication {
+                    sender: self.compaction.clone(),
+                    active: None,
+                    committed: None,
+                    retrying: false,
+                }),
+                future,
+            )
+            .await
+    }
+
+    async fn with_run_events<T>(&self, future: impl Future<Output = T>) -> T {
+        // Keep the nested run future off the browser's limited WASM stack.
+        #[cfg(target_arch = "wasm32")]
+        let future = Box::pin(future);
+        self.with_compaction_events(future).await
+    }
+
+    fn assistant_content_target(
+        &self,
+    ) -> Option<(broadcast::Sender<Arc<AssistantContentEvent>>, Uuid)> {
+        let request_id = crate::agent::assistant_content_request_id()?;
+        let sender = self.assistant_content.upgrade()?;
+        (sender.receiver_count() != 0).then_some((sender, request_id))
+    }
 }
 
 /// A configured extension command for native host command pickers.
@@ -229,6 +542,22 @@ impl InputAdmission {
             .map_err(|_| Error::Config("input admission closed".into()))
     }
 
+    fn try_acquire(self: &Arc<Self>) -> Result<InputPermit> {
+        let mut state = self.state.lock().expect("input admission");
+        if state.busy {
+            return Err(Error::Session("session input control is in use".into()));
+        }
+        let ticket = state.next;
+        state.next = ticket
+            .checked_add(1)
+            .ok_or_else(|| Error::Config("input admission tickets exhausted".into()))?;
+        state.busy = true;
+        Ok(InputPermit {
+            admission: Some(self.clone()),
+            ticket,
+        })
+    }
+
     fn release(self: &Arc<Self>) {
         loop {
             let next = {
@@ -276,11 +605,404 @@ struct RunConfig {
     limits: Limits,
 }
 
-type PendingStart = Arc<Mutex<Option<(crate::SessionStartReason, Option<PathBuf>)>>>;
+#[derive(Clone)]
+struct PendingStart {
+    reason: crate::SessionStartReason,
+    previous_session_file: Option<PathBuf>,
+    begun: bool,
+    completed_hooks: Arc<AtomicUsize>,
+}
+
+impl PendingStart {
+    fn new(reason: crate::SessionStartReason, previous_session_file: Option<PathBuf>) -> Self {
+        Self {
+            reason,
+            previous_session_file,
+            begun: false,
+            completed_hooks: Arc::default(),
+        }
+    }
+}
+
+// Track SDK installations by instance, independently of renderer snapshots and
+// other host-held Arc clones. Legacy sharing is allowed until a reload claims
+// exclusive lifecycle ownership.
+struct ExtensionClaim {
+    extension: Weak<dyn Extension>,
+    ownership: ExtensionOwnership,
+}
+
+enum ExtensionOwnership {
+    Legacy {
+        installed: LegacyInstallations,
+        pending: Vec<Weak<()>>,
+        live: Vec<Weak<()>>,
+        shutdown: LegacyShutdown,
+    },
+    Exclusive {
+        owner: Weak<()>,
+        retired: bool,
+    },
+}
+
+enum LegacyInstallations {
+    None,
+    One(Weak<()>),
+    Shared,
+}
+
+enum LegacyShutdown {
+    Idle,
+    Waiting { owner: Weak<()>, deferred: bool },
+    Running,
+}
+
+enum ExtensionShutdown {
+    Exclusive,
+    Legacy(Weak<()>),
+}
+
+impl ExtensionShutdown {
+    fn release(registry: &Arc<Registry>, scope: Arc<()>, exclusive: bool) -> Option<Self> {
+        if exclusive {
+            return (Arc::into_inner(scope).is_some() && Arc::strong_count(registry) == 1)
+                .then_some(Self::Exclusive);
+        }
+
+        // Release the last fork and assign its shutdown claims under the same
+        // lock as installation so a later owner always gets a distinct claim.
+        let mut claims = EXTENSION_CLAIMS.lock().expect("SDK extension ownership");
+        let owner = Arc::downgrade(&scope);
+        if Arc::into_inner(scope).is_none() || Arc::strong_count(registry) != 1 {
+            return None;
+        }
+        for extension in &registry.extensions {
+            let claim = extension_claim(&mut claims, extension);
+            if let ExtensionOwnership::Legacy { live, shutdown, .. } = &mut claim.ownership
+                && live.iter().any(|session| session.ptr_eq(&owner))
+                && !live.iter().any(|session| session.strong_count() != 0)
+            {
+                *shutdown = LegacyShutdown::Waiting {
+                    owner: owner.clone(),
+                    deferred: false,
+                };
+            }
+        }
+        Some(Self::Legacy(owner))
+    }
+}
+
+static EXTENSION_CLAIMS: Mutex<Vec<ExtensionClaim>> = Mutex::new(Vec::new());
+static LEGACY_INSTALLATION_FINISHED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+fn extension_claim<'a>(
+    claims: &'a mut Vec<ExtensionClaim>,
+    extension: &Arc<dyn Extension>,
+) -> &'a mut ExtensionClaim {
+    let extension = Arc::downgrade(extension);
+    let index = claims
+        .iter()
+        .position(|claim| claim.extension.ptr_eq(&extension))
+        .unwrap_or_else(|| {
+            claims.push(ExtensionClaim {
+                extension,
+                ownership: ExtensionOwnership::Legacy {
+                    installed: LegacyInstallations::None,
+                    pending: Vec::new(),
+                    live: Vec::new(),
+                    shutdown: LegacyShutdown::Idle,
+                },
+            });
+            claims.len() - 1
+        });
+    &mut claims[index]
+}
+
+fn extension_owned_elsewhere(extension: &dyn Extension) -> Error {
+    Error::Config(format!(
+        "extension instance {} belongs to another SDK session",
+        extension.id()
+    ))
+}
+
+// A builder can call host-owned journal code before installation completes.
+// Reserve its instances while that code runs without holding the claims lock.
+struct LegacyExtensionReservation<'a> {
+    extensions: &'a [Arc<dyn Extension>],
+    owner: Weak<()>,
+    committed: bool,
+}
+
+impl<'a> LegacyExtensionReservation<'a> {
+    fn reserve(extensions: &'a [Arc<dyn Extension>], owner: &Arc<()>) -> Result<Self> {
+        let owner = Arc::downgrade(owner);
+        if !extensions.is_empty() {
+            let mut claims = EXTENSION_CLAIMS.lock().expect("SDK extension ownership");
+            claims.retain(|claim| claim.extension.strong_count() > 0);
+            for extension in extensions {
+                let instance = Arc::downgrade(extension);
+                if let Some(claim) = claims
+                    .iter()
+                    .find(|claim| claim.extension.ptr_eq(&instance))
+                {
+                    match &claim.ownership {
+                        ExtensionOwnership::Exclusive { .. } => {
+                            drop(claims);
+                            return Err(extension_owned_elsewhere(extension.as_ref()));
+                        }
+                        ExtensionOwnership::Legacy {
+                            shutdown: LegacyShutdown::Running,
+                            ..
+                        } => {
+                            drop(claims);
+                            return Err(Error::Config(format!(
+                                "extension instance {} is shutting down; retry after close finishes",
+                                extension.id()
+                            )));
+                        }
+                        ExtensionOwnership::Legacy { .. } => {}
+                    }
+                }
+            }
+            for extension in extensions {
+                let claim = extension_claim(&mut claims, extension);
+                let ExtensionOwnership::Legacy { pending, .. } = &mut claim.ownership else {
+                    unreachable!("checked legacy ownership");
+                };
+                pending.push(owner.clone());
+            }
+        }
+        Ok(Self {
+            extensions,
+            owner,
+            committed: false,
+        })
+    }
+
+    fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for LegacyExtensionReservation<'_> {
+    fn drop(&mut self) {
+        if self.extensions.is_empty() {
+            return;
+        }
+        let mut claims = EXTENSION_CLAIMS.lock().expect("SDK extension ownership");
+        for extension in self.extensions {
+            let claim = extension_claim(&mut claims, extension);
+            let ExtensionOwnership::Legacy {
+                installed,
+                pending,
+                live,
+                shutdown,
+            } = &mut claim.ownership
+            else {
+                unreachable!("pending legacy installation prevents exclusive ownership");
+            };
+            pending.retain(|owner| !owner.ptr_eq(&self.owner));
+            if self.committed {
+                live.retain(|owner| owner.strong_count() != 0);
+                if !live.iter().any(|owner| owner.ptr_eq(&self.owner)) {
+                    live.push(self.owner.clone());
+                }
+                *shutdown = LegacyShutdown::Idle;
+                match installed {
+                    LegacyInstallations::None => {
+                        *installed = LegacyInstallations::One(self.owner.clone());
+                    }
+                    LegacyInstallations::One(owner) if !owner.ptr_eq(&self.owner) => {
+                        *installed = LegacyInstallations::Shared;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        drop(claims);
+        LEGACY_INSTALLATION_FINISHED.notify_waiters();
+    }
+}
+
+// Reserve the last legacy connection while its async shutdown runs. Builder
+// reservations can complete or fail without holding the claims lock across
+// journal code; close waits for them only when no live owner can close later.
+struct LegacyShutdownReservation<'a>(&'a Arc<dyn Extension>);
+
+impl<'a> LegacyShutdownReservation<'a> {
+    async fn acquire(
+        extension: &'a Arc<dyn Extension>,
+        owner: &Weak<()>,
+        deferred: bool,
+    ) -> Option<Self> {
+        loop {
+            let changed = LEGACY_INSTALLATION_FINISHED.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            {
+                let mut claims = EXTENSION_CLAIMS.lock().expect("SDK extension ownership");
+                let claim = extension_claim(&mut claims, extension);
+                let ExtensionOwnership::Legacy {
+                    pending, shutdown, ..
+                } = &mut claim.ownership
+                else {
+                    return None;
+                };
+                let LegacyShutdown::Waiting {
+                    owner: current,
+                    deferred: current_deferred,
+                } = shutdown
+                else {
+                    return None;
+                };
+                if !current.ptr_eq(owner) || *current_deferred != deferred {
+                    return None;
+                }
+                if pending.is_empty() {
+                    *shutdown = LegacyShutdown::Running;
+                    return Some(Self(extension));
+                }
+            }
+            changed.await;
+        }
+    }
+}
+
+fn defer_legacy_shutdown(
+    extension: &Arc<dyn Extension>,
+    owner: &Weak<()>,
+    timeout: std::time::Duration,
+) -> Option<impl Future<Output = ()> + use<>> {
+    {
+        let mut claims = EXTENSION_CLAIMS.lock().expect("SDK extension ownership");
+        let claim = extension_claim(&mut claims, extension);
+        let ExtensionOwnership::Legacy {
+            shutdown:
+                LegacyShutdown::Waiting {
+                    owner: current,
+                    deferred,
+                },
+            ..
+        } = &mut claim.ownership
+        else {
+            return None;
+        };
+        if !current.ptr_eq(owner) || *deferred {
+            return None;
+        }
+        *deferred = true;
+    }
+
+    // Rollback keeps this claim. A successful installation invalidates it.
+    // This task owns only the connection, so close can release the session and events.
+    let extension = extension.clone();
+    let owner = owner.clone();
+    Some(async move {
+        if let Some(_reservation) =
+            LegacyShutdownReservation::acquire(&extension, &owner, true).await
+        {
+            let _ = platform_time::timeout(timeout, extension.shutdown()).await;
+        }
+    })
+}
+
+impl Drop for LegacyShutdownReservation<'_> {
+    fn drop(&mut self) {
+        let mut claims = EXTENSION_CLAIMS.lock().expect("SDK extension ownership");
+        let claim = extension_claim(&mut claims, self.0);
+        let ExtensionOwnership::Legacy { shutdown, .. } = &mut claim.ownership else {
+            unreachable!("legacy shutdown reserves ownership");
+        };
+        *shutdown = LegacyShutdown::Idle;
+    }
+}
+
+fn claim_exclusive_extensions(
+    current: &[Arc<dyn Extension>],
+    incoming: &[Arc<dyn Extension>],
+    owner: &Arc<()>,
+) -> Result<()> {
+    if current.is_empty() && incoming.is_empty() {
+        return Ok(());
+    }
+    let owner = Arc::downgrade(owner);
+    let mut claims = EXTENSION_CLAIMS.lock().expect("SDK extension ownership");
+    claims.retain(|claim| claim.extension.strong_count() > 0);
+    for extension in current.iter().chain(incoming) {
+        let instance = Arc::downgrade(extension);
+        let Some(claim) = claims
+            .iter()
+            .find(|claim| claim.extension.ptr_eq(&instance))
+        else {
+            continue;
+        };
+        let available = match &claim.ownership {
+            ExtensionOwnership::Legacy {
+                installed,
+                pending,
+                shutdown,
+                ..
+            } => {
+                // A former legacy owner may already have shut down the connection.
+                !matches!(shutdown, LegacyShutdown::Running)
+                    && pending.is_empty()
+                    && match installed {
+                        LegacyInstallations::None => true,
+                        LegacyInstallations::One(installed) => installed.ptr_eq(&owner),
+                        LegacyInstallations::Shared => false,
+                    }
+            }
+            ExtensionOwnership::Exclusive {
+                owner: installed,
+                retired,
+            } => {
+                if installed.ptr_eq(&owner) && *retired {
+                    return Err(Error::Config(
+                        "a retired extension instance cannot be reinstalled".into(),
+                    ));
+                }
+                installed.ptr_eq(&owner)
+            }
+        };
+        if !available {
+            drop(claims);
+            return Err(extension_owned_elsewhere(extension.as_ref()));
+        }
+    }
+    for extension in current.iter().chain(incoming) {
+        extension_claim(&mut claims, extension).ownership = ExtensionOwnership::Exclusive {
+            owner: owner.clone(),
+            retired: false,
+        };
+    }
+    Ok(())
+}
+
+fn retire_extension_claims(extensions: &[Arc<dyn Extension>]) {
+    if extensions.is_empty() {
+        return;
+    }
+    let mut claims = EXTENSION_CLAIMS.lock().expect("SDK extension ownership");
+    for extension in extensions {
+        let claim = extension_claim(&mut claims, extension);
+        let ExtensionOwnership::Exclusive { retired, .. } = &mut claim.ownership else {
+            unreachable!("installed reload extension has an exclusive owner");
+        };
+        *retired = true;
+    }
+}
+
+enum ScopedLifecycle<'a> {
+    Start {
+        cancellation: &'a CancellationToken,
+        progress: &'a AtomicUsize,
+    },
+    ReloadShutdown,
+}
 
 struct SessionOwner {
     id: Uuid,
-    pending_start: PendingStart,
+    pending_start: Mutex<Option<PendingStart>>,
     closed: CancellationToken,
     journal: std::sync::Weak<tokio::sync::Mutex<Session>>,
     input: std::sync::Weak<tokio::sync::Mutex<mpsc::Receiver<crate::AgentInput>>>,
@@ -311,6 +1033,7 @@ enum IdleChildAction {
 #[derive(Clone)]
 struct IdleInputScope {
     owner: Arc<SessionOwner>,
+    detached_hooks: Option<Weak<InputHooks>>,
     children: mpsc::UnboundedSender<IdleChildRequest>,
     host: Arc<dyn crate::ToolHost>,
     states: crate::ExtensionStates,
@@ -325,6 +1048,10 @@ tokio::task_local! {
 }
 
 impl IdleInputScope {
+    fn is_closed(&self) -> bool {
+        self.detached_hooks.is_none() && self.owner.closed.is_cancelled()
+    }
+
     async fn submit(&self, input: crate::AgentInput) -> Result<()> {
         self.submit_action(IdleChildAction::Input(input)).await
     }
@@ -360,7 +1087,7 @@ impl crate::ToolHost for ScopedIdleHost {
     fn supports_custom_entries(&self) -> bool {
         !self.scope.lifetime.is_cancelled()
             && !self.scope.cancellation.is_cancelled()
-            && !self.scope.owner.closed.is_cancelled()
+            && !self.scope.is_closed()
     }
     fn supports_custom_entry_read(&self) -> bool {
         self.supports_custom_entries()
@@ -574,11 +1301,15 @@ pub struct SessionControl {
     owner: Arc<SessionOwner>,
     input: mpsc::Sender<crate::AgentInput>,
     active: Arc<Mutex<Option<CancellationToken>>>,
+    // Reload spans two admissions. Keep it cancellable without making cloned
+    // input controls interpret the handoff as a streaming model operation.
+    reload_active: Arc<Mutex<Option<CancellationToken>>>,
     shutdown: CancellationToken,
     auto_compaction: crate::AutoCompactionControl,
     retry: crate::RetryControl,
     input_hooks: Arc<Mutex<InputHooks>>,
     input_order: Arc<InputAdmission>,
+    reload_callbacks: Arc<tokio::sync::RwLock<()>>,
     events: Weak<SessionEvents>,
     tool_timeout: std::time::Duration,
 }
@@ -705,6 +1436,13 @@ impl SessionControl {
         local
     }
 
+    fn callback_input_hooks(&self, scope: Option<&IdleInputScope>) -> InputHooks {
+        scope
+            .and_then(|scope| scope.detached_hooks.as_ref()?.upgrade())
+            .map(|hooks| hooks.as_ref().clone())
+            .unwrap_or_else(|| self.input_hooks.lock().expect("SDK input hooks").clone())
+    }
+
     pub fn set_retry_settings(&self, settings: crate::RetrySettings) -> Result<()> {
         let _guard = self.scoped_guard()?;
         if self.input.is_closed() {
@@ -778,7 +1516,7 @@ impl SessionControl {
             return self.enqueue_child(message, scope).await;
         }
         let order = self.input_order.acquire().await?;
-        if self.input.is_closed() {
+        if self.owner.closed.is_cancelled() || self.input.is_closed() {
             return Err(Error::Config("session is closed".into()));
         }
         let hooks = self.input_hooks.lock().expect("SDK input hooks").clone();
@@ -836,7 +1574,7 @@ impl SessionControl {
         }
         scope.depth += 1;
         let id = message.input.id;
-        let hooks = self.input_hooks.lock().expect("SDK input hooks").clone();
+        let hooks = self.callback_input_hooks(Some(&scope));
         if !hooks.extensions.is_empty() {
             let event = crate::InputEvent {
                 text: std::mem::take(&mut message.input.content),
@@ -891,12 +1629,7 @@ impl SessionControl {
         if closed.is_cancelled() {
             return Err(Error::Config("session is closed".into()));
         }
-        let token = self.shutdown.child_token();
-        *self.active.lock().expect("session control") = Some(token.clone());
-        let active = ActiveRun {
-            token,
-            state: self.active.clone(),
-        };
+        let active = ActiveRun::register(&self.active, self.shutdown.child_token());
         let events = self
             .events
             .upgrade()
@@ -946,22 +1679,8 @@ impl SessionControl {
                 )));
             }
         }
-        let startup = self
-            .owner
-            .pending_start
-            .lock()
-            .expect("session startup")
-            .take();
-        if let Some((reason, previous_session_file)) = startup {
-            self.notify_scoped_start(
-                &mut journal,
-                reason,
-                previous_session_file,
-                &active.token,
-                &mut observe,
-            )
+        self.start_pending(&mut journal, &active.token, &mut observe)
             .await?;
-        }
         let (sender, mut incoming) = mpsc::channel(32);
         let host: Arc<dyn crate::ToolHost> = Arc::new(OwnerBoundHost {
             inner: Arc::new(crate::agent::LifecycleMessageHost { sender, idle: true }),
@@ -977,6 +1696,7 @@ impl SessionControl {
         let states = journal.extension_states();
         let scope = IdleInputScope {
             owner: self.owner.clone(),
+            detached_hooks: None,
             children,
             host: host.clone(),
             states: states.clone(),
@@ -994,7 +1714,6 @@ impl SessionControl {
             &mut observe,
             &mut incoming,
             &mut child_requests,
-            closed,
             &scope,
             future,
         )
@@ -1033,15 +1752,16 @@ impl SessionControl {
                 system_prompt: &config.system_prompt,
                 limits: config.limits,
             };
-            let result = agent
-                .run_correlated(
+            let result = events
+                .with_run_events(agent.run_correlated_with_tool_calls(
                     &mut journal,
                     trigger_id,
                     None,
                     &mut inputs,
                     &active.token,
-                    &mut observe,
-                )
+                    &mut |event| emit_run_event(&events, self, &event),
+                    &events.model_tool_calls,
+                ))
                 .await;
             let final_inputs = active.finish_inputs(&mut journal, &mut inputs, &mut observe);
             result?;
@@ -1052,22 +1772,76 @@ impl SessionControl {
         Ok(id)
     }
 
-    async fn notify_scoped_start(
+    async fn start_pending(
         &self,
         journal: &mut Session,
-        reason: crate::SessionStartReason,
-        previous_session_file: Option<PathBuf>,
         cancellation: &CancellationToken,
         observer: &mut Observer<'_>,
     ) -> Result<()> {
-        let config = self.owner.config.lock().expect("run config").clone();
-        let registry = config
-            .registry
-            .upgrade()
-            .ok_or_else(|| Error::Config("session is closed".into()))?;
+        let startup = self
+            .owner
+            .pending_start
+            .lock()
+            .expect("session startup")
+            .as_mut()
+            .map(|startup| {
+                startup.begun = true;
+                startup.clone()
+            });
+        if let Some(startup) = startup {
+            let registry = self
+                .owner
+                .config
+                .lock()
+                .expect("run config")
+                .registry
+                .upgrade()
+                .ok_or_else(|| Error::Config("session is closed".into()))?;
+            self.notify_scoped_lifecycle(
+                &registry,
+                journal,
+                crate::LifecycleEvent::SessionStart {
+                    reason: startup.reason,
+                    previous_session_file: startup.previous_session_file,
+                },
+                ScopedLifecycle::Start {
+                    cancellation,
+                    progress: &startup.completed_hooks,
+                },
+                observer,
+            )
+            .await?;
+            self.owner
+                .pending_start
+                .lock()
+                .expect("session startup")
+                .take();
+        }
+        Ok(())
+    }
+
+    async fn notify_scoped_lifecycle(
+        &self,
+        registry: &Registry,
+        journal: &mut Session,
+        event: crate::LifecycleEvent,
+        delivery: ScopedLifecycle<'_>,
+        observer: &mut Observer<'_>,
+    ) -> Result<()> {
         if !registry.has_session_lifecycle_hooks() {
             return Ok(());
         }
+        let (cancellation, progress, detached_hooks) = match delivery {
+            ScopedLifecycle::Start {
+                cancellation,
+                progress,
+            } => (cancellation.clone(), Some(progress), None),
+            ScopedLifecycle::ReloadShutdown => (
+                CancellationToken::new(),
+                None,
+                Some(Arc::new(InputHooks::new(registry, journal))),
+            ),
+        };
         let states = journal.extension_states();
         let (sender, mut incoming) = mpsc::channel(32);
         let host: Arc<dyn crate::ToolHost> = Arc::new(OwnerBoundHost {
@@ -1077,58 +1851,45 @@ impl SessionControl {
         let (children, mut child_requests) = mpsc::unbounded_channel();
         let scope = IdleInputScope {
             owner: self.owner.clone(),
+            detached_hooks: detached_hooks.as_ref().map(Arc::downgrade),
             children,
             host: host.clone(),
             states: states.clone(),
-            cancellation: cancellation.clone(),
+            cancellation,
             lifetime: CancellationToken::new(),
             gate: Arc::new(Mutex::new(())),
             depth: 0,
         };
-        let mut errors = Vec::new();
-        let mut collect = |event: Notification<'_>| {
-            if let Notification::ExtensionLifecycleError {
-                extension,
-                event,
-                message,
-            } = event
-            {
-                errors.push((extension.to_owned(), event, message.to_owned()));
-            }
+        // Both lanes share the observer so a completed hook's error is
+        // delivered before cancellation can drop the rest of startup.
+        let observer = Mutex::new(observer);
+        let observe = |event: Notification<'_>| {
+            observer.lock().expect("SDK lifecycle observer")(event);
         };
+        let mut lifecycle_observer = observe;
+        let mut journal_observer = observe;
         let future = IDLE_INPUT_SCOPE.scope(scope.clone(), async {
-            crate::lifecycle::notify_with_host(
-                &registry,
-                crate::LifecycleEvent::SessionStart {
-                    reason,
-                    previous_session_file,
-                },
+            crate::lifecycle::notify_with_active_host(
+                registry,
+                event,
                 &states,
-                config.limits.tool_timeout,
-                &mut collect,
-                host,
+                self.tool_timeout,
+                &mut lifecycle_observer,
+                crate::lifecycle::ActiveHost::Shared(host),
+                progress,
             )
             .await;
             Ok(())
         });
         pump_idle_callback(
             journal,
-            observer,
+            &mut journal_observer,
             &mut incoming,
             &mut child_requests,
-            &self.owner.closed,
             &scope,
             future,
         )
-        .await?;
-        for (extension, event, message) in &errors {
-            observer(Notification::ExtensionLifecycleError {
-                extension,
-                event,
-                message,
-            });
-        }
-        Ok(())
+        .await
     }
 
     /// Send custom context during an active operation, acknowledged after journaling.
@@ -1169,13 +1930,23 @@ impl SessionControl {
                 "idle input callback nesting limit exceeded".into(),
             ));
         }
+        // The journal acknowledgement can precede the end of this callback.
+        let _callback = if scope.is_none() {
+            Some(tokio::select! {
+                biased;
+                _ = self.owner.closed.cancelled() => return Err(Error::Config("session is closed".into())),
+                guard = self.reload_callbacks.read() => guard,
+            })
+        } else {
+            None
+        };
         let name = crate::sanitize_session_name(&name.into());
         self.queue_control(|reply| crate::AgentInput::SetSessionName {
             name: name.clone(),
             reply,
         })
         .await?;
-        let hooks = self.input_hooks.lock().expect("SDK input hooks").clone();
+        let hooks = self.callback_input_hooks(scope.as_ref());
         if let Some(registry) = hooks.lifecycle {
             let events = self.events.upgrade();
             let mut observe = |notification: Notification<'_>| {
@@ -1222,7 +1993,11 @@ impl SessionControl {
                 .map_err(|_| Error::Config("queue control response was lost".into()))?;
         }
         let token = {
-            let _order = self.input_order.acquire().await?;
+            let _order = tokio::select! {
+                biased;
+                _ = self.owner.closed.cancelled() => return Err(Error::Config("session is closed".into())),
+                order = self.input_order.acquire() => order?,
+            };
             let state = self.active.lock().expect("session control");
             let active = state.as_ref().ok_or_else(|| {
                 Error::Config(
@@ -1248,8 +2023,10 @@ impl SessionControl {
         let Ok(_guard) = self.scoped_guard() else {
             return;
         };
-        if let Some(active) = self.active.lock().expect("session control").as_ref() {
-            active.cancel();
+        for operation in [&self.reload_active, &self.active] {
+            if let Some(active) = operation.lock().expect("session control").as_ref() {
+                active.cancel();
+            }
         }
     }
 
@@ -1423,6 +2200,8 @@ impl SessionBuilder {
         self.system_prompt = prompt.into();
         self
     }
+    /// Supply an extension registry. Sharing instances across SDK sessions is
+    /// supported for ordinary use. Reload requires unshared instances.
     pub fn registry(mut self, registry: Registry) -> Self {
         self.registry = registry;
         self
@@ -1531,6 +2310,7 @@ impl SessionBuilder {
         if self.model_name.trim().is_empty() {
             return Err(Error::Config("model name is empty".into()));
         }
+        let extension_registration_scope = Arc::new(());
         let reservation = self
             .registry
             .reserve_startup_model_bindings(session.session_id())?;
@@ -1635,6 +2415,10 @@ impl SessionBuilder {
         // qualified choice before its first request, while leaving existing
         // historical selections (including unqualified ones) untouched.
         let initial_selection = session.model_identity_at(session.head()).is_none();
+        let extension_registration = LegacyExtensionReservation::reserve(
+            &self.registry.extensions,
+            &extension_registration_scope,
+        )?;
         self.registry.commit_session_model_bindings(
             &reservation,
             bindings,
@@ -1651,6 +2435,7 @@ impl SessionBuilder {
                 Ok(())
             },
         )?;
+        extension_registration.commit();
         drop(reservation);
         if let Some((provider, name, client)) = resolved {
             self.model = client;
@@ -1679,9 +2464,15 @@ impl SessionBuilder {
         };
         let (sender, input) = mpsc::channel(32);
         let (tool_progress, _) = broadcast::channel(32);
+        let (assistant_content, _) = broadcast::channel(64);
+        let (compaction_events, _) = broadcast::channel(32);
+        let (model_tool_calls, _) = broadcast::channel(64);
         let events = Arc::new(SessionEvents {
+            compaction: compaction_events.downgrade(),
             regular: broadcast::channel(64).0,
             tool_progress: tool_progress.downgrade(),
+            assistant_content: assistant_content.downgrade(),
+            model_tool_calls: model_tool_calls.downgrade(),
         });
         let weak_events = Arc::downgrade(&events);
         let tool_timeout = self.limits.tool_timeout;
@@ -1694,10 +2485,12 @@ impl SessionBuilder {
         let mut registry = self.registry;
         registry.isolate_mcp_runtime();
         let registry = Arc::new(registry);
-        let pending_start = Arc::new(Mutex::new(Some((crate::SessionStartReason::Startup, None))));
         let owner = Arc::new(SessionOwner {
             id: Uuid::new_v4(),
-            pending_start: pending_start.clone(),
+            pending_start: Mutex::new(Some(PendingStart::new(
+                crate::SessionStartReason::Startup,
+                None,
+            ))),
             closed: CancellationToken::new(),
             journal: Arc::downgrade(&session),
             input: Arc::downgrade(&input),
@@ -1716,28 +2509,36 @@ impl SessionBuilder {
             model_identity_resolved,
             system_prompt: self.system_prompt,
             registry,
-            extension_registration_scope: Arc::new(()),
+            extension_registration_scope,
+            exclusive_extensions: false,
+            retired_extensions: Vec::new(),
             limits: self.limits,
             session_id,
             session,
             input,
             events: Some(events),
             tool_progress: Some(tool_progress),
+            assistant_content: Some(assistant_content),
+            compaction_events: Some(compaction_events),
+            model_tool_calls: Some(model_tool_calls),
             control: SessionControl {
                 scope: None,
                 owner,
                 input: sender,
                 active: Arc::new(Mutex::new(None)),
+                reload_active: Arc::new(Mutex::new(None)),
                 shutdown: CancellationToken::new(),
                 auto_compaction,
                 retry,
                 input_hooks,
                 input_order: Arc::new(InputAdmission::default()),
+                reload_callbacks: Arc::new(tokio::sync::RwLock::new(())),
                 events: weak_events,
                 tool_timeout,
             },
             closed: false,
-            pending_start,
+            close_shutdown: None,
+            reload_shutdown: None,
             session_file: None,
             model_fallback,
             historical_model_resolver: self.historical_model_resolver,
@@ -1746,8 +2547,15 @@ impl SessionBuilder {
     }
 }
 
-/// A session owns its model, registry and journal for its entire lifetime.
-/// Use cloned controls while `prompt` is awaited, and call `close` for asynchronous cleanup.
+struct ReloadShutdown {
+    result: Result<()>,
+    retired: Vec<Arc<dyn Extension>>,
+}
+
+/// A session owns its model, registry and journal. The host can reload the registry while idle.
+/// Use cloned controls while `prompt` is awaited. Await `close` for Quit hooks
+/// and asynchronous cleanup of the current registry. Dropping the session lets
+/// an accepted reload or close finish its cleanup on the running executor.
 pub struct AgentSession {
     model: Arc<dyn Model>,
     model_name: String,
@@ -1756,6 +2564,8 @@ pub struct AgentSession {
     system_prompt: String,
     registry: Arc<Registry>,
     extension_registration_scope: Arc<()>,
+    exclusive_extensions: bool,
+    retired_extensions: Vec<Arc<dyn Extension>>,
     limits: Limits,
     session_id: Uuid,
     session: Arc<tokio::sync::Mutex<Session>>,
@@ -1763,8 +2573,12 @@ pub struct AgentSession {
     control: SessionControl,
     events: Option<Arc<SessionEvents>>,
     tool_progress: Option<broadcast::Sender<Arc<ToolProgressUpdate>>>,
+    assistant_content: Option<broadcast::Sender<Arc<AssistantContentEvent>>>,
+    compaction_events: Option<broadcast::Sender<Arc<CompactionEvent>>>,
+    model_tool_calls: Option<broadcast::Sender<Arc<ModelToolCallEvent>>>,
     closed: bool,
-    pending_start: PendingStart,
+    close_shutdown: Option<tokio::sync::oneshot::Receiver<Result<()>>>,
+    reload_shutdown: Option<tokio::sync::oneshot::Receiver<ReloadShutdown>>,
     session_file: Option<PathBuf>,
     model_fallback: Option<HistoricalModelFallback>,
     historical_model_resolver: Option<Arc<dyn HistoricalModelResolver>>,
@@ -1995,6 +2809,7 @@ impl AgentSession {
         self.control.clone()
     }
     /// A slow subscriber receives a broadcast lag error instead of blocking execution.
+    /// Once close begins teardown, new subscribers receive a closed channel.
     pub fn subscribe(&self) -> broadcast::Receiver<SessionEvent> {
         match &self.events {
             Some(events) => events.regular.subscribe(),
@@ -2017,6 +2832,45 @@ impl AgentSession {
             None => broadcast::channel(1).1,
         }
     }
+    /// Subscribe to provider text and reasoning item events produced by SDK runs.
+    ///
+    /// The stream is transient and retains up to 64 updates. It closes with the
+    /// session. Legacy unindexed deltas still arrive on [`Self::subscribe`].
+    /// A cancelled or failed attempt can leave an item without an end event.
+    /// Use the request ID to distinguish attempts and committed records for the
+    /// authoritative assistant response.
+    pub fn subscribe_assistant_content(&self) -> broadcast::Receiver<Arc<AssistantContentEvent>> {
+        match &self.assistant_content {
+            Some(content) => content.subscribe(),
+            None => broadcast::channel(1).1,
+        }
+    }
+
+    /// Subscribe before starting manual compaction or a run that can compact.
+    /// The stream retains up to 32 events and closes with this session.
+    pub fn subscribe_compaction(&self) -> broadcast::Receiver<Arc<CompactionEvent>> {
+        match &self.compaction_events {
+            Some(events) => events.subscribe(),
+            None => broadcast::channel(1).1,
+        }
+    }
+
+    /// Observe model tool-call generation as it happens.
+    ///
+    /// Subscribe before the prompt to receive updates from the beginning. A
+    /// subscription during a prompt receives future updates, including later
+    /// deltas and ends for blocks that already opened, without replay.
+    ///
+    /// The stream retains 64 events and closes with the session. A retry has
+    /// a new request ID. Interrupted blocks can be left open. An end event
+    /// carries the final block arguments and does not authorize tool execution.
+    pub fn subscribe_model_tool_calls(&self) -> broadcast::Receiver<Arc<ModelToolCallEvent>> {
+        match &self.model_tool_calls {
+            Some(events) => events.subscribe(),
+            None => broadcast::channel(1).1,
+        }
+    }
+
     /// The stable, Pi-visible session ID. Imported journals can retain an
     /// external ID that differs from their native storage UUID.
     pub fn session_id(&self) -> Result<String> {
@@ -2178,6 +3032,35 @@ impl AgentSession {
         self.registry.markdown_transformers()
     }
 
+    /// Run the presentation host's registered autocomplete chain for this session.
+    /// The host supplies its fallback and discards results for stale drafts.
+    pub async fn autocomplete_chain(
+        &self,
+        providers: &[crate::AutocompleteCallback],
+        call: &crate::AutocompleteCall,
+        fallback: Option<crate::AutocompleteReply>,
+    ) -> Option<crate::AutocompleteReply> {
+        self.registry
+            .autocomplete_chain(providers, call, fallback)
+            .await
+    }
+
+    /// Drive delegated completions with a fallback that accepts rewritten inputs.
+    pub async fn autocomplete_chain_with<F, Fut>(
+        &self,
+        providers: &[crate::AutocompleteCallback],
+        call: &crate::AutocompleteCall,
+        fallback: F,
+    ) -> Option<crate::AutocompleteReply>
+    where
+        F: Fn(crate::AutocompleteCall) -> Fut + Send + Sync,
+        Fut: std::future::Future<Output = Option<crate::AutocompleteReply>> + Send,
+    {
+        self.registry
+            .autocomplete_chain_with(providers, call, fallback)
+            .await
+    }
+
     /// Inspect configured extension commands, including collision-resolved
     /// invocation names and extension provenance. Prompt templates, skills and
     /// built-in host commands remain the host's responsibility. Per-request
@@ -2235,7 +3118,7 @@ impl AgentSession {
             .map_err(|_| Error::Session("session input is in use".into()))?;
         Ok(input.len() + self.journal()?.queued_inputs().len())
     }
-    /// Clear pending input while this owned session is idle, retaining each removal in the journal.
+    /// Clear pending input while idle and emit a queue snapshot after recording any removals.
     pub fn clear_queued_inputs(&mut self) -> Result<Vec<QueuedMessage>> {
         self.ensure_open()?;
         let events = self.events.as_ref().expect("open session").clone();
@@ -2243,36 +3126,13 @@ impl AgentSession {
             .input
             .try_lock()
             .map_err(|_| Error::Session("session input is in use".into()))?;
-        crate::agent::queue_inputs(
-            &mut *self
-                .session
-                .try_lock()
-                .map_err(|_| Error::Session("session journal is in use".into()))?,
-            &mut *input,
-            &mut |event| emit(&events, &event),
-        )?;
-        let count = self
+        let mut journal = self
             .session
             .try_lock()
-            .map_err(|_| Error::Session("session journal is in use".into()))?
-            .records()
-            .len();
-        let pending = self
-            .session
-            .try_lock()
-            .map_err(|_| Error::Session("session journal is in use".into()))?
-            .clear_queued_inputs()?;
-        if self
-            .session
-            .try_lock()
-            .map_err(|_| Error::Session("session journal is in use".into()))?
-            .records()
-            .len()
-            > count
-        {
-            self.emit_last()?;
-        }
-        Ok(pending)
+            .map_err(|_| Error::Session("session journal is in use".into()))?;
+        let mut observe = |event: Notification<'_>| emit(&events, &event);
+        crate::agent::queue_inputs(&mut journal, &mut input, &mut observe)?;
+        crate::agent::clear_queued_inputs(&mut journal, &mut observe)
     }
     pub fn set_queue_mode(&mut self, kind: InputKind, mode: crate::QueueMode) -> Result<()> {
         self.ensure_open()?;
@@ -2892,6 +3752,266 @@ impl AgentSession {
         self.refresh_run_config();
         Ok(())
     }
+    /// Install a fully prepared extension registry and optional base prompt.
+    ///
+    /// This operation accepts an idle, settled session with no live forks sharing
+    /// its extension connections. The caller retains the candidate on rejection.
+    /// Acceptance gives this session's fork family exclusive lifecycle ownership
+    /// of its current and replacement instances. Instances that have been
+    /// installed in another SDK session cannot participate in an owned reload.
+    /// Preparation and permission decisions belong to the host. An absent prompt
+    /// keeps the current prompt and its section boundaries. An absent candidate
+    /// tool selection keeps the current explicit selection for tools still registered.
+    ///
+    /// Started sessions finish notifying the old registry of shutdown before
+    /// starting the replacement. Once accepted, old shutdown runs to completion
+    /// within its hook timeout even if the caller aborts or drops this future.
+    /// The replacement remains installed. The next startup attempt resumes at
+    /// the first unfinished hook.
+    pub async fn reload(&mut self, update: &crate::RegistryUpdate) -> Result<()> {
+        self.ensure_open()?;
+        if Arc::strong_count(&self.extension_registration_scope) != 1 {
+            return Err(Error::Config(
+                "close sessions sharing these extension connections before reloading".into(),
+            ));
+        }
+        let order = self.control.input_order.try_acquire()?;
+        let callbacks = self
+            .control
+            .reload_callbacks
+            .clone()
+            .try_write_owned()
+            .map_err(|_| Error::Session("session extension callback is in use".into()))?;
+        let mut journal = self
+            .session
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| Error::Session("session journal is in use".into()))?;
+        self.finish_reload_shutdown().await?;
+        if self.control.shutdown.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        journal.ensure_reloadable()?;
+        let started = {
+            let startup = self
+                .control
+                .owner
+                .pending_start
+                .lock()
+                .expect("session startup");
+            if startup.as_ref().is_some_and(|startup| {
+                startup.begun || matches!(startup.reason, crate::SessionStartReason::Reload)
+            }) {
+                return Err(Error::Session(
+                    "finish the pending session start before reloading again".into(),
+                ));
+            }
+            startup.is_none()
+        };
+
+        let mut registry = update.registry.clone();
+        registry.prepare_session_reload(&self.registry);
+        if update.system_prompt.is_none() {
+            registry.host_system_prompt = self.registry.host_system_prompt.clone();
+        }
+        claim_exclusive_extensions(
+            &self.registry.extensions,
+            &registry.extensions,
+            &self.extension_registration_scope,
+        )?;
+        self.exclusive_extensions = true;
+        let reload = ActiveRun::register(
+            &self.control.reload_active,
+            self.control.shutdown.child_token(),
+        );
+        let mut retired = std::mem::take(&mut self.retired_extensions);
+        let first_removed = retired.len();
+        retired.extend(
+            self.registry
+                .extensions
+                .iter()
+                .filter(|extension| !registry.contains_extension_instance(extension))
+                .cloned(),
+        );
+        retire_extension_claims(&retired[first_removed..]);
+        let registry = Arc::new(registry);
+        let old_registry = std::mem::replace(&mut self.registry, registry.clone());
+        if let Some(prompt) = &update.system_prompt {
+            self.system_prompt = prompt.clone();
+        }
+        self.refresh_run_config();
+        if started {
+            *self
+                .control
+                .owner
+                .pending_start
+                .lock()
+                .expect("session startup") = Some(PendingStart::new(
+                crate::SessionStartReason::Reload,
+                self.session_file.clone(),
+            ));
+        }
+
+        // Once accepted, finish old shutdown even if the caller stops waiting.
+        // Keep admission and the journal until old hooks and resource cleanup
+        // finish. Scoped child controls continue to use the old input hooks.
+        let (send, receive) = tokio::sync::oneshot::channel();
+        self.reload_shutdown = Some(receive);
+        let control = self.control.clone();
+        let events = self.events.as_ref().expect("open session").clone();
+        let target_session_file = self.session_file.clone();
+        let shutdown = async move {
+            let result = if started {
+                control
+                    .notify_scoped_lifecycle(
+                        &old_registry,
+                        &mut journal,
+                        crate::LifecycleEvent::SessionShutdown {
+                            reason: crate::SessionShutdownReason::Reload,
+                            target_session_file,
+                        },
+                        ScopedLifecycle::ReloadShutdown,
+                        &mut |event| {
+                            control.observe(&event);
+                            emit(&events, &event);
+                        },
+                    )
+                    .await
+            } else {
+                Ok(())
+            };
+            {
+                let mut hooks = control.input_hooks.lock().expect("SDK input hooks");
+                if !control.owner.closed.is_cancelled() {
+                    *hooks = InputHooks::new(&registry, &journal);
+                }
+            }
+            drop(old_registry);
+            drop(registry);
+            Self::dispose_retired_extensions(&mut retired, control.tool_timeout, Some(&events))
+                .await;
+            drop(journal);
+            drop(callbacks);
+            drop(order);
+            let _ = send.send(ReloadShutdown { result, retired });
+        };
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        tokio::spawn(shutdown);
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        wasm_bindgen_futures::spawn_local(shutdown);
+
+        self.finish_reload_shutdown().await?;
+        if reload.token.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if started {
+            // A cloned control may deliver the same pending startup first.
+            let (order, mut journal) = tokio::select! {
+                biased;
+                _ = reload.token.cancelled() => return Err(Error::Cancelled),
+                result = async {
+                    let order = self.control.input_order.acquire().await?;
+                    Ok::<_, Error>((order, self.session.lock().await))
+                } => result?,
+            };
+            self.control
+                .start_pending(&mut journal, &reload.token, &mut |event| {
+                    self.control.observe(&event);
+                    emit(self.events.as_ref().expect("open session"), &event);
+                })
+                .await?;
+            drop(journal);
+            drop(order);
+            self.drain_idle_triggers().await?;
+        }
+        if reload.token.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        Ok(())
+    }
+
+    async fn finish_reload_shutdown(&mut self) -> Result<()> {
+        let Some(shutdown) = &mut self.reload_shutdown else {
+            return Ok(());
+        };
+        let result = shutdown.await;
+        self.reload_shutdown = None;
+        let shutdown =
+            result.map_err(|_| Error::Session("extension reload shutdown task failed".into()))?;
+        self.retired_extensions = shutdown.retired;
+        shutdown.result
+    }
+
+    // Shut down eligible connections in reverse registration order. A host
+    // snapshot can keep one connection alive while others are ready to close.
+    async fn dispose_retired_extensions(
+        retired: &mut Vec<Arc<dyn Extension>>,
+        timeout: std::time::Duration,
+        events: Option<&SessionEvents>,
+    ) {
+        for index in (0..retired.len()).rev() {
+            let extension = &retired[index];
+            if Arc::strong_count(extension) != 1 {
+                continue;
+            }
+            let failure =
+                Self::shutdown_extension(extension, timeout, &ExtensionShutdown::Exclusive)
+                    .await
+                    .err();
+            if let Some(message) = failure
+                && let Some(events) = events
+            {
+                emit(
+                    events,
+                    &Notification::ExtensionLifecycleError {
+                        extension: extension.id(),
+                        event: "shutdown",
+                        message: &message,
+                    },
+                );
+            }
+            retired.remove(index);
+        }
+    }
+
+    async fn shutdown_extension(
+        extension: &Arc<dyn Extension>,
+        timeout: std::time::Duration,
+        ownership: &ExtensionShutdown,
+    ) -> crate::ExtensionResult<()> {
+        let mut waiting_for_legacy = match ownership {
+            ExtensionShutdown::Exclusive => None,
+            ExtensionShutdown::Legacy(owner) => Some(owner),
+        };
+        let shutdown = async {
+            let _reservation = if let Some(owner) = waiting_for_legacy {
+                let reservation = LegacyShutdownReservation::acquire(extension, owner, false).await;
+                waiting_for_legacy = None;
+                let Some(reservation) = reservation else {
+                    return Ok(());
+                };
+                Some(reservation)
+            } else {
+                None
+            };
+            extension.shutdown().await
+        };
+        match platform_time::timeout(timeout, shutdown).await {
+            Ok(result) => result,
+            Err(_) => {
+                if let Some(owner) = waiting_for_legacy
+                    && let Some(cleanup) = defer_legacy_shutdown(extension, owner, timeout)
+                {
+                    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+                    tokio::spawn(cleanup);
+                    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+                    wasm_bindgen_futures::spawn_local(cleanup);
+                }
+                Err("extension shutdown timed out".into())
+            }
+        }
+    }
+
     /// Register before forking. Forks share the existing registry and its connections.
     pub fn register_extension(&mut self, extension: Arc<dyn Extension>) -> Result<()> {
         self.ensure_open()?;
@@ -2902,10 +4022,23 @@ impl AgentSession {
                 "register extensions before sharing this session with a fork".into(),
             ));
         }
-        let result = Arc::make_mut(&mut self.registry).register(extension);
+        let journal = self
+            .session
+            .try_lock()
+            .map_err(|_| Error::Session("session journal is in use".into()))?;
+        let mut registry = self.registry.as_ref().clone();
+        registry.register_session_extension(extension.clone())?;
+        let instances = std::slice::from_ref(&extension);
+        if self.exclusive_extensions {
+            claim_exclusive_extensions(&[], instances, &self.extension_registration_scope)?;
+        } else {
+            LegacyExtensionReservation::reserve(instances, &self.extension_registration_scope)?
+                .commit();
+        }
+        self.registry = Arc::new(registry);
         self.refresh_run_config();
-        result?;
-        self.refresh_input_hooks()?;
+        *self.control.input_hooks.lock().expect("SDK input hooks") =
+            InputHooks::new(&self.registry, &journal);
         Ok(())
     }
     /// Server declarations owned by the loaded extensions.
@@ -3452,6 +4585,7 @@ impl AgentSession {
         bool,
     )> {
         self.ensure_open()?;
+        self.finish_reload_shutdown().await?;
         let order = self.control.input_order.acquire().await?;
         let session = self.session.clone();
         let mut journal = session.lock().await;
@@ -3512,12 +4646,9 @@ impl AgentSession {
                 )));
             }
         }
-        let startup = if defer_startup || resume_preflight {
-            None
+        let startup_result = if defer_startup || resume_preflight {
+            Ok(())
         } else {
-            self.pending_start.lock().expect("session startup").take()
-        };
-        let startup_result = if let Some((reason, previous_session_file)) = startup {
             let active = self.begin_run();
             let events = self.events.as_ref().expect("open session").clone();
             let mut observe = |event: Notification<'_>| {
@@ -3525,16 +4656,8 @@ impl AgentSession {
                 emit(&events, &event);
             };
             self.control
-                .notify_scoped_start(
-                    &mut journal,
-                    reason,
-                    previous_session_file,
-                    &active.token,
-                    &mut observe,
-                )
+                .start_pending(&mut journal, &active.token, &mut observe)
                 .await
-        } else {
-            Ok(())
         };
         drop(journal);
         drop(order);
@@ -3583,15 +4706,16 @@ impl AgentSession {
             system_prompt: &self.system_prompt,
             limits: self.limits.clone(),
         };
-        let result = agent
-            .run_correlated(
+        let result = events
+            .with_run_events(agent.run_correlated_with_tool_calls(
                 &mut journal,
                 trigger_id,
                 None,
                 &mut input_queue,
                 &active.token,
-                &mut observe,
-            )
+                &mut |event| emit_run_event(&events, &self.control, &event),
+                &events.model_tool_calls,
+            ))
             .await;
         let final_inputs = active.finish_inputs(&mut journal, &mut input_queue, &mut observe);
         let answer = result?;
@@ -3970,6 +5094,7 @@ impl AgentSession {
         fork_registry.isolate_mcp_runtime();
         fork.registry = Arc::new(fork_registry);
         fork.extension_registration_scope = self.extension_registration_scope.clone();
+        fork.exclusive_extensions = self.exclusive_extensions;
         match resolution {
             BranchResolution::Cycled {
                 selection, client, ..
@@ -4047,8 +5172,15 @@ impl AgentSession {
         fork.historical_model_resolver = self.historical_model_resolver.clone();
         fork.cycled_model_resolver = self.cycled_model_resolver.clone();
         fork.refresh_run_config();
-        *fork.pending_start.lock().expect("session startup") =
-            Some((crate::SessionStartReason::Fork, self.session_file.clone()));
+        *fork
+            .control
+            .owner
+            .pending_start
+            .lock()
+            .expect("session startup") = Some(PendingStart::new(
+            crate::SessionStartReason::Fork,
+            self.session_file.clone(),
+        ));
         fork.refresh_input_hooks()?;
         Ok(fork)
     }
@@ -4257,19 +5389,7 @@ impl AgentSession {
         let active = self.begin_run();
         let events = self.events.as_ref().expect("open session").clone();
         let observe_event = std::sync::Mutex::new(|event: crate::AgentEvent<'_>| {
-            match &event {
-                crate::AgentEvent::Notification(notification) => {
-                    self.control.observe(notification);
-                    emit(&events, notification);
-                }
-                crate::AgentEvent::TextDelta { delta, .. } => {
-                    emit(&events, &Notification::Text(delta))
-                }
-                crate::AgentEvent::ReasoningDelta { delta, .. } => {
-                    emit(&events, &Notification::Reasoning(delta))
-                }
-                _ => {}
-            }
+            emit_run_event(&events, &self.control, &event);
             observer(event);
         });
         let mut observe = |event: Notification<'_>| {
@@ -4299,7 +5419,7 @@ impl AgentSession {
             system_prompt: &config.system_prompt,
             limits: config.limits.clone(),
         };
-        let mut result = async {
+        let run = async {
             if prepare && self.registry.has_input_hooks() {
                 let event = crate::InputEvent {
                     text: input.take().unwrap_or_default(),
@@ -4319,7 +5439,7 @@ impl AgentSession {
                 let pending_trigger = journal.pending_custom_trigger();
                 if let Some(trigger_id) = pending_trigger {
                     agent
-                        .run_correlated_with_events(
+                        .run_correlated_with_tool_calls(
                             &mut journal,
                             trigger_id,
                             None,
@@ -4328,6 +5448,7 @@ impl AgentSession {
                             &mut |event: crate::AgentEvent<'_>| {
                                 (observe_event.lock().expect("agent event observer"))(event)
                             },
+                            &events.model_tool_calls,
                         )
                         .await?;
                 }
@@ -4356,7 +5477,7 @@ impl AgentSession {
                 ));
             }
             agent
-                .run_correlated_with_events(
+                .run_correlated_with_tool_calls(
                     &mut journal,
                     run_id,
                     input,
@@ -4365,10 +5486,11 @@ impl AgentSession {
                     &mut |event: crate::AgentEvent<'_>| {
                         (observe_event.lock().expect("agent event observer"))(event)
                     },
+                    &events.model_tool_calls,
                 )
                 .await
-        }
-        .await;
+        };
+        let mut result = events.with_run_events(run).await;
         let final_inputs = active.finish_inputs(&mut journal, &mut input_queue, &mut observe);
         if result.is_ok()
             && let Err(error) = final_inputs
@@ -4489,17 +5611,25 @@ impl AgentSession {
             self.control.observe(&event);
             emit(&events, &event);
         };
-        let result = agent
-            .compact_with_host_and_inputs(
-                &mut journal,
-                compaction,
-                &active.token,
-                &mut observer,
-                &mut input_queue,
-            )
+        let first_record = journal.records().len();
+        let result = events
+            .with_compaction_events(async {
+                let progress = ManualCompaction::start();
+                let result = agent
+                    .compact_with_host_and_inputs(
+                        &mut journal,
+                        compaction,
+                        &active.token,
+                        &mut observer,
+                        &mut input_queue,
+                    )
+                    .await;
+                let final_inputs =
+                    active.finish_inputs(&mut journal, &mut input_queue, &mut observer);
+                progress.finish(&journal, first_record, &active.token, &result);
+                result.and(final_inputs)
+            })
             .await;
-        let final_inputs = active.finish_inputs(&mut journal, &mut input_queue, &mut observer);
-        let result = result.and(final_inputs);
         drop(input_queue);
         drop(journal);
         let triggered = self.drain_idle_triggers().await.map(|_| ());
@@ -4543,79 +5673,162 @@ impl AgentSession {
             self.control.observe(&event);
             emit(&events, &event);
         };
-        let result = match keep_turns {
-            Some(keep_turns) => {
-                agent
-                    .summarize_with_instructions(
-                        &mut journal,
-                        keep_turns,
-                        &active.token,
-                        &mut observer,
-                        Some(&mut input_queue),
-                        instructions,
-                    )
-                    .await
-            }
-            None => {
-                agent
-                    .summarize_configured(
-                        &mut journal,
-                        &active.token,
-                        &mut observer,
-                        Some(&mut input_queue),
-                        instructions,
-                    )
-                    .await
-            }
-        };
-        let final_inputs = active.finish_inputs(&mut journal, &mut input_queue, &mut observer);
-        let result = result.and(final_inputs);
+        let first_record = journal.records().len();
+        let result = events
+            .with_compaction_events(async {
+                let progress = ManualCompaction::start();
+                let result = match keep_turns {
+                    Some(keep_turns) => {
+                        agent
+                            .summarize_with_instructions(
+                                &mut journal,
+                                keep_turns,
+                                &active.token,
+                                &mut observer,
+                                Some(&mut input_queue),
+                                instructions,
+                            )
+                            .await
+                    }
+                    None => {
+                        agent
+                            .summarize_configured(
+                                &mut journal,
+                                &active.token,
+                                &mut observer,
+                                Some(&mut input_queue),
+                                instructions,
+                            )
+                            .await
+                    }
+                };
+                let final_inputs =
+                    active.finish_inputs(&mut journal, &mut input_queue, &mut observer);
+                if result.is_ok() {
+                    progress.finish(&journal, first_record, &active.token, &result);
+                }
+                result.and(final_inputs)
+            })
+            .await;
         drop(input_queue);
         drop(journal);
         let triggered = self.drain_idle_triggers().await.map(|_| ());
         result.and(triggered)
     }
+    /// Wait for accepted reload shutdown and send Quit to this session's
+    /// started extensions before releasing SDK-owned connections. Once close
+    /// begins teardown, dropping the waiter leaves that work running. Calling
+    /// close again waits for the same teardown.
     pub async fn close(&mut self) -> Result<()> {
-        if self.closed {
+        if !self.closed {
+            let reload_result = self.finish_reload_shutdown().await;
+            self.closed = true;
+            drop(self.tool_progress.take());
+            drop(self.assistant_content.take());
+            let compaction_events = self.compaction_events.take();
+            drop(self.model_tool_calls.take());
+            self.control.owner.closed.cancel();
+            self.control.request_shutdown();
+
+            let registry = std::mem::take(&mut self.registry);
+            let registration_scope = std::mem::take(&mut self.extension_registration_scope);
+            let exclusive_extensions = self.exclusive_extensions;
+            let mut retired = std::mem::take(&mut self.retired_extensions);
+            let control = self.control.clone();
+            let session = self.session.clone();
+            let input = self.input.clone();
+            let events = self.events.take();
+            let timeout = self.limits.tool_timeout;
+            let session_id = self.session_id;
+            let (send, receive) = tokio::sync::oneshot::channel();
+            self.close_shutdown = Some(receive);
+
+            let shutdown = async move {
+                {
+                    let mut input = input.lock().await;
+                    input.close();
+                    while input.try_recv().is_ok() {}
+                }
+                // Active cloned controls hold the input receiver until their
+                // compaction scope has delivered its terminal events.
+                drop(compaction_events);
+                let notification_result = {
+                    // A rename can outlive its journal acknowledgement. Drain
+                    // that callback lane before Quit or connection shutdown.
+                    let _callbacks = control.reload_callbacks.write().await;
+                    *control.input_hooks.lock().expect("SDK input hooks") = InputHooks::default();
+                    // Let cancelled cloned controls leave the final startup cursor.
+                    let mut journal = session.lock().await;
+                    let completed = control
+                        .owner
+                        .pending_start
+                        .lock()
+                        .expect("session startup")
+                        .as_ref()
+                        .map(|startup| startup.completed_hooks.load(Ordering::Relaxed));
+                    let result = if completed != Some(0) && registry.has_session_lifecycle_hooks() {
+                        crate::lifecycle::notify_idle_session_entries(
+                            &registry,
+                            &mut journal,
+                            crate::LifecycleEvent::SessionShutdown {
+                                reason: crate::SessionShutdownReason::Quit,
+                                target_session_file: None,
+                            },
+                            timeout,
+                            &mut |notification| {
+                                if let Some(events) = &events {
+                                    emit(events, &notification);
+                                }
+                            },
+                            completed,
+                            None,
+                        )
+                        .await
+                    } else {
+                        Ok(())
+                    };
+                    // A new owner can reopen the same UUID as soon as the
+                    // journal writer is released, and install new bindings.
+                    registry.remove_session_branch_models(session_id);
+                    journal.close_store();
+                    result
+                };
+                let mut failure = None;
+                if let Some(shutdown) =
+                    ExtensionShutdown::release(&registry, registration_scope, exclusive_extensions)
+                {
+                    for extension in registry.extensions.iter().rev() {
+                        let result = Self::shutdown_extension(extension, timeout, &shutdown).await;
+                        if let Err(error) = crate::extension::hook(extension.as_ref(), result) {
+                            failure.get_or_insert(error);
+                        }
+                    }
+                }
+                Self::dispose_retired_extensions(&mut retired, timeout, events.as_deref()).await;
+                drop(registry);
+                drop(retired);
+                drop(session);
+                if let Some(events) = events {
+                    let _ = events.regular.send(SessionEvent::Closed);
+                }
+                let _ = send.send(
+                    reload_result
+                        .and(notification_result)
+                        .and(failure.map_or(Ok(()), Err)),
+                );
+            };
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            tokio::spawn(shutdown);
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            wasm_bindgen_futures::spawn_local(shutdown);
+        }
+
+        let Some(shutdown) = &mut self.close_shutdown else {
             return Ok(());
-        }
-        self.closed = true;
-        drop(self.tool_progress.take());
-        self.control.owner.closed.cancel();
-        self.control.abort();
-        {
-            let mut input = self.input.lock().await;
-            input.close();
-            while input.try_recv().is_ok() {}
-        }
-        *self.control.input_hooks.lock().expect("SDK input hooks") = InputHooks::default();
-        let started = self
-            .pending_start
-            .lock()
-            .expect("session startup")
-            .is_none();
-        let notification_result = if started {
-            self.notify_session_event(crate::LifecycleEvent::SessionShutdown {
-                reason: crate::SessionShutdownReason::Quit,
-                target_session_file: None,
-            })
-            .await
-        } else {
-            Ok(())
         };
-        let registry = std::mem::replace(&mut self.registry, Arc::new(Registry::default()));
-        let registration_scope =
-            std::mem::replace(&mut self.extension_registration_scope, Arc::new(()));
-        let last_session = Arc::into_inner(registration_scope).is_some();
-        let result = if last_session && Arc::strong_count(&registry) == 1 {
-            registry.shutdown().await
-        } else {
-            Ok(())
-        };
-        if let Some(events) = self.events.take() {
-            let _ = events.regular.send(SessionEvent::Closed);
-        }
-        notification_result.and(result)
+        let result = shutdown.await;
+        self.close_shutdown = None;
+        result.map_err(|_| Error::Session("session shutdown task did not complete".into()))?
     }
     fn refresh_run_config(&self) {
         *self.control.owner.config.lock().expect("run config") = RunConfig {
@@ -4647,12 +5860,16 @@ impl AgentSession {
         }
     }
     fn begin_run(&self) -> ActiveRun {
-        let token = self.control.shutdown.child_token();
-        *self.control.active.lock().expect("session control") = Some(token.clone());
-        ActiveRun {
-            token,
-            state: self.control.active.clone(),
-        }
+        // A run triggered by reload inherits cancellation from the handoff.
+        let token = self
+            .control
+            .reload_active
+            .lock()
+            .expect("session control")
+            .as_ref()
+            .unwrap_or(&self.control.shutdown)
+            .child_token();
+        ActiveRun::register(&self.control.active, token)
     }
 }
 impl Drop for AgentSession {
@@ -4706,7 +5923,6 @@ async fn pump_idle_callback<T, F>(
         tokio::sync::oneshot::Sender<std::result::Result<(), String>>,
     )>,
     children: &mut mpsc::UnboundedReceiver<IdleChildRequest>,
-    closed: &CancellationToken,
     scope: &IdleInputScope,
     future: F,
 ) -> Result<T>
@@ -4729,7 +5945,7 @@ where
     loop {
         tokio::select! {
             biased;
-            _ = closed.cancelled() => return Err(entry_error.take().unwrap_or_else(|| Error::Config("session is closed".into()))),
+            _ = scope.owner.closed.cancelled(), if scope.detached_hooks.is_none() => return Err(entry_error.take().unwrap_or_else(|| Error::Config("session is closed".into()))),
             _ = scope.cancellation.cancelled() => return Err(entry_error.take().unwrap_or(Error::Cancelled)),
             result = &mut future => return match entry_error { Some(error) => Err(error), None => result },
             work = async {
@@ -4747,13 +5963,16 @@ where
                 };
                 match result {
                     Ok(()) => { let _ = reply.send(Ok(())); }
-                    Err(error) => { let _ = reply.send(Err(error.to_string())); return Err(error); }
+                    Err(error) => {
+                        let _ = reply.send(Err(error.to_string()));
+                        entry_error.get_or_insert(error);
+                    }
                 }
             }
             Work::Child(child) => {
                 if child.reply.is_closed() { continue; }
                 let guard = child.gate.lock().expect("idle scope gate");
-                if child.lifetime.is_cancelled() || scope.cancellation.is_cancelled() || closed.is_cancelled() {
+                if child.lifetime.is_cancelled() || scope.cancellation.is_cancelled() || scope.is_closed() {
                     let _ = child.reply.send(Err(Error::Cancelled));
                     continue;
                 }
@@ -4784,7 +6003,7 @@ where
                         if reply.is_closed() { let _ = child.reply.send(Ok(())); continue; }
                         tokio::select! {
                             biased;
-                            _ = closed.cancelled() => return Err(entry_error.take().unwrap_or_else(|| Error::Config("session is closed".into()))),
+                            _ = scope.owner.closed.cancelled(), if scope.detached_hooks.is_none() => return Err(entry_error.take().unwrap_or_else(|| Error::Config("session is closed".into()))),
                             _ = scope.cancellation.cancelled() => return Err(entry_error.take().unwrap_or(Error::Cancelled)),
                             result = &mut future => return match entry_error { Some(error) => Err(error), None => result },
                             _ = child.lifetime.cancelled() => { let _ = child.reply.send(Err(Error::Cancelled)); },
@@ -4824,6 +6043,7 @@ async fn prepare_idle_input_with_host(
         let (children, mut child_requests) = mpsc::unbounded_channel();
         let scope = IdleInputScope {
             owner: control.owner.clone(),
+            detached_hooks: None,
             children,
             host: host.clone(),
             states: states.clone(),
@@ -4841,7 +6061,6 @@ async fn prepare_idle_input_with_host(
             observer,
             &mut incoming,
             &mut child_requests,
-            &control.owner.closed,
             &scope,
             future,
         )
@@ -4875,6 +6094,14 @@ struct ActiveRun {
     state: Arc<Mutex<Option<CancellationToken>>>,
 }
 impl ActiveRun {
+    fn register(state: &Arc<Mutex<Option<CancellationToken>>>, token: CancellationToken) -> Self {
+        *state.lock().expect("session control") = Some(token.clone());
+        Self {
+            token,
+            state: state.clone(),
+        }
+    }
+
     fn finish_inputs(
         &self,
         session: &mut Session,
@@ -4899,6 +6126,90 @@ impl Drop for ActiveRun {
         *self.state.lock().expect("session control") = None;
     }
 }
+fn send_assistant_content(
+    sender: &broadcast::Sender<Arc<AssistantContentEvent>>,
+    request_id: Uuid,
+    event: &crate::AgentEvent<'_>,
+) {
+    use crate::AgentEvent;
+
+    let (index, update) = match *event {
+        AgentEvent::TextStart { index } => (index, AssistantContentUpdate::TextStart),
+        AgentEvent::TextDelta { index, delta } => (
+            index,
+            AssistantContentUpdate::TextDelta {
+                delta: delta.into(),
+            },
+        ),
+        AgentEvent::TextEnd { index, content } => (
+            index,
+            AssistantContentUpdate::TextEnd {
+                content: content.into(),
+            },
+        ),
+        AgentEvent::ReasoningStart { index } => (
+            index,
+            AssistantContentUpdate::ReasoningStart {
+                redacted: crate::redacted_reasoning_start(),
+            },
+        ),
+        AgentEvent::ReasoningDelta { index, delta } => (
+            index,
+            AssistantContentUpdate::ReasoningDelta {
+                delta: delta.into(),
+            },
+        ),
+        AgentEvent::ReasoningEnd { index, content } => (
+            index,
+            AssistantContentUpdate::ReasoningEnd {
+                content: content.into(),
+            },
+        ),
+        _ => return,
+    };
+    let _ = sender.send(Arc::new(AssistantContentEvent {
+        request_id,
+        index,
+        update,
+    }));
+}
+
+pub(crate) type ModelToolCallSink = broadcast::WeakSender<Arc<ModelToolCallEvent>>;
+
+pub(crate) fn emit_model_tool_call(
+    sink: &ModelToolCallSink,
+    request_id: Uuid,
+    index: u64,
+    content_index: u64,
+    update: impl FnOnce() -> ModelToolCallUpdate,
+) {
+    if let Some(sender) = sink.upgrade().filter(|sender| sender.receiver_count() != 0) {
+        let _ = sender.send(Arc::new(ModelToolCallEvent {
+            request_id,
+            index,
+            content_index,
+            update: update(),
+        }));
+    }
+}
+
+fn emit_run_event(events: &SessionEvents, control: &SessionControl, event: &crate::AgentEvent<'_>) {
+    if let Some((sender, request_id)) = events.assistant_content_target() {
+        send_assistant_content(&sender, request_id, event);
+    }
+    match event {
+        crate::AgentEvent::Notification(notification) => {
+            control.observe(notification);
+            emit(events, notification);
+        }
+        crate::AgentEvent::TextDelta { delta, .. } => emit(events, &Notification::Text(delta)),
+        crate::AgentEvent::ReasoningDelta { delta, .. } => {
+            emit(events, &Notification::Reasoning(delta))
+        }
+        _ => {}
+    }
+}
+
 fn emit(events: &SessionEvents, notification: &Notification<'_>) {
     if let Notification::ToolProgress(crate::LifecycleEvent::ToolExecutionUpdate {
         tool_call_id,
@@ -5004,6 +6315,9 @@ fn emit(events: &SessionEvents, notification: &Notification<'_>) {
 }
 
 #[cfg(test)]
+mod reload_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{ModelEvent, ModelStream, ToolHost};
@@ -5095,6 +6409,7 @@ mod tests {
         let lifetime = CancellationToken::new();
         let scope = IdleInputScope {
             owner: session.controls().owner.clone(),
+            detached_hooks: None,
             children,
             host: inner.clone(),
             states: Default::default(),
@@ -13016,7 +14331,7 @@ mod tests {
     #[tokio::test]
     async fn sdk_resume_reopens_and_settles_saved_overflow_summaries() {
         use crate::journal::{Event, RecordedReply, RunState};
-        for silent in [false, true] {
+        for (silent, retried) in [(false, false), (true, false), (false, true), (true, true)] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("resume.jsonl");
             let run_id = Uuid::new_v4();
@@ -13111,6 +14426,39 @@ mod tests {
                     entry: serde_json::json!({"requestId":turn_id}),
                 })
                 .unwrap();
+            if retried {
+                let first_attempt = Uuid::new_v4();
+                journal
+                    .append(Event::SourceEntry {
+                        format: "pi-rs:overflow-retention-v1".into(),
+                        entry: serde_json::json!({"boundary":boundary,"keepTurns":1,"splitTurn":false}),
+                    })
+                    .unwrap();
+                journal
+                    .append(Event::ModelRequested {
+                        model: "fixture".into(),
+                        messages: 1,
+                        tools: 0,
+                        max_output_tokens: 16,
+                        request_id: Some(first_attempt),
+                        context_head: None,
+                        context_sha256: None,
+                        context_transformed: None,
+                        context_configuration_sha256: None,
+                        tool_decision: None,
+                    })
+                    .unwrap();
+                journal
+                    .append(Event::ModelFinished {
+                        request_id: first_attempt,
+                        metadata: Default::default(),
+                        usage: crate::UsageReport::Unconfirmed,
+                        failure: Some(crate::ModelFailure::Retryable),
+                        partial: String::new(),
+                        reply: None,
+                    })
+                    .unwrap();
+            }
             journal
                 .append(Event::SourceEntry {
                     format: "pi-rs:overflow-retention-v1".into(),
@@ -13169,7 +14517,7 @@ mod tests {
             let limits = Limits {
                 context_window: Some(1000),
                 output_tokens_per_request: 16,
-                model_requests: 2,
+                model_requests: 2 + usize::from(retried),
                 compaction_tokens: Some(crate::CompactionTokens {
                     reserve_tokens: Some(0),
                     keep_recent_tokens: None,
@@ -13276,7 +14624,24 @@ mod tests {
                 .limits(limits)
                 .open(&path)
                 .unwrap();
+            let mut compactions = session.subscribe_compaction();
             assert_eq!(session.resume().await.unwrap(), "answer");
+            assert!(matches!(
+                &*compactions.try_recv().unwrap(),
+                CompactionEvent::Started {
+                    reason: crate::CompactionTrigger::Overflow
+                }
+            ));
+            assert!(matches!(&*compactions.try_recv().unwrap(),
+                CompactionEvent::Ended { reason: crate::CompactionTrigger::Overflow,
+                    result: Some(result), will_retry, aborted: false, error_message: None }
+                if *will_retry != silent && matches!(&result.entry.event,
+                    Event::Compacted { summary, .. } if summary == "saved summary")
+            ));
+            assert!(matches!(
+                compactions.try_recv(),
+                Err(broadcast::error::TryRecvError::Empty)
+            ));
             assert_eq!(model.calls.load(Ordering::SeqCst), usize::from(!silent));
             {
                 let attempts = model.attempts.lock().unwrap();
@@ -15596,6 +16961,7 @@ mod tests {
             let (children_sender, mut children) = mpsc::unbounded_channel();
             let scope = IdleInputScope {
                 owner: control.owner.clone(),
+                detached_hooks: None,
                 children: children_sender.clone(),
                 host: Arc::new(crate::agent::LifecycleMessageHost { sender, idle: true }),
                 states: Default::default(),
@@ -15638,7 +17004,6 @@ mod tests {
                 &mut |_| {},
                 &mut incoming,
                 &mut children,
-                &control.owner.closed,
                 &scope,
                 future,
             )
@@ -19846,6 +21211,94 @@ mod tests {
         session.close().await.unwrap();
     }
     #[tokio::test]
+    async fn idle_clear_publishes_the_committed_empty_queue() {
+        let mut session = SessionBuilder::new(Arc::new(WaitingModel), "waiting")
+            .in_memory()
+            .unwrap();
+        let mut events = session.subscribe();
+        let id = session.controls().follow_up("pending").await.unwrap();
+
+        let removed = session.clear_queued_inputs().unwrap();
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].input.id, id);
+        assert!(session.queued_inputs().unwrap().is_empty());
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            SessionEvent::Record(record)
+                if matches!(&record.event, crate::Event::InputQueued { input } if input.id == id)
+        ));
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            SessionEvent::QueueUpdated { steering, follow_up }
+                if steering.is_empty() && follow_up == ["pending"]
+        ));
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            SessionEvent::Record(record)
+                if matches!(&record.event, crate::Event::InputQueueCleared { ids } if ids == &[id])
+        ));
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            SessionEvent::QueueUpdated { steering, follow_up }
+                if steering.is_empty() && follow_up.is_empty()
+        ));
+        assert!(matches!(
+            events.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+
+        assert!(session.clear_queued_inputs().unwrap().is_empty());
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            SessionEvent::QueueUpdated { steering, follow_up }
+                if steering.is_empty() && follow_up.is_empty()
+        ));
+        assert!(matches!(
+            events.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn idle_clear_does_not_publish_on_a_failed_journal_append() {
+        let mut original = Session::with_store(MemoryStore::default()).unwrap();
+        let id = Uuid::new_v4();
+        original
+            .append(crate::Event::InputQueued {
+                input: QueuedInput {
+                    id,
+                    kind: InputKind::FollowUp,
+                    content: "pending".into(),
+                },
+            })
+            .unwrap();
+        let journal = Session::with_store(SeededStore {
+            records: Arc::new(Mutex::new(original.records().to_vec())),
+            writes: Arc::new(AtomicUsize::new(0)),
+            fail_on: 1,
+        })
+        .unwrap();
+        let mut session = SessionBuilder::new(Arc::new(WaitingModel), "waiting")
+            .build(journal)
+            .unwrap();
+        let mut events = session.subscribe();
+        assert!(
+            session
+                .clear_queued_inputs()
+                .unwrap_err()
+                .to_string()
+                .contains("fixture append failure")
+        );
+        let pending = session.queued_inputs().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].input.id, id);
+        assert!(matches!(
+            events.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
     async fn active_controls_clear_and_change_mode_before_the_model_finishes() {
         let mut session = SessionBuilder::new(Arc::new(WaitingModel), "waiting")
             .in_memory()
@@ -19863,6 +21316,18 @@ mod tests {
             .unwrap()
             .unwrap();
             assert_eq!(removed[0].input.content, "pending");
+            let mut updates = std::iter::from_fn(|| events.try_recv().ok()).filter(|event| {
+                matches!(event, SessionEvent::QueueUpdated { .. })
+                    || matches!(event, SessionEvent::Record(record)
+                        if matches!(record.event, crate::Event::InputQueueCleared { .. }))
+            });
+            assert!(matches!(updates.next(), Some(SessionEvent::Record(_))));
+            assert!(matches!(
+                updates.next(),
+                Some(SessionEvent::QueueUpdated { steering, follow_up })
+                    if steering.is_empty() && follow_up.is_empty()
+            ));
+            assert!(updates.next().is_none());
             control
                 .set_queue_mode(InputKind::FollowUp, crate::QueueMode::OneAtATime)
                 .await

@@ -1015,19 +1015,81 @@ pub enum EnrichedModelEvent {
 
 pub type EnrichedModelStream = futures_util::stream::BoxStream<'static, Result<EnrichedModelEvent>>;
 
-/// An enriched event with an optional redacted-thinking start marker.
+/// An enriched event with optional detailed metadata.
+///
+/// Detailed consumers that opt in to tool-call boundaries should check
+/// [Self::tool_call_end_ref] and [Self::assistant_content_start_index] before
+/// reading [Self::event].
 #[derive(Clone)]
 pub struct DetailedModelEvent {
     pub event: EnrichedModelEvent,
     redacted: bool,
+    assistant_content_index: Option<u64>,
+    assistant_content_start: bool,
+    tool_call_end: Option<(u64, ToolCall)>,
 }
 impl DetailedModelEvent {
     pub fn redacted_start(index: u64) -> Self {
         Self {
             event: EnrichedModelEvent::ReasoningStart { index },
             redacted: true,
+            assistant_content_index: None,
+            assistant_content_start: false,
+            tool_call_end: None,
         }
     }
+    /// A provider finalized a tool block before the response completed.
+    pub fn tool_call_end(index: u64, call: ToolCall) -> Self {
+        Self {
+            event: EnrichedModelEvent::Legacy(ModelEvent::Text(String::new())),
+            redacted: false,
+            assistant_content_index: None,
+            assistant_content_start: false,
+            tool_call_end: Some((index, call)),
+        }
+    }
+
+    /// Supply a block position in the assistant content array. Legacy text
+    /// and reasoning fragments from the same block may reuse that position.
+    pub fn with_assistant_content_index(mut self, index: u64) -> Self {
+        self.assistant_content_index = Some(index);
+        self
+    }
+
+    /// Mark a non-tool block that has opened without a visible fragment.
+    pub fn assistant_content_start(index: u64) -> Self {
+        Self {
+            event: EnrichedModelEvent::Legacy(ModelEvent::Text(String::new())),
+            redacted: false,
+            assistant_content_index: Some(index),
+            assistant_content_start: true,
+            tool_call_end: None,
+        }
+    }
+
+    /// The position carried by a detailed-only non-tool start marker.
+    pub fn assistant_content_start_index(&self) -> Option<u64> {
+        self.assistant_content_index
+            .filter(|_| self.assistant_content_start)
+    }
+
+    /// The provider-supplied assistant content position, if present.
+    pub fn assistant_content_index(&self) -> Option<u64> {
+        self.assistant_content_index
+    }
+
+    /// The detailed-only tool boundary carried by this event, if any.
+    pub fn tool_call_end_ref(&self) -> Option<(u64, &ToolCall)> {
+        self.tool_call_end
+            .as_ref()
+            .map(|(index, call)| (*index, call))
+    }
+
+    /// Project to the established event stream, skipping detailed-only boundaries.
+    pub fn into_enriched(self) -> Option<EnrichedModelEvent> {
+        (self.tool_call_end.is_none() && !self.assistant_content_start).then_some(self.event)
+    }
+
     pub fn is_redacted_start(&self) -> bool {
         self.redacted
     }
@@ -1037,10 +1099,70 @@ impl From<EnrichedModelEvent> for DetailedModelEvent {
         Self {
             event,
             redacted: false,
+            assistant_content_index: None,
+            assistant_content_start: false,
+            tool_call_end: None,
         }
     }
 }
+
+impl From<ModelEvent> for DetailedModelEvent {
+    fn from(event: ModelEvent) -> Self {
+        EnrichedModelEvent::Legacy(event).into()
+    }
+}
+
 pub type DetailedModelStream = futures_util::stream::BoxStream<'static, Result<DetailedModelEvent>>;
+
+tokio::task_local! {
+    static MODEL_TOOL_CALL_BOUNDARIES: bool;
+}
+
+/// Opt in while opening a detailed model stream that supports tool boundaries.
+pub async fn with_model_tool_call_boundaries<F: std::future::Future>(open: F) -> F::Output {
+    scope_model_tool_call_boundaries(true, open).await
+}
+
+pub(crate) async fn scope_model_tool_call_boundaries<F: std::future::Future>(
+    enabled: bool,
+    open: F,
+) -> F::Output {
+    MODEL_TOOL_CALL_BOUNDARIES.scope(enabled, open).await
+}
+
+/// Check whether the opener opted in to receiving detailed tool boundaries.
+pub fn model_tool_call_boundaries_requested() -> bool {
+    MODEL_TOOL_CALL_BOUNDARIES
+        .try_with(|enabled| *enabled)
+        .unwrap_or(false)
+}
+
+/// Project a detailed stream to its public enriched events.
+pub fn enriched_model_events(stream: DetailedModelStream) -> EnrichedModelStream {
+    use futures_util::StreamExt;
+    Box::pin(stream.filter_map(|event| async {
+        match event {
+            Ok(event) => event.into_enriched().map(Ok),
+            Err(error) => Some(Err(error)),
+        }
+    }))
+}
+
+/// Preserve the legacy model stream view, including text and reasoning fragments.
+pub fn legacy_model_events(stream: DetailedModelStream) -> ModelStream {
+    use futures_util::StreamExt;
+    Box::pin(enriched_model_events(stream).filter_map(|event| async {
+        match event {
+            Ok(EnrichedModelEvent::Legacy(event)) => Some(Ok(event)),
+            Ok(EnrichedModelEvent::TextDelta { delta, .. }) => Some(Ok(ModelEvent::Text(delta))),
+            Ok(EnrichedModelEvent::ReasoningDelta { delta, .. }) => {
+                Some(Ok(ModelEvent::Reasoning(delta)))
+            }
+            Ok(_) => None,
+            Err(error) => Some(Err(error)),
+        }
+    }))
+}
 
 /// Native tool declarations that became effective before a message in a request.
 #[derive(Clone, Debug, PartialEq)]

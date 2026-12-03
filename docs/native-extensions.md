@@ -191,15 +191,79 @@ callback when the renderer's data changes. Only the owner can invalidate a
 mount. A repeated setter replaces the existing mount, and either disabling
 the renderer or clearing the static header restores the built-in banner.
 
-The executable protocol uses the same UI requests as `setHeaderRenderer` and
-`invalidateHeaderRenderer` and calls `render_header` with the read-only
-`context` in the existing v1 render protocol. Executable callbacks can read
-their own state on each request. Return styled rows, an empty row list to
-hide the header, or null for the built-in banner. Renders have a 500 ms
-deadline from worker admission and the same row limits as static headers.
-The worker waits for a cancelled executable to exit before admitting another
-render or shutting down the extension. Pi's arbitrary components and live
-footer data provider remain specific to its TypeScript UI.
+For a dynamic footer, implement `Extension::footer_renderer` and send
+`UiRequest::SetFooterRenderer { enabled: true }`. Its read-only context adds
+`gitBranch`, `extensionStatuses`, and `availableProviderCount` to the width
+and theme. The branch is null outside a Git repository and `detached` for a
+detached HEAD. Statuses come from `SetStatus` and each text is capped at
+1 KiB. The count is the number of distinct providers in the current model
+scope, or in the available model snapshot without a scope. Rendering
+does not trigger model discovery. Only the count is projected from that
+snapshot. Branch, status and count changes request a new render automatically.
+Use `InvalidateFooterRenderer` when the owning renderer's own data changes.
+
+Executable extensions use `setHeaderRenderer`, `invalidateHeaderRenderer`,
+`setFooterRenderer`, and `invalidateFooterRenderer`. The existing v1
+render protocol sends `render_header` or `render_footer` with the read-only
+`context`. Return styled rows, an empty list to hide the section, or null
+for built-in rows. Each section admits one render at a time with a 500 ms
+deadline from worker admission and a 16-row limit. The terminal uses built-in
+rows while it waits for a render for the current mount, width, theme, and
+footer data. Replacing or clearing a section cancels its pending render. The
+worker waits for a cancelled executable to exit before admitting another
+render for that section or shutting down the extension. Session changes and
+reload release both mounts. Pi's TypeScript factory also supports arbitrary
+interactive components and a branch-change subscription. Native footer
+renderers receive a fresh snapshot when the branch changes.
+
+## Customize editor widgets
+
+Use `UiRequest::SetWidget` for static text or implement
+`Extension::widget_renderer(key)` and send `UiRequest::SetWidgetRenderer`
+from a terminal presentation lifecycle callback such as `SessionStart`.
+Choose `WidgetPlacement::AboveEditor` (the default on the wire) or
+`WidgetPlacement::BelowEditor`.
+
+```rust
+host.ui(UiRequest::SetWidgetRenderer {
+    key: "progress".into(),
+    enabled: true,
+    placement: WidgetPlacement::BelowEditor,
+}).await?;
+```
+
+`WidgetRenderer` receives a read-only `WidgetRenderContext` with the current
+terminal column count and effective theme. Its styled rows use the same
+semantic theme roles as header and footer renderers. The terminal requests
+fresh rows when the width or theme changes. The owning extension can also
+send `UiRequest::InvalidateWidgetRenderer { key }` when its data changes.
+The terminal retains the current rows for the same width and theme during
+refresh. Invalidation during a render queues one follow-up, and the current
+render can still publish its result.
+Empty rows or `None` hide the widget. Renders have a 500 ms deadline and a
+16-row limit.
+
+Static and dynamic widgets share keys, registration order, and the 64-widget
+limit. Setting a key again replaces it and appends it at the selected
+position. Either `enabled: false` or `SetWidget { lines: None, .. }` removes
+the keyed widget from either position. Replacement, removal, session changes,
+and reload cancel outstanding renders and release the mounted renderer. An
+in-process renderer can use `Drop` to release resources owned by the mount.
+Replacement waits for render cleanup and releases the old mount before
+calling the new factory. If the factory returns no renderer, the request
+returns an error and the key stays empty. Cancellation before installation
+returns an error and drops any new renderer. A widget already retired for
+replacement stays removed. A static update for a new key beyond the limit is
+ignored with a terminal diagnostic, and the extension callback continues.
+
+Executable extensions use `setWidgetRenderer` with `widgetKey`, `enabled`,
+and optional `widgetPlacement`, or `invalidateWidgetRenderer` with
+`widgetKey`. The host sends `render_widget` over the existing v1 render
+protocol, with `key` and `context`. Each executable render runs in a fresh
+process, so render state must be available across process invocations. The
+host cancels and reaps active renders on unmount. As with the native header
+and footer, this API provides asynchronous styled rows and explicit
+invalidation. Pi's TypeScript components also have direct access to the TUI.
 
 ## Customize the working indicator
 
@@ -232,6 +296,106 @@ in the prompt draft as one undoable edit. Workbench handles it the same way
 as a terminal or text clipboard paste. It normalizes line endings and tabs
 and collapses long pastes to a visual marker. `GetEditorText`, draft
 submission, and the external editor receive the full text.
+
+## Register main-editor completions
+
+Use `host.ui(UiRequest::SetAutocompleteCallback { .. })` to install a
+dynamic provider from a callback with UI access. Return `true` from
+`Extension::handles_autocomplete` and implement `Extension::autocomplete`.
+Qualify the provider key with your extension ID. Supply the loaded extension
+ID and the trigger characters when mounting. Tab also queries providers
+without a trigger. An omitted extension releases the key. Acknowledgements
+are `UiResponse::Confirmed(true)` when the terminal accepts the operation and
+`Confirmed(false)` when the registry is full or the capability is unavailable.
+
+```rust,ignore
+let registered = host.ui(pi_rs::UiRequest::SetAutocompleteCallback {
+    key: "my-extension:issues".into(),
+    extension: Some("my-extension".into()),
+    triggers: vec!['#'],
+}).await?;
+assert_eq!(registered, pi_rs::UiResponse::Confirmed(true));
+```
+
+- `GetSuggestions` receives the draft, including text after the cursor.
+  Return `Suggestions` with items and the prefix immediately before the cursor.
+- `ApplyCompletion` receives the chosen item and prefix. Return an `Edit`
+  with a range in the original draft and a cursor offset in the resulting text.
+  Offsets are UTF-8 byte offsets. The host preserves the text outside the range
+  and records the edit as one undo step. A full-draft replacement uses the
+  entire original byte range.
+- Return `None` to delegate unchanged. Return `Next` to receive
+  `AfterNext` with the original call and the downstream result.
+- Return `Delegate { call, state }` to change the arguments to the lower
+  provider. The supplied call can change the draft, cursor, and force option
+  for suggestions, or the draft, cursor, item, and prefix for application.
+  The host reruns the built-in and catalog fallback against those arguments
+  if no lower callback handles them. `AfterDelegate` receives the original
+  `call`, the actual `delegatedCall`, the downstream `result` or null, and
+  your serializable `state`. Return another `Delegate` to call the same lower
+  chain again.
+- From `AfterDelegate`, return `None` to forward the lower result unchanged.
+  The host applies a forwarded edit to the delegated draft and projects
+  its resulting text and cursor onto the original editor. An explicit edit
+  from the wrapper uses original draft offsets. Return `Empty` to suppress
+  suggestions. A forwarded null remains empty even if the original input
+  would have matched the built-in fallback.
+
+When a wrapper returns suggestions and delegates application, the terminal
+follows Pi's `CombinedAutocompleteProvider.applyCompletion` on the original
+line and cursor with the returned prefix and selected item. This includes
+virtual prefixes, UTF-16 prefix lengths, and quoted-path handling. A forwarded
+application uses the draft, cursor, item and prefix supplied to that call.
+Built-in command suggestions and selections passed to a callback use Pi's
+bare command names because Pi's application adds the slash. An unchanged native
+built-in or catalog result retains its native display and insertion behavior. The editor retains its text if the result would contain an unpaired
+UTF-16 surrogate. With collapsed pastes, the default application remaps
+the original pasted payloads into a forwarded draft before calculating
+coordinates on its visible markers. A marker is atomic, so a prefix that
+reaches into it clips at the visible span. When the forwarded draft lacks
+an unambiguous ordered placement for the original payloads, the delegated
+default returns no edit. A callback can still return an explicit edit.
+
+Enter submits only if the returned prefix starts with `/` and the editor is
+in a slash command-name context.
+
+The last registered callback runs first. Updating an existing key preserves
+its position. A draft encodes the lines joined with newline characters and
+a UTF-8 byte cursor. This preserves the supplied line and column without
+relying on JavaScript's UTF-16 offsets.
+
+The terminal cancels pending suggestion requests on draft changes, replacement
+requests, Escape, release, or extension UI reset. After selection, it queues
+subsequent editor input until application completes or falls back, so typing
+during a native apply call edits the applied draft. It checks the request ID and the
+draft before using a result. A failing or expired callback delegates when
+there is time left in the request budget. The native host bounds callback
+latency to 300 ms per invocation and one second per request, with at most
+128 callback invocations.
+
+A native executable advertises `autocomplete_hook: true` in its description
+and handles the version-1 `autocomplete` request with `key` and `call`
+fields. For example, the get-suggestions call is
+`{"method":"getSuggestions","draft":{"text":"#2","cursor":2},"force":false}`.
+Transport replies use the existing response envelope. Return `null` to pass,
+`{"type":"next"}` to request the continuation, or a typed
+`suggestions` or `edit` result. A rewritten continuation uses
+`{"type":"delegate","call":{"method":"getSuggestions","draft":{"text":"/hotk","cursor":5},"force":false},"state":{"step":1}}`.
+Each stage can run in a fresh process. Pass state needed for a continuation
+in its reply, or store longer-lived state outside the request process.
+
+Use `SetAutocompleteProvider` for a bounded catalog with `trigger` and
+`items`. Each item has a `value` and can carry a display label and
+description. Catalogs are tried newest first below the callback chain and
+above built-in completion. Pass `provider: None` to release a catalog. The
+terminal accepts up to 32 callbacks and 32 catalogs with up to 256 items
+each. Both registration requests use the native executable UI channel and
+acknowledge capacity failures with `Confirmed(false)`. A successful catalog
+update or release retains the legacy null response. Catalog triggers and
+Pi’s default `#` trigger enter the dynamic chain in both terminal modes.
+Headless RPC returns `Confirmed(false)`. Embedded presentation hosts can
+track their own registrations and supply a fallback for each forwarded
+input through `AgentSession::autocomplete_chain_with`.
 
 ## Customize the native editor
 
@@ -373,7 +537,9 @@ Pi v1.5.0 declares a `restore` source but its session restoration path does not
 emit a model selection event.
 
 To run an extension callback for a submitted user prompt or an idle custom
-trigger, opt into `handles_before_agent_start`. In Rust, implement
+trigger, automatic threshold compaction of prior conversation runs first. A summary failure or compaction veto still allows handlers to run; cancellation stops preflight.
+
+Opt into `handles_before_agent_start`. In Rust, implement
 `before_agent_start` for a custom message or an exact prompt replacement.
 Implement `before_agent_start_with_prompt_options` to also receive the ordered
 section bodies and return edits in `BeforeAgentStartPromptResult::system_prompt_options`.
@@ -407,7 +573,7 @@ Returned messages follow the starting input and the next-turn messages queued
 by the end of preflight. Cancellation interrupts delivery while a returned
 message's lifecycle hook is running. Handler failures are reported while
 subsequent handlers can still contribute within the shared deadline.
-Until the first model request is journaled, the SDK's `resume()` and native CLI
+Until the first turn request is journaled, the SDK's `resume()` and native CLI
 recovery reuse the saved plan and run ID on the selected branch. SDK hosts
 using `run` or `run_with_events` can also resume with the saved run ID and no
 new input, keeping their per-run observer.

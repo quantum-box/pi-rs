@@ -305,14 +305,24 @@ To use a host-configured session, construct it with `SessionBuilder` and pass it
 to `session_state_from_session`. The host owns the choice and authorization of
 its journal, resources, model and extensions; the IPC commands do not accept
 those settings. This constructor neither reloads resources nor switches sessions.
+
+To offer live reload, a native host can expose a command that selects a
+host-prepared `RegistryUpdate` and calls `AgentSession::reload` under the same
+managed session lock used for prompts. The mock IPC fixture uses a command with
+no webview arguments. It verifies that the next prompt uses the host's
+replacement tools and base prompt while retaining the session and its history.
+Ordinary builders can reuse shared extension instances. An owned reload claims
+the active and replacement instances for that session and its forks. Use fresh
+instances for each independent session that will reload.
+
 Closing requests SDK shutdown before waiting for the session lock. The SDK
 cancels the active run and makes later run tokens inherit cancellation; ordinary
 `abort` still affects only the current run. The fixture rejects queued prompts
-and waits for an admitted prompt to settle so SDK cleanup can finish. After SDK
-close completes, the state drops its owned session and releases its journal
-handle; another owner may then reopen it. Close can wait if startup itself never
-settles. The following minimal sketch uses an in-memory session without extension hooks
-or tools; it does not implement the fixture's supervised close lifecycle.
+and waits for an admitted prompt to settle so SDK cleanup can finish. The SDK
+releases the journal writer after Quit and bounds each connection shutdown by
+the configured tool timeout. Close can wait if startup itself never settles.
+The following minimal sketch uses an in-memory session without extension hooks
+or tools. It omits the fixture's supervised close lifecycle.
 Cancellation cannot undo work already begun.
 
 ```rust
@@ -376,8 +386,11 @@ committed records on `AgentSession::subscribe()`.
 
 The progress stream retains up to 32 updates per session. A slow subscription
 reports `RecvError::Lagged` and can then continue with the retained updates.
-Closing or dropping the session closes the stream after buffered updates are
-drained. Progress is transient and reopening the journal cannot replay it.
+Existing subscriptions continue across extension reload. Once close begins
+teardown, or when the session is dropped, the progress stream closes after
+buffered updates are drained. Regular subscribers receive `SessionEvent::Closed`
+when teardown finishes. Progress is transient and reopening the journal cannot
+replay it.
 
 In Tauri, create the receiver while you have access to the managed session,
 then release the state lock before reading the stream. An authorized frontend
@@ -392,6 +405,131 @@ This is a Rust API in `pi-rs-core` and also compiles for `wasm32-unknown-unknown
 The JavaScript browser SDK uses a separate `wasm-bindgen` wrapper around the core
 session. Its prompt and resume methods return promises for completed answers,
 and its current bindings do not expose this subscription.
+
+## Compaction events
+
+Call `AgentSession::subscribe_compaction()` before running a prompt, resuming a
+run, or calling a manual compaction method. It delivers transient
+`CompactionEvent` values through a bounded broadcast channel. Slow subscribers
+can detect lag, and the channel closes when the session closes.
+
+`Started` identifies manual, threshold, or overflow compaction. `Ended`
+reports a committed compaction record, estimated context size after compaction,
+and optional details on success. The record includes the summary, retention
+boundary, earlier context size, and usage when available. An unsuccessful end
+carries the error or indicates cancellation. An overflow recovery can complete
+with `will_retry` when the interrupted turn will be attempted again. A second
+overflow after this recovery emits another failed end for the exhausted recovery.
+
+Retryable summary responses follow the session retry settings and the remaining
+request and output limits. The stream delivers `RetryScheduled` before backoff,
+`RetryAttemptStarted` before the new attempt, and `RetryFinished` before the
+compaction ends, including when backoff is cancelled. Dropping a running future
+(for example, through a timeout) finishes any outstanding retry. Before the
+compaction is committed, dropping the future emits an aborted end. After commit,
+it emits the saved result even if a completion callback is still running.
+Closing a session lets cloned controls deliver terminal compaction events before
+the stream closes.
+
+### Live assistant content
+
+Subscribe with `AgentSession::subscribe_assistant_content()` before starting
+a prompt, an image prompt, a run, or a run triggered by a cloned control.
+The receiver yields owned `Arc<AssistantContentEvent>` values in provider
+delivery order. Each carries the model request UUID and the provider's item
+index. `AssistantContentUpdate` identifies text and reasoning starts, deltas,
+and ends. Reasoning starts preserve the provider's redaction marker. If the
+final reasoning content exceeds the response budget, the end event carries
+the reasoning already delivered as deltas for that item.
+
+Each model retry or subsequent turn has its own request UUID, even when the
+provider reuses item indices. An interrupted attempt can leave an item without
+an end event. Reconcile provisional display with the committed assistant
+record. Legacy text or reasoning deltas without item metadata continue to
+arrive through `AgentSession::subscribe()`. The item stream forwards provider
+boundaries and excludes summary requests.
+
+This subscription retains up to 64 events per session and reports
+`RecvError::Lagged` to slow consumers. Session close or drop closes the
+stream after buffered items are drained. Reopening a journal doesn't replay
+the stream. Text and reasoning can contain private data. Native hosts can
+forward the serializable events through their own IPC after applying their
+disclosure policy. The Rust API compiles for wasm32. The JavaScript browser
+wrapper continues to return completed prompt and resume results.
+
+### Live model tool calls
+
+Use `AgentSession::subscribe_model_tool_calls()` to receive serializable
+`Arc<ModelToolCallEvent>` values. Subscribe before the prompt or control-triggered
+run to see updates from the beginning. A receiver added during an attempt sees
+future updates immediately, including deltas and ends for blocks already open.
+Earlier events are not replayed. Correlate events by `(request_id, index)`.
+The request UUID changes on retry. `index` preserves the provider's tool-block
+index, which can be sparse or use a separate namespace from text and reasoning.
+`contentIndex` gives the tool's position in the assistant content array,
+including preceding text and reasoning blocks. Positions are assigned when a
+block first appears, so interleaved calls keep their positions even if they
+finish in a different order. Text, reasoning, and tool blocks share one position space. A hint that
+collides with an occupied position gets a fresh position without moving
+earlier blocks. Completion-only calls receive a position after
+the observed blocks. For custom models that only stream unindexed text and
+reasoning fragments, consecutive fragments of the same kind form one block
+because that stream does not carry boundaries. A hint arriving in the middle of an adjacent
+run identifies that block without allocating a second position.
+
+An SDK session tracks positions from the beginning of each attempt, including
+periods with zero receivers, because a receiver can join at any time. A direct
+`Agent` run outside the SDK event scope omits this tracking. The tracker
+compresses adjacent positions and legacy hints into runs and retains them until
+the attempt ends. With arbitrary sparse hints, the number of runs can grow
+linearly with the number of blocks, even for empty fragments. A later tool can
+use any prior hint, and its exact position depends on whether that hint was
+already occupied. The 64-event delivery buffer and the existing response,
+indexed-item, and tool limits are independent of this layout history.
+
+The following macOS arm64 measurements used a Rust 1.89 debug build and
+`/usr/bin/time -l` to record peak process RSS. A custom model yielded empty
+text fragments one at a time with position hints `i * 10`, then completed
+with a short answer. Both executions ran without a tool-call subscriber.
+
+| Empty sparse fragments | Direct `Agent` | SDK session |
+| ---: | ---: | ---: |
+| 1,000,000 | 13.6 MiB | 99.1 MiB |
+| 5,000,000 | 12.9 MiB | 445.0 MiB |
+
+- `Start { id, name }` reports the first fragment of the block. Its identity
+  fields can be empty or partial.
+- `Delta { id, name, arguments }` carries provider fragments. Empty fields
+  indicate that the fragment supplied no update for that field. Identity from
+  the first fragment appears in `Start` only, and any initial arguments arrive
+  in the following `Delta`.
+- `End { call }` carries the model's final `ToolCall`, including its raw
+  arguments string. Use this string in place of concatenated fragments.
+  Tool execution can subsequently validate or normalize the arguments.
+
+Anthropic Messages, OpenAI Responses, Gemini, and Bedrock report finalized
+blocks as their arguments become available. For models that only report final
+calls with response completion, the SDK matches them by call ID and emits ends
+then. A completion-only call gets a start and end at the first available index.
+For missing or partial IDs, the SDK retains original indices only when the
+pairs are fixed across maximum one-to-one matches that honor exact IDs.
+Tied exact matches keep their candidate blocks available for other compatible
+calls. Ambiguous calls receive
+synthesized indices. Failures and cancellation can leave blocks open, and an
+already-ended block can belong to a failed attempt.
+Use committed records to confirm which response was accepted.
+
+The subscription has its own 64-event buffer, reports `RecvError::Lagged` to
+slow receivers, and closes on session close or drop. For bounded delivery, the
+SDK limits observed blocks and the aggregate size of final tool-call payloads.
+The regular SDK stream still receives legacy tool-call fragments. The existing
+assistant-content and tool-progress subscriptions retain their event shapes and
+buffers. Tauri hosts can forward these values over their own IPC after applying
+their disclosure policy. The public `EnrichedModelEvent` variants are unchanged. Hosts that open a
+provider detailed stream directly can opt in to boundaries with
+`with_model_tool_call_boundaries` and inspect `tool_call_end_ref`.
+The Rust API builds for wasm32. The JavaScript browser
+wrapper exposes completed prompt and resume results.
 
 ## Native HTML export
 

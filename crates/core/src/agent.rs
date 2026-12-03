@@ -1,4 +1,6 @@
+mod content_order;
 mod display_layout;
+mod tool_items;
 use crate::runtime::time as platform_time;
 #[path = "turn_scheduler.rs"]
 mod turn_scheduler;
@@ -593,15 +595,19 @@ impl Agent<'_> {
         };
         match hooks {
             Some(mut hooks) => {
-                let event = match event {
-                    Event::CustomMessageDelivered { id, message } => {
-                        Event::CustomMessageDelivered {
-                            id,
-                            message: hooks.custom(message).await,
+                let event = session
+                    .wait_with_live_model(observer, async {
+                        match event {
+                            Event::CustomMessageDelivered { id, message } => {
+                                Event::CustomMessageDelivered {
+                                    id,
+                                    message: hooks.custom(message).await,
+                                }
+                            }
+                            event => hooks.user(event).await,
                         }
-                    }
-                    event => hooks.user(event).await,
-                };
+                    })
+                    .await;
                 hooks.report_errors(observer);
                 event
             }
@@ -689,9 +695,69 @@ impl Agent<'_> {
         cancel: &CancellationToken,
         observer: &mut AgentObserver<'_>,
     ) -> Result<String> {
+        self.run_correlated_with_start(
+            session,
+            run_id,
+            input,
+            followups,
+            cancel,
+            &mut |_| {},
+            observer,
+        )
+        .await
+    }
+
+    /// Run with ordered events and notify the host when a run is ready to drive
+    /// its first turn, after preparation and the agent-start lifecycle hooks.
+    /// A run cancelled during preparation does not invoke the start callback.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_correlated_with_start<T: Into<AgentInput> + Send>(
+        &self,
+        session: &mut Session,
+        run_id: Uuid,
+        input: Option<String>,
+        followups: &mut mpsc::Receiver<T>,
+        cancel: &CancellationToken,
+        on_started: &mut (dyn FnMut(Uuid) + Send),
+        observer: &mut AgentObserver<'_>,
+    ) -> Result<String> {
         let mut adapter = |event: Notification<'_>| dispatch_agent_event(event, observer);
-        self.run_correlated_inner(session, run_id, input, followups, cancel, &mut adapter)
-            .await
+        self.run_correlated_inner(
+            session,
+            run_id,
+            input,
+            followups,
+            cancel,
+            on_started,
+            &mut adapter,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn run_correlated_with_tool_calls<T: Into<AgentInput> + Send>(
+        &self,
+        session: &mut Session,
+        run_id: Uuid,
+        input: Option<String>,
+        followups: &mut mpsc::Receiver<T>,
+        cancel: &CancellationToken,
+        observer: &mut AgentObserver<'_>,
+        sink: &crate::sdk::ModelToolCallSink,
+    ) -> Result<String> {
+        let mut adapter = |event: Notification<'_>| dispatch_agent_event(event, observer);
+        self.run_correlated_inner(
+            session,
+            run_id,
+            input,
+            followups,
+            cancel,
+            &mut |_| {},
+            &mut adapter,
+            Some(sink),
+        )
+        .await
     }
 
     pub async fn run_correlated<T: Into<AgentInput> + Send>(
@@ -704,10 +770,20 @@ impl Agent<'_> {
         observer: &mut Observer<'_>,
     ) -> Result<String> {
         let mut adapter = |event: Notification<'_>| dispatch_legacy_event(event, observer);
-        self.run_correlated_inner(session, run_id, input, followups, cancel, &mut adapter)
-            .await
+        self.run_correlated_inner(
+            session,
+            run_id,
+            input,
+            followups,
+            cancel,
+            &mut |_| {},
+            &mut adapter,
+            None,
+        )
+        .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_correlated_inner<T: Into<AgentInput> + Send>(
         &self,
         session: &mut Session,
@@ -715,7 +791,9 @@ impl Agent<'_> {
         input: Option<String>,
         followups: &mut mpsc::Receiver<T>,
         cancel: &CancellationToken,
+        on_started: &mut (dyn FnMut(Uuid) + Send),
         observer: &mut Observer<'_>,
+        tool_call_sink: Option<&crate::sdk::ModelToolCallSink>,
     ) -> Result<String> {
         if input.as_ref().is_some_and(|text| text.trim().is_empty()) {
             return Err(Error::Config("empty user input".into()));
@@ -844,7 +922,16 @@ impl Agent<'_> {
                 .unwrap_or_else(|| self.limits.clone()),
         };
         let mut result = branch_agent
-            .run_turns(session, run_id, input, followups, cancel, observer)
+            .run_turns(
+                session,
+                run_id,
+                input,
+                followups,
+                cancel,
+                on_started,
+                observer,
+                tool_call_sink,
+            )
             .await;
         session.set_run_id(None);
         if let Some((return_to, _)) = handoff
@@ -933,7 +1020,16 @@ impl Agent<'_> {
                     .unwrap_or_else(|| self.limits.clone()),
             };
             let mut trigger_result = branch_agent
-                .run_turns(session, trigger_id, None, followups, cancel, observer)
+                .run_turns(
+                    session,
+                    trigger_id,
+                    None,
+                    followups,
+                    cancel,
+                    on_started,
+                    observer,
+                    tool_call_sink,
+                )
                 .await;
             session.set_run_id(None);
             if let Some(return_to) = handoff
@@ -954,6 +1050,7 @@ impl Agent<'_> {
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_turns<T: Into<AgentInput> + Send>(
         &self,
         session: &mut Session,
@@ -961,7 +1058,9 @@ impl Agent<'_> {
         input: Option<String>,
         followups: &mut mpsc::Receiver<T>,
         cancel: &CancellationToken,
+        on_started: &mut (dyn FnMut(Uuid) + Send),
         observer: &mut Observer<'_>,
+        tool_call_sink: Option<&crate::sdk::ModelToolCallSink>,
     ) -> Result<String> {
         use crate::extension_boundary::{
             RecoveredBoundary, activity_marker, continuation_is_runnable,
@@ -984,6 +1083,10 @@ impl Agent<'_> {
             .extensions
             .iter()
             .any(|ext| ext.handles_agent_before_settle());
+        let recovered_summary_overrun = cfg!(not(target_family = "wasm"))
+            && recovered.is_none()
+            && Box::pin(self.settle_interrupted_prestart_compaction(session, run_id, observer))
+                .await?;
         let branch = session.branch();
         let accepted = branch.iter().any(
             |record| matches!(record.event, Event::User { input_id: Some(id), .. } | Event::UserWithImages { input_id: Some(id), .. } if id == run_id),
@@ -1008,9 +1111,12 @@ impl Agent<'_> {
             },
             observer,
         )?;
-        let mut prior_result = self
-            .resolve_prior_turn_end(session, run_id, cancel, observer)
-            .await;
+        let mut prior_result = if recovered_summary_overrun {
+            Err(Error::Budget)
+        } else {
+            self.resolve_prior_turn_end(session, run_id, cancel, observer)
+                .await
+        };
         session.set_run_id(Some(run_id));
         if prior_result.is_ok() && recovered.is_none() {
             prior_result = crate::before_agent_start::prepare(
@@ -1026,6 +1132,10 @@ impl Agent<'_> {
             )
             .await;
         }
+        if prior_result.is_ok() && cancel.is_cancelled() {
+            prior_result = Err(Error::Cancelled);
+        }
+        let preflight_failed = prior_result.is_err();
         let mut check_turn_continuation =
             matches!(recovered, Some(RecoveredBoundary::TurnContinue));
         let mut force_request = matches!(recovered, Some(RecoveredBoundary::Continue { .. }));
@@ -1049,7 +1159,10 @@ impl Agent<'_> {
             let resuming_failed_activity = recovered_failure.is_some();
             let start = if let Some(error) = recovered_failure.take() {
                 let records = durable_recovery_usage(session, run_id);
-                self.settle_recorded_recovery(records).await.and(Err(error))
+                session
+                    .wait_with_live_model(observer, self.settle_recorded_recovery(records))
+                    .await
+                    .and(Err(error))
             } else if prior_result.is_ok() && lifecycle {
                 let states = session.extension_states();
                 self.observe_active_lifecycle_with_inputs(
@@ -1069,11 +1182,21 @@ impl Agent<'_> {
                 prior_result
             };
             prior_result = Ok(());
+            // Active lifecycle delivery can return successfully when its
+            // cancellation branch drops a pending callback.
+            let start = if start.is_ok() && cancel.is_cancelled() {
+                Err(Error::Cancelled)
+            } else {
+                start
+            };
 
             let started = resuming_failed_activity || start.is_ok();
             let mut retry_attempt = 0;
             let mut result = match start {
                 Ok(()) => {
+                    if !in_process_continuation {
+                        on_started(run_id);
+                    }
                     let mut retry_observer = |event: Notification<'_>| {
                         match &event {
                             Notification::Retry(crate::RetryEvent::Start { attempt, .. }) => {
@@ -1103,6 +1226,7 @@ impl Agent<'_> {
                             followups,
                             cancel,
                             &mut retry_observer,
+                            tool_call_sink,
                         )))
                         .await;
                     ui_events.finish(&mut retry_observer).await;
@@ -1129,8 +1253,11 @@ impl Agent<'_> {
                 result = Err(error);
             }
             let settled = ensure_settled(session.operations()).is_ok();
-            if settled {
-                apply_settled_after_turn(session, observer)?;
+            if settled
+                && let Err(error) = apply_settled_after_turn(session, observer)
+                && !preflight_failed
+            {
+                return Err(error);
             }
             let mut ended = false;
             if boundary
@@ -1193,8 +1320,21 @@ impl Agent<'_> {
                     continue;
                 }
             }
-            self.finish_run(session, run_id, &result, lifecycle, ended, observer)
-                .await?;
+            let finish = self
+                .finish_run(
+                    session,
+                    run_id,
+                    &result,
+                    lifecycle && !preflight_failed,
+                    ended,
+                    observer,
+                )
+                .await;
+            // A poisoned journal can also reject the final run marker. Keep
+            // the original preparation error that caused the failure.
+            if !preflight_failed {
+                finish?;
+            }
             return result;
         }
     }
@@ -1281,34 +1421,37 @@ impl Agent<'_> {
             )
             .await
         } else {
-            self.observe_lifecycle(end, &session.extension_states(), None, observer)
+            let states = session.extension_states();
+            let mut errors = Vec::new();
+            session
+                .wait_with_live_model(
+                    observer,
+                    crate::lifecycle::notify(
+                        self.registry,
+                        end,
+                        &states,
+                        self.limits.model_timeout,
+                        &mut |event| {
+                            if let Notification::ExtensionLifecycleError {
+                                extension,
+                                event,
+                                message,
+                            } = event
+                            {
+                                errors.push((extension.to_owned(), event, message.to_owned()));
+                            }
+                        },
+                    ),
+                )
                 .await;
-            Ok(())
-        }
-    }
-
-    async fn observe_lifecycle(
-        &self,
-        event: crate::LifecycleEvent,
-        states: &ExtensionStates,
-        cancel: Option<&CancellationToken>,
-        observer: &mut Observer<'_>,
-    ) {
-        let notify = crate::lifecycle::notify(
-            self.registry,
-            event,
-            states,
-            self.limits.model_timeout,
-            observer,
-        );
-        if let Some(cancel) = cancel {
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {}
-                _ = notify => {}
+            for (extension, event, message) in &errors {
+                observer(Notification::ExtensionLifecycleError {
+                    extension,
+                    event,
+                    message,
+                });
             }
-        } else {
-            notify.await;
+            Ok(())
         }
     }
 
@@ -1398,8 +1541,10 @@ impl Agent<'_> {
                 self.limits.model_timeout,
                 &mut collect,
                 host,
+                None,
             );
             tokio::pin!(notify);
+            let live_model = session.live_model.clone();
             loop {
                 let (message, reply) = if let Some(scoped) = &mut agent_start_incoming {
                     tokio::select! {
@@ -1417,6 +1562,10 @@ impl Agent<'_> {
                             }
                             (message, reply)
                         }
+                        control = crate::LiveModelControl::ready(live_model.as_ref()) => {
+                            control.commit_pending(session, observer);
+                            continue;
+                        }
                         Some(input) = receive_input(&mut inputs) => {
                             queue_input(session, input.into(), observer)?;
                             continue;
@@ -1426,6 +1575,10 @@ impl Agent<'_> {
                     tokio::select! {
                         biased;
                         Some(request) = incoming.recv() => request,
+                        control = crate::LiveModelControl::ready(live_model.as_ref()) => {
+                            control.commit_pending(session, observer);
+                            continue;
+                        }
                         Some(input) = receive_input(&mut inputs) => {
                             queue_input(session, input.into(), observer)?;
                             continue;
@@ -1663,6 +1816,7 @@ impl Agent<'_> {
         Ok(requested)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn drive<T: Into<AgentInput> + Send>(
         &self,
         session: &mut Session,
@@ -1671,6 +1825,7 @@ impl Agent<'_> {
         followups: &mut mpsc::Receiver<T>,
         cancel: &CancellationToken,
         observer: &mut Observer<'_>,
+        tool_call_sink: Option<&crate::sdk::ModelToolCallSink>,
     ) -> Result<String> {
         let DriveStart {
             input,
@@ -1939,7 +2094,9 @@ impl Agent<'_> {
         let mut settled = HashSet::new();
         if !settled_previous_pass {
             for (id, usage, metadata) in durable_recovery_usage(session, run_id) {
-                self.settle_usage(id, &usage, &metadata).await?;
+                session
+                    .wait_with_live_model(observer, self.settle_usage(id, &usage, &metadata))
+                    .await?;
                 settled.insert(id);
             }
         }
@@ -1947,14 +2104,18 @@ impl Agent<'_> {
             && metadata.finish_reason.as_deref() == Some("length")
             && settled.insert(*id)
         {
-            self.settle_usage(*id, usage, metadata).await?;
+            session
+                .wait_with_live_model(observer, self.settle_usage(*id, usage, metadata))
+                .await?;
         }
         let saved_summary =
             completed_overflow_summary(session, run_id, "pi-rs:overflow-recovery", self.model_name);
         if let Some((_, _, _, _, id, usage, metadata)) = &saved_summary
             && settled.insert(*id)
         {
-            self.settle_usage(*id, usage, metadata).await?;
+            session
+                .wait_with_live_model(observer, self.settle_usage(*id, usage, metadata))
+                .await?;
         }
         let saved_summary_id = saved_summary.as_ref().map(|(_, _, _, _, id, _, _)| *id);
         let excluded = [pending_id, saved_summary_id];
@@ -1994,8 +2155,10 @@ impl Agent<'_> {
             .limits
             .output_tokens_per_run
             .saturating_sub(output_used.min(u64::from(u32::MAX)) as u32);
-        let mut compacted =
-            overflow_recovery_state(session, run_id).is_some_and(|state| state.compacted);
+        // An interrupted pre-start attempt also spends this run's bounded
+        // pre-request compaction attempt. It may already have called a provider.
+        let mut compacted = crate::before_agent_start::compaction_start(&branch, run_id).is_some()
+            || overflow_recovery_state(session, run_id).is_some_and(|state| state.compacted);
         let mut retry_attempt = 0;
         let mut recovery_marker_created_in_run = false;
         let lifecycle = crate::lifecycle::enabled(self.registry);
@@ -2005,11 +2168,11 @@ impl Agent<'_> {
         while next_request_index < self.limits.model_requests {
             let request_index = next_request_index;
             next_request_index += 1;
-            let update = tokio::select! {
+            let update = session.wait_with_live_model(observer, async { tokio::select! {
                 biased;
-                _ = cancel.cancelled() => return Err(Error::Cancelled),
-                update = platform_time::timeout(self.limits.model_timeout, runtime_registry.refreshed()) => update.map_err(|_| Error::Config("tool catalog refresh timed out".into()))??,
-            };
+                _ = cancel.cancelled() => Err(Error::Cancelled),
+                update = platform_time::timeout(self.limits.model_timeout, runtime_registry.refreshed()) => update.unwrap_or_else(|_| Err(Error::Config("tool catalog refresh timed out".into()))),
+            } }).await?;
             if let Some(update) = update {
                 runtime_registry = update.registry;
                 if let Some(prompt) = update.system_prompt {
@@ -2020,6 +2183,9 @@ impl Agent<'_> {
             if cancel.is_cancelled() {
                 return Err(Error::Cancelled);
             }
+            if let Some(control) = session.live_model.clone() {
+                control.commit_pending(session, observer);
+            }
             // Use one adapter and its limits for the entire request and tool
             // dispatch. A selection received during streaming is used only
             // once this turn reaches a new request boundary.
@@ -2029,13 +2195,15 @@ impl Agent<'_> {
                 .and_then(crate::LiveModelControl::selection)
                 && selected
                     .as_ref()
-                    .is_none_or(|current| !Arc::ptr_eq(current, &next))
+                    .is_none_or(|current| !Arc::ptr_eq(current, &next.selection))
                 && pending.is_none()
                 && overflow_recovery_state(session, run_id)
                     .is_none_or(|recovery| recovery.compacted)
             {
-                session.apply_live_model_selection(&next, observer)?;
-                selected = Some(next);
+                if !next.journaled {
+                    session.apply_live_model_selection(&next.selection, observer)?;
+                }
+                selected = Some(next.selection);
             }
             let (model, model_name, limits) = selected.as_ref().map_or_else(
                 || (self.model, self.model_name, self.limits.clone()),
@@ -2136,14 +2304,24 @@ impl Agent<'_> {
                 } else {
                     0
                 };
-                let Some((spent, provided)) = active
+                let Some((spent, provided, retries)) = active
                     .summarize_prefix(
                         session,
                         &states,
                         SummaryScope {
+                            prestart: None,
                             retention,
                             instructions: None,
                             output_limit: summary_limit,
+                            retry_budget: (
+                                active
+                                    .limits
+                                    .model_requests
+                                    .saturating_sub(next_request_index.saturating_add(1)),
+                                budget
+                                    .saturating_sub(summary_limit)
+                                    .saturating_sub(active.model.minimum_output_tokens().max(1)),
+                            ),
                             cancellation: cancel,
                             reason: crate::CompactionTrigger::Overflow,
                             will_retry: true,
@@ -2157,6 +2335,7 @@ impl Agent<'_> {
                     return Err(Error::Budget);
                 };
                 budget -= spent;
+                next_request_index += retries;
                 states = session.extension_states();
                 compacted = true;
                 // A recovered length-stop reply was intentionally omitted.
@@ -2188,7 +2367,12 @@ impl Agent<'_> {
                         .await?;
                 }
                 if !settled.contains(&request) {
-                    active.settle_usage(request, &usage, &metadata).await?;
+                    session
+                        .wait_with_live_model(
+                            observer,
+                            active.settle_usage(request, &usage, &metadata),
+                        )
+                        .await?;
                 }
                 let allowance = recorded
                     .max_output_tokens
@@ -2289,16 +2473,16 @@ impl Agent<'_> {
                     active.limits.model_timeout,
                 );
                 let mutable_headers = header_hooks.is_some();
-                let preparation = tokio::select! {
+                let preparation = session.wait_with_live_model(observer, async { tokio::select! {
                     biased;
-                    _ = cancel.cancelled() => return Err(Error::Cancelled),
+                    _ = cancel.cancelled() => Err(Error::Cancelled),
                     result = platform_time::timeout(
                         active.limits.model_timeout,
                         crate::provider_hooks::ProviderHooks::scope(
                             header_hooks.clone(), active.model.prepare_context_with_tool_transcript(&request, &tool_transcript),
                         ),
                     ) => result.unwrap_or_else(|_| Err(Error::RetryableModel("model preparation timed out".into()))),
-                };
+                } }).await;
                 if let Some(hooks) = header_hooks {
                     hooks.report_errors(observer);
                 }
@@ -2334,12 +2518,16 @@ impl Agent<'_> {
                         }));
                         let sleep = platform_time::sleep(Duration::from_millis(delay_ms));
                         tokio::pin!(sleep);
+                        let live_model = session.live_model.clone();
                         let waited = loop {
                             tokio::select! {
                                 biased;
                                 _ = cancel.cancelled() => break Err(Error::Cancelled),
                                 _ = retry_wait.cancel.cancelled() => break Err(Error::Cancelled),
                                 _ = &mut sleep => break Ok(()),
+                                control = crate::LiveModelControl::ready(live_model.as_ref()) => {
+                                    control.commit_pending(session, observer);
+                                }
                                 Some(input) = followups.recv() => {
                                     if let Err(error) = queue_input(session, input.into(), observer) { break Err(error); }
                                 }
@@ -2406,12 +2594,16 @@ impl Agent<'_> {
                         }));
                         let sleep = platform_time::sleep(Duration::from_millis(delay_ms));
                         tokio::pin!(sleep);
+                        let live_model = session.live_model.clone();
                         let waited = loop {
                             tokio::select! {
                                 biased;
                                 _ = cancel.cancelled() => break Err(Error::Cancelled),
                                 _ = retry_wait.cancel.cancelled() => break Err(Error::Cancelled),
                                 _ = &mut sleep => break Ok(()),
+                                control = crate::LiveModelControl::ready(live_model.as_ref()) => {
+                                    control.commit_pending(session, observer);
+                                }
                                 Some(input) = followups.recv() => {
                                     if let Err(error) = queue_input(session, input.into(), observer) { break Err(error); }
                                 }
@@ -2425,7 +2617,9 @@ impl Agent<'_> {
                 };
                 attempt.transformed |= projected_system;
                 let budget_request = attempt.reservation_request();
-                let capacity = active.context_capacity(budget_request, cancel).await?;
+                let capacity = session
+                    .wait_with_live_model(observer, active.context_capacity(budget_request, cancel))
+                    .await?;
                 let input_tokens = capacity.map_or(0, |_| {
                     let estimate = session.context_budget_estimate();
                     active.request_budget_tokens(
@@ -2500,9 +2694,19 @@ impl Agent<'_> {
                         session,
                         &states,
                         SummaryScope {
+                            prestart: None,
                             retention,
                             instructions: None,
                             output_limit: summary_limit,
+                            retry_budget: (
+                                active
+                                    .limits
+                                    .model_requests
+                                    .saturating_sub(next_request_index.saturating_add(1)),
+                                budget
+                                    .saturating_sub(summary_limit)
+                                    .saturating_sub(active.model.minimum_output_tokens().max(1)),
+                            ),
                             cancellation: cancel,
                             reason: crate::CompactionTrigger::Threshold,
                             will_retry: false,
@@ -2512,8 +2716,9 @@ impl Agent<'_> {
                         Some(followups),
                     )
                     .await?;
-                    if let Some((spent, provided)) = summary {
+                    if let Some((spent, provided, retries)) = summary {
                         budget -= spent;
+                        next_request_index += retries;
                         states = session.extension_states();
                         compacted = true;
                         if provided {
@@ -2534,6 +2739,9 @@ impl Agent<'_> {
                     .iter()
                     .map(|spec| spec.name.clone())
                     .collect();
+                attempt.thinking_level = selected
+                    .as_ref()
+                    .map(|selection| selection.thinking.as_deref().unwrap_or("off").to_owned());
                 let allowance = attempt.request.max_output_tokens;
                 if lifecycle && retry_attempt == 0 {
                     active
@@ -2551,7 +2759,15 @@ impl Agent<'_> {
                     outcome: result,
                     partial_request,
                 } = active
-                    .reply(session, attempt, true, cancel, observer, Some(followups))
+                    .reply(
+                        session,
+                        attempt,
+                        true,
+                        cancel,
+                        observer,
+                        Some(followups),
+                        tool_call_sink,
+                    )
                     .await?;
                 if let Err(Error::Model(message) | Error::RetryableModel(message)) = &result
                     && crate::retry::context_overflow_error(message)
@@ -2567,9 +2783,19 @@ impl Agent<'_> {
                 {
                     continue;
                 }
+                if let Err(Error::Model(message) | Error::RetryableModel(message)) = &result
+                    && crate::retry::context_overflow_error(message)
+                    && session.auto_compaction_control().enabled()
+                    && overflow_recovery_attempted(session, run_id)
+                {
+                    publish_exhausted_overflow(
+                        "Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model.",
+                    );
+                }
                 let control = session.retry_control();
                 let settings = control.settings();
                 if let Err(Error::RetryableModel(message)) = &result
+                    && !crate::retry::context_overflow_error(message)
                     && settings.enabled
                     && retry_attempt < settings.max_retries
                     && request_index + 1 < active.limits.model_requests
@@ -2597,12 +2823,16 @@ impl Agent<'_> {
                     }));
                     let sleep = platform_time::sleep(Duration::from_millis(delay_ms));
                     tokio::pin!(sleep);
+                    let live_model = session.live_model.clone();
                     let waited = loop {
                         tokio::select! {
                             biased;
                             _ = cancel.cancelled() => break Err(Error::Cancelled),
                             _ = retry_wait.cancel.cancelled() => break Err(Error::Cancelled),
                             _ = &mut sleep => break Ok(()),
+                            control = crate::LiveModelControl::ready(live_model.as_ref()) => {
+                                control.commit_pending(session, observer);
+                            }
                             Some(input) = followups.recv() => {
                                 if let Err(error) = queue_input(session, input.into(), observer) { break Err(error); }
                             }
@@ -2658,6 +2888,14 @@ impl Agent<'_> {
                 recovery_marker_created_in_run = true;
                 continue;
             }
+            if recoverable_length
+                && session.auto_compaction_control().enabled()
+                && overflow_recovery_attempted(session, run_id)
+            {
+                publish_exhausted_overflow(
+                    "Truncated response recovery failed after one compact-and-retry attempt.",
+                );
+            }
             let finished = reply.invocations.is_empty();
             let answer = finished.then(|| reply.content.clone());
             let invocations = reply.invocations.clone();
@@ -2677,11 +2915,13 @@ impl Agent<'_> {
             let dispatch_update = if invocations.is_empty() || truncated {
                 Ok(None)
             } else {
+                session.wait_with_live_model(observer, async {
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => Err(Error::Cancelled),
                     update = platform_time::timeout(active.limits.model_timeout, active.registry.refreshed_for_dispatch()) => update.unwrap_or_else(|_| Err(Error::Config("tool catalog refresh timed out".into()))),
                 }
+                }).await
             };
             let dispatch_update = match dispatch_update {
                 Ok(update) => update,
@@ -2823,6 +3063,198 @@ impl Agent<'_> {
         Err(Error::Budget)
     }
 
+    /// Settle the recorded summary request and report a confirmed allowance overrun.
+    async fn settle_interrupted_prestart_compaction(
+        &self,
+        session: &mut Session,
+        run_id: Uuid,
+        observer: &mut Observer<'_>,
+    ) -> Result<bool> {
+        let branch = session.branch();
+        // A checkout can rewind context, but it cannot undo a summary dispatch.
+        if crate::before_agent_start::compaction_on_another_branch(session, &branch, run_id) {
+            return Err(Error::Session(
+                "resume pre-start compaction from the branch that recorded its attempt".into(),
+            ));
+        }
+        if let Some(started_at) = crate::before_agent_start::interrupted_compaction(&branch, run_id)
+        {
+            let following = &branch[branch.partition_point(|record| record.id <= started_at)..];
+            // A retry is dispatched only after settling the previous attempt.
+            // Reconcile the latest dispatch unless the compaction was committed.
+            if !following.iter().any(|record| {
+                record.run_id == Some(run_id) && matches!(record.event, Event::Compacted { .. })
+            }) && let Some((id, allowance)) =
+                following
+                    .iter()
+                    .rev()
+                    .find_map(|record| match record.event {
+                        Event::ModelRequested {
+                            request_id: Some(id),
+                            max_output_tokens,
+                            ..
+                        } if record.run_id == Some(run_id) => Some((id, max_output_tokens)),
+                        _ => None,
+                    })
+            {
+                let (usage, metadata) = following
+                    .iter()
+                    .find_map(|record| match &record.event {
+                        Event::ModelFinished {
+                            request_id,
+                            usage,
+                            metadata,
+                            ..
+                        } if *request_id == id => Some((usage.clone(), metadata.clone())),
+                        _ => None,
+                    })
+                    .unwrap_or((UsageReport::Unconfirmed, ModelMetadata::default()));
+                session
+                    .wait_with_live_model(observer, self.settle_usage(id, &usage, &metadata))
+                    .await?;
+                return Ok(matches!(usage, UsageReport::Measured { usage }
+                    if usage.output_tokens > u64::from(allowance)));
+            }
+        }
+        Ok(false)
+    }
+
+    pub(crate) async fn compact_before_start<T: Into<AgentInput> + Send>(
+        &self,
+        session: &mut Session,
+        run_id: Uuid,
+        cancel: &CancellationToken,
+        observer: &mut Observer<'_>,
+        followups: &mut mpsc::Receiver<T>,
+    ) -> Result<bool> {
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let branch = session.branch();
+        let control = session.auto_compaction_control();
+        let tokens = self.compaction_tokens(session);
+        let Some(reserve) = tokens.reserve_tokens.filter(|_| control.enabled()) else {
+            return Ok(false);
+        };
+        // The SDK may already have persisted this run's image prompt. Its
+        // content must not affect the decision about the prior conversation.
+        let history_end = branch.iter().position(|record| matches!(
+            record.event,
+            Event::User { input_id: Some(id), .. } | Event::UserWithImages { input_id: Some(id), .. }
+                if id == run_id
+        )).unwrap_or(branch.len());
+        let history_before = branch.get(history_end).map(|record| record.id);
+        let history = &branch[..history_end];
+        let latest_boundary = history.iter().rposition(|record| {
+            matches!(
+                record.event,
+                Event::Assistant { .. } | Event::Compacted { .. }
+            )
+        });
+        let Some(index) = latest_boundary else {
+            return Ok(false);
+        };
+        let Event::Assistant { request_id, .. } = history[index].event else {
+            return Ok(false);
+        };
+        // A silent-overflow recovery can intentionally leave the old answer
+        // visible. Respect its durable skip when checking the next prompt.
+        let skipped =
+            request_id.is_some_and(|id| {
+                let id = id.to_string();
+                history[index + 1..].iter().any(|record| matches!(&record.event,
+                Event::SourceEntry { format, entry }
+                    if format == "pi-rs:silent-overflow-skipped-v1" && entry["requestId"] == id
+            ))
+            });
+        if skipped || ensure_settled(session.operations()).is_err() {
+            return Ok(false);
+        }
+        let window = match self.limits.context_window {
+            Some(window) => Some(window),
+            None => tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(Error::Cancelled),
+                result = platform_time::timeout(self.limits.model_timeout, self.model.context_window(self.model_name)) =>
+                    result.ok().flatten(),
+            },
+        };
+        let Some(window) = window.filter(|window| *window > 0) else {
+            return Ok(false);
+        };
+        let tokens_before = session.context_usage_estimate_for_branch(history).tokens;
+        if tokens_before <= u64::from(window).saturating_sub(reserve) || !control.enabled() {
+            return Ok(false);
+        }
+        let mut retention =
+            configured_retention_for_branch(session, history, tokens.keep_recent_tokens, 1);
+        let Some(boundary) = retention.boundary else {
+            return Ok(false);
+        };
+        retention.keep_turns += usize::from(history_end < branch.len());
+        if !has_summary_prefix(session, Some(boundary)) {
+            return Ok(false);
+        }
+        let summary_budget = self
+            .limits
+            .output_tokens_per_request
+            .min(512)
+            .min(self.limits.output_tokens_per_run / 2);
+        let model_summary_available = self.limits.model_requests > 1
+            && summary_budget >= self.model.minimum_output_tokens().max(1);
+        if !model_summary_available
+            && !self
+                .registry
+                .extensions
+                .iter()
+                .any(|extension| extension.handles_before_summary_compaction())
+        {
+            return Ok(false);
+        }
+
+        let states = self.migrate(session, observer)?;
+        commit(
+            session,
+            Event::SourceEntry {
+                format: crate::before_agent_start::COMPACTION_FORMAT.into(),
+                entry: serde_json::Value::Null,
+            },
+            observer,
+        )?;
+        self.summarize_prefix(
+            session,
+            &states,
+            SummaryScope {
+                prestart: Some(PrestartSummary {
+                    history_before,
+                    tokens_before,
+                }),
+                retention,
+                instructions: None,
+                output_limit: if model_summary_available {
+                    summary_budget
+                } else {
+                    0
+                },
+                retry_budget: (
+                    self.limits.model_requests.saturating_sub(2),
+                    (self.limits.output_tokens_per_run / 2).saturating_sub(summary_budget),
+                ),
+                cancellation: cancel,
+                reason: crate::CompactionTrigger::Threshold,
+                will_retry: false,
+                skip_without_model: !model_summary_available,
+            },
+            observer,
+            Some(followups),
+        )
+        .await?;
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        Ok(true)
+    }
+
     async fn compact_silent_overflow<T: Into<AgentInput> + Send>(
         &self,
         session: &mut Session,
@@ -2867,7 +3299,12 @@ impl Agent<'_> {
                         self.model_name,
                     )
             {
-                self.settle_usage(request_id, &usage, &metadata).await?;
+                session
+                    .wait_with_live_model(
+                        observer,
+                        self.settle_usage(request_id, &usage, &metadata),
+                    )
+                    .await?;
                 self.commit_recovered_overflow(
                     session, summary, retention, states, billing, cancel, observer, followups,
                     false,
@@ -2881,12 +3318,15 @@ impl Agent<'_> {
             if following.iter().any(|record| matches!(&record.event, Event::SourceEntry { format, .. } if format == "pi-rs:silent-overflow-skipped-v1")) {
                 return Ok(());
             }
-            let summary_request = following.iter().find_map(|record| match &record.event {
-                Event::ModelRequested { request_id, .. } if record.run_id == Some(run_id) => {
-                    Some(*request_id)
-                }
-                _ => None,
-            });
+            let summary_request = following
+                .iter()
+                .rev()
+                .find_map(|record| match &record.event {
+                    Event::ModelRequested { request_id, .. } if record.run_id == Some(run_id) => {
+                        Some(*request_id)
+                    }
+                    _ => None,
+                });
             let summary_id = match summary_request {
                 Some(Some(id)) => Some(id),
                 Some(None) => {
@@ -2909,7 +3349,9 @@ impl Agent<'_> {
                         _ => None,
                     })
                     .unwrap_or((UsageReport::Unconfirmed, ModelMetadata::default()));
-                self.settle_usage(id, &usage, &metadata).await?;
+                session
+                    .wait_with_live_model(observer, self.settle_usage(id, &usage, &metadata))
+                    .await?;
             }
             commit(
                 session,
@@ -3057,9 +3499,24 @@ impl Agent<'_> {
                 session,
                 states,
                 SummaryScope {
+                    prestart: None,
                     retention,
                     instructions: None,
                     output_limit,
+                    retry_budget: (
+                        self.limits
+                            .model_requests
+                            .saturating_sub(requests_used.saturating_add(1)),
+                        self.limits
+                            .output_tokens_per_run
+                            .saturating_sub(
+                                output_used
+                                    .unwrap_or(u64::from(u32::MAX))
+                                    .min(u64::from(u32::MAX))
+                                    as u32,
+                            )
+                            .saturating_sub(output_limit),
+                    ),
                     cancellation: cancel,
                     reason: crate::CompactionTrigger::Overflow,
                     will_retry: false,
@@ -3109,6 +3566,7 @@ impl Agent<'_> {
         will_retry: bool,
     ) -> Result<()> {
         let reason = crate::CompactionTrigger::Overflow;
+        crate::sdk::publish_compaction_update(reason, &AutoCompactionUpdate::Started);
         notify_auto_compaction(reason, AutoCompactionUpdate::Started, observer);
         let result = self
             .commit_compaction_with_host(
@@ -3120,6 +3578,7 @@ impl Agent<'_> {
                 states,
                 billing,
                 Some(retention),
+                None,
                 None,
                 cancel,
                 observer,
@@ -3141,11 +3600,9 @@ impl Agent<'_> {
             },
             Err(error) => compaction_failed_event(reason, error, cancel),
         };
-        notify_auto_compaction(
-            reason,
-            auto_compaction_update(session, event, will_retry),
-            observer,
-        );
+        let update = auto_compaction_update(session, event, will_retry);
+        crate::sdk::publish_compaction_update(reason, &update);
+        notify_auto_compaction(reason, update, observer);
         result.map(|_| ())
     }
 
@@ -3287,6 +3744,7 @@ impl Agent<'_> {
         } else {
             None
         };
+        let live_model = session.live_model.clone();
         for extension in &self.registry.extensions {
             let mut portable = portable_request(&request);
             let mut guarded = crate::ContextRequest::new(&mut portable);
@@ -3330,6 +3788,9 @@ impl Agent<'_> {
                             }
                         }
                         _ = cancel.cancelled() => return Err(Error::Cancelled),
+                        control = crate::LiveModelControl::ready(live_model.as_ref()) => {
+                            control.commit_pending(session, observer);
+                        }
                         result = &mut future => break result.map_err(|_| Error::Config("request context hook timed out".into()))?,
                     }
                 }
@@ -3390,6 +3851,9 @@ impl Agent<'_> {
                             }
                         }
                         _ = cancel.cancelled() => return Err(Error::Cancelled),
+                        control = crate::LiveModelControl::ready(live_model.as_ref()) => {
+                            control.commit_pending(session, observer);
+                        }
                         result = &mut future => break result.map_err(|_| Error::Config("context with system hook timed out".into()))?,
                     }
                 }
@@ -3518,11 +3982,15 @@ impl Agent<'_> {
                     .prepare_tool_dispatch(&request, &declarations, &dispatch_context),
             );
             tokio::pin!(preparing);
+            let live_model = session.live_model.clone();
             let prepared = loop {
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Err(Error::Cancelled),
                     result = &mut preparing => break result.map_err(|_| Error::RetryableModel("tool dispatch preparation timed out".into()))??,
+                    control = crate::LiveModelControl::ready(live_model.as_ref()) => {
+                        control.commit_pending(session, observer);
+                    }
                     Some(input) = receive_input(&mut inputs) => queue_input(session, input.into(), observer)?,
                 }
             };
@@ -3549,6 +4017,7 @@ impl Agent<'_> {
             transformed,
             known_loadout: !transformed,
             configuration,
+            thinking_level: None,
         })
     }
 
@@ -3561,6 +4030,7 @@ impl Agent<'_> {
         cancel: &CancellationToken,
         observer: &mut Observer<'_>,
         mut inputs: Option<&mut mpsc::Receiver<T>>,
+        tool_call_sink: Option<&crate::sdk::ModelToolCallSink>,
     ) -> Result<ReplyAttempt> {
         let PreparedAttempt {
             request,
@@ -3570,6 +4040,7 @@ impl Agent<'_> {
             transformed,
             known_loadout,
             configuration,
+            thinking_level,
         } = attempt;
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
@@ -3603,30 +4074,38 @@ impl Agent<'_> {
             context_configuration_sha256: configuration,
             tool_decision: None,
         };
-        if let Some(prepared) = &prepared {
+        let record = if let Some(prepared) = &prepared {
             let decision = prepared
                 .decision_snapshot()
                 .clone()
                 .with_registered_tools(self.registry)
                 .map_err(|error| Error::Session(error.to_string()))?;
-            let record = session.append_tool_decision_request(
+            session.append_tool_decision_request(
                 requested,
                 &decision,
                 &request,
                 prepared.dispatch_request(),
                 &declarations,
-            )?;
-            observer(Notification::Committed(record));
+            )?
         } else {
-            commit(session, requested, observer)?;
-        }
+            session.append(requested)?
+        };
+        crate::live_model::with_request_thinking(thinking_level, || {
+            observer(Notification::Committed(record));
+        });
         observer(Notification::Request(&portable_request(&request)));
         const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
-        const MAX_ENRICHED_ITEMS: usize = 256;
+        const MAX_ENRICHED_ITEMS: usize = content_order::MAX_INDEXED_ITEMS;
         const MAX_LEGACY_TEXT_SEGMENTS: usize = 128;
         let mut metadata = ModelMetadata::default();
         let mut display_candidate = display_layout::Candidate::default();
         let mut tool_delta_bytes = 0_usize;
+        let mut tool_items = tool_items::ToolItems::default();
+        // SDK receivers can subscribe at any point in the attempt. Keep its
+        // layout from the start whenever the session can publish updates.
+        let mut tool_call_events = tool_call_sink
+            .filter(|sink| retain_reply && sink.upgrade().is_some())
+            .map(|sink| (sink, content_order::ContentOrder::default()));
         let mut reasoning_delta_bytes = 0_usize;
         let mut text_item_ids = std::collections::HashMap::<u64, usize>::new();
         let mut text_parts = Vec::<String>::new();
@@ -3657,11 +4136,22 @@ impl Agent<'_> {
                 )
             })
             .flatten();
+        let mut input_failed = false;
+        let live_model = session.live_model.clone();
         let collect = async {
+            macro_rules! notify_content {
+                ($event:expr) => {
+                    with_assistant_content_request(retain_reply.then_some(request_id), || {
+                        observer($event)
+                    })
+                };
+            }
             macro_rules! message_update {
                 ($update:expr) => {
                     if let Some(hooks) = &mut message_hooks {
-                        hooks.update(&text_parts, $update).await;
+                        session
+                            .wait_with_live_model(observer, hooks.update(&text_parts, $update))
+                            .await;
                     }
                 };
             }
@@ -3687,18 +4177,29 @@ impl Agent<'_> {
             };
             let opening =
                 crate::provider_hooks::ProviderHooks::scope(provider_hooks.clone(), opening);
+            let opening =
+                crate::types::scope_model_tool_call_boundaries(tool_call_events.is_some(), opening);
             tokio::pin!(opening);
             let mut stream = loop {
                 tokio::select! {
                     opened = &mut opening => break opened?,
-                    Some(input) = receive_input(&mut inputs) => queue_input(session, input.into(), observer)?,
+                    control = crate::LiveModelControl::ready(live_model.as_ref()) => {
+                        control.commit_pending(session, observer);
+                    }
+                    Some(input) = receive_input(&mut inputs) => {
+                        queue_input(session, input.into(), observer).inspect_err(|_| input_failed = true)?;
+                    }
                 }
             };
             loop {
                 let event = tokio::select! {
                     event = crate::provider_hooks::ProviderHooks::scope(provider_hooks.clone(), stream.next()) => event,
+                    control = crate::LiveModelControl::ready(live_model.as_ref()) => {
+                        control.commit_pending(session, observer);
+                        continue;
+                    }
                     Some(input) = receive_input(&mut inputs) => {
-                        queue_input(session, input.into(), observer)?;
+                        queue_input(session, input.into(), observer).inspect_err(|_| input_failed = true)?;
                         continue;
                     }
                 };
@@ -3707,9 +4208,32 @@ impl Agent<'_> {
                 };
                 let event = event?;
                 if let Some(hooks) = &mut message_hooks {
-                    hooks.start(false).await;
+                    session
+                        .wait_with_live_model(observer, hooks.start(false))
+                        .await;
+                }
+                if let Some(index) = event.assistant_content_start_index() {
+                    if let Some((_, content_order)) = &mut tool_call_events {
+                        content_order.observe_legacy_start(index);
+                    }
+                    continue;
+                }
+                if let Some((index, call)) = event.tool_call_end_ref() {
+                    if let Some((sink, content_order)) = &mut tool_call_events
+                        && tool_items.close(index, call)
+                    {
+                        let position = content_order.tool(index, event.assistant_content_index());
+                        crate::sdk::emit_model_tool_call(sink, request_id, index, position, || {
+                            crate::ModelToolCallUpdate::End { call: call.clone() }
+                        });
+                    }
+                    continue;
                 }
                 let redacted_start = event.is_redacted_start();
+                let content_index_hint = event.assistant_content_index();
+                if let Some((_, content_order)) = &mut tool_call_events {
+                    content_order.observe(&event.event, content_index_hint);
+                }
                 display_candidate.observe(&event.event);
                 match event.event {
                     EnrichedModelEvent::Legacy(ModelEvent::Text(delta)) => {
@@ -3753,7 +4277,7 @@ impl Agent<'_> {
                             content_index: index
                         });
                         with_text_event_metadata(TextEventMetadata::Start { index }, || {
-                            observer(Notification::Text(""))
+                            notify_content!(Notification::Text(""))
                         });
                     }
                     EnrichedModelEvent::TextDelta { index, delta } => {
@@ -3784,7 +4308,7 @@ impl Agent<'_> {
                             delta: delta.clone(),
                         });
                         with_text_event_metadata(TextEventMetadata::Delta { index }, || {
-                            observer(Notification::Text(&delta))
+                            notify_content!(Notification::Text(&delta))
                         });
                     }
                     EnrichedModelEvent::TextEnd {
@@ -3826,7 +4350,7 @@ impl Agent<'_> {
                                 index,
                                 content: final_content,
                             },
-                            || observer(Notification::Text("")),
+                            || notify_content!(Notification::Text("")),
                         );
                     }
                     EnrichedModelEvent::Legacy(ModelEvent::Reasoning(delta)) => {
@@ -3856,7 +4380,7 @@ impl Agent<'_> {
                             });
                             with_reasoning_event_metadata(
                                 ReasoningEventMetadata::Delta { index },
-                                || observer(Notification::Reasoning(&delta)),
+                                || notify_content!(Notification::Reasoning(&delta)),
                             );
                         }
                     }
@@ -3872,7 +4396,7 @@ impl Agent<'_> {
                         with_redacted_reasoning_start(redacted_start, || {
                             with_reasoning_event_metadata(
                                 ReasoningEventMetadata::Start { index },
-                                || observer(Notification::Reasoning("")),
+                                || notify_content!(Notification::Reasoning("")),
                             );
                         });
                     }
@@ -3896,7 +4420,7 @@ impl Agent<'_> {
                         });
                         with_reasoning_event_metadata(
                             ReasoningEventMetadata::End { index, content },
-                            || observer(Notification::Reasoning("")),
+                            || notify_content!(Notification::Reasoning("")),
                         );
                     }
                     EnrichedModelEvent::Legacy(ModelEvent::ToolCallDelta(delta)) => {
@@ -3910,6 +4434,46 @@ impl Agent<'_> {
                             message_update!(AssistantMessageUpdate::ToolCallDelta {
                                 tool_call: delta.clone()
                             });
+                            if let Some((sink, content_order)) = &mut tool_call_events
+                                && let Some(first) = tool_items.observe(&delta)
+                            {
+                                let position = content_order.tool(delta.index, content_index_hint);
+                                if first {
+                                    crate::sdk::emit_model_tool_call(
+                                        sink,
+                                        request_id,
+                                        delta.index,
+                                        position,
+                                        || crate::ModelToolCallUpdate::Start {
+                                            id: delta.id.clone(),
+                                            name: delta.name.clone(),
+                                        },
+                                    );
+                                }
+                                if !delta.arguments.is_empty()
+                                    || (!first && (!delta.id.is_empty() || !delta.name.is_empty()))
+                                {
+                                    crate::sdk::emit_model_tool_call(
+                                        sink,
+                                        request_id,
+                                        delta.index,
+                                        position,
+                                        || crate::ModelToolCallUpdate::Delta {
+                                            id: if first {
+                                                String::new()
+                                            } else {
+                                                delta.id.clone()
+                                            },
+                                            name: if first {
+                                                String::new()
+                                            } else {
+                                                delta.name.clone()
+                                            },
+                                            arguments: delta.arguments.clone(),
+                                        },
+                                    );
+                                }
+                            }
                             observer(Notification::ToolCallDelta(&delta));
                         }
                     }
@@ -3933,6 +4497,36 @@ impl Agent<'_> {
                                 operation_id: Uuid::new_v4(),
                                 call,
                             });
+                        }
+                        if let Some((sink, content_order)) = &mut tool_call_events {
+                            for (index, call, needs_start) in tool_items.finish(
+                                invocations.iter().map(|item| &item.call),
+                                |index| {
+                                    text_item_ids.contains_key(&index)
+                                        || reasoning_item_ids.contains(&index)
+                                },
+                            ) {
+                                let position = content_order.tool(index, None);
+                                if needs_start {
+                                    crate::sdk::emit_model_tool_call(
+                                        sink,
+                                        request_id,
+                                        index,
+                                        position,
+                                        || crate::ModelToolCallUpdate::Start {
+                                            id: call.id.clone(),
+                                            name: call.name.clone(),
+                                        },
+                                    );
+                                }
+                                crate::sdk::emit_model_tool_call(
+                                    sink,
+                                    request_id,
+                                    index,
+                                    position,
+                                    || crate::ModelToolCallUpdate::End { call: call.clone() },
+                                );
+                            }
                         }
                         return Ok(Reply {
                             request_id,
@@ -3966,12 +4560,15 @@ impl Agent<'_> {
                         .collect();
                     // A complete provider response must be journaled consistently.
                     // Finish the bounded edits even if cancellation arrived while observing.
-                    let edited = hooks
-                        .end(
-                            &reply.content,
-                            &calls,
-                            crate::MessageStatus::Complete,
-                            MAX_RESPONSE_BYTES,
+                    let edited = session
+                        .wait_with_live_model(
+                            observer,
+                            hooks.end(
+                                &reply.content,
+                                &calls,
+                                crate::MessageStatus::Complete,
+                                MAX_RESPONSE_BYTES,
+                            ),
                         )
                         .await;
                     if let Some(content) = edited {
@@ -3990,7 +4587,12 @@ impl Agent<'_> {
                         crate::MessageStatus::Failed
                     };
                     let partial = text_parts.concat();
-                    hooks.fail(&partial, status, MAX_RESPONSE_BYTES).await;
+                    session
+                        .wait_with_live_model(
+                            observer,
+                            hooks.fail(&partial, status, MAX_RESPONSE_BYTES),
+                        )
+                        .await;
                 }
             }
             hooks.report_errors(observer);
@@ -4104,11 +4706,16 @@ impl Agent<'_> {
         with_record_event_metadata(record_id, record_metadata, || {
             observer(Notification::Committed(record));
         });
-        self.settle_usage(request_id, &usage, &metadata).await?;
-        Ok(ReplyAttempt {
-            outcome: result,
-            partial_request: partial_failure.map(|_| request_id),
-        })
+        session
+            .wait_with_live_model(observer, self.settle_usage(request_id, &usage, &metadata))
+            .await?;
+        match result {
+            Err(error) if input_failed => Err(error),
+            outcome => Ok(ReplyAttempt {
+                outcome,
+                partial_request: partial_failure.map(|_| request_id),
+            }),
+        }
     }
 
     async fn settle_usage(
@@ -4852,7 +5459,7 @@ impl Agent<'_> {
         ensure_settled(session.operations())?;
         let states = self.migrate(session, observer)?;
         self.commit_compaction_with_host::<AgentInput>(
-            session, compaction, &states, None, None, None, cancel, observer, None,
+            session, compaction, &states, None, None, None, None, cancel, observer, None,
         )
         .await
         .map(|_| ())
@@ -4873,6 +5480,7 @@ impl Agent<'_> {
             session,
             compaction,
             &states,
+            None,
             None,
             None,
             None,
@@ -4936,6 +5544,7 @@ impl Agent<'_> {
             &states,
             None,
             Some(retention),
+            None,
             None,
             cancel,
             observer,
@@ -5511,7 +6120,7 @@ impl Agent<'_> {
                 )
                 .await?;
             let attempt = match Box::pin(
-                self.reply::<AgentInput>(session, prepared, false, cancel, observer, None),
+                self.reply::<AgentInput>(session, prepared, false, cancel, observer, None, None),
             )
             .await
             {
@@ -5581,6 +6190,7 @@ impl Agent<'_> {
             Err(error) => {
                 let event =
                     compaction_failed_event(crate::CompactionTrigger::Manual, &error, cancel);
+                publish_compaction_failure(crate::CompactionTrigger::Manual, &event);
                 let idle = session.current_run_id().is_none();
                 if let Err(notification_error) = crate::lifecycle::notify_session_with_host(
                     self.registry,
@@ -5610,9 +6220,14 @@ impl Agent<'_> {
             session,
             &states,
             SummaryScope {
+                prestart: None,
                 retention,
                 instructions,
                 output_limit: limit,
+                retry_budget: (
+                    self.limits.model_requests.saturating_sub(1),
+                    self.limits.output_tokens_per_run.saturating_sub(limit),
+                ),
                 cancellation: cancel,
                 reason: crate::CompactionTrigger::Manual,
                 will_retry: false,
@@ -5632,10 +6247,11 @@ impl Agent<'_> {
         scope: SummaryScope<'_>,
         observer: &mut Observer<'_>,
         inputs: Option<&mut mpsc::Receiver<T>>,
-    ) -> Result<Option<(u32, bool)>> {
+    ) -> Result<Option<(u32, bool, usize)>> {
         let reason = scope.reason;
         let will_retry = scope.will_retry;
         let cancellation = scope.cancellation;
+        let prestart = scope.prestart.is_some();
         let mut progress = SummaryProgress::default();
         let result = self
             .summarize_prefix_inner(session, states, scope, observer, inputs, &mut progress)
@@ -5643,6 +6259,24 @@ impl Agent<'_> {
         if matches!(result, Ok(None)) {
             return Ok(None);
         }
+        // Only optional summary failures may fall back to the prompt. A
+        // checkpoint, settlement, or allowance failure must stop the run.
+        let optional_failure = prestart
+            && result
+                .as_ref()
+                .err()
+                .is_some_and(|error| match progress.failure {
+                    SummaryFailure::Optional => true,
+                    SummaryFailure::Fatal => false,
+                    SummaryFailure::ByError => matches!(
+                        error,
+                        Error::Model(_)
+                            | Error::RetryableModel(_)
+                            | Error::Extension { .. }
+                            | Error::Config(_)
+                            | Error::AuthorizationRequired { .. }
+                    ),
+                });
         let event = match &result {
             Ok(Some((_, from_extension))) => crate::LifecycleEvent::SessionCompact {
                 compaction_entry: Box::new(
@@ -5669,12 +6303,20 @@ impl Agent<'_> {
                 event
             }
         };
+        let publish = progress.reported || matches!(reason, crate::CompactionTrigger::Manual);
+        let failed = result.is_err();
+        if publish && failed {
+            publish_compaction_failure(reason, &event);
+        }
         let reported_event = progress.reported.then(|| event.clone());
         let idle = session.current_run_id().is_none();
         let metadata = match &event {
             crate::LifecycleEvent::SessionCompact {
                 compaction_entry, ..
-            } => session.record_metadata(compaction_entry.id).cloned(),
+            } => {
+                crate::sdk::capture_committed_compaction(session, compaction_entry);
+                session.record_metadata(compaction_entry.id).cloned()
+            }
             _ => None,
         };
         let notification = crate::lifecycle::notify_session_compaction_with_host(
@@ -5688,16 +6330,23 @@ impl Agent<'_> {
         )
         .await;
         if let Some(mut event) = reported_event {
-            if result.is_ok()
+            if (result.is_ok() || optional_failure)
                 && let Err(error) = &notification
             {
                 event = compaction_failed_event(reason, error, cancellation);
             }
             let update = auto_compaction_update(session, event, will_retry);
+            if !failed {
+                crate::sdk::publish_compaction_update(reason, &update);
+            }
             notify_auto_compaction(reason, update, observer);
         }
         if let Err(notification_error) = notification {
-            if result.is_ok() {
+            if result.is_ok() || optional_failure {
+                if !failed && matches!(reason, crate::CompactionTrigger::Manual) {
+                    let event = compaction_failed_event(reason, &notification_error, cancellation);
+                    publish_compaction_failure(reason, &event);
+                }
                 return Err(notification_error);
             }
             let message = notification_error.to_string();
@@ -5707,7 +6356,12 @@ impl Agent<'_> {
                 message: &message,
             });
         }
-        result.map(|value| value.map(|(spent, _)| (spent, progress.supplied_without_model)))
+        if optional_failure {
+            return Ok(None);
+        }
+        result.map(|value| {
+            value.map(|(spent, _)| (spent, progress.supplied_without_model, progress.retries))
+        })
     }
 
     async fn summarize_prefix_inner<T: Into<AgentInput> + Send>(
@@ -5720,9 +6374,11 @@ impl Agent<'_> {
         progress: &mut SummaryProgress,
     ) -> Result<Option<(u32, bool)>> {
         let SummaryScope {
+            prestart,
             retention,
             instructions,
             output_limit: limit,
+            retry_budget,
             cancellation: cancel,
             reason,
             will_retry,
@@ -5737,6 +6393,7 @@ impl Agent<'_> {
         let model_summary_available =
             limit >= minimum_output_tokens && self.limits.model_requests > 0;
         if !has_pre_summary_hook && !model_summary_available {
+            progress.failure = SummaryFailure::Optional;
             return Err(Error::Budget);
         }
         let before = retention.boundary;
@@ -5748,18 +6405,26 @@ impl Agent<'_> {
         if !skip_without_model {
             progress.start(reason, observer);
         }
+        let (branch_entries, tokens_before) = if has_pre_summary_hook {
+            let branch = session.branch();
+            let history = match prestart.and_then(|prior| prior.history_before) {
+                Some(id) => &branch[..branch.partition_point(|record| record.id < id)],
+                None => &branch,
+            };
+            (
+                history.iter().map(|entry| (*entry).clone()).collect(),
+                prestart.map_or_else(
+                    || session.context_usage_estimate_for_branch(history).tokens,
+                    |prior| prior.tokens_before,
+                ),
+            )
+        } else {
+            (Vec::new(), 0)
+        };
         let preparation = crate::CompactionPreparation {
-            branch_entries: if has_pre_summary_hook {
-                session.branch().into_iter().cloned().collect()
-            } else {
-                Vec::new()
-            },
+            branch_entries,
             first_kept_entry: before,
-            tokens_before: if has_pre_summary_hook {
-                session.context_usage_estimate().tokens
-            } else {
-                0
-            },
+            tokens_before,
             reason,
             will_retry,
             custom_instructions: instructions.map(str::to_owned),
@@ -5786,7 +6451,10 @@ impl Agent<'_> {
             )
             .await?;
             match result {
-                Ok(Some(result)) if result.cancel => return Err(Error::Cancelled),
+                Ok(Some(result)) if result.cancel => {
+                    progress.failure = SummaryFailure::Optional;
+                    return Err(Error::Cancelled);
+                }
                 Ok(Some(result)) => supplied = result.compaction,
                 Ok(None) => {}
                 Err(message) => observer(Notification::ExtensionLifecycleError {
@@ -5832,6 +6500,7 @@ impl Agent<'_> {
                 result.usage.map(|usage| (usage, None)),
                 Some(retained),
                 Some(&result),
+                prestart.map(|prior| prior.tokens_before),
                 cancel,
                 observer,
                 inputs,
@@ -5843,6 +6512,7 @@ impl Agent<'_> {
             if skip_without_model {
                 return Ok(None);
             }
+            progress.failure = SummaryFailure::Optional;
             return Err(Error::Budget);
         }
         abandon_turn_request_for_summary(session, observer)?;
@@ -5859,6 +6529,7 @@ impl Agent<'_> {
             .await?;
         request.max_output_tokens = request.max_output_tokens.min(limit);
         if request.max_output_tokens < minimum_output_tokens {
+            progress.failure = SummaryFailure::Optional;
             return Err(Error::Budget);
         }
         request.tools.clear();
@@ -5874,58 +6545,117 @@ impl Agent<'_> {
             content.push_str("\n\nAdditional focus: ");
             content.push_str(instructions);
         }
-        let prepared = tokio::select! {
+        let prepared = session.wait_with_live_model(observer, async {
+            tokio::select! {
             biased;
-            _ = cancel.cancelled() => return Err(Error::Cancelled),
+            _ = cancel.cancelled() => Err(Error::Cancelled),
             result = platform_time::timeout(self.limits.model_timeout, self.model.prepare_context(&request)) =>
-                result.map_err(|_| Error::Config("model preparation timed out".into()))??,
-        };
+                result.map_err(|_| Error::Config("model preparation timed out".into()))?,
+        }
+        }).await
+        .inspect_err(|error| progress.failure = SummaryFailure::from_model_error(error))?;
         let active = Agent {
             model: prepared.as_deref().unwrap_or(self.model),
             limits: self.limits.clone(),
             ..*self
         };
-        let attempt = active
-            .prepare_attempt(
-                session,
-                request,
-                false,
-                transformed,
-                cancel,
-                observer,
-                inputs.as_deref_mut(),
-            )
-            .await?;
-        if active
-            .exceeds_context(attempt.reservation_request(), cancel)
-            .await?
-        {
-            return Err(Error::Model(
-                "older context does not fit the summary request".into(),
-            ));
+        let mut spent_on_failures = 0;
+        let retry_control = session.retry_control();
+        let mut remaining = limit.saturating_add(retry_budget.1);
+        let outcome = async {
+            loop {
+                request.max_output_tokens = request.max_output_tokens.min(remaining);
+                let attempt = active
+                    .prepare_attempt(
+                        session, request.clone(), false, transformed, cancel, observer,
+                        inputs.as_deref_mut(),
+                    )
+                    .await?;
+                if session
+                    .wait_with_live_model(observer, active.exceeds_context(attempt.reservation_request(), cancel))
+                    .await?
+                {
+                    return Err(Error::Model("older context does not fit the summary request".into()));
+                }
+                if matches!(reason, crate::CompactionTrigger::Overflow) {
+                    commit(
+                        session,
+                        Event::SourceEntry {
+                            format: "pi-rs:overflow-retention-v1".into(),
+                            entry: serde_json::json!({"boundary":retention.boundary,"keepTurns":retention.keep_turns,"splitTurn":retention.split_turn}),
+                        },
+                        observer,
+                    )?;
+                }
+                let allowance = attempt.request.max_output_tokens;
+                let reply = active
+                    .reply(session, attempt, false, cancel, observer, inputs.as_deref_mut(), None)
+                    .await
+                    .inspect_err(|_| progress.failure = SummaryFailure::Fatal)?
+                    .outcome;
+                let settings = retry_control.settings();
+                let Err(Error::RetryableModel(message)) = &reply else {
+                    break reply.map(|reply| (reply, allowance));
+                };
+                remaining = remaining.saturating_sub(allowance);
+                if !settings.enabled
+                    || crate::retry::context_overflow_error(message)
+                    || progress.retries >= settings.max_retries as usize
+                    || progress.retries >= retry_budget.0
+                    || remaining < minimum_output_tokens
+                {
+                    break reply.map(|reply| (reply, allowance));
+                }
+                spent_on_failures += allowance;
+                progress.retries += 1;
+                let attempt = progress.retries as u32;
+                let delay_ms = settings.delay_ms(attempt);
+                let waiting = retry_control.begin_wait();
+                crate::sdk::publish_compaction_event(|| crate::CompactionEvent::RetryScheduled {
+                    reason, attempt, max_attempts: settings.max_retries, delay_ms,
+                    error_message: message.clone(),
+                });
+                let sleep = platform_time::sleep(Duration::from_millis(delay_ms));
+                tokio::pin!(sleep);
+                let live_model = session.live_model.clone();
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err(Error::Cancelled),
+                        _ = waiting.cancel.cancelled() => return Err(Error::Cancelled),
+                        _ = &mut sleep => break,
+                        control = crate::LiveModelControl::ready(live_model.as_ref()) => {
+                            control.commit_pending(session, observer);
+                        }
+                        Some(input) = async {
+                            match inputs.as_deref_mut() {
+                                Some(inputs) => inputs.recv().await,
+                                None => std::future::pending().await,
+                            }
+                        } => queue_input(session, input.into(), observer)
+                            .inspect_err(|_| progress.failure = SummaryFailure::Fatal)?,
+                    }
+                }
+                drop(waiting);
+                crate::sdk::publish_compaction_event(|| crate::CompactionEvent::RetryAttemptStarted { reason });
+            }
+        }.await;
+        if progress.retries > 0 {
+            crate::sdk::publish_compaction_event(|| crate::CompactionEvent::RetryFinished {
+                reason,
+            });
         }
-        if matches!(reason, crate::CompactionTrigger::Overflow) {
-            commit(
-                session,
-                Event::SourceEntry {
-                    format: "pi-rs:overflow-retention-v1".into(),
-                    entry: serde_json::json!({"boundary":retention.boundary,"keepTurns":retention.keep_turns,"splitTurn":retention.split_turn}),
-                },
-                observer,
-            )?;
+        let (reply, allowance) = outcome.inspect_err(|error| {
+            if !matches!(progress.failure, SummaryFailure::Fatal) {
+                progress.failure = SummaryFailure::from_model_error(error);
+            }
+        })?;
+        let output = reply
+            .usage
+            .map_or(u64::from(allowance), |usage| usage.output_tokens);
+        if output > u64::from(allowance) {
+            return Err(Error::Budget);
         }
-        let allowance = attempt.request.max_output_tokens;
-        let reply = active
-            .reply(
-                session,
-                attempt,
-                false,
-                cancel,
-                observer,
-                inputs.as_deref_mut(),
-            )
-            .await?
-            .outcome?;
         if reply.truncated {
             return Err(Error::Model(
                 "summary reached the output token limit".into(),
@@ -5935,12 +6665,6 @@ impl Agent<'_> {
             return Err(Error::Model(
                 "summary response attempted a tool call".into(),
             ));
-        }
-        let output = reply
-            .usage
-            .map_or(u64::from(allowance), |usage| usage.output_tokens);
-        if output > u64::from(allowance) {
-            return Err(Error::Budget);
         }
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
@@ -5959,12 +6683,13 @@ impl Agent<'_> {
                 billing,
                 Some(retention),
                 None,
+                prestart.map(|prior| prior.tokens_before),
                 cancel,
                 observer,
                 inputs,
             )
             .await?;
-        Ok(Some((output as u32, from_extension)))
+        Ok(Some((spent_on_failures + output as u32, from_extension)))
     }
 
     async fn context_capacity(
@@ -6007,6 +6732,7 @@ impl Agent<'_> {
         billing: Option<(Usage, Option<Box<crate::SummaryUsageMetadata>>)>,
         minimum_retention: Option<RetentionPlan>,
         extension_result: Option<&crate::ExtensionCompaction>,
+        prior_tokens: Option<u64>,
         cancel: &CancellationToken,
         observer: &mut Observer<'_>,
         mut inputs: Option<&mut mpsc::Receiver<T>>,
@@ -6110,7 +6836,7 @@ impl Agent<'_> {
         let (usage, usage_metadata) =
             billing.map_or((None, None), |(usage, metadata)| (Some(usage), metadata));
         let tokens_before = extension_result.map_or_else(
-            || session.context_usage_estimate().tokens,
+            || prior_tokens.unwrap_or_else(|| session.context_usage_estimate().tokens),
             |result| result.tokens_before,
         );
         let persist_metadata = (from_extension && extension_result.is_some())
@@ -6300,9 +7026,10 @@ fn durable_recovery_usage(
     {
         ids.push((id, false));
     }
+    // A retry is dispatched only after the preceding attempt was settled.
     if let Some(marker) = epoch.iter().rposition(|record| record.run_id == Some(run_id) && matches!(&record.event, Event::SourceEntry { format, .. } if format == "pi-rs:overflow-recovery" || format == "pi-rs:silent-overflow"))
         && !epoch[marker + 1..].iter().any(|record| (matches!(&record.event, Event::Compacted { .. }) || matches!(&record.event, Event::SourceEntry { format, .. } if format == "pi-rs:silent-overflow-skipped-v1")))
-        && let Some(id) = epoch[marker + 1..].iter().find_map(|record| match &record.event {
+        && let Some(id) = epoch[marker + 1..].iter().rev().find_map(|record| match &record.event {
             Event::ModelRequested { request_id: Some(id), .. } if record.run_id == Some(run_id) => Some(*id), _ => None,
         }) && !ids.iter().any(|(old, _)| *old == id)
     { ids.push((id, true)); }
@@ -6413,10 +7140,54 @@ fn completed_overflow_summary(
         record.run_id == Some(run_id)
             && matches!(&record.event, Event::SourceEntry { format, .. } if format == marker_format)
     })?;
-    let request_index = branch[marker + 1..].iter().position(|record| {
-        record.run_id == Some(run_id) && matches!(record.event, Event::ModelRequested { .. })
-    })? + marker
-        + 1;
+    let mut attempts = branch
+        .iter()
+        .enumerate()
+        .skip(marker + 1)
+        .filter(|(_, record)| matches!(record.event, Event::ModelRequested { .. }));
+    let (mut request_index, mut request) = attempts.next()?;
+    for (index, next) in attempts {
+        let Event::ModelRequested {
+            request_id: Some(id),
+            ..
+        } = request.event
+        else {
+            return None;
+        };
+        // Pending input can be journaled during backoff without changing the
+        // summary prefix. Require the same retention plan and reject any
+        // intervening records that could change the projected context.
+        let previous_plan = branch[request_index - 1];
+        let next_plan = branch[index - 1];
+        if request.run_id != Some(run_id)
+            || previous_plan.run_id != Some(run_id)
+            || next_plan.run_id != Some(run_id)
+            || !matches!((&previous_plan.event, &next_plan.event),
+                (Event::SourceEntry { format, entry }, Event::SourceEntry { format: next_format, entry: next_entry })
+                    if format == "pi-rs:overflow-retention-v1" && format == next_format && entry == next_entry)
+            || !branch[request_index + 1..index - 1].iter().any(|record| {
+                record.run_id == Some(run_id)
+                    && matches!(record.event, Event::ModelFinished {
+                    request_id, failure: Some(ModelFailure::Retryable), reply: None, ..
+                } if request_id == id)
+            })
+            || branch[request_index + 1..index - 1].iter().any(|record| {
+                !matches!(record.event,
+                    Event::ModelFinished { request_id, .. } if request_id == id
+                ) && !matches!(
+                    record.event,
+                    Event::InputQueued { .. }
+                        | Event::InputQueuedWithImages { .. }
+                        | Event::InputQueueCleared { .. }
+                        | Event::QueueModeSelected { .. }
+                        | Event::CustomMessageQueued { .. }
+                )
+            })
+        {
+            return None;
+        }
+        (request_index, request) = (index, next);
+    }
     let Event::ModelRequested {
         request_id: Some(request_id),
         max_output_tokens,
@@ -6649,12 +7420,30 @@ fn configured_retention(
     target: Option<u64>,
     fallback: usize,
 ) -> Result<RetentionPlan> {
-    let Some(target) = target else {
-        return Ok(RetentionPlan::turns(session, fallback));
+    Ok(configured_retention_for_branch(
+        session,
+        &session.branch(),
+        target,
+        fallback,
+    ))
+}
+
+fn configured_retention_for_branch(
+    session: &Session,
+    branch: &[&Record],
+    target: Option<u64>,
+    fallback: usize,
+) -> RetentionPlan {
+    let fallback = || RetentionPlan {
+        keep_turns: fallback,
+        boundary: retain_from(branch, fallback),
+        split_turn: false,
     };
-    let branch = session.branch();
-    let token_index = crate::tokens::SourceTokenIndex::new(session, &branch);
-    let entries = conversation_entries(&branch, session.operations());
+    let Some(target) = target else {
+        return fallback();
+    };
+    let token_index = crate::tokens::SourceTokenIndex::new(session, branch);
+    let entries = conversation_entries(branch, session.operations());
     let candidates: Vec<_> = entries
         .iter()
         .enumerate()
@@ -6667,7 +7456,7 @@ fn configured_retention(
         })
         .collect();
     let Some(&first) = candidates.first() else {
-        return Ok(RetentionPlan::turns(session, fallback));
+        return fallback();
     };
     let mut cut = first;
     let mut accumulated = 0_u64;
@@ -6717,11 +7506,11 @@ fn configured_retention(
         })
         .count()
         .max(1);
-    Ok(RetentionPlan {
+    RetentionPlan {
         keep_turns,
         boundary: Some(branch[boundary_index].id),
         split_turn: matches!(entries[cut].1, Message::Assistant { .. }),
-    })
+    }
 }
 
 fn retained_turn_count(session: &Session, target: Option<u64>) -> Result<usize> {
@@ -6805,10 +7594,18 @@ fn retain_from(branch: &[&Record], keep_turns: usize) -> Option<u64> {
     Some(start)
 }
 
+#[derive(Clone, Copy)]
+struct PrestartSummary {
+    history_before: Option<u64>,
+    tokens_before: u64,
+}
+
 struct SummaryScope<'a> {
+    prestart: Option<PrestartSummary>,
     retention: RetentionPlan,
     instructions: Option<&'a str>,
     output_limit: u32,
+    retry_budget: (usize, u32),
     cancellation: &'a CancellationToken,
     reason: crate::CompactionTrigger,
     will_retry: bool,
@@ -6817,14 +7614,37 @@ struct SummaryScope<'a> {
 
 #[derive(Default)]
 struct SummaryProgress {
+    retries: usize,
     reported: bool,
     supplied_without_model: bool,
+    failure: SummaryFailure,
+}
+
+#[derive(Default)]
+enum SummaryFailure {
+    #[default]
+    ByError,
+    Optional,
+    Fatal,
+}
+
+impl SummaryFailure {
+    fn from_model_error(error: &Error) -> Self {
+        // An adapter can cancel independently of the caller's token. Its
+        // cancellation and explicit budget errors apply to the whole run.
+        if matches!(error, Error::Budget | Error::Cancelled) {
+            Self::Fatal
+        } else {
+            Self::Optional
+        }
+    }
 }
 
 impl SummaryProgress {
     fn start(&mut self, reason: crate::CompactionTrigger, observer: &mut Observer<'_>) {
         if !self.reported && !matches!(reason, crate::CompactionTrigger::Manual) {
             self.reported = true;
+            crate::sdk::publish_compaction_update(reason, &AutoCompactionUpdate::Started);
             notify_auto_compaction(reason, AutoCompactionUpdate::Started, observer);
         }
     }
@@ -6872,6 +7692,33 @@ fn auto_compaction_update(
         },
         _ => unreachable!("summary result must have a compaction lifecycle event"),
     }
+}
+
+fn publish_compaction_failure(reason: crate::CompactionTrigger, event: &crate::LifecycleEvent) {
+    if let crate::LifecycleEvent::SessionCompactFailed {
+        aborted,
+        error_message,
+        ..
+    } = event
+    {
+        crate::sdk::publish_compaction_event(|| crate::CompactionEvent::Ended {
+            reason,
+            result: None,
+            aborted: *aborted,
+            will_retry: false,
+            error_message: error_message.clone(),
+        });
+    }
+}
+
+fn publish_exhausted_overflow(message: &str) {
+    crate::sdk::publish_compaction_event(|| crate::CompactionEvent::Ended {
+        reason: crate::CompactionTrigger::Overflow,
+        result: None,
+        aborted: false,
+        will_retry: false,
+        error_message: Some(message.to_owned()),
+    });
 }
 
 fn compaction_failed_event(
@@ -6953,6 +7800,7 @@ async fn serve_compaction_hook<T, I: Into<AgentInput> + Send>(
 ) -> Result<crate::ExtensionResult<T>> {
     let future = platform_time::timeout(timeout, future);
     tokio::pin!(future);
+    let live_model = session.live_model.clone();
     loop {
         tokio::select! {
             biased;
@@ -6964,6 +7812,9 @@ async fn serve_compaction_hook<T, I: Into<AgentInput> + Send>(
                     session.append_custom_message(input.message).map(|()| observer(Notification::Committed(session.records().last().expect("appended custom message"))))
                 };
                 match result { Ok(()) => { let _ = reply.send(Ok(())); }, Err(error) => { let _ = reply.send(Err(error.to_string())); return Err(error); } }
+            }
+            control = crate::LiveModelControl::ready(live_model.as_ref()) => {
+                control.commit_pending(session, observer);
             }
             Some(input) = receive_input(inputs) => queue_input(session, input.into(), observer)?,
             result = &mut future => return result.map_err(|_| Error::Config("compaction hook timed out".into())),
@@ -7605,6 +8456,7 @@ struct PreparedAttempt<'a> {
     transformed: bool,
     known_loadout: bool,
     configuration: Option<String>,
+    thinking_level: Option<String>,
 }
 
 impl PreparedAttempt<'_> {
@@ -7718,6 +8570,7 @@ fn notify_auto_compaction(
 
 thread_local! {
     static TOOL_ATTEMPT_OPERATION_ID: std::cell::Cell<Option<Uuid>> = const { std::cell::Cell::new(None) };
+    static ASSISTANT_CONTENT_REQUEST_ID: std::cell::Cell<Option<Uuid>> = const { std::cell::Cell::new(None) };
     static AUTO_COMPACTION_EVENT: std::cell::RefCell<Vec<(crate::CompactionTrigger, Arc<AutoCompactionUpdate>)>> = const { std::cell::RefCell::new(Vec::new()) };
     static TOOL_EVENT_METADATA: std::cell::RefCell<Vec<(Uuid, Option<serde_json::Value>)>> = const { std::cell::RefCell::new(Vec::new()) };
     static RECORD_EVENT_METADATA: std::cell::RefCell<Vec<(u64, Option<serde_json::Value>)>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -7740,6 +8593,22 @@ fn with_tool_attempt<T>(id: Uuid, f: impl FnOnce() -> T) -> T {
         }
     }
     let _restore = Restore(TOOL_ATTEMPT_OPERATION_ID.replace(Some(id)));
+    f()
+}
+
+/// The request producing the current synchronous assistant item notification.
+pub(crate) fn assistant_content_request_id() -> Option<Uuid> {
+    ASSISTANT_CONTENT_REQUEST_ID.get()
+}
+
+fn with_assistant_content_request<T>(id: Option<Uuid>, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Uuid>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ASSISTANT_CONTENT_REQUEST_ID.set(self.0);
+        }
+    }
+    let _restore = Restore(ASSISTANT_CONTENT_REQUEST_ID.replace(id));
     f()
 }
 
@@ -8235,15 +9104,7 @@ pub(crate) fn queue_input(
             return reply_to_control(queue_custom_message(session, message, observer), reply);
         }
         AgentInput::ClearQueue { reply } => {
-            let count = session.records().len();
-            let result = session.clear_queued_inputs();
-            for record in &session.records()[count..] {
-                observer(Notification::Committed(record));
-            }
-            if result.is_ok() {
-                notify_queue(session, observer);
-            }
-            return reply_to_control(result, reply);
+            return reply_to_control(clear_queued_inputs(session, observer), reply);
         }
         AgentInput::SetQueueMode { kind, mode, reply } => {
             let count = session.records().len();
@@ -8280,6 +9141,21 @@ pub(crate) fn queue_input(
         }
     };
     queue_message(session, input, observer)
+}
+
+pub(crate) fn clear_queued_inputs(
+    session: &mut Session,
+    observer: &mut Observer<'_>,
+) -> Result<Vec<QueuedMessage>> {
+    let count = session.records().len();
+    let result = session.clear_queued_inputs();
+    for record in &session.records()[count..] {
+        observer(Notification::Committed(record));
+    }
+    if result.is_ok() {
+        notify_queue(session, observer);
+    }
+    result
 }
 
 fn notify_queue(session: &Session, observer: &mut Observer<'_>) {
@@ -9204,16 +10080,18 @@ mod tree_tests {
                     agent
                         .summarize(&mut session, 1, &token, &mut |_| {})
                         .await
-                        .map(|()| Some((0, true)))
+                        .map(|()| Some((0, true, 0)))
                 } else {
                     agent
                         .summarize_prefix::<AgentInput>(
                             &mut session,
                             &ExtensionStates::new(),
                             SummaryScope {
+                                prestart: None,
                                 retention,
                                 instructions: None,
                                 output_limit: 0,
+                                retry_budget: (0, 0),
                                 cancellation: &token,
                                 reason,
                                 will_retry: false,
@@ -9231,7 +10109,7 @@ mod tree_tests {
                     assert_eq!(events.last().unwrap()["type"], "session_compact_failed");
                     assert_eq!(events.last().unwrap()["aborted"], cancel);
                 } else {
-                    assert_eq!(result.unwrap(), Some((0, true)));
+                    assert_eq!(result.unwrap(), Some((0, true, 0)));
                     assert!(
                         matches!(&session.records().last().unwrap().event, Event::Compacted { summary, retain_from, tokens_before: Some(123), .. } if summary == "extension summary" && *retain_from == retention.boundary)
                     );
@@ -11237,6 +12115,7 @@ mod tree_tests {
                 &CancellationToken::new(),
                 &mut |_| {},
                 None,
+                None,
             )
             .await
             .unwrap()
@@ -12087,9 +12966,11 @@ mod tree_tests {
                     &mut session,
                     &ExtensionStates::new(),
                     SummaryScope {
+                        prestart: None,
                         retention,
                         instructions: None,
                         output_limit: 16,
+                        retry_budget: (0, 0),
                         cancellation: &CancellationToken::new(),
                         reason,
                         will_retry: matches!(reason, crate::CompactionTrigger::Overflow),
@@ -12836,9 +13717,11 @@ mod tree_tests {
                     &mut session,
                     &ExtensionStates::new(),
                     SummaryScope {
+                        prestart: None,
                         retention,
                         instructions: None,
                         output_limit: 0,
+                        retry_budget: (0, 0),
                         cancellation: &token,
                         reason: crate::CompactionTrigger::Threshold,
                         will_retry: false,
@@ -15325,7 +16208,15 @@ mod request_privacy_tests {
                 .await
                 .unwrap();
             agent
-                .reply::<AgentInput>(&mut session, attempt, true, &cancel, &mut observer, None)
+                .reply::<AgentInput>(
+                    &mut session,
+                    attempt,
+                    true,
+                    &cancel,
+                    &mut observer,
+                    None,
+                    None,
+                )
                 .await
                 .unwrap();
             let hooks = seen.lock().unwrap();

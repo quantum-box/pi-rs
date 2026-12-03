@@ -13,6 +13,7 @@ pub(super) const REFRESH_BARRIER_ENV: &str = "PI_RS_WORKER_REFRESH_BARRIER";
 pub(super) const LIVE_CONTROLS_ENV: &str = "PI_RS_WORKER_LIVE_CONTROLS";
 pub(super) const SESSION_TRANSITION_ENV: &str = "PI_RS_WORKER_SESSION_TRANSITION";
 pub(super) const SELECTION_PROVENANCE_ENV: &str = "PI_RS_WORKER_SELECTION_PROVENANCE";
+pub(super) const MODEL_PROFILE_REVISION_ENV: &str = "PI_RS_WORKER_MODEL_PROFILE_REVISION";
 const MAX_SETTINGS_BOOTSTRAP: usize = 16 * 1024 * 1024;
 
 pub(super) fn read_settings_bootstrap() -> Result<super::config::Settings> {
@@ -173,8 +174,9 @@ pub(super) struct Worker {
     refresh_barrier: tempfile::NamedTempFile,
     events: Receiver<Value>,
     pending_events: Vec<Value>,
-    pub(super) header_renderer: Option<uuid::Uuid>,
-    pub(super) pending_header_render: Option<uuid::Uuid>,
+    pub(super) chrome_renderers: [Option<uuid::Uuid>; 2],
+    pub(super) pending_widget_renders: std::collections::BTreeMap<String, uuid::Uuid>,
+    pub(super) pending_chrome_renders: [Option<uuid::Uuid>; 2],
     pub(super) pending_theme_requests: std::collections::BTreeSet<Uuid>,
     extension_sources: std::collections::BTreeMap<String, Value>,
     pub(super) message_renderer_types: std::collections::BTreeSet<String>,
@@ -218,6 +220,11 @@ impl Worker {
         transition: Option<(SessionStartReason, Option<std::path::PathBuf>)>,
         fallback: Option<&super::config::Settings>,
     ) -> Result<Self> {
+        if args.trusted && super::program_resume::needs_fresh_approval(args) {
+            return Err(Error::Config(
+                "terminal resume requires fresh project approval".into(),
+            ));
+        }
         let history = args.settings.worker_fallback(&args.workspace, args.trusted);
         let settings = args.settings.reload_with_fallback(
             &args.workspace,
@@ -248,7 +255,14 @@ impl Worker {
                 }
             }
         }
+        if args.resume_requires_existing() {
+            command.arg("--terminal-resume-worker");
+            if args.terminal_resume_approved {
+                command.arg("--terminal-resume-approved");
+            }
+        }
         command.env(REFRESH_BARRIER_ENV, refresh_barrier.path());
+        command.env(MODEL_PROFILE_REVISION_ENV, args.model_profiles.revision());
         command.env_remove("PI_RS_MODEL_TOKEN");
         command.env_remove(SESSION_TRANSITION_ENV);
         command.env(
@@ -473,8 +487,9 @@ impl Worker {
             refresh_barrier,
             events,
             pending_events: startup_warnings,
-            header_renderer: None,
-            pending_header_render: None,
+            chrome_renderers: [None; 2],
+            pending_widget_renders: Default::default(),
+            pending_chrome_renders: [None; 2],
             pending_theme_requests: Default::default(),
             extension_sources: Default::default(),
             message_renderer_types: Default::default(),
@@ -773,7 +788,11 @@ impl Worker {
         event: &pi_rs::LifecycleEvent,
     ) -> Result<()> {
         if let Some((active, id)) = Self::begin_selection(slot, args, event)? {
-            active.wait_selection(id, cancelled, |_, _| Ok(false))?;
+            // The RPC worker starts the completion timeout when model
+            // selection reaches the head of its native notification queue.
+            let worker_times_model = args.mode == Some(super::OutputMode::Rpc)
+                && matches!(event, pi_rs::LifecycleEvent::ModelSelect { .. });
+            active.wait_selection_until(id, cancelled, !worker_times_model, |_, _| Ok(false))?;
         }
         Ok(())
     }
@@ -800,10 +819,20 @@ impl Worker {
         &mut self,
         id: Uuid,
         cancelled: Option<&std::sync::atomic::AtomicBool>,
+        handle: impl FnMut(&mut Self, &Value) -> Result<bool>,
+    ) -> Result<()> {
+        self.wait_selection_until(id, cancelled, true, handle)
+    }
+
+    fn wait_selection_until(
+        &mut self,
+        id: Uuid,
+        cancelled: Option<&std::sync::atomic::AtomicBool>,
+        frontend_timeout: bool,
         mut handle: impl FnMut(&mut Self, &Value) -> Result<bool>,
     ) -> Result<()> {
         let id = json!(id);
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = frontend_timeout.then(|| Instant::now() + Duration::from_secs(15));
         for event in std::mem::take(&mut self.pending_events) {
             if !handle(self, &event)? {
                 self.pending_events.push(event);
@@ -816,7 +845,9 @@ impl Worker {
                 self.interrupt_shutdown();
                 return Err(Error::Cancelled);
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = deadline.map_or(Duration::from_millis(50), |deadline| {
+                deadline.saturating_duration_since(Instant::now())
+            });
             if remaining.is_zero() {
                 return Err(Error::Config(
                     "model selection notification timed out".into(),
@@ -837,7 +868,10 @@ impl Worker {
                 }
             };
             if received["type"] == "selection_notified" && received["id"] == id {
-                return Ok(());
+                return match received["error"].as_str() {
+                    Some(error) => Err(Error::Config(error.into())),
+                    None => Ok(()),
+                };
             }
             if !handle(self, &received)? {
                 self.pending_events.push(received);
@@ -889,8 +923,12 @@ impl Worker {
         events.retain(|event| {
             !(matches!(
                 event["type"].as_str(),
-                Some("header_renderer_changed" | "header_renderer_invalidated" | "header_rendered")
-            ) || event["type"] == "extension_ui_request" && event["method"] == "setHeader")
+                Some("chrome_renderer_changed" | "chrome_renderer_invalidated" | "chrome_rendered")
+            ) || event["type"] == "extension_ui_request"
+                && matches!(
+                    event["method"].as_str(),
+                    Some("setHeader" | "setFooter" | "setStatus" | "setWidget")
+                ))
         });
         events
     }
@@ -973,8 +1011,13 @@ fn configuration(args: &Cli) -> Value {
         .map(|path| path.as_os_str().as_encoded_bytes())
         .collect::<Vec<_>>();
     let theme_inputs = json!({"disabled":args.no_themes,"paths":theme_paths});
+    let workspace_scope = (
+        &args.workspace,
+        args.resume_requires_existing(),
+        args.resume_requires_existing() && args.terminal_resume_approved,
+    );
     json!({
-        "workspace":args.workspace,
+        "workspace":workspace_scope,
         "provider":args.provider.id(),"endpoint":args.model_endpoint_for(&args.provider, Some(&args.model)),"token_fingerprint":token_fingerprint,"extensions":args.extensions,"disabled":args.disable_extension,
         "extension_flags":extension_flags,
         "model_profiles":args.model_profiles.revision(),"model_keys":args.model_keys.revision(),
@@ -994,38 +1037,54 @@ fn configuration(args: &Cli) -> Value {
 impl Drop for Worker {
     fn drop(&mut self) {
         if self.child.try_wait().ok().flatten().is_none() {
+            let force = self.prompt_shutdown
+                || TERMINAL_INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst)
+                || RPC_INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst);
             let message = if let Some((reason, target)) = &self.shutdown {
-                json!({"type":"shutdown","reason":reason,"target_session_file":target})
+                json!({"type":"shutdown","reason":reason,"target_session_file":target,"force":force})
+            } else if self.persistent {
+                json!({"type":"shutdown","force":force})
             } else {
-                json!({"type": if self.persistent { "shutdown" } else { "cancel" }})
+                json!({"type":"cancel"})
             };
             let _ = self.send(message);
             self.stdin.take();
             let deadline = Instant::now()
-                + Duration::from_secs(
-                    if self.prompt_shutdown
-                        || TERMINAL_INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst)
-                        || RPC_INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst)
-                    {
-                        2
-                    } else if self.persistent {
-                        30
-                    } else {
-                        5
-                    },
-                );
+                + Duration::from_secs(if force {
+                    2
+                } else if self.persistent {
+                    30
+                } else {
+                    5
+                });
             terminate_after_grace(&mut self.child, self.refresh_barrier.as_file(), deadline);
         }
         let _ = self.child.wait();
         for reader in self.readers.drain(..) {
             let _ = reader.join();
         }
+        for event in self.events.try_iter().chain(self.pending_events.drain(..)) {
+            if event["type"] == "selection_shutdown_warning"
+                && let Some(message) = event["message"].as_str()
+            {
+                eprintln!("Extension selection notifications: {message}");
+            }
+        }
     }
 }
 
 fn terminate_after_grace(child: &mut Child, barrier: &std::fs::File, deadline: Instant) {
     let mut deadline = deadline;
+    #[cfg(unix)]
+    let mut forwarded_rpc_interrupt = false;
     while child.try_wait().ok().flatten().is_none() && Instant::now() < deadline {
+        #[cfg(unix)]
+        if !forwarded_rpc_interrupt && RPC_INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst) {
+            // A signal can arrive after graceful shutdown was sent and stdin
+            // was closed. Let the owned worker cancel its drain before the kill grace.
+            unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
+            forwarded_rpc_interrupt = true;
+        }
         if TERMINAL_INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst)
             || RPC_INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst)
         {
@@ -1125,8 +1184,9 @@ mod tests {
             stdin,
             events,
             pending_events: Vec::new(),
-            header_renderer: None,
-            pending_header_render: None,
+            chrome_renderers: [None; 2],
+            pending_widget_renders: Default::default(),
+            pending_chrome_renders: [None; 2],
             pending_theme_requests: Default::default(),
             extension_sources: Default::default(),
             message_renderer_types: Default::default(),

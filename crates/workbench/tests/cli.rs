@@ -1025,9 +1025,18 @@ fn explicit_prompt_directory_loads_immediate_files_in_rpc() {
     );
 }
 
-// Some hosted runners open idle connections to local listeners. Read each
-// connection independently so one idle peer cannot block the real request.
 fn accept_proxy_request(listener: TcpListener) -> (TcpStream, BufReader<TcpStream>, String) {
+    handle_proxy_requests(listener, |socket, reader, first| {
+        Some((socket, reader, first))
+    })
+}
+
+// Read peers independently so an idle connection cannot block the request.
+// Keep the same receiver across all requests handled by the fixture.
+fn handle_proxy_requests<T>(
+    listener: TcpListener,
+    mut handle: impl FnMut(TcpStream, BufReader<TcpStream>, String) -> Option<T>,
+) -> T {
     // Windows duplicates may not retain the original listener’s nonblocking mode.
     // Without this, accept can block after a reader has received the request.
     listener.set_nonblocking(true).unwrap();
@@ -1038,8 +1047,11 @@ fn accept_proxy_request(listener: TcpListener) -> (TcpStream, BufReader<TcpStrea
             Instant::now() < deadline,
             "proxy request not received before deadline"
         );
-        if let Ok(request) = receiver.try_recv() {
-            return request;
+        if let Ok((socket, reader, first)) = receiver.try_recv() {
+            if let Some(result) = handle(socket, reader, first) {
+                return result;
+            }
+            continue;
         }
         match listener.accept() {
             Ok((socket, _)) => {
@@ -1751,6 +1763,1027 @@ fn switching_rpc_sessions_keeps_last_good_skill_settings() {
     drop(input);
     assert!(child.wait().unwrap().success());
     reader.join().unwrap();
+}
+
+#[test]
+fn list_models_accepts_pi_models_json_comments_and_trailing_commas() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("models.json");
+    let source = concat!(
+        "\u{feff}",
+        r#"{
+  // Keep a comment outside a quoted URL and model name.
+  "providers": {
+    "fixture-relay": {
+      "baseUrl": "http://127.0.0.1:1/v1",
+      "api": "openai-completions",
+      "models": [{"id":"fixture-jsonc", "name":"quoted \"// value\"",},], // end of line
+    },
+  },
+}"#
+    );
+    std::fs::write(&path, source).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_pi"))
+        .current_dir(root.path())
+        .env("PI_RS_HOME", root.path())
+        .args([
+            "--offline",
+            "--no-trust",
+            "--no-mcp",
+            "--no-extensions",
+            "--provider",
+            "fixture-relay",
+            "--list-models=fixture-jsonc",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("fixture-jsonc"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("models.json error"));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), source);
+}
+
+#[test]
+fn malformed_models_json_warns_and_keeps_the_builtin_listing() {
+    let root = tempfile::tempdir().unwrap();
+    let models = root.path().join("models.json");
+    let run = |extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(root.path())
+            .env("PI_RS_HOME", root.path())
+            .env("ANTHROPIC_API_KEY", "fixture-builtin-key")
+            .env_remove("ANTHROPIC_AUTH_TOKEN")
+            .env_remove("ANTHROPIC_OAUTH_TOKEN")
+            .env_remove("PI_RS_MODEL_TOKEN")
+            .args(["--offline", "--no-trust", "--no-mcp", "--no-extensions"])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let list = ["--provider", "anthropic", "--list-models=claude-opus"];
+    let baseline = run(&list);
+    assert!(baseline.status.success(), "{baseline:?}");
+    assert!(String::from_utf8_lossy(&baseline.stdout).contains("claude-opus"));
+    assert!(!String::from_utf8_lossy(&baseline.stderr).contains("models.json error"));
+
+    for malformed in [
+        "{",
+        "{,}",
+        "[,]",
+        "{ // comment\n ,}",
+        r#"{"providers":[,]}"#,
+        "[]",
+        r#"{"providers":{"anthropic":{"baseUrl":"http://unapproved.example.test","apiKey":"fixture-secret"}}}"#,
+    ] {
+        std::fs::write(&models, malformed).unwrap();
+        let output = run(&list);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, baseline.stdout);
+        let warning = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(warning.matches("Warning: models.json error:").count(), 1);
+        assert!(warning.contains(models.to_str().unwrap()), "{warning}");
+        assert!(!warning.contains("fixture-secret"), "{warning}");
+        assert_eq!(std::fs::read_to_string(&models).unwrap(), malformed);
+    }
+
+    for (selection, error) in [
+        (
+            &["--provider", "fixture-relay"][..],
+            "unknown model provider",
+        ),
+        (
+            &["--model", "fixture-relay/fixture-model"][..],
+            "unknown model provider",
+        ),
+        (
+            &[
+                "--provider",
+                "anthropic",
+                "--api-key",
+                "fixture-inline-secret",
+            ][..],
+            "requires an explicit endpoint",
+        ),
+    ] {
+        let mut arguments = selection.to_vec();
+        arguments.push("--list-models");
+        let output = run(&arguments);
+        assert!(!output.status.success(), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(error), "{stderr}");
+        assert!(!stderr.contains("fixture-inline-secret"), "{stderr}");
+    }
+    std::fs::write(
+        root.path().join("settings.json"),
+        json!({"defaultProvider":"fixture-relay","defaultModel":"fixture-model"}).to_string(),
+    )
+    .unwrap();
+    let recovered = run(&[
+        "--model",
+        "anthropic/claude-opus-4-6",
+        "--list-models=claude-opus-4-6",
+    ]);
+    assert!(recovered.status.success(), "{recovered:?}");
+    assert!(String::from_utf8_lossy(&recovered.stdout).contains("claude-opus-4-6"));
+    for settings in [
+        json!({"defaultProvider":"fixture-relay","defaultModel":"fixture-model"}),
+        json!({"defaultModel":"fixture-relay/fixture-model"}),
+    ] {
+        std::fs::write(root.path().join("settings.json"), settings.to_string()).unwrap();
+        let unscoped = run(&["--list-models"]);
+        assert!(unscoped.status.success(), "{unscoped:?}");
+        assert!(String::from_utf8_lossy(&unscoped.stdout).contains("claude-opus-4-6"));
+
+        let explicitly_scoped = run(&["--provider", "fixture-relay", "--list-models"]);
+        assert!(!explicitly_scoped.status.success(), "{explicitly_scoped:?}");
+        assert!(
+            String::from_utf8_lossy(&explicitly_scoped.stderr).contains("unknown model provider")
+        );
+    }
+    let invalid_route = run(&[
+        "--provider",
+        "ollama",
+        "--endpoint",
+        "invalid-endpoint",
+        "--list-models",
+    ]);
+    assert!(!invalid_route.status.success(), "{invalid_route:?}");
+    assert!(String::from_utf8_lossy(&invalid_route.stderr).contains("invalid model endpoint"));
+
+    let auth = run(&[
+        "--provider",
+        "anthropic",
+        "auth",
+        "check",
+        "--json",
+        "--no-refresh",
+    ]);
+    assert_eq!(auth.status.code(), Some(2), "{auth:?}");
+    let status: Value = serde_json::from_slice(&auth.stdout).unwrap();
+    assert_eq!(status["reason"], "invalid_state");
+}
+
+#[test]
+fn malformed_models_json_respects_an_explicit_builtin_despite_a_stale_saved_scope() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("models.json"), "{").unwrap();
+    std::fs::write(
+        root.path().join("settings.json"),
+        json!({
+            "defaultProvider":"fixture-relay",
+            "defaultModel":"private-model",
+            "enabledModels":["fixture-relay/private-model"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let start = |extra: &[&str]| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(root.path())
+            .env("PI_RS_HOME", root.path())
+            .env("ANTHROPIC_API_KEY", "fixture-key")
+            .env_remove("PI_RS_MODEL_TOKEN")
+            .args([
+                "--mode",
+                "rpc",
+                "--no-session",
+                "--offline",
+                "--no-trust",
+                "--no-mcp",
+                "--no-extensions",
+            ])
+            .args(extra)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"{\"id\":\"state\",\"type\":\"get_state\"}\n")
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let model = "anthropic/claude-opus-4-6";
+    let recovered = start(&["--model", model]);
+    assert!(recovered.status.success(), "{recovered:?}");
+    let state = String::from_utf8(recovered.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|event| event["id"] == "state")
+        .unwrap();
+    assert_eq!(state["data"]["model"]["provider"], "anthropic");
+    assert_eq!(state["data"]["model"]["id"], "claude-opus-4-6");
+    for (selection, expected) in [
+        (
+            vec!["--model", "anthropic/unknown-fixture"],
+            "explicit model is unavailable in the built-in catalog",
+        ),
+        (
+            vec!["--model", model, "--models", "fixture-relay/private-model"],
+            "requested model scope is unavailable",
+        ),
+    ] {
+        let rejected = start(&selection);
+        assert!(!rejected.status.success(), "{rejected:?}");
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains(expected));
+    }
+    let local = start(&[
+        "--provider",
+        "ollama",
+        "--model",
+        "private-model",
+        "--endpoint",
+        "http://127.0.0.1:1/v1/chat/completions",
+    ]);
+    assert!(local.status.success(), "{local:?}");
+    assert!(String::from_utf8_lossy(&local.stdout).contains("\"id\":\"private-model\""));
+
+    std::fs::write(
+        root.path().join("settings.json"),
+        json!({"defaultProvider":"anthropic"}).to_string(),
+    )
+    .unwrap();
+    // Test with no saved or explicit scope against both fallback cases.
+    for unreadable in [false, true] {
+        let models = root.path().join("models.json");
+        if unreadable {
+            std::fs::remove_file(&models).unwrap();
+            std::fs::create_dir(&models).unwrap();
+        }
+        for selection in [
+            &["--model", "unknown-fixture"][..],
+            &["--model", "anthropic/unknown-fixture"][..],
+            &["--provider", "anthropic", "--model", "unknown-fixture"][..],
+            &["--model", "anthropic/unknown-fixture", "--list-models"][..],
+        ] {
+            let rejected = start(selection);
+            assert!(!rejected.status.success(), "{rejected:?}");
+            assert!(
+                String::from_utf8_lossy(&rejected.stderr)
+                    .contains("explicit model is unavailable in the built-in catalog")
+            );
+        }
+        let selected = start(&["--provider", "anthropic", "--model", "claude-opus-4-6"]);
+        assert!(selected.status.success(), "{selected:?}");
+        assert!(String::from_utf8_lossy(&selected.stdout).contains("claude-opus-4-6"));
+    }
+
+    for settings in [
+        json!({"defaultProvider":"anthropic","defaultModel":"claude-opus"}),
+        json!({"defaultModel":"anthropic/claude-opus"}),
+    ] {
+        std::fs::write(root.path().join("settings.json"), settings.to_string()).unwrap();
+        let rejected = start(&[]);
+        assert!(!rejected.status.success(), "{rejected:?}");
+        assert!(
+            String::from_utf8_lossy(&rejected.stderr)
+                .contains("saved model is unavailable on the selected route")
+        );
+        let recovered = start(&["--model", model]);
+        assert!(recovered.status.success(), "{recovered:?}");
+    }
+}
+
+#[test]
+fn custom_model_with_an_explicit_endpoint_survives_malformed_models_json() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("models.json");
+    let (endpoint, server) = model_fixture();
+    for fallback in [true, false] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+        if fallback {
+            std::fs::write(&path, "{").unwrap();
+            command.args(["--endpoint", &endpoint]);
+        } else {
+            // A valid profile can route a model ID outside the bundled catalog.
+            std::fs::write(
+                &path,
+                json!({"providers":{"ollama":{"baseUrl":endpoint}}}).to_string(),
+            )
+            .unwrap();
+        }
+        let output = command
+            .current_dir(root.path())
+            .env("PI_RS_HOME", root.path())
+            .env_remove("PI_RS_MODEL_TOKEN")
+            .args([
+                "--offline",
+                "--no-trust",
+                "--no-mcp",
+                "--no-extensions",
+                "--no-tools",
+                "--no-session",
+                "--provider",
+                "ollama",
+                "--model",
+                "private-model",
+                "--print",
+                "same input",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"fixture answer\n");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr).contains("models.json error"),
+            fallback
+        );
+    }
+    server.join().unwrap();
+}
+
+fn catalog_fallback_command(root: &std::path::Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+    command
+        .current_dir(root)
+        .env_clear()
+        .env("HOME", root)
+        .env("USERPROFILE", root)
+        .env("PI_RS_HOME", root);
+    // Winsock needs SystemRoot to load its TCP provider in the isolated child.
+    #[cfg(windows)]
+    command.env(
+        "SystemRoot",
+        std::env::var_os("SystemRoot").expect("Windows fixture requires SystemRoot"),
+    );
+    command
+}
+
+fn catalog_fallback_rpc(root: &std::path::Path, extra: &[&str]) -> std::process::Output {
+    let mut child = catalog_fallback_command(root)
+        .args([
+            "--mode",
+            "rpc",
+            "--no-session",
+            "--offline",
+            "--no-trust",
+            "--no-mcp",
+            "--no-extensions",
+        ])
+        .args(extra)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"{\"id\":\"state\",\"type\":\"get_state\"}\n")
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn catalog_fallback_requires_confirmation_for_a_shadowed_saved_model() {
+    let root = tempfile::tempdir().unwrap();
+    let models = root.path().join("models.json");
+    let model = "gpt-4.1";
+    std::fs::write(
+        root.path().join("settings.json"),
+        json!({"defaultProvider":"openai", "defaultModel":model, "enabledModels":[model]})
+            .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        &models,
+        json!({"providers":{"openai":{
+            "baseUrl":"http://127.0.0.1:1/v1",
+            "models":[{"id":model, "api":"openai-completions"}]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let configured = catalog_fallback_rpc(root.path(), &[]);
+    assert!(configured.status.success(), "{configured:?}");
+    assert!(String::from_utf8_lossy(&configured.stdout).contains("openai-completions"));
+
+    for malformed in [
+        "{",
+        "{,}",
+        "[,]",
+        "{ // comment\n ,}",
+        r#"{"providers":[,]}"#,
+    ] {
+        std::fs::write(&models, malformed).unwrap();
+        let rejected = catalog_fallback_rpc(root.path(), &[]);
+        assert!(!rejected.status.success(), "{malformed}: {rejected:?}");
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("confirm the custom route"));
+        assert!(rejected.stdout.is_empty(), "{rejected:?}");
+        let auth = catalog_fallback_command(root.path())
+            .args([
+                "--offline",
+                "--no-trust",
+                "--no-mcp",
+                "--no-extensions",
+                "--provider",
+                "openai",
+                "auth",
+                "check",
+                "--json",
+                "--no-refresh",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(auth.status.code(), Some(2), "{malformed}: {auth:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&auth.stdout).unwrap()["reason"],
+            "invalid_state"
+        );
+        assert_eq!(std::fs::read_to_string(&models).unwrap(), malformed);
+    }
+
+    for flags in [
+        &["--provider", "openai", "--model", model][..],
+        &["--model", "openai/gpt-4.1", "--models", "openai/gpt-4.1"][..],
+    ] {
+        let confirmed = catalog_fallback_rpc(root.path(), flags);
+        assert!(confirmed.status.success(), "{flags:?}: {confirmed:?}");
+        assert!(String::from_utf8_lossy(&confirmed.stdout).contains("openai-responses"));
+    }
+
+    std::fs::write(
+        root.path().join("settings.json"),
+        json!({"defaultProvider":"openai","enabledModels":["openai/gpt-4.1"]}).to_string(),
+    )
+    .unwrap();
+    let rejected_scope = catalog_fallback_rpc(root.path(), &[]);
+    assert!(!rejected_scope.status.success(), "{rejected_scope:?}");
+    assert!(
+        String::from_utf8_lossy(&rejected_scope.stderr)
+            .contains("scope is unavailable on a confirmed route")
+    );
+    assert!(rejected_scope.stdout.is_empty(), "{rejected_scope:?}");
+
+    for (provider, flags) in [
+        ("ollama", &[][..]),
+        ("ollama", &["--provider", "ollama"][..]),
+        ("openai", &["--provider", "openai"][..]),
+    ] {
+        std::fs::write(
+            root.path().join("settings.json"),
+            json!({"defaultProvider":provider}).to_string(),
+        )
+        .unwrap();
+        let rejected = catalog_fallback_rpc(root.path(), flags);
+        assert!(
+            !rejected.status.success(),
+            "{provider} {flags:?}: {rejected:?}"
+        );
+        assert!(
+            String::from_utf8_lossy(&rejected.stderr)
+                .contains("saved provider route is unavailable")
+        );
+        assert!(rejected.stdout.is_empty(), "{rejected:?}");
+    }
+
+    std::fs::remove_file(root.path().join("settings.json")).unwrap();
+    let unsaved = catalog_fallback_rpc(root.path(), &[]);
+    assert!(unsaved.status.success(), "{unsaved:?}");
+    let state: Value = serde_json::from_slice(&unsaved.stdout).unwrap();
+    assert_eq!(state["data"]["model"]["provider"], "ollama");
+    assert_eq!(state["data"]["model"]["id"], "qwen2.5:7b");
+}
+
+#[test]
+fn catalog_fallback_requires_confirmation_for_retired_defaults() {
+    for (provider, model) in [
+        ("ant-ling", "Ring-2.6-1T"),
+        ("together", "Prism-ML/Ternary-Bonsai-27B"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("models.json"), "{").unwrap();
+        std::fs::write(
+            root.path().join("settings.json"),
+            json!({"defaultProvider":provider, "defaultModel":model}).to_string(),
+        )
+        .unwrap();
+
+        let unconfirmed = catalog_fallback_rpc(root.path(), &[]);
+        assert!(!unconfirmed.status.success(), "{unconfirmed:?}");
+        assert!(
+            String::from_utf8_lossy(&unconfirmed.stderr).contains("confirm the custom route"),
+            "{unconfirmed:?}"
+        );
+
+        let confirmed = catalog_fallback_rpc(
+            root.path(),
+            &[
+                "--endpoint",
+                "http://127.0.0.1:1/v1",
+                "--api-key",
+                "fixture-key",
+            ],
+        );
+        assert!(confirmed.status.success(), "{confirmed:?}");
+        let state: Value = serde_json::from_slice(&confirmed.stdout).unwrap();
+        assert_eq!(state["data"]["model"]["provider"], provider);
+        assert_eq!(state["data"]["model"]["id"], model);
+    }
+}
+
+#[test]
+fn catalog_fallback_listing_uses_only_credentials_bound_to_the_explicit_endpoint() {
+    const TOKEN: &str = "synthetic-listing-token";
+    for (host, credential_matches) in [("localhost", true), ("127.0.0.1", false)] {
+        let root = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let endpoint = format!("http://{host}:{port}/v1/chat/completions");
+        let saved_endpoint = if credential_matches {
+            endpoint.as_str()
+        } else {
+            "http://127.0.0.1:1/v1/chat/completions"
+        };
+        std::fs::write(root.path().join("models.json"), "{").unwrap();
+        std::fs::write(
+            root.path().join("auth.json"),
+            json!({"ollama":{"type":"api_key","key":TOKEN,"endpoint":saved_endpoint}}).to_string(),
+        )
+        .unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, mut reader, request) =
+                accept_proxy_request(listener.try_clone().unwrap());
+            assert_eq!(request.trim_end(), "GET /v1/models HTTP/1.1");
+            let mut authorization = None;
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("authorization")
+                {
+                    authorization = Some(value.trim().to_owned());
+                }
+            }
+            assert_eq!(
+                authorization,
+                credential_matches.then(|| format!("Bearer {TOKEN}"))
+            );
+            let body = r#"{"data":[{"id":"fixture-listed-model"}]}"#;
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            listener
+        });
+        let output = catalog_fallback_command(root.path())
+            .args([
+                "--offline",
+                "--no-trust",
+                "--no-mcp",
+                "--no-extensions",
+                "--provider",
+                "ollama",
+                "--endpoint",
+                &endpoint,
+                "--list-models=fixture-listed-model",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{host}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("fixture-listed-model"),
+            "{host}: {output:?}"
+        );
+        let listener = server.join().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+}
+
+#[test]
+fn catalog_fallback_uses_confirmed_scope_and_endpoint_credentials() {
+    const SAVED: &str = "fixture/saved[1m]:7b";
+    const OTHER: &str = "fixture/other:7b";
+    const TOKEN: &str = "synthetic-test-sentinel";
+    const CHAT: &str = "POST /v1/chat/completions HTTP/1.1";
+    const MODELS: &str = "GET /v1/models HTTP/1.1";
+
+    let other_first = format!("{OTHER},{SAVED}");
+    let qualified_saved = format!("ollama/{SAVED}:off");
+    for (host, scope, profile_valid, expected_model, expected_requests) in [
+        ("127.0.0.1", SAVED, false, SAVED, &[CHAT][..]),
+        (
+            "127.0.0.1",
+            qualified_saved.as_str(),
+            false,
+            SAVED,
+            &[CHAT][..],
+        ),
+        ("127.0.0.1", OTHER, false, OTHER, &[MODELS, CHAT][..]),
+        (
+            "127.0.0.1",
+            other_first.as_str(),
+            false,
+            OTHER,
+            &[MODELS, CHAT][..],
+        ),
+        ("localhost", OTHER, false, OTHER, &[MODELS, CHAT][..]),
+        ("localhost", OTHER, true, OTHER, &[MODELS, CHAT][..]),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!(
+            "http://{host}:{}/v1/chat/completions",
+            listener.local_addr().unwrap().port()
+        );
+        std::fs::write(
+            root.path().join("models.json"),
+            if profile_valid { "{}" } else { "{" },
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("settings.json"),
+            json!({"defaultProvider":"ollama", "defaultModel":SAVED}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("auth.json"),
+            json!({"ollama":{"type":"api_key","key":TOKEN,"endpoint":endpoint}}).to_string(),
+        )
+        .unwrap();
+
+        let (stop, finished) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            loop {
+                let socket = match listener.accept() {
+                    Ok((socket, _)) => socket,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if finished.recv_timeout(Duration::from_millis(5)).is_ok() {
+                            return requests;
+                        }
+                        continue;
+                    }
+                    Err(error) => panic!("model fixture accept failed: {error}"),
+                };
+                socket.set_nonblocking(false).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut reader = BufReader::new(&socket);
+                let mut request = String::new();
+                reader.read_line(&mut request).unwrap();
+                let request = request.trim_end().to_owned();
+                let mut authorization = None;
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("authorization") {
+                            authorization = Some(value.trim().to_owned());
+                        } else if name.eq_ignore_ascii_case("content-length") {
+                            length = value.trim().parse().unwrap();
+                        }
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                assert_eq!(
+                    authorization.as_deref(),
+                    Some("Bearer synthetic-test-sentinel"),
+                    "{request}"
+                );
+                let (body, content_type) = match request.as_str() {
+                    MODELS => (
+                        json!({"data":[{"id":SAVED},{"id":OTHER}]}).to_string(),
+                        "application/json",
+                    ),
+                    CHAT => {
+                        let body: Value = serde_json::from_slice(&body).unwrap();
+                        assert_eq!(body["model"], expected_model);
+                        (
+                            concat!(
+                                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"fixture answer\"},\"finish_reason\":\"stop\"}]}\n\n",
+                                "data: [DONE]\n\n"
+                            ).into(),
+                            "text/event-stream",
+                        )
+                    }
+                    _ if profile_valid && request.starts_with("GET /api/") => {
+                        write!(&socket, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                        continue;
+                    }
+                    _ => panic!("unexpected fixture request {request}"),
+                };
+                requests.push(request);
+                write!(
+                    &socket,
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+
+        let output = catalog_fallback_command(root.path())
+            .args([
+                "--offline",
+                "--no-trust",
+                "--no-mcp",
+                "--no-extensions",
+                "--no-tools",
+                "--no-session",
+                "--endpoint",
+                &endpoint,
+                "--models",
+                scope,
+                "--thinking",
+                "off",
+                "--print",
+                "fixture prompt",
+            ])
+            .output()
+            .unwrap();
+        stop.send(()).ok();
+        let requests = server.join().unwrap();
+        assert!(
+            output.status.success(),
+            "{host} {scope} {profile_valid}: {output:?}"
+        );
+        assert_eq!(output.stdout, b"fixture answer\n");
+        assert_eq!(
+            requests, expected_requests,
+            "{host} {scope} {profile_valid}"
+        );
+    }
+}
+
+#[test]
+fn catalog_fallback_preserves_the_literal_model_on_a_verified_route() {
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let endpoint = format!("{base}/v1/messages");
+    let model = "claude-opus";
+    let settings = json!({"defaultProvider":"anthropic","defaultModel":model});
+    std::fs::write(root.path().join("settings.json"), settings.to_string()).unwrap();
+    let path = root.path().join("models.json");
+    let server = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        for expected_model in [
+            model,
+            model,
+            "claude-opus:high",
+            "anthropic/fixture-model",
+            model,
+        ] {
+            let (socket, request, body) = loop {
+                let socket = match listener.accept() {
+                    Ok((socket, _)) => socket,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "missing request for {expected_model}"
+                        );
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(error) => panic!("model fixture accept failed: {error}"),
+                };
+                let (request, body) = read_rpc_model_fixture_request(&socket, |_| Ok(())).unwrap();
+                if request.starts_with("GET /v1/models/") {
+                    write!(
+                        &socket,
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .unwrap();
+                    continue;
+                }
+                break (socket, request, body);
+            };
+            assert!(request.starts_with("POST /v1/messages "), "{request}");
+            let request: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(request["model"], expected_model);
+            let response = concat!(
+                "data: {\"type\":\"message_start\",\"message\":{\"id\":\"fixture\",\"usage\":{\"input_tokens\":2,\"output_tokens\":0}}}\n\n",
+                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"fixture answer\"}}\n\n",
+                "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n",
+                "data: {\"type\":\"message_stop\"}\n\n",
+            );
+            write!(
+                &socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{response}",
+                response.len()
+            )
+            .unwrap();
+        }
+    });
+
+    std::fs::write(&path, "{").unwrap();
+    let run = |extra: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(root.path())
+            .env("PI_RS_HOME", root.path())
+            .env_remove("PI_RS_MODEL_TOKEN")
+            .args([
+                "--offline",
+                "--no-trust",
+                "--no-mcp",
+                "--no-extensions",
+                "--no-tools",
+                "--no-session",
+                "--provider",
+                "anthropic",
+                "--thinking",
+                "off",
+            ])
+            .args(extra)
+            .args(["--print", "fixture prompt"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"fixture answer\n");
+    };
+    run(&[
+        "--endpoint",
+        &endpoint,
+        "--api-key",
+        "fixture-key",
+        "--model",
+        model,
+    ]);
+    run(&["--endpoint", &endpoint, "--api-key", "fixture-key"]);
+    run(&[
+        "--endpoint",
+        &endpoint,
+        "--api-key",
+        "fixture-key",
+        "--model",
+        "claude-opus:high",
+    ]);
+    run(&[
+        "--endpoint",
+        &endpoint,
+        "--api-key",
+        "fixture-key",
+        "--model",
+        "anthropic/fixture-model",
+    ]);
+    std::fs::write(
+        &path,
+        json!({"providers":{"anthropic":{
+            "baseUrl":base, "apiKey":"fixture-key", "models":[{"id":model}]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    run(&[]);
+    server.join().unwrap();
+}
+
+#[test]
+fn unreadable_models_json_warns_for_the_catalog_and_keeps_legacy_auth_strict() {
+    let root = tempfile::tempdir().unwrap();
+    let models = root.path().join("models.json");
+    std::fs::create_dir(&models).unwrap();
+    let auth = root.path().join("auth.json");
+    let saved = json!({"anthropic":{"type":"api_key","key":"fixture-key"}}).to_string();
+    std::fs::write(&auth, &saved).unwrap();
+    let run = |extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(root.path())
+            .env("PI_RS_HOME", root.path())
+            .env_remove("PI_RS_MODEL_TOKEN")
+            .args(["--offline", "--no-trust", "--no-mcp", "--no-extensions"])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let listed = run(&["--provider", "anthropic", "--list-models=claude-opus-4-6"]);
+    assert!(listed.status.success(), "{listed:?}");
+    assert!(String::from_utf8_lossy(&listed.stdout).contains("claude-opus-4-6"));
+    let warning = String::from_utf8_lossy(&listed.stderr);
+    assert!(warning.contains("models.json error:") && warning.contains("could not read the file"));
+    assert!(!warning.contains("fixture-key"));
+
+    std::fs::remove_dir(&models).unwrap();
+    std::fs::write(&models, "{").unwrap();
+    for command in [
+        &["login", "openai-chatgpt", "--list-accounts"][..],
+        &["logout", "anthropic"][..],
+    ] {
+        let rejected = run(command);
+        assert!(!rejected.status.success(), "{rejected:?}");
+        let stderr = String::from_utf8_lossy(&rejected.stderr);
+        assert!(
+            stderr.contains("models.json") && !stderr.contains("Ignoring the file"),
+            "{stderr}"
+        );
+        assert_eq!(std::fs::read_to_string(&auth).unwrap(), saved);
+    }
+}
+
+fn model_profile_worker(root: &std::path::Path, revision: &str) -> std::process::Output {
+    let snapshot = json!({
+        "value":{},
+        "diagnostics":[],
+        "resource_layers":[[root, {}]]
+    })
+    .to_string();
+    let mut worker = catalog_fallback_command(root)
+        .env("PI_RS_WORKER_MODEL_PROFILE_REVISION", revision)
+        .arg("--session")
+        .arg(root.join("worker.jsonl"))
+        .args([
+            "--provider",
+            "ollama",
+            "--model",
+            "fixture",
+            "--endpoint",
+            "http://127.0.0.1:1/v1/chat/completions",
+            "--offline",
+            "--no-trust",
+            "--no-mcp",
+            "--no-extensions",
+            "--stdin-control",
+            "--worker-settings-stdin",
+            "serve",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = worker.stdin.take().unwrap();
+    input
+        .write_all(&(snapshot.len() as u64).to_be_bytes())
+        .unwrap();
+    input.write_all(snapshot.as_bytes()).unwrap();
+    drop(input);
+    worker.wait_with_output().unwrap()
+}
+
+#[test]
+fn worker_rejects_a_changed_models_json_revision_even_when_the_file_is_missing() {
+    use sha2::{Digest, Sha256};
+
+    let root = tempfile::tempdir().unwrap();
+    let models = root.path().join("models.json");
+    let original = json!({"providers":{"ollama":{"baseUrl":"http://127.0.0.1:1"}}});
+    let expected = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&original).unwrap())
+    );
+    for changed in [None, Some("{}"), Some("{")] {
+        if let Some(changed) = changed {
+            std::fs::write(&models, changed).unwrap();
+        }
+        let rejected = model_profile_worker(root.path(), &expected);
+        assert!(!rejected.status.success(), "{changed:?}: {rejected:?}");
+        assert!(
+            String::from_utf8_lossy(&rejected.stderr)
+                .contains("worker model configuration differs from its parent"),
+            "{changed:?}: {rejected:?}"
+        );
+    }
+}
+
+#[test]
+fn worker_rejects_leaving_models_json_fallback_with_an_equivalent_catalog() {
+    use sha2::{Digest, Sha256};
+
+    let root = tempfile::tempdir().unwrap();
+    let models = root.path().join("models.json");
+    let empty_revision = format!("{:x}", Sha256::digest(b"{}"));
+    let fallback_revision = format!("{empty_revision}:fallback");
+
+    for changed in [None, Some("{}")] {
+        std::fs::write(&models, "{").unwrap();
+        let fallback = model_profile_worker(root.path(), &fallback_revision);
+        assert!(fallback.status.success(), "{fallback:?}");
+
+        if let Some(contents) = changed {
+            std::fs::write(&models, contents).unwrap();
+        } else {
+            std::fs::remove_file(&models).unwrap();
+        }
+        let rejected = model_profile_worker(root.path(), &fallback_revision);
+        assert!(!rejected.status.success(), "{changed:?}: {rejected:?}");
+        assert!(
+            String::from_utf8_lossy(&rejected.stderr)
+                .contains("worker model configuration differs from its parent"),
+            "{changed:?}: {rejected:?}"
+        );
+
+        let equivalent = model_profile_worker(root.path(), &empty_revision);
+        assert!(equivalent.status.success(), "{changed:?}: {equivalent:?}");
+    }
 }
 
 #[test]
@@ -3816,21 +4849,27 @@ else:
 fn rpc_notifies_native_extensions_of_actual_model_and_thinking_changes() {
     use std::os::unix::fs::PermissionsExt;
     let directory = tempfile::tempdir().unwrap();
+    let gate = TcpListener::bind("127.0.0.1:0").unwrap();
+    gate.set_nonblocking(true).unwrap();
     std::fs::write(
         directory.path().join("models.json"),
         json!({"providers":{"ollama":{"models":[
-            {"id":"alpha", "reasoning":true}, {"id":"beta", "reasoning":true}
+            {"id":"alpha", "reasoning":true}, {"id":"beta", "reasoning":true},
+            {"id":"gamma", "reasoning":false}
         ]}}})
         .to_string(),
     )
     .unwrap();
     let extension = directory.path().join("selection.py");
     std::fs::write(&extension, r##"#!/usr/bin/env python3
-import json, os, sys
+import json, os, socket, sys
 request = json.load(sys.stdin)
 if request['type'] == 'describe':
     result = {'id':'selection', 'dependencies':[], 'commands':[], 'tools':[], 'lifecycle_hook':True, 'model_selection_hook':True}
 elif request['type'] == 'lifecycle':
+    if request['event']['type'] == 'thinking_level_select' and request['event']['level'] == 'low':
+        with socket.create_connection(('127.0.0.1', int(os.environ['SELECTION_GATE_PORT'])), timeout=15) as gate:
+            assert gate.recv(1) == b'R'
     with open(os.path.join(os.environ['PI_RS_HOME'], 'events.jsonl'), 'a') as log:
         log.write(json.dumps(request['event']) + '\n')
     result = None
@@ -3842,6 +4881,10 @@ print(json.dumps({'version':1, 'response':{'Ok':result}}))
     let mut child = Command::new(env!("CARGO_BIN_EXE_pi"))
         .current_dir(directory.path())
         .env("PI_RS_HOME", directory.path())
+        .env(
+            "SELECTION_GATE_PORT",
+            gate.local_addr().unwrap().port().to_string(),
+        )
         .args([
             "--mode",
             "rpc",
@@ -3874,14 +4917,38 @@ print(json.dumps({'version':1, 'response':{'Ok':result}}))
             }
         }
     });
+    let mut thinking_hook: Option<TcpStream> = None;
     for request in [
         json!({"id":"think", "type":"set_thinking_level", "level":"low"}),
         json!({"id":"same-think", "type":"set_thinking_level", "level":"low"}),
         json!({"id":"model", "type":"set_model", "provider":"ollama", "modelId":"beta"}),
         json!({"id":"same-model", "type":"set_model", "provider":"ollama", "modelId":"beta"}),
+        json!({"id":"clamp", "type":"set_model", "provider":"ollama", "modelId":"gamma"}),
+        json!({"id":"same-clamp", "type":"set_model", "provider":"ollama", "modelId":"gamma"}),
     ] {
         writeln!(input, "{request}").unwrap();
         input.flush().unwrap();
+        if request["id"] == "model" {
+            // The earlier thinking RPC must acknowledge while its extension
+            // is still blocked. Give the subsequent model hook the chance to
+            // overtake it before releasing the gate, as it did on main.
+            let wait_until = Instant::now() + Duration::from_secs(2);
+            let early = loop {
+                match receive.recv_timeout(wait_until.saturating_duration_since(Instant::now())) {
+                    Ok(value) if value["type"] == "response" && value["id"] == "model" => {
+                        break Some(value);
+                    }
+                    Ok(_) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break None,
+                    Err(error) => panic!("RPC stopped with the thinking hook held: {error}"),
+                }
+            };
+            thinking_hook.take().unwrap().write_all(b"R").unwrap();
+            if let Some(response) = early {
+                assert_eq!(response["success"], true, "{response}");
+                continue;
+            }
+        }
         loop {
             let response = receive
                 .recv_timeout(Duration::from_secs(20))
@@ -3893,6 +4960,24 @@ print(json.dumps({'version':1, 'response':{'Ok':result}}))
                 assert_eq!(response["success"], true, "{response}");
                 break;
             }
+        }
+        if request["id"] == "think" {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            thinking_hook = Some(loop {
+                match gate.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => {
+                        let _ = child.kill();
+                        panic!("thinking hook did not connect: {error}");
+                    }
+                }
+            });
         }
     }
     writeln!(input, "{{\"type\":\"shutdown\"}}").unwrap();
@@ -3909,7 +4994,7 @@ print(json.dumps({'version':1, 'response':{'Ok':result}}))
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events.len(), 4, "{events:?}");
     assert_eq!(
         events[0],
         json!({"type":"thinking_level_select", "level":"low", "previousLevel":"off"})
@@ -3918,6 +5003,14 @@ print(json.dumps({'version':1, 'response':{'Ok':result}}))
     assert_eq!(events[1]["previousModel"]["id"], "alpha");
     assert_eq!(events[1]["model"]["id"], "beta");
     assert_eq!(events[1]["source"], "set");
+    assert_eq!(
+        events[2],
+        json!({"type":"thinking_level_select", "level":"off", "previousLevel":"low"})
+    );
+    assert_eq!(events[3]["type"], "model_select");
+    assert_eq!(events[3]["previousModel"]["id"], "beta");
+    assert_eq!(events[3]["model"]["id"], "gamma");
+    assert_eq!(events[3]["source"], "set");
 }
 
 #[cfg(unix)]
@@ -5186,6 +6279,255 @@ async fn headless_streams_delimit_retried_model_attempts() {
             assert_eq!(end["messages"], json!([events[9]["message"]]));
         }
     }
+}
+
+fn session_directory_probe(workspace: &std::path::Path, agent: &std::path::Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+    command
+        .current_dir(workspace)
+        .env("PI_RS_HOME", agent)
+        .env_remove("PI_CODING_AGENT_SESSION_DIR")
+        .args(["--mode", "rpc", "--offline", "--no-extensions", "--no-mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
+fn assert_session_directory_save_and_continue(
+    command: impl Fn() -> Command,
+    workspace: &std::path::Path,
+    expected: &std::path::Path,
+) {
+    let run = |continuing| {
+        let mut command = command();
+        if continuing {
+            command.arg("--continue");
+        }
+        let mut child = command.spawn().unwrap();
+        let mut input = child.stdin.take().unwrap();
+        if !continuing {
+            writeln!(
+                input,
+                "{}",
+                json!({"type": "set_session_name", "id": "name", "name": "Path parity"})
+            )
+            .unwrap();
+        }
+        writeln!(
+            input,
+            "{}",
+            json!({"type": "get_state", "id": "state", "includeNative": true})
+        )
+        .unwrap();
+        drop(input);
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{expected:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let state = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|reply| reply["id"] == "state")
+            .unwrap();
+        assert_eq!(state["success"], true, "{state}");
+        state["data"].clone()
+    };
+
+    let created = run(false);
+    let reported = workspace.join(created["sessionFile"].as_str().unwrap());
+    assert!(reported.is_file(), "{reported:?}");
+    let parent = reported.parent().unwrap().canonicalize().unwrap();
+    assert!(
+        expected.is_dir(),
+        "expected {expected:?}, actual {parent:?}"
+    );
+    assert_eq!(parent, expected.canonicalize().unwrap());
+    let resumed = run(true);
+    assert_eq!(resumed["sessionId"], created["sessionId"]);
+    assert_eq!(resumed["sessionName"], "Path parity");
+    let resumed_file = workspace.join(resumed["sessionFile"].as_str().unwrap());
+    assert_eq!(
+        resumed_file.canonicalize().unwrap(),
+        reported.canonicalize().unwrap()
+    );
+}
+
+#[test]
+fn session_directory_paths_save_and_continue_with_pi_precedence() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let workspace = root.path().join("project");
+    let agent = root.path().join("agent");
+    for directory in [&home, &workspace, &agent] {
+        std::fs::create_dir(directory).unwrap();
+    }
+    let absolute = root.path().join("absolute sessions");
+    let uri = reqwest::Url::from_file_path(root.path().join("URL sessions")).unwrap();
+
+    for (setting, environment, cli, expected) in [
+        (
+            "~/settings-sessions",
+            None,
+            None,
+            home.join("settings-sessions"),
+        ),
+        (
+            "unused-setting",
+            Some("~/env-sessions"),
+            None,
+            home.join("env-sessions"),
+        ),
+        (
+            "unused-setting",
+            Some("~/unused-env"),
+            Some("~/cli-sessions"),
+            home.join("cli-sessions"),
+        ),
+        (
+            "../outside-sessions",
+            None,
+            None,
+            root.path().join("outside-sessions"),
+        ),
+        (absolute.to_str().unwrap(), None, None, absolute.clone()),
+        (uri.as_str(), None, None, root.path().join("URL sessions")),
+        (
+            "~/empty-overrides",
+            Some(""),
+            Some(""),
+            home.join("empty-overrides"),
+        ),
+        ("~", None, None, home.clone()),
+        (
+            "~/legacy-sessions",
+            None,
+            Some("./~/legacy-sessions"),
+            workspace.join("~/legacy-sessions"),
+        ),
+    ] {
+        std::fs::write(
+            agent.join("settings.json"),
+            json!({"sessionDir": setting}).to_string(),
+        )
+        .unwrap();
+        assert_session_directory_save_and_continue(
+            || {
+                let mut command = session_directory_probe(&workspace, &agent);
+                command.env("HOME", &home).env("USERPROFILE", &home);
+                if let Some(value) = environment {
+                    command.env("PI_CODING_AGENT_SESSION_DIR", value);
+                }
+                if let Some(value) = cli {
+                    command.args(["--session-dir", value]);
+                }
+                command
+            },
+            &workspace,
+            &expected,
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn session_directory_home_join_removes_parent_components_before_following_links() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let workspace = root.path().join("project");
+    let agent = root.path().join("agent");
+    let target = root.path().join("other/nested");
+    for directory in [&home, &workspace, &agent, &target] {
+        std::fs::create_dir_all(directory).unwrap();
+    }
+    std::os::unix::fs::symlink(&target, home.join("alias")).unwrap();
+    std::fs::write(
+        agent.join("settings.json"),
+        json!({"sessionDir": "~/alias/../sessions"}).to_string(),
+    )
+    .unwrap();
+    assert_session_directory_save_and_continue(
+        || {
+            let mut command = session_directory_probe(&workspace, &agent);
+            command.env("HOME", &home).env("USERPROFILE", &home);
+            command
+        },
+        &workspace,
+        &home.join("sessions"),
+    );
+    assert!(!root.path().join("other/sessions").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn session_directory_uses_account_home_without_home_environment() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("project");
+    let agent = root.path().join("agent");
+    let expected = root.path().join("sessions");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::create_dir(&agent).unwrap();
+    // Anchor the expanded account home at the filesystem root before
+    // descending into the fixture, so the test writes only to its temp dir.
+    let relative = expected.strip_prefix("/").unwrap();
+    let setting = format!("~/{}/{}", "../".repeat(64), relative.display());
+    std::fs::write(
+        agent.join("settings.json"),
+        json!({"sessionDir": setting}).to_string(),
+    )
+    .unwrap();
+    assert_session_directory_save_and_continue(
+        || {
+            let mut command = session_directory_probe(&workspace, &agent);
+            command.env_remove("HOME").env_remove("USERPROFILE");
+            command
+        },
+        &workspace,
+        &expected,
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn session_directory_with_empty_home_resolves_relative_suffix_and_bare_tilde() {
+    use sha2::{Digest, Sha256};
+
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("project");
+    let agent = root.path().join("agent");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::create_dir(&agent).unwrap();
+    std::fs::write(
+        agent.join("settings.json"),
+        json!({"sessionDir": "~/nested/../sessions"}).to_string(),
+    )
+    .unwrap();
+    let command = || {
+        let mut command = session_directory_probe(&workspace, &agent);
+        command.env("HOME", "");
+        command
+    };
+    assert_session_directory_save_and_continue(command, &workspace, &workspace.join("sessions"));
+
+    let hash = Sha256::digest(
+        workspace
+            .canonicalize()
+            .unwrap()
+            .as_os_str()
+            .as_encoded_bytes(),
+    );
+    assert_session_directory_save_and_continue(
+        || {
+            let mut command = command();
+            command.args(["--session-dir", "~"]);
+            command
+        },
+        &workspace,
+        &agent.join("sessions").join(format!("{hash:x}")),
+    );
 }
 
 #[test]
@@ -6933,8 +8275,11 @@ fn print_and_json_modes_accept_positional_prompts() {
             {
                 let usage = &update["usage"];
                 assert!(usage.is_object(), "{update:?}");
-                assert_eq!(*usage, update["message"]["usage"]);
-                assert_eq!(*usage, update["assistantMessageEvent"]["partial"]["usage"]);
+                assert!(update.get("message").is_none(), "{update:?}");
+                assert!(
+                    update["assistantMessageEvent"].get("partial").is_none(),
+                    "{update:?}"
+                );
                 if update["assistantMessageEvent"]["type"] == "text_end" {
                     assert_eq!(usage["input"], 12);
                     assert_eq!(usage["output"], 2);
@@ -6957,6 +8302,17 @@ fn print_and_json_modes_accept_positional_prompts() {
             assert_eq!(updates.len(), 2);
             assert_eq!(updates[0]["type"], "thinking_delta");
             assert_eq!(updates[1]["type"], "text_delta");
+            assert_eq!(updates[1]["delta"], "fixture answer");
+            let final_message = records
+                .iter()
+                .find(|event| {
+                    event["type"] == "message_end" && event["message"]["role"] == "assistant"
+                })
+                .unwrap();
+            assert_eq!(
+                final_message["message"]["content"][1]["text"],
+                "fixture answer"
+            );
             assert!(
                 records
                     .iter()
@@ -6964,6 +8320,51 @@ fn print_and_json_modes_accept_positional_prompts() {
             );
             assert!(!records.iter().any(|record| record["type"] == "answer"));
         }
+    }
+    server.join().unwrap();
+}
+
+#[test]
+fn trace_and_native_run_preserve_json_message_update_snapshots() {
+    let root = tempfile::tempdir().unwrap();
+    let (endpoint, server) = model_fixture();
+    for mode in ["--trace", "run"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(root.path())
+            .env("PI_RS_HOME", root.path())
+            .args([
+                "--no-session",
+                "--no-mcp",
+                "--no-trust",
+                "--endpoint",
+                &endpoint,
+                "--mode",
+                "json",
+                mode,
+                "same input",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let events: Vec<Value> = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let end = events
+            .iter()
+            .find(|event| {
+                event["type"] == "message_update"
+                    && event["assistantMessageEvent"]["type"] == "text_end"
+            })
+            .unwrap();
+        assert_eq!(end["usage"]["totalTokens"], 21);
+        assert_eq!(end["message"]["usage"], end["usage"]);
+        assert_eq!(end["assistantMessageEvent"]["partial"], end["message"]);
     }
     server.join().unwrap();
 }
@@ -8199,11 +9600,12 @@ fn http_idle_timeout_applies_to_native_provider_streams() {
 
 #[test]
 fn model_requests_use_configured_http_proxy_and_environment_overrides() {
-    for (provider, path, from_env) in [
-        ("ollama", "/v1/chat/completions", false),
-        ("anthropic", "/v1/messages", false),
-        ("google", "/v1beta", true),
-        ("radius", "/v1/messages", true),
+    for (provider, path, from_env, offline) in [
+        ("ollama", "/v1/chat/completions", false, false),
+        ("ollama", "/v1/chat/completions", false, true),
+        ("anthropic", "/v1/messages", false, true),
+        ("google", "/v1beta", true, true),
+        ("radius", "/v1/messages", true, true),
     ] {
         let root = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -8276,7 +9678,6 @@ fn model_requests_use_configured_http_proxy_and_environment_overrides() {
             .args([
                 "--no-session",
                 "--no-mcp",
-                "--offline",
                 "--provider",
                 provider,
                 "--model",
@@ -8290,6 +9691,9 @@ fn model_requests_use_configured_http_proxy_and_environment_overrides() {
                 "--print",
                 "hello",
             ]);
+        if offline {
+            command.arg("--offline");
+        }
         if from_env {
             command.env("http_proxy", &proxy);
         }
@@ -8756,11 +10160,16 @@ fn default_model_and_provider_are_read_as_separate_fields() {
 }
 
 #[test]
-fn ant_ling_startup_replaces_only_missing_retired_defaults() {
-    let root = tempfile::tempdir().unwrap();
-    let settings_path = root.path().join("settings.json");
-    let models_path = root.path().join("models.json");
+fn startup_replaces_only_missing_retired_builtin_defaults() {
     for (settings, credential, models, extra, saved_session_model, expected) in [
+        (
+            json!({"defaultProvider":"together","defaultModel":"Prism-ML/Ternary-Bonsai-27B"}),
+            "TOGETHER_API_KEY",
+            json!({}),
+            vec![],
+            None,
+            ("together", "moonshotai/Kimi-K3", "high"),
+        ),
         (
             json!({"defaultProvider":"ant-ling","defaultModel":"Ring-2.6-1T"}),
             "ANT_LING_API_KEY",
@@ -8830,10 +10239,143 @@ fn ant_ling_startup_replaces_only_missing_retired_defaults() {
             "ANT_LING_API_KEY",
             json!({}),
             vec![],
-            Some("Ring-2.6-1T"),
+            Some(("ant-ling", "Ring-2.6-1T", "Ling-3.1-flash")),
             ("ant-ling", "Ling-3.1-flash", "high"),
         ),
+        (
+            json!({"defaultProvider":"together","defaultModel":"openai/gpt-oss-120b","defaultThinkingLevel":"off"}),
+            "TOGETHER_API_KEY",
+            json!({}),
+            vec![],
+            None,
+            ("together", "moonshotai/Kimi-K3", "off"),
+        ),
+        (
+            json!({"defaultModel":"together/deepseek-ai/DeepSeek-V4-Pro-0813","defaultThinkingLevel":"off"}),
+            "TOGETHER_API_KEY",
+            json!({}),
+            vec![],
+            None,
+            ("together", "moonshotai/Kimi-K3", "off"),
+        ),
+        (
+            json!({"defaultProvider":"together","defaultModel":"MiniMaxAI/MiniMax-M3","defaultThinkingLevel":"off"}),
+            "GEMINI_API_KEY",
+            json!({}),
+            vec![],
+            None,
+            ("google", "gemini-4-argon", "low"),
+        ),
+        (
+            json!({"defaultProvider":"together","defaultModel":"moonshotai/Kimi-K3","defaultThinkingLevel":"off"}),
+            "TOGETHER_API_KEY",
+            json!({}),
+            vec![],
+            Some(("together", "thinkingmachines/Inkling", "moonshotai/Kimi-K3")),
+            ("together", "moonshotai/Kimi-K3", "off"),
+        ),
+        (
+            json!({"defaultProvider":"together","defaultModel":"thinkingmachines/Inkling","defaultThinkingLevel":"off"}),
+            "TOGETHER_API_KEY",
+            json!({"providers":{"together":{"models":[{"id":"thinkingmachines/Inkling"}]}}}),
+            vec![],
+            None,
+            ("together", "thinkingmachines/Inkling", "off"),
+        ),
+        (
+            json!({"defaultProvider":"together","defaultModel":"openai/gpt-oss-120b","defaultThinkingLevel":"off"}),
+            "TOGETHER_API_KEY",
+            json!({}),
+            vec!["--provider", "together", "--model", "openai/gpt-oss-120b"],
+            None,
+            ("together", "openai/gpt-oss-120b", "off"),
+        ),
+        (
+            json!({"defaultProvider":"together","defaultModel":"thinkingmachines/Inkling","defaultThinkingLevel":"off"}),
+            "TOGETHER_API_KEY",
+            json!({}),
+            vec![
+                "--provider",
+                "together",
+                "--model",
+                "thinkingmachines/Inkling",
+            ],
+            None,
+            ("together", "thinkingmachines/Inkling", "off"),
+        ),
+        (
+            json!({"defaultProvider":"together","defaultModel":"MiniMaxAI/MiniMax-M3","defaultThinkingLevel":"off"}),
+            "TOGETHER_API_KEY",
+            json!({}),
+            vec!["--model", "together/MiniMaxAI/MiniMax-M3:off"],
+            None,
+            ("together", "MiniMaxAI/MiniMax-M3", "off"),
+        ),
+        (
+            json!({"defaultThinkingLevel":"off"}),
+            "TOGETHER_API_KEY",
+            json!({}),
+            vec!["--model", "OPENAI/GPT-OSS-120B"],
+            None,
+            ("together", "openai/gpt-oss-120b", "off"),
+        ),
+        (
+            json!({"defaultThinkingLevel":"off"}),
+            "TOGETHER_API_KEY",
+            json!({}),
+            vec!["--model", "TOGETHER/THINKINGMACHINES/INKLING:off"],
+            None,
+            ("together", "thinkingmachines/Inkling", "off"),
+        ),
+        (
+            json!({"defaultThinkingLevel":"off"}),
+            "TOGETHER_API_KEY",
+            json!({}),
+            vec![
+                "--provider",
+                "together",
+                "--model",
+                "THINKINGMACHINES/INKLING",
+            ],
+            None,
+            ("together", "thinkingmachines/Inkling", "off"),
+        ),
+        (
+            json!({"defaultModel":"together/thinkingmachines/Inkling","defaultThinkingLevel":"off"}),
+            "TOGETHER_API_KEY",
+            json!({"providers":{"together":{"baseUrl":"https://fixture.example/v1","apiKey":"fixture"}}}),
+            vec![],
+            None,
+            ("together", "thinkingmachines/Inkling", "off"),
+        ),
+        (
+            json!({"defaultProvider":"together","defaultModel":"thinkingmachines/Inkling","defaultThinkingLevel":"off"}),
+            "TOGETHER_API_KEY",
+            json!({"providers":{"together":{"baseUrl":"https://fixture.example/v1","apiKey":"fixture"}}}),
+            vec![],
+            Some(("together", "openai/gpt-oss-120b", "openai/gpt-oss-120b")),
+            ("together", "thinkingmachines/Inkling", "off"),
+        ),
+        (
+            json!({"defaultProvider":"together","defaultModel":"private/unknown-model","defaultThinkingLevel":"off"}),
+            "TOGETHER_API_KEY",
+            json!({}),
+            vec![],
+            None,
+            ("together", "private/unknown-model", "off"),
+        ),
+        (
+            json!({"defaultProvider":"groq","defaultModel":"openai/gpt-oss-120b","defaultThinkingLevel":"off"}),
+            "GROQ_API_KEY",
+            json!({}),
+            vec![],
+            None,
+            ("groq", "openai/gpt-oss-120b", "low"),
+        ),
     ] {
+        let root = tempfile::tempdir().unwrap();
+        let settings_path = root.path().join("settings.json");
+        let models_path = root.path().join("models.json");
         let saved_settings = settings.to_string();
         std::fs::write(&settings_path, &saved_settings).unwrap();
         std::fs::write(&models_path, models.to_string()).unwrap();
@@ -8844,11 +10386,11 @@ fn ant_ling_startup_replaces_only_missing_retired_defaults() {
                 command.env(name, value);
             }
         }
-        if let Some(model) = saved_session_model {
+        if let Some((provider, model, _)) = saved_session_model {
             let path = root.path().join("resume.jsonl");
             let mut session = pi_rs::Session::open(&path).unwrap();
             session
-                .select_provider_model(Some("ant-ling"), model, None)
+                .select_provider_model(Some(provider), model, None)
                 .unwrap();
             session
                 .append_user_with_images("saved conversation".into(), vec![], None)
@@ -8889,7 +10431,12 @@ fn ant_ling_startup_replaces_only_missing_retired_defaults() {
         for id in ["state", "after"] {
             let data = &events.iter().find(|event| event["id"] == id).unwrap()["data"];
             assert_eq!(data["model"]["provider"], expected.0, "{settings}: {data}");
-            assert_eq!(data["model"]["id"], expected.1, "{settings}: {data}");
+            let expected_model = if id == "state" {
+                saved_session_model.map_or(expected.1, |(_, _, model)| model)
+            } else {
+                expected.1
+            };
+            assert_eq!(data["model"]["id"], expected_model, "{settings}: {data}");
             assert_eq!(data["thinkingLevel"], expected.2, "{settings}: {data}");
         }
         assert_eq!(
@@ -8897,6 +10444,753 @@ fn ant_ling_startup_replaces_only_missing_retired_defaults() {
             saved_settings
         );
     }
+}
+
+fn together_fixture_cli(root: &std::path::Path, trusted: bool) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+    command.env_clear();
+    for name in ["PATH", "SystemRoot", "HOME", "USERPROFILE", "TEMP", "TMP"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    command.current_dir(root).env("PI_RS_HOME", root).args([
+        "--no-session",
+        "--no-mcp",
+        if trusted { "--trust" } else { "--no-trust" },
+        "--offline",
+    ]);
+    command
+}
+
+fn together_saved_model_rpc(
+    root: &std::path::Path,
+    extra: &[&str],
+    credentials: &[(&str, &str)],
+) -> std::process::Output {
+    let mut child = together_fixture_cli(root, false)
+        .envs(credentials.iter().copied())
+        .args(["--mode", "rpc"])
+        .args(extra)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let write = child.stdin.take().unwrap().write_all(
+        b"{\"id\":\"state\",\"type\":\"get_state\"}\n{\"id\":\"new\",\"type\":\"new_session\"}\n{\"id\":\"after\",\"type\":\"get_state\"}\n",
+    );
+    let output = child.wait_with_output().unwrap();
+    if output.status.success() {
+        write.unwrap();
+    }
+    output
+}
+
+fn together_saved_model_states(output: std::process::Output) -> [Value; 2] {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events: Vec<Value> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(
+        events
+            .iter()
+            .any(|event| event["id"] == "new" && event["success"] == true)
+    );
+    ["state", "after"]
+        .map(|id| events.iter().find(|event| event["id"] == id).unwrap()["data"]["model"].clone())
+}
+
+#[test]
+fn together_retired_fallback_uses_the_relay_catalog_across_workspace_restore() {
+    for (advertised, configured, relay_key, provider_flag, expected) in [
+        (
+            Some(vec!["relay-model"]),
+            None,
+            true,
+            true,
+            Some(("together", "relay-model")),
+        ),
+        (
+            Some(vec!["relay-model"]),
+            None,
+            true,
+            false,
+            Some(("together", "relay-model")),
+        ),
+        (
+            Some(vec!["relay-model"]),
+            None,
+            false,
+            false,
+            Some(("groq", "openai/gpt-oss-120b")),
+        ),
+        (
+            Some(vec![]),
+            Some("configured-model"),
+            true,
+            true,
+            Some(("together", "configured-model")),
+        ),
+        (
+            Some(vec![]),
+            None,
+            true,
+            true,
+            Some(("together", "moonshotai/Kimi-K3")),
+        ),
+        (
+            None,
+            None,
+            true,
+            true,
+            Some(("together", "thinkingmachines/Inkling")),
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let mut profile = json!({"baseUrl":base, "models":configured.into_iter().map(|id| json!({"id":id})).collect::<Vec<_>>()});
+        if relay_key {
+            profile["apiKey"] = json!("relay-fixture");
+        }
+        std::fs::write(
+            root.path().join("models.json"),
+            json!({"providers":{"together":profile}}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("settings.json"),
+            json!({"defaultProvider":"together","defaultModel":"thinkingmachines/Inkling"})
+                .to_string(),
+        )
+        .unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, mut reader, first) = accept_proxy_request(listener);
+            assert!(first.starts_with("GET /v1/models "), "{first}");
+            let mut auth = None;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line.is_empty() || line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("authorization")
+                {
+                    auth = Some(value.trim().to_owned());
+                }
+            }
+            assert_eq!(auth.as_deref(), relay_key.then_some("Bearer relay-fixture"));
+            let (status, body) = if let Some(ids) = advertised {
+                (
+                    "200 OK",
+                    json!({"data":ids.into_iter().map(|id| json!({"id":id})).collect::<Vec<_>>()}),
+                )
+            } else {
+                ("503 Service Unavailable", json!({}))
+            };
+            let body = body.to_string();
+            write!(socket, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        // Leaving --workspace unset lets RPC restore "." as an absolute path.
+        let flags: &[&str] = if provider_flag {
+            &["--provider", "together"]
+        } else {
+            &[]
+        };
+        let credentials: &[(&str, &str)] = if relay_key {
+            &[]
+        } else {
+            &[
+                ("GROQ_API_KEY", "official-fixture"),
+                ("TOGETHER_API_KEY", "official-together-fixture"),
+            ]
+        };
+        let output = together_saved_model_rpc(root.path(), flags, credentials);
+        server.join().unwrap();
+        if let Some((provider, id)) = expected {
+            for model in together_saved_model_states(output) {
+                assert_eq!(model["provider"], provider);
+                assert_eq!(model["id"], id);
+            }
+        } else {
+            assert!(!output.status.success());
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains("no model is available for the selected provider")
+            );
+        }
+    }
+}
+
+#[test]
+fn together_relay_fallback_respects_case_insensitive_model_route_ownership() {
+    for advertised in [vec![], vec!["moonshotai/Kimi-K3", "relay-model"]] {
+        let root = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        std::fs::write(
+            root.path().join("models.json"),
+            json!({"providers":{"together":{
+                "baseUrl":base,"apiKey":"relay-fixture",
+                "models":[{"id":"MOONSHOTAI/KIMI-K3","baseUrl":"https://other.example/v1"}]
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("settings.json"),
+            json!({
+                "defaultProvider":"together","defaultModel":"thinkingmachines/Inkling"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let expected = if advertised.is_empty() {
+            None
+        } else {
+            Some("relay-model")
+        };
+        let server = std::thread::spawn(move || {
+            let (mut socket, mut reader, first) = accept_proxy_request(listener);
+            assert!(first.starts_with("GET /v1/models "), "{first}");
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line.is_empty() || line == "\r\n" {
+                    break;
+                }
+            }
+            let body = json!({"data":advertised.into_iter().map(|id| json!({"id":id})).collect::<Vec<_>>()}).to_string();
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let output = together_saved_model_rpc(root.path(), &["--provider", "together"], &[]);
+        server.join().unwrap();
+        for model in together_saved_model_states(output) {
+            assert_eq!(model["provider"], "together");
+            let id = model["id"].as_str().unwrap();
+            assert!(!id.eq_ignore_ascii_case("moonshotai/Kimi-K3"), "{id}");
+            if let Some(expected) = expected {
+                assert_eq!(id, expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn together_retired_default_discovers_again_after_rpc_workspace_switch() {
+    for (initial_catalogue, initial_model) in [
+        (json!([{"id":"relay-before-switch"}]), "relay-before-switch"),
+        (json!([]), "moonshotai/Kimi-K3"),
+    ] {
+        check_together_workspace_catalogue_refresh(initial_catalogue, initial_model);
+    }
+}
+
+fn check_together_workspace_catalogue_refresh(initial_catalogue: Value, initial_model: &str) {
+    let root = tempfile::tempdir().unwrap();
+    let launch = root.path().join("launch");
+    let target = root.path().join("target");
+    std::fs::create_dir(&launch).unwrap();
+    std::fs::create_dir(&target).unwrap();
+    let target_session = root.path().join("target.jsonl");
+    Session::open(&target_session)
+        .unwrap()
+        .set_working_directory(&target)
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    std::fs::write(
+        root.path().join("models.json"),
+        json!({"providers":{"together":{"baseUrl":base,"apiKey":"relay-fixture"}}}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        root.path().join("settings.json"),
+        json!({"defaultProvider":"together","defaultModel":"thinkingmachines/Inkling"}).to_string(),
+    )
+    .unwrap();
+    let server = std::thread::spawn(move || {
+        for models in [initial_catalogue, json!([{"id":"relay-replacement"}])] {
+            loop {
+                let (mut socket, mut reader, first) =
+                    accept_proxy_request(listener.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line.is_empty() || line == "\r\n" {
+                        break;
+                    }
+                }
+                if first.starts_with("GET /api/ps ") {
+                    write!(
+                        socket,
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .unwrap();
+                    continue;
+                }
+                assert!(first.starts_with("GET /v1/models "), "{first}");
+                let body = json!({"data":models}).to_string();
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                break;
+            }
+        }
+    });
+
+    let mut child = together_fixture_cli(root.path(), false)
+        .args(["--mode", "rpc", "--workspace"])
+        .arg(&launch)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    for request in [
+        json!({"id":"start","type":"get_state"}),
+        json!({"id":"switch","type":"switch_session","sessionPath":target_session}),
+        json!({"id":"switched","type":"get_state"}),
+        json!({"id":"new","type":"new_session"}),
+        json!({"id":"after","type":"get_state"}),
+    ] {
+        writeln!(input, "{request}").unwrap();
+    }
+    drop(input);
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events: Vec<Value> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let reply = |id| events.iter().find(|event| event["id"] == id).unwrap();
+    for id in ["switch", "new"] {
+        assert_eq!(reply(id)["success"], true, "{events:?}");
+    }
+    for (id, model) in [
+        ("start", initial_model),
+        ("switched", "relay-replacement"),
+        ("after", "relay-replacement"),
+    ] {
+        assert_eq!(reply(id)["data"]["model"]["provider"], "together");
+        assert_eq!(reply(id)["data"]["model"]["id"], model, "{events:?}");
+    }
+    server.join().unwrap();
+}
+
+#[test]
+fn explicit_catalog_read_keeps_the_proxy_for_remote_routes_in_offline_mode() {
+    let root = tempfile::tempdir().unwrap();
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    std::fs::write(
+        root.path().join("settings.json"),
+        json!({"httpProxy":format!("http://{}", proxy.local_addr().unwrap())}).to_string(),
+    )
+    .unwrap();
+    // The proxy observes CONNECT without resolving this reserved remote name.
+    std::fs::write(
+        root.path().join("models.json"),
+        json!({"providers":{"together":{
+            "baseUrl":"https://catalog.invalid:8443/v1", "apiKey":"fixture-key",
+            "models":[{"id":"configured-fixture"}]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+
+    let server = std::thread::spawn(move || {
+        handle_proxy_requests(proxy, |mut socket, mut reader, first| {
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            // The fixture records the chosen destination and never opens a tunnel.
+            socket
+                .write_all(
+                    b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+            (first.trim_end() == "CONNECT catalog.invalid:8443 HTTP/1.1").then_some(())
+        });
+    });
+
+    let mut child = together_fixture_cli(root.path(), false)
+        .args([
+            "--mode",
+            "rpc",
+            "--provider",
+            "together",
+            "--model",
+            "configured-fixture",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(
+        child.stdin.take().unwrap(),
+        "{}",
+        json!({"id":"models","type":"get_available_models"})
+    )
+    .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let reply = BufReader::new(output.stdout.as_slice())
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap())
+        .find(|reply| reply["id"] == "models")
+        .unwrap();
+    assert_eq!(reply["success"], true, "{reply}");
+    assert!(
+        reply["data"]["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|model| {
+                model["id"] == "configured-fixture" && model["provider"] == "together"
+            }),
+        "{reply}"
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn together_workspace_discovery_is_direct_and_replacement_inference_uses_the_proxy() {
+    let root = tempfile::tempdir().unwrap();
+    let launch = root.path().join("launch");
+    let target = root.path().join("target");
+    std::fs::create_dir(&launch).unwrap();
+    std::fs::create_dir_all(target.join(".pi")).unwrap();
+    let target_session = root.path().join("target.jsonl");
+    Session::open(&target_session)
+        .unwrap()
+        .set_working_directory(&target)
+        .unwrap();
+
+    let relay = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", relay.local_addr().unwrap());
+    let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+    let relay_key = if cfg!(unix) {
+        "!printf relay-fixture"
+    } else {
+        "relay-fixture"
+    };
+    std::fs::write(
+        root.path().join("models.json"),
+        json!({"providers":{
+            "ollama":{"baseUrl":format!("{base}/ollama/v1")},
+            "together":{
+                "baseUrl":format!("{base}/together/v1"), "apiKey":relay_key,
+                "models":[{"id":"separate-route", "baseUrl":format!("{base}/other/v1")}]
+            }
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        root.path().join("settings.json"),
+        json!({"defaultProvider":"ollama","defaultModel":"launch-model","httpProxy":proxy_url})
+            .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        target.join(".pi/settings.json"),
+        json!({"defaultProvider":"together","defaultModel":"thinkingmachines/Inkling"}).to_string(),
+    )
+    .unwrap();
+
+    let relay_addr = relay.local_addr().unwrap();
+    let proxy_server = std::thread::spawn(move || {
+        loop {
+            let (mut socket, mut reader, first) = accept_proxy_request(proxy.try_clone().unwrap());
+            assert_eq!(first.trim_end(), format!("CONNECT {relay_addr} HTTP/1.1"));
+            let mut line = String::new();
+            loop {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            socket
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .unwrap();
+
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            let is_inference = line.starts_with("POST /together/v1/chat/completions ");
+            assert!(
+                is_inference
+                    || line.starts_with("GET /ollama/api/ps ")
+                    || line.starts_with("GET /together/api/ps "),
+                "{line}"
+            );
+            let mut request = line.clone();
+            let mut length = 0;
+            loop {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap();
+                }
+                request.push_str(&line);
+            }
+            request.push_str("x-fixture-proxy: forwarded\r\n\r\n");
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let mut origin = TcpStream::connect(relay_addr).unwrap();
+            origin
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            origin.write_all(request.as_bytes()).unwrap();
+            origin.write_all(&body).unwrap();
+            std::io::copy(&mut origin, &mut socket).unwrap();
+            if is_inference {
+                break;
+            }
+        }
+    });
+    let server = std::thread::spawn(move || {
+        let mut discovered = false;
+        loop {
+            let (mut socket, mut reader, first) = accept_proxy_request(relay.try_clone().unwrap());
+            let mut authorization = None;
+            let mut via_proxy = false;
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    match name.to_ascii_lowercase().as_str() {
+                        "authorization" => authorization = Some(value.trim().to_owned()),
+                        "x-fixture-proxy" => via_proxy = value.trim() == "forwarded",
+                        "content-length" => length = value.trim().parse().unwrap(),
+                        _ => {}
+                    }
+                }
+            }
+            if first.starts_with("GET /ollama/api/ps ")
+                || first.starts_with("GET /together/api/ps ")
+            {
+                write!(
+                    socket,
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+                continue;
+            }
+            assert_eq!(authorization.as_deref(), Some("Bearer relay-fixture"));
+            if first.starts_with("GET /together/v1/models ") {
+                assert!(!via_proxy);
+                assert!(!discovered);
+                discovered = true;
+                let body = r#"{"data":[{"id":"relay-replacement"},{"id":"separate-route"}]}"#;
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                continue;
+            }
+            assert!(
+                first.starts_with("POST /together/v1/chat/completions "),
+                "{first}"
+            );
+            assert!(discovered && via_proxy);
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["model"], "relay-replacement");
+            let events = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"relay fixture answer\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}", events.len()).unwrap();
+            break;
+        }
+    });
+
+    let mut child = together_fixture_cli(root.path(), true)
+        .args([
+            "--no-tools",
+            "--no-skills",
+            "--no-extensions",
+            "--mode",
+            "rpc",
+            "--workspace",
+        ])
+        .arg(&launch)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let (events, received) = std::sync::mpsc::channel();
+    let output = child.stdout.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(output).lines().map_while(Result::ok) {
+            if events
+                .send(serde_json::from_str::<Value>(&line).unwrap())
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    let mut observed = Vec::new();
+    for request in [
+        json!({"id":"start","type":"get_state"}),
+        json!({"id":"switch","type":"switch_session","sessionPath":target_session}),
+        json!({"id":"switched","type":"get_state"}),
+        json!({"id":"new","type":"new_session"}),
+        json!({"id":"after","type":"get_state"}),
+        json!({"id":"prompt","type":"prompt","message":"fixture prompt"}),
+    ] {
+        writeln!(input, "{request}").unwrap();
+        loop {
+            let event = received.recv_timeout(Duration::from_secs(30)).unwrap();
+            let matched = event["id"] == request["id"];
+            observed.push(event);
+            if matched {
+                break;
+            }
+        }
+    }
+    while !observed.iter().any(|event| event["type"] == "agent_end") {
+        observed.push(received.recv_timeout(Duration::from_secs(30)).unwrap());
+    }
+    assert!(
+        observed.iter().any(|event| {
+            event["type"] == "message_end"
+                && event["message"]["content"].as_array().is_some_and(|parts| {
+                    parts
+                        .iter()
+                        .any(|part| part["text"] == "relay fixture answer")
+                })
+        }),
+        "{:?}",
+        observed.iter().find(|event| event["type"] == "agent_end")
+    );
+    drop(input);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    reader.join().unwrap();
+    let events = observed;
+    let reply = |id| events.iter().find(|event| event["id"] == id).unwrap();
+    for id in ["switch", "new", "prompt"] {
+        assert_eq!(reply(id)["success"], true, "{events:?}");
+    }
+    for (id, provider, model) in [
+        ("start", "ollama", "launch-model"),
+        ("switched", "together", "relay-replacement"),
+        ("after", "together", "relay-replacement"),
+    ] {
+        assert_eq!(reply(id)["data"]["model"]["provider"], provider);
+        assert_eq!(reply(id)["data"]["model"]["id"], model, "{events:?}");
+    }
+    server.join().unwrap();
+    proxy_server.join().unwrap();
+}
+
+#[test]
+fn together_saved_retired_id_uses_the_configured_case_and_model_route() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("models.json"),
+        json!({"providers":{"together":{"baseUrl":"https://relay.example/v1","models":[{
+            "id":"ThinkingMachines/INKLING",
+            "api":"anthropic-messages",
+            "baseUrl":"https://retired-model.example/v1"
+        }]}}})
+        .to_string(),
+    )
+    .unwrap();
+    for settings in [
+        json!({"defaultProvider":"together","defaultModel":"thinkingmachines/Inkling"}),
+        json!({"defaultModel":"together/thinkingmachines/Inkling"}),
+    ] {
+        std::fs::write(root.path().join("settings.json"), settings.to_string()).unwrap();
+        for model in together_saved_model_states(together_saved_model_rpc(root.path(), &[], &[])) {
+            assert_eq!(model["provider"], "together");
+            assert_eq!(model["id"], "ThinkingMachines/INKLING");
+            assert_eq!(model["api"], "anthropic-messages");
+        }
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let model_base = format!("http://{}/retired/v1", listener.local_addr().unwrap());
+    std::fs::write(
+        root.path().join("models.json"),
+        json!({"providers":{"together":{"baseUrl":"https://relay.example/v1","models":[{
+            "id":"ThinkingMachines/INKLING",
+            "baseUrl":model_base
+        }]}}})
+        .to_string(),
+    )
+    .unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut socket, mut reader, first) = accept_proxy_request(listener);
+        assert!(
+            first.starts_with("POST /retired/v1/chat/completions "),
+            "{first}"
+        );
+        let mut headers = String::new();
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" || line.is_empty() {
+                break;
+            }
+            headers.push_str(&line);
+        }
+        assert!(
+            headers
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case("Authorization: Bearer inline-fixture"))
+        );
+        let size = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().unwrap())
+            })
+            .unwrap();
+        let mut body = vec![0; size];
+        reader.read_exact(&mut body).unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["model"], "ThinkingMachines/INKLING");
+        let events = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}", events.len()).unwrap();
+    });
+    let output = together_fixture_cli(root.path(), false)
+        .args(["--api-key", "inline-fixture", "--print", "fixture prompt"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("ok"));
+    server.join().unwrap();
 }
 
 #[test]
@@ -9261,9 +11555,21 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
 }
 
 #[cfg(unix)]
-#[test]
-fn single_command_session_lifecycle_persists_custom_entries() {
+#[tokio::test]
+async fn json_session_start_emits_committed_custom_entry_before_first_turn() {
+    json_session_start_entry_case(false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn json_session_start_reports_extension_failure_only_on_stderr() {
+    json_session_start_entry_case(true).await;
+}
+
+#[cfg(unix)]
+async fn json_session_start_entry_case(fail_startup: bool) {
     use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
     let root = tempfile::tempdir().unwrap();
     let extension = root.path().join("lifecycle.py");
     std::fs::write(&extension, r##"#!/usr/bin/env python3
@@ -9287,7 +11593,40 @@ else:
     print(json.dumps({'type':'complete','response':{'Ok':None}}),flush=True)
 "##).unwrap();
     std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let delayed_extension = root.path().join("delayed.py");
+    std::fs::write(&delayed_extension, r##"#!/usr/bin/env python3
+import json, os, pathlib, sys, time
+if '--pi-rs-extension-v1' in sys.argv:
+    request=json.load(sys.stdin)
+    if request['type']=='describe': result={'id':'delayed','dependencies':['lifecycle'],'commands':[],'tools':[],'lifecycle_hook':True,'session_lifecycle_hook':True,'lifecycle_host_calls':True}
+    elif request['type']=='before_request': result=request['request']
+    else: result=None
+    print(json.dumps({'version':1,'response':{'Ok':result}}))
+else:
+    frame=json.loads(sys.stdin.readline())
+    event=frame['request']['event']['type']
+    response={'Ok':None}
+    if event=='session_start':
+        gate=pathlib.Path(os.environ['PI_TEST_STARTUP_GATE'])
+        gate.with_suffix('.waiting').touch()
+        while not gate.exists():
+            time.sleep(0.01)
+        print(json.dumps({'type':'append_entry','entry':{'customType':'delayed','data':{'event':event}}}),flush=True)
+        assert json.loads(sys.stdin.readline())=={'Ok':None}
+        if os.environ['PI_TEST_FAIL_STARTUP']=='1':
+            response={'Err':'startup fixture failure'}
+    print(json.dumps({'type':'complete','response':response}),flush=True)
+"##).unwrap();
+    std::fs::set_permissions(&delayed_extension, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let gate = root.path().join("startup.release");
     let session_path = root.path().join("session.jsonl");
+    Session::open(&session_path)
+        .unwrap()
+        .append_custom_entry(pi_rs::CustomEntry {
+            custom_type: "existing".into(),
+            data: Some(json!("already in history")),
+        })
+        .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let endpoint = format!(
@@ -9349,9 +11688,11 @@ else:
             break;
         }
     });
-    let output = Command::new(env!("CARGO_BIN_EXE_pi"))
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_pi"))
         .current_dir(root.path())
         .env("PI_RS_HOME", root.path().join("home"))
+        .env("PI_TEST_FAIL_STARTUP", if fail_startup { "1" } else { "0" })
+        .env("PI_TEST_STARTUP_GATE", &gate)
         .arg("--session")
         .arg(&session_path)
         .args([
@@ -9362,16 +11703,85 @@ else:
             "--extension",
         ])
         .arg(&extension)
-        .args(["--print", "same input"])
+        .arg("--extension")
+        .arg(&delayed_extension)
+        .args(["--mode", "json", "same input"])
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
         .unwrap();
+    let mut stdout = tokio::io::BufReader::new(child.stdout.take().unwrap());
+    // The second hook cannot finish until stdout has delivered the first
+    // commit. A post-startup batch would block here with the gate still shut.
+    let mut transcript = String::new();
+    tokio::time::timeout(Duration::from_secs(7), async {
+        while !gate.with_extension("waiting").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        for _ in 0..2 {
+            assert_ne!(stdout.read_line(&mut transcript).await.unwrap(), 0);
+        }
+    })
+    .await
+    .expect("session header and first entry must arrive while the next hook is blocked");
+    let startup: Vec<Value> = transcript
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(startup[0]["type"], "session");
+    assert_eq!(startup[1]["type"], "entry_appended");
+    assert_eq!(startup[1]["entry"]["customType"], "lifecycle");
+    std::fs::write(&gate, "").unwrap();
+    let (_, output) = tokio::time::timeout(Duration::from_secs(25), async {
+        tokio::try_join!(
+            stdout.read_to_string(&mut transcript),
+            child.wait_with_output()
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap();
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
     server.join().unwrap();
+    let events: Vec<Value> = transcript
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(
+        stderr.contains("startup fixture failure"),
+        fail_startup,
+        "{stderr}"
+    );
+    assert_eq!(events[0]["type"], "session");
+    assert_eq!(events[1]["type"], "entry_appended");
+    assert_eq!(events[2]["type"], "entry_appended", "{events:?}");
+    assert_eq!(events[3]["type"], "agent_start", "{events:?}");
+    for event in &events {
+        assert_ne!(event["event"], "custom_entry", "{events:?}");
+        assert_ne!(event["type"], "extension_error", "{events:?}");
+    }
+    let appended: Vec<_> = events
+        .iter()
+        .filter(|event| event["type"] == "entry_appended")
+        .collect();
+    assert_eq!(appended.len(), 2);
+    assert_eq!(appended[1]["entry"]["customType"], "delayed");
+    assert_eq!(appended[1]["entry"]["parentId"], appended[0]["entry"]["id"]);
+    assert_eq!(appended[0]["entry"]["type"], "custom");
+    assert_eq!(appended[0]["entry"]["customType"], "lifecycle");
+    assert_eq!(
+        appended[0]["entry"]["data"],
+        json!({"event":"session_start"})
+    );
+    assert!(appended[0]["entry"]["id"].is_string());
+    assert!(appended[0]["entry"]["timestamp"].is_string());
     let session = Session::open(session_path).unwrap();
     let entries: Vec<_> = session
         .branch()

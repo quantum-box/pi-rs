@@ -22,6 +22,7 @@ mod decisions;
 mod image_acceptance;
 mod llama_cpp;
 mod llama_discovery;
+mod openrouter_image_generation;
 mod pi_classifier;
 mod wire;
 use wire::{
@@ -55,8 +56,12 @@ enum Api {
     SystemOne,
     #[serde(rename = "cloudflare-workers-ai-system-one")]
     WorkersAiSystemOne,
-    #[serde(rename = "openrouter-images")]
+    #[serde(rename = "openrouter-images", alias = "openrouter-chat-images")]
     OpenRouterImages,
+    #[serde(rename = "pi-image")]
+    PiImage,
+    #[serde(rename = "openrouter-image-generation")]
+    OpenRouterImageGeneration,
     #[serde(rename = "llama-cpp-classify")]
     LlamaCppClassifier,
 }
@@ -70,7 +75,7 @@ impl Api {
             | Self::PiClassifier
             | Self::PiDecision
             | Self::LlamaCppClassifier => Kind::Classifier,
-            Self::OpenRouterImages => Kind::Image,
+            Self::OpenRouterImages | Self::PiImage | Self::OpenRouterImageGeneration => Kind::Image,
         }
     }
 
@@ -82,6 +87,8 @@ impl Api {
             Self::SystemOne => "systemone",
             Self::WorkersAiSystemOne => "run",
             Self::OpenRouterImages => "chat/completions",
+            Self::PiImage => "image",
+            Self::OpenRouterImageGeneration => "images",
             Self::LlamaCppClassifier => "completion",
         }
     }
@@ -344,9 +351,14 @@ async fn send_model_request(
             return Err(Error::Model("OpenAI Decisions error (504): the request timed out at the gateway. Very large inputs (above roughly 600K tokens) currently exceed its time limit.".into()));
         }
         if attempt == retries || !retryable_classifier_response(&response) {
-            if matches!(api, Api::PiDecision) {
+            let label = match api {
+                Api::PiDecision => Some("Pi Decision"),
+                Api::PiImage => Some("Pi Image"),
+                _ => None,
+            };
+            if let Some(label) = label {
                 return Err(Error::Model(
-                    pi_classifier::http_error_message(response, request.headers()).await,
+                    pi_classifier::http_error_message(response, request.headers(), label).await,
                 ));
             }
             return Err(Error::Model(format!(
@@ -357,7 +369,9 @@ async fn send_model_request(
         let delay = match classifier_retry_delay(response.headers(), attempt, chrono::Utc::now()) {
             Ok(delay) => delay,
             Err(Error::Model(reason)) if matches!(api, Api::PiDecision) => {
-                let message = pi_classifier::http_error_message(response, request.headers()).await;
+                let message =
+                    pi_classifier::http_error_message(response, request.headers(), "Pi Decision")
+                        .await;
                 return Err(Error::Model(format!("{message}. {reason}")));
             }
             Err(error) => return Err(error),
@@ -391,6 +405,8 @@ struct Compat {
 pub(super) struct Cost {
     input: f64,
     output: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    image_output: Option<f64>,
     cache_read: f64,
     cache_write: f64,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -405,6 +421,9 @@ impl Cost {
                 .all(|rate| rate.is_finite() && (0.0..=1_000_000.0).contains(rate))
         };
         valid_rates([self.input, self.output, self.cache_read, self.cache_write])
+            && self
+                .image_output
+                .is_none_or(|rate| valid_rates([rate, 0.0, 0.0, 0.0]))
             && self.tiers.iter().all(|tier| {
                 valid_rates([tier.input, tier.output, tier.cache_read, tier.cache_write])
             })
@@ -456,17 +475,20 @@ struct Entry {
 pub(super) struct Catalogue(Vec<Entry>);
 
 /// Whether the provider defaults describe operations rather than chat routes.
-pub(super) fn decision_operation_defaults(provider: &Value) -> bool {
+pub(super) fn pi_operation_defaults(provider: &Value) -> bool {
     if !provider["api"].is_null() {
-        return provider["api"] == "pi-decision";
+        return matches!(provider["api"].as_str(), Some("pi-decision" | "pi-image"));
     }
     provider["models"].as_array().is_some_and(|models| {
         models
             .iter()
             .all(|model| matches!(model["type"].as_str(), Some("classifier" | "image")))
-            && models
-                .iter()
-                .any(|model| model["type"] == "classifier" && model["api"] == "pi-decision")
+            && models.iter().any(|model| {
+                matches!(
+                    (model["type"].as_str(), model["api"].as_str()),
+                    (Some("classifier"), Some("pi-decision")) | (Some("image"), Some("pi-image"))
+                )
+            })
     })
 }
 
@@ -478,7 +500,7 @@ impl Catalogue {
         let mut decision_profiles = Vec::new();
         for (provider, configured) in providers {
             let name = provider.to_ascii_lowercase();
-            let operation_defaults = decision_operation_defaults(configured);
+            let operation_defaults = pi_operation_defaults(configured);
             let Some(configured) = configured.as_object() else {
                 continue;
             };
@@ -541,31 +563,11 @@ impl Catalogue {
         {
             let name = name.to_ascii_lowercase();
             // Bind configured credentials only to an unambiguous user-declared base.
-            let configured_binding = if matches!(
-                name.as_str(),
-                "vercel-ai-gateway" | "cloudflare-workers-ai" | "github-copilot"
-            ) && provider["baseUrl"].as_str().is_none()
-            {
+            let configured_binding = if provider["baseUrl"].as_str().is_none() {
                 providers
                     .iter()
                     .find(|(key, _)| key.eq_ignore_ascii_case(&name))
-                    .filter(|(_, configured)| !decision_operation_defaults(configured))
-                    .and_then(|(_, configured)| {
-                        if name == "cloudflare-workers-ai" {
-                            configured["models"]
-                                .as_array()
-                                .and_then(|models| cloudflare_model_binding(models))
-                        } else {
-                            configured["models"]
-                                .as_array()
-                                .filter(|models| {
-                                    models
-                                        .iter()
-                                        .any(|model| model["baseUrl"].as_str().is_some())
-                                })
-                                .map(|_| unambiguous_model_base(configured))
-                        }
-                    })
+                    .and_then(|(_, configured)| configured_model_binding(&name, configured))
             } else {
                 None
             };
@@ -626,7 +628,7 @@ impl Catalogue {
                 // Pi Decision is an explicitly configured route. A known
                 // provider name does not establish an official decision endpoint.
                 let default_base = match api {
-                    Api::PiDecision => None,
+                    Api::PiDecision | Api::PiImage => None,
                     _ => official_base(&name),
                 };
                 let base = configured
@@ -807,6 +809,44 @@ pub(super) fn cloudflare_model_binding(models: &[Value]) -> Option<Option<String
     Some(binding)
 }
 
+fn model_level_binding(provider: &Value) -> Option<Option<String>> {
+    provider["models"]
+        .as_array()
+        .filter(|models| {
+            models
+                .iter()
+                .any(|model| model["baseUrl"].as_str().is_some())
+        })
+        .map(|_| unambiguous_model_base(provider))
+}
+
+pub(super) fn configured_model_binding(name: &str, provider: &Value) -> Option<Option<String>> {
+    if provider["baseUrl"].as_str().is_some() || pi_operation_defaults(provider) {
+        return None;
+    }
+    match name {
+        "cloudflare-workers-ai" => provider["models"]
+            .as_array()
+            .and_then(|models| cloudflare_model_binding(models)),
+        "baseten" => model_level_binding(provider).map(|binding| {
+            binding.map(|base| {
+                let official = official_base("baseten").expect("Baseten official base");
+                if ["systemone", "chat/completions"]
+                    .into_iter()
+                    .any(|route| base == format!("{official}/{route}"))
+                {
+                    official.to_owned()
+                } else {
+                    base
+                }
+            })
+        }),
+        "vercel-ai-gateway" | "github-copilot" | "opencode-go" => model_level_binding(provider),
+        _ if official_base(name).is_none() => model_level_binding(provider),
+        _ => None,
+    }
+}
+
 fn unambiguous_model_base(provider: &Value) -> Option<String> {
     let models = provider["models"].as_array()?;
     let mut bases = BTreeSet::new();
@@ -825,11 +865,13 @@ fn unambiguous_model_base(provider: &Value) -> Option<String> {
 pub(super) fn official_base(provider: &str) -> Option<&'static str> {
     match provider {
         "openai" => Some("https://api.openai.com/v1"),
+        "baseten" => Some("https://inference.baseten.co/v1"),
         "typesafe" => Some("https://api.typesafe.ai/v1"),
         "openrouter" => Some("https://openrouter.ai/api/v1"),
         "vercel-ai-gateway" => Some("https://ai-gateway.vercel.sh/typesafe/v1"),
         "cloudflare-workers-ai" => Some(CLOUDFLARE_TEMPLATE),
         "opencode" => Some("https://opencode.ai/inference/systemone/v1"),
+        "opencode-go" => Some("https://opencode.ai/inference/go/systemone/v1"),
         "github-copilot" => Some("https://api.individual.githubcopilot.com/v1"),
         _ => None,
     }
@@ -945,7 +987,7 @@ impl Entry {
     }
 
     fn is_official(&self) -> bool {
-        if matches!(self.api, Api::PiDecision) {
+        if matches!(self.api, Api::PiDecision | Api::PiImage) {
             return false;
         }
         if self.provider == "github-copilot" {
@@ -1050,12 +1092,13 @@ impl Entry {
         }
         {
             let key = match (self.provider.as_str(), official) {
+                ("baseten", true) => "BASETEN_API_KEY",
                 ("typesafe", true) => "TYPESAFE_API_KEY",
                 ("openai", true) => "OPENAI_API_KEY",
                 ("openrouter", true) => "OPENROUTER_API_KEY",
                 ("vercel-ai-gateway", true) => "AI_GATEWAY_API_KEY",
                 ("cloudflare-workers-ai", true) => "CLOUDFLARE_API_KEY",
-                ("opencode", true) => "OPENCODE_API_KEY",
+                ("opencode" | "opencode-go", true) => "OPENCODE_API_KEY",
                 ("github-copilot", true) => "COPILOT_GITHUB_TOKEN",
                 _ => return None,
             };
@@ -1151,31 +1194,48 @@ impl Operations {
             .clone()
     }
 
-    async fn radius_client(&self, cached_only: bool) -> Result<Option<PiMessages>> {
+    async fn cached_radius_catalog(
+        &self,
+        kind: Kind,
+        available_only: bool,
+    ) -> Result<Option<Arc<radius_catalog::Catalog>>> {
         let http = self.current_http();
         let mut args = self.args.clone();
         args.settings = http.settings;
         args.model_keys = Keys::load_async().await?;
-        if cached_only {
-            let gateway = super::radius_auth::Gateway::configured_with_settings(&args.settings)?;
-            let endpoint = args.model_endpoint_for(&Provider::Radius, None);
-            if endpoint != gateway.model_endpoint().as_str() {
-                return Ok(None);
-            }
-            // Cache access needs the account identity. Header commands are
-            // irrelevant, and an unresolved credential command has no identity.
-            let token = match args.model_credential_for(&Provider::Radius, endpoint) {
-                Some(credential) => match credential.literal() {
-                    Some(token) => Some(token.to_owned()),
-                    None => return Ok(None),
-                },
-                None => None,
-            };
-            let client = PiMessages::radius(endpoint, token, gateway)?
-                .with_context_probe(false)
-                .with_radius_catalog_cache(http.radius);
-            return Ok(Some(client));
+        let gateway = super::radius_auth::Gateway::configured_with_settings(&args.settings)?;
+        let endpoint = args.model_endpoint_for(&Provider::Radius, None);
+        if endpoint != gateway.model_endpoint().as_str() {
+            return Ok(None);
         }
+        let origin = gateway.url("/");
+        let public_baseline = || {
+            if kind == Kind::Image && !available_only {
+                radius_catalog::baseline(&origin)
+            } else {
+                None
+            }
+        };
+        // An unresolved credential has no account identity. It must not be
+        // executed or used to select a cached catalogue for a general listing.
+        let token = match args.model_credential_for(&Provider::Radius, endpoint) {
+            Some(credential) => match credential.literal() {
+                Some(token) => Some(token.to_owned()),
+                None => return Ok(public_baseline()),
+            },
+            None => None,
+        };
+        let client = PiMessages::radius(endpoint, token, gateway)?
+            .with_context_probe(false)
+            .with_radius_catalog_cache(http.radius);
+        Ok(client.catalog().await?.or_else(public_baseline))
+    }
+
+    async fn radius_client(&self) -> Result<Option<PiMessages>> {
+        let http = self.current_http();
+        let mut args = self.args.clone();
+        args.settings = http.settings;
+        args.model_keys = Keys::load_async().await?;
         let client = args
             .connect_provider(&Provider::Radius, None)?
             .with_context_probes(!args.offline);
@@ -1185,22 +1245,25 @@ impl Operations {
         })
     }
 
-    async fn radius_classifiers(
+    async fn radius_operations(
         &self,
+        kind: Kind,
         cancel: &pi_rs::CancellationToken,
         available_only: bool,
     ) -> Result<Vec<Entry>> {
         let discover = async {
-            let Ok(Some(radius)) = self
-                .radius_client(self.args.offline || !available_only)
-                .await
-            else {
+            let catalog = if self.args.offline || !available_only {
+                self.cached_radius_catalog(kind, available_only).await
+            } else {
+                let Ok(Some(radius)) = self.radius_client().await else {
+                    return Vec::new();
+                };
+                radius.catalog().await
+            };
+            let Ok(Some(catalog)) = catalog else {
                 return Vec::new();
             };
-            let Ok(Some(catalog)) = radius.catalog().await else {
-                return Vec::new();
-            };
-            radius_entries(&catalog)
+            radius_entries(&catalog, kind)
         };
         tokio::select! {
             biased;
@@ -1209,17 +1272,18 @@ impl Operations {
         }
     }
 
-    async fn radius_classifier(
+    async fn radius_operation(
         &self,
+        kind: Kind,
         model_id: Option<&str>,
     ) -> Result<Option<(Entry, String, HeaderMap)>> {
-        let Some(radius) = self.radius_client(false).await? else {
+        let Some(radius) = self.radius_client().await? else {
             return Ok(None);
         };
-        let Some((catalog, token)) = radius.classifier_catalog_with_token().await? else {
+        let Some((catalog, token)) = radius.operation_catalog_with_token().await? else {
             return Ok(None);
         };
-        Ok(radius_entries(&catalog)
+        Ok(radius_entries(&catalog, kind)
             .into_iter()
             .find(|entry| Some(entry.model.id.as_str()) == model_id)
             .map(|entry| (entry, token, radius.context_headers())))
@@ -1279,36 +1343,73 @@ impl Operations {
     }
 }
 
-fn radius_entries(catalog: &radius_catalog::Catalog) -> Vec<Entry> {
+fn radius_entries(catalog: &radius_catalog::Catalog, kind: Kind) -> Vec<Entry> {
+    let api = match kind {
+        Kind::Classifier => Api::PiDecision,
+        Kind::Image => Api::PiImage,
+        Kind::Chat => return Vec::new(),
+    };
     let base = &catalog.base;
-    let endpoint = Url::parse(&format!("{}/decision", base.as_str().trim_end_matches('/')))
-        .expect("validated Radius base URL");
-    catalog
-        .classifiers
-        .iter()
-        .map(|model| Entry {
+    let mut endpoint = base.clone();
+    endpoint.set_path(&format!(
+        "{}/{}",
+        base.path().trim_end_matches('/'),
+        api.route()
+    ));
+    let entry =
+        |id: &str, name: &str, input: &[String], output, context_window, cost: &Cost| Entry {
             provider: "radius".into(),
             model: Configured {
-                id: model.id.clone(),
-                name: Some(model.name.clone()),
-                api: Some(Api::PiDecision),
+                id: id.into(),
+                name: Some(name.into()),
+                api: Some(api),
                 base_url: None,
-                input: Some(model.input.clone()),
-                output: None,
+                input: Some(input.to_vec()),
+                output,
                 input_limits: None,
-                context_window: Some(model.context_window),
-                cost: model.cost.clone(),
+                context_window,
+                cost: cost.clone(),
                 headers: BTreeMap::new(),
                 compat: Compat::default(),
             },
-            api: Api::PiDecision,
+            api,
             base: base.clone(),
             endpoint: endpoint.clone(),
             api_key: None,
             cloudflare_default: false,
             llama_root: None,
-        })
-        .collect()
+        };
+    match kind {
+        Kind::Classifier => catalog
+            .classifiers
+            .iter()
+            .map(|model| {
+                entry(
+                    &model.id,
+                    &model.name,
+                    &model.input,
+                    None,
+                    Some(model.context_window),
+                    &model.cost,
+                )
+            })
+            .collect(),
+        Kind::Image => catalog
+            .images
+            .iter()
+            .map(|model| {
+                entry(
+                    &model.id,
+                    &model.name,
+                    &model.input,
+                    Some(model.output.clone()),
+                    None,
+                    &model.cost,
+                )
+            })
+            .collect(),
+        Kind::Chat => Vec::new(),
+    }
 }
 
 impl Extension for Operations {
@@ -1333,7 +1434,13 @@ impl Tool for Operations {
                 "action":{"enum":["list","resolve","classify","generateImages"]},
                 "type":{"enum":["chat","classifier","image"]},
                 "provider":{"type":"string"},"id":{"type":"string"},
-                "available":{"type":"boolean"},"context":{"type":"object"}
+                "available":{"type":"boolean"},"context":{"type":"object"},
+                "options":{"type":"object","properties":{
+                    "aspectRatio":{"type":"string","minLength":1},
+                    "size":{"type":"string","minLength":1},
+                    "sessionId":{"type":"string"},
+                    "metadata":{"type":"object"}
+                },"additionalProperties":false}
             },"required":["action"],"additionalProperties":false}),
         }
     }
@@ -1352,8 +1459,14 @@ impl Tool for Operations {
                     && Some(model.provider.as_str()) == provider
                     && Some(model.model.id.as_str()) == args["id"].as_str()
             });
-            let found = if !found && kind == Some(Kind::Classifier) && provider == Some("radius") {
-                match self.radius_classifiers(&context.cancellation, true).await {
+            let found = if !found
+                && provider == Some("radius")
+                && let Some(kind @ (Kind::Classifier | Kind::Image)) = kind
+            {
+                match self
+                    .radius_operations(kind, &context.cancellation, true)
+                    .await
+                {
                     Ok(entries) => entries
                         .iter()
                         .any(|entry| Some(entry.model.id.as_str()) == args["id"].as_str()),
@@ -1440,10 +1553,9 @@ impl Tool for Operations {
                     }
                     entries = catalogue.list(kind, provider, id, args["available"] == true, &keys) => entries,
                 };
-                if kind == Kind::Classifier && provider.is_none_or(|provider| provider == "radius")
-                {
+                if provider.is_none_or(|provider| provider == "radius") {
                     let discovered = match self
-                        .radius_classifiers(&context.cancellation, args["available"] == true)
+                        .radius_operations(kind, &context.cancellation, args["available"] == true)
                         .await
                     {
                         Ok(entries) => entries,
@@ -1453,7 +1565,7 @@ impl Tool for Operations {
                         id.is_none_or(|id| entry.model.id == id)
                             && !catalogue.0.iter().any(|model| {
                                 model.provider == "radius"
-                                    && model.api.kind() == Kind::Classifier
+                                    && model.api.kind() == kind
                                     && model.model.id == entry.model.id
                             })
                     }) {
@@ -1477,31 +1589,39 @@ impl Tool for Operations {
                 && Some(model.provider.as_str()) == provider
                 && Some(model.model.id.as_str()) == args["id"].as_str()
         });
-        let keys = match load_operation_keys(&context.cancellation).await {
-            Ok(keys) => keys,
-            Err(error) => {
-                if matches!(error, Error::Cancelled)
-                    && let Some(entry) = configured
-                {
+        let unavailable = |error| {
+            if matches!(error, Error::Cancelled) {
+                if let Some(entry) = configured {
                     return finish_operation(operation_result(entry), Err(error));
                 }
-                return Outcome::Failed(error.to_string());
-            }
-        };
-        let radius =
-            if configured.is_none() && kind == Kind::Classifier && provider == Some("radius") {
-                let binding = tokio::select! {
-                    biased;
-                    _ = context.cancellation.cancelled() => Err(Error::Cancelled),
-                    result = self.radius_classifier(args["id"].as_str()) => result,
-                };
-                match binding {
-                    Ok(binding) => binding,
-                    Err(error) => return Outcome::Failed(error.to_string()),
+                if kind == Kind::Image
+                    && provider == Some("radius")
+                    && let Some(id) = args["id"].as_str().filter(|id| !id.is_empty())
+                {
+                    let mut data = json!({"provider":"radius","model":id,"output":[]});
+                    initialize_result(Api::PiImage, &mut data);
+                    return finish_operation(data, Err(error));
                 }
-            } else {
-                None
+            }
+            Outcome::Failed(error.to_string())
+        };
+        let keys = match load_operation_keys(&context.cancellation).await {
+            Ok(keys) => keys,
+            Err(error) => return unavailable(error),
+        };
+        let radius = if configured.is_none() && provider == Some("radius") {
+            let binding = tokio::select! {
+                biased;
+                _ = context.cancellation.cancelled() => Err(Error::Cancelled),
+                result = self.radius_operation(kind, args["id"].as_str()) => result,
             };
+            match binding {
+                Ok(binding) => binding,
+                Err(error) => return unavailable(error),
+            }
+        } else {
+            None
+        };
         let Some(model) = configured.or(radius.as_ref().map(|(model, _, _)| model)) else {
             return Outcome::Failed("unknown model for this operation".into());
         };
@@ -1523,7 +1643,8 @@ impl Tool for Operations {
         } else {
             let operation = self.perform_authenticated(
                 model,
-                &args["context"],
+                inputs,
+                &args["options"],
                 &keys,
                 radius
                     .as_ref()
@@ -1555,7 +1676,7 @@ fn operation_result(entry: &Entry) -> Value {
     } else {
         data["output"] = json!([]);
     }
-    initialize_result(entry, &mut data);
+    initialize_result(entry.api, &mut data);
     data
 }
 
@@ -1574,9 +1695,9 @@ fn finish_operation(mut data: Value, result: Result<()>) -> Outcome {
     }
 }
 
-fn initialize_result(entry: &Entry, data: &mut Value) {
+fn initialize_result(api: Api, data: &mut Value) {
     if data.get("timestamp").is_none() {
-        data["api"] = json!(entry.api);
+        data["api"] = json!(api);
         data["timestamp"] = json!(
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1654,7 +1775,7 @@ impl Operations {
         keys: &Keys,
         data: &mut Value,
     ) -> Result<()> {
-        self.perform_authenticated(entry, context, keys, None, data)
+        self.perform_authenticated(entry, context, &Value::Null, keys, None, data)
             .await
     }
 
@@ -1662,13 +1783,14 @@ impl Operations {
         &self,
         entry: &Entry,
         context: &Value,
+        options: &Value,
         keys: &Keys,
         radius_auth: Option<(&str, &HeaderMap)>,
         data: &mut Value,
     ) -> Result<()> {
         let resolved = entry.resolved_cloudflare(keys)?;
         let entry = &resolved;
-        initialize_result(entry, data);
+        initialize_result(entry.api, data);
         let HttpOptions {
             client,
             radius_decision_client,
@@ -1685,7 +1807,12 @@ impl Operations {
             Api::SystemOne | Api::WorkersAiSystemOne => classifier_payload(entry, context)?,
             Api::OpenAiDecisions => (decisions::payload(entry, context)?, false),
             Api::PiClassifier | Api::PiDecision => (pi_classifier::payload(entry, context)?, false),
-            Api::OpenRouterImages => (image_payload(entry, context)?, false),
+            Api::OpenRouterImages => (image_payload(entry, context, options)?, false),
+            Api::PiImage => (wire::pi_image_payload(entry, context, options)?, false),
+            Api::OpenRouterImageGeneration => (
+                openrouter_image_generation::payload(entry, context, options)?,
+                false,
+            ),
         };
         let (endpoint, mut headers) = if let Some((token, configured)) = radius_auth {
             let mut authorization = HeaderValue::from_str(&format!("Bearer {token}"))
@@ -1753,6 +1880,15 @@ impl Operations {
                     .as_array_mut()
                     .expect("image operation output is initialized as an array");
                 image_output(&body, output)?;
+            }
+            Api::PiImage => {
+                if let Some(id) = body["responseId"].as_str() {
+                    data["responseId"] = json!(id);
+                }
+                data["output"] = wire::pi_image_output(&body["output"])?;
+            }
+            Api::OpenRouterImageGeneration => {
+                data["output"] = Value::Array(openrouter_image_generation::response(&body)?);
             }
             Api::LlamaCppClassifier => unreachable!("handled before the single request"),
         }
@@ -2040,6 +2176,103 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn radius_image_listing_uses_baseline_only_before_default_catalog_exists() {
+        use clap::Parser;
+        use sha2::{Digest, Sha256};
+
+        const CHILD: &str = "PI_RS_RADIUS_IMAGE_BASELINE_FIXTURE";
+        const KEY: &str = "image-baseline-fixture";
+        if let Ok(mode) = std::env::var(CHILD) {
+            let mut args = Cli::parse_from(["pi", "--offline"]);
+            args.model_profiles =
+                super::super::model_profiles::Profiles::load(&Keys::default()).unwrap();
+            if mode == "command" {
+                let endpoint = args.model_endpoint_for(&Provider::Radius, None);
+                assert!(
+                    args.model_credential_for(&Provider::Radius, endpoint)
+                        .is_some_and(|credential| credential.is_command())
+                );
+            }
+            let operations = Operations::new(&args).unwrap();
+            let list = json!({"action":"list","type":"image","provider":"radius"});
+            let context = || ToolContext {
+                operation_id: uuid::Uuid::nil(),
+                cancellation: Default::default(),
+            };
+            let Outcome::Structured { data, .. } = operations.invoke(list.clone(), context()).await
+            else {
+                panic!("expected image catalogue");
+            };
+            if matches!(mode.as_str(), "default" | "command") {
+                assert!(
+                    data.as_array().unwrap().iter().any(|model| {
+                        model["id"] == "gemini-nano-banana-2.1" && model["api"] == "pi-image"
+                    }),
+                    "{data}"
+                );
+            } else {
+                assert_eq!(data, json!([]));
+            }
+            let mut available = list;
+            available["available"] = json!(true);
+            assert!(matches!(
+                operations.invoke(available, context()).await,
+                Outcome::Structured { data, .. } if data == json!([])
+            ));
+            return;
+        }
+
+        for (mode, gateway) in [
+            ("default", "https://radius.pi.dev/"),
+            ("cached-empty", "https://radius.pi.dev/"),
+            ("command", "https://radius.pi.dev/"),
+            ("custom", "https://custom.example/"),
+        ] {
+            let profile = tempfile::tempdir().unwrap();
+            let marker = profile.path().join("command-ran");
+            if mode == "command" {
+                let command = format!(
+                    "!touch {} && printf %s {KEY}",
+                    shell_words::quote(&marker.to_string_lossy())
+                );
+                std::fs::write(
+                    profile.path().join("models.json"),
+                    json!({"providers": {"radius": {"apiKey": command}}}).to_string(),
+                )
+                .unwrap();
+            }
+            if matches!(mode, "cached-empty" | "command") {
+                std::fs::write(
+                    profile.path().join("radius-models.json"),
+                    json!({
+                        "origin": gateway, "account": format!("key:{:x}", Sha256::digest(KEY)),
+                        "baseUrl": "https://radius.pi.dev/v1", "models": [], "images": []
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+            }
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "operation_models::tests::radius_image_listing_uses_baseline_only_before_default_catalog_exists"])
+                .env(CHILD, mode)
+                .env("PI_RS_HOME", profile.path())
+                .env("PI_RADIUS_GATEWAY", gateway)
+                .env("RADIUS_API_KEY", if mode == "cached-empty" { KEY } else { "" })
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{mode}: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            assert!(
+                !marker.exists(),
+                "discovery executed the credential command"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn radius_catalog_discovers_and_invokes_account_classifiers() {
         use clap::Parser;
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -2062,7 +2295,38 @@ mod tests {
                     "q":{"type":"bool","instructions":"match?","criteria":{"true":"yes","false":"no"}}
                 }}
             });
+            let image_list = json!({"action":"list","type":"image","provider":"radius"});
+            let image_id = if args.offline {
+                "rotated-paint"
+            } else {
+                "radius-paint"
+            };
+            if mode == "cancel-discovery" {
+                let cancel = context();
+                let token = cancel.cancellation.clone();
+                let pending = super::super::config::agent_dir().join("image-catalogue-started");
+                let invoke = json!({"action":"generateImages","provider":"radius","id":image_id,
+                    "context":{"input":[{"type":"text","text":"draw"}]}});
+                let (reply, ()) = tokio::time::timeout(Duration::from_secs(8), async {
+                    tokio::join!(operation.invoke(invoke, cancel), async {
+                        while !pending.is_file() {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        token.cancel();
+                    })
+                })
+                .await
+                .expect("cancel pending image discovery");
+                assert!(matches!(reply, Outcome::Structured { data, .. }
+                    if data["stopReason"] == "aborted" && data["output"] == json!([])
+                        && data["api"] == "pi-image" && data["model"] == image_id));
+                return;
+            }
             if mode == "wrong-account" {
+                assert!(matches!(
+                    operation.invoke(image_list, context()).await,
+                    Outcome::Structured { data, .. } if data == json!([])
+                ));
                 assert!(matches!(
                     operation.invoke(available, context()).await,
                     Outcome::Structured { data, .. } if data == json!([])
@@ -2105,6 +2369,15 @@ mod tests {
             assert_eq!(data.as_array().unwrap().len(), 1, "{data}");
             assert_eq!(data[0]["api"], "pi-decision");
             assert_eq!(data[0]["contextWindow"], 8192);
+            let Outcome::Structured { data: images, .. } =
+                operation.invoke(image_list, context()).await
+            else {
+                panic!("Radius image catalogue should be available from the account cache");
+            };
+            assert_eq!(images.as_array().unwrap().len(), 1, "{images}");
+            assert_eq!(images[0]["id"], image_id);
+            assert_eq!(images[0]["api"], "pi-image");
+            assert_eq!(images[0]["output"], json!(["text", "image"]));
             if !args.offline {
                 assert_eq!(data[0]["id"], "radius-judge");
                 let operation = Operations::new(&args).unwrap();
@@ -2127,6 +2400,53 @@ mod tests {
                 assert_eq!(data["api"], "pi-decision");
                 assert_eq!(data["responseId"], "fixture-decision");
                 assert_eq!(data["usage"]["totalTokens"], 4.0);
+                let image_request = json!({"action":"generateImages","provider":"radius","id":image_id,
+                    "context":{"input":[{"type":"text","text":"draw"}]},"options":{"size":"1K"}});
+                let mut unsupported = image_request.clone();
+                unsupported["context"]["input"][0] =
+                    json!({"type":"image","data":"YQ==","mimeType":"image/png"});
+                assert!(matches!(operation.invoke(unsupported, context()).await,
+                    Outcome::Structured { data, .. } if data["stopReason"] == "error" &&
+                        data["errorMessage"].as_str().unwrap().contains("does not support image input")));
+                let reply = image_acceptance::run_radius_image_options(operation.clone()).await;
+                assert!(!reply.outcome.is_error(), "{:?}", reply.outcome);
+                assert!(
+                    reply
+                        .outcome
+                        .tool_content()
+                        .contains("Radius image options reached the gateway")
+                );
+                for diagnostic in [
+                    "Pi Image returned an invalid image block",
+                    "Pi Image returned HTTP 503 (service_unavailable)",
+                ] {
+                    let Outcome::Structured { data, .. } =
+                        operation.invoke(image_request.clone(), context()).await
+                    else {
+                        panic!("Radius image failure should return a structured result");
+                    };
+                    assert_eq!(data["stopReason"], "error", "{data}");
+                    assert_eq!(data["output"], json!([]));
+                    assert!(
+                        data["errorMessage"].as_str().unwrap().contains(diagnostic),
+                        "{data}"
+                    );
+                }
+                let cancelled = context();
+                let token = cancelled.cancellation.clone();
+                let pending = super::super::config::agent_dir().join("image-response-started");
+                let (reply, ()) = tokio::time::timeout(Duration::from_secs(8), async {
+                    tokio::join!(operation.invoke(image_request, cancelled), async {
+                        while !pending.is_file() {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        token.cancel();
+                    })
+                })
+                .await
+                .expect("in-flight image request should cancel");
+                assert!(matches!(reply, Outcome::Structured { data, .. }
+                    if data["stopReason"] == "aborted" && data["output"] == json!([])));
                 for status in [503, 404, 307] {
                     let Outcome::Structured { data, .. } =
                         operation.invoke(classify.clone(), context()).await
@@ -2168,7 +2488,7 @@ mod tests {
                 let legacy = Operations::new(&legacy_args).unwrap();
                 assert!(
                     legacy
-                        .radius_classifiers(&context().cancellation, false)
+                        .radius_operations(Kind::Classifier, &context().cancellation, false)
                         .await
                         .unwrap()
                         .iter()
@@ -2228,12 +2548,16 @@ mod tests {
             json!({"providers":{"radius":{"headers":{"x-fixture-tenant":"test"}}}}).to_string(),
         )
         .unwrap();
+        let pending = home.path().join("image-response-started");
+        let catalogue_pending = home.path().join("image-catalogue-started");
         let server = tokio::spawn(async move {
             const CONFIG: &str = "GET /v1/config HTTP/1.1";
             const DECIDE: &str = "POST /relay/v1/decision HTTP/1.1";
             const CLASSIFY: &str = "POST /legacy/v1/classify HTTP/1.1";
+            const IMAGE: &str = "POST /relay/v1/image HTTP/1.1";
             const KEY: &str = "radius-fixture-key";
             for (method, key, status, config_base) in [
+                (CONFIG, KEY, 206, &base),
                 (CONFIG, KEY, 200, &foreign_base),
                 (CONFIG, KEY, 200, &foreign_base),
                 (CONFIG, KEY, 200, &foreign_base),
@@ -2241,6 +2565,10 @@ mod tests {
                 (CONFIG, KEY, 503, &base),
                 (CONFIG, KEY, 200, &base),
                 (DECIDE, KEY, 200, &base),
+                (IMAGE, KEY, 200, &base),
+                (IMAGE, KEY, 201, &base),
+                (IMAGE, KEY, 503, &base),
+                (IMAGE, KEY, 206, &base),
                 (DECIDE, KEY, 503, &base),
                 (DECIDE, KEY, 404, &base),
                 (DECIDE, KEY, 307, &base),
@@ -2274,10 +2602,30 @@ mod tests {
                 }
                 assert!(authorized, "{method}");
                 if method == CONFIG {
+                    if status == 206 {
+                        request.get_mut().write_all(b"HTTP/1.1 200 Fixture\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{").await.unwrap();
+                        std::fs::write(&catalogue_pending, []).unwrap();
+                        let mut remaining = [0; 1];
+                        assert_eq!(
+                            tokio::time::timeout(
+                                Duration::from_secs(8),
+                                request.read(&mut remaining)
+                            )
+                            .await
+                            .expect("cancelled catalogue should close the socket")
+                            .unwrap(),
+                            0
+                        );
+                        continue;
+                    }
                     let result = json!({"baseUrl":config_base,"models":[],"classifiers":[
                         {"id":if key == "rotated-fixture-key" {"rotated-judge"} else {"radius-judge"},
                         "name":"Judge","contextWindow":8192,"input":["text"],"cost":{"input":1.2}},
                         {"id":"bad","name":"Bad","contextWindow":0,"input":["text"],"cost":{"input":1.2}},
+                    ],"images":[
+                        {"id":if key == "rotated-fixture-key" {"rotated-paint"} else {"radius-paint"},
+                         "name":"Paint","input":["text"],"output":["text","image"],"cost":{"imageOutput":2}},
+                        {"id":"bad","name":"Bad","input":["text"],"output":["audio"],"cost":{}}
                     ]});
                     let body = if status == 200 {
                         result.to_string()
@@ -2286,6 +2634,51 @@ mod tests {
                     };
                     request.get_mut().write_all(format!(
                         "HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len(),
+                    ).as_bytes()).await.unwrap();
+                } else if method == IMAGE {
+                    assert!(tenant);
+                    let mut body = vec![0; length];
+                    request.read_exact(&mut body).await.unwrap();
+                    let mut options = json!({"size":"1K"});
+                    if status == 200 {
+                        options["sessionId"] = json!("fixture-session");
+                        options["metadata"] =
+                            json!({"nested":{"enabled":true},"labels":["fixture"]});
+                    }
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(&body).unwrap(),
+                        json!({
+                            "model":"radius-paint","context":{"input":[{"type":"text","text":"draw"}]},
+                            "options":options
+                        })
+                    );
+                    if status == 206 {
+                        request.get_mut().write_all(b"HTTP/1.1 200 Fixture\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{").await.unwrap();
+                        std::fs::write(&pending, []).unwrap();
+                        let mut remaining = [0; 1];
+                        assert_eq!(
+                            tokio::time::timeout(
+                                Duration::from_secs(8),
+                                request.read(&mut remaining)
+                            )
+                            .await
+                            .expect("cancelled image request should close the socket")
+                            .unwrap(),
+                            0
+                        );
+                        continue;
+                    }
+                    let body = match status {
+                        200 => json!({"responseId":"fixture-image",
+                            "usage":{"cost":{"total":0.25,"totalFromProvider":true}},
+                            "output":[{"type":"text","text":"caption"},
+                                {"type":"image","mimeType":"image/png","data":"YQ=="}]}),
+                        201 => json!({"output":[{"type":"text","text":"caption"},
+                            {"type":"image","mimeType":"image/png","data":""}]}),
+                        _ => json!({"error":{"code":"service_unavailable","message":format!("rejected token {key}")}}),
+                    }.to_string();
+                    request.get_mut().write_all(format!(
+                        "HTTP/1.1 {status} Fixture\r\nRetry-After: 0\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len(),
                     ).as_bytes()).await.unwrap();
                 } else {
                     assert_eq!(tenant, method == DECIDE);
@@ -2326,7 +2719,13 @@ mod tests {
             }
             listener
         });
-        for mode in ["foreign", "online", "offline", "wrong-account"] {
+        for mode in [
+            "cancel-discovery",
+            "foreign",
+            "online",
+            "offline",
+            "wrong-account",
+        ] {
             if mode == "offline" {
                 std::fs::write(
                     home.path().join("models.json"),
@@ -2380,6 +2779,7 @@ mod tests {
                 endpoint: base.clone(),
                 base,
                 models: vec![],
+                images: vec![],
                 classifiers: vec![radius_catalog::Classifier {
                     id: "judge".into(),
                     name: "Judge".into(),
@@ -2388,7 +2788,7 @@ mod tests {
                     cost: Cost::default(),
                 }],
             };
-            let entries = radius_entries(&catalog);
+            let entries = radius_entries(&catalog, Kind::Classifier);
             assert_eq!(entries[0].descriptor()["api"], "pi-decision");
             assert_eq!(entries[0].endpoint.path(), path);
             assert_eq!(entries[0].endpoint.origin(), catalog.base.origin());
@@ -2398,49 +2798,213 @@ mod tests {
     #[test]
     fn opencode_classifier_catalogue_uses_endpoint_bound_credentials() {
         let catalog = Catalogue::parse(&Map::new()).unwrap();
+        let common = [
+            ("jev-1.14", 64000, 0.042),
+            ("gemini-decision-1", 262144, 0.1),
+            ("gpt-6-luna-decision", 922000, 0.1),
+        ];
+        let zen_only = [("jev-1.13", 64000, 0.042), ("jev-1.13-free", 64000, 0.0)];
+        let empty = Keys::parse(&json!({}));
+        let env = |name: &str| (name == "OPENCODE_API_KEY").then(|| "fixture-key".to_owned());
+
+        let context = json!({
+            "state": {"text": "fixture"},
+            "questions": {"ok": {"type": "bool", "instructions": "decide",
+                                 "criteria": {"true": "yes", "false": "no"}}},
+            "images": [{"type": "image", "mimeType": "image/png", "data": "aGVsbG8="}]
+        });
+
+        for (provider, route, extra) in [
+            ("opencode", "", zen_only.as_slice()),
+            ("opencode-go", "/go", &[]),
+        ] {
+            let models: Vec<_> = catalog
+                .0
+                .iter()
+                .filter(|entry| entry.provider == provider)
+                .collect();
+            assert_eq!(models.len(), common.len() + extra.len());
+
+            let saved = Keys::parse(&json!({provider:{"type":"api_key","key":"saved-key"}}));
+            let config = json!({provider:{"baseUrl":"http://127.0.0.1:1"}});
+            let custom = Catalogue::parse(config.as_object().unwrap()).unwrap();
+            for &(id, context_window, price) in common.iter().chain(extra) {
+                let entry = models.iter().find(|entry| entry.model.id == id).unwrap();
+                let descriptor = entry.descriptor();
+                assert_eq!(descriptor["type"], "classifier");
+                assert_eq!(descriptor["api"], "typesafe-system-one");
+                assert_eq!(descriptor["contextWindow"], context_window);
+                assert_eq!(descriptor["input"], json!(["text", "image"]));
+                assert_eq!(descriptor["cost"]["input"].as_f64(), Some(price));
+                assert_eq!(
+                    descriptor["compat"],
+                    json!({"imageInput":"state-image-urls","sendImageOptInHeader":false})
+                );
+                assert_eq!(
+                    entry.endpoint.as_str(),
+                    format!("https://opencode.ai/inference{route}/systemone/v1/systemone")
+                );
+                assert_eq!(
+                    entry.credential_with_env(&empty, env).unwrap().literal(),
+                    Some("fixture-key")
+                );
+                assert_eq!(
+                    entry
+                        .credential_with_env(&saved, |_| None)
+                        .unwrap()
+                        .literal(),
+                    Some("saved-key")
+                );
+                let (payload, image_opt_in) = classifier_payload(entry, &context).unwrap();
+                assert!(!image_opt_in);
+                assert_eq!(payload["model"], id);
+                assert_eq!(payload["questions"]["ok"]["type"], "noul");
+                assert_eq!(
+                    payload["state"],
+                    json!([
+                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGVsbG8="}},
+                        context["state"]
+                    ])
+                );
+
+                let overridden = custom
+                    .0
+                    .iter()
+                    .find(|entry| entry.provider == provider && entry.model.id == id)
+                    .unwrap();
+                assert!(overridden.credential_with_env(&saved, env).is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn baseten_classifiers_keep_catalogue_credentials_and_system_one_image_format() {
+        use clap::Parser;
+
+        let catalog = Catalogue::parse(&Map::new()).unwrap();
         let models: Vec<_> = catalog
             .0
             .iter()
-            .filter(|entry| entry.provider == "opencode")
+            .filter(|entry| entry.provider == "baseten")
             .collect();
-        assert_eq!(models.len(), 2);
-        let paid = models
-            .iter()
-            .find(|entry| entry.model.id == "jev-1.13")
-            .unwrap();
-        let free = models
-            .iter()
-            .find(|entry| entry.model.id == "jev-1.13-free")
-            .unwrap();
+        let expected = [
+            ("bison", "bison-1", 135168, 0.1),
+            ("elephant-9b", "elephant-1", 16384, 0.035),
+            ("groundhog", "groundhog-1", 16384, 0.035),
+            ("joey-2b", "joey-1", 16384, 0.01),
+            ("mammoth-27b", "mammoth-1", 16384, 0.1),
+        ];
+        assert_eq!(models.len(), expected.len());
+
+        let no_keys = Keys::parse(&json!({}));
+        let saved_chat_key = Keys::parse(&json!({"baseten":{
+            "type":"api_key","key":"saved-key",
+            "endpoint":"https://inference.baseten.co/v1/chat/completions",
+        }}));
         assert_eq!(
-            paid.endpoint.as_str(),
-            "https://opencode.ai/inference/systemone/v1/systemone"
+            catalog
+                .list(
+                    Kind::Classifier,
+                    Some("baseten"),
+                    None,
+                    true,
+                    &saved_chat_key
+                )
+                .await
+                .len(),
+            expected.len(),
         );
-        assert_eq!(paid.descriptor()["contextWindow"], 32000);
-        assert_eq!(paid.descriptor()["input"], json!(["text"]));
-        assert_eq!(paid.descriptor()["cost"]["input"], 0.042);
-        assert_eq!(free.descriptor()["cost"]["input"].as_f64(), Some(0.0));
-        let empty = Keys::parse(&json!({}));
-        let env = |name: &str| (name == "OPENCODE_API_KEY").then(|| "fixture-key".to_owned());
-        assert_eq!(
-            paid.credential_with_env(&empty, env).unwrap().literal(),
-            Some("fixture-key")
-        );
-        let saved = Keys::parse(&json!({"opencode":{"type":"api_key","key":"saved-key"}}));
-        assert_eq!(
-            paid.credential_with_env(&saved, |_| None)
-                .unwrap()
-                .literal(),
-            Some("saved-key")
-        );
-        let config = json!({"opencode":{"baseUrl":"http://127.0.0.1:1"}});
-        let custom = Catalogue::parse(config.as_object().unwrap()).unwrap();
-        let model = custom
+        let env = |name: &str| (name == "BASETEN_API_KEY").then(|| "environment-key".into());
+        for (id, name, context, price) in expected {
+            let id = format!("decision-models/baseten-{id}-latest");
+            let entry = models.iter().find(|entry| entry.model.id == id).unwrap();
+            assert_eq!(
+                entry.endpoint.as_str(),
+                "https://inference.baseten.co/v1/systemone"
+            );
+            let descriptor = entry.descriptor();
+            assert_eq!(descriptor["type"], "classifier");
+            assert_eq!(descriptor["api"], "typesafe-system-one");
+            assert_eq!(descriptor["name"], name);
+            assert_eq!(descriptor["contextWindow"], context);
+            assert_eq!(descriptor["cost"]["input"].as_f64(), Some(price));
+            assert_eq!(descriptor["input"], json!(["text", "image"]));
+            assert_eq!(
+                entry.credential_with_env(&no_keys, env).unwrap().literal(),
+                Some("environment-key"),
+            );
+            assert_eq!(
+                entry
+                    .credential_with_env(&saved_chat_key, |_| None)
+                    .unwrap()
+                    .literal(),
+                Some("saved-key"),
+            );
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let id = "decision-models/baseten-elephant-9b-latest";
+        let config = json!({"baseten":{"baseUrl":base}});
+        let overridden = Catalogue::parse(config.as_object().unwrap()).unwrap();
+        let entry = overridden
             .0
             .iter()
-            .find(|entry| entry.provider == "opencode")
+            .find(|entry| entry.model.id == id)
             .unwrap();
-        assert!(model.credential_with_env(&saved, env).is_none());
+        assert!(entry.credential_with_env(&saved_chat_key, env).is_none());
+
+        let config = json!({"baseten":{"baseUrl":base,"apiKey":"fixture-key"}});
+        let overridden = Catalogue::parse(config.as_object().unwrap()).unwrap();
+        let entry = overridden
+            .0
+            .iter()
+            .find(|entry| entry.model.id == id)
+            .unwrap();
+        let server = tokio::spawn(capture_system_one_request(listener));
+        let operations = Operations::with_client(
+            Cli::parse_from(["pi"]),
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+        );
+        let context = json!({
+            "state":{"text":"fixture"},
+            "questions":{"ok":{"type":"bool","instructions":"classify","criteria":{"true":"yes","false":"no"}}},
+            "images":[{"type":"image","mimeType":"image/webp","data":"aGVsbG8="}],
+        });
+        let mut result = json!({});
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            operations.perform(entry, &context, &no_keys, &mut result),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let request = tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .unwrap()
+            .unwrap();
+        let end = request
+            .windows(4)
+            .position(|bytes| bytes == b"\r\n\r\n")
+            .unwrap()
+            + 4;
+        let headers = std::str::from_utf8(&request[..end])
+            .unwrap()
+            .to_ascii_lowercase();
+        assert!(headers.starts_with("post /v1/systemone "));
+        assert!(headers.contains("authorization: bearer fixture-key"));
+        assert!(!headers.contains("typesafe-danger-zone-images:"));
+        let body: Value = serde_json::from_slice(&request[end..]).unwrap();
+        assert_eq!(body["model"], id);
+        assert_eq!(
+            body["state"],
+            json!([
+                {"type":"image_url","image_url":{"url":"data:image/webp;base64,aGVsbG8="}},
+                context["state"]
+            ]),
+        );
+        assert!(body.get("assets").is_none());
+        assert_eq!(result["answers"]["ok"]["probability"], 0.8);
     }
 
     #[tokio::test]
@@ -2723,44 +3287,53 @@ mod tests {
         }
     }
 
+    async fn capture_system_one_request(listener: tokio::net::TcpListener) -> Vec<u8> {
+        capture_operation_request(
+            &listener,
+            r#"{"answers":{"ok":{"type":"noul","noul":0.8}}}"#,
+        )
+        .await
+    }
+
+    async fn capture_operation_request(listener: &tokio::net::TcpListener, body: &str) -> Vec<u8> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let (end, length) = loop {
+            let mut bytes = [0; 2048];
+            let count = stream.read(&mut bytes).await.unwrap();
+            assert_ne!(count, 0);
+            request.extend_from_slice(&bytes[..count]);
+            if let Some(pos) = request.windows(4).position(|part| part == b"\r\n\r\n") {
+                let end = pos + 4;
+                let headers = std::str::from_utf8(&request[..end]).unwrap();
+                let length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap();
+                break (end, length);
+            }
+        };
+        while request.len() < end + length {
+            let mut bytes = [0; 2048];
+            let count = stream.read(&mut bytes).await.unwrap();
+            assert_ne!(count, 0);
+            request.extend_from_slice(&bytes[..count]);
+        }
+        stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+        request
+    }
+
     #[tokio::test]
     async fn vercel_classifier_uses_system_one_on_configured_endpoint() {
         use clap::Parser;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}/typesafe/v1", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            let (end, length) = loop {
-                let mut bytes = [0; 2048];
-                let count = stream.read(&mut bytes).await.unwrap();
-                assert_ne!(count, 0);
-                request.extend_from_slice(&bytes[..count]);
-                if let Some(pos) = request.windows(4).position(|part| part == b"\r\n\r\n") {
-                    let end = pos + 4;
-                    let headers = std::str::from_utf8(&request[..end]).unwrap();
-                    let length = headers
-                        .lines()
-                        .find_map(|line| {
-                            let (name, value) = line.split_once(':')?;
-                            name.eq_ignore_ascii_case("content-length")
-                                .then(|| value.trim().parse::<usize>().unwrap())
-                        })
-                        .unwrap();
-                    break (end, length);
-                }
-            };
-            while request.len() < end + length {
-                let mut bytes = [0; 2048];
-                let count = stream.read(&mut bytes).await.unwrap();
-                assert_ne!(count, 0);
-                request.extend_from_slice(&bytes[..count]);
-            }
-            let body = r#"{"answers":{"ok":{"type":"noul","noul":0.8}}}"#;
-            stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
-            request
-        });
+        let server = tokio::spawn(capture_system_one_request(listener));
         let config = json!({"vercel-ai-gateway":{"baseUrl":base,"apiKey":"fixture-key"}});
         let catalogue = Catalogue::parse(config.as_object().unwrap()).unwrap();
         let entry = catalogue
@@ -2815,6 +3388,592 @@ mod tests {
         assert_eq!(body["model"], "typesafe-ai/jev");
         assert_eq!(body["questions"]["ok"]["type"], "noul");
         assert_eq!(result["answers"]["ok"]["probability"], 0.8);
+    }
+
+    #[tokio::test]
+    async fn opencode_go_custom_model_keeps_provider_credentials_on_its_endpoint() {
+        custom_model_keeps_provider_credentials_on_its_endpoint(
+            "opencode-go",
+            "OPENCODE_API_KEY",
+            3,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn baseten_custom_model_keeps_provider_credentials_on_its_endpoint() {
+        custom_model_keeps_provider_credentials_on_its_endpoint("baseten", "BASETEN_API_KEY", 5)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn mixed_baseten_operations_keep_credentials_off_official_routes() {
+        use super::super::model_profiles::Profiles;
+        use clap::Parser;
+
+        const CHILD: &str = "PI_RS_BASETEN_MIXED_CREDENTIALS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "operation_models::tests::mixed_baseten_operations_keep_credentials_off_official_routes"])
+                .env(CHILD, "1")
+                .env("BASETEN_API_KEY", "official-env-key")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr),
+            );
+            return;
+        }
+
+        let mut args = Cli::parse_from(["pi"]);
+        let keys = Keys::parse(&json!({}));
+        args.model_keys = keys.clone();
+        let operation = Operations::with_client(
+            args.clone(),
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+        );
+        for name in ["baseten", "BaSeTeN", "baseten-relay"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}/custom/v1", listener.local_addr().unwrap());
+            let profile = json!({
+                "apiKey":"custom-key","headers":{"X-Fixture-Secret":"custom-header"},
+                "models":[
+                    {"id":"custom-decision","type":"classifier","api":"typesafe-system-one","baseUrl":base},
+                    {"id":"custom-image","type":"image","api":"openrouter-images","baseUrl":base}
+                ],
+            });
+            let profiles = Profiles::parse(&json!({"providers":{name:profile}})).unwrap();
+            let official_chat = profiles.provider("baseten").unwrap();
+            let chat_endpoint = profiles.endpoint(&official_chat);
+            assert_eq!(
+                chat_endpoint,
+                "https://inference.baseten.co/v1/chat/completions"
+            );
+            assert!(
+                !profiles
+                    .header_settings(&official_chat, chat_endpoint, None)
+                    .static_headers(&official_chat, None)
+                    .unwrap()
+                    .contains_key("x-fixture-secret"),
+                "{name}"
+            );
+            assert_eq!(
+                args.configured_model_credential_for_profiles(
+                    &profiles,
+                    &official_chat,
+                    chat_endpoint
+                )
+                .unwrap()
+                .literal(),
+                Some("official-env-key"),
+                "{name}",
+            );
+
+            let catalogue = profiles.operations();
+            let official: Vec<_> = catalogue
+                .0
+                .iter()
+                .filter(|entry| entry.provider == "baseten" && entry.is_official())
+                .collect();
+            assert_eq!(official.len(), 5);
+            for entry in official {
+                assert_eq!(
+                    entry.credential(&keys).unwrap().literal(),
+                    Some("official-env-key")
+                );
+                assert!(!entry.model.headers.contains_key("x-fixture-secret"));
+            }
+
+            let provider = name.to_ascii_lowercase();
+            let without_key = Catalogue::parse(
+                json!({name:{"models":profile["models"]}})
+                    .as_object()
+                    .unwrap(),
+            )
+            .unwrap();
+            let cases = [
+                (
+                    "custom-decision",
+                    "/custom/v1/systemone",
+                    json!({"state":{"text":"fixture"},"questions":{"ok":{"type":"bool","instructions":"decide","criteria":{"true":"yes","false":"no"}}}}),
+                    r#"{"answers":{"ok":{"type":"noul","noul":0.8}}}"#,
+                ),
+                (
+                    "custom-image",
+                    "/custom/v1/chat/completions",
+                    json!({"input":[{"type":"text","text":"fixture"}]}),
+                    r#"{"choices":[{"message":{"images":[{"image_url":{"url":"data:image/png;base64,aW1hZ2U="}}]}}]}"#,
+                ),
+            ];
+            for (id, path, context, body) in cases {
+                let entry = catalogue
+                    .0
+                    .iter()
+                    .find(|entry| entry.provider == provider && entry.model.id == id)
+                    .unwrap();
+                let unauthenticated = without_key
+                    .0
+                    .iter()
+                    .find(|entry| entry.provider == provider && entry.model.id == id)
+                    .unwrap();
+                assert!(unauthenticated.credential(&keys).is_none());
+
+                let mut result = operation_result(entry);
+                let (response, request) = tokio::time::timeout(Duration::from_secs(10), async {
+                    tokio::join!(
+                        operation.perform(entry, &context, &keys, &mut result),
+                        capture_operation_request(&listener, body),
+                    )
+                })
+                .await
+                .unwrap();
+                response.unwrap();
+                let headers = std::str::from_utf8(&request)
+                    .unwrap()
+                    .split("\r\n\r\n")
+                    .next()
+                    .unwrap()
+                    .to_ascii_lowercase();
+                assert!(headers.starts_with(&format!("post {path} ")));
+                assert!(headers.contains("\r\nauthorization: bearer custom-key"));
+                assert!(headers.contains("\r\nx-fixture-secret: custom-header"));
+            }
+        }
+        check_baseten_shared_credentials_across_model_routes(&args, &keys);
+    }
+
+    #[test]
+    fn explicit_baseten_official_classifier_endpoint_binds_official_chat() {
+        use super::super::model_profiles::Profiles;
+
+        let profiles = Profiles::parse(&json!({"providers":{"BaSeTeN":{
+            "apiKey":"explicit-official-key","headers":{"x-fixture-secret":"explicit-official"},
+            "models":[{"id":"official-classifier","type":"classifier","api":"typesafe-system-one",
+                "baseUrl":"https://inference.baseten.co/v1/systemone/"}],
+        }}}))
+        .unwrap();
+        let provider = profiles.provider("baseten").unwrap();
+        let endpoint = profiles.endpoint(&provider);
+        assert_eq!(
+            profiles.credential(&provider, endpoint).unwrap().literal(),
+            Some("explicit-official-key")
+        );
+        assert_eq!(
+            profiles
+                .header_settings(&provider, endpoint, None)
+                .static_headers(&provider, None)
+                .unwrap()["x-fixture-secret"],
+            "explicit-official"
+        );
+        let entry = profiles
+            .operations()
+            .0
+            .iter()
+            .find(|entry| entry.model.id == "official-classifier")
+            .unwrap();
+        assert!(entry.is_official());
+        assert_eq!(entry.api_key.as_deref(), Some("explicit-official-key"));
+        assert_eq!(entry.model.headers["x-fixture-secret"], "explicit-official");
+    }
+
+    fn check_baseten_shared_credentials_across_model_routes(args: &Cli, keys: &Keys) {
+        use super::super::model_profiles::Profiles;
+
+        const OFFICIAL: &str = "https://inference.baseten.co/v1";
+        const CUSTOM: &str = "http://127.0.0.1:1/relay/v1";
+        const OTHER: &str = "http://127.0.0.1:1/other/v1";
+        let model_specs = [
+            ("chat", "openai-completions", "chat/completions"),
+            ("classifier", "typesafe-system-one", "systemone"),
+            ("image", "openrouter-images", "chat/completions"),
+        ];
+        let mut saved = args.clone();
+        saved.model_keys = Keys::parse(&json!({"baseten":{
+            "type":"api_key","key":"saved-official-key","env":{"BASE_FIXTURE":"official"},
+        }}));
+        for name in ["baseten", "BaSeTeN", "baseten-relay"] {
+            let provider_id = name.to_ascii_lowercase();
+            let built_in = provider_id == "baseten";
+            for mask in [7_u8, 1, 2, 3, 4, 5, 6] {
+                for (scope, bases, provider_base) in [
+                    (Some(CUSTOM), [CUSTOM; 3], None),
+                    (Some(OFFICIAL), [OFFICIAL; 3], None),
+                    (None, [CUSTOM, OTHER, CUSTOM], None),
+                    (None, [CUSTOM, OFFICIAL, OFFICIAL], None),
+                    (Some(OFFICIAL), [CUSTOM; 3], Some(OFFICIAL)),
+                    (Some(CUSTOM), [CUSTOM, OTHER, CUSTOM], Some(CUSTOM)),
+                ] {
+                    if !built_in && provider_base.is_some() {
+                        continue;
+                    }
+                    let models: Vec<_> = model_specs
+                        .iter()
+                        .zip(bases)
+                        .enumerate()
+                        .filter(|(index, _)| mask & (1 << index) != 0)
+                        .map(|(_, ((kind, api, _), base))| {
+                            json!({
+                                "id": format!("fixture-{kind}"),
+                                "type": kind, "api": api, "baseUrl": base,
+                                "headers": {"x-model-fixture": kind},
+                            })
+                        })
+                        .collect();
+                    let binding = provider_base.or_else(|| {
+                        let first = models[0]["baseUrl"].as_str()?;
+                        models
+                            .iter()
+                            .all(|model| model["baseUrl"] == first)
+                            .then_some(first)
+                    });
+                    if let Some(scope) = scope {
+                        assert_eq!(binding, Some(scope));
+                    }
+                    let mut config = json!({"apiKey":"custom-key","authHeader":true,
+                        "headers":{"x-fixture-secret":"custom-header"},"models":models});
+                    if let Some(base) = provider_base {
+                        config["baseUrl"] = json!(base);
+                    }
+                    let profiles = Profiles::parse(&json!({"providers":{name:config}}))
+                        .unwrap_or_else(|error| panic!("{name} {mask} {bases:?}: {error}"));
+                    let official = profiles.provider("baseten").unwrap();
+                    let official_endpoint = profiles
+                        .model_endpoint(&official, "zai-org/GLM-5.2")
+                        .unwrap_or_else(|| profiles.endpoint(&official));
+                    let expected_official_base = if built_in {
+                        provider_base.unwrap_or(OFFICIAL)
+                    } else {
+                        OFFICIAL
+                    };
+                    assert_eq!(
+                        official_endpoint,
+                        format!("{expected_official_base}/chat/completions")
+                    );
+                    let shares_official = built_in && binding == Some(expected_official_base);
+                    let headers = profiles
+                        .header_settings(&official, official_endpoint, Some("zai-org/GLM-5.2"))
+                        .static_headers(&official, Some("test-token"))
+                        .unwrap();
+                    assert_eq!(
+                        headers.contains_key("x-fixture-secret"),
+                        shares_official,
+                        "{name} {mask} {bases:?}"
+                    );
+                    assert_eq!(headers.contains_key("authorization"), shares_official);
+                    assert_eq!(
+                        args.configured_model_credential_for_profiles(
+                            &profiles,
+                            &official,
+                            official_endpoint
+                        )
+                        .unwrap()
+                        .literal(),
+                        Some(if shares_official {
+                            "custom-key"
+                        } else {
+                            "official-env-key"
+                        }),
+                        "{name} {mask} {bases:?}",
+                    );
+                    for (index, ((kind, _, route), base)) in
+                        model_specs.iter().zip(bases).enumerate()
+                    {
+                        if mask & (1 << index) == 0 {
+                            continue;
+                        }
+                        let id = format!("fixture-{kind}");
+                        let shares = binding == Some(base);
+                        let expected_key = if shares {
+                            Some("custom-key")
+                        } else if built_in && base == OFFICIAL {
+                            Some("official-env-key")
+                        } else {
+                            None
+                        };
+                        let expected_endpoint = format!("{base}/{route}");
+                        if *kind == "chat" {
+                            let provider = profiles.provider(&provider_id).unwrap();
+                            let endpoint = profiles.model_endpoint(&provider, &id).unwrap();
+                            assert_eq!(endpoint, expected_endpoint);
+                            let headers = profiles
+                                .header_settings(&provider, endpoint, Some(&id))
+                                .static_headers(&provider, Some("test-token"))
+                                .unwrap();
+                            assert_eq!(
+                                headers.contains_key("x-fixture-secret"),
+                                shares,
+                                "{name} {mask} {bases:?}"
+                            );
+                            assert_eq!(headers["x-model-fixture"], *kind);
+                            if built_in && provider_base.is_none() && base != OFFICIAL {
+                                assert!(
+                                    saved
+                                        .model_keys
+                                        .environment(&provider, endpoint, &profiles)
+                                        .is_none()
+                                );
+                                assert_eq!(
+                                    saved
+                                        .configured_model_credential_for_profiles(
+                                            &profiles, &provider, endpoint
+                                        )
+                                        .as_ref()
+                                        .and_then(Credential::literal),
+                                    expected_key,
+                                );
+                            }
+                            assert_eq!(headers.contains_key("authorization"), shares);
+                            let endpoint_headers = profiles
+                                .header_settings(&provider, endpoint, None)
+                                .static_headers(&provider, Some("test-token"))
+                                .unwrap();
+                            assert_eq!(endpoint_headers.contains_key("x-fixture-secret"), shares);
+                            assert!(!endpoint_headers.contains_key("x-model-fixture"));
+                            assert_eq!(
+                                args.configured_model_credential_for_profiles(
+                                    &profiles, &provider, endpoint
+                                )
+                                .as_ref()
+                                .and_then(Credential::literal),
+                                expected_key,
+                                "{name} {mask} {bases:?}",
+                            );
+                        } else {
+                            let entry = profiles
+                                .operations()
+                                .0
+                                .iter()
+                                .find(|entry| entry.provider == provider_id && entry.model.id == id)
+                                .unwrap();
+                            assert_eq!(entry.endpoint.as_str(), expected_endpoint);
+                            assert_eq!(
+                                entry.model.headers.contains_key("x-fixture-secret"),
+                                shares,
+                                "{name} {mask} {bases:?}"
+                            );
+                            assert_eq!(entry.model.headers["x-model-fixture"], *kind);
+                            assert_eq!(
+                                entry
+                                    .credential(keys)
+                                    .as_ref()
+                                    .and_then(Credential::literal),
+                                expected_key,
+                                "{name} {mask} {bases:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn custom_model_keeps_provider_credentials_on_its_endpoint(
+        provider: &str,
+        env_key: &str,
+        expected_official_count: usize,
+    ) {
+        use clap::Parser;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/custom/v1", listener.local_addr().unwrap());
+        let config = json!({provider:{
+            "apiKey": "custom-key",
+            "headers": {"X-Fixture-Secret": "custom-header"},
+            "models": [{"id":"custom-decision", "type":"classifier",
+                        "api":"typesafe-system-one", "baseUrl":base}]
+        }});
+        let catalogue = Catalogue::parse(config.as_object().unwrap()).unwrap();
+        let keys = Keys::parse(&json!({}));
+        let env = |name: &str| (name == env_key).then(|| "official-env-key".into());
+        let mut official_count = 0;
+        for entry in catalogue
+            .0
+            .iter()
+            .filter(|entry| entry.provider == provider && entry.is_official())
+        {
+            official_count += 1;
+            assert!(entry.api_key.is_none());
+            assert!(!entry.model.headers.contains_key("x-fixture-secret"));
+            assert!(entry.credential_with_env(&keys, |_| None).is_none());
+            assert_eq!(
+                entry.credential_with_env(&keys, env).unwrap().literal(),
+                Some("official-env-key")
+            );
+        }
+        assert_eq!(official_count, expected_official_count);
+
+        let custom = catalogue
+            .0
+            .iter()
+            .find(|entry| entry.provider == provider && entry.model.id == "custom-decision")
+            .unwrap();
+        let config_without_key = json!({provider:{"models": config[provider]["models"]}});
+        let without_key = Catalogue::parse(config_without_key.as_object().unwrap()).unwrap();
+        let custom_without_key = without_key
+            .0
+            .iter()
+            .find(|entry| entry.provider == provider && entry.model.id == "custom-decision")
+            .unwrap();
+        assert!(custom_without_key.credential_with_env(&keys, env).is_none());
+
+        let context = json!({"state":{"text":"fixture"},"questions":{"ok":{"type":"bool","instructions":"classify","criteria":{"true":"yes","false":"no"}}}});
+        let operation = Operations::with_client(
+            Cli::parse_from(["pi"]),
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+        );
+        let server = tokio::spawn(capture_system_one_request(listener));
+        let mut result = json!({});
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            operation.perform(custom, &context, &keys, &mut result),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let request = tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .unwrap()
+            .unwrap();
+        let headers = std::str::from_utf8(&request)
+            .unwrap()
+            .split("\r\n\r\n")
+            .next()
+            .unwrap()
+            .to_ascii_lowercase();
+        assert!(headers.starts_with("post /custom/v1/systemone "));
+        assert!(headers.contains("\r\nauthorization: bearer custom-key"));
+        assert!(headers.contains("\r\nx-fixture-secret: custom-header"));
+        assert_eq!(result["answers"]["ok"]["probability"], 0.8);
+    }
+
+    #[tokio::test]
+    async fn opencode_gemini_preserves_advertised_image_formats_in_state() {
+        use base64::Engine;
+        use clap::Parser;
+
+        let operation = Operations::with_client(
+            Cli::parse_from(["pi"]),
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+        );
+        let fixtures = [
+            (
+                "image/bmp",
+                &include_bytes!("../tests/fixtures/gemini-decision-images/sample.bmp")[..],
+            ),
+            (
+                "image/png",
+                &include_bytes!("../tests/fixtures/gemini-decision-images/sample.png")[..],
+            ),
+            (
+                "image/tiff",
+                &include_bytes!("../tests/fixtures/gemini-decision-images/sample.tiff")[..],
+            ),
+            (
+                "image/heic",
+                &include_bytes!("../tests/fixtures/gemini-decision-images/sample.heic")[..],
+            ),
+            (
+                "image/heif",
+                &include_bytes!("../tests/fixtures/gemini-decision-images/sample.heif")[..],
+            ),
+            (
+                "image/jpeg",
+                &include_bytes!("../tests/fixtures/gemini-decision-images/sample.jpeg")[..],
+            ),
+            (
+                "image/webp",
+                &include_bytes!("../tests/fixtures/gemini-decision-images/sample.webp")[..],
+            ),
+            (
+                "image/gif",
+                &include_bytes!("../tests/fixtures/gemini-decision-images/sample.gif")[..],
+            ),
+        ];
+        let images: Vec<_> = fixtures
+            .iter()
+            .map(|(mime, bytes)| {
+                let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+                json!({"type":"image","mimeType":mime,"data":data})
+            })
+            .collect();
+        let context = json!({
+            "state": {"text":"fixture", "nested":{"count":2}},
+            "questions": {"ok":{"type":"bool","instructions":"classify","criteria":{"true":"yes","false":"no"}}},
+            "images": images
+        });
+        let mut expected_state: Vec<_> = images
+            .iter()
+            .map(|image| {
+                let mime = image["mimeType"].as_str().unwrap();
+                let data = image["data"].as_str().unwrap();
+                json!({"type":"image_url","image_url":{"url":format!("data:{mime};base64,{data}")}})
+            })
+            .collect();
+        expected_state.push(context["state"].clone());
+        let keys = Keys::parse(&json!({}));
+        for provider in ["opencode", "opencode-go"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}/v1", listener.local_addr().unwrap());
+            let config = json!({provider: {"baseUrl":base, "apiKey":"fixture-key"}});
+            let catalogue = Catalogue::parse(config.as_object().unwrap()).unwrap();
+            let entry = catalogue
+                .0
+                .iter()
+                .find(|entry| entry.provider == provider && entry.model.id == "gemini-decision-1")
+                .unwrap();
+            let server = tokio::spawn(capture_system_one_request(listener));
+            let mut result = json!({});
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                operation.perform(entry, &context, &keys, &mut result),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let request = tokio::time::timeout(Duration::from_secs(10), server)
+                .await
+                .unwrap()
+                .unwrap();
+            let (headers, body) = std::str::from_utf8(&request)
+                .unwrap()
+                .split_once("\r\n\r\n")
+                .unwrap();
+            assert!(headers.starts_with("POST /v1/systemone "));
+            assert!(
+                !headers
+                    .to_ascii_lowercase()
+                    .contains("typesafe-danger-zone-images:")
+            );
+            let body: Value = serde_json::from_str(body).unwrap();
+            assert_eq!(body["model"], "gemini-decision-1");
+            assert_eq!(body["state"], json!(expected_state));
+            assert!(body.get("images").is_none());
+            assert!(body.get("assets").is_none());
+            assert_eq!(result["answers"]["ok"]["probability"], 0.8);
+
+            for mode in ["assets", "images"] {
+                let config = json!({provider: {"models":[{
+                    "id":"gemini-decision-1", "type":"classifier", "api":"typesafe-system-one",
+                    "input":["text","image"], "compat":{"imageInput":mode}
+                }]}});
+                let catalogue = Catalogue::parse(config.as_object().unwrap()).unwrap();
+                let entry = catalogue
+                    .0
+                    .iter()
+                    .find(|entry| {
+                        entry.provider == provider && entry.model.id == "gemini-decision-1"
+                    })
+                    .unwrap();
+                for index in [0, 2, 3, 4] {
+                    let mut single_image = context.clone();
+                    single_image["images"] = json!([images[index]]);
+                    assert!(classifier_payload(entry, &single_image).is_err());
+                }
+            }
+        }
     }
 
     #[test]
@@ -3284,7 +4443,8 @@ mod tests {
             }
             let body = json!({"id":"fixture-response", "choices":[], "usage":{
                 "prompt_tokens":100, "completion_tokens":10,
-                "prompt_tokens_details":{"cached_tokens":120,"cache_write_tokens":20}
+                "prompt_tokens_details":{"cached_tokens":120,"cache_write_tokens":20},
+                "completion_tokens_details":{"reasoning_tokens":2,"image_tokens":7}
             }})
             .to_string();
             stream.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
@@ -3322,6 +4482,8 @@ mod tests {
         assert_eq!(data["usage"]["output"], 10);
         assert_eq!(data["usage"]["cacheRead"], 100);
         assert_eq!(data["usage"]["cacheWrite"], 20);
+        assert_eq!(data["usage"]["reasoning"], 2);
+        assert_eq!(data["usage"]["imageOutput"], 7);
         assert_eq!(data["usage"]["totalTokens"], 130);
         assert!((data["usage"]["cost"]["total"].as_f64().unwrap() - 0.0004).abs() < 1e-12);
         let request = server.await.unwrap();
@@ -3543,6 +4705,77 @@ mod tests {
     }
 
     #[test]
+    fn pi_image_configuration_does_not_override_radius_chat_defaults() {
+        for provider_level in [false, true] {
+            let mut provider = json!({
+                "baseUrl":"https://images.invalid/relay/v1",
+                "apiKey":"fixture-key",
+                "models":[{"type":"image","id":"paint"}]
+            });
+            if provider_level {
+                provider["api"] = json!("pi-image");
+            } else {
+                provider["models"][0]["api"] = json!("pi-image");
+            }
+            let profiles = super::super::model_profiles::Profiles::parse(&json!({
+                "providers":{"radius":provider}
+            }))
+            .unwrap();
+            let chat = profiles.provider("radius").unwrap();
+            assert_eq!(profiles.endpoint(&chat), chat.default_endpoint());
+            assert!(
+                profiles
+                    .credential(&chat, profiles.endpoint(&chat))
+                    .is_none()
+            );
+            let operations = profiles.operations();
+            let image = operations
+                .0
+                .iter()
+                .find(|entry| entry.model.id == "paint")
+                .unwrap();
+            assert!(matches!(image.api, Api::PiImage));
+            assert_eq!(
+                image.endpoint.as_str(),
+                "https://images.invalid/relay/v1/image"
+            );
+            assert_eq!(image.api_key.as_deref(), Some("fixture-key"));
+        }
+    }
+
+    #[test]
+    fn pi_image_wire_preserves_blocks_and_optional_options() {
+        let provider = json!({"fixture":{"baseUrl":"http://127.0.0.1:9/v1/",
+            "models":[{"id":"paint","type":"image","api":"pi-image","input":["text","image"]}]}});
+        let catalogue = Catalogue::parse(provider.as_object().unwrap()).unwrap();
+        let entry = catalogue
+            .0
+            .iter()
+            .find(|entry| entry.provider == "fixture" && entry.model.id == "paint")
+            .unwrap();
+        assert_eq!(entry.endpoint.path(), "/v1/image");
+        let input = json!([{"type":"text","text":"draw"},
+            {"type":"image","mimeType":"image/png","data":"YQ=="}]);
+        let context = json!({"input":input});
+        assert_eq!(
+            wire::pi_image_payload(entry, &context, &Value::Null).unwrap(),
+            json!({"model":"paint","context":{"input":input}})
+        );
+        let options =
+            json!({"aspectRatio":"1:1","size":"1K","sessionId":"fixture","metadata":{"key":1}});
+        assert_eq!(
+            wire::pi_image_payload(entry, &context, &options).unwrap()["options"],
+            options
+        );
+        assert_eq!(wire::pi_image_output(&input).unwrap(), input);
+        assert!(
+            wire::pi_image_output(&json!([{"type":"image","data":"","mimeType":"image/png"}]))
+                .is_err()
+        );
+        assert!(wire::pi_image_output(&json!([{"type":"unknown"}])).is_err());
+    }
+
+    #[test]
     fn openrouter_image_choices_validate_nonempty_responses() {
         let mut output = Vec::new();
         image_output(&json!({"choices":[]}), &mut output).unwrap();
@@ -3556,6 +4789,51 @@ mod tests {
         .unwrap();
         assert_eq!(output, vec![json!({"type":"text","text":"description"})]);
     }
+    #[test]
+    fn openrouter_image_usage_exposes_output_breakdown_and_complete_billing() {
+        let config = json!({"relay":{"baseUrl":"https://relay.example/v1", "models":[{
+            "type":"image", "id":"fixture", "api":"openrouter-images", "cost":{"output":2,"imageOutput":8}
+        }]}});
+        let catalog = Catalogue::parse(config.as_object().unwrap()).unwrap();
+        let entry = catalog
+            .0
+            .iter()
+            .find(|entry| entry.provider == "relay")
+            .unwrap();
+        let mut raw = json!({
+            "prompt_tokens": 5, "completion_tokens": 20,
+            "completion_tokens_details": {"reasoning_tokens": 3, "image_tokens": 0},
+            "cost": 0.25, "is_byok": false
+        });
+        let billed = usage(entry, &raw).unwrap();
+        assert_eq!(billed["imageOutput"], 0);
+        assert_eq!(billed["reasoning"], 3);
+        assert_eq!(billed["totalTokens"], 25);
+        assert_eq!(billed["cost"]["total"], 0.25);
+        assert_eq!(billed["cost"]["output"], 0.00004);
+        assert_eq!(billed["cost"]["totalFromProvider"], true);
+
+        raw["is_byok"] = json!(true);
+        raw["cost_details"] = json!({"upstream_inference_cost": 0.5});
+        raw["completion_tokens_details"]["image_tokens"] = json!(14);
+        let byok = usage(entry, &raw).unwrap();
+        assert_eq!(byok["imageOutput"], 14);
+        assert_eq!(byok["totalTokens"], 25);
+        assert_eq!(byok["cost"]["total"], 0.75);
+        assert_eq!(byok["cost"]["output"], 0.000124);
+        assert_eq!(byok["cost"]["totalFromProvider"], true);
+
+        raw.as_object_mut()
+            .unwrap()
+            .remove("completion_tokens_details");
+        raw.as_object_mut().unwrap().remove("cost_details");
+        let estimated = usage(entry, &raw).unwrap();
+        assert!(estimated.get("imageOutput").is_none());
+        assert_eq!(estimated["reasoning"], 0);
+        assert_eq!(estimated["cost"]["totalFromProvider"], false);
+        assert_eq!(estimated["cost"]["total"], 0.00016);
+    }
+
     #[test]
     fn openrouter_image_usage_keeps_reported_cache_counts() {
         let config = json!({"relay":{"baseUrl":"https://relay.example/v1", "models":[{
@@ -4020,7 +5298,7 @@ mod tests {
     }
 
     #[test]
-    fn pinned_openrouter_and_vercel_catalogues_match_pi_v160() {
+    fn pinned_openrouter_catalogue_routes_images_and_includes_image_rates() {
         let catalogue = Catalogue::parse(&Map::new()).unwrap();
         for (provider, kind, expected) in [
             ("openrouter", Kind::Classifier, 44),
@@ -4041,6 +5319,11 @@ mod tests {
             (
                 "openrouter",
                 "openai/gpt-image-2.6-sunburst",
+                "openrouter-image-generation",
+            ),
+            (
+                "openrouter",
+                "google/gemini-2.5-flash-image",
                 "openrouter-images",
             ),
             (
@@ -4057,6 +5340,14 @@ mod tests {
             assert_eq!(entry.descriptor()["api"], api);
             assert!(entry.is_official());
         }
+        let image = catalogue
+            .0
+            .iter()
+            .find(|entry| {
+                entry.provider == "openrouter" && entry.model.id == "google/gemini-2.5-flash-image"
+            })
+            .unwrap();
+        assert_eq!(image.model.cost.image_output, Some(30.0));
         assert!(
             !catalogue
                 .0

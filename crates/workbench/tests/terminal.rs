@@ -99,6 +99,438 @@ fn output_until(master: &mut File, predicate: impl Fn(&str) -> bool) {
     output_until_with_timeout(master, Duration::from_secs(10), predicate);
 }
 
+fn prestart_compaction_command(root: &std::path::Path, endpoint: &str) -> Command {
+    let session_path = root.join("session.jsonl");
+    let mut events = vec![pi_rs::Event::Created {
+        session_id: uuid::Uuid::new_v4(),
+    }];
+    for question in ["old question", "recent question"] {
+        events.push(pi_rs::Event::User {
+            content: question.into(),
+            input_id: None,
+        });
+        events.push(pi_rs::Event::Assistant {
+            content: "earlier answer".into(),
+            invocations: vec![],
+            request_id: None,
+            usage: Some(pi_rs::Usage {
+                input_tokens: 3950,
+                output_tokens: 5,
+            }),
+        });
+    }
+    let records = events
+        .into_iter()
+        .zip(1..)
+        .map(|(event, id)| pi_rs::Record {
+            id,
+            parent: (id > 1).then_some(id - 1),
+            run_id: None,
+            version: 3,
+            timestamp: None,
+            event,
+        });
+    pi_rs::Session::from_records(records.collect())
+        .unwrap()
+        .export_jsonl(&session_path)
+        .unwrap();
+    let home = root.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        home.join("settings.json"),
+        r#"{"compaction":{"enabled":true,"reserveTokens":4500,"keepRecentTokens":1}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        home.join("models.json"),
+        serde_json::json!({"providers":{"preflight":{
+            "api":"openai-completions","baseUrl":endpoint,"apiKey":"fixture",
+            "models":[{"id":"fixture","contextWindow":8192,"maxTokens":64}]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+    command
+        .current_dir(root)
+        .env("PI_RS_HOME", home)
+        .env("TERM", "xterm-256color")
+        .args([
+            "--no-trust",
+            "--no-extensions",
+            "--no-mcp",
+            "--no-tools",
+            "--provider",
+            "preflight",
+            "--model",
+            "fixture",
+            "--context-window",
+            "8192",
+            "--max-output-tokens",
+            "64",
+            "--session",
+        ])
+        .arg(session_path);
+    command
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrestartSummaryFixture {
+    Truncated,
+    HoldForAbort,
+    Overrun,
+}
+
+fn prestart_compaction_fixture(
+    outcome: PrestartSummaryFixture,
+) -> (
+    String,
+    std::sync::mpsc::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+    std::thread::JoinHandle<()>,
+) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (release, gate) = std::sync::mpsc::channel();
+    let (summary_received, received) = tokio::sync::oneshot::channel();
+    let server = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        for summary in [true, false] {
+            let mut socket = loop {
+                let mut socket = loop {
+                    match listener.accept() {
+                        Ok((socket, _)) => break socket,
+                        Err(error)
+                            if error.kind() == ErrorKind::WouldBlock
+                                && Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("waiting for model request: {error}"),
+                    }
+                };
+                prepare_gate(&socket);
+                let mut reader = BufReader::new(&socket);
+                let mut request = String::new();
+                reader.read_line(&mut request).unwrap();
+                let mut length = 0;
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap() == 0 || header == "\r\n" {
+                        break;
+                    }
+                    if let Some((key, value)) = header.split_once(':')
+                        && key.eq_ignore_ascii_case("content-length")
+                    {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                if !request.starts_with("POST /v1/chat/completions ") {
+                    socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    continue;
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let body = String::from_utf8(body).unwrap();
+                assert_eq!(
+                    body.contains("Summarize only this older conversation."),
+                    summary,
+                    "{body}"
+                );
+                assert_eq!(body.contains("next question"), !summary, "{body}");
+                break socket;
+            };
+            if summary && outcome == PrestartSummaryFixture::HoldForAbort {
+                summary_received.send(()).unwrap();
+                gate.recv_timeout(Duration::from_secs(30)).unwrap();
+                return;
+            }
+            let text = if summary {
+                "discarded summary"
+            } else {
+                "Live output from the turn."
+            };
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{text}\"}},\"finish_reason\":null}}]}}\n\n").unwrap();
+            if !summary {
+                gate.recv_timeout(Duration::from_secs(30)).unwrap();
+            }
+            if summary && outcome == PrestartSummaryFixture::Overrun {
+                socket.write_all(b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":65}}\n\ndata: [DONE]\n\n").unwrap();
+                return;
+            }
+            let finish = if summary { "length" } else { "stop" };
+            write!(socket, "data: {{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{finish}\"}}]}}\n\ndata: [DONE]\n\n").unwrap();
+        }
+    });
+    (endpoint, release, received, server)
+}
+
+#[tokio::test]
+async fn rpc_prestart_compaction_finishes_before_agent_start_and_can_abort() {
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    for outcome in [
+        PrestartSummaryFixture::Truncated,
+        PrestartSummaryFixture::HoldForAbort,
+        PrestartSummaryFixture::Overrun,
+    ] {
+        let abort_summary = outcome == PrestartSummaryFixture::HoldForAbort;
+        let overrun = outcome == PrestartSummaryFixture::Overrun;
+        let root = tempfile::tempdir().unwrap();
+        let (endpoint, release, received, server) = prestart_compaction_fixture(outcome);
+        let mut child =
+            tokio::process::Command::from(prestart_compaction_command(root.path(), &endpoint))
+                .args(["--mode", "rpc"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        let events = tokio::time::timeout(Duration::from_secs(30), async {
+            input
+                .write_all(
+                    b"{\"id\":\"prompt\",\"type\":\"prompt\",\"message\":\"next question\"}\n",
+                )
+                .await
+                .unwrap();
+            let mut events = Vec::new();
+            let mut received = Some(received);
+            while let Some(line) = output.next_line().await.unwrap() {
+                let event: Value = serde_json::from_str(&line).unwrap();
+                if abort_summary && event["type"] == "compaction_start" {
+                    received.take().unwrap().await.unwrap();
+                    input
+                        .write_all(b"{\"id\":\"abort\",\"type\":\"abort\"}\n")
+                        .await
+                        .unwrap();
+                }
+                if !abort_summary && !overrun && event["type"] == "agent_start" {
+                    release.send(()).unwrap();
+                }
+                let done = event["type"] == "agent_settled"
+                    || event["id"] == "abort"
+                    || (overrun && event["id"] == "prompt" && event["success"] == false);
+                events.push(event);
+                if done {
+                    break;
+                }
+            }
+            if abort_summary {
+                release.send(()).unwrap();
+            }
+            input.write_all(b"{\"type\":\"shutdown\"}\n").await.unwrap();
+            drop(input);
+            while let Some(line) = output.next_line().await.unwrap() {
+                events.push(serde_json::from_str(&line).unwrap());
+            }
+            assert!(child.wait().await.unwrap().success());
+            events
+        })
+        .await
+        .expect("RPC pre-start compaction did not settle");
+        server.join().unwrap();
+        let lifecycle: Vec<_> = events
+            .iter()
+            .filter_map(|event| {
+                let kind = event["type"].as_str()?;
+                (matches!(
+                    kind,
+                    "compaction_start"
+                        | "compaction_end"
+                        | "agent_start"
+                        | "agent_end"
+                        | "agent_settled"
+                ) || event["id"] == "prompt")
+                    .then_some(kind)
+            })
+            .collect();
+        if abort_summary || overrun {
+            assert_eq!(
+                lifecycle,
+                ["compaction_start", "compaction_end", "response"],
+                "{events:?}"
+            );
+        } else {
+            assert_eq!(
+                lifecycle,
+                [
+                    "compaction_start",
+                    "compaction_end",
+                    "response",
+                    "agent_start",
+                    "agent_end",
+                    "agent_settled"
+                ],
+                "{events:?}"
+            );
+            assert!(events.iter().any(|event| event["type"] == "message_update"));
+        }
+        let end = events
+            .iter()
+            .find(|event| event["type"] == "compaction_end")
+            .unwrap();
+        assert_eq!(end["aborted"], abort_summary);
+        let prompt = events.iter().find(|event| event["id"] == "prompt").unwrap();
+        assert_eq!(prompt["success"], !abort_summary && !overrun);
+        if overrun {
+            assert!(
+                prompt["error"].as_str().unwrap().contains("budget"),
+                "{prompt}"
+            );
+            assert!(
+                end["errorMessage"].as_str().unwrap().contains("budget"),
+                "{end}"
+            );
+        } else if !abort_summary {
+            assert_eq!(prompt["data"], json!({"disposition":"started"}));
+        }
+    }
+}
+
+#[test]
+fn terminal_streams_live_output_after_rejecting_prestart_summary() {
+    let root = tempfile::tempdir().unwrap();
+    let (endpoint, release, _, server) =
+        prestart_compaction_fixture(PrestartSummaryFixture::Truncated);
+    let (mut master, mut slave) = (-1, -1);
+    let mut size = libc::winsize {
+        ws_row: 32,
+        ws_col: 110,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    assert_eq!(
+        unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::addr_of_mut!(size),
+            )
+        },
+        0
+    );
+    let mut master = unsafe { File::from_raw_fd(master) };
+    let slave = unsafe { File::from_raw_fd(slave) };
+    let flags = unsafe { libc::fcntl(master.as_raw_fd(), libc::F_GETFL) };
+    assert_eq!(
+        unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
+        0
+    );
+    let _process = Process(
+        prestart_compaction_command(root.path(), &endpoint)
+            .args(["--tui-mode", "fullscreen"])
+            .stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(Stdio::from(slave.try_clone().unwrap()))
+            .stderr(Stdio::from(slave))
+            .spawn()
+            .unwrap(),
+    );
+    output_until(&mut master, |text| text.contains("Enter to send"));
+    master.write_all(b"next question\r").unwrap();
+    output_until_with_timeout(&mut master, Duration::from_secs(20), |text| {
+        assert!(!text.contains("discarded summary"));
+        text.contains("Live output from the turn.")
+    });
+    release.send(()).unwrap();
+    server.join().unwrap();
+}
+
+#[tokio::test]
+async fn rpc_prestart_abort_during_agent_start_hook_reports_no_agent_lifecycle() {
+    use serde_json::Value;
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    let root = tempfile::tempdir().unwrap();
+    let extension = root.path().join("agent-start.py");
+    let ready = root.path().join("hook-ready");
+    std::fs::write(&extension, r#"#!/usr/bin/env python3
+import json, pathlib, sys
+if "--pi-rs-extension-v1" in sys.argv:
+    request = json.load(sys.stdin)
+    descriptor = {"id":"agent-start-gate","dependencies":[],"tools":[],"commands":[],"lifecycle_hook":True,"lifecycle_host_calls":True}
+    result = descriptor if request["type"] == "describe" else None
+    print(json.dumps({"version":1,"response":{"Ok":result}}), flush=True)
+else:
+    request = json.loads(sys.stdin.readline())["request"]
+    if request["event"]["type"] == "agent_start":
+        pathlib.Path(__file__).with_name("hook-ready").touch()
+        sys.stdin.read()
+    print(json.dumps({"type":"complete","response":{"Ok":None}}), flush=True)
+"#).unwrap();
+    std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_pi"))
+        .current_dir(root.path())
+        .env("PI_RS_HOME", root.path().join("home"))
+        .args([
+            "--offline",
+            "--no-tools",
+            "--no-mcp",
+            "--no-trust",
+            "--no-session",
+            "--mode",
+            "rpc",
+            "--provider",
+            "ollama",
+            "--model",
+            "fixture",
+            "--extension",
+        ])
+        .arg(extension)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    let events = tokio::time::timeout(Duration::from_secs(20), async {
+        input
+            .write_all(b"{\"id\":\"prompt\",\"type\":\"prompt\",\"message\":\"hello\"}\n")
+            .await
+            .unwrap();
+        while !ready.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        input
+            .write_all(b"{\"id\":\"abort\",\"type\":\"abort\"}\n")
+            .await
+            .unwrap();
+        let mut events = Vec::new();
+        while let Some(line) = output.next_line().await.unwrap() {
+            let event: Value = serde_json::from_str(&line).unwrap();
+            if event["id"] == "abort" {
+                assert_eq!(event["success"], true, "{event}");
+                input.write_all(b"{\"type\":\"shutdown\"}\n").await.unwrap();
+            }
+            events.push(event);
+        }
+        assert!(child.wait().await.unwrap().success());
+        events
+    })
+    .await
+    .expect("RPC did not settle after cancelling the agent-start hook");
+    let response = events.iter().find(|event| event["id"] == "prompt").unwrap();
+    assert_eq!(response["success"], false, "{events:?}");
+    assert!(response["error"].as_str().unwrap().contains("cancel"));
+    assert!(events.iter().any(|event| event["id"] == "abort"));
+    assert!(
+        !events.iter().any(|event| {
+            matches!(
+                event["type"].as_str(),
+                Some("agent_start" | "agent_end" | "agent_settled")
+            ) || event["record"]["event"]["type"] == "model_requested"
+        }),
+        "{events:?}"
+    );
+}
+
 fn output_until_with_timeout(
     master: &mut File,
     timeout: Duration,
@@ -126,8 +558,25 @@ fn output_until_with_timeout(
 }
 
 fn spawn_auth_login(root: &std::path::Path, args: &[&str]) -> (File, File, Process) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+    command
+        .current_dir(root)
+        .env("PI_RS_HOME", root)
+        .env("TERM", "xterm-256color")
+        .args(["auth", "login"])
+        .args(args);
+    spawn_child_pty(&mut command)
+}
+
+fn spawn_child_pty(command: &mut Command) -> (File, File, Process) {
     let mut master_fd = -1;
     let mut slave_fd = -1;
+    let mut size = libc::winsize {
+        ws_row: 32,
+        ws_col: 110,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
     assert_eq!(
         unsafe {
             libc::openpty(
@@ -135,7 +584,7 @@ fn spawn_auth_login(root: &std::path::Path, args: &[&str]) -> (File, File, Proce
                 &mut slave_fd,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
-                std::ptr::null_mut(),
+                std::ptr::addr_of_mut!(size),
             )
         },
         0
@@ -148,12 +597,7 @@ fn spawn_auth_login(root: &std::path::Path, args: &[&str]) -> (File, File, Proce
         0
     );
     let process = Process(
-        Command::new(env!("CARGO_BIN_EXE_pi"))
-            .current_dir(root)
-            .env("PI_RS_HOME", root)
-            .env("TERM", "xterm-256color")
-            .args(["auth", "login"])
-            .args(args)
+        command
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave.try_clone().unwrap()))
@@ -876,6 +1320,214 @@ fn reload_applies_saved_theme_changes_without_overriding_cli_selection() {
 }
 
 #[test]
+fn malformed_models_json_warns_at_terminal_startup_and_reload() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let models = home.join("models.json");
+    std::fs::write(&models, "{,}").unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        prepare_gate(&socket);
+        let mut request = String::new();
+        let mut reader = BufReader::new(&socket);
+        reader.read_line(&mut request).unwrap();
+        assert!(request.starts_with("GET /v1/models "), "{request}");
+        loop {
+            request.clear();
+            if reader.read_line(&mut request).unwrap() == 0 || request == "\r\n" {
+                break;
+            }
+        }
+        let body = r#"{"data":[
+            {"id":"qwen2.5:7b"},
+            {"id":"company/private-model"},
+            {"id":"company/private-model:high"},
+            {"id":"company/ambiguous:high"},
+            {"id":"company/shared"}
+        ]}"#;
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+    });
+    let mut master_fd = -1;
+    let mut slave_fd = -1;
+    let mut size = libc::winsize {
+        ws_row: 32,
+        ws_col: 180,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    assert_eq!(
+        unsafe {
+            libc::openpty(
+                &mut master_fd,
+                &mut slave_fd,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::addr_of_mut!(size),
+            )
+        },
+        0
+    );
+    let mut master = unsafe { File::from_raw_fd(master_fd) };
+    let slave = unsafe { File::from_raw_fd(slave_fd) };
+    let flags = unsafe { libc::fcntl(master_fd, libc::F_GETFL) };
+    assert_eq!(
+        unsafe { libc::fcntl(master_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+        0
+    );
+    let _process = Process(
+        Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(root.path())
+            .env("PI_RS_HOME", &home)
+            .env("TERM", "xterm-256color")
+            .env("ANTHROPIC_API_KEY", "fixture-builtin-key")
+            .env_remove("PI_RS_MODEL_TOKEN")
+            .args([
+                "--offline",
+                "--no-trust",
+                "--no-mcp",
+                "--no-extensions",
+                "--no-session",
+                "--tui-mode",
+                "regular",
+                "--provider",
+                "ollama",
+                "--model",
+                "qwen2.5:7b",
+                "--endpoint",
+                &endpoint,
+            ])
+            .stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(Stdio::from(slave.try_clone().unwrap()))
+            .stderr(Stdio::from(slave))
+            .spawn()
+            .unwrap(),
+    );
+    output_until(&mut master, |text| {
+        text.contains("models.json error:") && text.contains("Enter to send")
+    });
+
+    let mut profiles = serde_json::json!({
+        "providers": {
+            "ollama": {"models": [{"id": "company/cold:high"}]},
+            "anthropic": {
+                "baseUrl": "http://127.0.0.1:1",
+                "apiKey": "fixture-key",
+                "models": [
+                    {"id": "company/literal:high"},
+                    {"id": "company/ambiguous:high"},
+                    {"id": "company/cold:high"},
+                    {"id": "inactive/stale-model"},
+                    {"id": "ollama/qwen2.5:7b"}
+                ]
+            }
+        }
+    });
+    std::fs::write(&models, profiles.to_string()).unwrap();
+    master.write_all(b"/model company/cold:high\r").unwrap();
+    output_until(&mut master, |text| {
+        text.contains(r#"Model "company/cold:high" is ambiguous"#)
+    });
+
+    master.write_all(b"/model qwen2.5:7b\r").unwrap();
+    output_until(&mut master, |text| text.contains("Model: qwen2.5:7b"));
+    server.join().unwrap();
+
+    master
+        .write_all(b"/model company/ambiguous:high\r")
+        .unwrap();
+    output_until(&mut master, |text| {
+        text.contains(r#"Model "company/ambiguous:high" is ambiguous"#)
+    });
+    master
+        .write_all(b"/model ollama/company/ambiguous:high\r")
+        .unwrap();
+    output_until(&mut master, |text| {
+        text.contains("Model: company/ambiguous:high")
+    });
+
+    master.write_all(b"/model company/shared\r").unwrap();
+    output_until(&mut master, |text| text.contains("Model: company/shared"));
+    profiles["providers"]["anthropic"]["models"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"id": "company/shared"}));
+    std::fs::write(&models, profiles.to_string()).unwrap();
+    master.write_all(b"/model company/shared\r").unwrap();
+    output_until(&mut master, |text| {
+        text.contains(r#"Model "company/shared" is ambiguous"#)
+    });
+
+    master.write_all(b"/model inactive/stale-model\r").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("Model: inactive/stale-model")
+    });
+    // The exact literal belongs to Anthropic even when Ollama is active.
+    master.write_all(b"/model ollama/qwen2.5:7b\r").unwrap();
+    output_until(&mut master, |text| text.contains("Model: qwen2.5:7b"));
+    master.write_all(b"/model COMPANY/LITERAL:HIGH\r").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("Model: company/literal:high")
+    });
+    master.write_all(b"/model ollama/qwen2.5:7b\r").unwrap();
+    output_until(&mut master, |text| text.contains("Model: qwen2.5:7b"));
+
+    std::fs::write(&models, "{,}").unwrap();
+    master.write_all(b"/model inactive/stale-model\r").unwrap();
+    output_until(&mut master, |text| {
+        text.contains(r#"unknown model provider "inactive""#)
+    });
+    master.write_all(b"/model company/private-model\r").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("Model: company/private-model")
+    });
+    master
+        .write_all(b"/model anthropic/claude-opus-4-6\r")
+        .unwrap();
+    output_until(&mut master, |text| text.contains("Model: claude-opus-4-6"));
+    master
+        .write_all(b"/model company/private-model:high\r")
+        .unwrap();
+    output_until(&mut master, |text| {
+        text.contains("Model: company/private-model:high")
+    });
+    master.write_all(b"/model company/private\r").unwrap();
+    output_until(&mut master, |text| {
+        text.contains(r#"unknown model provider "company""#)
+    });
+
+    std::fs::write(&models, r#"{"providers":[]}"#).unwrap();
+    master.write_all(b"/reload\r").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("invalid model configuration") && text.contains("Reloaded settings")
+    });
+
+    std::fs::remove_file(&models).unwrap();
+    std::fs::create_dir(&models).unwrap();
+    master.write_all(b"/reload\r").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("could not read the file") && text.contains("Reloaded settings")
+    });
+
+    std::fs::remove_dir(&models).unwrap();
+    std::fs::write(&models, "{}").unwrap();
+    master.write_all(b"/reload\r").unwrap();
+    output_until(&mut master, |text| text.contains("Reloaded settings"));
+    master.write_all(b"prompt-still-usable").unwrap();
+    output_until(&mut master, |text| text.contains("prompt-still-usable"));
+}
+
+#[test]
 fn terminal_color_and_hyperlink_capabilities_apply_at_startup_and_reload_in_both_modes() {
     const RGB: &str = "\x1b[38;2;255;0;0m";
     const INDEXED: &str = "\x1b[38;5;196m";
@@ -956,15 +1608,23 @@ fn terminal_color_and_hyperlink_capabilities_apply_at_startup_and_reload_in_both
             master.write_all(b"/reload\r").unwrap();
             output_until(&mut master, |text| {
                 let background = if configured { INDEXED_BG } else { RGB_BG };
-                let ready = text.contains("Reloaded settings")
-                    && text.contains(TRANSCRIPT)
-                    && text.contains(after)
-                    && text.contains(background)
-                    && text.contains(URL);
-                if ready {
-                    assert_eq!(text.contains(&osc_link), !configured, "{mode}");
-                }
-                ready
+                // Typing /reload can redraw the transcript using the old settings.
+                // Match the transcript and its link in the completed reload frame.
+                text.split("\x1b[?2026h")
+                    .skip(1)
+                    .filter_map(|frame| frame.split_once("\x1b[?2026l"))
+                    .map(|(frame, _)| frame)
+                    .any(|frame| {
+                        let ready = frame.contains("Reloaded settings")
+                            && frame.contains(TRANSCRIPT)
+                            && frame.contains(after)
+                            && frame.contains(background)
+                            && frame.contains(URL);
+                        if ready {
+                            assert_eq!(frame.contains(&osc_link), !configured, "{mode}");
+                        }
+                        ready
+                    })
             });
         }
     }
@@ -1111,6 +1771,348 @@ fn terminal_hyperlink_capabilities_reprobe_tmux_after_override() {
         output_until(&mut master, |text| text.contains("cached probe fixture"));
         assert_eq!(probes(), 2, "{mode}");
     }
+}
+
+fn osc_test_mount_supported(root: &std::path::Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        root.ancestors().all(|path| {
+            let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+            let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+            // SAFETY: path is NUL-terminated, and statfs initializes stat on success.
+            unsafe {
+                libc::statfs(path.as_ptr(), stat.as_mut_ptr()) == 0
+                    && [
+                        libc::EXT4_SUPER_MAGIC as u32,
+                        libc::BTRFS_SUPER_MAGIC as u32,
+                        libc::XFS_SUPER_MAGIC as u32,
+                        libc::TMPFS_MAGIC as u32,
+                    ]
+                    .contains(&(stat.assume_init().f_type as u32))
+            }
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = root;
+        cfg!(target_os = "macos")
+    }
+}
+
+fn resume_report_bodies<'a>(text: &'a str, token: &'a str) -> impl Iterator<Item = &'a str> {
+    use sha2::{Digest, Sha256};
+    text.split("\x1b]7577;").skip(1).filter_map(move |report| {
+        let (report, _) = report.split_once("\x1b\\")?;
+        let (body, mac) = report.rsplit_once(":mac=")?;
+        assert_eq!(
+            mac,
+            format!("{:x}", Sha256::digest(format!("{body}:{token}")))
+        );
+        assert!(!report.contains(token));
+        Some(body)
+    })
+}
+
+#[test]
+fn terminal_reports_persistent_resume_command_and_keeps_token_out_of_children() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    const TOKEN: &str = "terminal-test-token";
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().canonicalize().unwrap();
+    if !osc_test_mount_supported(&workspace) {
+        return;
+    }
+    let session_path = workspace.join("session with spaces.jsonl");
+    let session_dir = workspace.join("new journals");
+    let profile = workspace.join("profile with spaces");
+    pi_rs::Session::open(&session_path)
+        .unwrap()
+        .append_user_with_images("resume test transcript".into(), vec![], None)
+        .unwrap();
+
+    let mut master_fd = -1;
+    let mut slave_fd = -1;
+    let mut size = libc::winsize {
+        ws_row: 32,
+        ws_col: 110,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    assert_eq!(
+        unsafe {
+            libc::openpty(
+                &mut master_fd,
+                &mut slave_fd,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::addr_of_mut!(size),
+            )
+        },
+        0
+    );
+    let mut master = unsafe { File::from_raw_fd(master_fd) };
+    let slave = unsafe { File::from_raw_fd(slave_fd) };
+    let flags = unsafe { libc::fcntl(master_fd, libc::F_GETFL) };
+    assert_eq!(
+        unsafe { libc::fcntl(master_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+        0
+    );
+    let _process = Process(
+        Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(&workspace)
+            .env("PI_RS_HOME", workspace.join("home"))
+            .env("TERM", "xterm-256color")
+            .env("OSC7577_TOKEN", TOKEN)
+            .args([
+                "--offline",
+                "--no-trust",
+                "--no-mcp",
+                "--coding-tools",
+                "--tui-mode=regular",
+                "--models=qwen*,mistral*",
+                "--use-theme=dark",
+                "--max-requests=4",
+                "--max-output-tokens=256",
+                "--output-budget=512",
+                "--model-timeout-secs=20",
+                "--context-window=4096",
+                "--terminal-resume",
+                "--workspace",
+            ])
+            .arg(&workspace)
+            .arg("--agent-dir")
+            .arg(&profile)
+            .arg("--session")
+            .arg(&session_path)
+            .arg("--session-dir")
+            .arg(&session_dir)
+            .stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(Stdio::from(slave.try_clone().unwrap()))
+            .stderr(Stdio::from(slave))
+            .spawn()
+            .unwrap(),
+    );
+
+    let verify = |text: &str, path: &std::path::Path| {
+        let expected = [
+            "--terminal-resume",
+            "--session",
+            path.to_str().unwrap(),
+            "--workspace",
+            workspace.to_str().unwrap(),
+            "--agent-dir",
+            profile.to_str().unwrap(),
+            "--no-trust",
+            "--no-mcp",
+            "--offline",
+            "--coding-tools",
+            "--tui-mode=regular",
+            "--models=qwen*,mistral*",
+            "--use-theme=dark",
+            "--max-requests=4",
+            "--max-output-tokens=256",
+            "--output-budget=512",
+            "--model-timeout-secs=20",
+            "--context-window=4096",
+            "--session-dir",
+            session_dir.to_str().unwrap(),
+        ];
+        let expected = expected.map(|arg| STANDARD.encode(arg)).join(",");
+        resume_report_bodies(text, TOKEN).any(|body| {
+            body.ends_with(&format!(
+                ",{expected}:cwd={}",
+                STANDARD.encode(workspace.to_str().unwrap())
+            ))
+        })
+    };
+    output_until(&mut master, |text| {
+        text.contains("Enter to send") && verify(text, &session_path)
+    });
+
+    master.write_all(b"/new\r").unwrap();
+    output_until(&mut master, |text| {
+        let Some(new_path) = std::fs::read_dir(&session_dir)
+            .ok()
+            .and_then(|mut dir| dir.find_map(|entry| entry.ok().map(|entry| entry.path())))
+        else {
+            return false;
+        };
+        assert_ne!(new_path, session_path);
+        verify(text, &new_path)
+    });
+    master
+        .write_all(b"!test -z \"${OSC7577_TOKEN+x}\" && test \"$PI_RS_HOME\" = \"$PI_CODING_AGENT_DIR\" && printf %s \"$PI_RS_HOME\" > child-profile && touch child-token-absent\r")
+        .unwrap();
+    output_until_with_timeout(&mut master, Duration::from_secs(20), |_| {
+        workspace.join("child-token-absent").is_file()
+    });
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("child-profile")).unwrap(),
+        profile.to_str().unwrap()
+    );
+    master.write_all(b"/quit\r").unwrap();
+    output_until(&mut master, |text| {
+        resume_report_bodies(text, TOKEN).any(|body| body.ends_with(":clear=1"))
+    });
+}
+
+#[test]
+fn terminal_resume_prompts_again_for_a_shared_workspace() {
+    assert_terminal_resume_project_trust(ResumeTrustFixture::SharedWorkspace, false);
+}
+
+#[test]
+fn terminal_resume_prompts_again_for_shared_project_configuration() {
+    assert_terminal_resume_project_trust(ResumeTrustFixture::SharedConfiguration, false);
+}
+
+#[test]
+fn terminal_resume_preserves_saved_project_denial() {
+    assert_terminal_resume_project_trust(ResumeTrustFixture::SharedConfiguration, true);
+}
+
+#[test]
+fn terminal_resume_prompts_before_a_project_stdio_launch() {
+    assert_terminal_resume_project_trust(ResumeTrustFixture::Stdio, false);
+}
+
+#[test]
+fn terminal_resume_prompts_before_a_project_enables_global_stdio() {
+    assert_terminal_resume_project_trust(ResumeTrustFixture::StdioOverride, false);
+}
+
+#[derive(Clone, Copy)]
+enum ResumeTrustFixture {
+    SharedWorkspace,
+    SharedConfiguration,
+    Stdio,
+    StdioOverride,
+}
+
+fn assert_terminal_resume_project_trust(fixture: ResumeTrustFixture, saved_denial: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    if !osc_test_mount_supported(&root) {
+        return;
+    }
+    let workspace = root.join("shared workspace");
+    let project = workspace.join(".pi");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir(workspace.join(".git")).unwrap();
+    let home = root.join("home");
+    std::fs::create_dir(&home).unwrap();
+    let stdio = matches!(
+        fixture,
+        ResumeTrustFixture::Stdio | ResumeTrustFixture::StdioOverride
+    );
+    match fixture {
+        ResumeTrustFixture::SharedWorkspace | ResumeTrustFixture::SharedConfiguration => {
+            let shared = if matches!(fixture, ResumeTrustFixture::SharedWorkspace) {
+                &workspace
+            } else {
+                &project
+            };
+            std::fs::set_permissions(shared, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        }
+        ResumeTrustFixture::Stdio => {
+            std::fs::write(
+                project.join("mcp.json"),
+                r#"{"mcpServers":{"fixture":{"command":"/usr/bin/true","cwd":"."}}}"#,
+            )
+            .unwrap();
+        }
+        ResumeTrustFixture::StdioOverride => {
+            std::fs::write(
+                home.join("mcp.json"),
+                r#"{"mcpServers":{"fixture":{"command":"/usr/bin/true","enabled":false}}}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                project.join("mcp.json"),
+                r#"{"mcpServers":{"fixture":{"enabled":true}}}"#,
+            )
+            .unwrap();
+        }
+    }
+    std::fs::write(
+        home.join("settings.json"),
+        r#"{"defaultProjectTrust":"always"}"#,
+    )
+    .unwrap();
+    if saved_denial {
+        std::fs::write(
+            home.join("trust.json"),
+            serde_json::json!({(workspace.to_str().unwrap()): false}).to_string(),
+        )
+        .unwrap();
+    }
+    let journal = root.join("session.jsonl");
+    pi_rs::Session::open(&journal)
+        .unwrap()
+        .set_working_directory(&workspace)
+        .unwrap();
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+    command
+        .current_dir(&workspace)
+        .env("PI_RS_HOME", home)
+        .env("TERM", "xterm-256color")
+        .args(["--terminal-resume", "--offline", "--workspace"])
+        .arg(&workspace)
+        .arg("--session")
+        .arg(&journal);
+    if !stdio {
+        command.args(["--no-mcp", "--no-extensions"]);
+    }
+    let (mut master, _slave, _process) = spawn_child_pty(&mut command);
+    if saved_denial {
+        output_until(&mut master, |text| {
+            assert!(!text.contains("Load project configuration?"));
+            text.contains("Enter to send")
+        });
+        return;
+    }
+    output_until(&mut master, |text| {
+        text.contains("Load project configuration?")
+    });
+    master.write_all(b"\x1b[B\r").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("Project configuration skipped")
+    });
+}
+
+#[test]
+fn terminal_resume_worker_rejects_a_missing_journal_before_startup() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let journal = root.join("missing.jsonl");
+    let home = root.join("unused home");
+    let output = Command::new(env!("CARGO_BIN_EXE_pi"))
+        .env("PI_RS_HOME", &home)
+        .args([
+            "--terminal-managed-worker",
+            "--terminal-resume-worker",
+            "--stdin-control",
+            "--offline",
+            "--no-trust",
+            "--workspace",
+        ])
+        .arg(&root)
+        .arg("--session")
+        .arg(&journal)
+        .arg("serve")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("requires an existing private regular journal"),
+        "{stderr}"
+    );
+    assert!(!journal.exists());
+    assert!(!home.exists());
 }
 
 const KITTY_IMAGE: &str = "\x1b_Ga=t,";
@@ -1452,7 +2454,7 @@ fn terminal_image_interrupt_during_reload_keeps_regular_transcript() {
     );
     output_until(&mut master, |text| {
         record_erase(text);
-        text.contains("Resume this session with pi --session")
+        text.contains("Resume this session with pi --agent-dir") && text.contains(" --session ")
     });
     let deadline = Instant::now() + Duration::from_secs(5);
     let status = loop {
@@ -2247,25 +3249,30 @@ else:
 }
 
 fn start_theme_extension(root: &std::path::Path, args: &[&str], handler: &str) -> (File, Process) {
-    use std::os::unix::fs::PermissionsExt;
+    start_ui_extension(root, args, handler, "")
+}
 
-    let home = root.join("home");
-    std::fs::create_dir_all(&home).unwrap();
-    std::fs::write(home.join("settings.json"), br#"{"theme":"dark"}"#).unwrap();
-    std::fs::write(
-        home.join("models.json"),
-        br#"{"providers":{"ollama":{"models":[{"id":"fixture","reasoning":true},{"id":"alternate","reasoning":true}]}}}"#,
-    )
-    .unwrap();
-    let extension = root.join("theme-extension.py");
-    let fixture = r#"#!/usr/bin/env python3
-import json, sys
+fn start_ui_extension(
+    root: &std::path::Path,
+    args: &[&str],
+    handler: &str,
+    autocomplete: &str,
+) -> (File, Process) {
+    let fixture = r#"import json, sys
 if '--pi-rs-extension-v1' in sys.argv:
     request = json.load(sys.stdin)
     result = {'id':'theme-extension','dependencies':[],'commands':[],'tools':[],'lifecycle_hook':True,'lifecycle_host_calls':True,'session_lifecycle_hook':True,'model_selection_hook':True} if request['type'] == 'describe' else None
-    if request['type'] == 'render_header':
+    if request['type'] == 'autocomplete':
+        result = autocomplete(request)
+    if request['type'] == 'describe':
+        result['autocomplete_hook'] = 'autocomplete' in globals()
+    if request['type'] in ('render_header', 'render_footer'):
         context = request['context']
-        result = {'lines': [[{'text': f"Mounted header {context['width']} {context['theme']['name']}"}]]}
+        section = request['type'].split('_', 1)[1]
+        result = {'lines': [[{'text': f"Mounted {section} {context['width']} {context['theme']['name']}"}]]}
+    if request['type'] == 'render_widget':
+        context = request['context']
+        result = {'lines': [[{'text': f"Widget {request['key']} {context['width']} {context['theme']['name']}", 'color': 'accent'}]]}
     print(json.dumps({'version':1,'response':{'Ok':result}}))
     sys.exit(0)
 event = json.loads(sys.stdin.readline())['request']['event']
@@ -2279,11 +3286,29 @@ def active():
 def notify(message):
     assert ui('notify', message=message) is None
 "#;
+    let script = format!(
+        "#!/usr/bin/env python3\n{autocomplete}\n{fixture}{handler}\nprint(json.dumps({{'type':'complete','response':{{'Ok':None}}}}), flush=True)\n"
+    );
+    start_ui_extension_script(root, args, &script)
+}
+
+fn start_ui_extension_script(
+    root: &std::path::Path,
+    args: &[&str],
+    script: &str,
+) -> (File, Process) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = root.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("settings.json"), br#"{"theme":"dark"}"#).unwrap();
     std::fs::write(
-        &extension,
-        format!("{fixture}{handler}\nprint(json.dumps({{'type':'complete','response':{{'Ok':None}}}}), flush=True)\n"),
+        home.join("models.json"),
+        br#"{"providers":{"ollama":{"models":[{"id":"fixture","reasoning":true},{"id":"alternate","reasoning":true}]}}}"#,
     )
     .unwrap();
+    let extension = root.join("theme-extension.py");
+    std::fs::write(&extension, script).unwrap();
     std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let (mut master, mut slave) = (-1, -1);
@@ -2339,6 +3364,831 @@ def notify(message):
     (master, process)
 }
 
+fn completion_terminal_text(text: &str) -> std::borrow::Cow<'_, str> {
+    static CSI: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    CSI.get_or_init(|| regex::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").unwrap())
+        .replace_all(text, "")
+}
+
+#[test]
+fn native_autocomplete_renders_and_applies_in_both_terminal_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("report draft.md"), "").unwrap();
+        let (mut master, _process) = start_theme_extension(
+            root.path(),
+            &["--tui-mode", mode],
+            r#"
+if event['type'] == 'session_start':
+    assert ui('setAutocompleteProvider', key='issues', provider={
+        'trigger':'#', 'items':[
+            {'value':'#123', 'label':'First issue', 'description':'First description'},
+            {'value':'#456', 'label':'Second issue', 'description':'Second description'},
+        ],
+    }) is None
+    for index in range(31):
+        assert ui('setAutocompleteProvider', key=f'slot-{index}', provider={'trigger':'~','items':[]}) is None
+    assert ui('setAutocompleteProvider', key='overflow', provider={'trigger':'~','items':[]}) is False
+    assert ui('setAutocompleteProvider', key='slot-0') is None
+    assert ui('setAutocompleteProvider', key='overflow', provider={'trigger':'~','items':[]}) is None
+    notify('Autocomplete fixture ready')
+"#,
+        );
+        output_until(&mut master, |text| {
+            text.contains("Autocomplete fixture ready")
+        });
+        master.write_all(b"#").unwrap();
+        output_until(&mut master, |text| {
+            text.contains("First issue") && text.contains("Second issue")
+        });
+        master.write_all(b"4").unwrap();
+        output_until(&mut master, |text| {
+            text.contains("#4") && text.contains("Second issue")
+        });
+        master.write_all(b"\t").unwrap();
+        output_until(&mut master, |text| text.contains("#456"));
+        master.write_all(b"\x15#1").unwrap();
+        output_until(&mut master, |text| text.contains("First issue"));
+        master.write_all(b"\x1b[D\x1b").unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        master.write_all(b"\x7fZ").unwrap();
+        output_until(&mut master, |text| {
+            completion_terminal_text(text).contains("Z1")
+        });
+
+        master.write_all(b"\x05\x15(#4").unwrap();
+        output_until(&mut master, |text| text.contains("Second issue"));
+        master.write_all(b"\t").unwrap();
+        output_until(&mut master, |text| {
+            completion_terminal_text(text).contains("(#456")
+        });
+
+        master.write_all(b"\x15/hotk").unwrap();
+        output_until(&mut master, |text| text.contains("/hotkeys"));
+
+        master.write_all(b"\x15(@\"report d").unwrap();
+        output_until(&mut master, |text| text.contains("report draft.md"));
+        master.write_all(b"\t").unwrap();
+        output_until(&mut master, |text| {
+            completion_terminal_text(text).contains("(@\"report draft.md\"")
+        });
+    }
+}
+
+#[test]
+fn native_dynamic_autocomplete_wraps_and_applies_in_both_terminal_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut master, _process) = start_autocomplete_fixture(root.path(), mode, "wrapped");
+        output_until(&mut master, |text| {
+            text.contains("Dynamic completion ready")
+        });
+        master.write_all(b"tail\x01(#r").unwrap();
+        output_until(&mut master, |text| text.contains("Wrapped Right result"));
+        master.write_all(b"\t").unwrap();
+        output_until(&mut master, |text| {
+            completion_terminal_text(text).contains("(<#right>tail")
+        });
+
+        master.write_all(b"\x05\x15!g").unwrap();
+        output_until(&mut master, |text| text.contains("Wrapped Static choice"));
+        master.write_all(b"\t").unwrap();
+        output_until(&mut master, |text| {
+            completion_terminal_text(text).contains("<!go>")
+        });
+
+        master.write_all(b"\x15/hotk").unwrap();
+        output_until(&mut master, |text| text.contains("Wrapped hotkeys"));
+        master.write_all(b"\t").unwrap();
+        output_until(&mut master, |text| text.contains("/hotkeys"));
+
+        master.write_all(b"\x1b[Z").unwrap();
+        output_until(&mut master, |text| text.contains("Thinking level: minimal"));
+        master.write_all(b"\x1b[Z").unwrap();
+        output_until(&mut master, |text| {
+            text.contains("Outer completion released")
+        });
+        master.write_all(b"#r").unwrap();
+        output_until(&mut master, |text| {
+            assert!(!text.contains("Wrapped Right result"));
+            text.contains("Right result")
+        });
+        master.write_all(b"\t").unwrap();
+        output_until(&mut master, |text| {
+            completion_terminal_text(text).contains("[#right]")
+        });
+    }
+}
+
+fn start_autocomplete_fixture(
+    root: &std::path::Path,
+    mode: &str,
+    scenario: &str,
+) -> (File, Process) {
+    // The runner's stdout is reserved for libtest. Send extension replies to
+    // the original stdout on fd 3, without starting a Python interpreter for
+    // every callback inside the host's deadline.
+    let executable = std::env::current_exe().unwrap();
+    let executable = shell_words::quote(executable.to_str().unwrap());
+    let script = format!(
+        "#!/bin/sh\nPI_RS_TEST_AUTOCOMPLETE={scenario} exec {executable} --exact autocomplete_fixture_process --nocapture 3>&1 >/dev/null\n"
+    );
+    start_ui_extension_script(root, &["--tui-mode", mode], &script)
+}
+
+#[test]
+fn autocomplete_fixture_process() {
+    use serde_json::{Value, json};
+
+    let Ok(scenario) = std::env::var("PI_RS_TEST_AUTOCOMPLETE") else {
+        return;
+    };
+    // The fixture launcher duplicates the protocol stdout onto fd 3.
+    let mut output = unsafe { File::from_raw_fd(3) };
+    let mut input = std::io::stdin().lock();
+    let mut line = String::new();
+    input.read_line(&mut line).unwrap();
+    let request: Value = serde_json::from_str(&line).unwrap();
+    let reply = match request["type"].as_str() {
+        Some("describe") => json!({
+            "id":"theme-extension", "dependencies":[], "commands":[], "tools":[],
+            "lifecycle_hook":true, "lifecycle_host_calls":true, "session_lifecycle_hook":true,
+            "model_selection_hook":true, "autocomplete_hook":true,
+        }),
+        Some("autocomplete") => autocomplete_fixture_reply(&request, scenario == "gated"),
+        _ => {
+            let mut ui = |request: Value| {
+                writeln!(output, "{}", json!({"type":"ui","request":request})).unwrap();
+                output.flush().unwrap();
+                line.clear();
+                input.read_line(&mut line).unwrap();
+                serde_json::from_str::<Value>(&line).unwrap()["Ok"].clone()
+            };
+            let event = &request["request"]["event"];
+            if event["type"] == "session_start" {
+                let keys: &[_] =
+                    if scenario == "gated" && !std::path::Path::new("gate-suggestions").exists() {
+                        &["inner"]
+                    } else {
+                        &["inner", "outer"]
+                    };
+                for key in keys {
+                    assert_eq!(
+                        ui(json!({"method":"setAutocompleteCallback","key":key,
+                        "extension":"theme-extension","triggers":[]})),
+                        true
+                    );
+                }
+                if scenario == "wrapped" {
+                    assert_eq!(
+                        ui(json!({"method":"setAutocompleteCallback","key":"unknown",
+                        "extension":"missing"})),
+                        false
+                    );
+                    ui(json!({"method":"setAutocompleteProvider","key":"static",
+                        "provider":{"trigger":"!","items":[{"value":"!go","label":"Static choice"}]}}));
+                }
+                ui(json!({"method":"notify","message":"Dynamic completion ready"}));
+            } else if event["type"] == "thinking_level_select" && event["level"] == "low" {
+                assert_eq!(
+                    ui(json!({"method":"setAutocompleteCallback","key":"outer"})),
+                    true
+                );
+                ui(json!({"method":"notify","message":"Outer completion released"}));
+            }
+            writeln!(
+                output,
+                "{}",
+                json!({"type":"complete","response":{"Ok":null}})
+            )
+            .unwrap();
+            return;
+        }
+    };
+    writeln!(output, "{}", json!({"version":1,"response":{"Ok":reply}})).unwrap();
+}
+
+fn autocomplete_fixture_reply(request: &serde_json::Value, gated: bool) -> serde_json::Value {
+    use serde_json::{Value, json};
+
+    fn wait_for_release() -> bool {
+        let port = std::fs::read_to_string("autocomplete-gate").unwrap();
+        let mut socket = std::net::TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+        socket.write_all(b"S").unwrap();
+        let mut release = [0];
+        socket.read_exact(&mut release).is_ok() && release == *b"R"
+    }
+
+    let call = &request["call"];
+    let method = call["method"].as_str().unwrap();
+    if request["key"] == "outer" {
+        if gated {
+            return if method == "getSuggestions" && call["draft"]["text"] == "#" {
+                json!({"type":"delegate","call":{
+                    "method":"getSuggestions","draft":{"text":"#slow","cursor":5},"force":false,
+                }})
+            } else {
+                Value::Null
+            };
+        }
+        if method != "afterNext" {
+            return json!({"type":"next"});
+        }
+        let mut result = call["result"].clone();
+        if let Some(items) = result.get_mut("items").and_then(Value::as_array_mut) {
+            for item in items {
+                let label = item["label"]
+                    .as_str()
+                    .or_else(|| item["value"].as_str())
+                    .unwrap();
+                item["label"] = json!(format!("Wrapped {label}"));
+            }
+        }
+        if let Some(text) = result["text"]
+            .as_str()
+            .and_then(|text| text.strip_prefix('['))
+        {
+            assert!(
+                call["call"]["item"]["label"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Wrapped ")
+            );
+            result["text"] = json!(format!("<{}>", text.strip_suffix(']').unwrap()));
+        }
+        return result;
+    }
+
+    let draft = &call["draft"];
+    let cursor = draft["cursor"].as_u64().unwrap() as usize;
+    let left = &draft["text"].as_str().unwrap()[..cursor];
+    if method == "getSuggestions" {
+        let (prefix, value, label) = if !gated && left.ends_with("#r") {
+            ("#r", "#right", "Right result")
+        } else if gated && left.ends_with("#f") {
+            ("#f", "#fresh", "Fresh result")
+        } else if gated && left == "#slow" {
+            if !wait_for_release() {
+                return Value::Null;
+            }
+            ("#", "#stale", "Stale result")
+        } else if gated && left.ends_with('#') {
+            ("#", "#right", "Right result")
+        } else {
+            return Value::Null;
+        };
+        return json!({"type":"suggestions","prefix":prefix,"items":[{"value":value,"label":label}]});
+    }
+    if method == "applyCompletion" {
+        let prefix = call["prefix"].as_str().unwrap();
+        if prefix.starts_with(['#', '!']) && (!gated || wait_for_release()) {
+            let value = call["item"]["value"].as_str().unwrap();
+            let text = if gated {
+                format!("<{value}>")
+            } else {
+                format!("[{value}]")
+            };
+            let start = cursor - prefix.len();
+            return json!({"type":"edit","start":start,"end":cursor,"text":text,
+                "cursor":start+text.len()-1});
+        }
+    }
+    Value::Null
+}
+
+fn start_gated_autocomplete(
+    root: &std::path::Path,
+    mode: &str,
+) -> (File, Process, std::net::TcpListener) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    std::fs::write(
+        root.join("autocomplete-gate"),
+        listener.local_addr().unwrap().port().to_string(),
+    )
+    .unwrap();
+    let (mut master, process) = start_autocomplete_fixture(root, mode, "gated");
+    output_until(&mut master, |text| {
+        text.contains("Dynamic completion ready")
+    });
+    (master, process, listener)
+}
+
+fn wait_for_autocomplete_callback(
+    listener: &std::net::TcpListener,
+    mode: &str,
+    master: &mut File,
+) -> std::net::TcpStream {
+    let socket = std::cell::Cell::new(None);
+    output_until_with_timeout(master, Duration::from_secs(5), |_| {
+        // Keep draining the PTY while the callback starts. In fullscreen
+        // mode the frame can span multiple reads before the next key is read.
+        match listener.accept() {
+            Ok((connection, _)) => {
+                socket.set(Some(connection));
+                true
+            }
+            Err(error)
+                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
+            {
+                false
+            }
+            Err(error) => panic!("waiting for autocomplete callback in {mode}: {error}"),
+        }
+    });
+    let mut socket = socket.into_inner().unwrap();
+    prepare_gate(&socket);
+    let mut started = [0];
+    socket.read_exact(&mut started).unwrap();
+    assert_eq!(started, *b"S");
+    socket
+}
+
+#[test]
+fn native_dynamic_autocomplete_accepts_input_around_apply_in_both_terminal_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut master, _process, gate) = start_gated_autocomplete(root.path(), mode);
+        master.write_all(b"tail\x01(#").unwrap();
+        output_until(&mut master, |text| {
+            completed_frame(text, |body| body.contains("Right result"))
+        });
+        master.write_all(b"\t").unwrap();
+        let mut apply = wait_for_autocomplete_callback(&gate, mode, &mut master);
+
+        // The fixture has entered ApplyCompletion and cannot reply until X
+        // has been written to the terminal.
+        master.write_all(b"X").unwrap();
+        apply.write_all(b"R").unwrap();
+        output_until(&mut master, |text| {
+            completion_terminal_text(text).contains("(<#rightX>tail")
+        });
+    }
+}
+
+#[test]
+fn native_dynamic_autocomplete_refreshes_suggestions_after_edit_in_both_terminal_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("gate-suggestions"), "").unwrap();
+        let (mut master, _process, gate) = start_gated_autocomplete(root.path(), mode);
+        master.write_all(b"#").unwrap();
+        // Keep the old callback's reply withheld while editing. Cancellation
+        // and late replies are checked separately without a real-time deadline.
+        let _stale = wait_for_autocomplete_callback(&gate, mode, &mut master);
+        master.write_all(b"f").unwrap();
+        output_until(&mut master, |text| {
+            assert!(!text.contains("Stale result"), "{mode}");
+            text.contains("Fresh result")
+        });
+    }
+}
+
+#[test]
+fn native_dynamic_autocomplete_falls_back_when_apply_times_out_in_both_terminal_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut master, _process, gate) = start_gated_autocomplete(root.path(), mode);
+        master.write_all(b"#").unwrap();
+        output_until(&mut master, |text| {
+            completed_frame(text, |body| body.contains("Right result"))
+        });
+        master.write_all(b"\t").unwrap();
+        let mut apply = wait_for_autocomplete_callback(&gate, mode, &mut master);
+
+        // Keep the gate closed. The host deadline must cancel the child and
+        // apply the selected item using the default edit.
+        assert_eq!(apply.read(&mut [0]).unwrap(), 0, "{mode}");
+        output_until(&mut master, |text| {
+            completion_terminal_text(text).contains("#right")
+        });
+    }
+}
+
+#[test]
+fn native_autocomplete_rewrites_repeated_delegation_through_the_builtin_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut master, _process) = start_ui_extension(
+            root.path(),
+            &["--tui-mode", mode],
+            r#"
+if event['type'] == 'session_start':
+    for key in ('lower','alias'):
+        assert ui('setAutocompleteCallback', key=key, extension='theme-extension') is True
+    notify('Rewrite fixture ready')
+"#,
+            r#"
+def autocomplete(request):
+    call = request['call']
+    method = call['method']
+    key = request['key']
+    if key == 'lower':
+        draft = call['draft']
+        if draft['text'].startswith('context'):
+            left, right = draft['text'].encode()[:draft['cursor']], draft['text'].encode()[draft['cursor']:]
+            assert left in (b'context\nno-match', b'context\n/hotk', b'context\n#replace')
+            assert right == b' RIGHT'
+            assert method != 'applyCompletion' or (
+                call['item']['value'] == '[done]' and call['prefix'] == '#replace'
+            )
+        return None
+    def forward(left, method, state, **fields):
+        return {'type':'delegate','state':state,'call':{
+            'method':method,'draft':{'text':left+' RIGHT','cursor':len(left.encode())},**fields,
+        }}
+    if method == 'getSuggestions' and call['draft']['text'] == '#m':
+        return forward('context\nno-match', method, ['get',1], force=False)
+    if method == 'applyCompletion' and call['draft']['text'] == '#m':
+        return forward('context\n#replace', method, ['apply'], prefix='#replace',
+            item={'value':'[done]','label':'Rewritten value'})
+    if method == 'afterDelegate':
+        assert call['call']['draft']['text'] == '#m'
+        if call['state'] == ['get',1]:
+            assert call['result'] is None
+            return forward('context\n/hotk', 'getSuggestions', ['get',2], force=False)
+        if call['state'] == ['get',2]:
+            assert call['delegatedCall']['draft']['text'] == 'context\n/hotk RIGHT'
+            assert call['result']['prefix'] == '/hotk'
+            assert call['result']['items'][0]['value'] == 'hotkeys'
+            assert call['result']['items'][0]['label'] == 'hotkeys'
+            call['result']['items'][0]['label'] = 'Rewritten built-in choice'
+            return call['result']
+        if call['state'] == ['apply']:
+            assert call['result']['text'] == '[done]'
+            assert call['result']['start'] == len('context\n')
+            assert call['result']['cursor'] == len('context\n[done]')
+            # Returning None forwards the nested edit and its rewritten draft.
+            return None
+    return None
+"#,
+        );
+        output_until(&mut master, |text| text.contains("Rewrite fixture ready"));
+        master.write_all(b"#m").unwrap();
+        output_until(&mut master, |text| {
+            text.contains("Rewritten built-in choice")
+        });
+        master.write_all(b"\tX").unwrap();
+        output_until(&mut master, |text| {
+            completion_terminal_text(text).contains("[done]X RIGHT")
+        });
+    }
+}
+
+#[test]
+fn rewritten_autocomplete_default_edit_matches_pi_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("path-fixture.txt"), "").unwrap();
+        let (mut master, _process) = start_ui_extension(
+            root.path(),
+            &["--tui-mode", mode],
+            r#"
+if event['type'] == 'session_start':
+    assert ui('setAutocompleteCallback', key='alias', extension='theme-extension') is True
+    assert ui('setAutocompleteProvider', key='legacy', provider={
+        'trigger':'@', 'items':[{'value':'@legacy','label':'Legacy attachment'}],
+    }) is None
+    notify('Range fixture ready')
+"#,
+            r#"
+def autocomplete(request):
+    call = request['call']
+    method = call['method']
+    if method == 'getSuggestions':
+        draft = call['draft']
+        before = draft['text'].encode()[:draft['cursor']].decode()
+        if before in ('@le','/hotk') or before.endswith('/path-fix'):
+            return {'type':'next'}
+        if before == '@leg':
+            return {'type':'suggestions','prefix':'@leg',
+                    'items':[{'value':'@legacy','label':'Dynamic attachment'}]}
+        if before.endswith(('#m','plain')):
+            return {'type':'delegate', 'call':{
+                'method':'getSuggestions','draft':{'text':'/hotk','cursor':5},'force':False,
+            }, 'state':before.endswith('plain')}
+    if method == 'afterNext' and call['call']['draft']['text'] == '/hotk':
+        assert call['result']['items'][0]['value'] == 'hotkeys'
+        return None
+    if method == 'afterDelegate':
+        result = call['result']
+        assert result['prefix'] == '/hotk'
+        result['items'][0]['label'] = 'Virtual slash choice'
+        if call['state']:
+            result['items'].append({'value':'/help','label':'Second choice'})
+        return result
+    if method == 'applyCompletion' and call['draft']['text'].endswith('/path-fix'):
+        from pathlib import Path
+        expected = call['draft']['text'] + 'ture.txt'
+        assert call['item']['value'] == expected
+        Path('native-path-item.txt').write_text(expected)
+        return None
+    if method == 'applyCompletion' and call['draft']['text'] == '/hotk':
+        from pathlib import Path
+        assert call['item']['value'] == 'hotkeys'
+        Path('native-command-item.txt').write_text(call['item']['value'])
+        return None
+    if method == 'applyCompletion' and call['prefix'] == '/hotk':
+        from pathlib import Path
+        draft = call['draft']
+        assert call['prefix'] == '/hotk'
+        remaining = draft['text'].encode()[draft['cursor']:]
+        assert remaining == b' RIGHT'
+        assert call['item']['value'] == 'hotkeys'
+        with Path('apply-contexts.txt').open('a', encoding='utf-8') as observed:
+            observed.write(draft['text'] + '\n')
+        # Exercise the terminal's default application, using the original range.
+        return None
+    return None
+"#,
+        );
+        output_until(&mut master, |text| text.contains("Range fixture ready"));
+        // Pi prints these results for the original draft and the forwarded /hotk prefix.
+        for (before, expected) in [
+            ("say #m", "shotkeysX RIGHT"),
+            ("猫 café #m", "猫 cahotkeysX RIGHT"),
+        ] {
+            master
+                .write_all(format!("\x05\x15 RIGHT\x01{before}").as_bytes())
+                .unwrap();
+            output_until(&mut master, |text| text.contains("Virtual slash choice"));
+            master.write_all(b"\tX").unwrap();
+            output_until(&mut master, |text| {
+                completion_terminal_text(text).contains(expected)
+            });
+        }
+
+        master.write_all(b"\x05\x15 RIGHT\x01say plain\t").unwrap();
+        output_until(&mut master, |text| text.contains("Virtual slash choice"));
+        master.write_all(b"\tX").unwrap();
+        output_until(&mut master, |text| {
+            completion_terminal_text(text).contains("say hotkeysX RIGHT")
+        });
+        master.write_all(b"\x05\x15 RIGHT\x01plain\t").unwrap();
+        output_until(&mut master, |text| text.contains("Virtual slash choice"));
+        master.write_all(b"\tX").unwrap();
+        output_until(&mut master, |text| {
+            let text = completion_terminal_text(text);
+            assert!(!text.contains("//hotkeys X RIGHT"));
+            text.contains("/hotkeys X RIGHT")
+        });
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("apply-contexts.txt")).unwrap(),
+            "say #m RIGHT\n猫 café #m RIGHT\nsay plain RIGHT\nplain RIGHT\n",
+        );
+
+        for (before, label, expected) in [
+            ("@le", "Legacy attachment", "@legacyX RIGHT"),
+            ("@leg", "Dynamic attachment", "@legacy X RIGHT"),
+        ] {
+            master
+                .write_all(format!("\x05\x15 RIGHT\x01{before}").as_bytes())
+                .unwrap();
+            output_until(&mut master, |text| text.contains(label));
+            master.write_all(b"\tX").unwrap();
+            output_until(&mut master, |text| {
+                completion_terminal_text(text).contains(expected)
+            });
+        }
+
+        master.write_all(b"\x05\x15/hotk").unwrap();
+        output_until(&mut master, |text| text.contains("/hotkeys"));
+        master.write_all(b"\tX").unwrap();
+        output_until(&mut master, |text| {
+            let text = completion_terminal_text(text);
+            assert!(!text.contains("//hotkeysX"));
+            text.contains("/hotkeysX")
+        });
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("native-command-item.txt")).unwrap(),
+            "hotkeys",
+        );
+        let path_prefix = root.path().join("path-fix").display().to_string();
+        let path = format!("{path_prefix}ture.txt");
+        master
+            .write_all(format!("\x15{path_prefix}\t").as_bytes())
+            .unwrap();
+        output_until(&mut master, |text| {
+            completion_terminal_text(text).contains(&path)
+        });
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("native-path-item.txt")).unwrap(),
+            path
+        );
+    }
+}
+
+fn paste_completion_payload(master: &mut File, mode: &str, token: &str) {
+    let mut input = b" RIGHT\x01\x1b[200~".to_vec();
+    input.extend([b'A'; 1010]);
+    input.extend(b"\x1b[201~");
+    input.extend(token.as_bytes());
+    let mut pending = input.as_slice();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !pending.is_empty() {
+        match master.write(pending) {
+            Ok(count) if count > 0 => pending = &pending[count..],
+            Err(error)
+                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted)
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            result => panic!("could not send bracketed paste in {mode}: {result:?}"),
+        }
+    }
+}
+
+#[test]
+fn autocomplete_and_dynamic_widget_preserve_collapsed_paste_during_resize_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut master, process) = start_ui_extension(
+            root.path(),
+            &["--tui-mode", mode],
+            r#"
+if event['type'] == 'session_start':
+    assert ui('setAutocompleteCallback', key='alias', extension='theme-extension') is True
+    assert ui('setWidgetRenderer', widgetKey='paste', enabled=True, widgetPlacement='belowEditor') is None
+    notify('Paste fixture ready')
+"#,
+            r#"
+def autocomplete(request):
+    call = request['call']
+    method = call['method']
+    if method == 'getSuggestions':
+        draft = call['draft']
+        before = draft['text'].encode()[:draft['cursor']].decode()
+        if before.endswith('#m'):
+            assert before == 'A'*1010 + '#m'
+            return {'type':'delegate', 'call':{
+                'method':'getSuggestions','draft':{'text':'/hotk','cursor':5},'force':False,
+            }}
+        if before.endswith(' #w'):
+            from pathlib import Path
+            Path('paste-draft.txt').write_text(draft['text'])
+            assert before == 'A'*1010 + 'hotkeysX #w'
+            return {'type':'suggestions','prefix':'#w',
+                    'items':[{'value':'#w','label':'Expanded paste verified'}]}
+    if method == 'afterDelegate':
+        result = call['result']
+        assert result['items'][0]['value'] == 'hotkeys'
+        result['items'][0]['label'] = 'Paste rewrite choice'
+        return result
+    return None
+"#,
+        );
+        output_until(&mut master, |text| {
+            text.contains("Paste fixture ready") && text.contains("Widget paste 110 dark")
+        });
+        paste_completion_payload(&mut master, mode, "#m");
+        output_until(&mut master, |text| text.contains("Paste rewrite choice"));
+        resize_widget_terminal(&master, &process, 32, 84);
+        output_until(&mut master, |text| text.contains("Widget paste 84 dark"));
+        master.write_all(b"\tX").unwrap();
+        output_until(&mut master, |text| {
+            completion_terminal_text(text).contains("[paste #1 1010 chars]hotkeysX RIGHT")
+        });
+        resize_widget_terminal(&master, &process, 32, 96);
+        output_until(&mut master, |text| text.contains("Widget paste 96 dark"));
+        master.write_all(b" #w").unwrap();
+        output_until(&mut master, |text| text.contains("Expanded paste verified"));
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("paste-draft.txt")).unwrap(),
+            format!("{}hotkeysX #w RIGHT", "A".repeat(1010)),
+            "{mode}",
+        );
+    }
+}
+
+#[test]
+fn autocomplete_delegated_apply_remaps_paste_while_dynamic_widget_resizes_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        for (token, added) in [("#m", ""), ("#s", "猫 ")] {
+            let root = tempfile::tempdir().unwrap();
+            let (mut master, process) = start_ui_extension(
+                root.path(),
+                &["--tui-mode", mode],
+                r#"
+if event['type'] == 'session_start':
+    for key in ('inner', 'alias'):
+        assert ui('setAutocompleteCallback', key=key, extension='theme-extension') is True
+    assert ui('setWidgetRenderer', widgetKey='delegated', enabled=True, widgetPlacement='belowEditor') is None
+    notify('Delegated paste ready')
+"#,
+                r#"
+def autocomplete(request):
+    from pathlib import Path
+    key = request['key']
+    call = request['call']
+    method = call['method']
+    if method == 'getSuggestions' and key == 'alias':
+        draft = call['draft']
+        before = draft['text'].encode()[:draft['cursor']].decode()
+        if before.endswith(('#m', '#s')):
+            assert before[:-2] == 'A'*1010
+            return {'type':'delegate','call':{
+                'method':'getSuggestions','draft':{'text':'/hotk','cursor':5},'force':False,
+            }}
+        if before.endswith(' #w'):
+            Path('delegated-draft.txt').write_text(draft['text'], encoding='utf-8')
+            return {'type':'suggestions','prefix':'#w',
+                    'items':[{'value':'#w','label':'Delegated source verified'}]}
+    if method == 'applyCompletion':
+        draft = call['draft']
+        if key == 'alias':
+            shifted = draft['text'].endswith('#s RIGHT')
+            added = '猫 ' if shifted else ''
+            left = added + 'A'*1010 + '#n'
+        elif draft['text'].startswith('猫 '):
+            left = '猫 ' + 'A'*1010 + '#o'
+        else:
+            return None
+        return {'type':'delegate','call':dict(call, draft={
+            'text':left+' RIGHT','cursor':len(left.encode()),
+        })}
+    if method == 'afterDelegate':
+        result = call['result']
+        if call['call']['method'] == 'getSuggestions':
+            result['items'][0]['label'] = 'Delegated paste choice'
+            return result
+        draft = call['delegatedCall']['draft']
+        start = draft['cursor'] - 2
+        assert result == {'type':'edit','start':start,'end':draft['cursor'],
+                          'text':'hotkeys','cursor':start+7}, result
+        Path(key + '-delegated.txt').write_text(str(result['start']))
+    return None
+"#,
+            );
+            output_until(&mut master, |text| {
+                text.contains("Delegated paste ready") && text.contains("Widget delegated 110 dark")
+            });
+            paste_completion_payload(&mut master, mode, token);
+            output_until(&mut master, |text| text.contains("Delegated paste choice"));
+            resize_widget_terminal(&master, &process, 32, 84);
+            output_until(&mut master, |text| {
+                text.contains("Widget delegated 84 dark")
+            });
+            master.write_all(b"\tX #w").unwrap();
+            output_until(&mut master, |text| {
+                text.contains("Delegated source verified")
+            });
+            assert_eq!(
+                std::fs::read_to_string(root.path().join("delegated-draft.txt")).unwrap(),
+                format!("{added}{}hotkeysX #w RIGHT", "A".repeat(1010)),
+                "{mode}, {token}",
+            );
+            let start = (added.len() + 1010).to_string();
+            assert_eq!(
+                std::fs::read_to_string(root.path().join("alias-delegated.txt")).unwrap(),
+                start
+            );
+            if !added.is_empty() {
+                assert_eq!(
+                    std::fs::read_to_string(root.path().join("inner-delegated.txt")).unwrap(),
+                    start
+                );
+            }
+            master.write_all(b"\x1b").unwrap();
+            output_until(&mut master, |text| {
+                completion_terminal_text(text).contains("[paste #1 1010 chars]hotkeysX #w RIGHT")
+            });
+        }
+    }
+}
+
+#[test]
+fn enter_applies_a_virtual_non_slash_prefix_without_submitting_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut master, mut process) = start_ui_extension(
+            root.path(),
+            &["--tui-mode", mode],
+            r#"
+if event['type'] == 'session_start':
+    assert ui('setAutocompleteCallback', key='alias', extension='theme-extension') is True
+    notify('Enter fixture ready')
+"#,
+            r#"
+def autocomplete(request):
+    call = request['call']
+    if call['method'] == 'getSuggestions' and call['draft']['text'] == '/hotk':
+        return {'type':'suggestions','prefix':'#alias',
+                'items':[{'value':'/quit','label':'Virtual quit choice'}]}
+    return None
+"#,
+        );
+        output_until(&mut master, |text| text.contains("Enter fixture ready"));
+        master.write_all(b"/hotk").unwrap();
+        output_until(&mut master, |text| text.contains("Virtual quit choice"));
+        master.write_all(b"\rX").unwrap();
+        output_until(&mut master, |text| {
+            completion_terminal_text(text).contains("/hot/quitX")
+        });
+        assert!(process.0.try_wait().unwrap().is_none(), "{mode}");
+    }
+}
+
 #[test]
 fn theme_requests_finish_during_selection_callbacks() {
     let root = tempfile::tempdir().unwrap();
@@ -2381,7 +4231,7 @@ elif event['type'] == 'model_select':
 }
 
 #[test]
-fn mounted_header_redraws_after_extension_theme_selection_in_both_modes() {
+fn mounted_header_and_footer_redraw_after_extension_theme_selection_in_both_modes() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
         let (mut master, _process) = start_theme_extension(
@@ -2391,17 +4241,172 @@ fn mounted_header_redraws_after_extension_theme_selection_in_both_modes() {
 if event['type'] == 'session_start':
     assert active() == 'dark'
     assert ui('setHeaderRenderer', enabled=True) is None
+    assert ui('setFooterRenderer', enabled=True) is None
 elif event['type'] == 'thinking_level_select' and event['level'] == 'low':
     assert ui('setTheme', theme='light') == {'success':True}
     assert active() == 'light'
 "#,
         );
-        output_until(&mut master, |text| text.contains("Mounted header 110 dark"));
+        output_until(&mut master, |text| {
+            text.contains("Mounted header 110 dark") && text.contains("Mounted footer 110 dark")
+        });
         master.write_all(b"/thinking low\r").unwrap();
         output_until(&mut master, |text| {
-            text.contains("Mounted header 110 light")
+            text.contains("Mounted header 110 light") && text.contains("Mounted footer 110 light")
         });
     }
+}
+
+#[test]
+fn quoted_attachment_directory_completion_continues_in_both_terminal_modes() {
+    for mode in ["regular", "fullscreen"] {
+        for wrapped in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::create_dir(root.path().join("reports")).unwrap();
+            std::fs::write(root.path().join("reports/annual note.txt"), "").unwrap();
+            let handler = if wrapped {
+                r#"
+if event['type'] == 'session_start':
+    assert ui('setAutocompleteCallback', key='paths', extension='theme-extension') is True
+    notify('Quoted completion ready')
+"#
+            } else {
+                r#"
+if event['type'] == 'session_start':
+    notify('Quoted completion ready')
+"#
+            };
+            let (mut master, _process) = start_ui_extension(
+                root.path(),
+                &["--tui-mode", mode],
+                handler,
+                r#"
+def autocomplete(request):
+    call = request['call']
+    if call['method'] == 'afterNext':
+        return call['result']
+    return {'type':'next'}
+"#,
+            );
+            output_until(&mut master, |text| text.contains("Quoted completion ready"));
+            master.write_all(b"@\"re\" END").unwrap();
+            for _ in 0..5 {
+                master.write_all(b"\x1b[D").unwrap();
+            }
+            master.write_all(b"p").unwrap();
+            output_until(&mut master, |text| text.contains("reports/"));
+            master.write_all(b"\tan").unwrap();
+            output_until(&mut master, |text| {
+                let text = completion_terminal_text(text);
+                text.contains(r#"@"reports/an" END"#) && text.contains("annual note.txt")
+            });
+            master.write_all(b"\tX").unwrap();
+            let expected = if wrapped {
+                r#"@"reports/annual note.txt" X END"#
+            } else {
+                r#"@"reports/annual note.txt"X END"#
+            };
+            output_until(&mut master, |text| {
+                completion_terminal_text(text).contains(expected)
+            });
+        }
+    }
+}
+
+#[test]
+fn native_dynamic_completion_and_widget_share_the_editor_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut master, process) = start_ui_extension(
+            root.path(),
+            &["--tui-mode", mode],
+            r#"
+if event['type'] == 'session_start':
+    assert ui('setAutocompleteCallback', key='joint', extension='theme-extension', triggers=[]) is True
+    assert ui('setWidgetRenderer', widgetKey='joint', enabled=True, widgetPlacement='belowEditor') is None
+"#,
+            r#"
+def autocomplete(request):
+    assert request['key'] == 'joint'
+    call = request['call']
+    draft = call['draft']
+    cursor = draft['cursor']
+    if call['method'] == 'getSuggestions' and draft['text'] == '#joint':
+        return {'type':'suggestions','prefix':'#joint','items':[
+            {'value':'first','label':'First dynamic choice'},
+            {'value':'second','label':'Second dynamic choice'},
+        ]}
+    if call['method'] == 'applyCompletion' and call['prefix'] == '#joint':
+        text = '[' + call['item']['value'] + ' via callback]'
+        return {'type':'edit','start':0,'end':cursor,'text':text,'cursor':len(text)}
+    return None
+"#,
+        );
+        output_until(&mut master, |text| text.contains("Widget joint 110 dark"));
+        master.write_all(b"#joint").unwrap();
+        output_until(&mut master, |text| text.contains("Second dynamic choice"));
+
+        // Rerender the widget while the completion picker owns editor navigation.
+        resize_widget_terminal(&master, &process, 32, 84);
+        output_until(&mut master, |text| text.contains("Widget joint 84 dark"));
+        master.write_all(b"\x1b[B\t").unwrap();
+        output_until(&mut master, |text| {
+            completion_terminal_text(text).contains("[second via callback]")
+        });
+    }
+}
+
+#[test]
+fn dynamic_widget_renders_through_native_host_at_current_width_and_theme() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut master, process) = start_theme_extension(
+            root.path(),
+            &["--tui-mode", mode],
+            r#"
+if event['type'] == 'session_start':
+    assert ui('setWidgetRenderer', widgetKey='progress', enabled=True, widgetPlacement='belowEditor') is None
+elif event['type'] == 'thinking_level_select' and event['level'] == 'low':
+    assert ui('setTheme', theme='light') == {'success':True}
+elif event['type'] == 'model_select':
+    assert ui('setWidget', widgetKey='progress', widgetLines=['Static replacement']) is None
+"#,
+        );
+        output_until(&mut master, |text| {
+            text.contains("Widget progress 110 dark")
+        });
+        resize_widget_terminal(&master, &process, 32, 76);
+        output_until(&mut master, |text| text.contains("Widget progress 76 dark"));
+        master.write_all(b"/thinking low\r").unwrap();
+        output_until(&mut master, |text| {
+            text.contains("Widget progress 76 light")
+        });
+        master.write_all(b"/model ollama/alternate\r").unwrap();
+        output_until(&mut master, |text| text.contains("Static replacement"));
+    }
+}
+
+#[test]
+fn static_widget_overflow_keeps_executable_callback_running() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut master, process) = start_theme_extension(
+        root.path(),
+        &["--tui-mode", "fullscreen"],
+        r#"
+if event['type'] == 'session_start':
+    for i in range(65):
+        assert ui('setWidget', widgetKey=f'widget-{i}', widgetLines=[f'Static row {i}']) is None
+    assert ui('setWidget', widgetKey='widget-0', widgetLines=None) is None
+    assert ui('setWidget', widgetKey='widget-65', widgetLines=['Added after removal']) is None
+    notify('Static widget callback continued')
+"#,
+    );
+    resize_widget_terminal(&master, &process, 80, 110);
+    output_until(&mut master, |text| {
+        text.contains("too many extension widgets")
+            && text.contains("Static widget callback continued")
+            && text.contains("Added after removal")
+    });
 }
 
 #[test]
@@ -2937,15 +4942,79 @@ print(json.dumps({'version':1, 'response':{'Ok':result}}))
 }
 
 #[test]
+fn follow_up_submits_the_selected_command_with_a_remapped_key() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::write(
+        home.join("keybindings.json"),
+        br#"{"app.message.followUp":"ctrl+q"}"#,
+    )
+    .unwrap();
+    let (mut master, _process) = spawn_capability_test_terminal(
+        Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(root.path())
+            .env("PI_RS_HOME", home)
+            .env("TERM", "xterm-256color")
+            .args([
+                "--offline",
+                "--no-trust",
+                "--no-mcp",
+                "--no-extensions",
+                "--no-session",
+            ]),
+    );
+    output_until(&mut master, |text| text.contains("Enter to send"));
+    master.write_all(b"/re").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("/reload") && text.contains("/resume")
+    });
+    master.write_all(b"\x11").unwrap(); // Ctrl+Q
+    output_until(&mut master, |text| text.contains("Reloaded settings"));
+}
+
+#[test]
+fn follow_up_confirms_a_file_completion_and_leaves_the_draft_editable() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("follow-up-a.txt"), "").unwrap();
+    std::fs::write(root.path().join("follow-up-b.txt"), "").unwrap();
+    let (mut master, _process) = spawn_capability_test_terminal(
+        Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(root.path())
+            .env("PI_RS_HOME", root.path().join("home"))
+            .env("TERM", "xterm-256color")
+            .args([
+                "--offline",
+                "--no-trust",
+                "--no-mcp",
+                "--no-extensions",
+                "--no-session",
+            ]),
+    );
+    output_until(&mut master, |text| text.contains("Enter to send"));
+    master.write_all(b"check @follow-up-").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("@follow-up-a.txt") && text.contains("@follow-up-b.txt")
+    });
+    master.write_all(b"\x1b\r!").unwrap(); // Alt+Enter, then keep typing
+    output_until(&mut master, |text| text.contains("check @follow-up-a.txt!"));
+}
+
+#[test]
 fn autocomplete_settings_cycle_starts_at_first_preset_for_custom_value() {
     for mode in ["regular", "fullscreen"] {
-        check_numeric_setting_cycle(
+        check_setting_cycle(
             mode,
             r#"{"autocompleteMaxVisible":4}"#,
+            None,
             "Autocomplete max items",
             "autocompleteMaxVisible",
             "4",
-            &[3, 5, 7],
+            &[
+                serde_json::json!(3),
+                serde_json::json!(5),
+                serde_json::json!(7),
+            ],
         );
     }
 }
@@ -2953,79 +5022,288 @@ fn autocomplete_settings_cycle_starts_at_first_preset_for_custom_value() {
 #[test]
 fn settings_treats_integer_equivalent_editor_padding_as_the_same_preset() {
     for mode in ["regular", "fullscreen"] {
-        check_numeric_setting_cycle(
+        check_setting_cycle(
             mode,
             r#"{"editorPaddingX":2.0}"#,
+            None,
             "Editor padding",
             "editorPaddingX",
             "2",
-            &[3, 0],
+            &[serde_json::json!(3), serde_json::json!(0)],
         );
     }
 }
 
-fn check_numeric_setting_cycle(
-    mode: &str,
-    settings: &str,
-    label: &str,
-    key: &str,
-    initial_value: &str,
-    expected: &[u64],
-) {
+#[test]
+fn settings_keeps_custom_fullscreen_wheel_speed_in_the_cycle() {
+    use serde_json::json;
+
+    for mode in ["regular", "fullscreen"] {
+        check_setting_cycle(
+            mode,
+            r#"{"fullscreenWheelScrollLines":7}"#,
+            None,
+            "Fullscreen wheel scrolling",
+            "fullscreenWheelScrollLines",
+            "7",
+            &[
+                json!(10),
+                json!("auto"),
+                json!(1),
+                json!(2),
+                json!(3),
+                json!(5),
+                json!(7),
+            ],
+        );
+    }
+}
+
+#[test]
+fn settings_applies_fullscreen_wheel_choice_over_a_trusted_project_value() {
+    use serde_json::json;
+
+    for mode in ["regular", "fullscreen"] {
+        check_setting_cycle(
+            mode,
+            r#"{"fullscreenWheelScrollLines":2}"#,
+            Some(r#"{"fullscreenWheelScrollLines":7}"#),
+            "Fullscreen wheel scrolling",
+            "fullscreenWheelScrollLines",
+            "7",
+            &[
+                json!(10),
+                json!("auto"),
+                json!(1),
+                json!(2),
+                json!(3),
+                json!(5),
+                json!(7),
+                json!(10),
+            ],
+        );
+    }
+}
+
+#[test]
+fn settings_reopen_shows_project_wheel_speed_without_resetting_live_scroll() {
+    let (_root, mut master, _process, _) = wheel_project_terminal("fullscreen");
+    choose_live_fullscreen_wheel_speed(&mut master);
+
+    master.write_all(b"/settings\r").unwrap();
+    output_until(&mut master, |text| text.contains("Auto-compact"));
+    master.write_all(b"Fullscreen wheel scrolling").unwrap();
+    output_until(&mut master, |text| {
+        settings_row_shows(text, "Fullscreen wheel scrolling", "7")
+    });
+    master.write_all(b"\x1b").unwrap();
+    assert_fullscreen_wheel_scroll(&mut master, 10, |frame| frame.contains("history-row-79"));
+}
+
+#[test]
+fn settings_live_wheel_speed_resets_when_forking_or_cloning() {
+    for command in ["fork", "clone"] {
+        let (root, mut master, _process, last) = wheel_project_terminal("fullscreen");
+        choose_live_fullscreen_wheel_speed(&mut master);
+        let input = if command == "fork" {
+            format!("/fork {last}\r")
+        } else {
+            "/clone\r".into()
+        };
+        master.write_all(input.as_bytes()).unwrap();
+        // The destination file can exist while a pre-fork frame is still
+        // buffered. Anchor scrolling to a frame drawn after the new input.
+        let marker = "wheel-transition-ready";
+        master.write_all(marker.as_bytes()).unwrap();
+        assert_fullscreen_wheel_scroll(&mut master, 7, |frame| {
+            frame.contains(marker)
+                && frame.contains("history-row-78")
+                && std::fs::read_dir(root.path().join("copies")).is_ok_and(|mut entries| {
+                    entries.any(|entry| {
+                        entry.is_ok_and(|entry| {
+                            entry
+                                .path()
+                                .extension()
+                                .is_some_and(|extension| extension == "jsonl")
+                        })
+                    })
+                })
+        });
+    }
+}
+
+#[test]
+fn settings_switching_into_fullscreen_reapplies_project_wheel_speed() {
+    let label = "Fullscreen wheel scrolling";
+    for initial in ["regular", "fullscreen"] {
+        let (_root, mut master, _process, _) = wheel_project_terminal(initial);
+        master.write_all(b"/settings\r").unwrap();
+        output_until(&mut master, |text| text.contains("Auto-compact"));
+        master.write_all(label.as_bytes()).unwrap();
+        output_until(&mut master, |text| settings_row_shows(text, label, "7"));
+        master.write_all(b"\r").unwrap();
+        output_until(&mut master, |text| settings_row_shows(text, label, "10"));
+
+        master.write_all(b"\x15TUI mode").unwrap();
+        output_until(&mut master, |text| {
+            settings_row_shows(text, "TUI mode", initial)
+        });
+        if initial == "fullscreen" {
+            master.write_all(b"\r").unwrap();
+            output_until(&mut master, |text| {
+                text.contains("\x1b[?1049l") && settings_row_shows(text, "TUI mode", "regular")
+            });
+            master.write_all(b"\x15Fullscreen wheel scrolling").unwrap();
+            output_until(&mut master, |text| settings_row_shows(text, label, "10"));
+            master.write_all(b"\x15TUI mode").unwrap();
+            output_until(&mut master, |text| {
+                settings_row_shows(text, "TUI mode", "regular")
+            });
+        }
+        master.write_all(b"\r").unwrap();
+        output_until(&mut master, |text| {
+            text.contains("\x1b[?1049h") && settings_row_shows(text, "TUI mode", "fullscreen")
+        });
+        master.write_all(b"\x15Fullscreen wheel scrolling").unwrap();
+        output_until(&mut master, |text| settings_row_shows(text, label, "10"));
+        master.write_all(b"\x1b").unwrap();
+        assert_fullscreen_wheel_scroll(&mut master, 7, |frame| frame.contains("history-row-79"));
+    }
+}
+
+fn wheel_project_terminal(mode: &str) -> (tempfile::TempDir, File, Process, u64) {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
-    std::fs::create_dir_all(&home).unwrap();
-    std::fs::write(home.join("settings.json"), settings).unwrap();
-    let mut master_fd = -1;
-    let mut slave_fd = -1;
-    let mut size = libc::winsize {
-        ws_row: 32,
-        ws_col: 110,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    assert_eq!(
-        unsafe {
-            libc::openpty(
-                &mut master_fd,
-                &mut slave_fd,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::addr_of_mut!(size),
-            )
-        },
-        0
-    );
-    let mut master = unsafe { File::from_raw_fd(master_fd) };
-    let slave = unsafe { File::from_raw_fd(slave_fd) };
-    let flags = unsafe { libc::fcntl(master.as_raw_fd(), libc::F_GETFL) };
-    assert_eq!(
-        unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
-        0
-    );
-    let _process = Process(
+    std::fs::create_dir(&home).unwrap();
+    std::fs::create_dir(root.path().join(".pi")).unwrap();
+    std::fs::write(
+        root.path().join(".pi/settings.json"),
+        r#"{"fullscreenWheelScrollLines":7}"#,
+    )
+    .unwrap();
+    let session_path = root.path().join("wheel-session.jsonl");
+    let last = seed_wheel_history(&session_path);
+    let (mut master, process) = spawn_capability_test_terminal(
         Command::new(env!("CARGO_BIN_EXE_pi"))
             .current_dir(root.path())
             .env("PI_RS_HOME", &home)
             .env("TERM", "xterm-256color")
             .args([
-                "--no-trust",
+                "--trust",
+                "--offline",
                 "--no-mcp",
-                "--no-skills",
                 "--no-extensions",
                 "--no-context-files",
-                "--offline",
                 "--model",
                 "fixture",
                 "--tui-mode",
                 mode,
+                "--session",
             ])
-            .stdin(Stdio::from(slave.try_clone().unwrap()))
-            .stdout(Stdio::from(slave.try_clone().unwrap()))
-            .stderr(Stdio::from(slave))
-            .spawn()
-            .unwrap(),
+            .arg(session_path)
+            .arg("--session-dir")
+            .arg(root.path().join("copies")),
     );
+    output_until(&mut master, |text| text.contains("Enter to send"));
+    (root, master, process, last)
+}
+
+fn seed_wheel_history(path: &std::path::Path) -> u64 {
+    let mut session = pi_rs::Session::open(path).unwrap();
+    for index in 0..80 {
+        session
+            .append_user_with_images(format!("history-row-{index:02}"), vec![], None)
+            .unwrap();
+    }
+    session.head()
+}
+
+fn choose_live_fullscreen_wheel_speed(master: &mut File) {
+    master.write_all(b"/settings\r").unwrap();
+    output_until(master, |text| text.contains("Auto-compact"));
+    master.write_all(b"Fullscreen wheel scrolling").unwrap();
+    output_until(master, |text| {
+        settings_row_shows(text, "Fullscreen wheel scrolling", "7")
+    });
+    master.write_all(b"\r").unwrap();
+    output_until(master, |text| {
+        settings_row_shows(text, "Fullscreen wheel scrolling", "10")
+    });
+    master.write_all(b"\x1b").unwrap();
+    wait_for_widget_frame(master, |frame| {
+        frame.contains("history-row-79") && !frame.contains("Fullscreen wheel scrolling")
+    });
+}
+
+fn assert_fullscreen_wheel_scroll(master: &mut File, lines: u16, ready: impl Fn(&str) -> bool) {
+    let history =
+        regex::Regex::new(r"\x1b\[(\d+);1H(?:\x1b\[[0-9;]*m| )*history-row-(\d+)").unwrap();
+    let anchor = std::cell::Cell::new(None);
+    wait_for_widget_frame(master, |frame| {
+        if !ready(frame) || frame.contains("Fullscreen wheel scrolling") {
+            return false;
+        }
+        anchor.set(history.captures(frame).map(|captures| {
+            (
+                captures[1].parse::<u16>().unwrap(),
+                captures[2].parse::<u16>().unwrap(),
+            )
+        }));
+        anchor.get().is_some()
+    });
+    let (row, record) = anchor.get().unwrap();
+    master.write_all(b"\x1b[<64;5;10M").unwrap();
+    wait_for_widget_frame(master, |frame| {
+        history.captures_iter(frame).any(|captures| {
+            captures[1].parse::<u16>().unwrap() == row + lines
+                && captures[2].parse::<u16>().unwrap() == record
+        })
+    });
+}
+
+fn check_setting_cycle(
+    mode: &str,
+    settings: &str,
+    project_settings: Option<&str>,
+    label: &str,
+    key: &str,
+    initial_value: &str,
+    expected: &[serde_json::Value],
+) {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("settings.json"), settings).unwrap();
+    let project_path = root.path().join(".pi/settings.json");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+    command
+        .current_dir(root.path())
+        .env("PI_RS_HOME", &home)
+        .env("TERM", "xterm-256color")
+        .args([
+            "--no-mcp",
+            "--no-skills",
+            "--no-extensions",
+            "--no-context-files",
+            "--offline",
+            "--model",
+            "fixture",
+            "--tui-mode",
+            mode,
+        ]);
+    if let Some(project) = project_settings {
+        std::fs::create_dir(root.path().join(".pi")).unwrap();
+        std::fs::write(&project_path, project).unwrap();
+        command.arg("--trust");
+        if mode == "fullscreen" {
+            let session_path = root.path().join("wheel-session.jsonl");
+            seed_wheel_history(&session_path);
+            command.arg("--session").arg(session_path);
+        }
+    } else {
+        command.arg("--no-trust");
+    }
+    let (mut master, _process) = spawn_capability_test_terminal(&mut command);
     output_until(&mut master, |text| text.contains("Enter to send"));
     for name in ["sample-a", "sample-b"] {
         std::fs::File::create(root.path().join(name)).unwrap();
@@ -3038,14 +5316,14 @@ fn check_numeric_setting_cycle(
     master.write_all(b"\r-draft").unwrap();
     output_until(&mut master, |text| text.contains("sample-a-draft"));
 
-    master.write_all(b"\x15/se\t").unwrap();
+    master.write_all(b"\x15/se").unwrap();
     output_until(&mut master, |text| {
         text.contains("Autocomplete") && text.contains("/settings")
     });
     master.write_all(b"\x1b[B\t suffix").unwrap();
     output_until(&mut master, |text| text.contains("/settings suffix"));
 
-    master.write_all(b"\x15/se\t").unwrap();
+    master.write_all(b"\x15/se").unwrap();
     output_until(&mut master, |text| {
         text.contains("Autocomplete") && text.contains("/settings")
     });
@@ -3057,12 +5335,34 @@ fn check_numeric_setting_cycle(
     });
     for expected in expected {
         master.write_all(b"\r").unwrap();
+        let display = expected
+            .as_str()
+            .map_or_else(|| expected.to_string(), str::to_owned);
         output_until(&mut master, |text| {
-            settings_row_shows(text, label, &expected.to_string())
+            settings_row_shows(text, label, &display)
         });
         let saved: serde_json::Value =
             serde_json::from_slice(&std::fs::read(home.join("settings.json")).unwrap()).unwrap();
         assert_eq!(saved[key], *expected);
+    }
+    if let Some(project) = project_settings {
+        assert_eq!(std::fs::read_to_string(project_path).unwrap(), project);
+        master.write_all(b"\x1b").unwrap();
+        if mode == "fullscreen" {
+            assert_fullscreen_wheel_scroll(&mut master, 10, |frame| {
+                frame.contains("history-row-79")
+            });
+        } else {
+            wait_for_widget_frame(&mut master, |frame| {
+                frame.contains("tokens") && !frame.contains("Settings")
+            });
+        }
+        master.write_all(b"/reload\r").unwrap();
+        output_until(&mut master, |text| text.contains("Reloaded settings"));
+        master.write_all(b"/settings\r").unwrap();
+        output_until(&mut master, |text| text.contains("Auto-compact"));
+        master.write_all(label.as_bytes()).unwrap();
+        output_until(&mut master, |text| settings_row_shows(text, label, "7"));
     }
 }
 
@@ -3365,7 +5665,9 @@ enum SuspendTrigger {
 }
 
 fn exercise_terminal_suspend(mode: &str, trigger: SuspendTrigger) {
+    const TOKEN: &str = "test-suspend-resume-token";
     let root = tempfile::tempdir().unwrap();
+    let report_resume = osc_test_mount_supported(&root.path().canonicalize().unwrap());
     let home = root.path().join("home");
     let mut master_fd = -1;
     let mut slave_fd = -1;
@@ -3404,6 +5706,11 @@ fn exercise_terminal_suspend(mode: &str, trigger: SuspendTrigger) {
     let original = unsafe { original.assume_init() };
     let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
     command.process_group(0);
+    if report_resume {
+        command.env("OSC7577_TOKEN", TOKEN);
+    } else {
+        command.env_remove("OSC7577_TOKEN");
+    }
     // The test owns this child job, so suspension cannot stop the test runner.
     unsafe {
         command.pre_exec(|| {
@@ -3430,7 +5737,11 @@ fn exercise_terminal_suspend(mode: &str, trigger: SuspendTrigger) {
             .spawn()
             .unwrap(),
     );
-    output_until(&mut master, |text| text.contains("Enter to send"));
+    output_until(&mut master, |text| {
+        text.contains("Enter to send")
+            && (!report_resume
+                || resume_report_bodies(text, TOKEN).any(|body| body.contains(":argv=")))
+    });
     for round in 0..16 {
         size.ws_col = 90 + round;
         assert_eq!(
@@ -3533,16 +5844,29 @@ exit 1
         unsafe { libc::kill(-(process.0.id() as libc::pid_t), libc::SIGCONT) },
         0
     );
-    let expected_after_resume = if trigger == SuspendTrigger::Reload {
+    if trigger == SuspendTrigger::Reload && report_resume {
+        output_until(&mut master, |text| {
+            assert!(!text.contains("\x1b]11;?"));
+            resume_report_bodies(text, TOKEN).any(|body| body.contains(":argv="))
+                && text.contains("\x1b[>4;2m")
+        });
         std::fs::File::create(home.join("probe-release")).unwrap();
-        "Reloaded settings"
+        output_until(&mut master, |text| text.contains("Reloaded settings"));
     } else {
-        "resume-draft"
-    };
-    output_until(&mut master, |text| {
-        assert!(!text.contains("\x1b]11;?"));
-        text.contains(expected_after_resume) && text.contains("\x1b[>4;2m")
-    });
+        let marker = if trigger == SuspendTrigger::Reload {
+            std::fs::File::create(home.join("probe-release")).unwrap();
+            "Reloaded settings"
+        } else {
+            "resume-draft"
+        };
+        output_until(&mut master, |text| {
+            assert!(!text.contains("\x1b]11;?"));
+            text.contains(marker)
+                && text.contains("\x1b[>4;2m")
+                && (!report_resume
+                    || resume_report_bodies(text, TOKEN).any(|body| body.contains(":argv=")))
+        });
+    }
     // An old or foreign DA1 and late OSC must not launch another query after
     // the shell owned the terminal, and ordinary input must still be usable.
     master
@@ -4922,6 +7246,20 @@ fn exit_during_shell_restores_terminal_and_drains_late_key_release() {
         0
     );
     let original = unsafe { original.assume_init() };
+    // Open the slave separately so nonblocking reads in the test cannot
+    // change the file status flags of the child's inherited stdio.
+    use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
+    let mut slave_name = [0; libc::PATH_MAX as usize];
+    assert_eq!(
+        unsafe { libc::ttyname_r(slave.as_raw_fd(), slave_name.as_mut_ptr(), slave_name.len()) },
+        0
+    );
+    let slave_name = unsafe { std::ffi::CStr::from_ptr(slave_name.as_ptr()) };
+    let mut input_probe = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
+        .open(std::ffi::OsStr::from_bytes(slave_name.to_bytes()))
+        .unwrap();
     #[cfg(debug_assertions)]
     let barrier_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     #[cfg(debug_assertions)]
@@ -5000,19 +7338,13 @@ fn exit_during_shell_restores_terminal_and_drains_late_key_release() {
         );
         std::thread::sleep(Duration::from_millis(5));
     }
-    let flags = unsafe { libc::fcntl(slave.as_raw_fd(), libc::F_GETFL) };
-    assert_eq!(
-        unsafe { libc::fcntl(slave.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
-        0
-    );
     // Canonical input is released only after a newline, so complete the line
     // to reveal any escape bytes that the shutdown left for the parent shell.
     master.write_all(b"\n").unwrap();
     let mut remaining = [0; 64];
-    let mut slave = slave;
     let deadline = Instant::now() + Duration::from_secs(1);
     loop {
-        match slave.read(&mut remaining) {
+        match input_probe.read(&mut remaining) {
             Ok(count) if count > 0 => {
                 assert_eq!(
                     &remaining[..count],
@@ -5031,14 +7363,28 @@ fn exit_during_shell_restores_terminal_and_drains_late_key_release() {
         std::thread::sleep(Duration::from_millis(5));
     }
     let deadline = Instant::now() + Duration::from_secs(15);
+    let mut shutdown_output = Vec::new();
     loop {
-        if let Some(status) = process.0.try_wait().unwrap() {
-            assert!(status.success(), "interactive process failed: {status}");
+        let status = process.0.try_wait().unwrap();
+        // Both child output streams share the PTY. Drain after try_wait as
+        // well, so the final panic message is captured even on a quick exit.
+        // The nonblocking read retains any bytes read before WouldBlock.
+        let _ = (&mut master)
+            .take(64 * 1024)
+            .read_to_end(&mut shutdown_output);
+        if let Some(status) = status {
+            assert!(
+                status.success(),
+                "interactive process failed: {status}\nchild PTY shutdown output:\n{}",
+                String::from_utf8_lossy(&shutdown_output).escape_debug()
+            );
             break;
         }
-        assert!(Instant::now() < deadline, "worker shutdown did not finish");
-        let mut output = [0; 8192];
-        let _ = master.read(&mut output);
+        assert!(
+            Instant::now() < deadline,
+            "worker shutdown did not finish\nchild PTY shutdown output:\n{}",
+            String::from_utf8_lossy(&shutdown_output).escape_debug()
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
 }

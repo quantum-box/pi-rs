@@ -70,6 +70,87 @@ pub trait HeaderRenderer: Send + Sync {
     }
 }
 
+/// Read-only layout information for a mounted widget.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WidgetRenderContext {
+    pub width: u16,
+    pub theme: UiRenderTheme,
+}
+
+/// A mounted widget. Returning `None` or empty rows hides it.
+/// The host cancels pending renders and releases this instance when it is unmounted.
+#[async_trait::async_trait]
+pub trait WidgetRenderer: Send + Sync {
+    async fn render(
+        &self,
+        context: &WidgetRenderContext,
+    ) -> ExtensionResult<Option<RenderedExtensionRows>>;
+
+    /// Render until completion or cancellation. Implementations that start
+    /// background work must finish its cleanup before returning.
+    async fn render_with_cancellation(
+        &self,
+        context: &WidgetRenderContext,
+        cancellation: &CancellationToken,
+    ) -> ExtensionResult<Option<RenderedExtensionRows>> {
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => Ok(None),
+            rows = self.render(context) => rows,
+        }
+    }
+}
+
+/// Constructs a widget after the previous renderer for its key has been released.
+pub type WidgetRendererFactory<'a> =
+    dyn Fn() -> Option<std::sync::Arc<dyn WidgetRenderer>> + Sync + 'a;
+
+/// Presentation data drawn from the current workspace and model snapshot.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FooterRenderData {
+    /// The local branch, "detached" for detached HEAD, or None outside a repository.
+    pub git_branch: Option<String>,
+    pub extension_statuses: std::collections::BTreeMap<String, String>,
+    /// Number of distinct providers with available models in the current scope.
+    pub available_provider_count: usize,
+}
+
+/// Read-only layout and presentation information for a mounted footer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FooterRenderContext {
+    pub width: u16,
+    pub theme: UiRenderTheme,
+    #[serde(flatten)]
+    pub data: FooterRenderData,
+}
+
+/// A mounted footer. Returning `None` restores the default rows. Empty rows hide it.
+/// The host rerenders it when the footer data changes and releases it on unmount.
+#[async_trait::async_trait]
+pub trait FooterRenderer: Send + Sync {
+    async fn render(
+        &self,
+        context: &FooterRenderContext,
+    ) -> ExtensionResult<Option<RenderedExtensionRows>>;
+
+    /// Render until completion or cancellation. Implementations that start
+    /// background work must finish its cleanup before returning.
+    async fn render_with_cancellation(
+        &self,
+        context: &FooterRenderContext,
+        cancellation: &CancellationToken,
+    ) -> ExtensionResult<Option<RenderedExtensionRows>> {
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => Ok(None),
+            rows = self.render(context) => rows,
+        }
+    }
+}
+
 /// Layout options for an extension's custom transcript message.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -100,6 +181,11 @@ pub type RenderedExtensionRows = RenderedCustomMessage;
 impl RenderedCustomMessage {
     /// Whether these rows fit the terminal header's limits.
     pub fn within_header_limits(&self) -> bool {
+        self.within_chrome_limits()
+    }
+
+    /// Whether these rows fit the terminal header and footer limits.
+    pub fn within_chrome_limits(&self) -> bool {
         self.lines.len() <= 16 && self.within_limits()
     }
 
@@ -402,6 +488,51 @@ pub enum UiEditorAction {
     Undo,
 }
 
+/// A native editor completion. The label defaults to the inserted value.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiAutocompleteItem {
+    pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+impl UiAutocompleteItem {
+    pub(crate) fn valid(&self) -> bool {
+        fn single_line(text: &str, limit: usize) -> bool {
+            !text.is_empty() && text.len() <= limit && !text.chars().any(char::is_control)
+        }
+        single_line(&self.value, 4096)
+            && self
+                .label
+                .as_ref()
+                .is_none_or(|text| single_line(text, 512))
+            && self
+                .description
+                .as_ref()
+                .is_none_or(|text| single_line(text, 2048))
+    }
+}
+
+/// A replaceable catalog for a single trigger character in the main editor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiAutocompleteProvider {
+    pub trigger: char,
+    pub items: Vec<UiAutocompleteItem>,
+}
+
+impl UiAutocompleteProvider {
+    fn valid(&self) -> bool {
+        !self.trigger.is_control()
+            && !self.trigger.is_whitespace()
+            && self.items.len() <= 256
+            && self.items.iter().all(UiAutocompleteItem::valid)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(
     tag = "method",
@@ -464,6 +595,19 @@ pub enum UiRequest {
         #[serde(default, rename = "widgetPlacement")]
         placement: WidgetPlacement,
     },
+    /// Mount a renderer for this key, or clear the widget when disabled.
+    SetWidgetRenderer {
+        #[serde(rename = "widgetKey", alias = "key")]
+        key: String,
+        enabled: bool,
+        #[serde(default, rename = "widgetPlacement")]
+        placement: WidgetPlacement,
+    },
+    /// Request a fresh render of the calling extension's mounted widget.
+    InvalidateWidgetRenderer {
+        #[serde(rename = "widgetKey", alias = "key")]
+        key: String,
+    },
     /// Replace the session header with styled rows. Clear it with `None`.
     SetHeader {
         #[serde(default)]
@@ -481,6 +625,13 @@ pub enum UiRequest {
         #[serde(default)]
         lines: Option<Vec<Vec<UiComponentSpan>>>,
     },
+    /// Mount a new instance of the calling extension's footer renderer.
+    /// Disable it to restore the built-in footer.
+    SetFooterRenderer {
+        enabled: bool,
+    },
+    /// Request another render after the mounted footer's own data changes.
+    InvalidateFooterRenderer,
     /// Override the working message. Clear it with `None`.
     SetWorkingMessage {
         #[serde(default)]
@@ -531,6 +682,20 @@ pub enum UiRequest {
     SetTheme {
         theme: UiThemeSelection,
     },
+    /// Append or update a native completion catalog. Clear it with `None`.
+    SetAutocompleteProvider {
+        key: String,
+        #[serde(default)]
+        provider: Option<UiAutocompleteProvider>,
+    },
+    /// Mount a dynamic provider or release the provider with this key.
+    SetAutocompleteCallback {
+        key: String,
+        #[serde(default)]
+        extension: Option<String>,
+        #[serde(default)]
+        triggers: Vec<char>,
+    },
     /// Read the terminal's current tool output expansion state.
     GetToolsExpanded,
     /// Change tool output expansion for the current terminal session.
@@ -571,7 +736,10 @@ impl UiRequest {
         {
             return Err("extension UI selection needs 1–128 options".into());
         }
-        if let Self::SetStatus { key, .. } | Self::SetWidget { key, .. } = self
+        if let Self::SetStatus { key, .. }
+        | Self::SetWidget { key, .. }
+        | Self::SetWidgetRenderer { key, .. }
+        | Self::InvalidateWidgetRenderer { key } = self
             && (key.is_empty() || key.len() > 256)
         {
             return Err("extension UI key must contain 1–256 bytes".into());
@@ -631,6 +799,28 @@ impl UiRequest {
                 "extension editor component exceeds its rendering or keybinding limits".into(),
             );
         }
+        if let Self::SetAutocompleteCallback {
+            key,
+            extension,
+            triggers,
+        } = self
+            && !(crate::AutocompleteCallback {
+                key: key.clone(),
+                extension: extension.as_deref().unwrap_or("-").into(),
+                triggers: triggers.clone(),
+            })
+            .valid()
+        {
+            return Err("invalid native autocomplete callback".into());
+        }
+        if let Self::SetAutocompleteProvider { key, provider } = self
+            && (key.trim().is_empty()
+                || key.len() > 128
+                || key.chars().any(char::is_control)
+                || provider.as_ref().is_some_and(|provider| !provider.valid()))
+        {
+            return Err("invalid native autocomplete provider".into());
+        }
         if let Self::Custom { lines, actions, .. } = self {
             if !component_lines_within_limits(lines) {
                 return Err("extension component exceeds its rendering limits".into());
@@ -656,7 +846,13 @@ impl UiRequest {
         match (self, response) {
             (_, UiResponse::Cancelled) => true,
             (Self::Select { options, .. }, UiResponse::Text(value)) => options.contains(value),
-            (Self::Confirm { .. } | Self::GetToolsExpanded, UiResponse::Confirmed(_)) => true,
+            (
+                Self::Confirm { .. }
+                | Self::GetToolsExpanded
+                | Self::SetAutocompleteProvider { .. }
+                | Self::SetAutocompleteCallback { .. },
+                UiResponse::Confirmed(_),
+            ) => true,
             (Self::GetAllThemes, UiResponse::Themes(themes)) => {
                 serde_json::to_vec(themes).is_ok_and(|value| value.len() <= 1024 * 1024)
             }
@@ -703,6 +899,8 @@ impl UiRequest {
                 | Self::GetActiveTheme
                 | Self::SetTheme { .. }
                 | Self::GetToolsExpanded
+                | Self::SetAutocompleteProvider { .. }
+                | Self::SetAutocompleteCallback { .. }
         )
     }
 }
@@ -721,6 +919,28 @@ pub enum UiResponse {
 
 #[async_trait::async_trait]
 pub trait ExtensionUi: Send + Sync {
+    /// Mount or clear the widget on behalf of a scoped extension callback.
+    async fn set_widget_renderer(
+        &self,
+        _owner: &str,
+        _key: &str,
+        _placement: WidgetPlacement,
+        _factory: Option<&WidgetRendererFactory<'_>>,
+        _cancellation: &CancellationToken,
+    ) -> ExtensionResult<()> {
+        Err("dynamic widgets are unavailable in this UI".into())
+    }
+
+    /// Invalidate this widget if it belongs to the calling extension.
+    fn invalidate_widget_renderer(
+        &self,
+        _owner: &str,
+        _key: &str,
+        _cancellation: &CancellationToken,
+    ) -> ExtensionResult<()> {
+        Err("dynamic widgets are unavailable in this UI".into())
+    }
+
     /// Mount (or clear) a renderer on behalf of an scoped extension callback.
     fn set_header_renderer(
         &self,
@@ -738,6 +958,25 @@ pub trait ExtensionUi: Send + Sync {
         _cancellation: &CancellationToken,
     ) -> ExtensionResult<()> {
         Err("dynamic headers are unavailable in this UI".into())
+    }
+
+    /// Mount or clear a footer on behalf of a scoped extension callback.
+    fn set_footer_renderer(
+        &self,
+        _owner: &str,
+        _renderer: Option<std::sync::Arc<dyn FooterRenderer>>,
+        _cancellation: &CancellationToken,
+    ) -> ExtensionResult<()> {
+        Err("dynamic footers are unavailable in this UI".into())
+    }
+
+    /// Invalidate a footer if it belongs to this callback's extension.
+    fn invalidate_footer_renderer(
+        &self,
+        _owner: &str,
+        _cancellation: &CancellationToken,
+    ) -> ExtensionResult<()> {
+        Err("dynamic footers are unavailable in this UI".into())
     }
 
     async fn request(
@@ -769,6 +1008,37 @@ pub fn ui_requester_cancellation() -> Option<CancellationToken> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_autocomplete_validates_catalogs_from_the_wire() {
+        let wire = serde_json::json!({
+            "method": "setAutocompleteProvider",
+            "key": "example:issues",
+            "provider": {
+                "trigger": "#",
+                "items": [{"value": "#123", "label": "Issue 123"}],
+            },
+        });
+        let request: UiRequest = serde_json::from_value(wire.clone()).unwrap();
+        request.validate().unwrap();
+        assert!(request.needs_response());
+        assert!(request.accepts_response(&UiResponse::Confirmed(false)));
+
+        let mut invalid = wire;
+        invalid["provider"]["items"][0]["value"] = serde_json::json!("#1\n#2");
+        let request: UiRequest = serde_json::from_value(invalid).unwrap();
+        assert!(request.validate().is_err());
+
+        let release: UiRequest = serde_json::from_value(serde_json::json!({
+            "method": "setAutocompleteProvider",
+            "key": "example:issues",
+        }))
+        .unwrap();
+        assert!(matches!(
+            release,
+            UiRequest::SetAutocompleteProvider { provider: None, .. }
+        ));
+    }
 
     #[test]
     fn editor_component_uses_bounded_native_descriptors() {

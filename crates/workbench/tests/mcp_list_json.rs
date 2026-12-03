@@ -542,6 +542,9 @@ fn mcp_add_forwards_stdio_arguments_with_or_without_a_separator() {
                 "--description",
                 "child option",
                 "-l",
+                "--agent-dir",
+                "child-profile",
+                "--agent-dir=child-attached",
                 "--",
                 "--url",
             ])
@@ -567,11 +570,127 @@ fn mcp_add_forwards_stdio_arguments_with_or_without_a_separator() {
                 "--description",
                 "child option",
                 "-l",
+                "--agent-dir",
+                "child-profile",
+                "--agent-dir=child-attached",
                 "--",
                 "--url"
             ])
         );
         assert_eq!(servers[name]["env"], json!({"SAMPLE":"value"}));
         assert!(servers[name].get("description").is_none());
+    }
+}
+
+#[test]
+fn mcp_add_selects_profile_only_before_the_stdio_command() {
+    let root = tempfile::tempdir().unwrap();
+    let default = root.path().join("default");
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(root.path())
+            .env("PI_RS_HOME", &default)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    for (profile, args, child_args) in [
+        (
+            "before-mcp",
+            vec![
+                "--agent-dir",
+                "before-mcp",
+                "mcp",
+                "add",
+                "server",
+                "node",
+                "server.js",
+                "--agent-dir",
+                "data",
+            ],
+            json!(["server.js", "--agent-dir", "data"]),
+        ),
+        (
+            "between-mcp-and-add",
+            vec![
+                "mcp",
+                "--agent-dir",
+                "between-mcp-and-add",
+                "add",
+                "server",
+                "--description",
+                "two words",
+                "node",
+                "--agent-dir=data",
+            ],
+            json!(["--agent-dir=data"]),
+        ),
+        (
+            "before-command",
+            vec![
+                "mcp",
+                "add",
+                "server",
+                "--env=SAMPLE=value",
+                "--agent-dir",
+                "before-command",
+                "--",
+                "node",
+                "--agent-dir",
+                "data",
+                "--agent-dir=data",
+            ],
+            json!(["--agent-dir", "data", "--agent-dir=data"]),
+        ),
+        (
+            "after-add",
+            vec![
+                "--agent-dir",
+                "overridden",
+                "mcp",
+                "add",
+                "--agent-dir",
+                "after-add",
+                "server",
+                "node",
+                "--agent-dir",
+            ],
+            json!(["--agent-dir"]),
+        ),
+    ] {
+        let output = run(&args);
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let config: Value = serde_json::from_slice(
+            &std::fs::read(root.path().join(profile).join("mcp.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            config["mcpServers"]["server"]["command"], "node",
+            "{args:?}"
+        );
+        assert_eq!(
+            config["mcpServers"]["server"]["args"], child_args,
+            "{args:?}"
+        );
+    }
+
+    for args in [
+        ["--agent-dir=rejected", "mcp", "add", "server", "node"],
+        ["mcp", "add", "server", "--agent-dir=rejected", "node"],
+    ] {
+        let output = run(&args);
+        assert!(!output.status.success(), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("--agent-dir requires a separate directory argument")
+        );
+    }
+    for profile in ["default", "data", "overridden", "rejected"] {
+        assert!(!root.path().join(profile).join("mcp.json").exists());
     }
 }

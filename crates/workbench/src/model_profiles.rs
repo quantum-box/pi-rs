@@ -16,6 +16,7 @@ use super::{Provider, builtin_chat, config, model_auth::Credential, providers::A
 #[derive(Clone, Default)]
 pub(super) struct Profiles {
     entries: BTreeMap<String, Profile>,
+    warning: Option<String>,
     revision: String,
     cloudflare_saved_account: Option<String>,
     cloudflare_gateway_route: Option<super::cloudflare_gateway::Route>,
@@ -33,6 +34,7 @@ struct Profile {
     base_url: Option<String>,
     configured_cloudflare_base: Option<String>,
     provider_endpoints: BTreeSet<String>,
+    model_credential_endpoints: Option<BTreeSet<String>>,
     api_key: Option<String>,
     headers: BTreeMap<String, String>,
     auth_header: bool,
@@ -42,7 +44,20 @@ struct Profile {
     overrides: BTreeMap<String, ModelMetadata>,
 }
 
-#[derive(Clone, Default)]
+impl Profile {
+    fn configured_credential_matches(&self, endpoint: &str) -> bool {
+        self.model_credential_endpoints
+            .as_ref()
+            .unwrap_or(&self.provider_endpoints)
+            .contains(endpoint)
+    }
+
+    fn scopes_provider_headers(&self) -> bool {
+        self.provider.id() == "baseten" || self.model_credential_endpoints.is_some()
+    }
+}
+
+#[derive(Clone, Default, PartialEq)]
 pub(super) struct RequestHeaders {
     values: BTreeMap<String, String>,
     auth_header: bool,
@@ -815,10 +830,42 @@ pub(super) fn cloudflare_workers_chat_account(endpoint: &str) -> Option<&str> {
 impl Profiles {
     pub fn load(keys: &super::model_auth::Keys) -> Result<Self> {
         let path = config::agent_dir().join("models.json");
-        let data = config::read_object(&path)?;
+        Self::load_data(keys, &config::read_object(&path)?)
+    }
+
+    pub fn load_for_cli(keys: &super::model_auth::Keys) -> Result<Self> {
+        let path = config::agent_dir().join("models.json");
+        let reason = match config::read_object(&path) {
+            Ok(data) => match Self::load_data(keys, &data) {
+                Ok(profiles) => return Ok(profiles),
+                // Only discard errors attributable to the file. Environment and
+                // credential-derived route configuration still fails closed.
+                Err(Error::Config(_))
+                    if Self::parse_routes(&data, None, None, |_| None).is_err() =>
+                {
+                    "invalid model configuration".into()
+                }
+                Err(error) => return Err(error),
+            },
+            Err(Error::Config(_)) => "expected a JSON object".into(),
+            Err(Error::Io(error)) => format!("could not read the file ({})", error.kind()),
+            Err(error) => return Err(error),
+        };
+        let mut profiles = Self::load_data(keys, &serde_json::json!({}))?;
+        // Fallback disables auxiliary model probes. A worker must agree on
+        // that policy even when it loaded the same built-in profiles.
+        profiles.revision.push_str(":fallback");
+        profiles.warning = Some(format!(
+            "Warning: models.json error: {}: {reason}. Ignoring the file.",
+            path.display()
+        ));
+        Ok(profiles)
+    }
+
+    fn load_data(keys: &super::model_auth::Keys, data: &Value) -> Result<Self> {
         let account = std::env::var("CLOUDFLARE_ACCOUNT_ID").ok();
         let mut profiles = Self::parse_with_provider_environment(
-            &data,
+            data,
             keys.cloudflare_chat_account().or(account.as_deref()),
             keys.cloudflare_gateway_route(),
             |name| std::env::var(name).ok(),
@@ -918,7 +965,7 @@ impl Profiles {
         cloudflare_gateway_route: Option<super::cloudflare_gateway::Route>,
         env: impl Fn(&str) -> Option<String>,
     ) -> Result<Self> {
-        use super::operation_models::{Catalogue, decision_operation_defaults};
+        use super::operation_models::{Catalogue, configured_model_binding, pi_operation_defaults};
 
         let empty = serde_json::Map::new();
         let providers = match data.get("providers") {
@@ -932,7 +979,7 @@ impl Profiles {
         let mut providers = configured_providers.clone();
         for (name, entry) in configured_providers
             .iter()
-            .filter(|(_, entry)| decision_operation_defaults(entry))
+            .filter(|(_, entry)| pi_operation_defaults(entry))
         {
             // Retain explicitly routed chat definitions without inheriting the
             // operation default, its credentials, or its base URL.
@@ -994,6 +1041,13 @@ impl Profiles {
         let mut entries = BTreeMap::new();
         for (name, entry) in &providers {
             let builtin = Provider::named(name);
+            let id = name.to_ascii_lowercase();
+            // Derive the credential scope from the original user models, before
+            // filtering by API or adding the built-in chat and operation routes.
+            let model_binding = (id == "baseten" || builtin.is_none())
+                .then(|| configured_providers.get(name))
+                .flatten()
+                .and_then(|configured| configured_model_binding(&id, configured));
             let provider = if let Some(provider) = &builtin {
                 if provider.id() == "openai" && entry["api"] == "openai-completions" {
                     Provider::Custom {
@@ -1015,9 +1069,10 @@ impl Profiles {
                     return Err(Error::Config("invalid custom model provider name".into()));
                 }
                 if entry["baseUrl"].as_str().is_none()
+                    && model_binding.is_none()
                     && !configured_providers
                         .get(name)
-                        .is_some_and(decision_operation_defaults)
+                        .is_some_and(pi_operation_defaults)
                 {
                     return Err(Error::Config(format!(
                         "custom model provider {name} requires baseUrl"
@@ -1053,6 +1108,7 @@ impl Profiles {
                 |base| endpoint_from_base(&provider, provider.adapter(), base),
             )?;
             let mut provider_endpoints = BTreeSet::from([endpoint.clone()]);
+            let mut chat_adapters = vec![provider.adapter()];
             profile
                 .models
                 .retain(|model| model.kind.as_deref().is_none_or(|kind| kind == "chat"));
@@ -1081,6 +1137,17 @@ impl Profiles {
                         ))
                     })?,
                 };
+                if builtin.is_none() && profile.base_url.is_none() && model.base_url.is_none() {
+                    return Err(Error::Config(format!(
+                        "model {}/{} requires baseUrl for the {} API",
+                        provider.id(),
+                        model.id,
+                        adapter.api()
+                    )));
+                }
+                if !chat_adapters.contains(&adapter) {
+                    chat_adapters.push(adapter);
+                }
                 if let Some(base) = profile.base_url.as_deref() {
                     provider_endpoints.insert(endpoint_from_base(&provider, adapter, base)?);
                 } else if let Some(official) = builtin_chat::find(provider.id())
@@ -1133,6 +1200,9 @@ impl Profiles {
                     let Some(adapter) = model.api.as_deref().and_then(Adapter::named) else {
                         continue;
                     };
+                    if !chat_adapters.contains(&adapter) {
+                        chat_adapters.push(adapter);
+                    }
                     let endpoint =
                         match (profile.base_url.as_deref(), builtin.endpoint_for(adapter)) {
                             (Some(base), official)
@@ -1158,6 +1228,15 @@ impl Profiles {
                 metadata.validate(&provider, adapter, id)?;
                 metadata.headers = validate_headers(std::mem::take(&mut metadata.headers))?;
             }
+            let model_credential_endpoints = model_binding
+                .map(|binding| {
+                    binding
+                        .iter()
+                        .flat_map(|base| chat_adapters.iter().map(move |adapter| (base, *adapter)))
+                        .map(|(base, adapter)| endpoint_from_base(&provider, adapter, base))
+                        .collect::<Result<BTreeSet<_>>>()
+                })
+                .transpose()?;
             let configured_cloudflare_base = configured_providers
                 .get(name)
                 .filter(|configured| {
@@ -1165,7 +1244,7 @@ impl Profiles {
                         provider.id(),
                         "cloudflare-workers-ai" | "cloudflare-ai-gateway"
                     ) && configured["api"] != "cloudflare-workers-ai-system-one"
-                        && !decision_operation_defaults(configured)
+                        && !pi_operation_defaults(configured)
                 })
                 .and_then(|configured| configured["baseUrl"].as_str())
                 .map(str::to_owned);
@@ -1180,6 +1259,7 @@ impl Profiles {
                         base_url: profile.base_url,
                         configured_cloudflare_base,
                         provider_endpoints,
+                        model_credential_endpoints,
                         api_key: profile.api_key,
                         headers: validate_headers(profile.headers)?,
                         auth_header: profile.auth_header,
@@ -1202,6 +1282,7 @@ impl Profiles {
         let revision = format!("{:x}", revision.finalize());
         Ok(Self {
             entries,
+            warning: None,
             revision,
             cloudflare_saved_account: None,
             cloudflare_gateway_route,
@@ -1230,6 +1311,28 @@ impl Profiles {
 
     pub fn revision(&self) -> &str {
         &self.revision
+    }
+
+    pub fn warning(&self) -> Option<&str> {
+        self.warning.as_deref()
+    }
+
+    pub fn ensure_model_reference_available(&self, reference: &str) -> Result<()> {
+        if self.warning.is_some()
+            && let Some((name, _)) = reference.split_once('/')
+            && self.provider(name).is_none()
+        {
+            let model = super::model_selection::thinking_suffix(reference)
+                .map_or(reference, |(model, _)| model);
+            if !self.providers().any(|provider| {
+                self.model_ids(&provider)
+                    .iter()
+                    .any(|id| id.eq_ignore_ascii_case(reference) || id.eq_ignore_ascii_case(model))
+            }) {
+                return Err(Error::Config(format!("unknown model provider {name:?}")));
+            }
+        }
+        Ok(())
     }
 
     pub fn provider(&self, name: &str) -> Option<Provider> {
@@ -1318,10 +1421,11 @@ impl Profiles {
 
     pub fn credential(&self, provider: &Provider, endpoint: &str) -> Option<Credential> {
         let profile = self.entries.get(provider.id())?;
-        if !profile.provider_endpoints.contains(endpoint) {
-            return None;
-        }
-        Credential::configured(profile.api_key.as_deref()?)
+        let key = profile
+            .api_key
+            .as_deref()
+            .filter(|_| profile.configured_credential_matches(endpoint))?;
+        Credential::configured(key)
     }
 
     pub fn has_provider_endpoint(&self, provider: &Provider, endpoint: &str) -> bool {
@@ -1336,11 +1440,16 @@ impl Profiles {
         endpoint: &str,
         model: Option<&str>,
     ) -> RequestHeaders {
-        let Some(profile) = self.entries.get(provider.id()).filter(|profile| {
+        let matches_model_route = |profile: &Profile| {
             profile.endpoint == endpoint
                 || model
                     .and_then(|id| profile.model_endpoints.get(id))
                     .is_some_and(|value| value == endpoint)
+        };
+        let Some(profile) = self.entries.get(provider.id()).filter(|profile| {
+            matches_model_route(profile)
+                || (profile.scopes_provider_headers()
+                    && profile.configured_credential_matches(endpoint))
         }) else {
             let values = builtin_chat::find(provider.id())
                 .filter(|builtin| builtin.is_official_endpoint(endpoint))
@@ -1352,13 +1461,21 @@ impl Profiles {
                 ..RequestHeaders::default()
             };
         };
-        let mut configured = profile.headers.clone();
-        if let Some(metadata) = model.and_then(|id| self.model(provider, id)) {
+        let inherit =
+            !profile.scopes_provider_headers() || profile.configured_credential_matches(endpoint);
+        let mut configured = if inherit {
+            profile.headers.clone()
+        } else {
+            BTreeMap::new()
+        };
+        if matches_model_route(profile)
+            && let Some(metadata) = model.and_then(|id| self.model(provider, id))
+        {
             configured.extend(metadata.headers);
         }
         RequestHeaders {
             values: configured,
-            auth_header: profile.auth_header,
+            auth_header: inherit && profile.auth_header,
             env: None,
         }
     }
@@ -2012,12 +2129,17 @@ impl Profiles {
         }
     }
 
-    pub fn model_ids(&self, provider: &Provider) -> Vec<String> {
-        let mut ids: Vec<_> = self
-            .entries
+    pub(super) fn configured_model_ids(&self, provider: &Provider) -> impl Iterator<Item = &str> {
+        self.entries
             .get(provider.id())
             .into_iter()
-            .flat_map(|profile| profile.models.iter().map(|model| model.id.clone()))
+            .flat_map(|profile| profile.models.iter().map(|model| model.id.as_str()))
+    }
+
+    pub fn model_ids(&self, provider: &Provider) -> Vec<String> {
+        let mut ids: Vec<_> = self
+            .configured_model_ids(provider)
+            .map(str::to_owned)
             .collect();
         if let Some(models) = BUILTIN_MODELS.get(provider.id())
             && !(provider.id() == "openai" && provider.adapter() != Adapter::OpenAiResponses)
@@ -2264,6 +2386,189 @@ mod tests {
     use clap::Parser;
     use serde_json::json;
 
+    #[tokio::test]
+    async fn catalog_fallback_verifies_saved_model_on_its_loopback_route() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut request = String::new();
+            loop {
+                let mut line = String::new();
+                assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                request.push_str(&line);
+            }
+            assert!(request.starts_with("GET /v1/models HTTP/1.1\r\n"));
+            assert!(!request.to_ascii_lowercase().contains("authorization:"));
+            let body = r#"{"data":[{"id":"fixture-custom:7b"}]}"#;
+            socket.get_mut().write_all(format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                ).as_bytes()).await.unwrap();
+        });
+        let mut args = super::super::Cli::parse_from(["pi", "--offline"]);
+        args.provider = Provider::Ollama;
+        args.model_keys = crate::model_auth::Keys::parse(&json!({
+            "ollama":{"type":"api_key","key":"synthetic-recovery-token","endpoint":endpoint}
+        }));
+        args.endpoint = endpoint;
+        args.model = "fixture-custom:7b".into();
+        args.model_profiles.warning = Some("fixture invalid file".into());
+        assert_eq!(
+            args.configured_model_credential(&args.provider, &args.endpoint)
+                .as_ref()
+                .and_then(crate::model_auth::Credential::literal),
+            Some("synthetic-recovery-token")
+        );
+        assert!(args.model_scope.is_empty());
+        assert!(!args.saved_model_route_available(&args.provider, &args.model));
+        args.verify_saved_model_route().await.unwrap();
+        assert!(args.saved_model_route_available(&args.provider, &args.model));
+        let catalog = args.fallback_scope_catalog(&args.provider, None);
+        let (scope, _) = crate::model_selection::scoped_choices(
+            ["openai/gpt-4.1", "ollama/fixture-custom:7b"],
+            &[catalog],
+        );
+        assert_eq!(scope.len(), 1);
+        assert_eq!(scope[0].provider, Provider::Ollama);
+        assert_eq!(scope[0].model, args.model);
+        let mut available = scope;
+        available.push(crate::model_selection::ScopedChoice {
+            provider: Provider::named("openai").unwrap(),
+            model: "gpt-4.1".into(),
+            thinking: None,
+        });
+        assert!(crate::model_selection::next_model(&args, &available, false).is_none());
+
+        args.model = "fixture-custom".into();
+        assert!(args.verify_saved_model_route().await.is_err());
+        server.await.unwrap();
+
+        args.model = "fixture-custom:7b".into();
+        args.endpoint = "http://127.0.0.1:1/v1/chat/completions".into();
+        assert!(!args.saved_model_route_available(&args.provider, &args.model));
+        assert!(
+            args.fallback_scope_catalog(&args.provider, None)
+                .models
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn malformed_models_json_does_not_replace_authorized_routes() {
+        let fallback = Profiles {
+            warning: Some("fixture invalid file".into()),
+            ..Profiles::default()
+        };
+        let provider = Provider::Anthropic;
+        for profile in [
+            json!({"baseUrl": "https://relay.example.test"}),
+            json!({"apiKey": "fixture-key"}),
+            json!({"headers": {"x-api-key": "fixture-header"}}),
+        ] {
+            let previous = Profiles::parse(&json!({"providers": {"anthropic": profile}})).unwrap();
+            let mut args = super::super::Cli::parse_from(["pi", "--offline"]);
+            args.provider = provider.clone();
+            args.model = "claude-opus-4-6".into();
+            args.endpoint = previous.endpoint(&provider).to_owned();
+            args.model_profiles = previous.clone();
+
+            let error = args.apply_model_profiles(fallback.clone()).unwrap_err();
+            assert!(error.to_string().contains("cannot replace model route"));
+            assert_eq!(args.model_profiles.revision(), previous.revision());
+
+            args.model_scope
+                .push(super::super::model_selection::ScopedChoice {
+                    provider: provider.clone(),
+                    model: args.model.clone(),
+                    thinking: None,
+                });
+            args.provider = Provider::Ollama;
+            args.endpoint = previous.endpoint(&args.provider).to_owned();
+            let error = args.apply_model_profiles(fallback.clone()).unwrap_err();
+            assert!(error.to_string().contains("cannot replace model route"));
+            assert_eq!(args.model_profiles.revision(), previous.revision());
+        }
+    }
+
+    #[test]
+    fn malformed_models_json_preserves_saved_authorization_on_an_explicit_endpoint() {
+        let previous =
+            Profiles::parse(&json!({"providers":{"azure":{"baseUrl":"http://127.0.0.1:1"}}}))
+                .unwrap();
+        let provider = previous.provider("azure").unwrap();
+        let endpoint = previous.endpoint(&provider);
+        let fallback = Profiles {
+            warning: Some("fixture invalid file".into()),
+            ..Profiles::default()
+        };
+        assert_eq!(fallback.provider("azure").as_ref(), Some(&provider));
+        assert_eq!(
+            fallback.model_adapter(&provider, "fixture"),
+            previous.model_adapter(&provider, "fixture")
+        );
+        for saved in [
+            json!({"type":"api_key", "key":"fixture-key"}),
+            json!({"type":"api_key", "env":{"FIXTURE_ACCOUNT":"fixture"}}),
+        ] {
+            let mut args = super::super::Cli::parse_from(["pi", "--offline"]);
+            args.provider = provider.clone();
+            args.model = "fixture".into();
+            args.model_profiles = previous.clone();
+            args.model_keys = super::super::model_auth::Keys::parse(&json!({"azure":saved}));
+            args.endpoint_explicit = true;
+            args.initial_connection = Some((provider.clone(), endpoint.into()));
+            args.endpoint = endpoint.into();
+
+            let error = args.apply_model_profiles(fallback.clone()).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("cannot replace model route azure/fixture")
+            );
+            assert_eq!(args.model_profiles.revision(), previous.revision());
+        }
+    }
+
+    #[test]
+    fn malformed_models_json_preserves_an_inactive_explicit_model_route() {
+        let previous = Profiles::parse(&json!({
+            "providers":{"anthropic":{"models":[{"id":"fixture","baseUrl":"http://127.0.0.1:1"}]}}
+        }))
+        .unwrap();
+        let provider = Provider::Anthropic;
+        let mut args = super::super::Cli::parse_from(["pi", "--offline"]);
+        args.model_profiles = previous.clone();
+        args.provider = provider.clone();
+        args.endpoint = previous.endpoint(&provider).into();
+        args.model = "claude-opus-4-6".into();
+        args.cli_selection = Some(super::super::InitialSelection {
+            provider,
+            endpoint: args.endpoint.clone(),
+            model: "fixture".into(),
+        });
+        let fallback = Profiles {
+            warning: Some("fixture invalid file".into()),
+            ..Profiles::default()
+        };
+        let error = args.apply_model_profiles(fallback).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("cannot replace model route anthropic/fixture")
+        );
+        assert_eq!(args.model_profiles.revision(), previous.revision());
+    }
+
     #[test]
     fn google_catalogs_and_vertex_model_endpoints_match_upstream() {
         let profiles = Profiles::parse(&json!({"providers":{"google-vertex":{
@@ -2465,6 +2770,26 @@ mod tests {
                 .model_ids(&provider)
                 .contains(&"custom-chat".to_owned())
         );
+    }
+
+    #[test]
+    fn baseten_inferred_classifier_credentials_do_not_apply_to_official_chat() {
+        let profiles = Profiles::parse(&json!({"providers":{"baseten":{
+            "apiKey":"classified","headers":{"x-provider-secret":"value"},
+            "models":[{"id":"custom","type":"classifier","api":"typesafe-system-one",
+                       "baseUrl":"https://classifiers.example/v1"}]
+        }}}))
+        .unwrap();
+        let provider = profiles.provider("baseten").unwrap();
+        let endpoint = profiles.endpoint(&provider);
+        assert_eq!(endpoint, "https://inference.baseten.co/v1/chat/completions");
+        assert!(profiles.credential(&provider, endpoint).is_none());
+        let headers = profiles
+            .header_settings(&provider, endpoint, None)
+            .static_headers(&provider, None)
+            .unwrap();
+        assert!(!headers.contains_key("x-provider-secret"));
+        assert!(profiles.model(&provider, "zai-org/GLM-5.2").is_some());
     }
 
     #[test]
@@ -4226,7 +4551,7 @@ mod tests {
         let profiles = Profiles::default();
         let model_id = "moonshotai/Kimi-K3.1-Pro";
         for (provider_id, total, max_output) in
-            [("baseten", 15, 262_144), ("together", 16, 1_048_576)]
+            [("baseten", 15, 262_144), ("together", 23, 1_048_576)]
         {
             let provider = profiles.provider(provider_id).unwrap();
             assert_eq!(profiles.model_ids(&provider).len(), total);
@@ -4251,6 +4576,81 @@ mod tests {
         assert_eq!(previous.max_tokens, Some(1_048_576));
         let latest = profiles.model(&together, model_id).unwrap();
         assert_eq!(latest.mapped_effort("medium"), Some(None));
+    }
+
+    #[test]
+    fn together_catalog_matches_active_upstream_models_and_toggle_levels() {
+        let profiles = Profiles::default();
+        let provider = profiles.provider("together").unwrap();
+        let mut ids = profiles.model_ids(&provider);
+        ids.sort_unstable();
+        assert_eq!(
+            ids,
+            [
+                "MiniMaxAI/MiniMax-M3.1-Flash",
+                "Qwen/Qwen3.5-9B",
+                "Qwen/Qwen3.6-Plus",
+                "Qwen/Qwen3.7-Max",
+                "Qwen/Qwen3.7-Plus",
+                "Qwen/Qwen3.8-Flash",
+                "Qwen/Qwen4-Max",
+                "deepseek-ai/DeepSeek-V4.1-Flash",
+                "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+                "deepseek-ai/DeepSeek-V4.1-Flash-1017-fast",
+                "elorian-labs/glimpse-1.0",
+                "meta-models/Muse-Glimmer-30B",
+                "meta-models/Muse-Spark-Open-816B-A42B",
+                "moonshotai/Kimi-K3",
+                "moonshotai/Kimi-K3.1-Pro",
+                "nvidia/NVIDIA-Nemotron-3.5-Super-VL",
+                "reflection/Beam-1.0-501B-A23B",
+                "ricursive-ai/Ripple-65B-Preview",
+                "tencent/Hy4",
+                "thinkingmachines/Inkling-2-Small",
+                "zai-org/GLM-5.2",
+                "zai-org/GLM-5.3",
+                "zai-org/GLM-5.3-Flash",
+            ]
+        );
+        assert_eq!(
+            super::super::model_selection::default_for_provider(&provider, &ids)
+                .map(String::as_str),
+            Some("moonshotai/Kimi-K3")
+        );
+        for id in ids {
+            let model = profiles.model(&provider, &id).unwrap();
+            assert_eq!(model.reasoning, Some(true), "{id}");
+            assert_eq!(
+                model.levels(Adapter::ChatCompletions).unwrap(),
+                ["off", "high"],
+                "{id}"
+            );
+            assert_eq!(
+                profiles
+                    .chat_compatibility(&provider, Some(&model))
+                    .supports_strict_mode(),
+                Some(false),
+                "{id}"
+            );
+        }
+        let flash = profiles
+            .model(&provider, "deepseek-ai/DeepSeek-V4.1-Flash-1017-fast")
+            .unwrap();
+        assert_eq!(flash.name.as_deref(), Some("DeepSeek V4.1 Flash 1017 Fast"));
+        assert_eq!(flash.input_modalities().unwrap(), ["text", "image"]);
+        assert_eq!(flash.context_window, Some(1_048_576));
+        assert_eq!(flash.max_tokens, Some(384_000));
+        assert_eq!(
+            flash.cost.unwrap().value(),
+            json!({"input":0.6,"output":2.4,"cacheRead":0.012,"cacheWrite":0.0})
+        );
+        let inkling = profiles
+            .model(&provider, "thinkingmachines/Inkling-2-Small")
+            .unwrap();
+        assert_eq!(inkling.max_tokens, Some(262_144));
+        let glm = profiles.model(&provider, "zai-org/GLM-5.3").unwrap();
+        assert_eq!(glm.input_modalities().unwrap(), ["text"]);
+        assert_eq!(glm.max_tokens, Some(262_144));
     }
 
     #[test]
