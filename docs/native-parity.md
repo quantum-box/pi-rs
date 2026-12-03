@@ -190,7 +190,7 @@ or custom models through the native fallback.
 | Sessions | Project-grouped journals, saved working directory, names and labels, searchable resume/tree/fork selectors and toggleable label timestamps, optional model-generated branch summaries, parent-session grouping, independent branch clone, native and upstream JSONL import, HTML/JSONL export, clipboard copy, Radius and GitHub Gist share, compaction, read-only child review | Remaining upstream message variants and display fidelity, remaining tree layout and navigation hooks |
 | Model access | Ollama, OpenAI-compatible Chat Completions, OpenAI and Codex Responses, Anthropic Messages, Google Gemini Generate Content, Radius Pi Messages, and Amazon Bedrock Converse streaming. The searchable chat catalog includes pinned first-party and gateway models. Named profiles support model-specific APIs and endpoints, scoped cycling, branch-local model and thinking choices, catalog costs, usage estimates, and retry settings. | Provider-specific transport and configuration limits are recorded in the model checkpoints below. |
 | Authentication | Host-supplied tokens, credential commands, endpoint-bound API keys, and Pi-compatible OAuth storage. Native sign-in supports Anthropic, Radius, OpenRouter, ChatGPT, OpenAI Codex, GitHub Copilot, Kimi Code, Meta, and xAI. Expiring subscription credentials can refresh or mint a replacement key when the provider supports it. | Live sign-in, refresh, and inference coverage is recorded in each provider checkpoint. |
-| Native extensions | Rust tool, prompt input, direct process execution, command-created branch-local custom entries and model-context messages, durable custom messages from native tools and supported callbacks during runs or while idle, user-shell result replacement and streaming operations, in-process shell spawn hooks, injectable model read, write, edit, shell, grep, find and ls operations, model and thinking selection, context and full-system context hooks, policy, command, state/migration, compaction, resource discovery and agent/turn lifecycle hooks; standard notes/TODO/plan/review; separately built executable loading, typed command-line flags, scaffolding and native package distribution; correlated dialogs, notifications, status, editor access, positioned widgets, styled modal components and custom message and entry renderers | Remaining Pi events and selection paths, custom entries and messages from all callbacks, other renderers, resource provenance in other surfaces and general component render callbacks |
+| Native extensions | Rust tool, prompt input, direct process execution, command-created branch-local custom entries and model-context messages, durable custom messages from native tools and supported callbacks during runs or while idle, user-shell result replacement and streaming operations, in-process shell spawn hooks, injectable model read, write, edit, shell, grep, find and ls operations, model and thinking selection, context and full-system context hooks, policy, command, state/migration, compaction, resource discovery and agent/turn lifecycle hooks; standard notes/TODO/plan/review; separately built executable loading, typed command-line flags, scaffolding and native package distribution; correlated dialogs, notifications, status, editor access, positioned static and dynamic widgets, styled modal components and custom message and entry renderers | Remaining Pi events and selection paths, custom entries and messages from all callbacks, other renderers, resource provenance in other surfaces and general component render callbacks |
 | Project resources | Hierarchical AGENTS/CLAUDE and override files, trust persistence and prompt, user/trusted-project settings, skills discovery and forced invocation, argument-aware prompt templates, package resources and reload | Complete settings editor UI and remaining validation diagnostics |
 | MCP | Existing AIP read-only Linear host integration; local MCP stdio and streamable HTTP clients; user/trusted-project configuration; namespaced tools, resources, URI templates and prompts with per-server resource pagination; deferred tool discovery, codemode exposure and task polling; environment/command credentials; OAuth PKCE login/logout, private credential persistence, refresh, first-use consent, configured clients and interactive scope upgrades; automatic selection of configured hosted client metadata; add/remove/list commands; tool catalog notifications; per-request model-provider bearer forwarding | Live acceptance with a hosted pi-rs client identity |
 | Codemode | Bounded QuickJS execution, journaled native tool calls, parallel reads, transactional branch-local store, discovery, text/image output and console capture, classifier and image model calls via System One and OpenRouter, catalog and durable usage | Additional non-chat provider APIs, complete chat-model catalog, provider retries and remaining execution-limit fidelity |
@@ -997,6 +997,30 @@ tools. The bounded stream reports lag and closes with the session. Final tool
 results stay on the existing record stream. The JavaScript browser wrapper
 continues to return completed prompt and resume results.
 [Pinned Pi event dispatch](https://github.com/earendil-works/pi/blob/bf3f6a2228710cf457604f74b0aceb7bcc8a6b9e/packages/coding-agent/src/core/agent-session.ts#L1209-L1213)
+
+
+### SDK compaction events
+
+The native SDK exposes live manual, threshold, and overflow compaction on
+`AgentSession::subscribe_compaction()`. Manual start precedes compaction
+preparation. Automatic start follows the native eligibility checks. A successful
+end follows the committed compaction and its lifecycle callbacks. Failed and
+cancelled model summaries publish their end before failure callbacks, with an
+error message for failures.
+Successful overflow recovery reports whether the turn proceeds to a new
+attempt. If that turn still overflows, the exhausted recovery reports a failed
+end without starting another compaction. These events follow
+[Pi's public session events](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/coding-agent/src/core/agent-session.ts#L210-L251).
+
+Summary retries use the session retry settings and host request and output
+budgets. Context overflow stays on the compaction recovery path. Scheduled,
+attempt start, and finished notifications are part of the compaction stream.
+Cancelling or dropping a running compaction future completes the retry and
+compaction notifications. Once the compaction is committed, the end carries its
+saved result even if a lifecycle callback has not finished. The Rust result carries the native journal entry and its
+retention boundary. Native recovered summaries are observable when they are
+committed after resume. The regular session stream continues to publish its
+existing journal records and run events.
 
 ### SDK assistant content streaming
 
@@ -3320,7 +3344,24 @@ Widgets appear in registration order within each position; replacing or moving
 a widget places it last at its destination, as in Pi.
 String-array widgets show at most ten input lines and a truncation notice, as in
 Pi. Native widgets retain the existing 64-widget and 128-line request limits,
-and their text styling can still differ. In fullscreen, both placements stay
+and their text styling can still differ. Native `SetWidgetRenderer` mounts a
+keyed styled-row renderer with the current terminal width and effective
+theme. Resize, theme change and explicit owner invalidation refresh its
+rows. Same-layout refreshes retain the previous rows while rendering, and
+invalidation during a render schedules a follow-up. Dynamic and static
+widgets share ordering and replacement semantics.
+Replacement or deletion cancels the old render and releases its mount.
+A replacement factory runs after cleanup. A failed factory leaves the key
+empty. Static overflow reports a terminal diagnostic and lets the native
+callback continue.
+The terminal discards stale results and bounds dynamic renders to 16 rows
+and 500 ms. Native rendering runs asynchronously through the presentation
+host. Upstream calls a TypeScript component factory with live TUI and theme
+objects, calls `render(width)`, and optionally calls `dispose()` on removal.
+The native executable protocol uses one process per render.
+[Pi widget implementation](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L2645-L2698)
+
+In fullscreen, both placements stay
 beside the editor while the transcript scrolls. Transcript search, selection,
 scrollbar geometry, and image clipping use only transcript rows. The dock clips
 widgets to make room for the editor and transcript. While search or a picker
@@ -6219,13 +6260,14 @@ also stop it. Cancelling preflight or the native agent-start hook stops the run
 before RPC emits `agent_start`. RPC reports a started prompt after compaction
 and the startup hooks complete,
 following [Pi's pinned run startup](https://github.com/earendil-works/pi/blob/b882d08f34f8a245c8d3ea8b057759e1b8b2054c/packages/coding-agent/src/core/agent-session.ts#L1958-L1984).
-If a run is interrupted during pre-start compaction, recovery settles the
-recorded summary request first and checks measured output against the request's
-recorded allowance. A confirmed overrun fails the run. Otherwise, recovery
-skips the interrupted attempt and resumes preflight on the same run. A
-committed compaction is retained on resume. An
-explicit resume with the same run ID requires the branch that contains its
-preflight checkpoints, including any summary request and result.
+If a run is interrupted during pre-start compaction, recovery settles the latest
+dispatched summary attempt using its recorded usage and metadata. It compares
+measured output with that attempt's recorded allowance and fails the run on a
+confirmed overrun. Earlier attempts have already been settled before retrying.
+Otherwise, recovery skips the interrupted attempt and resumes preflight on the
+same run. A committed compaction is retained on resume. An explicit resume
+with the same run ID requires the branch that contains its preflight
+checkpoints, including summary requests and results.
 
 The native pre-start check covers configured threshold compaction. Explicit
 overflow and length-stop recovery use the existing turn recovery paths, and

@@ -175,6 +175,7 @@ pub(super) struct Worker {
     events: Receiver<Value>,
     pending_events: Vec<Value>,
     pub(super) chrome_renderers: [Option<uuid::Uuid>; 2],
+    pub(super) pending_widget_renders: std::collections::BTreeMap<String, uuid::Uuid>,
     pub(super) pending_chrome_renders: [Option<uuid::Uuid>; 2],
     pub(super) pending_theme_requests: std::collections::BTreeSet<Uuid>,
     extension_sources: std::collections::BTreeMap<String, Value>,
@@ -487,6 +488,7 @@ impl Worker {
             events,
             pending_events: startup_warnings,
             chrome_renderers: [None; 2],
+            pending_widget_renders: Default::default(),
             pending_chrome_renders: [None; 2],
             pending_theme_requests: Default::default(),
             extension_sources: Default::default(),
@@ -906,7 +908,7 @@ impl Worker {
             ) || event["type"] == "extension_ui_request"
                 && matches!(
                     event["method"].as_str(),
-                    Some("setHeader" | "setFooter" | "setStatus")
+                    Some("setHeader" | "setFooter" | "setStatus" | "setWidget")
                 ))
         });
         events
@@ -1148,6 +1150,7 @@ mod tests {
             events,
             pending_events: Vec::new(),
             chrome_renderers: [None; 2],
+            pending_widget_renders: Default::default(),
             pending_chrome_renders: [None; 2],
             pending_theme_requests: Default::default(),
             extension_sources: Default::default(),

@@ -23,24 +23,11 @@ impl ScriptedModel {
             complete_after: None,
         }
     }
-}
 
-#[async_trait::async_trait]
-impl Model for ScriptedModel {
-    async fn stream(&self, _: ModelRequest) -> Result<ModelStream> {
-        unreachable!("the fixture supplies detailed model events")
-    }
-
-    async fn stream_detailed_in_session_with_identity(
-        &self,
-        _: Uuid,
-        _: Uuid,
-        _: &str,
-        _: ModelRequest,
-    ) -> Result<DetailedModelStream> {
+    fn next_attempt(&self) -> DetailedModelStream {
         let events = self.attempts.lock().unwrap().next().expect("model attempt");
         let complete_after = self.complete_after.clone();
-        Ok(Box::pin(stream::iter(events).then(move |event| {
+        Box::pin(stream::iter(events).then(move |event| {
             let complete_after = complete_after.clone();
             async move {
                 if let Some(gate) = complete_after
@@ -51,7 +38,30 @@ impl Model for ScriptedModel {
                 }
                 event
             }
+        }))
+    }
+}
+
+#[async_trait::async_trait]
+impl Model for ScriptedModel {
+    async fn stream(&self, _: ModelRequest) -> Result<ModelStream> {
+        // Compaction uses the legacy model stream.
+        Ok(Box::pin(self.next_attempt().map(|event| {
+            event.map(|event| match event.event {
+                EnrichedModelEvent::Legacy(event) => event,
+                other => panic!("unexpected detailed event in legacy stream: {other:?}"),
+            })
         })))
+    }
+
+    async fn stream_detailed_in_session_with_identity(
+        &self,
+        _: Uuid,
+        _: Uuid,
+        _: &str,
+        _: ModelRequest,
+    ) -> Result<DetailedModelStream> {
+        Ok(self.next_attempt())
     }
 }
 
@@ -734,6 +744,155 @@ async fn model_tool_completion_matches_only_unambiguous_provisional_indices() {
 }
 
 #[tokio::test]
+async fn compaction_and_model_tool_calls_share_a_session_through_overflow_recovery() {
+    use pi_rs_core::{CompactionEvent, CompactionTokens, CompactionTrigger, ModelToolCallUpdate};
+
+    for abort_after_retry in [false, true] {
+        let call = tool_call("recovered", "{}");
+        let mut attempts = vec![
+            vec![delta(0, "first"), complete()],
+            vec![delta(0, "second"), complete()],
+            vec![
+                tool_fragment(5, "overflowed", ""),
+                Err(Error::Model("maximum context length exceeded".into())),
+            ],
+        ];
+        if abort_after_retry {
+            attempts.push(vec![Err(Error::RetryableModel(
+                "fixture summary retry".into(),
+            ))]);
+        }
+        attempts.extend([
+            vec![
+                event(EnrichedModelEvent::Legacy(ModelEvent::Text(
+                    "summary".into(),
+                ))),
+                complete(),
+            ],
+            vec![
+                tool_fragment(5, "recovered", ""),
+                event(EnrichedModelEvent::Legacy(ModelEvent::Complete {
+                    calls: vec![call.clone()],
+                    usage: None,
+                })),
+            ],
+            vec![delta(0, "done"), complete()],
+        ]);
+        let mut model = ScriptedModel::new(attempts);
+        let release = Arc::new(Notify::new());
+        if abort_after_retry {
+            model.complete_after = Some(release.clone());
+        }
+        let mut session = SessionBuilder::new(Arc::new(model), "fixture")
+            .in_memory()
+            .unwrap();
+        let controls = session.controls();
+        controls.set_auto_compaction_enabled(true).unwrap();
+        controls
+            .set_compaction_tokens(CompactionTokens {
+                reserve_tokens: None,
+                keep_recent_tokens: Some(0),
+            })
+            .unwrap();
+        controls
+            .set_retry_settings(RetrySettings {
+                enabled: true,
+                max_retries: 1,
+                base_delay_ms: 0,
+                max_agent_delay_ms: 0,
+            })
+            .unwrap();
+        for history in ["old first", "old second"] {
+            release.notify_one();
+            session.prompt(history).await.unwrap();
+        }
+
+        let mut compactions = session.subscribe_compaction();
+        let mut calls = session.subscribe_model_tool_calls();
+        let observe = async {
+            let initial = calls.recv().await.unwrap();
+            assert!(
+                matches!(&initial.update, ModelToolCallUpdate::Start { id, .. }
+                if id == "overflowed")
+            );
+            assert!(matches!(
+                &*compactions.recv().await.unwrap(),
+                CompactionEvent::Started {
+                    reason: CompactionTrigger::Overflow
+                }
+            ));
+            if abort_after_retry {
+                assert!(matches!(
+                    &*compactions.recv().await.unwrap(),
+                    CompactionEvent::RetryScheduled {
+                        reason: CompactionTrigger::Overflow,
+                        attempt: 1,
+                        ..
+                    }
+                ));
+                assert!(matches!(
+                    &*compactions.recv().await.unwrap(),
+                    CompactionEvent::RetryAttemptStarted {
+                        reason: CompactionTrigger::Overflow
+                    }
+                ));
+                release.notify_one();
+                assert!(matches!(
+                    &*compactions.recv().await.unwrap(),
+                    CompactionEvent::RetryFinished {
+                        reason: CompactionTrigger::Overflow
+                    }
+                ));
+            }
+            assert!(matches!(
+                &*compactions.recv().await.unwrap(),
+                CompactionEvent::Ended {
+                    reason: CompactionTrigger::Overflow,
+                    result: Some(_),
+                    will_retry: true,
+                    aborted: false,
+                    ..
+                }
+            ));
+            let recovered = calls.recv().await.unwrap();
+            assert!(
+                matches!(&recovered.update, ModelToolCallUpdate::Start { id, .. }
+                if id == "recovered")
+            );
+            assert_eq!(initial.index, recovered.index);
+            assert_ne!(initial.request_id, recovered.request_id);
+            if abort_after_retry {
+                controls.abort();
+            } else {
+                let completed = calls.recv().await.unwrap();
+                assert_eq!(completed.request_id, recovered.request_id);
+                assert_eq!(completed.index, recovered.index);
+                assert_eq!(completed.update, ModelToolCallUpdate::End { call });
+            }
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(session.prompt("overflow with a tool call"), observe)
+        })
+        .await
+        .unwrap();
+        if abort_after_retry {
+            assert!(matches!(result, Err(Error::Cancelled)));
+            assert!(session.journal().unwrap().records().iter().all(|record| {
+                !matches!(&record.event, Event::Assistant { invocations, .. }
+                    if invocations.iter().any(|invocation| invocation.call.id == "recovered"))
+            }));
+        } else {
+            assert_eq!(result.unwrap(), "done");
+        }
+        assert_eq!(calls.try_recv().unwrap_err(), TryRecvError::Empty);
+        assert!(matches!(compactions.try_recv(), Err(TryRecvError::Empty)));
+        session.close().await.unwrap();
+        assert_eq!(calls.try_recv().unwrap_err(), TryRecvError::Closed);
+        assert!(matches!(compactions.try_recv(), Err(TryRecvError::Closed)));
+    }
+}
+
+#[tokio::test]
 async fn mixed_legacy_text_hints_do_not_shift_the_tool_content_position() {
     for hints in [[None, Some(0)], [Some(0), None]] {
         let mut events: Vec<_> = ["first", "second"]
@@ -792,4 +951,213 @@ async fn empty_legacy_fragments_respect_the_indexed_item_limit() {
             );
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn both_sdk_subscriptions_survive_preflight_retry_recovery_with_stable_positions() {
+    use pi_rs_core::{
+        CompactionEvent, CompactionTokens, CompactionTrigger, Limits, ModelMetadata,
+        ModelToolCallUpdate, Usage, UsageReport,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct InterruptedSummary {
+        script: ScriptedModel,
+        entered: Notify,
+        interrupted: AtomicBool,
+        settled: Mutex<Vec<Uuid>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Model for InterruptedSummary {
+        async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
+            self.script.stream(request).await
+        }
+
+        async fn stream_detailed_in_session_with_identity(
+            &self,
+            session_id: Uuid,
+            request_id: Uuid,
+            model: &str,
+            request: ModelRequest,
+        ) -> Result<DetailedModelStream> {
+            self.script
+                .stream_detailed_in_session_with_identity(session_id, request_id, model, request)
+                .await
+        }
+
+        async fn record_usage_with_metadata(
+            &self,
+            id: Uuid,
+            usage: &UsageReport,
+            metadata: &ModelMetadata,
+        ) -> Result<()> {
+            if metadata.provider_request_id.as_deref() == Some("summary-retry") {
+                assert!(
+                    matches!(usage, UsageReport::Measured { usage } if usage.output_tokens == 16)
+                );
+                if !self.interrupted.swap(true, Ordering::SeqCst) {
+                    self.entered.notify_one();
+                    std::future::pending::<()>().await;
+                }
+            }
+            self.settled.lock().unwrap().push(id);
+            Ok(())
+        }
+    }
+
+    let call = tool_call("recovered", r#"{"safe":true}"#);
+    let model = Arc::new(InterruptedSummary {
+        script: ScriptedModel::new(vec![
+            vec![delta(0, "first"), complete()],
+            vec![delta(0, "second"), complete()],
+            vec![Err(Error::RetryableModel("retry the summary".into()))],
+            vec![
+                event(EnrichedModelEvent::Legacy(ModelEvent::Metadata(
+                    ModelMetadata {
+                        provider_request_id: Some("summary-retry".into()),
+                        ..Default::default()
+                    },
+                ))),
+                event(EnrichedModelEvent::Legacy(ModelEvent::Text(
+                    "summary".into(),
+                ))),
+                event(EnrichedModelEvent::Legacy(ModelEvent::Complete {
+                    calls: vec![],
+                    usage: Some(Usage {
+                        input_tokens: 24,
+                        output_tokens: 16,
+                    }),
+                })),
+            ],
+            vec![
+                start(20).map(|event| event.with_assistant_content_index(0)),
+                delta(20, "before"),
+                event(EnrichedModelEvent::ReasoningStart { index: 7 })
+                    .map(|event| event.with_assistant_content_index(0)),
+                tool_fragment(5, "recovered", "")
+                    .map(|event| event.with_assistant_content_index(1)),
+                event(EnrichedModelEvent::ReasoningDelta {
+                    index: 7,
+                    delta: "consider".into(),
+                }),
+                tool_fragment(5, "", r#"{"safe":true}"#)
+                    .map(|event| event.with_assistant_content_index(0)),
+                event(EnrichedModelEvent::Legacy(ModelEvent::Complete {
+                    calls: vec![call.clone()],
+                    usage: None,
+                })),
+            ],
+            vec![delta(0, "done"), complete()],
+        ]),
+        entered: Notify::new(),
+        interrupted: AtomicBool::new(false),
+        settled: Mutex::default(),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    let open = || {
+        SessionBuilder::new(model.clone(), "fixture")
+            .limits(Limits {
+                context_window: Some(4096),
+                output_tokens_per_request: 32,
+                output_tokens_per_run: 96,
+                ..Default::default()
+            })
+            .open(&path)
+            .unwrap()
+    };
+    let mut session = open();
+    session.prompt("old first").await.unwrap();
+    session.prompt("old second").await.unwrap();
+    let id = session.session_id().unwrap();
+    let controls = session.controls();
+    controls.set_auto_compaction_enabled(true).unwrap();
+    controls
+        .set_compaction_tokens(CompactionTokens {
+            reserve_tokens: Some(4096),
+            keep_recent_tokens: Some(0),
+        })
+        .unwrap();
+    controls
+        .set_retry_settings(RetrySettings {
+            enabled: true,
+            max_retries: 1,
+            base_delay_ms: 0,
+            max_agent_delay_ms: 0,
+        })
+        .unwrap();
+
+    let mut compactions = session.subscribe_compaction();
+    let mut calls = session.subscribe_model_tool_calls();
+    {
+        let prompt = session.prompt("resume after summary retry");
+        tokio::pin!(prompt);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                result = &mut prompt => panic!("prompt finished before interrupted settlement: {result:?}"),
+                () = model.entered.notified() => {}
+            }
+        }).await.unwrap();
+    }
+    let updates: Vec<_> = std::iter::from_fn(|| compactions.try_recv().ok()).collect();
+    assert!(matches!(
+        updates
+            .iter()
+            .map(Arc::as_ref)
+            .collect::<Vec<_>>()
+            .as_slice(),
+        [
+            CompactionEvent::Started {
+                reason: CompactionTrigger::Threshold
+            },
+            CompactionEvent::RetryScheduled { attempt: 1, .. },
+            CompactionEvent::RetryAttemptStarted { .. },
+            CompactionEvent::RetryFinished { .. },
+            CompactionEvent::Ended {
+                aborted: true,
+                result: None,
+                ..
+            },
+        ]
+    ));
+    assert_eq!(calls.try_recv().unwrap_err(), TryRecvError::Empty);
+    let retry_id = {
+        let journal = session.journal().unwrap();
+        let Event::ModelFinished {
+            request_id,
+            failure: None,
+            ..
+        } = &journal.records().last().unwrap().event
+        else {
+            panic!("expected the persisted retry result");
+        };
+        *request_id
+    };
+    drop(session);
+    assert_eq!(calls.try_recv().unwrap_err(), TryRecvError::Closed);
+    assert!(matches!(compactions.try_recv(), Err(TryRecvError::Closed)));
+
+    let mut session = open();
+    assert_eq!(session.session_id().unwrap(), id);
+    let mut compactions = session.subscribe_compaction();
+    let mut calls = session.subscribe_model_tool_calls();
+    let previously_settled = model.settled.lock().unwrap().len();
+    assert_eq!(session.resume().await.unwrap(), "done");
+    assert_eq!(model.settled.lock().unwrap()[previously_settled], retry_id);
+    assert!(matches!(compactions.try_recv(), Err(TryRecvError::Empty)));
+    let updates: Vec<_> = std::iter::from_fn(|| calls.try_recv().ok()).collect();
+    assert_eq!(updates.len(), 3);
+    assert!(updates.iter().all(|event| {
+        event.request_id == updates[0].request_id && (event.index, event.content_index) == (5, 2)
+    }));
+    assert!(
+        matches!(updates.iter().map(|event| &event.update).collect::<Vec<_>>().as_slice(),
+            [ModelToolCallUpdate::Start { id, .. }, ModelToolCallUpdate::Delta { arguments, .. }, ModelToolCallUpdate::End { call: finished }]
+            if id == "recovered" && arguments == r#"{"safe":true}"# && finished == &call
+        )
+    );
+    session.close().await.unwrap();
+    assert_eq!(calls.try_recv().unwrap_err(), TryRecvError::Closed);
+    assert!(matches!(compactions.try_recv(), Err(TryRecvError::Closed)));
 }
