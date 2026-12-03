@@ -12281,17 +12281,17 @@ impl Harness {
     ) -> Result<Vec<SessionMessageBatch>, Error> {
         let observation = record.cursor.0;
         let mut input_entries = HashMap::new();
-        if let Some(submissions) = record
-            .value
-            .get("submissions")
-            .and_then(serde_json::Value::as_array)
-        {
+        if let Some(value) = record.value.get("submissions") {
+            let submissions: Vec<Submission> = serde_json::from_value(value.clone())?;
             for submission in submissions {
-                if let Some(value) = submission.get("input_entry") {
-                    let binding: crate::input_entry::InputEntryBinding =
-                        serde_json::from_value(value.clone())?;
-                    if binding.message_id.is_nil()
+                if let Some(binding) = submission.input_entry {
+                    if submission.kind != SubmissionKind::Input
+                        || binding.message_id.is_nil()
                         || binding.entry.validate().is_err()
+                        || submission
+                            .input_blocks
+                            .as_ref()
+                            .is_some_and(|blocks| blocks.message_id != binding.message_id)
                         || input_entries
                             .insert(binding.message_id, binding.entry)
                             .is_some()
@@ -12384,7 +12384,10 @@ impl Harness {
                     .enumerate()
                     .map(|(index, (message, id))| {
                         let branch_summary = summary.as_ref().filter(|summary| summary.id == id);
-                        if branch_summary.is_some_and(|summary| summary.message() != message) {
+                        if branch_summary.is_some_and(|summary| summary.message() != message)
+                            || (input_entries.contains_key(&id)
+                                && !matches!(&message, Message::User { .. }))
+                        {
                             return Err(crate::fork::Error::InvalidSnapshot);
                         }
                         Ok(SessionMessageEntry {
