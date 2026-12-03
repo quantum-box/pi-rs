@@ -38,7 +38,7 @@ pub(super) fn classifier_response(body: &Value) -> Result<&Value> {
         .ok_or_else(|| Error::Model("invalid Cloudflare Workers AI response".into()))
 }
 
-pub(super) fn image_parts(values: &Value) -> Result<Vec<pi_rs::ImageContent>> {
+pub(super) fn image_parts(values: &Value, allow_bmp: bool) -> Result<Vec<pi_rs::ImageContent>> {
     if values.is_null() {
         return Ok(vec![]);
     }
@@ -48,22 +48,36 @@ pub(super) fn image_parts(values: &Value) -> Result<Vec<pi_rs::ImageContent>> {
     if values.len() > 32 {
         return Err(Error::Config("too many model input images".into()));
     }
-    values.iter().map(parse_image).collect()
+    values
+        .iter()
+        .map(|value| parse_image_for_route(value, allow_bmp))
+        .collect()
 }
 
 pub(super) fn parse_image(value: &Value) -> Result<pi_rs::ImageContent> {
+    parse_image_for_route(value, false)
+}
+
+fn parse_image_for_route(value: &Value, allow_bmp: bool) -> Result<pi_rs::ImageContent> {
     let image: pi_rs::ImageContent = serde_json::from_value(value.clone())
         .map_err(|_| Error::Config("invalid model image block".into()))?;
-    if !matches!(
+    let supported = matches!(
         image.mime_type.as_str(),
         "image/png" | "image/jpeg" | "image/webp" | "image/gif"
-    ) || image.data.is_empty()
+    ) || (allow_bmp && image.mime_type == "image/bmp");
+    if !supported
+        || image.data.is_empty()
         || base64::engine::general_purpose::STANDARD
             .decode(&image.data)
             .is_err()
     {
         return Err(Error::Config(
-            "model image must be a base64 PNG, JPEG, WebP or GIF".into(),
+            if allow_bmp {
+                "model image must be a base64 PNG, JPEG, WebP, GIF or BMP"
+            } else {
+                "model image must be a base64 PNG, JPEG, WebP or GIF"
+            }
+            .into(),
         ));
     }
     Ok(image)
@@ -110,7 +124,11 @@ pub(super) fn classifier_payload(entry: &Entry, context: &Value) -> Result<(Valu
         }
     }
     let mut body = json!({"model":entry.model.id,"state":state,"questions":wire});
-    let images = image_parts(&context["images"])?;
+    let mode = entry.image_input();
+    let images = image_parts(
+        &context["images"],
+        matches!(mode, ImageInput::StateImageUrls),
+    )?;
     if images.is_empty() {
         return Ok((classifier_envelope(entry, body), false));
     }
@@ -119,7 +137,6 @@ pub(super) fn classifier_payload(entry: &Entry, context: &Value) -> Result<(Valu
             "classifier model does not support image input".into(),
         ));
     }
-    let mode = entry.image_input();
     match mode {
         ImageInput::Assets => {
             let mut assets = Map::new();

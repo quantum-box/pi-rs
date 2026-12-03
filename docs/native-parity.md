@@ -574,8 +574,11 @@ Codemode exposes `jev-1.14`, `gemini-decision-1`, and
 `jev-1.13-free` with 64,000-token context windows. All eight entries accept
 text and images and use `OPENCODE_API_KEY` on their respective System One
 endpoints. Images travel as data URLs in the state without the TypeSafe image
-opt-in header. Go requests use the Go subscription endpoint. The bundled
-metadata follows [Pi commit `f6b8d974f`](https://github.com/earendil-works/pi/commit/f6b8d974f)
+opt-in header. Gemini Decision 1 preserves BMP and PNG MIME types in mixed
+image requests. Go requests use the Go subscription endpoint. When model-level
+URLs identify a single custom Go endpoint, configured provider keys and headers
+stay bound to it. The environment key applies to the official endpoint.
+The bundled metadata follows [Pi commit `f6b8d974f`](https://github.com/earendil-works/pi/commit/f6b8d974f)
 and its [models.dev v2 catalog source](https://models.dev/experimental/v2.0/api.json).
 
 OpenCode Zen and Go expose the 84 and 33 chat models from Pi AI v1.6.0,

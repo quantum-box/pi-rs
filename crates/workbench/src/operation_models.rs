@@ -565,7 +565,7 @@ impl Catalogue {
             // Bind configured credentials only to an unambiguous user-declared base.
             let configured_binding = if matches!(
                 name.as_str(),
-                "vercel-ai-gateway" | "cloudflare-workers-ai" | "github-copilot"
+                "vercel-ai-gateway" | "cloudflare-workers-ai" | "github-copilot" | "opencode-go"
             ) && provider["baseUrl"].as_str().is_none()
             {
                 providers
@@ -3137,44 +3137,46 @@ mod tests {
         }
     }
 
+    async fn capture_system_one_request(listener: tokio::net::TcpListener) -> Vec<u8> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let (end, length) = loop {
+            let mut bytes = [0; 2048];
+            let count = stream.read(&mut bytes).await.unwrap();
+            assert_ne!(count, 0);
+            request.extend_from_slice(&bytes[..count]);
+            if let Some(pos) = request.windows(4).position(|part| part == b"\r\n\r\n") {
+                let end = pos + 4;
+                let headers = std::str::from_utf8(&request[..end]).unwrap();
+                let length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap();
+                break (end, length);
+            }
+        };
+        while request.len() < end + length {
+            let mut bytes = [0; 2048];
+            let count = stream.read(&mut bytes).await.unwrap();
+            assert_ne!(count, 0);
+            request.extend_from_slice(&bytes[..count]);
+        }
+        let body = r#"{"answers":{"ok":{"type":"noul","noul":0.8}}}"#;
+        stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+        request
+    }
+
     #[tokio::test]
     async fn vercel_classifier_uses_system_one_on_configured_endpoint() {
         use clap::Parser;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}/typesafe/v1", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            let (end, length) = loop {
-                let mut bytes = [0; 2048];
-                let count = stream.read(&mut bytes).await.unwrap();
-                assert_ne!(count, 0);
-                request.extend_from_slice(&bytes[..count]);
-                if let Some(pos) = request.windows(4).position(|part| part == b"\r\n\r\n") {
-                    let end = pos + 4;
-                    let headers = std::str::from_utf8(&request[..end]).unwrap();
-                    let length = headers
-                        .lines()
-                        .find_map(|line| {
-                            let (name, value) = line.split_once(':')?;
-                            name.eq_ignore_ascii_case("content-length")
-                                .then(|| value.trim().parse::<usize>().unwrap())
-                        })
-                        .unwrap();
-                    break (end, length);
-                }
-            };
-            while request.len() < end + length {
-                let mut bytes = [0; 2048];
-                let count = stream.read(&mut bytes).await.unwrap();
-                assert_ne!(count, 0);
-                request.extend_from_slice(&bytes[..count]);
-            }
-            let body = r#"{"answers":{"ok":{"type":"noul","noul":0.8}}}"#;
-            stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
-            request
-        });
+        let server = tokio::spawn(capture_system_one_request(listener));
         let config = json!({"vercel-ai-gateway":{"baseUrl":base,"apiKey":"fixture-key"}});
         let catalogue = Catalogue::parse(config.as_object().unwrap()).unwrap();
         let entry = catalogue
@@ -3229,6 +3231,164 @@ mod tests {
         assert_eq!(body["model"], "typesafe-ai/jev");
         assert_eq!(body["questions"]["ok"]["type"], "noul");
         assert_eq!(result["answers"]["ok"]["probability"], 0.8);
+    }
+
+    #[tokio::test]
+    async fn opencode_go_custom_model_keeps_provider_credentials_on_its_endpoint() {
+        use clap::Parser;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/custom/v1", listener.local_addr().unwrap());
+        let config = json!({"opencode-go":{
+            "apiKey": "custom-key",
+            "headers": {"X-Fixture-Secret": "custom-header"},
+            "models": [{"id":"custom-decision", "type":"classifier",
+                        "api":"typesafe-system-one", "baseUrl":base}]
+        }});
+        let catalogue = Catalogue::parse(config.as_object().unwrap()).unwrap();
+        let keys = Keys::parse(&json!({}));
+        let env = |name: &str| (name == "OPENCODE_API_KEY").then(|| "official-env-key".into());
+        let mut official_count = 0;
+        for entry in catalogue
+            .0
+            .iter()
+            .filter(|entry| entry.provider == "opencode-go" && entry.is_official())
+        {
+            official_count += 1;
+            assert!(entry.api_key.is_none());
+            assert!(!entry.model.headers.contains_key("x-fixture-secret"));
+            assert!(entry.credential_with_env(&keys, |_| None).is_none());
+            assert_eq!(
+                entry.credential_with_env(&keys, env).unwrap().literal(),
+                Some("official-env-key")
+            );
+        }
+        assert_eq!(official_count, 3);
+
+        let custom = catalogue
+            .0
+            .iter()
+            .find(|entry| entry.provider == "opencode-go" && entry.model.id == "custom-decision")
+            .unwrap();
+        let config_without_key = json!({"opencode-go":{"models": config["opencode-go"]["models"]}});
+        let without_key = Catalogue::parse(config_without_key.as_object().unwrap()).unwrap();
+        let custom_without_key = without_key
+            .0
+            .iter()
+            .find(|entry| entry.provider == "opencode-go" && entry.model.id == "custom-decision")
+            .unwrap();
+        assert!(custom_without_key.credential_with_env(&keys, env).is_none());
+
+        let context = json!({"state":{"text":"fixture"},"questions":{"ok":{"type":"bool","instructions":"classify","criteria":{"true":"yes","false":"no"}}}});
+        let operation = Operations::with_client(
+            Cli::parse_from(["pi"]),
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+        );
+        let server = tokio::spawn(capture_system_one_request(listener));
+        let mut result = json!({});
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            operation.perform(custom, &context, &keys, &mut result),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let request = tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .unwrap()
+            .unwrap();
+        let headers = std::str::from_utf8(&request)
+            .unwrap()
+            .split("\r\n\r\n")
+            .next()
+            .unwrap()
+            .to_ascii_lowercase();
+        assert!(headers.starts_with("post /custom/v1/systemone "));
+        assert!(headers.contains("\r\nauthorization: bearer custom-key"));
+        assert!(headers.contains("\r\nx-fixture-secret: custom-header"));
+        assert_eq!(result["answers"]["ok"]["probability"], 0.8);
+    }
+
+    #[tokio::test]
+    async fn opencode_gemini_preserves_bmp_and_png_in_state() {
+        use clap::Parser;
+
+        let operation = Operations::with_client(
+            Cli::parse_from(["pi"]),
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+        );
+        let context = json!({
+            "state": {"text":"fixture", "nested":{"count":2}},
+            "questions": {"ok":{"type":"bool","instructions":"classify","criteria":{"true":"yes","false":"no"}}},
+            "images": [
+                {"type":"image","mimeType":"image/bmp","data":"Qk0="},
+                {"type":"image","mimeType":"image/png","data":"iVBORw0KGgo="}
+            ]
+        });
+        let keys = Keys::parse(&json!({}));
+        for provider in ["opencode", "opencode-go"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}/v1", listener.local_addr().unwrap());
+            let config = json!({provider: {"baseUrl":base, "apiKey":"fixture-key"}});
+            let catalogue = Catalogue::parse(config.as_object().unwrap()).unwrap();
+            let entry = catalogue
+                .0
+                .iter()
+                .find(|entry| entry.provider == provider && entry.model.id == "gemini-decision-1")
+                .unwrap();
+            let server = tokio::spawn(capture_system_one_request(listener));
+            let mut result = json!({});
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                operation.perform(entry, &context, &keys, &mut result),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let request = tokio::time::timeout(Duration::from_secs(10), server)
+                .await
+                .unwrap()
+                .unwrap();
+            let (headers, body) = std::str::from_utf8(&request)
+                .unwrap()
+                .split_once("\r\n\r\n")
+                .unwrap();
+            assert!(headers.starts_with("POST /v1/systemone "));
+            assert!(
+                !headers
+                    .to_ascii_lowercase()
+                    .contains("typesafe-danger-zone-images:")
+            );
+            let body: Value = serde_json::from_str(body).unwrap();
+            assert_eq!(body["model"], "gemini-decision-1");
+            assert_eq!(
+                body["state"],
+                json!([
+                    {"type":"image_url","image_url":{"url":"data:image/bmp;base64,Qk0="}},
+                    {"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}},
+                    context["state"]
+                ])
+            );
+            assert!(body.get("images").is_none());
+            assert!(body.get("assets").is_none());
+            assert_eq!(result["answers"]["ok"]["probability"], 0.8);
+
+            for mode in ["assets", "images"] {
+                let config = json!({provider: {"models":[{
+                    "id":"gemini-decision-1", "type":"classifier", "api":"typesafe-system-one",
+                    "input":["text","image"], "compat":{"imageInput":mode}
+                }]}});
+                let catalogue = Catalogue::parse(config.as_object().unwrap()).unwrap();
+                let entry = catalogue
+                    .0
+                    .iter()
+                    .find(|entry| {
+                        entry.provider == provider && entry.model.id == "gemini-decision-1"
+                    })
+                    .unwrap();
+                assert!(classifier_payload(entry, &context).is_err());
+            }
+        }
     }
 
     #[test]
