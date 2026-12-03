@@ -5058,6 +5058,50 @@ impl crate::session_transaction::SessionTransaction<'_> {
         notify: Option<SubmissionNotify>,
         cancel: &CancellationToken,
     ) -> Result<crate::images::ImageAdmissionResult, crate::document::Error> {
+        self.submit_fitted_user_blocks_inner(
+            request_id, blocks, admission, options, notify, None, cancel,
+        )
+        .await
+    }
+
+    /// Fit user blocks with application entry metadata in this transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn submit_fitted_user_blocks_with_entry(
+        &mut self,
+        request_id: Option<String>,
+        blocks: Vec<serde_json::Value>,
+        admission: &crate::images::UserImageAdmission,
+        options: AdmissionOptions,
+        notify: Option<SubmissionNotify>,
+        entry: crate::input_entry::InputEntry,
+        cancel: &CancellationToken,
+    ) -> Result<crate::images::ImageAdmissionResult, crate::document::Error> {
+        entry
+            .validate()
+            .map_err(|error| crate::document::Error::InvalidSessionAdmission(error.to_string()))?;
+        self.submit_fitted_user_blocks_inner(
+            request_id,
+            blocks,
+            admission,
+            options,
+            notify,
+            Some(entry),
+            cancel,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn submit_fitted_user_blocks_inner(
+        &mut self,
+        request_id: Option<String>,
+        blocks: Vec<serde_json::Value>,
+        admission: &crate::images::UserImageAdmission,
+        options: AdmissionOptions,
+        notify: Option<SubmissionNotify>,
+        input_entry: Option<crate::input_entry::InputEntry>,
+        cancel: &CancellationToken,
+    ) -> Result<crate::images::ImageAdmissionResult, crate::document::Error> {
         use crate::document::Error as DError;
         if let Some(id) =
             self.admission_duplicate(request_id.as_deref(), Some(SubmissionKind::Input))?
@@ -5147,7 +5191,8 @@ impl crate::session_transaction::SessionTransaction<'_> {
             ));
         }
         let prompt_index = self.state.messages.len();
-        let id = self.submit_input(request_id, "blocks".into(), options, notify)?;
+        let id =
+            self.submit_input_inner(request_id, "blocks".into(), options, notify, input_entry)?;
         let submission = self
             .state
             .submissions
@@ -5157,7 +5202,10 @@ impl crate::session_transaction::SessionTransaction<'_> {
         submission.content.clear();
         submission.image_notes = notes.clone();
         let binding = crate::transcript::MessageContentBlocks {
-            message_id: Uuid::new_v4(),
+            message_id: submission
+                .input_entry
+                .as_ref()
+                .map_or_else(Uuid::new_v4, |entry| entry.message_id),
             blocks: output,
         };
         submission.input_blocks = Some(binding.clone());
@@ -17469,7 +17517,7 @@ impl Harness {
         cancel: &CancellationToken,
     ) -> Result<crate::images::ImageAdmissionResult, Error> {
         self.submit_fitted_user_blocks_inner(
-            id, request_id, blocks, admission, options, None, false, cancel,
+            id, request_id, blocks, admission, options, None, false, None, cancel,
         )
         .await
     }
@@ -17493,6 +17541,35 @@ impl Harness {
             options,
             Some(notify),
             false,
+            None,
+            cancel,
+        )
+        .await
+    }
+    /// Fit and admit user blocks carrying application entry metadata.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn submit_fitted_user_blocks_with_entry(
+        &mut self,
+        id: Uuid,
+        request_id: Option<String>,
+        blocks: Vec<serde_json::Value>,
+        admission: &crate::images::UserImageAdmission,
+        options: AdmissionOptions,
+        entry: crate::input_entry::InputEntry,
+        cancel: &CancellationToken,
+    ) -> Result<crate::images::ImageAdmissionResult, Error> {
+        entry
+            .validate()
+            .map_err(|error| Error::Invalid(error.to_string()))?;
+        self.submit_fitted_user_blocks_inner(
+            id,
+            request_id,
+            blocks,
+            admission,
+            options,
+            None,
+            false,
+            Some(entry),
             cancel,
         )
         .await
@@ -17507,6 +17584,7 @@ impl Harness {
         options: AdmissionOptions,
         notify: Option<SubmissionNotify>,
         hold_if_idle: bool,
+        input_entry: Option<crate::input_entry::InputEntry>,
         cancel: &CancellationToken,
     ) -> Result<crate::images::ImageAdmissionResult, Error> {
         if request_id
@@ -17668,6 +17746,13 @@ impl Harness {
                 },
             })?;
             let sid = Uuid::new_v4();
+            let entry_binding =
+                input_entry
+                    .as_ref()
+                    .map(|entry| crate::input_entry::InputEntryBinding {
+                        message_id: input.message_id,
+                        entry: entry.clone(),
+                    });
             state.submissions.push(Submission {
                 kind: SubmissionKind::Input,
                 id: sid,
@@ -17675,7 +17760,7 @@ impl Harness {
                 content: String::new(),
                 image_notes: notes.clone(),
                 input_blocks: Some(input),
-                input_entry: None,
+                input_entry: entry_binding.clone(),
                 on_abort: options.on_abort,
                 status: if place_now {
                     Status::Running
@@ -17704,6 +17789,11 @@ impl Harness {
                 state.messages.push(Message::User {
                     content: String::new(),
                 });
+                if let Some(entry) = &entry_binding {
+                    state
+                        .pending_input_entry_ids
+                        .insert(index, entry.message_id);
+                }
                 state.content_blocks.insert(index, binding);
                 state.auto_compaction_attempted = false;
                 state.retry_state = RetryState::default();
@@ -27262,6 +27352,27 @@ impl Scheduler {
         self.schedule(id);
         Ok(result)
     }
+    /// Fit and schedule user blocks carrying application entry metadata.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn submit_fitted_user_blocks_with_entry(
+        &mut self,
+        id: Uuid,
+        request_id: Option<String>,
+        blocks: Vec<serde_json::Value>,
+        admission: &crate::images::UserImageAdmission,
+        options: AdmissionOptions,
+        entry: crate::input_entry::InputEntry,
+        cancel: &CancellationToken,
+    ) -> Result<crate::images::ImageAdmissionResult, Error> {
+        let result = self
+            .harness
+            .submit_fitted_user_blocks_with_entry(
+                id, request_id, blocks, admission, options, entry, cancel,
+            )
+            .await?;
+        self.schedule(id);
+        Ok(result)
+    }
     /// Fit input blocks with a task notification and schedule the conversation.
     #[allow(clippy::too_many_arguments)]
     pub async fn submit_fitted_user_blocks_with_notification(
@@ -27343,6 +27454,7 @@ impl Scheduler {
                 },
                 None,
                 true,
+                None,
                 cancel,
             )
             .await
