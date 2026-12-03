@@ -543,7 +543,13 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                     dirty = view.fullscreen_mouse(mouse, &args);
                 }
                 Some(InputEvent::Event(Event::Paste(text))) => view.paste_editor_text(&text),
-                Some(InputEvent::Event(Event::Resize(_, _))) => (),
+                Some(InputEvent::Event(Event::Resize(_, _))) => {
+                    view.mouse.clear();
+                    if view.graphics.enabled() {
+                        images::query_cell_size()?;
+                    }
+                    finish_terminal(&mut view, args.tui_mode)?;
+                }
                 #[cfg(any(unix, windows))]
                 Some(InputEvent::CellSize { width, height }) => {
                     images::set_cell_dimensions(width, height);
