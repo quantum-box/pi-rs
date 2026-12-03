@@ -3269,6 +3269,9 @@ if '--pi-rs-extension-v1' in sys.argv:
         context = request['context']
         section = request['type'].split('_', 1)[1]
         result = {'lines': [[{'text': f"Mounted {section} {context['width']} {context['theme']['name']}"}]]}
+    if request['type'] == 'render_widget':
+        context = request['context']
+        result = {'lines': [[{'text': f"Widget {request['key']} {context['width']} {context['theme']['name']}", 'color': 'accent'}]]}
     print(json.dumps({'version':1,'response':{'Ok':result}}))
     sys.exit(0)
 event = json.loads(sys.stdin.readline())['request']['event']
@@ -3407,6 +3410,36 @@ elif event['type'] == 'thinking_level_select' and event['level'] == 'low':
         output_until(&mut master, |text| {
             text.contains("Mounted header 110 light") && text.contains("Mounted footer 110 light")
         });
+    }
+}
+
+#[test]
+fn dynamic_widget_renders_through_native_host_at_current_width_and_theme() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut master, process) = start_theme_extension(
+            root.path(),
+            &["--tui-mode", mode],
+            r#"
+if event['type'] == 'session_start':
+    assert ui('setWidgetRenderer', widgetKey='progress', enabled=True, widgetPlacement='belowEditor') is None
+elif event['type'] == 'thinking_level_select' and event['level'] == 'low':
+    assert ui('setTheme', theme='light') == {'success':True}
+elif event['type'] == 'model_select':
+    assert ui('setWidget', widgetKey='progress', widgetLines=['Static replacement']) is None
+"#,
+        );
+        output_until(&mut master, |text| {
+            text.contains("Widget progress 110 dark")
+        });
+        resize_widget_terminal(&master, &process, 32, 76);
+        output_until(&mut master, |text| text.contains("Widget progress 76 dark"));
+        master.write_all(b"/thinking low\r").unwrap();
+        output_until(&mut master, |text| {
+            text.contains("Widget progress 76 light")
+        });
+        master.write_all(b"/model ollama/alternate\r").unwrap();
+        output_until(&mut master, |text| text.contains("Static replacement"));
     }
 }
 

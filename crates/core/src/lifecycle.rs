@@ -425,8 +425,8 @@ impl ToolHost for LifecycleUiHost {
             return Err("extension UI cancelled".into());
         }
         use crate::UiRequest::{
-            InvalidateFooterRenderer, InvalidateHeaderRenderer, SetFooterRenderer,
-            SetHeaderRenderer,
+            InvalidateFooterRenderer, InvalidateHeaderRenderer, InvalidateWidgetRenderer,
+            SetFooterRenderer, SetHeaderRenderer, SetWidgetRenderer,
         };
         if matches!(
             request,
@@ -434,6 +434,8 @@ impl ToolHost for LifecycleUiHost {
                 | SetFooterRenderer { .. }
                 | InvalidateHeaderRenderer
                 | InvalidateFooterRenderer
+                | SetWidgetRenderer { .. }
+                | InvalidateWidgetRenderer { .. }
         ) {
             let extension = self
                 .extension
@@ -467,6 +469,25 @@ impl ToolHost for LifecycleUiHost {
                 }
                 InvalidateFooterRenderer => {
                     self.ui.invalidate_footer_renderer(owner, cancellation)?
+                }
+                SetWidgetRenderer {
+                    key,
+                    enabled,
+                    placement,
+                } => {
+                    let renderer = enabled
+                        .then(|| {
+                            extension
+                                .widget_renderer(&key)
+                                .ok_or("extension has no renderer for this widget")
+                        })
+                        .transpose()?;
+                    self.ui
+                        .set_widget_renderer(owner, &key, placement, renderer, cancellation)?;
+                }
+                InvalidateWidgetRenderer { key } => {
+                    self.ui
+                        .invalidate_widget_renderer(owner, &key, cancellation)?;
                 }
                 _ => unreachable!("renderer lifecycle request"),
             }

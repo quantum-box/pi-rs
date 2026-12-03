@@ -216,6 +216,47 @@ reload release both mounts. Pi's TypeScript factory also supports arbitrary
 interactive components and a branch-change subscription. Native footer
 renderers receive a fresh snapshot when the branch changes.
 
+## Customize editor widgets
+
+Use `UiRequest::SetWidget` for static text or implement
+`Extension::widget_renderer(key)` and send `UiRequest::SetWidgetRenderer`
+from a terminal presentation lifecycle callback such as `SessionStart`.
+Choose `WidgetPlacement::AboveEditor` (the default on the wire) or
+`WidgetPlacement::BelowEditor`.
+
+```rust
+host.ui(UiRequest::SetWidgetRenderer {
+    key: "progress".into(),
+    enabled: true,
+    placement: WidgetPlacement::BelowEditor,
+}).await?;
+```
+
+`WidgetRenderer` receives a read-only `WidgetRenderContext` with the current
+terminal column count and effective theme. Its styled rows use the same
+semantic theme roles as header and footer renderers. The terminal requests
+fresh rows when the width or theme changes. The owning extension can also
+send `UiRequest::InvalidateWidgetRenderer { key }` when its data changes.
+Empty rows or `None` hide the widget. Renders have a 500 ms deadline and a
+16-row limit.
+
+Static and dynamic widgets share keys, registration order, and the 64-widget
+limit. Setting a key again replaces it and appends it at the selected
+position. Either `enabled: false` or `SetWidget { lines: None, .. }` removes
+the keyed widget from either position. Replacement, removal, session changes,
+and reload cancel outstanding renders and release the mounted renderer. An
+in-process renderer can use `Drop` to release resources when the host drops
+its last reference.
+
+Executable extensions use `setWidgetRenderer` with `widgetKey`, `enabled`,
+and optional `widgetPlacement`, or `invalidateWidgetRenderer` with
+`widgetKey`. The host sends `render_widget` over the existing v1 render
+protocol, with `key` and `context`. Each executable render runs in a fresh
+process, so render state must be available across process invocations. The
+host cancels and reaps active renders on unmount. As with the native header
+and footer, this API provides asynchronous styled rows and explicit
+invalidation. Pi's TypeScript components also have direct access to the TUI.
+
 ## Customize the working indicator
 
 `SetWorkingMessage` changes the working text during an agent turn.
