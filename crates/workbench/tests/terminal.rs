@@ -3258,17 +3258,6 @@ fn start_ui_extension(
     handler: &str,
     autocomplete: &str,
 ) -> (File, Process) {
-    use std::os::unix::fs::PermissionsExt;
-
-    let home = root.join("home");
-    std::fs::create_dir_all(&home).unwrap();
-    std::fs::write(home.join("settings.json"), br#"{"theme":"dark"}"#).unwrap();
-    std::fs::write(
-        home.join("models.json"),
-        br#"{"providers":{"ollama":{"models":[{"id":"fixture","reasoning":true},{"id":"alternate","reasoning":true}]}}}"#,
-    )
-    .unwrap();
-    let extension = root.join("theme-extension.py");
     let fixture = r#"import json, sys
 if '--pi-rs-extension-v1' in sys.argv:
     request = json.load(sys.stdin)
@@ -3297,11 +3286,29 @@ def active():
 def notify(message):
     assert ui('notify', message=message) is None
 "#;
+    let script = format!(
+        "#!/usr/bin/env python3\n{autocomplete}\n{fixture}{handler}\nprint(json.dumps({{'type':'complete','response':{{'Ok':None}}}}), flush=True)\n"
+    );
+    start_ui_extension_script(root, args, &script)
+}
+
+fn start_ui_extension_script(
+    root: &std::path::Path,
+    args: &[&str],
+    script: &str,
+) -> (File, Process) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = root.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("settings.json"), br#"{"theme":"dark"}"#).unwrap();
     std::fs::write(
-        &extension,
-        format!("#!/usr/bin/env python3\n{autocomplete}\n{fixture}{handler}\nprint(json.dumps({{'type':'complete','response':{{'Ok':None}}}}), flush=True)\n"),
+        home.join("models.json"),
+        br#"{"providers":{"ollama":{"models":[{"id":"fixture","reasoning":true},{"id":"alternate","reasoning":true}]}}}"#,
     )
     .unwrap();
+    let extension = root.join("theme-extension.py");
+    std::fs::write(&extension, script).unwrap();
     std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let (mut master, mut slave) = (-1, -1);
@@ -3429,80 +3436,18 @@ if event['type'] == 'session_start':
 }
 
 #[test]
-fn native_dynamic_autocomplete_wraps_applies_and_cancels_in_both_terminal_modes() {
+fn native_dynamic_autocomplete_wraps_and_applies_in_both_terminal_modes() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
-        let (mut master, _process) = start_ui_extension(
-            root.path(),
-            &["--tui-mode", mode],
-            r#"
-if event['type'] == 'session_start':
-    for key in ('inner', 'outer'):
-        assert ui('setAutocompleteCallback', key=key, extension='theme-extension', triggers=[]) is True
-    assert ui('setAutocompleteCallback', key='unknown', extension='missing') is False
-    assert ui('setAutocompleteProvider', key='static', provider={
-        'trigger':'!', 'items':[{'value':'!go','label':'Static choice'}],
-    }) is None
-    notify('Dynamic completion ready')
-elif event['type'] == 'thinking_level_select' and event['level'] == 'low':
-    assert ui('setAutocompleteCallback', key='outer') is True
-    notify('Outer completion released')
-"#,
-            r#"
-def autocomplete(request):
-    import time
-    from pathlib import Path
-    key = request['key']
-    call = request['call']
-    method = call['method']
-    if key == 'outer':
-        if method == 'getSuggestions' and call['draft']['text'] == '#s':
-            return {'type':'delegate', 'call':{
-                'method':'getSuggestions','draft':{'text':'#slow','cursor':5}, 'force':False,
-            }}
-        if method == 'afterDelegate':
-            return None
-        if method != 'afterNext':
-            return {'type':'next'}
-        result = call['result']
-        if result and result['type'] == 'suggestions':
-            for item in result['items']:
-                item['label'] = 'Wrapped ' + item.get('label', item['value'])
-        if result and result['type'] == 'edit' and result['text'].startswith('['):
-            assert call['call']['item']['label'].startswith('Wrapped ')
-            result['text'] = '<' + result['text'][1:-1] + '>'
-        return result
-    draft = call['draft']
-    cursor = draft['cursor']
-    left = draft['text'].encode()[:cursor].decode()
-    if method == 'getSuggestions':
-        if left.endswith('#slow'):
-            Path('autocomplete-slow-started').touch()
-            time.sleep(0.25)
-            Path('autocomplete-slow-finished').touch()
-            return {'type':'suggestions','prefix':'#s','items':[{'value':'#stale','label':'Stale result'}]}
-        if left.endswith('#sf'):
-            return {'type':'suggestions','prefix':'#sf','items':[{'value':'#fast','label':'Fresh result'}]}
-        if left.endswith('#r'):
-            return {'type':'suggestions','prefix':'#r','items':[{'value':'#right','label':'Right result'}]}
-        return None
-    if method == 'applyCompletion' and call['prefix'].startswith(('#', '!')):
-        text = '[' + call['item']['value'] + ']'
-        start = cursor - len(call['prefix'].encode())
-        return {'type':'edit','start':start,'end':cursor,'text':text,'cursor':start+len(text)-1}
-    return None
-"#,
-        );
+        let (mut master, _process) = start_autocomplete_fixture(root.path(), mode, "wrapped");
         output_until(&mut master, |text| {
             text.contains("Dynamic completion ready")
         });
         master.write_all(b"tail\x01(#r").unwrap();
         output_until(&mut master, |text| text.contains("Wrapped Right result"));
-        // Send the next keystroke with Tab to exercise input ordering while
-        // the executable callback resolves asynchronously.
-        master.write_all(b"\tX").unwrap();
+        master.write_all(b"\t").unwrap();
         output_until(&mut master, |text| {
-            completion_terminal_text(text).contains("(<#rightX>tail")
+            completion_terminal_text(text).contains("(<#right>tail")
         });
 
         master.write_all(b"\x05\x15!g").unwrap();
@@ -3512,28 +3457,14 @@ def autocomplete(request):
             completion_terminal_text(text).contains("<!go>")
         });
 
-        master.write_all(b"\x05\x15#s").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !root.path().join("autocomplete-slow-started").exists() {
-            assert!(
-                Instant::now() < deadline,
-                "slow completion did not start in {mode}"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        master.write_all(b"f").unwrap();
-        output_until(&mut master, |text| {
-            assert!(!text.contains("Stale result"));
-            text.contains("Wrapped Fresh result")
-        });
-        assert!(!root.path().join("autocomplete-slow-finished").exists());
-
         master.write_all(b"\x15/hotk").unwrap();
         output_until(&mut master, |text| text.contains("Wrapped hotkeys"));
         master.write_all(b"\t").unwrap();
         output_until(&mut master, |text| text.contains("/hotkeys"));
 
-        master.write_all(b"\x15/thinking low\r").unwrap();
+        master.write_all(b"\x1b[Z").unwrap();
+        output_until(&mut master, |text| text.contains("Thinking level: minimal"));
+        master.write_all(b"\x1b[Z").unwrap();
         output_until(&mut master, |text| {
             text.contains("Outer completion released")
         });
@@ -3545,6 +3476,290 @@ def autocomplete(request):
         master.write_all(b"\t").unwrap();
         output_until(&mut master, |text| {
             completion_terminal_text(text).contains("[#right]")
+        });
+    }
+}
+
+fn start_autocomplete_fixture(
+    root: &std::path::Path,
+    mode: &str,
+    scenario: &str,
+) -> (File, Process) {
+    // The runner's stdout is reserved for libtest. Send extension replies to
+    // the original stdout on fd 3, without starting a Python interpreter for
+    // every callback inside the host's deadline.
+    let executable = std::env::current_exe().unwrap();
+    let executable = shell_words::quote(executable.to_str().unwrap());
+    let script = format!(
+        "#!/bin/sh\nPI_RS_TEST_AUTOCOMPLETE={scenario} exec {executable} --exact autocomplete_fixture_process --nocapture 3>&1 >/dev/null\n"
+    );
+    start_ui_extension_script(root, &["--tui-mode", mode], &script)
+}
+
+#[test]
+fn autocomplete_fixture_process() {
+    use serde_json::{Value, json};
+
+    let Ok(scenario) = std::env::var("PI_RS_TEST_AUTOCOMPLETE") else {
+        return;
+    };
+    // The fixture launcher duplicates the protocol stdout onto fd 3.
+    let mut output = unsafe { File::from_raw_fd(3) };
+    let mut input = std::io::stdin().lock();
+    let mut line = String::new();
+    input.read_line(&mut line).unwrap();
+    let request: Value = serde_json::from_str(&line).unwrap();
+    let reply = match request["type"].as_str() {
+        Some("describe") => json!({
+            "id":"theme-extension", "dependencies":[], "commands":[], "tools":[],
+            "lifecycle_hook":true, "lifecycle_host_calls":true, "session_lifecycle_hook":true,
+            "model_selection_hook":true, "autocomplete_hook":true,
+        }),
+        Some("autocomplete") => autocomplete_fixture_reply(&request, scenario == "gated"),
+        _ => {
+            let mut ui = |request: Value| {
+                writeln!(output, "{}", json!({"type":"ui","request":request})).unwrap();
+                output.flush().unwrap();
+                line.clear();
+                input.read_line(&mut line).unwrap();
+                serde_json::from_str::<Value>(&line).unwrap()["Ok"].clone()
+            };
+            let event = &request["request"]["event"];
+            if event["type"] == "session_start" {
+                let keys: &[_] =
+                    if scenario == "gated" && !std::path::Path::new("gate-suggestions").exists() {
+                        &["inner"]
+                    } else {
+                        &["inner", "outer"]
+                    };
+                for key in keys {
+                    assert_eq!(
+                        ui(json!({"method":"setAutocompleteCallback","key":key,
+                        "extension":"theme-extension","triggers":[]})),
+                        true
+                    );
+                }
+                if scenario == "wrapped" {
+                    assert_eq!(
+                        ui(json!({"method":"setAutocompleteCallback","key":"unknown",
+                        "extension":"missing"})),
+                        false
+                    );
+                    ui(json!({"method":"setAutocompleteProvider","key":"static",
+                        "provider":{"trigger":"!","items":[{"value":"!go","label":"Static choice"}]}}));
+                }
+                ui(json!({"method":"notify","message":"Dynamic completion ready"}));
+            } else if event["type"] == "thinking_level_select" && event["level"] == "low" {
+                assert_eq!(
+                    ui(json!({"method":"setAutocompleteCallback","key":"outer"})),
+                    true
+                );
+                ui(json!({"method":"notify","message":"Outer completion released"}));
+            }
+            writeln!(
+                output,
+                "{}",
+                json!({"type":"complete","response":{"Ok":null}})
+            )
+            .unwrap();
+            return;
+        }
+    };
+    writeln!(output, "{}", json!({"version":1,"response":{"Ok":reply}})).unwrap();
+}
+
+fn autocomplete_fixture_reply(request: &serde_json::Value, gated: bool) -> serde_json::Value {
+    use serde_json::{Value, json};
+
+    fn wait_for_release() -> bool {
+        let port = std::fs::read_to_string("autocomplete-gate").unwrap();
+        let mut socket = std::net::TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+        socket.write_all(b"S").unwrap();
+        let mut release = [0];
+        socket.read_exact(&mut release).is_ok() && release == *b"R"
+    }
+
+    let call = &request["call"];
+    let method = call["method"].as_str().unwrap();
+    if request["key"] == "outer" {
+        if gated {
+            return if method == "getSuggestions" && call["draft"]["text"] == "#" {
+                json!({"type":"delegate","call":{
+                    "method":"getSuggestions","draft":{"text":"#slow","cursor":5},"force":false,
+                }})
+            } else {
+                Value::Null
+            };
+        }
+        if method != "afterNext" {
+            return json!({"type":"next"});
+        }
+        let mut result = call["result"].clone();
+        if let Some(items) = result.get_mut("items").and_then(Value::as_array_mut) {
+            for item in items {
+                let label = item["label"]
+                    .as_str()
+                    .or_else(|| item["value"].as_str())
+                    .unwrap();
+                item["label"] = json!(format!("Wrapped {label}"));
+            }
+        }
+        if let Some(text) = result["text"]
+            .as_str()
+            .and_then(|text| text.strip_prefix('['))
+        {
+            assert!(
+                call["call"]["item"]["label"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Wrapped ")
+            );
+            result["text"] = json!(format!("<{}>", text.strip_suffix(']').unwrap()));
+        }
+        return result;
+    }
+
+    let draft = &call["draft"];
+    let cursor = draft["cursor"].as_u64().unwrap() as usize;
+    let left = &draft["text"].as_str().unwrap()[..cursor];
+    if method == "getSuggestions" {
+        let (prefix, value, label) = if !gated && left.ends_with("#r") {
+            ("#r", "#right", "Right result")
+        } else if gated && left.ends_with("#f") {
+            ("#f", "#fresh", "Fresh result")
+        } else if gated && left == "#slow" {
+            if !wait_for_release() {
+                return Value::Null;
+            }
+            ("#", "#stale", "Stale result")
+        } else if gated && left.ends_with('#') {
+            ("#", "#right", "Right result")
+        } else {
+            return Value::Null;
+        };
+        return json!({"type":"suggestions","prefix":prefix,"items":[{"value":value,"label":label}]});
+    }
+    if method == "applyCompletion" {
+        let prefix = call["prefix"].as_str().unwrap();
+        if prefix.starts_with(['#', '!']) && (!gated || wait_for_release()) {
+            let value = call["item"]["value"].as_str().unwrap();
+            let text = if gated {
+                format!("<{value}>")
+            } else {
+                format!("[{value}]")
+            };
+            let start = cursor - prefix.len();
+            return json!({"type":"edit","start":start,"end":cursor,"text":text,
+                "cursor":start+text.len()-1});
+        }
+    }
+    Value::Null
+}
+
+fn start_gated_autocomplete(
+    root: &std::path::Path,
+    mode: &str,
+) -> (File, Process, std::net::TcpListener) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    std::fs::write(
+        root.join("autocomplete-gate"),
+        listener.local_addr().unwrap().port().to_string(),
+    )
+    .unwrap();
+    let (mut master, process) = start_autocomplete_fixture(root, mode, "gated");
+    output_until(&mut master, |text| {
+        text.contains("Dynamic completion ready")
+    });
+    (master, process, listener)
+}
+
+fn wait_for_autocomplete_callback(
+    listener: &std::net::TcpListener,
+    mode: &str,
+    master: &mut File,
+) -> std::net::TcpStream {
+    let socket = std::cell::Cell::new(None);
+    output_until_with_timeout(master, Duration::from_secs(5), |_| {
+        // Keep draining the PTY while the callback starts. In fullscreen
+        // mode the frame can span multiple reads before the next key is read.
+        match listener.accept() {
+            Ok((connection, _)) => {
+                socket.set(Some(connection));
+                true
+            }
+            Err(error)
+                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
+            {
+                false
+            }
+            Err(error) => panic!("waiting for autocomplete callback in {mode}: {error}"),
+        }
+    });
+    let mut socket = socket.into_inner().unwrap();
+    prepare_gate(&socket);
+    let mut started = [0];
+    socket.read_exact(&mut started).unwrap();
+    assert_eq!(started, *b"S");
+    socket
+}
+
+#[test]
+fn native_dynamic_autocomplete_queues_input_during_apply_in_both_terminal_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut master, _process, gate) = start_gated_autocomplete(root.path(), mode);
+        master.write_all(b"tail\x01(#").unwrap();
+        output_until(&mut master, |text| {
+            completed_frame(text, |body| body.contains("Right result"))
+        });
+        master.write_all(b"\t").unwrap();
+        let mut apply = wait_for_autocomplete_callback(&gate, mode, &mut master);
+
+        // The fixture has entered ApplyCompletion and cannot reply until X
+        // has been written to the terminal.
+        master.write_all(b"X").unwrap();
+        apply.write_all(b"R").unwrap();
+        output_until(&mut master, |text| {
+            completion_terminal_text(text).contains("(<#rightX>tail")
+        });
+    }
+}
+
+#[test]
+fn native_dynamic_autocomplete_cancels_stale_suggestions_in_both_terminal_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("gate-suggestions"), "").unwrap();
+        let (mut master, _process, gate) = start_gated_autocomplete(root.path(), mode);
+        master.write_all(b"#").unwrap();
+        let mut stale = wait_for_autocomplete_callback(&gate, mode, &mut master);
+        master.write_all(b"f").unwrap();
+        assert_eq!(stale.read(&mut [0]).unwrap(), 0, "{mode}");
+        output_until(&mut master, |text| {
+            assert!(!text.contains("Stale result"), "{mode}");
+            text.contains("Fresh result")
+        });
+    }
+}
+
+#[test]
+fn native_dynamic_autocomplete_falls_back_when_apply_times_out_in_both_terminal_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut master, _process, gate) = start_gated_autocomplete(root.path(), mode);
+        master.write_all(b"#").unwrap();
+        output_until(&mut master, |text| {
+            completed_frame(text, |body| body.contains("Right result"))
+        });
+        master.write_all(b"\t").unwrap();
+        let mut apply = wait_for_autocomplete_callback(&gate, mode, &mut master);
+
+        // Keep the gate closed. The host deadline must cancel the child and
+        // apply the selected item using the default edit.
+        assert_eq!(apply.read(&mut [0]).unwrap(), 0, "{mode}");
+        output_until(&mut master, |text| {
+            completion_terminal_text(text).contains("#right")
         });
     }
 }
