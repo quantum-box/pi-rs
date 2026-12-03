@@ -262,6 +262,7 @@ struct ReaderControls {
     share_ready: tokio::sync::watch::Receiver<bool>,
     registry: pi_rs::Registry,
     lifecycle_timeout: std::time::Duration,
+    rpc_selection_hooks: Option<RpcSelectionHooks>,
     trace: bool,
     terminal_managed: bool,
     shell: ShellRunner,
@@ -1049,6 +1050,9 @@ async fn run_worker(
     let shared_resources = Arc::new(Mutex::new(runtime.resources.clone()));
     let (resources_ready, ready_receiver) = tokio::sync::watch::channel(!discover_resources);
     let (share_ready, share_receiver) = tokio::sync::watch::channel(false);
+    let rpc_selection_hooks = (args.mode == Some(super::OutputMode::Rpc)
+        && runtime.registry.has_model_selection_hooks())
+    .then(|| RpcSelectionHooks::start(runtime.registry.clone(), args.tool_timeout(), args.trace));
     read_requests(
         commands,
         inputs.clone(),
@@ -1066,6 +1070,7 @@ async fn run_worker(
             share_ready: share_receiver,
             registry: runtime.registry.clone(),
             lifecycle_timeout: args.tool_timeout(),
+            rpc_selection_hooks: rpc_selection_hooks.clone(),
             trace: args.trace,
             terminal_managed: args.terminal_managed_worker,
             shell: ShellRunner {
@@ -1323,16 +1328,10 @@ async fn run_worker(
                 )
             {
                 let states = session.extension_states();
-                if args.mode == Some(super::OutputMode::Rpc)
+                if let Some(hooks) = &rpc_selection_hooks
                     && matches!(event, LifecycleEvent::ThinkingLevelSelect { .. })
                 {
-                    spawn_rpc_thinking_hook(
-                        runtime.registry.clone(),
-                        event,
-                        states,
-                        args.tool_timeout(),
-                        args.trace,
-                    );
+                    drop(hooks.enqueue(event, states));
                     output(json!({"type":"selection_notified","id":id}));
                     continue;
                 }
@@ -1340,7 +1339,9 @@ async fn run_worker(
                     |notification: pi_rs::Notification<'_>| observe(notification, args.trace);
                 tokio::select! {
                     _ = async {
-                        if args.terminal_managed_worker {
+                        if let Some(hooks) = &rpc_selection_hooks {
+                            let _ = hooks.enqueue(event, states).await;
+                        } else if args.terminal_managed_worker {
                             pi_rs::notify_extension_lifecycle_filtered_with_ui(
                                 &runtime.registry, event, &states, args.tool_timeout(),
                                 &mut observer, |_| true,
@@ -2434,6 +2435,7 @@ fn read_requests(
         share_ready,
         registry,
         lifecycle_timeout,
+        rpc_selection_hooks,
         trace,
         terminal_managed,
         snapshot,
@@ -2457,6 +2459,7 @@ fn read_requests(
         resources_ready: resources_ready.clone(),
         registry,
         lifecycle_timeout,
+        rpc_selection_hooks,
         trace,
     });
     let share_slots = Arc::new(tokio::sync::Semaphore::new(1));
@@ -3074,9 +3077,7 @@ fn select_live_model(
             .to_owned();
         let level = args.thinking.as_deref().unwrap_or("off").to_owned();
         let adopted = adopted.clone();
-        let registry = processor.registry.clone();
-        let lifecycle_timeout = processor.lifecycle_timeout;
-        let trace = processor.trace;
+        let hooks = processor.rpc_selection_hooks.clone();
         live.control.submit_thinking(selection, move |result| {
             control_response(
                 "select_live_model",
@@ -3084,17 +3085,14 @@ fn select_live_model(
                 result.map(|states| {
                     *adopted.lock().expect("adopted RPC model") =
                         Some((args, adapter, reported_thinking));
-                    if registry.has_model_selection_hooks() {
-                        spawn_rpc_thinking_hook(
-                            registry,
+                    if let Some(hooks) = hooks {
+                        drop(hooks.enqueue(
                             LifecycleEvent::ThinkingLevelSelect {
                                 level,
                                 previous_level,
                             },
                             states,
-                            lifecycle_timeout,
-                            trace,
-                        );
+                        ));
                     }
                     serde_json::Value::Null
                 }),
@@ -3114,19 +3112,54 @@ fn select_live_model(
     Ok(true)
 }
 
-fn spawn_rpc_thinking_hook(
-    registry: pi_rs::Registry,
+struct RpcSelectionNotification {
     event: LifecycleEvent,
     states: pi_rs::ExtensionStates,
-    timeout: std::time::Duration,
-    trace: bool,
-) {
-    tokio::spawn(async move {
-        pi_rs::notify_extension_lifecycle(&registry, event, &states, timeout, &mut |event| {
-            observe(event, trace)
-        })
-        .await;
-    });
+    done: oneshot::Sender<()>,
+}
+
+#[derive(Clone)]
+struct RpcSelectionHooks(mpsc::UnboundedSender<RpcSelectionNotification>);
+
+impl RpcSelectionHooks {
+    fn start(registry: pi_rs::Registry, timeout: std::time::Duration, trace: bool) -> Self {
+        let (sender, mut receiver) = mpsc::unbounded_channel::<RpcSelectionNotification>();
+        tokio::spawn(async move {
+            while let Some(RpcSelectionNotification {
+                event,
+                states,
+                done,
+            }) = receiver.recv().await
+            {
+                pi_rs::notify_extension_lifecycle(
+                    &registry,
+                    event,
+                    &states,
+                    timeout,
+                    &mut |event| observe(event, trace),
+                )
+                .await;
+                let _ = done.send(());
+            }
+        });
+        Self(sender)
+    }
+
+    // Both idle and live thinking changes enqueue before acknowledging the
+    // RPC. Model selection waits here behind earlier executable callbacks.
+    fn enqueue(
+        &self,
+        event: LifecycleEvent,
+        states: pi_rs::ExtensionStates,
+    ) -> oneshot::Receiver<()> {
+        let (done, completion) = oneshot::channel();
+        let _ = self.0.send(RpcSelectionNotification {
+            event,
+            states,
+            done,
+        });
+        completion
+    }
 }
 
 fn control_response(

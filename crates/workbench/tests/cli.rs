@@ -4849,21 +4849,27 @@ else:
 fn rpc_notifies_native_extensions_of_actual_model_and_thinking_changes() {
     use std::os::unix::fs::PermissionsExt;
     let directory = tempfile::tempdir().unwrap();
+    let gate = TcpListener::bind("127.0.0.1:0").unwrap();
+    gate.set_nonblocking(true).unwrap();
     std::fs::write(
         directory.path().join("models.json"),
         json!({"providers":{"ollama":{"models":[
-            {"id":"alpha", "reasoning":true}, {"id":"beta", "reasoning":true}
+            {"id":"alpha", "reasoning":true}, {"id":"beta", "reasoning":true},
+            {"id":"gamma", "reasoning":false}
         ]}}})
         .to_string(),
     )
     .unwrap();
     let extension = directory.path().join("selection.py");
     std::fs::write(&extension, r##"#!/usr/bin/env python3
-import json, os, sys
+import json, os, socket, sys
 request = json.load(sys.stdin)
 if request['type'] == 'describe':
     result = {'id':'selection', 'dependencies':[], 'commands':[], 'tools':[], 'lifecycle_hook':True, 'model_selection_hook':True}
 elif request['type'] == 'lifecycle':
+    if request['event']['type'] == 'thinking_level_select' and request['event']['level'] == 'low':
+        with socket.create_connection(('127.0.0.1', int(os.environ['SELECTION_GATE_PORT'])), timeout=15) as gate:
+            assert gate.recv(1) == b'R'
     with open(os.path.join(os.environ['PI_RS_HOME'], 'events.jsonl'), 'a') as log:
         log.write(json.dumps(request['event']) + '\n')
     result = None
@@ -4875,6 +4881,10 @@ print(json.dumps({'version':1, 'response':{'Ok':result}}))
     let mut child = Command::new(env!("CARGO_BIN_EXE_pi"))
         .current_dir(directory.path())
         .env("PI_RS_HOME", directory.path())
+        .env(
+            "SELECTION_GATE_PORT",
+            gate.local_addr().unwrap().port().to_string(),
+        )
         .args([
             "--mode",
             "rpc",
@@ -4907,14 +4917,38 @@ print(json.dumps({'version':1, 'response':{'Ok':result}}))
             }
         }
     });
+    let mut thinking_hook: Option<TcpStream> = None;
     for request in [
         json!({"id":"think", "type":"set_thinking_level", "level":"low"}),
         json!({"id":"same-think", "type":"set_thinking_level", "level":"low"}),
         json!({"id":"model", "type":"set_model", "provider":"ollama", "modelId":"beta"}),
         json!({"id":"same-model", "type":"set_model", "provider":"ollama", "modelId":"beta"}),
+        json!({"id":"clamp", "type":"set_model", "provider":"ollama", "modelId":"gamma"}),
+        json!({"id":"same-clamp", "type":"set_model", "provider":"ollama", "modelId":"gamma"}),
     ] {
         writeln!(input, "{request}").unwrap();
         input.flush().unwrap();
+        if request["id"] == "model" {
+            // The earlier thinking RPC must acknowledge while its extension
+            // is still blocked. Give the subsequent model hook the chance to
+            // overtake it before releasing the gate, as it did on main.
+            let wait_until = Instant::now() + Duration::from_secs(2);
+            let early = loop {
+                match receive.recv_timeout(wait_until.saturating_duration_since(Instant::now())) {
+                    Ok(value) if value["type"] == "response" && value["id"] == "model" => {
+                        break Some(value);
+                    }
+                    Ok(_) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break None,
+                    Err(error) => panic!("RPC stopped with the thinking hook held: {error}"),
+                }
+            };
+            thinking_hook.take().unwrap().write_all(b"R").unwrap();
+            if let Some(response) = early {
+                assert_eq!(response["success"], true, "{response}");
+                continue;
+            }
+        }
         loop {
             let response = receive
                 .recv_timeout(Duration::from_secs(20))
@@ -4926,6 +4960,24 @@ print(json.dumps({'version':1, 'response':{'Ok':result}}))
                 assert_eq!(response["success"], true, "{response}");
                 break;
             }
+        }
+        if request["id"] == "think" {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            thinking_hook = Some(loop {
+                match gate.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => {
+                        let _ = child.kill();
+                        panic!("thinking hook did not connect: {error}");
+                    }
+                }
+            });
         }
     }
     writeln!(input, "{{\"type\":\"shutdown\"}}").unwrap();
@@ -4942,7 +4994,7 @@ print(json.dumps({'version':1, 'response':{'Ok':result}}))
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events.len(), 4, "{events:?}");
     assert_eq!(
         events[0],
         json!({"type":"thinking_level_select", "level":"low", "previousLevel":"off"})
@@ -4951,6 +5003,14 @@ print(json.dumps({'version':1, 'response':{'Ok':result}}))
     assert_eq!(events[1]["previousModel"]["id"], "alpha");
     assert_eq!(events[1]["model"]["id"], "beta");
     assert_eq!(events[1]["source"], "set");
+    assert_eq!(
+        events[2],
+        json!({"type":"thinking_level_select", "level":"off", "previousLevel":"low"})
+    );
+    assert_eq!(events[3]["type"], "model_select");
+    assert_eq!(events[3]["previousModel"]["id"], "beta");
+    assert_eq!(events[3]["model"]["id"], "gamma");
+    assert_eq!(events[3]["source"], "set");
 }
 
 #[cfg(unix)]
