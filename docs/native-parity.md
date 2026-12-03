@@ -1061,12 +1061,16 @@ session publishes to its own stream. Failed or aborted attempts can leave
 blocks open, and model block completion carries display data independently of
 subsequent execution.
 
-Upstream Pi finalizes OpenAI Responses tool arguments at `output_item.done`.
-The SDK keeps the raw arguments from that boundary when the terminal response
-repeats the same JSON value with different formatting. pi-rs rejects a
-conflicting terminal value after publishing the block, so the streamed block
-and the call eligible for execution cannot diverge. The legacy model stream
-continues to emit append-only argument suffixes, including terminal whitespace.
+Upstream Pi replaces provisional OpenAI Responses arguments on
+`function_call_arguments.done`, finalizes them at `output_item.done`, and
+keeps that result when the response completes. pi-rs accepts equivalent
+JSON snapshots at both boundaries and at response completion. It compares
+decimal values exactly, including integers beyond a machine word, and
+preserves the provider's `output_item.done` bytes in SDK End and completion
+events. The legacy model stream keeps its append-only argument bytes,
+including any terminal whitespace it can append. pi-rs rejects a conflicting
+value once a complete argument snapshot has arrived. Upstream can replace an
+earlier value before the item closes, and ignores later terminal arguments.
 [Pi event contract](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/ai/src/types.ts#L842-L866)
 [Pi Responses block indexing and finalization](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/ai/src/api/openai-responses-shared.ts#L595-L619)
 [Pi retry handling](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/coding-agent/src/core/agent-session.ts#L3985-L4023)

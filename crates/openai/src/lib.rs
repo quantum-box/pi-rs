@@ -1,6 +1,7 @@
 //! OpenAI Responses transport for ChatGPT plan OAuth credentials.
 //!
 //! Credential acquisition and renewal are the responsibility of the caller.
+mod argument_json;
 mod codex_ws;
 mod grammar;
 pub mod oauth;
@@ -1545,12 +1546,28 @@ fn response_error(code: Option<&str>, status: Option<reqwest::StatusCode>) -> Er
     }
 }
 
-fn equivalent_tool_arguments(left: &str, right: &str) -> bool {
-    left == right
-        || matches!(
-            (serde_json::from_str::<Value>(left), serde_json::from_str::<Value>(right)),
-            (Ok(left), Ok(right)) if left == right
-        )
+fn function_argument_suffix(
+    current: &str,
+    incoming: &str,
+    has_snapshot: bool,
+    closed: bool,
+) -> Result<String> {
+    let suffix = incoming.strip_prefix(current);
+    if (!closed && !has_snapshot && suffix.is_some())
+        || argument_json::equivalent(current, incoming)
+    {
+        return Ok(if closed {
+            ""
+        } else {
+            suffix.unwrap_or_default()
+        }
+        .into());
+    }
+    Err(Error::Model(if closed {
+        "OpenAI tool arguments changed after item closure".into()
+    } else {
+        "OpenAI tool call changed during stream".into()
+    }))
 }
 
 #[async_trait::async_trait]
@@ -2442,7 +2459,8 @@ impl OpenAiResponses {
         let stream: pi_rs_core::DetailedModelStream = Box::pin(async_stream::try_stream! {
             let mut started = false;
             let mut calls: BTreeMap<u64, ToolCall> = BTreeMap::new();
-            let mut closed_calls = std::collections::BTreeSet::new();
+            let mut closed_calls = BTreeSet::new();
+            let mut function_snapshots = BTreeSet::new();
             let mut grammar_inputs: BTreeMap<u64, grammar::Input> = BTreeMap::new();
             let mut reasoning: BTreeMap<u64, String> = BTreeMap::new();
             let mut text_items: BTreeMap<u64, String> = BTreeMap::new();
@@ -2569,24 +2587,27 @@ impl OpenAiResponses {
                         if item.get("call_id").is_some_and(|id| id != &call.id) || item.get("name").is_some_and(|name| name != &call.name) { Err(Error::Model("OpenAI tool call changed during stream".into()))?; }
                         if let Some(value) = item.get("arguments") {
                             let final_arguments = value.as_str().ok_or_else(|| Error::Model("invalid OpenAI tool arguments".into()))?;
-                            // Compatible servers can put an unfinished snapshot in item.done
-                            // and send complete arguments with response.completed.
+                            // A compatibility server may send an unfinished item snapshot
+                            // and only supply full arguments in response.completed.
+                            let complete = serde_json::from_str::<&serde_json::value::RawValue>(final_arguments).is_ok();
                             if final_arguments.is_empty()
-                                || (kind == "response.output_item.done"
-                                    && serde_json::from_str::<serde::de::IgnoredAny>(final_arguments).is_err())
+                                || (kind == "response.output_item.done" && !complete)
                             {
                                 continue;
                             }
-                            if closed_calls.contains(&index) {
-                                if !equivalent_tool_arguments(&call.arguments, final_arguments) {
-                                    Err(Error::Model("OpenAI tool arguments changed after item closure".into()))?;
-                                }
-                                continue;
+                            let closed = closed_calls.contains(&index);
+                            let suffix = function_argument_suffix(
+                                &call.arguments, final_arguments, function_snapshots.contains(&index), closed,
+                            )?;
+                            if complete {
+                                function_snapshots.insert(index);
                             }
-                            let suffix = final_arguments.strip_prefix(&call.arguments).ok_or_else(|| Error::Model("OpenAI tool call changed during stream".into()))?.to_owned();
                             call.arguments.push_str(&suffix);
                             if !suffix.is_empty() { yield (pi_rs_core::EnrichedModelEvent::Legacy(ModelEvent::ToolCallDelta(ToolCallDelta { index, id:String::new(), name:String::new(), arguments:suffix }))).into(); }
                             if kind == "response.output_item.done" && tool_call_boundaries && closed_calls.insert(index) {
+                                // End carries the provider's item snapshot. A formatting
+                                // rewrite needs no delta in the append-only stream.
+                                call.arguments = final_arguments.to_owned();
                                 yield pi_rs_core::DetailedModelEvent::tool_call_end(index, call.clone());
                             }
                         }
@@ -2612,19 +2633,9 @@ impl OpenAiResponses {
                             } else {
                                 if item["type"] != "function_call" { Err(Error::Model("OpenAI tool call changed during stream".into()))?; }
                                 let final_arguments = field(item, "arguments")?;
-                                if closed_calls.contains(index) {
-                                    // The SDK already published item.done. Accept a repeated
-                                    // JSON value without changing the published bytes.
-                                    if !equivalent_tool_arguments(&call.arguments, final_arguments) {
-                                        Err(Error::Model("OpenAI tool arguments changed after item closure".into()))?;
-                                    }
-                                    continue;
-                                }
-                                let suffix = match final_arguments.strip_prefix(&call.arguments) {
-                                    Some(suffix) => suffix.to_owned(),
-                                    None if equivalent_tool_arguments(&call.arguments, final_arguments) => continue,
-                                    None => Err(Error::Model("OpenAI tool call changed during stream".into()))?,
-                                };
+                                let suffix = function_argument_suffix(
+                                    &call.arguments, final_arguments, function_snapshots.contains(index), closed_calls.contains(index),
+                                )?;
                                 call.arguments.push_str(&suffix);
                                 suffix
                             };
@@ -4856,139 +4867,272 @@ mod tests {
         assert_eq!(fallback.wire_tools.declarations[0]["type"], "function");
     }
 
+    fn tool_argument_fixture(
+        initial: &'static str,
+        arguments_done: Option<&'static str>,
+        item_arguments: Option<&'static str>,
+        terminal: &'static str,
+    ) -> (OpenAiResponses, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(10))
+                    }
+                    Err(error) => panic!("fixture accept failed: {error}"),
+                }
+            };
+            socket.set_nonblocking(false).unwrap();
+            socket
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let _ = socket.read(&mut [0; 8192]).unwrap();
+            let item =
+                json!({"type":"function_call","call_id":"c1","name":"read","arguments":terminal});
+            let mut events = vec![
+                json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"c1","name":"read","arguments":initial}}),
+            ];
+            if let Some(arguments) = arguments_done {
+                events.push(json!({"type":"response.function_call_arguments.done","output_index":0,"arguments":arguments}));
+            }
+            if let Some(arguments) = item_arguments {
+                events.push(
+                json!({"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"c1","name":"read","arguments":arguments}}),
+            );
+            }
+            events.push(json!({"type":"response.completed","response":{"status":"completed","output":[item]}}));
+            let events = events
+                .iter()
+                .map(|event| format!("data: {event}\n\n"))
+                .collect::<String>();
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}", events.len()).unwrap();
+        });
+        let model =
+            OpenAiResponses::new_api(&format!("http://{address}/responses"), "fixture".into())
+                .unwrap();
+        (model, server)
+    }
+
     #[tokio::test]
     async fn final_tool_arguments_can_arrive_on_item_or_completion() {
-        use std::io::{Read, Write};
         const FINAL: &str = r#"{"path":"hello"}"#;
         const PADDING: &str = "{\"path\":\"hello\"} \n";
         const REFORMATTED: &str = r#"{ "path" : "hello" }"#;
         const CHANGED: &str = r#"{"path":"different"}"#;
-        for (initial, item_arguments, opt_in, terminal, expected) in [
-            (r#"{"path":"#, None, true, FINAL, Some(FINAL)),
-            ("", Some(""), true, FINAL, Some(FINAL)),
-            ("", Some(r#"{"path":"#), true, FINAL, Some(FINAL)),
-            ("", Some(r#"{"path":"#), false, FINAL, Some(FINAL)),
-            (r#"{"path":"#, Some(""), true, FINAL, Some(FINAL)),
+        const BIG: &str = r#"{"x":18446744073709551616,"y":-12.50}"#;
+        const BIG_REFORMATTED: &str = r#"{ "y": -125e-1, "x": 184467440737095516160e-1 }"#;
+        const BIG_CHANGED: &str = r#"{"y":-12.5,"x":18446744073709551617}"#;
+
+        // The legacy stream retains its append-only bytes. The detailed stream
+        // can give End the authoritative item.done representation.
+        for (initial, arguments_done, item, terminal, legacy, sdk_delta, sdk_end, sdk_final) in [
             (
                 r#"{"path":"#,
-                Some(r#"{"path":"hello"}"#),
-                true,
+                None,
+                None,
                 FINAL,
+                Some(FINAL),
+                FINAL,
+                None,
+                Some(FINAL),
+            ),
+            (
+                "",
+                None,
+                Some(""),
+                FINAL,
+                Some(FINAL),
+                FINAL,
+                None,
+                Some(FINAL),
+            ),
+            (
+                "",
+                None,
+                Some(r#"{"path":"#),
+                FINAL,
+                Some(FINAL),
+                FINAL,
+                None,
                 Some(FINAL),
             ),
             (
                 r#"{"path":"#,
-                Some(r#"{"path":"hello"}"#),
-                false,
+                None,
+                Some(FINAL),
                 FINAL,
                 Some(FINAL),
+                FINAL,
+                Some(FINAL),
+                Some(FINAL),
             ),
-            ("", Some(FINAL), false, PADDING, Some(PADDING)),
-            ("", Some(FINAL), true, PADDING, Some(FINAL)),
-            ("", Some(FINAL), false, REFORMATTED, Some(FINAL)),
-            ("", Some(FINAL), true, REFORMATTED, Some(FINAL)),
-            ("", Some(FINAL), false, CHANGED, None),
-            ("", Some(FINAL), true, CHANGED, None),
+            (
+                "",
+                None,
+                Some(FINAL),
+                PADDING,
+                Some(PADDING),
+                FINAL,
+                Some(FINAL),
+                Some(FINAL),
+            ),
+            (
+                "",
+                None,
+                Some(FINAL),
+                REFORMATTED,
+                Some(FINAL),
+                FINAL,
+                Some(FINAL),
+                Some(FINAL),
+            ),
+            (
+                "",
+                None,
+                Some(FINAL),
+                CHANGED,
+                None,
+                FINAL,
+                Some(FINAL),
+                None,
+            ),
+            (
+                "",
+                Some(BIG),
+                Some(BIG_REFORMATTED),
+                BIG,
+                Some(BIG),
+                BIG,
+                Some(BIG_REFORMATTED),
+                Some(BIG_REFORMATTED),
+            ),
+            (
+                "",
+                Some(BIG),
+                Some(BIG_CHANGED),
+                BIG_CHANGED,
+                None,
+                BIG,
+                None,
+                None,
+            ),
+            (
+                "",
+                Some(BIG),
+                Some(BIG),
+                BIG_CHANGED,
+                None,
+                BIG,
+                Some(BIG),
+                None,
+            ),
+            ("", None, Some("1"), "10", None, "1", Some("1"), None),
         ] {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let address = listener.local_addr().unwrap();
-            listener.set_nonblocking(true).unwrap();
-            let server = std::thread::spawn(move || {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-                let mut socket = loop {
-                    match listener.accept() {
-                        Ok((socket, _)) => break socket,
-                        Err(error)
-                            if error.kind() == std::io::ErrorKind::WouldBlock
-                                && std::time::Instant::now() < deadline =>
-                        {
-                            std::thread::sleep(std::time::Duration::from_millis(10))
-                        }
-                        Err(error) => panic!("fixture accept failed: {error}"),
-                    }
-                };
-                socket.set_nonblocking(false).unwrap();
-                socket
-                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-                    .unwrap();
-                let _ = socket.read(&mut [0; 8192]).unwrap();
-                let item = json!({"type":"function_call","call_id":"c1","name":"read","arguments":terminal});
-                let mut events = vec![
-                    json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"c1","name":"read","arguments":initial}}),
-                ];
-                if let Some(arguments) = item_arguments {
-                    events.push(
-                        json!({"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"c1","name":"read","arguments":arguments}}),
-                    );
-                }
-                events.push(json!({"type":"response.completed","response":{"status":"completed","output":[item]}}));
-                let events = events
-                    .iter()
-                    .map(|event| format!("data: {event}\n\n"))
-                    .collect::<String>();
-                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}", events.len()).unwrap();
-            });
-            let model =
-                OpenAiResponses::new_api(&format!("http://{address}/responses"), "fixture".into())
-                    .unwrap();
-            use pi_rs_core::EnrichedModelEvent::Legacy;
-            let mut stream = if opt_in {
-                pi_rs_core::with_model_tool_call_boundaries(
-                    model.stream_detailed_with_tools(request(), None),
-                )
-                .await
-                .unwrap()
-            } else {
-                Box::pin(
-                    model
-                        .stream(request())
-                        .await
-                        .unwrap()
-                        .map(|event| event.map(Into::into)),
-                )
-            };
-            let mut emitted = String::new();
-            let mut closed = None;
-            let mut completed = None;
-            let mut error = None;
-            while let Some(event) = stream.next().await {
-                let event = match event {
-                    Ok(event) => event,
-                    Err(failure) => {
-                        error = Some(failure.to_string());
-                        break;
-                    }
-                };
-                if let Some((index, call)) = event.tool_call_end_ref() {
-                    assert_eq!(index, 0);
-                    assert!(completed.is_none());
-                    assert!(closed.replace(call.clone()).is_none());
-                    continue;
-                }
-                match event.event {
-                    Legacy(ModelEvent::ToolCallDelta(delta)) => emitted.push_str(&delta.arguments),
-                    Legacy(ModelEvent::Complete { calls, .. }) => completed = Some(calls),
-                    _ => {}
-                }
-            }
-            server.join().unwrap();
-            if let Some(expected) = expected {
-                assert!(error.is_none(), "{error:?}");
-                assert_eq!(emitted, expected);
-                assert_eq!(completed.unwrap()[0].arguments, expected);
-            } else {
-                assert!(error.unwrap().contains(if opt_in {
-                    "changed after item closure"
+            for opt_in in [false, true] {
+                let (model, server) =
+                    tool_argument_fixture(initial, arguments_done, item, terminal);
+                use pi_rs_core::EnrichedModelEvent::Legacy;
+                let mut stream = if opt_in {
+                    pi_rs_core::with_model_tool_call_boundaries(
+                        model.stream_detailed_with_tools(request(), None),
+                    )
+                    .await
+                    .unwrap()
                 } else {
-                    "changed during stream"
-                }));
-                assert!(completed.is_none());
+                    Box::pin(
+                        model
+                            .stream(request())
+                            .await
+                            .unwrap()
+                            .map(|event| event.map(Into::into)),
+                    )
+                };
+                let mut emitted = String::new();
+                let mut closed = None;
+                let mut completed = None;
+                let mut error = None;
+                while let Some(event) = stream.next().await {
+                    let event = match event {
+                        Ok(event) => event,
+                        Err(failure) => {
+                            error = Some(failure.to_string());
+                            break;
+                        }
+                    };
+                    if let Some((index, call)) = event.tool_call_end_ref() {
+                        assert_eq!(index, 0);
+                        assert!(completed.is_none());
+                        assert!(closed.replace(call.clone()).is_none());
+                        continue;
+                    }
+                    match event.event {
+                        Legacy(ModelEvent::ToolCallDelta(delta)) => {
+                            emitted.push_str(&delta.arguments)
+                        }
+                        Legacy(ModelEvent::Complete { calls, .. }) => completed = Some(calls),
+                        _ => {}
+                    }
+                }
+                server.join().unwrap();
+                let expected = if opt_in { sdk_final } else { legacy };
+                if let Some(expected) = expected {
+                    assert!(error.is_none(), "{error:?}");
+                    assert_eq!(emitted, if opt_in { sdk_delta } else { expected });
+                    assert_eq!(completed.unwrap()[0].arguments, expected);
+                } else {
+                    assert!(error.unwrap().contains(if opt_in && sdk_end.is_some() {
+                        "changed after item closure"
+                    } else {
+                        "changed during stream"
+                    }));
+                    assert!(completed.is_none());
+                }
+                assert_eq!(
+                    closed.as_ref().map(|call| call.arguments.as_str()),
+                    if opt_in { sdk_end } else { None }
+                );
             }
-            assert_eq!(
-                closed.as_ref().map(|call| call.arguments.as_str()),
-                item_arguments.filter(|arguments| opt_in && *arguments == FINAL)
-            );
         }
+    }
+
+    #[tokio::test]
+    async fn sdk_reports_item_arguments_and_rejects_a_rounded_terminal_conflict() {
+        use pi_rs_core::{ModelToolCallUpdate, SessionBuilder};
+        const ITEM: &str = r#"{ "n": 18446744073709551616 }"#;
+        let (model, server) = tool_argument_fixture(
+            "",
+            Some(r#"{"n":184467440737095516160e-1}"#),
+            Some(ITEM),
+            r#"{"n":18446744073709551617}"#,
+        );
+        let mut session = SessionBuilder::new(Arc::new(model), "fixture")
+            .in_memory()
+            .unwrap();
+        let mut updates = session.subscribe_model_tool_calls();
+        let error = session.prompt("fixture").await.unwrap_err();
+        assert!(error.to_string().contains("changed after item closure"));
+        let [start, delta, end] = std::array::from_fn(|_| updates.try_recv().unwrap());
+        assert_eq!(start.request_id, end.request_id);
+        assert!(matches!(&start.update, ModelToolCallUpdate::Start { id, .. } if id == "c1"));
+        assert!(
+            matches!(&delta.update, ModelToolCallUpdate::Delta { arguments, .. }
+            if arguments == r#"{"n":184467440737095516160e-1}"#)
+        );
+        assert!(matches!(&end.update, ModelToolCallUpdate::End { call } if call.arguments == ITEM));
+        assert!(matches!(
+            updates.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        server.join().unwrap();
     }
 
     #[test]
