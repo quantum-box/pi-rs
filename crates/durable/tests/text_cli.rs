@@ -953,7 +953,7 @@ fn coding_tool_events_continue_after_context_overflow_compaction() {
                 ("400 Bad Request", "application/json", json!({"error":{"code":"context_length_exceeded","message":"context too long"}}).to_string())
             } else {
                 let events = if step == 0 || step == 4 {
-                    let call = json!({"type":"function_call", "call_id":if step == 0 {"before"} else {"after"}, "name":"read", "arguments":json!({"path":"fixture.txt"}).to_string()});
+                    let call = json!({"type":"function_call", "call_id":"reused", "name":"read", "arguments":json!({"path":if step == 0 {"fixture.txt"} else {"missing.txt"}}).to_string()});
                     vec![
                         json!({"type":"response.output_item.added","output_index":0,"item":call}),
                         json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":call["arguments"]}),
@@ -1050,17 +1050,27 @@ fn coding_tool_events_continue_after_context_overflow_compaction() {
     reader.join().unwrap();
     provider.join().unwrap();
     assert!(status.success());
-    for call in ["before", "after"] {
-        for kind in ["tool_execution_start", "tool_execution_end"] {
-            assert_eq!(
-                events
-                    .iter()
-                    .filter(|event| event["type"] == kind && event["toolCallId"] == call)
-                    .count(),
-                1,
-                "{call} {kind}: {events:#?}"
-            );
-        }
+    let starts: Vec<_> = events
+        .iter()
+        .filter(|event| event["type"] == "tool_execution_start" && event["toolCallId"] == "reused")
+        .collect();
+    let ends: Vec<_> = events
+        .iter()
+        .filter(|event| event["type"] == "tool_execution_end" && event["toolCallId"] == "reused")
+        .collect();
+    assert_eq!(starts.len(), 2, "tool starts: {events:#?}");
+    assert_eq!(ends.len(), 2, "tool ends: {events:#?}");
+    assert_eq!(ends[0]["isError"], false);
+    assert_eq!(ends[1]["isError"], true);
+    assert_ne!(
+        starts[0]["durableInvocation"]["operation_id"],
+        starts[1]["durableInvocation"]["operation_id"]
+    );
+    for (start, end) in starts.iter().zip(ends) {
+        assert_eq!(
+            start["durableInvocation"]["operation_id"],
+            end["durableInvocation"]["operation_id"]
+        );
     }
 }
 

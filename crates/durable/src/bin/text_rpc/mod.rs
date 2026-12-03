@@ -985,7 +985,15 @@ fn messages(state: &Conversation) -> Vec<Value> {
 fn messages_at(state: &Conversation, generation: Option<Uuid>) -> Vec<Value> {
     let mut pending: HashMap<&str, VecDeque<Invocation>> = HashMap::new();
     let mut metadata_by_block = HashMap::new();
-    let mut legacy_metadata: HashMap<&str, VecDeque<_>> = HashMap::new();
+    let mut legacy_metadata: HashMap<&str, VecDeque<Option<_>>> = HashMap::new();
+    let mut visible_text_results: HashMap<&str, usize> = HashMap::new();
+    for (index, message) in state.messages.iter().enumerate() {
+        if let Message::Tool { call_id, .. } = message
+            && !state.content_blocks.contains_key(&index)
+        {
+            *visible_text_results.entry(call_id).or_default() += 1;
+        }
+    }
     for result in &state.tool_results {
         if let Some(id) = result.content_block_id {
             metadata_by_block.insert(id, result);
@@ -993,7 +1001,19 @@ fn messages_at(state: &Conversation, generation: Option<Uuid>) -> Vec<Value> {
             legacy_metadata
                 .entry(&result.call_id)
                 .or_default()
-                .push_back(result);
+                .push_back(Some(result));
+        }
+    }
+    // Compaction keeps a suffix of complete turns while result metadata also
+    // retains older operations. Align repeated provider call IDs to the visible
+    // suffix, and leave older legacy results without metadata unassociated.
+    for (id, metadata) in &mut legacy_metadata {
+        let visible = visible_text_results.get(id).copied().unwrap_or(0);
+        while metadata.len() > visible {
+            metadata.pop_front();
+        }
+        while metadata.len() < visible {
+            metadata.push_front(None);
         }
     }
     state
@@ -1047,7 +1067,8 @@ fn messages_at(state: &Conversation, generation: Option<Uuid>) -> Vec<Value> {
                         .filter(|result| result.call_id == *call_id),
                     None => legacy_metadata
                         .get_mut(call_id.as_str())
-                        .and_then(VecDeque::pop_front),
+                        .and_then(VecDeque::pop_front)
+                        .flatten(),
                 };
                 let is_error = result.map_or(*is_error, |result| result.is_error);
                 let details = result.and_then(|result| result.details.clone());
