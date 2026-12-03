@@ -751,22 +751,27 @@ mod tests {
         let (received, pending_request) = tokio::sync::oneshot::channel();
         let (close, finished) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
-            for (index, expected) in [image_request, text_request.clone(), text_request]
-                .into_iter()
-                .enumerate()
+            for (index, expected) in [
+                image_request.clone(),
+                image_request,
+                text_request.clone(),
+                text_request,
+            ]
+            .into_iter()
+            .enumerate()
             {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let (route, headers, body) = request(&mut socket).await;
                 assert_eq!(route, "POST /relay/v1/decision HTTP/1.1\r\n");
                 assert_eq!(headers["authorization"], "Bearer fixture-decision-key");
                 assert_eq!(body, expected);
-                if index == 2 {
+                if index == 3 {
                     received.send(()).unwrap();
                     finished.await.unwrap();
                     return;
                 }
                 let mut answers = fixture_answers();
-                if index == 1 {
+                if index == 2 {
                     answers["q"]["probability"] = json!(2);
                 }
                 let body = json!({"answers":answers, "responseId":"decision-response",
@@ -797,6 +802,26 @@ mod tests {
         assert_eq!(success["usage"]["imageOutput"], 2.0);
         assert_eq!(success["usage"]["cost"]["total"], 0.02);
         assert_eq!(success["usage"]["cost"]["totalFromProvider"], true);
+
+        // The SDK entry point must use the same route, authorization, image
+        // shape and normalized result as the private Codemode operation.
+        let mut registry = pi_rs::Registry::default();
+        registry.set_classifier(std::sync::Arc::new(operation.clone()));
+        let typed = registry
+            .classify(
+                &pi_rs::ClassifierRequest {
+                    provider: "decision-fixture".into(),
+                    model: "judge".into(),
+                    context: serde_json::from_value(with_image.clone()).unwrap(),
+                    options: Default::default(),
+                },
+                &CancellationToken::new(),
+            )
+            .await;
+        let mut expected: pi_rs::ClassifierResult =
+            serde_json::from_value(success.clone()).unwrap();
+        expected.timestamp = typed.timestamp;
+        assert_eq!(typed, expected);
 
         // Explicit empty images are omitted on the wire.
         let mut empty_images = text.clone();

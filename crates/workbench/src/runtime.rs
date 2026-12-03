@@ -1619,10 +1619,18 @@ async fn configure_after(
                 Vec::new(),
             )));
         }
-        let operation_models = if enabled("builtin:codemode")? {
+        let codemode_enabled = enabled("builtin:codemode")?;
+        let operation_models = if codemode_enabled || !args.no_extensions {
             let mut operations = super::operation_models::Operations::new(args)?;
-            operations.discover_llama().await;
-            extensions.push(Arc::new(operations.clone()));
+            if codemode_enabled {
+                operations.discover_llama().await;
+                extensions.push(Arc::new(operations.clone()));
+            }
+            Some(operations)
+        } else {
+            None
+        };
+        if codemode_enabled {
             extensions.push(Arc::new(pi_rs_extensions::codemode::Codemode {
                 only: only_code,
                 inline_budget: args.settings.value()["codemode"]["inlineBudget"]
@@ -1631,10 +1639,7 @@ async fn configure_after(
                     .min(100_000) as usize,
                 timeout: Duration::MAX,
             }));
-            Some(operations)
-        } else {
-            None
-        };
+        }
         if let Some(project) = &args.project
             && !args.no_context_files
         {
@@ -1698,6 +1703,9 @@ async fn configure_after(
             .collect();
         let mut registry =
             Registry::compose_with_mcp_declarations(extensions, &disabled, mcp_enabled)?;
+        if let Some(operations) = &operation_models {
+            registry.set_classifier(Arc::new(operations.clone()));
+        }
         let loaded_extension_packages = if args.terminal_managed_worker {
             let loaded_paths = extension_sources
                 .iter()

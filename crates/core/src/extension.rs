@@ -424,6 +424,13 @@ where
 
 #[async_trait::async_trait]
 impl ToolHost for SessionEntryHost {
+    async fn classify(
+        &self,
+        request: &crate::ClassifierRequest,
+        cancellation: &CancellationToken,
+    ) -> crate::ClassifierResult {
+        self.messages.classify(request, cancellation).await
+    }
     fn tools(&self) -> Vec<ToolSpec> {
         self.messages.tools()
     }
@@ -544,6 +551,14 @@ pub trait ToolHost: Send + Sync {
     #[doc(hidden)]
     fn callback_scope_owner(&self) -> Option<uuid::Uuid> {
         None
+    }
+    /// Classify with the host's configured classifier service, when available.
+    async fn classify(
+        &self,
+        request: &crate::ClassifierRequest,
+        cancellation: &CancellationToken,
+    ) -> crate::ClassifierResult {
+        crate::classification::classify(None, request, cancellation, None).await
     }
     fn tools(&self) -> Vec<ToolSpec>;
     fn supports_progress(&self) -> bool {
@@ -2299,10 +2314,25 @@ pub struct Registry {
     pub(crate) publish_tool_attempts: bool,
     branch_models: Arc<RwLock<BranchModels>>,
     branch_reservations: Arc<RwLock<BTreeMap<ReservedBranchModel, bool>>>,
+    pub(crate) classifier: Option<Arc<dyn crate::Classifier>>,
     pub(crate) host_system_prompt: Option<Arc<crate::journal::HostSystemPrompt>>,
 }
 
 impl Registry {
+    /// Install the host-authorized classifier service for SDK calls and native extensions.
+    pub fn set_classifier(&mut self, classifier: Arc<dyn crate::Classifier>) {
+        self.classifier = Some(classifier);
+    }
+
+    /// Classify directly without starting an agent turn or dispatching a tool.
+    pub async fn classify(
+        &self,
+        request: &crate::ClassifierRequest,
+        cancellation: &CancellationToken,
+    ) -> crate::ClassifierResult {
+        crate::classification::classify(self.classifier.as_ref(), request, cancellation, None).await
+    }
+
     pub(crate) fn prepare_session_reload(&mut self, current: &Self) {
         self.branch_models = current.branch_models.clone();
         self.branch_reservations = current.branch_reservations.clone();
@@ -3040,7 +3070,11 @@ impl Registry {
             let (sender, incoming) = tokio::sync::mpsc::channel(32);
             let (entry_sender, entries) = tokio::sync::mpsc::channel(32);
             let host = Arc::new(SessionEntryHost {
-                messages: Arc::new(crate::agent::LifecycleMessageHost { sender, idle: true }),
+                messages: Arc::new(crate::agent::LifecycleMessageHost {
+                    sender,
+                    idle: true,
+                    classifier: self.classifier.clone(),
+                }),
                 entries: entry_sender,
             });
             let future = platform_time::timeout(
@@ -3147,7 +3181,11 @@ impl Registry {
             let (sender, incoming) = tokio::sync::mpsc::channel(32);
             let (entry_sender, entries) = tokio::sync::mpsc::channel(32);
             let host = Arc::new(SessionEntryHost {
-                messages: Arc::new(crate::agent::LifecycleMessageHost { sender, idle: true }),
+                messages: Arc::new(crate::agent::LifecycleMessageHost {
+                    sender,
+                    idle: true,
+                    classifier: self.classifier.clone(),
+                }),
                 entries: entry_sender,
             });
             let future = platform_time::timeout_at(
@@ -3619,6 +3657,7 @@ impl Registry {
             publish_tool_attempts: self.publish_tool_attempts,
             branch_models: self.branch_models.clone(),
             branch_reservations: self.branch_reservations.clone(),
+            classifier: None,
             host_system_prompt: None,
         })
     }

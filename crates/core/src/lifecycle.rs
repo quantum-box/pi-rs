@@ -430,12 +430,27 @@ pub async fn notify_filtered_with_ui(
 
 struct LifecycleUiHost {
     extension: std::sync::Weak<dyn crate::Extension>,
-    ui: std::sync::Arc<dyn crate::ExtensionUi>,
+    ui: Option<std::sync::Arc<dyn crate::ExtensionUi>>,
+    classifier: Option<std::sync::Arc<dyn crate::Classifier>>,
     cancellation: crate::CancellationToken,
 }
 
 #[async_trait::async_trait]
 impl ToolHost for LifecycleUiHost {
+    async fn classify(
+        &self,
+        request: &crate::ClassifierRequest,
+        cancellation: &crate::CancellationToken,
+    ) -> crate::ClassifierResult {
+        crate::classification::classify(
+            self.classifier.as_ref(),
+            request,
+            cancellation,
+            Some(&self.cancellation),
+        )
+        .await
+    }
+
     fn tools(&self) -> Vec<crate::ToolSpec> {
         Vec::new()
     }
@@ -445,11 +460,15 @@ impl ToolHost for LifecycleUiHost {
     }
 
     fn has_ui(&self) -> bool {
-        !self.cancellation.is_cancelled()
+        self.ui.is_some() && !self.cancellation.is_cancelled()
     }
 
     async fn ui(&self, request: crate::UiRequest) -> crate::ExtensionResult<crate::UiResponse> {
         request.validate()?;
+        let ui = self
+            .ui
+            .as_ref()
+            .ok_or("interactive extension UI is unavailable")?;
         if self.cancellation.is_cancelled() {
             return Err("extension UI cancelled".into());
         }
@@ -481,7 +500,7 @@ impl ToolHost for LifecycleUiHost {
                                 .ok_or("extension has no header renderer")
                         })
                         .transpose()?;
-                    self.ui.set_header_renderer(owner, renderer, cancellation)?;
+                    ui.set_header_renderer(owner, renderer, cancellation)?;
                 }
                 SetFooterRenderer { enabled } => {
                     let renderer = enabled
@@ -491,33 +510,27 @@ impl ToolHost for LifecycleUiHost {
                                 .ok_or("extension has no footer renderer")
                         })
                         .transpose()?;
-                    self.ui.set_footer_renderer(owner, renderer, cancellation)?;
+                    ui.set_footer_renderer(owner, renderer, cancellation)?;
                 }
-                InvalidateHeaderRenderer => {
-                    self.ui.invalidate_header_renderer(owner, cancellation)?
-                }
-                InvalidateFooterRenderer => {
-                    self.ui.invalidate_footer_renderer(owner, cancellation)?
-                }
+                InvalidateHeaderRenderer => ui.invalidate_header_renderer(owner, cancellation)?,
+                InvalidateFooterRenderer => ui.invalidate_footer_renderer(owner, cancellation)?,
                 SetWidgetRenderer {
                     key,
                     enabled,
                     placement,
                 } => {
                     let factory = || extension.widget_renderer(&key);
-                    self.ui
-                        .set_widget_renderer(
-                            owner,
-                            &key,
-                            placement,
-                            enabled.then_some(&factory as &crate::WidgetRendererFactory<'_>),
-                            cancellation,
-                        )
-                        .await?;
+                    ui.set_widget_renderer(
+                        owner,
+                        &key,
+                        placement,
+                        enabled.then_some(&factory as &crate::WidgetRendererFactory<'_>),
+                        cancellation,
+                    )
+                    .await?;
                 }
                 InvalidateWidgetRenderer { key } => {
-                    self.ui
-                        .invalidate_widget_renderer(owner, &key, cancellation)?;
+                    ui.invalidate_widget_renderer(owner, &key, cancellation)?;
                 }
                 _ => unreachable!("renderer lifecycle request"),
             }
@@ -539,7 +552,7 @@ impl ToolHost for LifecycleUiHost {
         tokio::select! {
             biased;
             _ = self.cancellation.cancelled() => Err("extension UI cancelled".into()),
-            response = self.ui.request(request.clone(), self.cancellation.clone()) => {
+            response = ui.request(request.clone(), self.cancellation.clone()) => {
                 let response = response?;
                 if request.accepts_response(&response) { Ok(response) }
                 else { Err("invalid extension UI response".into()) }
@@ -712,7 +725,11 @@ async fn notify_session_callback(
 ) -> crate::Result<()> {
     let states = session.extension_states();
     let (sender, mut incoming) = tokio::sync::mpsc::channel(32);
-    let host = std::sync::Arc::new(crate::agent::LifecycleMessageHost { sender, idle });
+    let host = std::sync::Arc::new(crate::agent::LifecycleMessageHost {
+        sender,
+        idle,
+        classifier: registry.classifier.clone(),
+    });
     let mut errors = Vec::new();
     let mut host_error = None;
     let mut collect = |event: Notification<'_>| {
@@ -811,6 +828,7 @@ pub(crate) async fn notify_idle_session_entries(
         let (entry_sender, mut entries) = tokio::sync::mpsc::channel(32);
         let host = std::sync::Arc::new(SessionEntryHost {
             messages: std::sync::Arc::new(crate::agent::LifecycleMessageHost {
+                classifier: registry.classifier.clone(),
                 sender,
                 idle: true,
             }),
@@ -1086,14 +1104,16 @@ async fn notify_inner_once(
                         None => {
                             let cancellation = crate::CancellationToken::new();
                             let _lifetime = cancellation.clone().drop_guard();
-                            let ui_host = ui.map(|ui| {
-                                std::sync::Arc::new(LifecycleUiHost {
-                                    extension: std::sync::Arc::downgrade(extension),
-                                    ui: ui.clone(),
-                                    cancellation,
-                                })
-                                    as std::sync::Arc<dyn crate::ToolHost>
-                            });
+                            let ui_host =
+                                (ui.is_some() || registry.classifier.is_some()).then(|| {
+                                    std::sync::Arc::new(LifecycleUiHost {
+                                        extension: std::sync::Arc::downgrade(extension),
+                                        ui: ui.cloned(),
+                                        classifier: registry.classifier.clone(),
+                                        cancellation,
+                                    })
+                                        as std::sync::Arc<dyn crate::ToolHost>
+                                });
                             if let Some(scope) = registry.mcp_callback_scope(extension.as_ref()) {
                                 extension
                                     .lifecycle_with_mcp_registry(
