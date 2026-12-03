@@ -1056,8 +1056,17 @@ The dedicated `subscribe_model_tool_calls()` stream has its own buffer. A receiv
 added during a model attempt receives future updates in that attempt. The SDK
 tracks the layout from the start of the attempt so positions include blocks
 that arrived before subscription. Direct `Agent` runs outside the SDK event scope
-omit that tracking. Failed or aborted attempts can leave blocks open, and model
-block completion carries display data independently of subsequent execution.
+omit that tracking, including when called from an SDK model. A nested SDK
+session publishes to its own stream. Failed or aborted attempts can leave
+blocks open, and model block completion carries display data independently of
+subsequent execution.
+
+Upstream Pi finalizes OpenAI Responses tool arguments at `output_item.done`.
+The SDK keeps the raw arguments from that boundary when the terminal response
+repeats the same JSON value with different formatting. pi-rs rejects a
+conflicting terminal value after publishing the block, so the streamed block
+and the call eligible for execution cannot diverge. The legacy model stream
+continues to emit append-only argument suffixes, including terminal whitespace.
 [Pi event contract](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/ai/src/types.ts#L842-L866)
 [Pi Responses block indexing and finalization](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/ai/src/api/openai-responses-shared.ts#L595-L619)
 [Pi retry handling](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/coding-agent/src/core/agent-session.ts#L3985-L4023)

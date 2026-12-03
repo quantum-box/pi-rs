@@ -1115,17 +1115,26 @@ impl From<ModelEvent> for DetailedModelEvent {
 pub type DetailedModelStream = futures_util::stream::BoxStream<'static, Result<DetailedModelEvent>>;
 
 tokio::task_local! {
-    static MODEL_TOOL_CALL_BOUNDARIES: ();
+    static MODEL_TOOL_CALL_BOUNDARIES: bool;
 }
 
 /// Opt in while opening a detailed model stream that supports tool boundaries.
 pub async fn with_model_tool_call_boundaries<F: std::future::Future>(open: F) -> F::Output {
-    MODEL_TOOL_CALL_BOUNDARIES.scope((), open).await
+    scope_model_tool_call_boundaries(true, open).await
+}
+
+pub(crate) async fn scope_model_tool_call_boundaries<F: std::future::Future>(
+    enabled: bool,
+    open: F,
+) -> F::Output {
+    MODEL_TOOL_CALL_BOUNDARIES.scope(enabled, open).await
 }
 
 /// Check whether the opener opted in to receiving detailed tool boundaries.
 pub fn model_tool_call_boundaries_requested() -> bool {
-    MODEL_TOOL_CALL_BOUNDARIES.try_with(|_| ()).is_ok()
+    MODEL_TOOL_CALL_BOUNDARIES
+        .try_with(|enabled| *enabled)
+        .unwrap_or(false)
 }
 
 /// Project a detailed stream to its public enriched events.

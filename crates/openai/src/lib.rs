@@ -1545,6 +1545,14 @@ fn response_error(code: Option<&str>, status: Option<reqwest::StatusCode>) -> Er
     }
 }
 
+fn equivalent_tool_arguments(left: &str, right: &str) -> bool {
+    left == right
+        || matches!(
+            (serde_json::from_str::<Value>(left), serde_json::from_str::<Value>(right)),
+            (Ok(left), Ok(right)) if left == right
+        )
+}
+
 #[async_trait::async_trait]
 impl Model for OpenAiResponses {
     async fn prepare_context<'a>(
@@ -2531,7 +2539,7 @@ impl OpenAiResponses {
                         };
                         if closed_calls.contains(&index) && !delta.is_empty() { Err(Error::Model("OpenAI tool arguments changed after item closure".into()))?; }
                         if !delta.is_empty() { yield (pi_rs_core::EnrichedModelEvent::Legacy(ModelEvent::ToolCallDelta(ToolCallDelta { index, id:String::new(), name:String::new(), arguments:delta }))).into(); }
-                        if kind == "response.output_item.done" && closed_calls.insert(index) && tool_call_boundaries {
+                        if kind == "response.output_item.done" && tool_call_boundaries && closed_calls.insert(index) {
                             yield pi_rs_core::DetailedModelEvent::tool_call_end(index, call.clone());
                         }
                     }
@@ -2569,11 +2577,16 @@ impl OpenAiResponses {
                             {
                                 continue;
                             }
+                            if closed_calls.contains(&index) {
+                                if !equivalent_tool_arguments(&call.arguments, final_arguments) {
+                                    Err(Error::Model("OpenAI tool arguments changed after item closure".into()))?;
+                                }
+                                continue;
+                            }
                             let suffix = final_arguments.strip_prefix(&call.arguments).ok_or_else(|| Error::Model("OpenAI tool call changed during stream".into()))?.to_owned();
-                            if closed_calls.contains(&index) && !suffix.is_empty() { Err(Error::Model("OpenAI tool arguments changed after item closure".into()))?; }
                             call.arguments.push_str(&suffix);
                             if !suffix.is_empty() { yield (pi_rs_core::EnrichedModelEvent::Legacy(ModelEvent::ToolCallDelta(ToolCallDelta { index, id:String::new(), name:String::new(), arguments:suffix }))).into(); }
-                            if kind == "response.output_item.done" && closed_calls.insert(index) && tool_call_boundaries {
+                            if kind == "response.output_item.done" && tool_call_boundaries && closed_calls.insert(index) {
                                 yield pi_rs_core::DetailedModelEvent::tool_call_end(index, call.clone());
                             }
                         }
@@ -2599,7 +2612,19 @@ impl OpenAiResponses {
                             } else {
                                 if item["type"] != "function_call" { Err(Error::Model("OpenAI tool call changed during stream".into()))?; }
                                 let final_arguments = field(item, "arguments")?;
-                                let suffix = final_arguments.strip_prefix(&call.arguments).ok_or_else(|| Error::Model("OpenAI tool call changed during stream".into()))?.to_owned();
+                                if closed_calls.contains(index) {
+                                    // The SDK already published item.done. Accept a repeated
+                                    // JSON value without changing the published bytes.
+                                    if !equivalent_tool_arguments(&call.arguments, final_arguments) {
+                                        Err(Error::Model("OpenAI tool arguments changed after item closure".into()))?;
+                                    }
+                                    continue;
+                                }
+                                let suffix = match final_arguments.strip_prefix(&call.arguments) {
+                                    Some(suffix) => suffix.to_owned(),
+                                    None if equivalent_tool_arguments(&call.arguments, final_arguments) => continue,
+                                    None => Err(Error::Model("OpenAI tool call changed during stream".into()))?,
+                                };
                                 call.arguments.push_str(&suffix);
                                 suffix
                             };
@@ -4834,14 +4859,36 @@ mod tests {
     #[tokio::test]
     async fn final_tool_arguments_can_arrive_on_item_or_completion() {
         use std::io::{Read, Write};
-        for (initial, item_arguments, opt_in) in [
-            (r#"{"path":"#, None, true),
-            ("", Some(""), true),
-            ("", Some(r#"{"path":"#), true),
-            ("", Some(r#"{"path":"#), false),
-            (r#"{"path":"#, Some(""), true),
-            (r#"{"path":"#, Some(r#"{"path":"hello"}"#), true),
-            (r#"{"path":"#, Some(r#"{"path":"hello"}"#), false),
+        const FINAL: &str = r#"{"path":"hello"}"#;
+        const PADDING: &str = "{\"path\":\"hello\"} \n";
+        const REFORMATTED: &str = r#"{ "path" : "hello" }"#;
+        const CHANGED: &str = r#"{"path":"different"}"#;
+        for (initial, item_arguments, opt_in, terminal, expected) in [
+            (r#"{"path":"#, None, true, FINAL, Some(FINAL)),
+            ("", Some(""), true, FINAL, Some(FINAL)),
+            ("", Some(r#"{"path":"#), true, FINAL, Some(FINAL)),
+            ("", Some(r#"{"path":"#), false, FINAL, Some(FINAL)),
+            (r#"{"path":"#, Some(""), true, FINAL, Some(FINAL)),
+            (
+                r#"{"path":"#,
+                Some(r#"{"path":"hello"}"#),
+                true,
+                FINAL,
+                Some(FINAL),
+            ),
+            (
+                r#"{"path":"#,
+                Some(r#"{"path":"hello"}"#),
+                false,
+                FINAL,
+                Some(FINAL),
+            ),
+            ("", Some(FINAL), false, PADDING, Some(PADDING)),
+            ("", Some(FINAL), true, PADDING, Some(FINAL)),
+            ("", Some(FINAL), false, REFORMATTED, Some(FINAL)),
+            ("", Some(FINAL), true, REFORMATTED, Some(FINAL)),
+            ("", Some(FINAL), false, CHANGED, None),
+            ("", Some(FINAL), true, CHANGED, None),
         ] {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let address = listener.local_addr().unwrap();
@@ -4865,8 +4912,7 @@ mod tests {
                     .set_read_timeout(Some(std::time::Duration::from_secs(5)))
                     .unwrap();
                 let _ = socket.read(&mut [0; 8192]).unwrap();
-                let final_arguments = r#"{"path":"hello"}"#;
-                let item = json!({"type":"function_call","call_id":"c1","name":"read","arguments":final_arguments});
+                let item = json!({"type":"function_call","call_id":"c1","name":"read","arguments":terminal});
                 let mut events = vec![
                     json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"c1","name":"read","arguments":initial}}),
                 ];
@@ -4886,18 +4932,33 @@ mod tests {
                 OpenAiResponses::new_api(&format!("http://{address}/responses"), "fixture".into())
                     .unwrap();
             use pi_rs_core::EnrichedModelEvent::Legacy;
-            let open = model.stream_detailed_with_tools(request(), None);
             let mut stream = if opt_in {
-                pi_rs_core::with_model_tool_call_boundaries(open).await
+                pi_rs_core::with_model_tool_call_boundaries(
+                    model.stream_detailed_with_tools(request(), None),
+                )
+                .await
+                .unwrap()
             } else {
-                open.await
-            }
-            .unwrap();
+                Box::pin(
+                    model
+                        .stream(request())
+                        .await
+                        .unwrap()
+                        .map(|event| event.map(Into::into)),
+                )
+            };
             let mut emitted = String::new();
             let mut closed = None;
             let mut completed = None;
+            let mut error = None;
             while let Some(event) = stream.next().await {
-                let event = event.unwrap();
+                let event = match event {
+                    Ok(event) => event,
+                    Err(failure) => {
+                        error = Some(failure.to_string());
+                        break;
+                    }
+                };
                 if let Some((index, call)) = event.tool_call_end_ref() {
                     assert_eq!(index, 0);
                     assert!(completed.is_none());
@@ -4910,16 +4971,23 @@ mod tests {
                     _ => {}
                 }
             }
-            assert_eq!(emitted, r#"{"path":"hello"}"#);
-            let completed = completed.unwrap();
-            assert_eq!(completed[0].arguments, emitted);
-            assert_eq!(
-                closed.as_ref(),
-                item_arguments
-                    .filter(|arguments| opt_in && *arguments == emitted)
-                    .map(|_| &completed[0])
-            );
             server.join().unwrap();
+            if let Some(expected) = expected {
+                assert!(error.is_none(), "{error:?}");
+                assert_eq!(emitted, expected);
+                assert_eq!(completed.unwrap()[0].arguments, expected);
+            } else {
+                assert!(error.unwrap().contains(if opt_in {
+                    "changed after item closure"
+                } else {
+                    "changed during stream"
+                }));
+                assert!(completed.is_none());
+            }
+            assert_eq!(
+                closed.as_ref().map(|call| call.arguments.as_str()),
+                item_arguments.filter(|arguments| opt_in && *arguments == FINAL)
+            );
         }
     }
 

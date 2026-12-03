@@ -730,6 +730,32 @@ impl Agent<'_> {
             cancel,
             on_started,
             &mut adapter,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn run_correlated_with_tool_calls<T: Into<AgentInput> + Send>(
+        &self,
+        session: &mut Session,
+        run_id: Uuid,
+        input: Option<String>,
+        followups: &mut mpsc::Receiver<T>,
+        cancel: &CancellationToken,
+        observer: &mut AgentObserver<'_>,
+        sink: &crate::sdk::ModelToolCallSink,
+    ) -> Result<String> {
+        let mut adapter = |event: Notification<'_>| dispatch_agent_event(event, observer);
+        self.run_correlated_inner(
+            session,
+            run_id,
+            input,
+            followups,
+            cancel,
+            &mut |_| {},
+            &mut adapter,
+            Some(sink),
         )
         .await
     }
@@ -752,6 +778,7 @@ impl Agent<'_> {
             cancel,
             &mut |_| {},
             &mut adapter,
+            None,
         )
         .await
     }
@@ -766,6 +793,7 @@ impl Agent<'_> {
         cancel: &CancellationToken,
         on_started: &mut (dyn FnMut(Uuid) + Send),
         observer: &mut Observer<'_>,
+        tool_call_sink: Option<&crate::sdk::ModelToolCallSink>,
     ) -> Result<String> {
         if input.as_ref().is_some_and(|text| text.trim().is_empty()) {
             return Err(Error::Config("empty user input".into()));
@@ -895,7 +923,14 @@ impl Agent<'_> {
         };
         let mut result = branch_agent
             .run_turns(
-                session, run_id, input, followups, cancel, on_started, observer,
+                session,
+                run_id,
+                input,
+                followups,
+                cancel,
+                on_started,
+                observer,
+                tool_call_sink,
             )
             .await;
         session.set_run_id(None);
@@ -986,7 +1021,14 @@ impl Agent<'_> {
             };
             let mut trigger_result = branch_agent
                 .run_turns(
-                    session, trigger_id, None, followups, cancel, on_started, observer,
+                    session,
+                    trigger_id,
+                    None,
+                    followups,
+                    cancel,
+                    on_started,
+                    observer,
+                    tool_call_sink,
                 )
                 .await;
             session.set_run_id(None);
@@ -1018,6 +1060,7 @@ impl Agent<'_> {
         cancel: &CancellationToken,
         on_started: &mut (dyn FnMut(Uuid) + Send),
         observer: &mut Observer<'_>,
+        tool_call_sink: Option<&crate::sdk::ModelToolCallSink>,
     ) -> Result<String> {
         use crate::extension_boundary::{
             RecoveredBoundary, activity_marker, continuation_is_runnable,
@@ -1183,6 +1226,7 @@ impl Agent<'_> {
                             followups,
                             cancel,
                             &mut retry_observer,
+                            tool_call_sink,
                         )))
                         .await;
                     ui_events.finish(&mut retry_observer).await;
@@ -1772,6 +1816,7 @@ impl Agent<'_> {
         Ok(requested)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn drive<T: Into<AgentInput> + Send>(
         &self,
         session: &mut Session,
@@ -1780,6 +1825,7 @@ impl Agent<'_> {
         followups: &mut mpsc::Receiver<T>,
         cancel: &CancellationToken,
         observer: &mut Observer<'_>,
+        tool_call_sink: Option<&crate::sdk::ModelToolCallSink>,
     ) -> Result<String> {
         let DriveStart {
             input,
@@ -2713,7 +2759,15 @@ impl Agent<'_> {
                     outcome: result,
                     partial_request,
                 } = active
-                    .reply(session, attempt, true, cancel, observer, Some(followups))
+                    .reply(
+                        session,
+                        attempt,
+                        true,
+                        cancel,
+                        observer,
+                        Some(followups),
+                        tool_call_sink,
+                    )
                     .await?;
                 if let Err(Error::Model(message) | Error::RetryableModel(message)) = &result
                     && crate::retry::context_overflow_error(message)
@@ -3976,6 +4030,7 @@ impl Agent<'_> {
         cancel: &CancellationToken,
         observer: &mut Observer<'_>,
         mut inputs: Option<&mut mpsc::Receiver<T>>,
+        tool_call_sink: Option<&crate::sdk::ModelToolCallSink>,
     ) -> Result<ReplyAttempt> {
         let PreparedAttempt {
             request,
@@ -4048,8 +4103,9 @@ impl Agent<'_> {
         let mut tool_items = tool_items::ToolItems::default();
         // SDK receivers can subscribe at any point in the attempt. Keep its
         // layout from the start whenever the session can publish updates.
-        let track_tool_calls = retain_reply && crate::sdk::can_publish_model_tool_calls();
-        let mut content_order = track_tool_calls.then(content_order::ContentOrder::default);
+        let mut tool_call_events = tool_call_sink
+            .filter(|sink| retain_reply && sink.upgrade().is_some())
+            .map(|sink| (sink, content_order::ContentOrder::default()));
         let mut reasoning_delta_bytes = 0_usize;
         let mut text_item_ids = std::collections::HashMap::<u64, usize>::new();
         let mut text_parts = Vec::<String>::new();
@@ -4121,13 +4177,8 @@ impl Agent<'_> {
             };
             let opening =
                 crate::provider_hooks::ProviderHooks::scope(provider_hooks.clone(), opening);
-            let opening = async {
-                if track_tool_calls {
-                    crate::with_model_tool_call_boundaries(opening).await
-                } else {
-                    opening.await
-                }
-            };
+            let opening =
+                crate::types::scope_model_tool_call_boundaries(tool_call_events.is_some(), opening);
             tokio::pin!(opening);
             let mut stream = loop {
                 tokio::select! {
@@ -4162,17 +4213,17 @@ impl Agent<'_> {
                         .await;
                 }
                 if let Some(index) = event.assistant_content_start_index() {
-                    if let Some(content_order) = &mut content_order {
+                    if let Some((_, content_order)) = &mut tool_call_events {
                         content_order.observe_legacy_start(index);
                     }
                     continue;
                 }
                 if let Some((index, call)) = event.tool_call_end_ref() {
-                    if let Some(content_order) = &mut content_order
+                    if let Some((sink, content_order)) = &mut tool_call_events
                         && tool_items.close(index, call)
                     {
                         let position = content_order.tool(index, event.assistant_content_index());
-                        crate::sdk::emit_model_tool_call(request_id, index, position, || {
+                        crate::sdk::emit_model_tool_call(sink, request_id, index, position, || {
                             crate::ModelToolCallUpdate::End { call: call.clone() }
                         });
                     }
@@ -4180,7 +4231,7 @@ impl Agent<'_> {
                 }
                 let redacted_start = event.is_redacted_start();
                 let content_index_hint = event.assistant_content_index();
-                if let Some(content_order) = &mut content_order {
+                if let Some((_, content_order)) = &mut tool_call_events {
                     content_order.observe(&event.event, content_index_hint);
                 }
                 display_candidate.observe(&event.event);
@@ -4383,12 +4434,13 @@ impl Agent<'_> {
                             message_update!(AssistantMessageUpdate::ToolCallDelta {
                                 tool_call: delta.clone()
                             });
-                            if let Some(content_order) = &mut content_order
+                            if let Some((sink, content_order)) = &mut tool_call_events
                                 && let Some(first) = tool_items.observe(&delta)
                             {
                                 let position = content_order.tool(delta.index, content_index_hint);
                                 if first {
                                     crate::sdk::emit_model_tool_call(
+                                        sink,
                                         request_id,
                                         delta.index,
                                         position,
@@ -4402,6 +4454,7 @@ impl Agent<'_> {
                                     || (!first && (!delta.id.is_empty() || !delta.name.is_empty()))
                                 {
                                     crate::sdk::emit_model_tool_call(
+                                        sink,
                                         request_id,
                                         delta.index,
                                         position,
@@ -4445,7 +4498,7 @@ impl Agent<'_> {
                                 call,
                             });
                         }
-                        if let Some(content_order) = &mut content_order {
+                        if let Some((sink, content_order)) = &mut tool_call_events {
                             for (index, call, needs_start) in tool_items.finish(
                                 invocations.iter().map(|item| &item.call),
                                 |index| {
@@ -4456,6 +4509,7 @@ impl Agent<'_> {
                                 let position = content_order.tool(index, None);
                                 if needs_start {
                                     crate::sdk::emit_model_tool_call(
+                                        sink,
                                         request_id,
                                         index,
                                         position,
@@ -4466,6 +4520,7 @@ impl Agent<'_> {
                                     );
                                 }
                                 crate::sdk::emit_model_tool_call(
+                                    sink,
                                     request_id,
                                     index,
                                     position,
@@ -6065,7 +6120,7 @@ impl Agent<'_> {
                 )
                 .await?;
             let attempt = match Box::pin(
-                self.reply::<AgentInput>(session, prepared, false, cancel, observer, None),
+                self.reply::<AgentInput>(session, prepared, false, cancel, observer, None, None),
             )
             .await
             {
@@ -6534,7 +6589,7 @@ impl Agent<'_> {
                 }
                 let allowance = attempt.request.max_output_tokens;
                 let reply = active
-                    .reply(session, attempt, false, cancel, observer, inputs.as_deref_mut())
+                    .reply(session, attempt, false, cancel, observer, inputs.as_deref_mut(), None)
                     .await
                     .inspect_err(|_| progress.failure = SummaryFailure::Fatal)?
                     .outcome;
@@ -12053,6 +12108,7 @@ mod tree_tests {
                 &CancellationToken::new(),
                 &mut |_| {},
                 None,
+                None,
             )
             .await
             .unwrap()
@@ -16145,7 +16201,15 @@ mod request_privacy_tests {
                 .await
                 .unwrap();
             agent
-                .reply::<AgentInput>(&mut session, attempt, true, &cancel, &mut observer, None)
+                .reply::<AgentInput>(
+                    &mut session,
+                    attempt,
+                    true,
+                    &cancel,
+                    &mut observer,
+                    None,
+                    None,
+                )
                 .await
                 .unwrap();
             let hooks = seen.lock().unwrap();

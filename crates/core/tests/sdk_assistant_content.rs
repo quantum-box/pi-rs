@@ -1402,3 +1402,159 @@ async fn tool_subscriptions_receive_live_updates_with_sparse_positions() {
         assert_eq!(receiver.try_recv().unwrap_err(), TryRecvError::Empty);
     }
 }
+
+fn nested_tool_events(id: &str) -> Vec<Result<DetailedModelEvent>> {
+    vec![
+        delta(0, id),
+        tool_fragment(7, id, "{}").map(|event| event.with_assistant_content_index(1)),
+        Ok(DetailedModelEvent::tool_call_end(7, tool_call(id, "{}"))),
+        complete(),
+    ]
+}
+
+struct NestedToolModel {
+    id: &'static str,
+    observed_boundaries: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl Model for NestedToolModel {
+    async fn stream(&self, _: ModelRequest) -> Result<ModelStream> {
+        unreachable!("nested model uses the detailed stream")
+    }
+
+    async fn stream_detailed_in_session_with_identity(
+        &self,
+        _: Uuid,
+        _: Uuid,
+        _: &str,
+        _: ModelRequest,
+    ) -> Result<DetailedModelStream> {
+        self.observed_boundaries.store(
+            pi_rs_core::model_tool_call_boundaries_requested(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        Ok(Box::pin(stream::iter(nested_tool_events(self.id))))
+    }
+}
+
+fn assert_nested_tool_events(
+    receiver: &mut tokio::sync::broadcast::Receiver<Arc<pi_rs_core::ModelToolCallEvent>>,
+    id: &str,
+) -> Uuid {
+    use pi_rs_core::ModelToolCallUpdate;
+    let start = receiver.try_recv().unwrap();
+    let delta = receiver.try_recv().unwrap();
+    let end = receiver.try_recv().unwrap();
+    assert!(matches!(&start.update, ModelToolCallUpdate::Start { id: actual, .. } if actual == id));
+    assert!(
+        matches!(&delta.update, ModelToolCallUpdate::Delta { arguments, .. } if arguments == "{}")
+    );
+    assert!(matches!(&end.update, ModelToolCallUpdate::End { call } if call.id == id));
+    for event in [&start, &delta, &end] {
+        assert_eq!((event.index, event.content_index), (7, 1));
+        assert_eq!(event.request_id, start.request_id);
+    }
+    assert_eq!(receiver.try_recv().unwrap_err(), TryRecvError::Empty);
+    start.request_id
+}
+
+struct OpensNestedAgents {
+    sdk_request: Mutex<Option<Uuid>>,
+    direct_boundaries: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl Model for OpensNestedAgents {
+    async fn stream(&self, _: ModelRequest) -> Result<ModelStream> {
+        unreachable!("outer model uses the detailed stream")
+    }
+
+    async fn stream_detailed_in_session_with_identity(
+        &self,
+        _: Uuid,
+        _: Uuid,
+        _: &str,
+        _: ModelRequest,
+    ) -> Result<DetailedModelStream> {
+        use pi_rs_core::{Agent, Limits, MemoryStore, Registry, Session};
+        assert!(pi_rs_core::model_tool_call_boundaries_requested());
+        let direct = Agent {
+            model: &NestedToolModel {
+                id: "direct",
+                observed_boundaries: self.direct_boundaries.clone(),
+            },
+            model_name: "fixture",
+            registry: &Registry::default(),
+            system_prompt: "",
+            limits: Limits::default(),
+        };
+        let mut journal = Session::with_store(MemoryStore::default()).unwrap();
+        let (_sender, mut inputs) = tokio::sync::mpsc::channel(1);
+        assert_eq!(
+            Box::pin(direct.run(
+                &mut journal,
+                Some("nested direct".into()),
+                &mut inputs,
+                &tokio_util::sync::CancellationToken::new(),
+                &mut |_| {},
+            ))
+            .await?,
+            "direct"
+        );
+
+        let sdk_boundaries = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut inner = SessionBuilder::new(
+            Arc::new(NestedToolModel {
+                id: "nested-sdk",
+                observed_boundaries: sdk_boundaries.clone(),
+            }),
+            "fixture",
+        )
+        .in_memory()?;
+        let mut inner_events = inner.subscribe_model_tool_calls();
+        assert_eq!(Box::pin(inner.prompt("nested SDK")).await?, "nested-sdk");
+        assert!(sdk_boundaries.load(std::sync::atomic::Ordering::Relaxed));
+        let inner_request = assert_nested_tool_events(&mut inner_events, "nested-sdk");
+        *self.sdk_request.lock().unwrap() = Some(inner_request);
+        assert!(pi_rs_core::model_tool_call_boundaries_requested());
+        Ok(Box::pin(stream::iter(nested_tool_events("outer"))))
+    }
+}
+
+#[test]
+fn nested_direct_and_sdk_runs_keep_tool_events_in_their_own_run() {
+    // Nested debug-build runs share one task and its thread stack.
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(check_nested_tool_events());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn check_nested_tool_events() {
+    let model = Arc::new(OpensNestedAgents {
+        sdk_request: Mutex::new(None),
+        direct_boundaries: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+    });
+    let mut outer = SessionBuilder::new(model.clone(), "fixture")
+        .in_memory()
+        .unwrap();
+    let mut outer_events = outer.subscribe_model_tool_calls();
+
+    assert_eq!(Box::pin(outer.prompt("outer SDK")).await.unwrap(), "outer");
+    let outer_request = assert_nested_tool_events(&mut outer_events, "outer");
+    assert_ne!(Some(outer_request), *model.sdk_request.lock().unwrap());
+    assert!(
+        !model
+            .direct_boundaries
+            .load(std::sync::atomic::Ordering::Relaxed)
+    );
+}
