@@ -4673,6 +4673,13 @@ session. It reflects committed journal state. Input still in the SDK control
 channel appears once committed, and a journal in use returns the same busy error
 as other synchronous snapshots.
 
+Clearing through idle `AgentSession::clear_queued_inputs` or active
+`SessionControl::clear_queued_inputs` publishes `SessionEvent::QueueUpdated`
+with empty steering and follow-up lists after the clear record, if one was
+needed. A successful clear publishes the snapshot even when the queue was
+already empty. A failed journal write publishes no clear update. This follows
+[Pi's clear-then-notify order](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/coding-agent/src/core/agent-session.ts#L2627-L2640).
+
 ### SDK statistics checkpoint
 
 `Session::statistics` and `AgentSession::statistics` expose the same typed,
