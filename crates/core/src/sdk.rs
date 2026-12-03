@@ -148,6 +148,7 @@ tokio::task_local! {
 struct CompactionPublication {
     sender: broadcast::WeakSender<Arc<CompactionEvent>>,
     active: Option<crate::CompactionTrigger>,
+    committed: Option<Box<SdkCompactionResult>>,
     retrying: bool,
 }
 
@@ -159,15 +160,25 @@ impl CompactionPublication {
         if self.active.is_none() && sender.receiver_count() == 0 {
             return;
         }
-        let event = event();
-        match &event {
+        let mut event = event();
+        match &mut event {
             CompactionEvent::Started { reason } => self.active = Some(*reason),
             CompactionEvent::RetryScheduled { reason, .. } => {
                 self.active.get_or_insert(*reason);
                 self.retrying = true;
             }
             CompactionEvent::RetryFinished { .. } => self.retrying = false,
-            CompactionEvent::Ended { .. } => {
+            CompactionEvent::Ended {
+                result,
+                aborted,
+                error_message,
+                ..
+            } => {
+                if let Some(committed) = self.committed.take() {
+                    *result = Some(committed);
+                    *aborted = false;
+                    *error_message = None;
+                }
                 self.active = None;
                 self.retrying = false;
             }
@@ -197,6 +208,23 @@ impl Drop for CompactionPublication {
 
 pub(crate) fn publish_compaction_event(event: impl FnOnce() -> CompactionEvent) {
     let _ = COMPACTION_EVENTS.try_with(|state| state.borrow_mut().publish(event));
+}
+
+// Keep the committed result across the asynchronous SessionCompact callbacks.
+pub(crate) fn capture_committed_compaction(session: &Session, entry: &Record) {
+    let _ = COMPACTION_EVENTS.try_with(|state| {
+        let mut state = state.borrow_mut();
+        if state.active.is_some() {
+            state.committed = Some(Box::new(SdkCompactionResult {
+                entry: entry.clone(),
+                details: session
+                    .record_metadata(entry.id)
+                    .and_then(|metadata| metadata.get("details"))
+                    .cloned(),
+                estimated_tokens_after: session.estimated_context_tokens(),
+            }));
+        }
+    });
 }
 
 pub(crate) fn publish_compaction_update(
@@ -305,6 +333,7 @@ impl SessionEvents {
                 RefCell::new(CompactionPublication {
                     sender: self.compaction.clone(),
                     active: None,
+                    committed: None,
                     retrying: false,
                 }),
                 future,

@@ -425,9 +425,11 @@ Retryable summary responses follow the session retry settings and the remaining
 request and output limits. The stream delivers `RetryScheduled` before backoff,
 `RetryAttemptStarted` before the new attempt, and `RetryFinished` before the
 compaction ends, including when backoff is cancelled. Dropping a running future
-(for example, through a timeout) finishes any outstanding retry and emits an
-aborted end for the active compaction. Closing a session lets cloned controls
-deliver terminal compaction events before the stream closes.
+(for example, through a timeout) finishes any outstanding retry. Before the
+compaction is committed, dropping the future emits an aborted end. After commit,
+it emits the saved result even if a completion callback is still running.
+Closing a session lets cloned controls deliver terminal compaction events before
+the stream closes.
 
 ### Live assistant content
 

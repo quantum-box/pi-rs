@@ -1016,7 +1016,8 @@ Summary retries use the session retry settings and host request and output
 budgets. Context overflow stays on the compaction recovery path. Scheduled,
 attempt start, and finished notifications are part of the compaction stream.
 Cancelling or dropping a running compaction future completes the retry and
-compaction notifications. The Rust result carries the native journal entry and its
+compaction notifications. Once the compaction is committed, the end carries its
+saved result even if a lifecycle callback has not finished. The Rust result carries the native journal entry and its
 retention boundary. Native recovered summaries are observable when they are
 committed after resume. The regular session stream continues to publish its
 existing journal records and run events.

@@ -6154,7 +6154,10 @@ impl Agent<'_> {
         let metadata = match &event {
             crate::LifecycleEvent::SessionCompact {
                 compaction_entry, ..
-            } => session.record_metadata(compaction_entry.id).cloned(),
+            } => {
+                crate::sdk::capture_committed_compaction(session, compaction_entry);
+                session.record_metadata(compaction_entry.id).cloned()
+            }
             _ => None,
         };
         let notification = crate::lifecycle::notify_session_compaction_with_host(

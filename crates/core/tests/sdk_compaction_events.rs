@@ -794,3 +794,116 @@ async fn close_drains_compaction_terminal_events_from_a_cloned_control() {
     .await
     .unwrap();
 }
+
+struct WaitAfterCommit {
+    started: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl pi_rs_core::Extension for WaitAfterCommit {
+    fn id(&self) -> &str {
+        "wait-after-compaction-commit"
+    }
+
+    fn handles_lifecycle(&self) -> bool {
+        true
+    }
+
+    fn handles_session_lifecycle(&self) -> bool {
+        true
+    }
+
+    async fn lifecycle(
+        &self,
+        event: &pi_rs_core::LifecycleEvent,
+        _: Option<&pi_rs_core::ExtensionState>,
+    ) -> pi_rs_core::ExtensionResult<()> {
+        if matches!(event, pi_rs_core::LifecycleEvent::SessionCompact { .. }) {
+            self.started.notify_one();
+            self.release.notified().await;
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn dropping_after_compaction_commit_reports_the_saved_result_once() {
+    for drop_future in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let hook = Arc::new(WaitAfterCommit {
+            started: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let mut session = SessionBuilder::new(Arc::new(Fixture::default()), "fixture")
+            .extension(hook.clone())
+            .unwrap()
+            .open(&path)
+            .unwrap();
+        session.prompt("older context").await.unwrap();
+        let mut events = session.subscribe_compaction();
+        {
+            let summary = session.summarize(0);
+            tokio::pin!(summary);
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::select! {
+                    result = &mut summary => panic!("summary finished before callback: {result:?}"),
+                    () = hook.started.notified() => {}
+                }
+            })
+            .await
+            .unwrap();
+            assert!(matches!(
+                &*next(&mut events),
+                CompactionEvent::Started {
+                    reason: CompactionTrigger::Manual,
+                }
+            ));
+            assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
+            if !drop_future {
+                hook.release.notify_one();
+                summary.await.unwrap();
+            }
+        }
+
+        let ended = next(&mut events);
+        let CompactionEvent::Ended {
+            reason: CompactionTrigger::Manual,
+            result: Some(result),
+            aborted: false,
+            will_retry: false,
+            error_message: None,
+        } = &*ended
+        else {
+            panic!("expected saved result, got {ended:?}");
+        };
+        assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
+        session.close().await.unwrap();
+        assert!(matches!(events.try_recv(), Err(TryRecvError::Closed)));
+
+        let reopened = pi_rs_core::Session::open(&path).unwrap();
+        let saved = reopened
+            .records()
+            .iter()
+            .find(|record| record.id == result.entry.id)
+            .unwrap();
+        assert!(
+            matches!(&saved.event, Event::Compacted { summary, usage: Some(_), .. } if summary == "summary")
+        );
+        assert_eq!(
+            serde_json::to_value(saved).unwrap(),
+            serde_json::to_value(&result.entry).unwrap()
+        );
+        assert_eq!(
+            reopened
+                .record_metadata(saved.id)
+                .and_then(|metadata| metadata.get("details")),
+            result.details.as_ref()
+        );
+        assert_eq!(
+            result.estimated_tokens_after,
+            reopened.context_usage_estimate().tokens
+        );
+    }
+}
