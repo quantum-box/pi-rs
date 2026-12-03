@@ -1877,3 +1877,50 @@ async fn scheduler_admission_commits_notification_with_document() {
         object(11)
     );
 }
+
+#[test]
+fn input_entry_and_document_commit_together_and_survive_reopen() {
+    use pi_rs_durable::{input_entry::InputEntry, runtime::AdmissionOptions};
+    use std::num::NonZeroUsize;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut h = Harness::open_paused(&path, options()).unwrap();
+    let conversation = h.create_conversation(config()).unwrap();
+    let entry = InputEntry {
+        kind: "app.invoice".into(),
+        data: Some(json!({"id": 42})),
+    };
+    h.session_transaction(conversation, |tx| {
+        tx.submit_input_with_entry(
+            Some("invoice".into()),
+            "review".into(),
+            AdmissionOptions::default(),
+            None,
+            entry.clone(),
+        )?;
+        tx.document_draft(&address(), object(42))?;
+        Ok(())
+    })
+    .unwrap();
+    drop(h);
+
+    let h = Harness::open_paused(&path, options()).unwrap();
+    let page = h
+        .session_messages(
+            &h.session_messages_start(conversation).unwrap(),
+            NonZeroUsize::new(16).unwrap(),
+        )
+        .unwrap();
+    let user = page.entries.iter().find(|entry| matches!(&entry.message, pi_rs_core::Message::User { content } if content == "review")).unwrap();
+    assert_eq!(user.input_entry.as_ref(), Some(&entry));
+    let store = Store::open(&path).unwrap();
+    assert_eq!(
+        Documents::new(&store)
+            .get(&address())
+            .unwrap()
+            .unwrap()
+            .value["n"],
+        42
+    );
+}

@@ -4935,6 +4935,32 @@ impl crate::session_transaction::SessionTransaction<'_> {
         options: AdmissionOptions,
         notify: Option<SubmissionNotify>,
     ) -> Result<Uuid, crate::document::Error> {
+        self.submit_input_inner(request_id, content, options, notify, None)
+    }
+
+    /// Admit an input with application metadata in the same transaction.
+    pub fn submit_input_with_entry(
+        &mut self,
+        request_id: Option<String>,
+        content: String,
+        options: AdmissionOptions,
+        notify: Option<SubmissionNotify>,
+        entry: crate::input_entry::InputEntry,
+    ) -> Result<Uuid, crate::document::Error> {
+        entry
+            .validate()
+            .map_err(|error| crate::document::Error::InvalidSessionAdmission(error.to_string()))?;
+        self.submit_input_inner(request_id, content, options, notify, Some(entry))
+    }
+
+    fn submit_input_inner(
+        &mut self,
+        request_id: Option<String>,
+        content: String,
+        options: AdmissionOptions,
+        notify: Option<SubmissionNotify>,
+        input_entry: Option<crate::input_entry::InputEntry>,
+    ) -> Result<Uuid, crate::document::Error> {
         use crate::document::Error as DError;
         if let Some(id) =
             self.admission_duplicate(request_id.as_deref(), Some(SubmissionKind::Input))?
@@ -4964,6 +4990,10 @@ impl crate::session_transaction::SessionTransaction<'_> {
             return Err(AdmissionError::Idle.into());
         }
         let id = Uuid::new_v4();
+        let entry_binding = input_entry.map(|entry| crate::input_entry::InputEntryBinding {
+            message_id: Uuid::new_v4(),
+            entry,
+        });
         let place_now = matches!(c.phase, Phase::Idle | Phase::FailedIdle)
             && c.active.is_none()
             && c.pending_independent_summary.is_none()
@@ -4980,7 +5010,7 @@ impl crate::session_transaction::SessionTransaction<'_> {
             content: content.clone(),
             image_notes: Vec::new(),
             input_blocks: None,
-            input_entry: None,
+            input_entry: entry_binding.clone(),
             on_abort: options.on_abort,
             status: if place_now {
                 Status::Running
@@ -4996,7 +5026,12 @@ impl crate::session_transaction::SessionTransaction<'_> {
             c.run_failure = None;
             c.failure_continuation_inputs.clear();
             c.active = Some(id);
+            let message_index = c.messages.len();
             c.messages.push(Message::User { content });
+            if let Some(binding) = &entry_binding {
+                c.pending_input_entry_ids
+                    .insert(message_index, binding.message_id);
+            }
             c.auto_compaction_attempted = false;
             c.retry_state = RetryState::default();
             c.overflow_compaction_attempted = false;
@@ -27311,6 +27346,21 @@ impl Scheduler {
         let submission = self
             .harness
             .submit_with_options(id, request_id, content, options)?;
+        self.schedule(id);
+        Ok(submission)
+    }
+    /// Admit an input carrying application entry metadata and schedule it.
+    pub fn submit_with_entry(
+        &mut self,
+        id: Uuid,
+        request_id: Option<String>,
+        content: String,
+        options: AdmissionOptions,
+        entry: crate::input_entry::InputEntry,
+    ) -> Result<Uuid, Error> {
+        let submission = self
+            .harness
+            .submit_with_entry(id, request_id, content, options, entry)?;
         self.schedule(id);
         Ok(submission)
     }
