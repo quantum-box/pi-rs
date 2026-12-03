@@ -466,7 +466,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn stalled_autocomplete_yields_to_the_next_provider_at_the_deadline() {
         struct Providers {
-            entered: tokio::sync::Notify,
+            fallback_at: std::sync::OnceLock<tokio::time::Instant>,
         }
 
         #[async_trait::async_trait]
@@ -485,10 +485,10 @@ mod tests {
                 call: &AutocompleteCall,
             ) -> ExtensionResult<Option<AutocompleteReply>> {
                 if key == "stalled" {
-                    self.entered.notify_one();
                     std::future::pending().await
                 } else {
                     assert_eq!(key, "next");
+                    self.fallback_at.set(tokio::time::Instant::now()).unwrap();
                     Ok(Some(match call {
                         AutocompleteCall::GetSuggestions { .. } => AutocompleteReply::Empty,
                         AutocompleteCall::ApplyCompletion { .. } => AutocompleteReply::Edit {
@@ -525,29 +525,16 @@ mod tests {
             },
         ] {
             let fixture = std::sync::Arc::new(Providers {
-                entered: tokio::sync::Notify::new(),
+                fallback_at: std::sync::OnceLock::new(),
             });
             let mut registry = Registry::default();
             registry.register(fixture.clone()).unwrap();
-            let suggestion_call = matches!(call, AutocompleteCall::GetSuggestions { .. });
-            let task = tokio::spawn(async move {
-                let providers = ["next", "stalled"].map(|key| AutocompleteCallback {
-                    key: key.into(),
-                    extension: "deadline-fixture".into(),
-                    triggers: vec![],
-                });
-                registry.autocomplete_chain(&providers, &call, None).await
+            let providers = ["next", "stalled"].map(|key| AutocompleteCallback {
+                key: key.into(),
+                extension: "deadline-fixture".into(),
+                triggers: vec![],
             });
-
-            fixture.entered.notified().await;
-            tokio::time::advance(std::time::Duration::from_millis(299)).await;
-            // Poll the provider chain after advancing the clock before observing it.
-            tokio::task::yield_now().await;
-            assert!(
-                !task.is_finished(),
-                "fallback ran before the callback deadline"
-            );
-            tokio::time::advance(std::time::Duration::from_millis(1)).await;
+            let suggestion_call = matches!(call, AutocompleteCall::GetSuggestions { .. });
             let expected = if suggestion_call {
                 AutocompleteReply::Empty
             } else {
@@ -558,12 +545,21 @@ mod tests {
                     cursor: 6,
                 }
             };
-            // Stay on the paused clock, but let the executor poll the timer.
-            let reply = tokio::time::timeout(std::time::Duration::from_millis(1), task)
-                .await
-                .expect("the stalled callback kept the chain open")
-                .unwrap();
+            // Let Tokio advance to the pending deadlines so the next provider
+            // observes when the previous provider actually timed out.
+            let started = tokio::time::Instant::now();
+            let reply = tokio::time::timeout(
+                std::time::Duration::from_millis(301),
+                registry.autocomplete_chain(&providers, &call, None),
+            )
+            .await
+            .expect("the stalled callback kept the chain open");
             assert_eq!(reply, Some(expected));
+            assert_eq!(
+                *fixture.fallback_at.get().expect("next provider was called") - started,
+                std::time::Duration::from_millis(300),
+                "fallback must run at the callback deadline"
+            );
         }
     }
 

@@ -1,15 +1,24 @@
-use std::fs::File;
 use std::io::{BufRead, Read, Write};
-use std::os::fd::FromRawFd;
 
 fn main() {
     use serde_json::{Value, json};
 
-    let Ok(scenario) = std::env::var("PI_RS_TEST_AUTOCOMPLETE") else {
-        return;
-    };
-    // The fixture launcher duplicates the protocol stdout onto fd 3.
-    let mut output = unsafe { File::from_raw_fd(3) };
+    let executable = std::env::args_os().next().unwrap();
+    let scenario = std::path::Path::new(&executable)
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap();
+    std::panic::set_hook(Box::new(|panic| {
+        if let Ok(mut log) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("fixture.stderr")
+        {
+            let _ = writeln!(log, "{panic}");
+        }
+    }));
+    let mut output = std::io::stdout().lock();
     let mut input = std::io::stdin().lock();
     let mut line = String::new();
     input.read_line(&mut line).unwrap();
@@ -20,7 +29,7 @@ fn main() {
             "lifecycle_hook":true, "lifecycle_host_calls":true, "session_lifecycle_hook":true,
             "model_selection_hook":true, "autocomplete_hook":true,
         }),
-        Some("autocomplete") => match scenario.as_str() {
+        Some("autocomplete") => match scenario {
             "joint" => joint_autocomplete_fixture_reply(&request),
             "range" => range_autocomplete_fixture_reply(&request),
             "rewrite" => rewrite_autocomplete_fixture_reply(&request),
@@ -41,11 +50,11 @@ fn main() {
             };
             let event = &request["request"]["event"];
             if event["type"] == "session_start" {
-                let keys: &[_] = match scenario.as_str() {
+                let keys: &[_] = match scenario {
                     "joint" => &["joint"],
                     "range" => &["alias"],
                     "rewrite" => &["lower", "alias"],
-                    "gated" => &["inner", "outer"],
+                    "gated" if !std::path::Path::new("gate-suggestions").exists() => &["inner"],
                     _ => &["inner", "outer"],
                 };
                 for key in keys {
@@ -64,7 +73,7 @@ fn main() {
                     ui(json!({"method":"setAutocompleteProvider","key":"static",
                         "provider":{"trigger":"!","items":[{"value":"!go","label":"Static choice"}]}}));
                 }
-                let ready = match scenario.as_str() {
+                let ready = match scenario {
                     "joint" => {
                         assert!(
                             ui(json!({"method":"setWidgetRenderer","widgetKey":"joint",
@@ -197,6 +206,9 @@ fn autocomplete_fixture_reply(request: &serde_json::Value, gated: bool) -> serde
     fn wait_for_release() -> bool {
         let port = std::fs::read_to_string("autocomplete-gate").unwrap();
         let mut socket = std::net::TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+        let timeout = Some(std::time::Duration::from_secs(5));
+        socket.set_read_timeout(timeout).unwrap();
+        socket.set_write_timeout(timeout).unwrap();
         socket.write_all(b"S").unwrap();
         let mut release = [0];
         socket.read_exact(&mut release).is_ok() && release == *b"R"
@@ -205,11 +217,21 @@ fn autocomplete_fixture_reply(request: &serde_json::Value, gated: bool) -> serde
     let call = &request["call"];
     let method = call["method"].as_str().unwrap();
     if request["key"] == "outer" {
+        if gated {
+            return match method {
+                "getSuggestions" => {
+                    let mut forwarded = call.clone();
+                    if call["draft"]["text"] == "#" {
+                        forwarded["draft"] = json!({"text":"#slow","cursor":5});
+                    }
+                    json!({"type":"delegate","call":forwarded,"state":null})
+                }
+                "afterDelegate" => call["result"].clone(),
+                _ => Value::Null,
+            };
+        }
         if method != "afterNext" {
             return json!({"type":"next"});
-        }
-        if gated {
-            return call["result"].clone();
         }
         let mut result = call["result"].clone();
         if let Some(items) = result.get_mut("items").and_then(Value::as_array_mut) {
@@ -244,7 +266,7 @@ fn autocomplete_fixture_reply(request: &serde_json::Value, gated: bool) -> serde
             ("#r", "#right", "Right result")
         } else if gated && left.ends_with("#f") {
             ("#f", "#fresh", "Fresh result")
-        } else if gated && left == "#" && std::path::Path::new("gate-suggestions").exists() {
+        } else if gated && left == "#slow" {
             // Keep the delegated callback pending while the editor receives input.
             if !wait_for_release() {
                 return Value::Null;

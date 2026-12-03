@@ -3699,6 +3699,17 @@ fn start_ui_extension_script(
 ) -> (File, Process) {
     use std::os::unix::fs::PermissionsExt;
 
+    let extension = root.join("theme-extension.py");
+    std::fs::write(&extension, script).unwrap();
+    std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
+    start_ui_extension_executable(root, args, &extension)
+}
+
+fn start_ui_extension_executable(
+    root: &std::path::Path,
+    args: &[&str],
+    extension: &std::path::Path,
+) -> (File, Process) {
     let home = root.join("home");
     std::fs::create_dir_all(&home).unwrap();
     std::fs::write(home.join("settings.json"), br#"{"theme":"dark"}"#).unwrap();
@@ -3707,9 +3718,6 @@ fn start_ui_extension_script(
         br#"{"providers":{"ollama":{"models":[{"id":"fixture","reasoning":true},{"id":"alternate","reasoning":true}]}}}"#,
     )
     .unwrap();
-    let extension = root.join("theme-extension.py");
-    std::fs::write(&extension, script).unwrap();
-    std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let (mut master, mut slave) = (-1, -1);
     let mut size = libc::winsize {
@@ -3990,8 +3998,8 @@ fn autocomplete_fixture_executable() -> &'static std::path::Path {
                     })
                 })
                 .expect("Cargo must build serde_json before running terminal tests");
-            let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("tests/fixtures/autocomplete_process.rs");
+            let source = dir.path().join("autocomplete_process.rs");
+            std::fs::write(&source, include_str!("fixtures/autocomplete_process.rs")).unwrap();
             let output = Command::new("rustc")
                 .arg("--edition=2024")
                 .arg(source)
@@ -4018,15 +4026,10 @@ fn start_autocomplete_fixture(
     mode: &str,
     scenario: &str,
 ) -> (File, Process) {
-    // The runner's stdout is reserved for libtest. Send extension replies to
-    // the original stdout on fd 3, without starting a Python interpreter for
-    // every callback inside the host's deadline.
-    let executable = autocomplete_fixture_executable();
-    let executable = shell_words::quote(executable.to_str().unwrap());
-    let script = format!(
-        "#!/bin/sh\nPI_RS_TEST_AUTOCOMPLETE={scenario} exec {executable} 3>&1 >/dev/null 2>>fixture.stderr\n"
-    );
-    start_ui_extension_script(root, &["--tui-mode", mode], &script)
+    // Run a small native executable directly for each protocol request.
+    let executable = root.join(scenario);
+    std::fs::hard_link(autocomplete_fixture_executable(), &executable).unwrap();
+    start_ui_extension_executable(root, &["--tui-mode", mode], &executable)
 }
 
 fn start_gated_autocomplete(
@@ -4087,9 +4090,7 @@ fn native_dynamic_autocomplete_accepts_input_around_apply_in_both_terminal_modes
         let root = tempfile::tempdir().unwrap();
         let (mut master, _process, gate) = start_gated_autocomplete(root.path(), mode);
         master.write_all(b"tail\x01(#").unwrap();
-        output_until(&mut master, |text| {
-            completed_frame(text, |body| body.contains("Right result"))
-        });
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Right result");
         master.write_all(b"\t").unwrap();
         let mut apply = wait_for_autocomplete_callback(&gate, mode, &mut master);
 
@@ -4097,9 +4098,7 @@ fn native_dynamic_autocomplete_accepts_input_around_apply_in_both_terminal_modes
         // has been written to the terminal.
         master.write_all(b"X").unwrap();
         apply.write_all(b"R").unwrap();
-        output_until(&mut master, |text| {
-            completion_terminal_text(text).contains("(<#rightX>tail")
-        });
+        wait_for_fixture_frame(&mut master, root.path(), mode, "(<#rightX>tail");
     }
 }
 
@@ -4143,15 +4142,11 @@ fn native_autocomplete_rewrites_repeated_delegation_through_the_builtin_in_both_
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
         let (mut master, _process) = start_autocomplete_fixture(root.path(), mode, "rewrite");
-        output_until(&mut master, |text| text.contains("Rewrite fixture ready"));
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Rewrite fixture ready");
         master.write_all(b"#m").unwrap();
-        output_until(&mut master, |text| {
-            text.contains("Rewritten built-in choice")
-        });
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Rewritten built-in choice");
         master.write_all(b"\tX").unwrap();
-        output_until(&mut master, |text| {
-            completion_terminal_text(text).contains("[done]X RIGHT")
-        });
+        wait_for_fixture_frame(&mut master, root.path(), mode, "[done]X RIGHT");
     }
 }
 
