@@ -3168,6 +3168,31 @@ fn session_info_is_append_only_and_forks_at_its_original_revision() {
 }
 
 #[test]
+fn session_info_uses_pi_whitespace_rules_after_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut harness = Harness::open_paused(&path, options()).unwrap();
+    let id = harness
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 10,
+        })
+        .unwrap();
+    harness.set_session_name(id, "\u{feff}").unwrap();
+    assert_eq!(harness.conversation(id).unwrap().session_name(), None);
+    harness
+        .set_session_name(id, "\u{feff}\u{0085}\u{feff}")
+        .unwrap();
+    drop(harness);
+    let harness = Harness::open_paused(&path, options()).unwrap();
+    assert_eq!(
+        harness.conversation(id).unwrap().session_name(),
+        Some("\u{0085}")
+    );
+}
+
+#[test]
 fn session_info_survives_an_inflight_worker_commit() {
     let dir = tempfile::tempdir().unwrap();
     let mut harness = Harness::open_paused(dir.path().join("db"), options()).unwrap();

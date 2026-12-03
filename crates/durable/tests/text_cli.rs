@@ -1159,6 +1159,19 @@ fn rpc_session_name_is_sanitized_and_retained_on_reopen() {
     let reopened = rpc(&["--conversation", id], &[json!({"type":"get_state"})]);
     assert_eq!(reopened[0]["data"]["sessionName"], "Test Title");
     assert_eq!(reopened[0]["data"]["messageCount"], 0);
+    let unicode = rpc(
+        &["--conversation", id],
+        &[
+            json!({"type":"set_session_name","name":"\u{feff}"}),
+            json!({"type":"get_state"}),
+            json!({"type":"set_session_name","name":"\u{feff}\u{0085}\u{feff}"}),
+            json!({"type":"get_state"}),
+        ],
+    );
+    assert_eq!(unicode[0]["success"], false);
+    assert_eq!(unicode[1]["data"]["sessionName"], "Test Title");
+    assert_eq!(unicode[2]["success"], true);
+    assert_eq!(unicode[3]["data"]["sessionName"], "\u{0085}");
     assert_eq!(
         listener.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock

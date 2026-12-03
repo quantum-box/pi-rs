@@ -9045,15 +9045,10 @@ impl Harness {
     }
     /// Append a session-info entry. Line breaks are flattened and an empty name clears it.
     pub fn set_session_name(&mut self, id: Uuid, name: &str) -> Result<Uuid, Error> {
-        let name = name
-            .split(['\r', '\n'])
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
-        let name = name.trim();
+        let name = pi_rs_core::sanitize_session_name(name);
         let entry = SessionInfoEntry {
             id: Uuid::new_v4(),
-            name: (!name.is_empty()).then(|| name.to_owned()),
+            name: (!name.is_empty()).then_some(name),
         };
         loop {
             let (mut state, version) = self.load(id)?;

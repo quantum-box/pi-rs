@@ -403,9 +403,9 @@ async fn respond(
             }
             Err(error) => Err(error.to_string()),
         },
-        "set_session_name" => match request["name"].as_str().map(str::trim) {
+        "set_session_name" => match request["name"].as_str().map(pi_rs_core::sanitize_session_name) {
             Some(name) if !name.is_empty() => scheduler
-                .set_session_name(id, name)
+                .set_session_name(id, &name)
                 .map(|_| None)
                 .map_err(|error| error.to_string()),
             _ => Err("Session name cannot be empty".into()),
