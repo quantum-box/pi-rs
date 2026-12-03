@@ -474,11 +474,10 @@ the observed blocks. For custom models that only stream unindexed text and
 reasoning fragments, consecutive fragments of the same kind form one block
 because that stream does not carry boundaries. A hint arriving in the middle of an adjacent
 run identifies that block without allocating a second position. The tracker compresses adjacent positions and legacy hints into runs.
-Sparse hints reserve their exact positions while the layout fits the tracking
-budget. If either run map exceeds 1,024 entries, the subscription omits tool
-blocks whose positions have yet to be assigned for that request. Already
-assigned blocks continue to report updates at their original positions.
-Response content and tool execution continue, and a retry starts fresh.
+It retains sparse positions for the duration of the request attempt, including
+old hints that can appear again in later fragments. Memory scales with the
+number of distinct runs. Sparse custom streams can require one entry per block
+in each map. The existing response, indexed-item, and tool limits still apply.
 
 - `Start { id, name }` reports the first fragment of the block. Its identity
   fields can be empty or partial.

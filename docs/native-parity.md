@@ -1044,10 +1044,8 @@ groups contiguous text or thinking parts, the Bedrock adapter counts wire
 blocks as they open, and Pi Messages supplies the position directly. Text, thinking, and
 tools share the same occupied positions, including provider blocks that open
 without a visible text fragment. The tracker compresses adjacent positions and
-legacy hints into runs and keeps sparse hints exact within a bounded budget.
-If fragmentation exceeds that budget, the SDK retains previously assigned tool
-positions and omits new tool blocks from the subscription for that request.
-The model response and tool execution continue.
+legacy hints into runs. Sparse layouts retain their exact positions throughout
+the request attempt, with tracking memory proportional to the number of runs.
 Custom models with only unindexed fragments use contiguous runs of the
 same kind because they supply no block boundaries.
 

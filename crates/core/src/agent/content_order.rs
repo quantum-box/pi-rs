@@ -2,7 +2,6 @@ use crate::{EnrichedModelEvent, ModelEvent};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(super) const MAX_INDEXED_ITEMS: usize = 256;
-const MAX_LAYOUT_RANGES: usize = 1024;
 
 /// Positions in the assistant content array are assigned when a block appears,
 /// independently of the provider's stream index or completion order.
@@ -16,7 +15,6 @@ pub(super) struct ContentOrder {
     tools: HashMap<u64, u64>,
     legacy_hints: Ranges<LegacyHint>,
     occupied: Ranges<()>,
-    exhausted: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -40,9 +38,6 @@ struct LegacyHint {
 
 impl ContentOrder {
     pub(super) fn observe(&mut self, event: &EnrichedModelEvent, hint: Option<u64>) {
-        if self.exhausted {
-            return;
-        }
         use EnrichedModelEvent::*;
         match event {
             TextStart { index } | TextDelta { index, .. } | TextEnd { index, .. } => {
@@ -67,24 +62,16 @@ impl ContentOrder {
         }
     }
 
-    pub(super) fn tool(&mut self, provider_index: u64, hint: Option<u64>) -> Option<u64> {
+    pub(super) fn tool(&mut self, provider_index: u64, hint: Option<u64>) -> u64 {
         if let Some(&index) = self.tools.get(&provider_index) {
-            return Some(index);
-        }
-        if self.exhausted {
-            return None;
+            return index;
         }
         let index = self.allocate(hint);
-        // This position was determined from the complete layout. Keep it
-        // available for subsequent updates even if this allocation fills it.
         self.tools.insert(provider_index, index);
-        Some(index)
+        index
     }
 
     pub(super) fn observe_legacy_start(&mut self, hint: u64) {
-        if self.exhausted {
-            return;
-        }
         let mut previous = self.legacy_hints.get(hint).copied().unwrap_or_default();
         previous.reserved_by_start = true;
         self.legacy_hints.set(hint, previous);
@@ -109,7 +96,6 @@ impl ContentOrder {
             if !seen && !reserved && adjacent.is_none_or(|run| run.hinted) {
                 self.allocate(Some(hint));
             }
-            self.check_budget();
             self.legacy = Some(LegacyRun { kind, hinted: true });
         } else if adjacent.is_none() {
             self.allocate(None);
@@ -131,18 +117,7 @@ impl ContentOrder {
         self.next = self.next.max(index.saturating_add(1));
         self.legacy = None;
         self.pending_start = None;
-        self.check_budget();
         index
-    }
-
-    fn check_budget(&mut self) {
-        if self.legacy_hints.0.len() > MAX_LAYOUT_RANGES
-            || self.occupied.0.len() > MAX_LAYOUT_RANGES
-        {
-            self.exhausted = true;
-            self.legacy_hints.0.clear();
-            self.occupied.0.clear();
-        }
     }
 }
 
@@ -203,10 +178,10 @@ mod tests {
         let mut order = ContentOrder::default();
         order.observe(&EnrichedModelEvent::TextStart { index: 20 }, None);
         order.observe(&EnrichedModelEvent::ReasoningStart { index: 7 }, None);
-        assert_eq!(order.tool(42, Some(1)), Some(2));
-        assert_eq!(order.tool(42, Some(2)), Some(2));
-        assert_eq!(order.tool(3, Some(0)), Some(3));
-        assert_eq!(order.tool(4, None), Some(4));
+        assert_eq!(order.tool(42, Some(1)), 2);
+        assert_eq!(order.tool(42, Some(2)), 2);
+        assert_eq!(order.tool(3, Some(0)), 3);
+        assert_eq!(order.tool(4, None), 4);
     }
 
     #[test]
@@ -227,10 +202,10 @@ mod tests {
             Some(3),
         );
 
-        assert_eq!(order.tool(7, Some(1)), Some(3));
-        assert_eq!(order.tool(42, Some(2)), Some(4));
-        assert_eq!(order.tool(7, Some(5)), Some(3));
-        assert_eq!(order.tool(9, Some(5)), Some(5));
+        assert_eq!(order.tool(7, Some(1)), 3);
+        assert_eq!(order.tool(42, Some(2)), 4);
+        assert_eq!(order.tool(7, Some(5)), 3);
+        assert_eq!(order.tool(9, Some(5)), 5);
     }
 
     #[test]
@@ -248,7 +223,7 @@ mod tests {
             &EnrichedModelEvent::Legacy(ModelEvent::Text("more".into())),
             Some(0),
         );
-        assert_eq!(order.tool(7, Some(1)), Some(2));
+        assert_eq!(order.tool(7, Some(1)), 2);
     }
 
     #[test]
@@ -261,7 +236,7 @@ mod tests {
                     hint,
                 );
             }
-            assert_eq!(order.tool(7, None), Some(1));
+            assert_eq!(order.tool(7, None), 1);
         }
     }
 
@@ -270,7 +245,7 @@ mod tests {
         let mut order = ContentOrder::default();
         order.observe_legacy_start(0);
         order.observe_legacy_start(0);
-        assert_eq!(order.tool(7, None), Some(2));
+        assert_eq!(order.tool(7, None), 2);
     }
 
     #[test]
@@ -283,25 +258,26 @@ mod tests {
         for hint in [256, 0, 9_999, 256, 0] {
             order.observe(&text, Some(hint));
         }
-        assert_eq!(order.tool(7, Some(10_000)), Some(10_000));
+        assert_eq!(order.tool(7, Some(10_000)), 10_000);
         assert_eq!(order.occupied.0.len(), 1);
         assert!(order.legacy_hints.0.len() <= 6);
     }
 
     #[test]
-    fn fragmented_layout_stops_new_positions_but_keeps_published_positions() {
+    fn fragmented_layout_keeps_sparse_hints_and_published_positions() {
         let mut order = ContentOrder::default();
-        assert_eq!(order.tool(7, None), Some(0));
-        for index in 1..MAX_LAYOUT_RANGES as u64 {
-            order.observe_legacy_start(index * 10);
+        let text = EnrichedModelEvent::Legacy(ModelEvent::Text(String::new()));
+        assert_eq!(order.tool(7, None), 0);
+        for hint in 1..=4096 {
+            order.observe(&text, Some(hint * 10));
         }
-        assert_eq!(order.occupied.0.len(), MAX_LAYOUT_RANGES);
-        order.observe_legacy_start(MAX_LAYOUT_RANGES as u64 * 10);
-        assert!(order.exhausted);
-        assert!(order.occupied.0.is_empty());
-        assert!(order.legacy_hints.0.is_empty());
-        assert_eq!(order.tool(7, None), Some(0));
-        assert_eq!(order.tool(9, Some(1)), None);
+        assert_eq!(order.occupied.0.len(), 4097);
+        assert_eq!(order.legacy_hints.0.len(), 4096);
+        order.observe(&text, Some(10_250));
+        assert_eq!(order.occupied.0.len(), 4097);
+        assert_eq!(order.tool(8, Some(10_251)), 10_251);
+        assert_eq!(order.tool(9, None), 40_961);
+        assert_eq!(order.tool(7, Some(2)), 0);
     }
 
     #[test]
@@ -310,13 +286,13 @@ mod tests {
         let text = EnrichedModelEvent::Legacy(ModelEvent::Text("text".into()));
         let reasoning = EnrichedModelEvent::Legacy(ModelEvent::Reasoning("thought".into()));
         order.observe(&text, None);
-        assert_eq!(order.tool(7, Some(1_000_000)), Some(1_000_000));
+        assert_eq!(order.tool(7, Some(1_000_000)), 1_000_000);
         for _ in 0..1024 {
             order.observe(&text, None);
             order.observe(&reasoning, None);
         }
         assert_eq!(order.occupied.0.len(), 2);
-        assert_eq!(order.tool(9, None), Some(1_002_049));
+        assert_eq!(order.tool(9, None), 1_002_049);
     }
 
     #[test]
@@ -342,7 +318,7 @@ mod tests {
             let mut order = ContentOrder::default();
             assert_eq!(
                 inputs.map(|(index, hint)| order.tool(index, hint)),
-                positions.map(Some)
+                positions
             );
         }
     }

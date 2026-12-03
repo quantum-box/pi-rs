@@ -1233,18 +1233,26 @@ async fn explicit_positions_remain_exact_after_many_legacy_hints_and_retry() {
     }
 }
 #[tokio::test]
-async fn fragmented_layout_keeps_the_answer_and_finishes_already_published_calls() {
+async fn fragmented_layout_keeps_every_tool_lifecycle_and_the_answer() {
+    use pi_rs_core::ModelToolCallUpdate;
+
     for subscribe in [false, true] {
-        let shown = tool_call("shown", "{}");
-        let hidden = tool_call("hidden", "{}");
-        let mut events = vec![tool_fragment(7, "shown", "{}")];
-        events.extend((1..=1100).map(|i| Ok(DetailedModelEvent::assistant_content_start(i * 10))));
+        let early = tool_call("early", "{}");
+        let late = tool_call("late", "{}");
+        let completion_only = tool_call("completion-only", "{}");
+        let mut events = vec![tool_fragment(7, "early", "{}")];
+        events.extend((1..=4096).map(|i| {
+            Ok(DetailedModelEvent::from(ModelEvent::Text(String::new()))
+                .with_assistant_content_index(i * 10))
+        }));
         events.extend([
-            tool_fragment(8, "hidden", "{}"),
-            Ok(DetailedModelEvent::tool_call_end(7, shown.clone())),
-            Ok(DetailedModelEvent::tool_call_end(8, hidden.clone())),
+            Ok(DetailedModelEvent::from(ModelEvent::Text(String::new()))
+                .with_assistant_content_index(10_250)),
+            tool_fragment(8, "late", "{}").map(|event| event.with_assistant_content_index(10_251)),
+            Ok(DetailedModelEvent::tool_call_end(8, late.clone())),
+            Ok(DetailedModelEvent::tool_call_end(7, early.clone())),
             event(EnrichedModelEvent::Legacy(ModelEvent::Complete {
-                calls: vec![shown.clone(), hidden],
+                calls: vec![early.clone(), late.clone(), completion_only.clone()],
                 usage: None,
             })),
         ]);
@@ -1255,19 +1263,28 @@ async fn fragmented_layout_keeps_the_answer_and_finishes_already_published_calls
         let mut listener = subscribe.then(|| session.subscribe_model_tool_calls());
         assert_eq!(session.prompt("test").await.unwrap(), "done");
         if let Some(listener) = &mut listener {
-            let start = listener.try_recv().unwrap();
-            let delta = listener.try_recv().unwrap();
-            let end = listener.try_recv().unwrap();
-            assert!(
-                [&start, &delta, &end]
+            let updates: Vec<_> = std::iter::from_fn(|| listener.try_recv().ok()).collect();
+            assert_eq!(updates.len(), 8);
+            let request_id = updates[0].request_id;
+            assert!(updates.iter().all(|event| event.request_id == request_id));
+            let tool_updates = |content_index| {
+                updates
                     .iter()
-                    .all(|event| event.index == 7 && event.content_index == 0)
-            );
-            assert_eq!(
-                end.update,
-                pi_rs_core::ModelToolCallUpdate::End { call: shown }
-            );
-            assert_eq!(listener.try_recv().unwrap_err(), TryRecvError::Empty);
+                    .filter(|event| event.content_index == content_index)
+                    .map(|event| &event.update)
+                    .collect::<Vec<_>>()
+            };
+            for (position, call) in [(0, early), (10_251, late)] {
+                assert!(matches!(tool_updates(position).as_slice(), [
+                    ModelToolCallUpdate::Start { id, .. },
+                    ModelToolCallUpdate::Delta { arguments, .. },
+                    ModelToolCallUpdate::End { call: ended }
+                ] if id == &call.id && arguments == "{}" && ended == &call));
+            }
+            assert!(matches!(tool_updates(40_961).as_slice(), [
+                ModelToolCallUpdate::Start { id, .. },
+                ModelToolCallUpdate::End { call }
+            ] if id == &completion_only.id && call == &completion_only));
         }
     }
 }
