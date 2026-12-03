@@ -14,7 +14,7 @@ fn label(api: Api) -> &'static str {
 
 pub(super) fn payload(entry: &Entry, context: &Value) -> Result<Value> {
     let (state, questions) = wire::classifier_context(context)?;
-    let images = wire::image_parts(&context["images"])?;
+    let images = wire::image_parts(&context["images"], false)?;
     let mut context = json!({"state":state,"questions":questions});
     if !images.is_empty() {
         if !entry.accepts_images() {

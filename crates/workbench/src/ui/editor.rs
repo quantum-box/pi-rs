@@ -163,7 +163,32 @@ struct DraftDisplay<'a> {
     ranges: Vec<(Range<usize>, Range<usize>)>,
 }
 
-impl DraftDisplay<'_> {
+impl<'a> DraftDisplay<'a> {
+    fn project(source: &'a str, pastes: impl Iterator<Item = (Range<usize>, &'a str)>) -> Self {
+        let mut pastes = pastes.peekable();
+        if pastes.peek().is_none() {
+            return Self {
+                text: Cow::Borrowed(source),
+                ranges: Vec::new(),
+            };
+        }
+        let mut text = String::new();
+        let mut ranges = Vec::new();
+        let mut previous_end = 0;
+        for (range, marker) in pastes {
+            text.push_str(&source[previous_end..range.start]);
+            let start = text.len();
+            text.push_str(marker);
+            previous_end = range.end;
+            ranges.push((range, start..text.len()));
+        }
+        text.push_str(&source[previous_end..]);
+        Self {
+            text: Cow::Owned(text),
+            ranges,
+        }
+    }
+
     fn display_offset(&self, original: usize) -> usize {
         let mut source_end = 0;
         let mut display_end = 0;
@@ -262,36 +287,83 @@ impl Editor {
         self.text.replace_range(range, replacement);
     }
 
+    fn visible_pastes(&self) -> impl Iterator<Item = &CollapsedPaste> {
+        self.collapsed.iter().filter(|paste| {
+            // A cursor moved programmatically into pasted text can edit it directly.
+            !(paste.source.start < self.cursor && self.cursor < paste.source.end)
+        })
+    }
+
     fn display(&self) -> DraftDisplay<'_> {
-        let mut visible_pastes = self
-            .collapsed
+        DraftDisplay::project(
+            &self.text,
+            self.visible_pastes()
+                .map(|paste| (paste.source.clone(), paste.marker.as_str())),
+        )
+    }
+
+    /// Remap preserved payloads into another draft. The leftmost and rightmost
+    /// ordered placements must agree, so identical or missing text is never guessed.
+    fn remap_pastes(&self, text: &str, pastes: &[&CollapsedPaste]) -> Option<Vec<Range<usize>>> {
+        let mut start = 0;
+        let mut mapped = Vec::with_capacity(pastes.len());
+        for paste in pastes {
+            let payload = &self.text[paste.source.clone()];
+            let offset = start + text[start..].find(payload)?;
+            start = offset + payload.len();
+            mapped.push(offset..start);
+        }
+
+        let mut end = text.len();
+        for (paste, range) in pastes.iter().zip(&mapped).rev() {
+            let payload = &self.text[paste.source.clone()];
+            end = text[..end].rfind(payload)?;
+            if end != range.start {
+                return None;
+            }
+        }
+        Some(mapped)
+    }
+
+    /// Project the original editor markers onto a completion's forwarded text.
+    /// The safe display region does not include any hidden pasted data.
+    pub(crate) fn completion_display<'a>(
+        &'a self,
+        text: &'a str,
+        cursor: usize,
+    ) -> Option<(Cow<'a, str>, usize, Range<usize>)> {
+        let display = if text == self.text {
+            self.display()
+        } else {
+            let pastes: Vec<_> = self.visible_pastes().collect();
+            let mapped = self.remap_pastes(text, &pastes)?;
+            DraftDisplay::project(
+                text,
+                mapped
+                    .into_iter()
+                    .zip(pastes)
+                    .map(|(range, paste)| (range, paste.marker.as_str())),
+            )
+        };
+        if display
+            .ranges
             .iter()
-            .filter(|paste| {
-                // A cursor moved programmatically into pasted text can edit it directly.
-                !(paste.source.start < self.cursor && self.cursor < paste.source.end)
-            })
-            .peekable();
-        if visible_pastes.peek().is_none() {
-            return DraftDisplay {
-                text: Cow::Borrowed(&self.text),
-                ranges: Vec::new(),
-            };
+            .any(|(source, _)| source.start < cursor && cursor < source.end)
+        {
+            return None;
         }
-        let mut text = String::new();
-        let mut ranges = Vec::new();
-        let mut previous_end = 0;
-        for paste in visible_pastes {
-            text.push_str(&self.text[previous_end..paste.source.start]);
-            let start = text.len();
-            text.push_str(&paste.marker);
-            ranges.push((paste.source.clone(), start..text.len()));
-            previous_end = paste.source.end;
-        }
-        text.push_str(&self.text[previous_end..]);
-        DraftDisplay {
-            text: Cow::Owned(text),
-            ranges,
-        }
+        let cursor = display.display_offset(cursor);
+        let split = display
+            .ranges
+            .partition_point(|(_, range)| range.end <= cursor);
+        let start = split
+            .checked_sub(1)
+            .map_or(0, |index| display.ranges[index].1.end);
+        let end = display
+            .ranges
+            .get(split)
+            .map_or(display.text.len(), |(_, range)| range.start);
+        Some((display.text, cursor, start..end))
     }
 
     pub fn completion_prefix(&self) -> Option<(usize, &str)> {
@@ -386,6 +458,41 @@ impl Editor {
         self.remember();
         let cursor = range.start + text.len();
         self.edit(range, text);
+        self.cursor = cursor;
+    }
+
+    /// A projected delegated edit can span unchanged pastes when it also
+    /// changes visible text on both sides. Keep their markers when remappable.
+    pub(crate) fn replace_completion_range(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        cursor: usize,
+    ) {
+        let mut preserved = None;
+        if self
+            .collapsed
+            .iter()
+            .any(|paste| range.start < paste.source.end && paste.source.start < range.end)
+        {
+            let mut result = self.text.clone();
+            result.replace_range(range.clone(), text);
+            let pastes: Vec<_> = self.collapsed.iter().collect();
+            preserved = self.remap_pastes(&result, &pastes).map(|mapped| {
+                mapped
+                    .into_iter()
+                    .zip(pastes)
+                    .map(|(source, paste)| CollapsedPaste {
+                        source,
+                        marker: paste.marker.clone(),
+                    })
+                    .collect()
+            });
+        }
+        self.replace_range(range, text);
+        if let Some(pastes) = preserved {
+            self.collapsed = pastes;
+        }
         self.cursor = cursor;
     }
 
@@ -806,6 +913,30 @@ mod tests {
             assert!(!editor.action(""));
             editor.type_character(character);
         }
+    }
+
+    #[test]
+    fn completion_display_requires_an_unambiguous_forwarded_paste() {
+        let mut editor = Editor::default();
+        let payload = "A".repeat(1010);
+        editor.paste(&payload);
+        editor.insert("#m");
+
+        let forwarded = format!("猫 {payload}#n RIGHT");
+        let cursor = forwarded.len() - " RIGHT".len();
+        let (display, visible_cursor, visible) =
+            editor.completion_display(&forwarded, cursor).unwrap();
+        assert_eq!(display, "猫 [paste #1 1010 chars]#n RIGHT");
+        assert_eq!(&display[visible.start..visible_cursor], "#n");
+        assert_eq!(&display[visible_cursor..visible.end], " RIGHT");
+
+        let ambiguous = format!("A{payload}#n");
+        assert!(
+            editor
+                .completion_display(&ambiguous, ambiguous.len())
+                .is_none()
+        );
+        assert!(editor.completion_display("#n", 2).is_none());
     }
 
     #[test]

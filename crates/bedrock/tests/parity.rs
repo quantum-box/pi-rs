@@ -225,8 +225,14 @@ async fn bearer_images_and_reasoning_replay_round_trip() {
 
 #[tokio::test]
 async fn claude_error_tool_image_follows_result() {
+    assert_claude_error_tool_image(false).await;
+    assert_claude_error_tool_image(true).await;
+}
+
+async fn assert_claude_error_tool_image(opt_in: bool) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let (release, stopped) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let mut data = Vec::new();
@@ -265,9 +271,22 @@ async fn claude_error_tool_image_follows_result() {
         assert_eq!(blocks[3]["image"]["source"]["bytes"], "aGVsbG8=");
         assert!(blocks[4]["text"].as_str().unwrap().contains("Images"));
         assert_eq!(blocks[5]["image"]["source"]["bytes"], "aGVsbG8=");
-        let frames = event("messageStop", json!({"stopReason":"end_turn"}));
-        socket.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/vnd.amazon.eventstream\r\ncontent-length: {}\r\n\r\n",frames.len()).as_bytes()).await.unwrap();
+        let frames = [
+            event("contentBlockDelta", json!({"contentBlockIndex":7,"delta":{"text":"first"}})),
+            event("contentBlockDelta", json!({"contentBlockIndex":4,"delta":{"reasoningContent":{"signature":"only-signature"}}})),
+            event("contentBlockDelta", json!({"contentBlockIndex":5,"delta":{"text":"second"}})),
+            event("contentBlockStop", json!({"contentBlockIndex":7})),
+            event("contentBlockStop", json!({"contentBlockIndex":4})),
+            event("contentBlockStop", json!({"contentBlockIndex":5})),
+            event("contentBlockStart", json!({"contentBlockIndex":9,"start":{"toolUse":{"toolUseId":"new-call","name":"lookup"}}})),
+            event("contentBlockDelta", json!({"contentBlockIndex":9,"delta":{"toolUse":{"input":"{\"key\":1}"}}})),
+            event("contentBlockStop", json!({"contentBlockIndex":9})),
+        ].concat();
+        let terminal = event("messageStop", json!({"stopReason":"tool_use"}));
+        socket.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/vnd.amazon.eventstream\r\ncontent-length: {}\r\n\r\n",(frames.len() + terminal.len())).as_bytes()).await.unwrap();
         socket.write_all(&frames).await.unwrap();
+        stopped.await.unwrap();
+        socket.write_all(&terminal).await.unwrap();
     });
     let config = aws_sdk_bedrockruntime::Config::builder()
         .behavior_version_latest()
@@ -324,13 +343,59 @@ async fn claude_error_tool_image_follows_result() {
             },
         ],
     };
-    let events = model
-        .stream(request)
-        .await
-        .unwrap()
-        .collect::<Vec<_>>()
-        .await;
-    assert!(events.iter().all(Result::is_ok));
+    let id = uuid::Uuid::new_v4();
+    let open = model.stream_detailed_in_session_with_identity(id, id, "fixture", request);
+    let mut stream = if opt_in {
+        pi_rs_core::with_model_tool_call_boundaries(open).await
+    } else {
+        open.await
+    }
+    .unwrap();
+    let closed = if opt_in {
+        Some(
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let mut layout = Vec::new();
+                while let Some(event) = stream.next().await {
+                    let event = event.unwrap();
+                    if let Some(position) = event.assistant_content_index() {
+                        layout.push(position);
+                    }
+                    if let Some((index, call)) = event.tool_call_end_ref() {
+                        assert_eq!(index, 9);
+                        assert_eq!(layout, [0, 1, 2, 3]);
+                        return call.clone();
+                    }
+                }
+                panic!("tool block never closed");
+            })
+            .await
+            .unwrap(),
+        )
+    } else {
+        None
+    };
+    release.send(()).unwrap();
+    let mut completed = false;
+    while let Some(event) = stream.next().await {
+        let event = event.unwrap();
+        assert!(event.tool_call_end_ref().is_none());
+        assert_eq!(event.assistant_content_index(), None);
+        assert!(
+            !matches!(&event.event, pi_rs_core::EnrichedModelEvent::Legacy(ModelEvent::Text(text)) if text.is_empty())
+        );
+        if let pi_rs_core::EnrichedModelEvent::Legacy(ModelEvent::Complete { calls, .. }) =
+            event.event
+        {
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].id, "new-call");
+            assert_eq!(calls[0].arguments, r#"{"key":1}"#);
+            if let Some(closed) = &closed {
+                assert_eq!(&calls[0], closed);
+            }
+            completed = true;
+        }
+    }
+    assert!(completed);
     server.await.unwrap();
 }
 
@@ -641,4 +706,109 @@ async fn custom_headers_are_signed_and_cannot_override_authentication() {
             .unwrap();
         server.await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn interleaved_delta_keeps_the_bedrock_tool_position() {
+    for subscribe in [false, true] {
+        assert_interleaved_delta_position(subscribe).await;
+    }
+}
+
+async fn assert_interleaved_delta_position(subscribe: bool) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        for round in 0..2 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut reader = tokio::io::BufReader::new(&mut socket);
+            let mut content_length = 0;
+            loop {
+                use tokio::io::AsyncBufReadExt;
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).await.unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    content_length = value.trim().parse().unwrap();
+                }
+            }
+            reader
+                .read_exact(&mut vec![0; content_length])
+                .await
+                .unwrap();
+            let mut frames = vec![event("messageStart", json!({"role":"assistant"}))];
+            if round == 0 {
+                for i in 0..258 {
+                    frames.push(event(
+                        "contentBlockDelta",
+                        json!({"contentBlockIndex":i, "delta":{"text":""}}),
+                    ));
+                }
+                frames.push(event(
+                    "contentBlockDelta",
+                    json!({"contentBlockIndex":256, "delta":{"text":"visible"}}),
+                ));
+                for i in 0..258 {
+                    frames.push(event("contentBlockStop", json!({"contentBlockIndex":i})));
+                }
+                frames.push(event("contentBlockStart", json!({"contentBlockIndex":258, "start":{"toolUse":{"toolUseId":"id","name":"lookup"}}})));
+                frames.push(event(
+                    "contentBlockDelta",
+                    json!({"contentBlockIndex":258, "delta":{"toolUse":{"input":"{}"}}}),
+                ));
+                frames.push(event("contentBlockStop", json!({"contentBlockIndex":258})));
+                frames.push(event("messageStop", json!({"stopReason":"tool_use"})));
+            } else {
+                frames.push(event(
+                    "contentBlockDelta",
+                    json!({"contentBlockIndex":0,"delta":{"text":"done"}}),
+                ));
+                frames.push(event("contentBlockStop", json!({"contentBlockIndex":0})));
+                frames.push(event("messageStop", json!({"stopReason":"end_turn"})));
+            }
+            let frames = frames.concat();
+            socket.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/vnd.amazon.eventstream\r\ncontent-length: {}\r\n\r\n",frames.len()).as_bytes()).await.unwrap();
+            socket.write_all(&frames).await.unwrap();
+        }
+    });
+    let config = aws_sdk_bedrockruntime::Config::builder()
+        .behavior_version_latest()
+        .region(aws_sdk_bedrockruntime::config::Region::new("us-east-1"))
+        .credentials_provider(aws_credential_types::Credentials::new(
+            "test", "secret", None, None, "test",
+        ))
+        .endpoint_url(format!("http://{addr}"))
+        .build();
+    let model = Bedrock::new(aws_sdk_bedrockruntime::Client::from_conf(config))
+        .with_model_name(PROFILE_ARN, Some("Claude Sonnet"));
+    let mut session = pi_rs_core::SessionBuilder::new(std::sync::Arc::new(model), PROFILE_ARN)
+        .in_memory()
+        .unwrap();
+    let mut events = subscribe.then(|| session.subscribe_model_tool_calls());
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(10), session.prompt("test"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(answer, "done");
+    if let Some(events) = &mut events {
+        use pi_rs_core::ModelToolCallUpdate;
+        let start = events.try_recv().unwrap();
+        let delta = events.try_recv().unwrap();
+        let end = events.try_recv().unwrap();
+        for event in [&start, &delta, &end] {
+            assert_eq!((event.index, event.content_index), (258, 258));
+            assert_eq!(event.request_id, start.request_id);
+        }
+        assert!(matches!(&end.update, ModelToolCallUpdate::End { call }
+            if call.id == "id" && call.arguments == "{}"));
+        assert_eq!(
+            events.try_recv().unwrap_err(),
+            tokio::sync::broadcast::error::TryRecvError::Empty
+        );
+    }
+    server.await.unwrap();
 }

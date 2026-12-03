@@ -1916,3 +1916,317 @@ fn check_thinking_during_turn_end(gate: &str, shutdown_while_blocked: bool) {
         }));
     }
 }
+
+#[cfg(unix)]
+fn gated_rpc_selection(root: &std::path::Path) -> (Rpc, std::net::TcpListener) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    std::fs::write(
+        root.join("selection-port"),
+        listener.local_addr().unwrap().port().to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("models.json"),
+        r#"{"providers":{"ollama":{"models":[{"id":"alpha","reasoning":true},{"id":"beta","reasoning":true}]}}}"#,
+    ).unwrap();
+    let extension = root.join("gated-selection.py");
+    std::fs::write(
+        &extension,
+        r#"#!/usr/bin/env python3
+import json, socket, sys
+from pathlib import Path
+request = json.load(sys.stdin)
+response = {'Ok':None}
+following = Path(sys.argv[0]).stem == 'following-selection'
+if request['type'] == 'describe':
+    response['Ok'] = {
+        'id':'following-selection' if following else 'gated-selection',
+        'dependencies':['gated-selection'] if following else [], 'commands':[], 'tools':[],
+        'lifecycle_hook':True, 'model_selection_hook':True, 'session_lifecycle_hook':not following,
+    }
+elif request['type'] == 'lifecycle':
+    event = request['event']
+    name = event.get('level', event['type'])
+    if name in ('low', 'medium') or (name == 'model_select' and Path('gate-model').exists()):
+        port = int(Path('selection-port').read_text())
+        with socket.create_connection(('127.0.0.1', port), timeout=28) as gate:
+            gate.sendall(name.encode() + b'\n')
+            assert gate.recv(1) == b'R'
+    with open('selection-finished', 'a') as log:
+        log.write(('following_' if following else '') + name + '\n')
+    if name == 'model_select' and not following and Path('model-error-sentinel').exists():
+        response = {'Err':'lifecycle hook timed out'}
+print(json.dumps({'version':1,'response':response}))
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut args = vec![
+        "--offline",
+        "--model",
+        "alpha",
+        "--thinking",
+        "off",
+        "--extension",
+        extension.to_str().unwrap(),
+    ];
+    let following = root.join("following-selection.py");
+    if root.join("model-error-sentinel").exists() {
+        std::fs::copy(&extension, &following).unwrap();
+        std::fs::set_permissions(&following, std::fs::Permissions::from_mode(0o755)).unwrap();
+        args.extend(["--extension", following.to_str().unwrap()]);
+    }
+    let rpc = Rpc::start_with_args(root, &args);
+    (rpc, listener)
+}
+
+#[cfg(unix)]
+fn selection_gate(listener: &std::net::TcpListener, level: &str) -> std::net::TcpStream {
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let gate = loop {
+        match listener.accept() {
+            Ok((gate, _)) => break gate,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => panic!("waiting for {level} selection: {error}"),
+        }
+    };
+    gate.set_nonblocking(false).unwrap();
+    gate.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut name = String::new();
+    BufReader::new(&gate).read_line(&mut name).unwrap();
+    assert_eq!(name.trim_end(), level);
+    gate
+}
+
+#[cfg(unix)]
+fn selection_response(rpc: &Rpc, id: &str, until: Instant) -> Option<Value> {
+    loop {
+        match rpc
+            .events
+            .recv_timeout(until.saturating_duration_since(Instant::now()))
+        {
+            Ok(value) if value["type"] == "response" && value["id"] == id => return Some(value),
+            Ok(_) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => return None,
+            Err(error) => panic!("RPC disconnected while waiting for {id}: {error}"),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn expect_selection_response(rpc: &Rpc, id: &str) {
+    let response = selection_response(rpc, id, Instant::now() + Duration::from_secs(20))
+        .unwrap_or_else(|| panic!("RPC did not acknowledge {id}"));
+    assert_eq!(response["success"], true, "{response}");
+}
+
+#[cfg(unix)]
+fn hold_two_thinking_selections(
+    rpc: &mut Rpc,
+    listener: &std::net::TcpListener,
+) -> std::net::TcpStream {
+    rpc.send(json!({"type":"set_thinking_level","level":"low","id":"low"}));
+    expect_selection_response(rpc, "low");
+    let low = selection_gate(listener, "low");
+    rpc.send(json!({"type":"set_thinking_level","level":"medium","id":"medium"}));
+    expect_selection_response(rpc, "medium");
+    low
+}
+
+#[cfg(unix)]
+#[test]
+fn rpc_model_selection_timeout_excludes_queued_thinking_hooks() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rpc, listener) = gated_rpc_selection(dir.path());
+    let mut low = hold_two_thinking_selections(&mut rpc, &listener);
+    let submitted = Instant::now();
+    rpc.send(json!({"type":"set_model","provider":"ollama","modelId":"beta","id":"model"}));
+
+    // Both callbacks are accepted while held, and their combined queue time
+    // exceeds the old 15-second frontend completion timeout.
+    assert_eq!(
+        selection_response(&rpc, "model", submitted + Duration::from_secs(8)),
+        None
+    );
+    low.write_all(b"R").unwrap();
+    let mut medium = selection_gate(&listener, "medium");
+    assert_eq!(
+        selection_response(&rpc, "model", submitted + Duration::from_secs(17)),
+        None
+    );
+    medium.write_all(b"R").unwrap();
+
+    expect_selection_response(&rpc, "model");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("selection-finished")).unwrap(),
+        "session_start\nlow\nmedium\nmodel_select\n",
+    );
+    rpc.send(json!({"type":"shutdown","id":"stop"}));
+    expect_selection_response(&rpc, "stop");
+    assert!(rpc.child.wait().unwrap().success());
+}
+
+#[cfg(unix)]
+#[test]
+fn rpc_drains_accepted_thinking_hooks_before_shutdown_and_replacement() {
+    for command in ["shutdown", "new_session"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut rpc, listener) = gated_rpc_selection(dir.path());
+        let mut low = hold_two_thinking_selections(&mut rpc, &listener);
+        rpc.send(json!({"type":command,"id":"stop"}));
+        assert_eq!(
+            selection_response(&rpc, "stop", Instant::now() + Duration::from_secs(2)),
+            None
+        );
+        low.write_all(b"R").unwrap();
+        let mut medium = selection_gate(&listener, "medium");
+        medium.write_all(b"R").unwrap();
+        expect_selection_response(&rpc, "stop");
+
+        let expected = if command == "shutdown" {
+            "session_start\nlow\nmedium\nsession_shutdown\n"
+        } else {
+            "session_start\nlow\nmedium\nsession_shutdown\nsession_start\n"
+        };
+        // A replacement process may acknowledge startup before its session
+        // start hook has returned. The old session must already be drained.
+        let finished = std::fs::read_to_string(dir.path().join("selection-finished")).unwrap();
+        assert!(
+            finished.starts_with("session_start\nlow\nmedium\nsession_shutdown\n"),
+            "{finished:?}"
+        );
+        if command == "new_session" {
+            rpc.send(json!({"type":"shutdown","id":"replacement-stop"}));
+            expect_selection_response(&rpc, "replacement-stop");
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("selection-finished")).unwrap(),
+                format!("{expected}session_shutdown\n")
+            );
+        } else {
+            assert_eq!(finished, expected);
+        }
+        assert!(rpc.child.wait().unwrap().success());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn rpc_model_selection_logs_timeout_text_as_an_ordinary_hook_error() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("model-error-sentinel"), "").unwrap();
+    let (mut rpc, _listener) = gated_rpc_selection(dir.path());
+    rpc.send(json!({"type":"set_model","provider":"ollama","modelId":"beta","id":"model"}));
+
+    let mut logged = false;
+    let mut selected = false;
+    while !logged || !selected {
+        let event = rpc.next();
+        if event["type"] == "extension_error" {
+            assert_eq!(event["event"], "model_select");
+            assert_eq!(event["message"], "lifecycle hook timed out");
+            logged = true;
+        }
+        if event["type"] == "response" && event["id"] == "model" {
+            assert_eq!(event["success"], true, "{event}");
+            assert_eq!(event["data"]["id"], "beta");
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("selection-finished")).unwrap(),
+                "session_start\nmodel_select\nfollowing_model_select\n",
+            );
+            selected = true;
+        }
+    }
+    rpc.send(json!({"type":"shutdown","id":"stop"}));
+    expect_selection_response(&rpc, "stop");
+    assert!(rpc.child.wait().unwrap().success());
+}
+
+#[cfg(unix)]
+#[test]
+fn rpc_model_selection_reports_callback_timeout_after_dispatch() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("gate-model"), "").unwrap();
+    let (mut rpc, listener) = gated_rpc_selection(dir.path());
+    rpc.send(json!({"type":"set_model","provider":"ollama","modelId":"beta","id":"model"}));
+    let _held = selection_gate(&listener, "model_select");
+    let response = selection_response(&rpc, "model", Instant::now() + Duration::from_secs(20))
+        .expect("model callback should time out");
+    assert_eq!(response["success"], false, "{response}");
+    assert!(
+        response["error"]
+            .as_str()
+            .unwrap()
+            .contains("model selection notification timed out"),
+        "{response}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("selection-finished")).unwrap(),
+        "session_start\n",
+    );
+    rpc.send(json!({"type":"shutdown","id":"stop"}));
+    expect_selection_response(&rpc, "stop");
+    assert!(rpc.child.wait().unwrap().success());
+}
+
+#[cfg(unix)]
+#[test]
+fn rpc_selection_shutdown_drain_has_a_deadline_and_can_be_interrupted() {
+    use std::io::Read;
+
+    for interrupted in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut rpc, listener) = gated_rpc_selection(dir.path());
+        let _held = hold_two_thinking_selections(&mut rpc, &listener);
+        rpc.send(json!({"type":"shutdown","id":"stop"}));
+
+        if interrupted {
+            assert_eq!(
+                selection_response(&rpc, "stop", Instant::now() + Duration::from_secs(1)),
+                None
+            );
+            let deadline = Instant::now() + Duration::from_secs(8);
+            assert_eq!(
+                unsafe { libc::kill(rpc.child.id() as libc::pid_t, libc::SIGINT) },
+                0
+            );
+            while rpc.child.try_wait().unwrap().is_none() {
+                assert!(
+                    Instant::now() < deadline,
+                    "SIGINT did not interrupt the shutdown drain"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        } else {
+            expect_selection_response(&rpc, "stop");
+            assert!(rpc.child.wait().unwrap().success());
+        }
+
+        let mut stderr = String::new();
+        rpc.child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        let diagnostic = if interrupted {
+            "shutdown drain interrupted"
+        } else {
+            "shutdown drain timed out"
+        };
+        assert!(stderr.contains(diagnostic), "{stderr}");
+        let finished = std::fs::read_to_string(dir.path().join("selection-finished")).unwrap();
+        assert!(
+            !finished
+                .lines()
+                .any(|event| matches!(event, "low" | "medium")),
+            "{finished}"
+        );
+    }
+}

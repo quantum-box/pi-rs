@@ -1,4 +1,6 @@
 //! Terminal presentation over the same journaled CLI used by automation.
+mod autocomplete;
+
 use std::cell::Cell;
 use std::collections::{BTreeSet, VecDeque};
 use std::io::{IsTerminal, Write};
@@ -1511,6 +1513,8 @@ struct View {
     branch_error: Option<String>,
     ui_status: std::collections::BTreeMap<String, String>,
     widgets: Vec<(String, WidgetContent, pi_rs::WidgetPlacement)>,
+    autocomplete_providers: Vec<(String, pi_rs::UiAutocompleteProvider)>,
+    dynamic_autocomplete: autocomplete::DynamicAutocomplete,
     extension_chrome: ExtensionChrome,
     footer_data: footer::FooterData,
     lines: Vec<Entry>,
@@ -1864,6 +1868,37 @@ impl View {
                 }
                 self.footer_data.update_statuses(&self.ui_status);
             }
+            pi_rs::UiRequest::SetAutocompleteCallback {
+                key,
+                extension,
+                triggers,
+            } => {
+                let accepted = self.dynamic_autocomplete.register(key, extension, triggers);
+                if accepted {
+                    self.close_extension_completion();
+                }
+                return Ok(Some((id, pi_rs::UiResponse::Confirmed(accepted))));
+            }
+            pi_rs::UiRequest::SetAutocompleteProvider { key, provider } => {
+                if let Some(index) = self
+                    .autocomplete_providers
+                    .iter()
+                    .position(|(id, _)| *id == key)
+                {
+                    if let Some(provider) = provider {
+                        self.autocomplete_providers[index].1 = provider;
+                    } else {
+                        self.autocomplete_providers.remove(index);
+                    }
+                } else if let Some(provider) = provider {
+                    if self.autocomplete_providers.len() >= 32 {
+                        return Ok(Some((id, pi_rs::UiResponse::Confirmed(false))));
+                    }
+                    self.autocomplete_providers.push((key, provider));
+                }
+                self.close_extension_completion();
+                return Ok(Some((id, pi_rs::UiResponse::Cancelled)));
+            }
             pi_rs::UiRequest::SetWidget {
                 key,
                 lines,
@@ -1923,7 +1958,10 @@ impl View {
                 self.pending_terminal_title = Some(title);
             }
             pi_rs::UiRequest::PasteToEditor { text } => self.paste_editor_text(&text),
-            pi_rs::UiRequest::SetEditorText { text } => self.editor.replace(text),
+            pi_rs::UiRequest::SetEditorText { text } => {
+                self.close_extension_completion();
+                self.editor.replace(text);
+            }
             pi_rs::UiRequest::SetEditorComponent { component } => {
                 self.extension_chrome.editor = component
                     .map(crate::ui::editor::ExtensionEditor::new)
@@ -2104,6 +2142,26 @@ impl View {
         changed
     }
 
+    fn close_extension_completion(&mut self) -> bool {
+        self.dynamic_autocomplete.invalidate();
+        if self
+            .picker
+            .as_ref()
+            .is_some_and(Picker::is_extension_completion)
+        {
+            self.picker = None;
+            return true;
+        }
+        false
+    }
+
+    fn close_completion_menu(&mut self) {
+        if self.picker.as_ref().is_some_and(Picker::is_completion) {
+            self.picker = None;
+        }
+        self.dynamic_autocomplete.invalidate();
+    }
+
     fn receive_widget_event(
         &mut self,
         pending: &mut std::collections::BTreeMap<String, uuid::Uuid>,
@@ -2154,6 +2212,10 @@ impl View {
     }
 
     fn clear_extension_chrome(&mut self) -> bool {
+        let callbacks_changed = self.dynamic_autocomplete.clear();
+        let autocomplete_changed = !self.autocomplete_providers.is_empty() || callbacks_changed;
+        self.autocomplete_providers.clear();
+        self.close_extension_completion();
         let widget_count = self.widgets.len();
         self.widgets
             .retain(|(_, content, _)| matches!(content, WidgetContent::Static(_)));
@@ -2175,6 +2237,7 @@ impl View {
         }
         let working = std::mem::take(&mut self.extension_chrome.working);
         self.extension_chrome.footer.take().is_some()
+            || autocomplete_changed
             || dynamic_footer
             || widgets_changed
             || header_changed
@@ -6649,6 +6712,17 @@ fn notify_extension_selection(
     if let Some((active, id)) = Worker::begin_selection(worker, args, event)? {
         active.wait_selection(id, None, |active, value| {
             let is_theme_event = view.theme_worker_event(active, value, args, theme)?;
+            if !is_theme_event
+                && value["type"] == "extension_ui_request"
+                && matches!(
+                    value["method"].as_str(),
+                    Some("setAutocompleteProvider" | "setAutocompleteCallback")
+                )
+                && let Some((id, response)) = view.ui_request(value)?
+            {
+                active.send(json!({"type":"extension_ui_response","id":id,"value":response}))?;
+                return Ok(true);
+            }
             handled |= is_theme_event;
             Ok(is_theme_event)
         })?;
@@ -7045,6 +7119,7 @@ pub(super) async fn run(
     #[cfg(any(unix, windows))]
     let mut editor_colors = None;
     'interactive: loop {
+        view.check_dynamic_autocomplete(worker.as_mut());
         if super::process::TERMINAL_INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst) {
             interrupted = true;
             break 'interactive;
@@ -7470,6 +7545,18 @@ pub(super) async fn run(
                 }
                 if value["type"] == "transcript_extension_rendered" {
                     dirty |= view.receive_transcript_extension_render(value);
+                    continue;
+                }
+                if value["type"] == "autocomplete_fallback" {
+                    view.reply_autocomplete_fallback(&args, active, &value)?;
+                    continue;
+                }
+                if value["type"] == "autocomplete_result" {
+                    dirty |= view.receive_dynamic_autocomplete(&args, Some(active), &value);
+                    if let Some(key) = view.dynamic_autocomplete.take_submit() {
+                        deferred_input
+                            .push_front(crate::ui::input::InputEvent::Event(Event::Key(key)));
+                    }
                     continue;
                 }
                 if value["type"] == "transcript_markdown_transformed" {
@@ -7954,6 +8041,8 @@ pub(super) async fn run(
             Some(crate::ui::input::InputEvent::Event(event))
         } else if let Some(event) = deferred_input.pop_front() {
             Some(event)
+        } else if let Some(event) = view.dynamic_autocomplete.next_input() {
+            Some(crate::ui::input::InputEvent::Event(event))
         } else {
             input.next(input_wait)?
         };
@@ -8136,6 +8225,9 @@ pub(super) async fn run(
                 _ => {}
             }
         }
+        let Some(event) = view.dynamic_autocomplete.defer_input(event) else {
+            continue;
+        };
         let mut mouse_activate = false;
         let event = match event {
             Event::Mouse(mouse)
@@ -8404,6 +8496,43 @@ pub(super) async fn run(
                     }
                     continue;
                 }
+                // A completion menu owns list navigation and selection only.
+                let picker_key = mouse_activate
+                    || [
+                        "tui.select.up",
+                        "tui.select.down",
+                        "tui.select.pageUp",
+                        "tui.select.pageDown",
+                        "tui.select.confirm",
+                        "tui.select.cancel",
+                        "tui.input.tab",
+                        "app.message.followUp",
+                    ]
+                    .iter()
+                    .any(|action| keys.matches(action, key));
+                let refresh_extension_completion = if picker_key {
+                    false
+                } else {
+                    let action = View::draft_key_action(
+                        &keys,
+                        view.extension_chrome.editor.as_ref(),
+                        view.editor.text.is_empty() && view.draft_images.is_empty(),
+                        key,
+                    );
+                    let suggesting = view.dynamic_autocomplete.is_suggesting()
+                        || view.picker.as_ref().is_some_and(Picker::is_completion);
+                    view.close_completion_menu();
+                    suggesting
+                        && (action.is_empty()
+                            || action.starts_with("tui.editor.delete")
+                            || matches!(
+                                action,
+                                "tui.editor.undo" | "tui.editor.yank" | "tui.editor.yankPop"
+                            ))
+                };
+                if keys.matches("tui.select.cancel", key) {
+                    view.dynamic_autocomplete.invalidate();
+                }
                 let mut completion_submit_action = None;
                 if let Some(mut picker) = view.picker.take() {
                     let input = if mouse_activate {
@@ -8569,10 +8698,14 @@ pub(super) async fn run(
                             view.tree_confirmation = None;
                             // A leading slash word opens the command-name menu.
                             // File completions elsewhere can also start with "/".
-                            if !mouse_activate
-                                && matches!(&selection, Selection::Completion { range, .. }
-                                    if range.start == 0 && view.editor.text.starts_with('/'))
-                            {
+                            let submits_command = if picker.is_extension_completion() {
+                                view.dynamic_autocomplete.submits_command()
+                            } else {
+                                matches!(&selection, Selection::Completion { range, .. }
+                                    if view.editor.text[..range.start].trim().is_empty()
+                                        && view.editor.text[range.start..].starts_with('/'))
+                            };
+                            if !mouse_activate && submits_command {
                                 if keys.matches("app.message.followUp", key) {
                                     completion_submit_action = Some("app.message.followUp");
                                 } else if keys.matches("tui.select.confirm", key)
@@ -8842,7 +8975,9 @@ pub(super) async fn run(
                             }
                         }
                     }
-                    if completion_submit_action.is_none() {
+                    if completion_submit_action.is_none()
+                        || view.dynamic_autocomplete.defer_submit(key)
+                    {
                         continue;
                     }
                 }
@@ -8898,6 +9033,11 @@ pub(super) async fn run(
                 if completion_submit_action.is_none()
                     && (view.editor.jump_key(action, key) || view.editor.action(action))
                 {
+                    if refresh_extension_completion
+                        && !view.request_dynamic_suggestions(&args, worker.as_mut(), false, true)
+                    {
+                        complete_natural_input(&args, &mut view);
+                    }
                     continue;
                 }
                 match action {
@@ -9037,7 +9177,11 @@ pub(super) async fn run(
                             false,
                         )?;
                     }
-                    "tui.input.tab" => complete_input(&args, &mut view),
+                    "tui.input.tab" => {
+                        if !view.request_dynamic_suggestions(&args, worker.as_mut(), true, false) {
+                            complete_input(&args, &mut view);
+                        }
+                    }
                     "app.model.select"
                         if !is_busy(&worker)
                             || worker.as_ref().is_some_and(|active| active.busy) =>
@@ -9330,6 +9474,14 @@ pub(super) async fn run(
                             )
                         {
                             view.editor.type_character(character);
+                            if !view.request_dynamic_suggestions(
+                                &args,
+                                worker.as_mut(),
+                                false,
+                                refresh_extension_completion,
+                            ) {
+                                complete_natural_input(&args, &mut view);
+                            }
                         }
                     }
                     _ => {}
@@ -11328,7 +11480,21 @@ fn select(
         Selection::Model(model) => {
             select_model_input(args, view, worker.as_mut(), &model, false)?;
         }
-        Selection::Completion { range, text, .. } => insert_completion(view, range, &text),
+        Selection::Completion {
+            range,
+            label,
+            text,
+            description,
+        } => {
+            let item = pi_rs::UiAutocompleteItem {
+                value: text,
+                label,
+                description,
+            };
+            if !view.apply_dynamic_completion(worker.as_mut(), &item) {
+                insert_completion(view, range, &item.value);
+            }
+        }
         Selection::LoginProvider(provider) if provider.id() == "amazon-bedrock" => {
             show_bedrock_methods(view)
         }
@@ -12324,24 +12490,65 @@ fn external_editor_text(bytes: &[u8]) -> String {
     text.strip_suffix('\n').unwrap_or(text).to_owned()
 }
 
-fn complete_input(args: &Cli, view: &mut View) {
+type EditorCandidates = (std::ops::Range<usize>, Vec<pi_rs::UiAutocompleteItem>);
+
+fn catalog_candidates(
+    editor: &Editor,
+    providers: &[(String, pi_rs::UiAutocompleteProvider)],
+    explicit: bool,
+) -> Option<EditorCandidates> {
+    if providers.is_empty() {
+        return None;
+    }
+    let (boundary, prefix) = editor.completion_prefix()?;
+    let token_offset = autocomplete::symbol_token_start(prefix);
+    let token = &prefix[token_offset..];
+    let trigger = token.chars().next()?;
+    if trigger == '/' && !explicit && !autocomplete::slash_name(prefix) {
+        return None;
+    }
+    let range = boundary + token_offset..editor.cursor;
+    for (_, provider) in providers.iter().rev() {
+        if provider.trigger != trigger {
+            continue;
+        }
+        let candidates: Vec<_> = provider
+            .items
+            .iter()
+            .filter(|item| item.value.starts_with(token))
+            .cloned()
+            .collect();
+        if candidates.is_empty() {
+            continue;
+        }
+        return Some((range, candidates));
+    }
+    None
+}
+
+fn builtin_candidates(
+    args: &Cli,
+    editor: &Editor,
+    resources: &super::resources::Resources,
+    command_names: bool,
+) -> Option<EditorCandidates> {
     enum CompletionSource {
         Builtin,
         Skill,
         Prompt(Option<String>),
+        QuotedDirectory(String),
         Other,
     }
-    let Some((boundary, prefix)) = view.editor.completion_prefix() else {
-        return;
+    let (boundary, prefix) = editor.completion_prefix()?;
+    let command = command_names && boundary == 0 && autocomplete::slash_name(prefix);
+    let start_in_prefix = if command {
+        prefix.len() - prefix.trim_start().len()
+    } else {
+        autocomplete::path_token_start(prefix)
     };
-    let start_in_prefix = prefix
-        .char_indices()
-        .rev()
-        .find(|(_, character)| character.is_whitespace())
-        .map_or(0, |(index, character)| index + character.len_utf8());
     let word = &prefix[start_in_prefix..];
     let start = boundary + start_in_prefix;
-    let mut candidates = if start == 0 && word.starts_with('/') {
+    let mut candidates = if command {
         [
             "/help",
             "/hotkeys",
@@ -12375,6 +12582,8 @@ fn complete_input(args: &Cli, view: &mut View) {
         .collect::<Vec<_>>()
     } else {
         let file_word = word.strip_prefix('@').unwrap_or(word);
+        let quoted = file_word.starts_with('"');
+        let file_word = file_word.strip_prefix('"').unwrap_or(file_word);
         let path = std::path::Path::new(file_word);
         let parent = path.parent().unwrap_or(std::path::Path::new(""));
         let name = path
@@ -12397,31 +12606,35 @@ fn complete_input(args: &Cli, view: &mut View) {
                     return None;
                 }
                 let parent = if ends_in_separator { path } else { parent };
-                let suffix = if entry.file_type().ok()?.is_dir() {
-                    "/"
+                let directory = entry.file_type().ok()?.is_dir();
+                let suffix = if directory { "/" } else { "" };
+                let source = if quoted && directory {
+                    CompletionSource::QuotedDirectory(format!("{file_name}/"))
                 } else {
-                    ""
+                    CompletionSource::Other
                 };
                 Some((
                     format!(
-                        "{}{}{suffix}",
+                        "{}{}{}{suffix}{}",
                         if word.starts_with('@') { "@" } else { "" },
-                        parent.join(file_name).display()
+                        if quoted { "\"" } else { "" },
+                        parent.join(file_name).display(),
+                        if quoted { "\"" } else { "" }
                     ),
-                    CompletionSource::Other,
+                    source,
                 ))
             })
             .take(100)
             .collect::<Vec<_>>()
     };
-    if start == 0 && word.starts_with('/') {
-        for (name, prompt) in &view.resources.prompts {
+    if command {
+        for (name, prompt) in &resources.prompts {
             let text = format!("/{name}");
             if text.starts_with(word) && !candidates.iter().any(|(candidate, _)| candidate == &text)
             {
                 if name
                     .strip_prefix("skill:")
-                    .is_some_and(|skill| view.resources.skills.contains_key(skill))
+                    .is_some_and(|skill| resources.skills.contains_key(skill))
                 {
                     candidates.push((text, CompletionSource::Skill));
                     continue;
@@ -12438,7 +12651,7 @@ fn complete_input(args: &Cli, view: &mut View) {
             }
         }
         if args.settings.enable_skill_commands() {
-            for name in view.resources.skills.keys() {
+            for name in resources.skills.keys() {
                 let text = format!("/skill:{name}");
                 if text.starts_with(word)
                     && !candidates.iter().any(|(candidate, _)| candidate == &text)
@@ -12450,34 +12663,88 @@ fn complete_input(args: &Cli, view: &mut View) {
     }
     candidates.sort_by(|a, b| a.0.cmp(&b.0));
     candidates.dedup_by(|a, b| a.0 == b.0);
-    let range = start..view.editor.cursor;
-    match candidates.as_slice() {
-        [(candidate, _)] => insert_completion(view, range, candidate),
-        [] => {}
-        _ => {
-            let candidates = candidates
+    if candidates.is_empty() {
+        return None;
+    }
+    let items = candidates
+        .into_iter()
+        .map(|(value, source)| {
+            let (label, description) = match source {
+                CompletionSource::Prompt(description) => (None, description),
+                CompletionSource::QuotedDirectory(label) => (Some(label), None),
+                _ => (None, None),
+            };
+            pi_rs::UiAutocompleteItem {
+                value,
+                label,
+                description,
+            }
+        })
+        .collect();
+    Some((start..editor.cursor, items))
+}
+
+fn complete_extension_input(args: &Cli, view: &mut View, explicit: bool) -> bool {
+    let Some((range, items)) =
+        catalog_candidates(&view.editor, &view.autocomplete_providers, explicit)
+    else {
+        return false;
+    };
+    if explicit && items.len() == 1 {
+        insert_completion(view, range, &items[0].value);
+    } else {
+        view.picker = Some(Picker::extension_completion(
+            items,
+            range,
+            args.settings.autocomplete_max_visible(),
+        ));
+    }
+    true
+}
+
+fn complete_natural_input(args: &Cli, view: &mut View) {
+    if !complete_extension_input(args, view, false)
+        && autocomplete::natural_builtin(view)
+        && let Some((range, items)) = builtin_candidates(args, &view.editor, &view.resources, true)
+    {
+        let prefix = &view.editor.text[range.clone()];
+        let mut picker = Picker::completion(
+            items
                 .into_iter()
-                .map(|(text, source)| {
-                    let description = match source {
-                        CompletionSource::Prompt(description) => description,
-                        CompletionSource::Builtin
-                        | CompletionSource::Skill
-                        | CompletionSource::Other => None,
-                    };
-                    (text, description)
-                })
-                .collect();
+                .map(|item| (item.value, item.description))
+                .collect(),
+            range,
+            args.settings.autocomplete_max_visible(),
+        );
+        picker.focus_completion(prefix);
+        view.picker = Some(picker);
+    }
+}
+
+fn complete_input(args: &Cli, view: &mut View) {
+    if complete_extension_input(args, view, true) {
+        return;
+    }
+    if let Some((range, items)) = builtin_candidates(args, &view.editor, &view.resources, true) {
+        if items.len() == 1 {
+            insert_completion(view, range, &items[0].value);
+        } else {
             view.picker = Some(Picker::completion(
-                candidates,
+                items
+                    .into_iter()
+                    .map(|item| (item.value, item.description))
+                    .collect(),
                 range,
                 args.settings.autocomplete_max_visible(),
-            ))
+            ));
         }
     }
 }
 
 fn insert_completion(view: &mut View, range: std::ops::Range<usize>, completion: &str) {
-    view.editor.replace_range(range, completion);
+    let edit = autocomplete::default_edit(&view.editor.text, range, completion);
+    view.editor.replace_range(edit.0, completion);
+    view.editor.cursor = edit.1;
 }
 
 fn clean(text: &str) -> String {
@@ -13295,6 +13562,50 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn wait_for_editor_job_stop(
+        deadline: std::time::Instant,
+        mut read_jobs: impl FnMut(std::time::Instant) -> String,
+    ) -> std::result::Result<(), String> {
+        let mut last_jobs = String::new();
+        while std::time::Instant::now() < deadline {
+            let jobs = read_jobs(deadline);
+            if !jobs.contains("PI_TEST_PROMPT> ") {
+                break;
+            }
+            if jobs.lines().any(|line| {
+                line.trim_start().strip_prefix("[1]").is_some_and(|state| {
+                    state
+                        .trim_start_matches(['+', '-'])
+                        .split_whitespace()
+                        .next()
+                        == Some("Stopped")
+                })
+            }) {
+                return Ok(());
+            }
+            last_jobs = jobs;
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        Err(last_jobs)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inherited_editor_timeout_keeps_the_last_complete_jobs_response() {
+        use std::time::{Duration, Instant};
+
+        let running = "jobs %1\r\n[1]+  Running  editor\r\nPI_TEST_PROMPT> ";
+        for incomplete in ["", "jobs %1\r\n[1]+  Stopped  editor\r\n"] {
+            let mut responses = [running, incomplete].into_iter();
+            let result = wait_for_editor_job_stop(Instant::now() + Duration::from_secs(5), |_| {
+                responses.next().unwrap().to_owned()
+            });
+            assert_eq!(result, Err(running.to_owned()));
+            assert!(responses.next().is_none());
+        }
+    }
+
+    #[cfg(unix)]
     fn inherited_editor_shell_case(wrapped: bool) {
         use std::io::{Read, Write};
         use std::os::fd::{AsRawFd, FromRawFd};
@@ -13349,6 +13660,7 @@ mod tests {
             .args(["--noprofile", "--norc", "-i"])
             .env("PS1", "PI_TEST_PROMPT> ")
             .env("TERM", "dumb")
+            .env("LC_ALL", "C")
             .env("HISTFILE", "/dev/null")
             .env(CHILD, &program)
             .stdin(Stdio::from(slave.try_clone().unwrap()))
@@ -13366,10 +13678,9 @@ mod tests {
         unsafe {
             libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK);
         }
-        fn wait_for(master: &mut std::fs::File, expected: &str) -> String {
-            let deadline = Instant::now() + Duration::from_secs(10);
+        fn read_until(master: &mut std::fs::File, expected: &str, deadline: Instant) -> String {
             let mut output = Vec::new();
-            loop {
+            while Instant::now() < deadline {
                 let mut bytes = [0; 2048];
                 if let Ok(n) = master.read(&mut bytes) {
                     output.extend_from_slice(&bytes[..n]);
@@ -13378,15 +13689,19 @@ mod tests {
                     .windows(expected.len())
                     .any(|part| part == expected.as_bytes())
                 {
-                    return String::from_utf8_lossy(&output).into_owned();
+                    break;
                 }
-                assert!(
-                    Instant::now() < deadline,
-                    "waiting for {expected}: {}",
-                    String::from_utf8_lossy(&output)
-                );
                 std::thread::sleep(Duration::from_millis(5));
             }
+            String::from_utf8_lossy(&output).into_owned()
+        }
+        fn wait_for(master: &mut std::fs::File, expected: &str) -> String {
+            let output = read_until(master, expected, Instant::now() + Duration::from_secs(10));
+            assert!(
+                output.contains(expected),
+                "waiting for {expected}: {output}"
+            );
+            output
         }
         wait_for(&mut master, "PI_TEST_PROMPT> ");
         let invocation = format!(
@@ -13414,10 +13729,15 @@ mod tests {
                 );
                 std::thread::sleep(Duration::from_millis(5));
             }
-            std::thread::sleep(Duration::from_millis(150));
-            master.write_all(b"jobs\n").unwrap();
-            let jobs = wait_for(&mut master, "PI_TEST_PROMPT> ");
-            assert!(jobs.contains("Stopped"), "{jobs}");
+            // The SIGCONT trap runs before the editor's next background read can stop the job.
+            let stopped =
+                wait_for_editor_job_stop(Instant::now() + Duration::from_secs(5), |deadline| {
+                    master.write_all(b"jobs %1\n").unwrap();
+                    read_until(&mut master, "PI_TEST_PROMPT> ", deadline)
+                });
+            stopped.unwrap_or_else(|jobs| {
+                panic!("job %1 did not stop after bg {count}; last jobs output:\n{jobs}")
+            });
         }
         master.write_all(b"fg\n").unwrap();
         std::thread::sleep(Duration::from_millis(150));
@@ -15397,6 +15717,91 @@ exit {exit}
         assert_eq!(args.model, "initial");
         assert_eq!(args.thinking.as_deref(), Some("high"));
     }
+    #[test]
+    fn native_autocomplete_stacks_catalogs_applies_values_and_restores_fallback() {
+        use super::*;
+        use clap::Parser;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        fn register(view: &mut View, key: &str, provider: Value) {
+            view.ui_request(&json!({
+                "id": uuid::Uuid::new_v4(),
+                "method": "setAutocompleteProvider",
+                "key": key,
+                "provider": provider,
+            }))
+            .unwrap();
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("example.txt"), "").unwrap();
+        let mut args = Cli::parse_from(["pi"]);
+        args.workspace = directory.path().to_owned();
+        let mut view = View::default();
+        register(
+            &mut view,
+            "first",
+            json!({"trigger":"#", "items":[
+                {"value":"#123", "label":"Issue 123", "description":"First provider"},
+                {"value":"#456"},
+            ]}),
+        );
+        register(
+            &mut view,
+            "second",
+            json!({"trigger":"#", "items":[{"value":"#124"}]}),
+        );
+
+        // Replacing the first provider leaves the second provider on top.
+        register(
+            &mut view,
+            "first",
+            json!({"trigger":"#", "items":[
+                {"value":"#123", "label":"Issue 123"},
+                {"value":"#456"},
+            ]}),
+        );
+
+        view.editor.replace("日本 #1 tail".into());
+        view.editor.cursor = "日本 #1".len();
+        assert!(complete_extension_input(&args, &mut view, false));
+        let Input::Select(Selection::Completion { range, text, .. }) =
+            view.picker.take().unwrap().input(
+                KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+                &Keys::default(),
+            )
+        else {
+            panic!("expected extension completion");
+        };
+        assert_eq!(text, "#124");
+        insert_completion(&mut view, range, &text);
+        assert_eq!(view.editor.text, "日本 #124 tail");
+        assert_eq!(view.editor.cursor, "日本 #124".len());
+
+        view.editor.replace("#4".into());
+        complete_input(&args, &mut view);
+        assert_eq!(view.editor.text, "#456");
+
+        view.editor.replace("#".into());
+        assert!(complete_extension_input(&args, &mut view, false));
+        register(&mut view, "second", Value::Null);
+        assert!(view.picker.is_none());
+        view.editor.replace("#1".into());
+        complete_input(&args, &mut view);
+        assert_eq!(view.editor.text, "#123");
+
+        view.editor.replace("/hotk".into());
+        complete_input(&args, &mut view);
+        assert_eq!(view.editor.text, "/hotkeys");
+        view.editor.replace("@exa".into());
+        complete_input(&args, &mut view);
+        assert_eq!(view.editor.text, "@example.txt");
+
+        assert!(view.clear_extension_chrome());
+        view.editor.replace("#".into());
+        assert!(!complete_extension_input(&args, &mut view, false));
+    }
+
     #[test]
     fn prompt_completion_displays_argument_hint_without_inserting_it() {
         use super::*;
