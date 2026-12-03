@@ -1860,6 +1860,100 @@ async fn file_thinking_snapshot_binds_models_and_keys_once() {
 }
 
 #[test]
+fn model_file_rejects_invalid_roots_and_limits_without_replacing_a_snapshot() {
+    use pi_rs_workbench::model_file::{ModelFileReadGrants, ModelFileRoute};
+    use serde_json::json;
+
+    let temp = tempfile::tempdir().unwrap();
+    let base_url = "https://relay.example.test/v1";
+    let endpoint = "https://relay.example.test/v1/chat/completions";
+    let grants = ModelFileReadGrants {
+        file: temp.path().join("models.json"),
+        routes: vec![ModelFileRoute {
+            provider: "relay".into(),
+            api: NativeModelApi::OpenAiChat,
+            base_url: base_url.into(),
+            endpoint: endpoint.into(),
+        }],
+    };
+    let mut auth = HostAuthBuilder::new();
+    auth.register(
+        "relay",
+        endpoint,
+        HostCredential::new(HostCredentialKind::ApiKey, "fixture").unwrap(),
+    )
+    .unwrap();
+    let factory = ModelClientFactory::new(auth.build());
+    let valid = json!({"providers":{"relay":{
+        "api":"openai-completions", "baseUrl":base_url,
+        "models":[
+            {"id":"same","name":"first","maxTokens":128,"contextWindow":2048},
+            {"id":"independent"},
+            {"id":"same","name":"last","maxTokens":256,"contextWindow":4096},
+            {"id":"outside","baseUrl":"https://ungranted.example.test","maxTokens":0}
+        ],
+        "modelOverrides":{"same":{"maxTokens":512,"contextWindow":8192}}
+    }}});
+    std::fs::write(&grants.file, valid.to_string()).unwrap();
+    let catalog = grants.load(&factory).unwrap();
+    let snapshot = grants.snapshot(&factory).unwrap();
+
+    let mut invalid_files = ["[]", "[{}]", "{}", "null", r#"{"providers":[]}"#]
+        .map(str::to_owned)
+        .map(|text| (text, "invalid models file JSON"))
+        .to_vec();
+    for field in ["maxTokens", "contextWindow"] {
+        for index in [0, 2] {
+            let mut invalid = valid.clone();
+            invalid["providers"]["relay"]["models"][index][field] = json!(0);
+            invalid_files.push((
+                invalid.to_string(),
+                "invalid models file declaration for granted provider relay",
+            ));
+        }
+        let mut invalid = valid.clone();
+        invalid["providers"]["relay"]["modelOverrides"]["same"][field] = json!(0);
+        invalid_files.push((
+            invalid.to_string(),
+            "invalid models file declaration for granted provider relay",
+        ));
+    }
+    for (text, expected) in invalid_files {
+        std::fs::write(&grants.file, text).unwrap();
+        assert!(matches!(
+            grants.load(&factory),
+            Err(pi_rs::Error::Config(message)) if message == expected
+        ));
+        assert!(matches!(
+            grants.snapshot(&factory),
+            Err(pi_rs::Error::Config(message)) if message == expected
+        ));
+    }
+
+    std::fs::write(&grants.file, r#"{"providers":{}}"#).unwrap();
+    assert_eq!(grants.load(&factory).unwrap().identities().len(), 0);
+    assert_eq!(
+        grants
+            .snapshot(&factory)
+            .unwrap()
+            .catalog()
+            .identities()
+            .len(),
+        0
+    );
+    for retained in [&catalog, snapshot.catalog()] {
+        assert_eq!(
+            retained.identities().collect::<Vec<_>>(),
+            [("relay", "independent"), ("relay", "same")]
+        );
+        let info = retained.info("relay", "same").unwrap();
+        assert_eq!(info.display_name.as_deref(), Some("last"));
+        assert_eq!(info.max_output_tokens, Some(512));
+        assert_eq!(info.context_window, Some(8192));
+    }
+}
+
+#[test]
 fn model_file_rejects_duplicate_ids_across_routes_in_either_order() {
     use pi_rs_workbench::model_file::{ModelFileReadGrants, ModelFileRoute};
     use serde_json::json;

@@ -1,5 +1,6 @@
 //! Read explicit Pi model declarations into a host-authorized native catalog.
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::num::NonZeroU32;
 use std::path::{Component, PathBuf};
 
 use indexmap::IndexMap;
@@ -8,7 +9,7 @@ use pi_rs::{
     ModelCatalog, ModelCatalogBuilder, Result,
 };
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::auth_factory::{MAX_API_KEY_BYTES, expand_config_value, valid_api_key};
 use crate::model_factory::{ModelClientFactory, NativeModelApi, NativeRouteClient};
@@ -154,9 +155,14 @@ impl ModelFileReadGrants {
         else {
             return Ok(catalog.build());
         };
-        let config: ModelFile =
-            serde_json::from_slice(&crate::models_json::normalize(text.as_bytes()))
-                .map_err(|_| Error::Config("invalid models file JSON".into()))?;
+        let normalized = crate::models_json::normalize(text.as_bytes());
+        // Serde also accepts positional arrays for derived structs. This
+        // file format requires an object with a named providers property.
+        if normalized.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
+            return Err(Error::Config("invalid models file JSON".into()));
+        }
+        let config: ModelFile = serde_json::from_slice(&normalized)
+            .map_err(|_| Error::Config("invalid models file JSON".into()))?;
         for (provider, routes) in authorized {
             let Some(value) = config.providers.get(provider) else {
                 continue;
@@ -205,16 +211,6 @@ impl ModelFileReadGrants {
                 {
                     return Err(conflicting_model_routes(provider));
                 }
-                let mut metadata = model.metadata;
-                let model_override = overrides.and_then(|overrides| overrides.get(id));
-                if let Some(value) = model_override {
-                    let overrides = DisplayMetadata::deserialize(value)
-                        .map_err(|_| invalid_provider(provider))?;
-                    metadata.apply_overrides(overrides);
-                }
-                if metadata.context_window == Some(0) || metadata.max_tokens == Some(0) {
-                    return Err(invalid_provider(provider));
-                }
                 // Replacing an entry keeps its first position and discards the
                 // previous declaration's metadata and binding settings.
                 selected.insert(
@@ -223,8 +219,7 @@ impl ModelFileReadGrants {
                         key,
                         grant,
                         model_value,
-                        metadata,
-                        model_override,
+                        metadata: model.metadata,
                     },
                 );
             }
@@ -235,11 +230,16 @@ impl ModelFileReadGrants {
                     key,
                     grant,
                     model_value,
-                    metadata,
-                    model_override,
+                    mut metadata,
                 },
             ) in selected
             {
+                let model_override = overrides.and_then(|overrides| overrides.get(id));
+                if let Some(value) = model_override {
+                    let overrides = DisplayMetadata::deserialize(value)
+                        .map_err(|_| invalid_provider(provider))?;
+                    metadata.apply_overrides(overrides);
+                }
                 let levels = metadata.thinking_levels();
                 let client = match clients.entry(key) {
                     Entry::Occupied(entry) => entry.into_mut(),
@@ -280,7 +280,6 @@ struct SelectedModel<'a> {
     grant: &'a ModelFileRoute,
     model_value: &'a Value,
     metadata: DisplayMetadata,
-    model_override: Option<&'a Value>,
 }
 
 fn conflicting_model_routes(provider: &str) -> Error {
@@ -343,8 +342,7 @@ fn invalid_provider(provider: &str) -> Error {
 
 #[derive(Deserialize)]
 struct ModelFile {
-    #[serde(default)]
-    providers: serde_json::Map<String, Value>,
+    providers: Map<String, Value>,
 }
 
 #[derive(Deserialize)]
@@ -374,8 +372,8 @@ struct ModelMetadata<'a> {
 #[serde(rename_all = "camelCase")]
 struct DisplayMetadata {
     name: Option<String>,
-    context_window: Option<u32>,
-    max_tokens: Option<u32>,
+    context_window: Option<NonZeroU32>,
+    max_tokens: Option<NonZeroU32>,
     reasoning: Option<bool>,
     thinking_level_map: Option<BTreeMap<String, Option<String>>>,
     input: Option<Vec<String>>,
@@ -416,8 +414,8 @@ impl DisplayMetadata {
         CatalogModelInfo {
             display_name: Some(self.name.unwrap_or_else(|| id.into())),
             api: Some(api.into()),
-            context_window: Some(self.context_window.unwrap_or(128_000)),
-            max_output_tokens: Some(self.max_tokens.unwrap_or(16_384)),
+            context_window: Some(self.context_window.map_or(128_000, NonZeroU32::get)),
+            max_output_tokens: Some(self.max_tokens.map_or(16_384, NonZeroU32::get)),
             reasoning: Some(self.reasoning.unwrap_or(false)),
             images: Some(
                 self.input
