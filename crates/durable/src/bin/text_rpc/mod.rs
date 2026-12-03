@@ -269,16 +269,21 @@ pub(super) async fn run(
                 match received {
                     Some(Ok(request)) if request["type"] == "fork_at_entry" => {
                         let result = fork_at_entry(scheduler, model, id, watching, &request)
-                            .map(|(child, state, child_model)| {
+                            .and_then(|(child, state, child_model)| {
+                                let child_tools = if model.has_coding_tools {
+                                    Some(ToolEvents::new(scheduler, child, &state).map_err(|error| error.to_string())?)
+                                } else {
+                                    None
+                                };
                                 id = child;
                                 provider_model = child_model;
                                 seen.clear();
-                                tools = model.has_coding_tools.then(|| ToolEvents::new(&state));
-                                Some(json!({
+                                tools = child_tools;
+                                Ok(Some(json!({
                                     "sessionId": id,
                                     "model": {"id": provider_model},
                                     "messages": messages(&state)
-                                }))
+                                })))
                             });
                         reply(&request, result)?;
                     }
