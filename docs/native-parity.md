@@ -1821,12 +1821,22 @@ refresh. See [the embedding guide](sdk-embedding.md#reload-saved-keys-and-model-
 Embedded hosts can build an immutable catalog with
 `pi_rs_workbench::model_file::ModelFileReadGrants`. An explicit file path and
 exact provider, API, and declared base URL grants select custom chat models
-from Pi-format JSON with line comments and trailing commas. Provider fields
+from a Pi-format JSON object with a required `providers` object. Line comments
+and trailing commas are accepted. Provider fields
 are inherited unless the model
 overrides them. The grant supplies the actual request endpoint and the model
-factory supplies its exact credential. The import applies descriptive
-`modelOverrides` to selected declarations, including partial prices and
-per-key `thinkingLevelMap` overrides. An explicit map exposes Pi's ordered
+factory supplies its exact credential. Repeated chat IDs on the same exact
+granted route use the last declaration, with no metadata or thinking settings
+carried over from the earlier declaration. `modelOverrides` apply to the
+selected declaration, including partial prices and per-key `thinkingLevelMap`
+overrides. A zero token limit on any granted declaration or its selected
+override fails the load before it can be hidden by a later value.
+[Pi model composition](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/coding-agent/src/core/provider-composer.ts#L305-L345).
+If a repeated chat ID has a granted declaration and another on a different
+or ungranted route, the entire load fails, regardless of order. Standalone
+ungranted declarations remain outside the catalog. This applies to both
+`load` and `snapshot`. Direct catalog registrations still reject duplicate
+identities. An explicit map exposes Pi's ordered
 selectable levels through `ModelCatalog::thinking_levels`. Null entries
 disable levels, extended levels require a mapping, and a non-reasoning model
 with a map exposes only `off`; binding rejects an explicit off string that cannot be sent. Declarations without a map retain `None`.
