@@ -1015,7 +1015,7 @@ Pi forwards `toolcall_start`, `toolcall_delta`, and `toolcall_end` during
 assistant message updates. Pi uses positions in the partial message content
 array. The Rust SDK preserves provider indices and identifies the request
 attempt explicitly. It publishes authoritative raw arguments at the provider
-block boundary for Anthropic Messages and OpenAI Responses, or on successful
+block boundary for Anthropic Messages, OpenAI Responses, Gemini, and Bedrock, or on successful
 model completion when only the terminal call list is available. The dedicated
 `subscribe_model_tool_calls()` stream has its own buffer. Failed or aborted
 attempts can leave blocks open, and model block completion carries display data
@@ -1023,6 +1023,15 @@ independently of subsequent execution.
 [Pi event contract](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/ai/src/types.ts#L842-L866)
 [Pi Responses block indexing and finalization](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/ai/src/api/openai-responses-shared.ts#L595-L619)
 [Pi retry handling](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/coding-agent/src/core/agent-session.ts#L3985-L4023)
+[Pi Gemini function-call events](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/ai/src/api/google-generative-ai.ts#L214-L229)
+[Pi Bedrock block closure](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/ai/src/api/bedrock-converse-stream.ts#L785-L803)
+
+The OpenAI adapter treats empty item arguments as provisional and uses the
+terminal response when it supplies the arguments. Anthropic validates malformed
+tool arguments before accepting a successful response, while a subsequent
+provider error retains its retry classification.
+[Pi Responses item closure](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/ai/src/api/openai-responses-shared.ts#L815-L828)
+[Pi Anthropic block closure](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/ai/src/api/anthropic-messages.ts#L964-L973)
 
 ### Executable cross-tool renderers
 

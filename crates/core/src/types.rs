@@ -1005,50 +1005,55 @@ pub type ModelStream = futures_util::stream::BoxStream<'static, Result<ModelEven
 #[allow(clippy::large_enum_variant)]
 pub enum EnrichedModelEvent {
     Legacy(ModelEvent),
-    TextStart {
-        index: u64,
-    },
-    TextDelta {
-        index: u64,
-        delta: String,
-    },
-    TextEnd {
-        index: u64,
-        content: String,
-    },
-    ReasoningStart {
-        index: u64,
-    },
-    ReasoningDelta {
-        index: u64,
-        delta: String,
-    },
-    ReasoningEnd {
-        index: u64,
-        content: String,
-    },
-    /// Authoritative arguments at a provider tool block boundary.
-    ToolCallEnd {
-        index: u64,
-        call: ToolCall,
-    },
+    TextStart { index: u64 },
+    TextDelta { index: u64, delta: String },
+    TextEnd { index: u64, content: String },
+    ReasoningStart { index: u64 },
+    ReasoningDelta { index: u64, delta: String },
+    ReasoningEnd { index: u64, content: String },
 }
 
 pub type EnrichedModelStream = futures_util::stream::BoxStream<'static, Result<EnrichedModelEvent>>;
 
-/// An enriched event with an optional redacted-thinking start marker.
+/// An enriched event with optional detailed metadata.
+///
+/// Detailed consumers that opt in to tool-call boundaries should check
+/// [Self::tool_call_end_ref] before reading [Self::event].
 #[derive(Clone)]
 pub struct DetailedModelEvent {
     pub event: EnrichedModelEvent,
     redacted: bool,
+    tool_call_end: Option<(u64, ToolCall)>,
 }
 impl DetailedModelEvent {
     pub fn redacted_start(index: u64) -> Self {
         Self {
             event: EnrichedModelEvent::ReasoningStart { index },
             redacted: true,
+            tool_call_end: None,
         }
     }
+    /// A provider finalized a tool block before the response completed.
+    pub fn tool_call_end(index: u64, call: ToolCall) -> Self {
+        Self {
+            event: EnrichedModelEvent::Legacy(ModelEvent::Text(String::new())),
+            redacted: false,
+            tool_call_end: Some((index, call)),
+        }
+    }
+
+    /// The detailed-only tool boundary carried by this event, if any.
+    pub fn tool_call_end_ref(&self) -> Option<(u64, &ToolCall)> {
+        self.tool_call_end
+            .as_ref()
+            .map(|(index, call)| (*index, call))
+    }
+
+    /// Project to the established event stream, skipping detailed-only boundaries.
+    pub fn into_enriched(self) -> Option<EnrichedModelEvent> {
+        self.tool_call_end.is_none().then_some(self.event)
+    }
+
     pub fn is_redacted_start(&self) -> bool {
         self.redacted
     }
@@ -1058,10 +1063,59 @@ impl From<EnrichedModelEvent> for DetailedModelEvent {
         Self {
             event,
             redacted: false,
+            tool_call_end: None,
         }
     }
 }
+
+impl From<ModelEvent> for DetailedModelEvent {
+    fn from(event: ModelEvent) -> Self {
+        EnrichedModelEvent::Legacy(event).into()
+    }
+}
+
 pub type DetailedModelStream = futures_util::stream::BoxStream<'static, Result<DetailedModelEvent>>;
+
+tokio::task_local! {
+    static MODEL_TOOL_CALL_BOUNDARIES: ();
+}
+
+/// Opt in while opening a detailed model stream that supports tool boundaries.
+pub async fn with_model_tool_call_boundaries<F: std::future::Future>(open: F) -> F::Output {
+    MODEL_TOOL_CALL_BOUNDARIES.scope((), open).await
+}
+
+/// Check whether the opener opted in to receiving detailed tool boundaries.
+pub fn model_tool_call_boundaries_requested() -> bool {
+    MODEL_TOOL_CALL_BOUNDARIES.try_with(|_| ()).is_ok()
+}
+
+/// Project a detailed stream to its public enriched events.
+pub fn enriched_model_events(stream: DetailedModelStream) -> EnrichedModelStream {
+    use futures_util::StreamExt;
+    Box::pin(stream.filter_map(|event| async {
+        match event {
+            Ok(event) => event.into_enriched().map(Ok),
+            Err(error) => Some(Err(error)),
+        }
+    }))
+}
+
+/// Preserve the legacy model stream view, including text and reasoning fragments.
+pub fn legacy_model_events(stream: DetailedModelStream) -> ModelStream {
+    use futures_util::StreamExt;
+    Box::pin(enriched_model_events(stream).filter_map(|event| async {
+        match event {
+            Ok(EnrichedModelEvent::Legacy(event)) => Some(Ok(event)),
+            Ok(EnrichedModelEvent::TextDelta { delta, .. }) => Some(Ok(ModelEvent::Text(delta))),
+            Ok(EnrichedModelEvent::ReasoningDelta { delta, .. }) => {
+                Some(Ok(ModelEvent::Reasoning(delta)))
+            }
+            Ok(_) => None,
+            Err(error) => Some(Err(error)),
+        }
+    }))
+}
 
 /// Native tool declarations that became effective before a message in a request.
 #[derive(Clone, Debug, PartialEq)]

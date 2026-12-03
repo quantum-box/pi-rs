@@ -449,10 +449,11 @@ Calls can be interleaved and end in a different order from their starts.
   arguments string. Use this string in place of concatenated fragments.
   Tool execution can subsequently validate or normalize the arguments.
 
-Anthropic Messages and OpenAI Responses report explicit block ends as they
-arrive. For models that only report final calls with response completion, the
+Anthropic Messages, OpenAI Responses, Gemini, and Bedrock report finalized
+blocks as their arguments become available. For models that only report final calls with response completion, the
 SDK matches them by call ID and emits ends then. A completion-only call gets a
-start and end at the first available index. Failures and cancellation can leave
+start and end at the first available index. If completion resolves a single
+anonymous block, its original index is retained. Failures and cancellation can leave
 blocks open, and an already-ended block can belong to a failed attempt.
 Use committed records to confirm which response was accepted.
 
@@ -462,7 +463,10 @@ SDK limits observed blocks and the aggregate size of final tool-call payloads.
 The regular SDK stream still receives legacy tool-call fragments. The existing
 assistant-content and tool-progress subscriptions retain their event shapes and
 buffers. Tauri hosts can forward these values over their own IPC after applying
-their disclosure policy. The Rust API builds for wasm32. The JavaScript browser
+their disclosure policy. The public `EnrichedModelEvent` variants are unchanged. Hosts that open a
+provider detailed stream directly can opt in to boundaries with
+`with_model_tool_call_boundaries` and inspect `tool_call_end_ref`.
+The Rust API builds for wasm32. The JavaScript browser
 wrapper exposes completed prompt and resume results.
 
 ## Native HTML export

@@ -41,22 +41,42 @@ impl ToolItems {
         let Some(item) = self.items.get_mut(&index) else {
             return false;
         };
-        if item.closed || item.id != call.id {
+        if item.closed || (!item.id.is_empty() && item.id != call.id) {
             return false;
         }
+        item.id.clone_from(&call.id);
         item.closed = true;
         self.include(call)
     }
 
     pub(super) fn finish<'a>(
         &'a mut self,
-        calls: impl Iterator<Item = &'a ToolCall> + 'a,
+        calls: impl Iterator<Item = &'a ToolCall> + Clone + 'a,
         index_in_use: impl Fn(u64) -> bool + 'a,
     ) -> impl Iterator<Item = (u64, &'a ToolCall, bool)> + 'a {
+        // If completion resolves exactly one anonymous slot, preserve its
+        // provider index without guessing among multiple unidentified calls.
+        let mut anonymous = self.items.iter().filter(|(_, item)| item.id.is_empty());
+        let mut unresolved = calls
+            .clone()
+            .filter(|call| !self.items.values().any(|item| item.id == call.id));
+        let late_identity = match (anonymous.next(), unresolved.next()) {
+            (Some((&index, _)), Some(call))
+                if anonymous.next().is_none() && unresolved.next().is_none() =>
+            {
+                Some((index, call.id.as_str()))
+            }
+            _ => None,
+        };
         let mut next_index = 0;
         calls.filter_map(move |call| {
             if let Some((&index, item)) = self.items.iter().find(|(_, item)| item.id == call.id) {
                 return (!item.closed && self.include(call)).then_some((index, call, false));
+            }
+            if let Some((index, id)) = late_identity
+                && call.id == id
+            {
+                return self.include(call).then_some((index, call, false));
             }
             if !self.include(call) {
                 return None;

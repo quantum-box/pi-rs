@@ -4055,6 +4055,13 @@ impl Agent<'_> {
             };
             let opening =
                 crate::provider_hooks::ProviderHooks::scope(provider_hooks.clone(), opening);
+            let opening = async {
+                if retain_reply {
+                    crate::with_model_tool_call_boundaries(opening).await
+                } else {
+                    opening.await
+                }
+            };
             tokio::pin!(opening);
             let mut stream = loop {
                 tokio::select! {
@@ -4087,6 +4094,14 @@ impl Agent<'_> {
                     session
                         .wait_with_live_model(observer, hooks.start(false))
                         .await;
+                }
+                if let Some((index, call)) = event.tool_call_end_ref() {
+                    if retain_reply && tool_items.close(index, call) {
+                        crate::sdk::emit_model_tool_call(request_id, index, || {
+                            crate::ModelToolCallUpdate::End { call: call.clone() }
+                        });
+                    }
+                    continue;
                 }
                 let redacted_start = event.is_redacted_start();
                 display_candidate.observe(&event.event);
@@ -4315,13 +4330,6 @@ impl Agent<'_> {
                                 }
                             }
                             observer(Notification::ToolCallDelta(&delta));
-                        }
-                    }
-                    EnrichedModelEvent::ToolCallEnd { index, call } => {
-                        if retain_reply && tool_items.close(index, &call) {
-                            crate::sdk::emit_model_tool_call(request_id, index, || {
-                                crate::ModelToolCallUpdate::End { call }
-                            });
                         }
                     }
                     EnrichedModelEvent::Legacy(ModelEvent::Metadata(update)) => metadata = update,

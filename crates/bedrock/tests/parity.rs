@@ -227,6 +227,7 @@ async fn bearer_images_and_reasoning_replay_round_trip() {
 async fn claude_error_tool_image_follows_result() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let (release, stopped) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let mut data = Vec::new();
@@ -265,9 +266,16 @@ async fn claude_error_tool_image_follows_result() {
         assert_eq!(blocks[3]["image"]["source"]["bytes"], "aGVsbG8=");
         assert!(blocks[4]["text"].as_str().unwrap().contains("Images"));
         assert_eq!(blocks[5]["image"]["source"]["bytes"], "aGVsbG8=");
-        let frames = event("messageStop", json!({"stopReason":"end_turn"}));
-        socket.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/vnd.amazon.eventstream\r\ncontent-length: {}\r\n\r\n",frames.len()).as_bytes()).await.unwrap();
+        let frames = [
+            event("contentBlockStart", json!({"contentBlockIndex":9,"start":{"toolUse":{"toolUseId":"new-call","name":"lookup"}}})),
+            event("contentBlockDelta", json!({"contentBlockIndex":9,"delta":{"toolUse":{"input":"{\"key\":1}"}}})),
+            event("contentBlockStop", json!({"contentBlockIndex":9})),
+        ].concat();
+        let terminal = event("messageStop", json!({"stopReason":"tool_use"}));
+        socket.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/vnd.amazon.eventstream\r\ncontent-length: {}\r\n\r\n",(frames.len() + terminal.len())).as_bytes()).await.unwrap();
         socket.write_all(&frames).await.unwrap();
+        stopped.await.unwrap();
+        socket.write_all(&terminal).await.unwrap();
     });
     let config = aws_sdk_bedrockruntime::Config::builder()
         .behavior_version_latest()
@@ -324,13 +332,37 @@ async fn claude_error_tool_image_follows_result() {
             },
         ],
     };
-    let events = model
-        .stream(request)
+    let id = uuid::Uuid::new_v4();
+    let mut stream = model
+        .stream_detailed_in_session_with_identity(id, id, "fixture", request)
         .await
-        .unwrap()
-        .collect::<Vec<_>>()
-        .await;
-    assert!(events.iter().all(Result::is_ok));
+        .unwrap();
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while let Some(event) = stream.next().await {
+            if let Some((index, call)) = event.unwrap().tool_call_end_ref() {
+                assert_eq!(index, 9);
+                assert_eq!(call.id, "new-call");
+                assert_eq!(call.arguments, r#"{"key":1}"#);
+                return call.clone();
+            }
+        }
+        panic!("tool block never closed");
+    })
+    .await
+    .unwrap();
+    release.send(()).unwrap();
+    let mut completed = false;
+    while let Some(event) = stream.next().await {
+        let event = event.unwrap();
+        assert!(event.tool_call_end_ref().is_none());
+        if let pi_rs_core::EnrichedModelEvent::Legacy(ModelEvent::Complete { calls, .. }) =
+            event.event
+        {
+            assert_eq!(calls.as_slice(), std::slice::from_ref(&closed));
+            completed = true;
+        }
+    }
+    assert!(completed);
     server.await.unwrap();
 }
 

@@ -1275,7 +1275,28 @@ impl Model for Google {
         }
     }
 
-    async fn stream(&self, mut request: ModelRequest) -> Result<ModelStream> {
+    async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
+        Ok(pi_rs_core::legacy_model_events(
+            self.stream_detailed(request).await?,
+        ))
+    }
+
+    async fn stream_detailed_in_session_with_identity(
+        &self,
+        _request_id: uuid::Uuid,
+        _session_id: uuid::Uuid,
+        _external_id: &str,
+        request: ModelRequest,
+    ) -> Result<pi_rs_core::DetailedModelStream> {
+        self.stream_detailed(request).await
+    }
+}
+
+impl Google {
+    async fn stream_detailed(
+        &self,
+        mut request: ModelRequest,
+    ) -> Result<pi_rs_core::DetailedModelStream> {
         let model = model_id(&request.model).to_owned();
         if !valid_model_id(&model) {
             return Err(Error::Config("invalid Google Gemini model ID".into()));
@@ -1459,7 +1480,7 @@ impl Model for Google {
                     Err(Error::Model("unexpected Google Gemini candidate".into()))?;
                 }
                 if new_response_id {
-                    yield ModelEvent::Metadata(metadata.clone());
+                    yield (ModelEvent::Metadata(metadata.clone())).into();
                 }
                 let Some(candidates) = candidates else {
                     continue;
@@ -1479,10 +1500,10 @@ impl Model for Google {
                                 if let Some(observer) = &observe_reasoning {
                                     observer(text);
                                 }
-                                yield ModelEvent::Reasoning(text.into());
+                                yield (ModelEvent::Reasoning(text.into())).into();
                             } else {
                                 report_progress(&progress, &mut last_progress, Progress::Generating);
-                                yield ModelEvent::Text(text.into());
+                                yield (ModelEvent::Text(text.into())).into();
                             }
                         }
                         if let Some(call) = part.get("functionCall") {
@@ -1503,7 +1524,8 @@ impl Model for Google {
                             }
                             let index = calls.len() as u64;
                             calls.push(ToolCall { id: id.clone(), name: name.into(), arguments: arguments.clone() });
-                            yield ModelEvent::ToolCallDelta(pi_rs_core::ToolCallDelta { index, id, name: name.into(), arguments });
+                            yield (ModelEvent::ToolCallDelta(pi_rs_core::ToolCallDelta { index, id, name: name.into(), arguments })).into();
+                            yield pi_rs_core::DetailedModelEvent::tool_call_end(index, calls.last().expect("just appended tool call").clone());
                         }
                         // Preserve every part exactly: signatures belong to their original part.
                         blocks.push(part.clone());
@@ -1528,8 +1550,8 @@ impl Model for Google {
                 metadata.replay = Some(Box::new(ProviderReplay { identity: identity(&replay_scope, &model), blocks }));
             }
             metadata.reasoning = (!reasoning.is_empty()).then_some(reasoning);
-            yield ModelEvent::Metadata(metadata);
-            yield ModelEvent::Complete { calls, usage };
+            yield (ModelEvent::Metadata(metadata)).into();
+            yield (ModelEvent::Complete { calls, usage }).into();
         }))
     }
 }
@@ -3296,7 +3318,7 @@ mod tests {
             .unwrap()
             .with_context_probe(false);
         let mut stream = model
-            .stream(ModelRequest {
+            .stream_detailed(ModelRequest {
                 model: "gemini-3.5-flash".into(),
                 messages: vec![],
                 tools: vec![],
@@ -3306,15 +3328,29 @@ mod tests {
             .unwrap();
         let mut events = Vec::new();
         let mut replay = None;
+        let mut closed = None;
         while let Some(event) = stream.next().await {
-            match event.unwrap() {
+            let event = event.unwrap();
+            if let Some((index, call)) = event.tool_call_end_ref() {
+                assert_eq!(index, 0);
+                assert_eq!(events.last().map(String::as_str), Some("text: unsigned"));
+                assert!(closed.replace(call.clone()).is_none());
+                continue;
+            }
+            let pi_rs_core::EnrichedModelEvent::Legacy(event) = event.event else {
+                panic!("expected legacy event");
+            };
+            match event {
                 ModelEvent::Reasoning(s) => events.push(format!("thinking:{s}")),
                 ModelEvent::Text(s) => events.push(format!("text:{s}")),
                 ModelEvent::Metadata(metadata) => {
                     assert_eq!(metadata.reasoning_output_tokens, Some(4));
                     replay = metadata.replay;
                 }
-                ModelEvent::Complete { usage, .. } => assert_eq!(usage.unwrap().output_tokens, 9),
+                ModelEvent::Complete { calls, usage } => {
+                    assert_eq!(closed.as_ref(), calls.first());
+                    assert_eq!(usage.unwrap().output_tokens, 9);
+                }
                 _ => {}
             }
         }

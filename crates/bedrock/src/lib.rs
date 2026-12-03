@@ -1538,6 +1538,18 @@ impl Model for Bedrock {
         self.clone().for_summary().stream(request).await
     }
     async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
+        Ok(pi_rs_core::legacy_model_events(
+            self.stream_with_tools(request, None).await?,
+        ))
+    }
+
+    async fn stream_detailed_in_session_with_identity(
+        &self,
+        _request_id: uuid::Uuid,
+        _session_id: uuid::Uuid,
+        _external_id: &str,
+        request: ModelRequest,
+    ) -> Result<pi_rs_core::DetailedModelStream> {
         self.stream_with_tools(request, None).await
     }
 }
@@ -1547,7 +1559,7 @@ impl Bedrock {
         &self,
         request: ModelRequest,
         prepared_tools: Option<Vec<types::Tool>>,
-    ) -> Result<ModelStream> {
+    ) -> Result<pi_rs_core::DetailedModelStream> {
         if let Some(reason) = &self.unsupported {
             return Err(Error::Config(reason.clone()));
         }
@@ -1980,23 +1992,23 @@ impl Bedrock {
                         if index < 0 || calls.contains_key(&index) || text_blocks.contains_key(&index) || reasoning.contains_key(&index) || stopped_blocks.contains(&index) { Err(Error::Model("invalid Bedrock tool index".into()))?; }
                         open_tools.insert(index);
                         let call=ToolCall {id:tool.tool_use_id().into(), name:tool.name().into(), arguments:String::new()};
-                        yield ModelEvent::ToolCallDelta(ToolCallDelta {index:index as u64,id:call.id.clone(),name:call.name.clone(),arguments:String::new()}); calls.insert(index,call);
+                        yield (ModelEvent::ToolCallDelta(ToolCallDelta {index:index as u64,id:call.id.clone(),name:call.name.clone(),arguments:String::new()})).into(); calls.insert(index,call);
                     },
                     ConverseStreamOutput::ContentBlockDelta(event) => match event.delta {
-                        Some(ContentBlockDelta::Text(text)) => { let index=event.content_block_index; if index < 0 || stopped_blocks.contains(&index) || reasoning.contains_key(&index) || calls.contains_key(&index) { Err(Error::Model("invalid Bedrock text block".into()))?; } received=received.saturating_add(text.len()); if received > 4 * 1024 * 1024 { Err(Error::Model("Bedrock stream exceeds size limit".into()))?; } text_blocks.entry(index).or_default().push_str(&text); yield ModelEvent::Text(text); },
+                        Some(ContentBlockDelta::Text(text)) => { let index=event.content_block_index; if index < 0 || stopped_blocks.contains(&index) || reasoning.contains_key(&index) || calls.contains_key(&index) { Err(Error::Model("invalid Bedrock text block".into()))?; } received=received.saturating_add(text.len()); if received > 4 * 1024 * 1024 { Err(Error::Model("Bedrock stream exceeds size limit".into()))?; } text_blocks.entry(index).or_default().push_str(&text); yield (ModelEvent::Text(text)).into(); },
                         Some(ContentBlockDelta::ReasoningContent(delta)) => {
                             let index=event.content_block_index;
                             if index < 0 || stopped_blocks.contains(&index) || text_blocks.contains_key(&index) || calls.contains_key(&index) { Err(Error::Model("invalid Bedrock reasoning block".into()))?; }
                             let block=reasoning.entry(index).or_default();
                             match delta {
-                                types::ReasoningContentBlockDelta::Text(text) => { if !block.redacted.is_empty() { Err(Error::Model("mixed Bedrock reasoning block".into()))?; } received=received.saturating_add(text.len()); block.text.push_str(&text); yield ModelEvent::Reasoning(text); },
+                                types::ReasoningContentBlockDelta::Text(text) => { if !block.redacted.is_empty() { Err(Error::Model("mixed Bedrock reasoning block".into()))?; } received=received.saturating_add(text.len()); block.text.push_str(&text); yield (ModelEvent::Reasoning(text)).into(); },
                                 types::ReasoningContentBlockDelta::Signature(signature) => { if !block.redacted.is_empty() { Err(Error::Model("mixed Bedrock reasoning block".into()))?; } received=received.saturating_add(signature.len()); block.signature.push_str(&signature); },
-                                types::ReasoningContentBlockDelta::RedactedContent(blob) => { if !block.text.is_empty() || !block.signature.is_empty() { Err(Error::Model("mixed Bedrock reasoning block".into()))?; } received=received.saturating_add(blob.as_ref().len()); if block.redacted.is_empty() && !blob.as_ref().is_empty() { yield ModelEvent::Reasoning(REDACTED_THINKING.into()); } block.redacted.extend_from_slice(blob.as_ref()); },
+                                types::ReasoningContentBlockDelta::RedactedContent(blob) => { if !block.text.is_empty() || !block.signature.is_empty() { Err(Error::Model("mixed Bedrock reasoning block".into()))?; } received=received.saturating_add(blob.as_ref().len()); if block.redacted.is_empty() && !blob.as_ref().is_empty() { yield (ModelEvent::Reasoning(REDACTED_THINKING.into())).into(); } block.redacted.extend_from_slice(blob.as_ref()); },
                                 _ => Err(Error::Model("unsupported Bedrock reasoning delta".into()))?,
                             }
                             if received > 4 * 1024 * 1024 { Err(Error::Model("Bedrock stream exceeds size limit".into()))?; }
                         },
-                        Some(ContentBlockDelta::ToolUse(delta)) => { let index=event.content_block_index; if !open_tools.contains(&index) { Err(Error::Model("Bedrock tool delta without open block".into()))?; } received=received.saturating_add(delta.input().len()); if received > 4 * 1024 * 1024 { Err(Error::Model("Bedrock stream exceeds size limit".into()))?; } let call=calls.get_mut(&index).ok_or_else(|| Error::Model("Bedrock tool delta without start".into()))?; call.arguments.push_str(delta.input()); yield ModelEvent::ToolCallDelta(ToolCallDelta {index:index as u64,id:String::new(),name:String::new(),arguments:delta.input().into()}); },
+                        Some(ContentBlockDelta::ToolUse(delta)) => { let index=event.content_block_index; if !open_tools.contains(&index) { Err(Error::Model("Bedrock tool delta without open block".into()))?; } received=received.saturating_add(delta.input().len()); if received > 4 * 1024 * 1024 { Err(Error::Model("Bedrock stream exceeds size limit".into()))?; } let call=calls.get_mut(&index).ok_or_else(|| Error::Model("Bedrock tool delta without start".into()))?; call.arguments.push_str(delta.input()); yield (ModelEvent::ToolCallDelta(ToolCallDelta {index:index as u64,id:String::new(),name:String::new(),arguments:delta.input().into()})).into(); },
                         _ => Err(Error::Model("unsupported Bedrock content delta".into()))?,
                     },
                     ConverseStreamOutput::MessageStop(event) => { let reason=event.stop_reason().as_str().to_owned(); if !matches!(reason.as_str(),"end_turn"|"stop_sequence"|"tool_use"|"max_tokens"|"model_context_window_exceeded") { Err(Error::Model(format!("Bedrock stopped with: {reason}")))?; } stop=Some(reason); },
@@ -2005,7 +2017,14 @@ impl Bedrock {
                         cache_write_1h = u.cache_details.as_ref().map(|details| details.iter().filter(|d| d.ttl().as_str()=="1h").fold(0u64, |sum,d|sum.saturating_add(d.input_tokens().max(0) as u64)));
                         usage=Some(Usage {input_tokens:(u.input_tokens().max(0) as u64).saturating_add(cache_read.unwrap_or(0)).saturating_add(cache_write.unwrap_or(0)),output_tokens:u.output_tokens().max(0) as u64});
                     },
-                    ConverseStreamOutput::ContentBlockStop(event) => { open_tools.remove(&event.content_block_index); stopped_blocks.insert(event.content_block_index); },
+                    ConverseStreamOutput::ContentBlockStop(event) => {
+                        let index = event.content_block_index;
+                        if open_tools.remove(&index) {
+                            let call = calls.get(&index).expect("open tool block has a call");
+                            yield pi_rs_core::DetailedModelEvent::tool_call_end(index as u64, call.clone());
+                        }
+                        stopped_blocks.insert(index);
+                    },
                     ConverseStreamOutput::MessageStart(_) => {},
                     _ => Err(Error::Model("unsupported Bedrock stream event".into()))?,
                 }
@@ -2023,8 +2042,8 @@ impl Bedrock {
             }
             let replay=(!reasoning.is_empty() && reason != "max_tokens" && reason != "model_context_window_exceeded").then(|| Box::new(ProviderReplay { identity:ResolvedModelIdentity {provider:"amazon-bedrock".into(),model:requested_model.clone()},blocks:ordered.into_values().collect() }));
             let finish_reason = match reason.as_str() { "end_turn" | "stop_sequence" => "stop", "tool_use" => "tool_calls", "max_tokens" | "model_context_window_exceeded" => "length", _ => unreachable!() };
-            yield ModelEvent::Metadata(ModelMetadata {finish_reason:Some(finish_reason.into()), cached_input_tokens:cache_read, cache_creation_input_tokens:cache_write, cache_write_1h_tokens:cache_write_1h, provider_api:Some(pi_rs_core::ModelApi::BedrockConverseStream), replay_identity:Some(ResolvedModelIdentity { provider:"amazon-bedrock".into(), model:requested_model }), reasoning:(!reasoning_text.is_empty()).then_some(reasoning_text), replay, ..Default::default()});
-            yield ModelEvent::Complete { calls:calls.into_values().collect(), usage };
+            yield (ModelEvent::Metadata(ModelMetadata {finish_reason:Some(finish_reason.into()), cached_input_tokens:cache_read, cache_creation_input_tokens:cache_write, cache_write_1h_tokens:cache_write_1h, provider_api:Some(pi_rs_core::ModelApi::BedrockConverseStream), replay_identity:Some(ResolvedModelIdentity { provider:"amazon-bedrock".into(), model:requested_model }), reasoning:(!reasoning_text.is_empty()).then_some(reasoning_text), replay, ..Default::default()})).into();
+            yield (ModelEvent::Complete { calls:calls.into_values().collect(), usage }).into();
         }))
     }
 }
