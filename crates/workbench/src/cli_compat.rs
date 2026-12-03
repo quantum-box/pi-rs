@@ -120,8 +120,10 @@ fn normalize(
     let mut export_waiting_output = false;
     let mut export_insert_index = None;
     let mut literal_export_output = None;
+    let mut saw_bare_root_dash = false;
     while let Some(arg) = input.next() {
-        let option = arg.as_encoded_bytes().starts_with(b"-") && arg != "-";
+        let bare_root_dash = metadata_ownership && std::ptr::eq(command, root) && arg == "-";
+        let option = arg.as_encoded_bytes().starts_with(b"-") && (arg != "-" || bare_root_dash);
         if metadata_ownership
             && remaining > 0
             && option
@@ -223,6 +225,13 @@ fn normalize(
         }
         remaining = 0;
         export_values = false;
+        if bare_root_dash {
+            // Keep the token in argv order for root diagnostics. It cannot
+            // select a native subcommand or become an export destination.
+            saw_bare_root_dash = true;
+            output.push(arg);
+            continue;
+        }
         if !option {
             if metadata_ownership && export_waiting_output {
                 if arg.as_encoded_bytes().starts_with(b"@") {
@@ -254,6 +263,7 @@ fn normalize(
                 continue;
             }
             if prompt.is_empty()
+                && !saw_bare_root_dash
                 && let Some(subcommand) = command.find_subcommand(&arg)
             {
                 auth_login = command.get_name() == "auth" && subcommand.get_name() == "login";
@@ -643,7 +653,7 @@ pub(super) fn export_plan(args: &[OsString]) -> Option<ExportPlan> {
             i += 1;
             continue;
         }
-        if !bytes.starts_with(b"-") || arg == "-" {
+        if !bytes.starts_with(b"-") {
             if !saw_export
                 && !saw_message
                 && !bytes.starts_with(b"@")
@@ -819,6 +829,7 @@ pub(super) fn metadata(args: &[OsString]) -> Option<Metadata> {
             .split_once('=')
             .map_or((arg, None), |(a, b)| (a, Some(b)));
         match option {
+            "-" => result.diagnostics.push((true, "Unknown option: -".into())),
             "--help" | "-h" if attached.is_none() => {
                 if !help {
                     result.short_help = option == "-h";
