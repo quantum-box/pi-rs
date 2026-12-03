@@ -53,6 +53,11 @@ declared in `models.json`. The saved key takes precedence over the profile key
 and is used only for endpoints declared by that profile; keys with an explicit
 endpoint remain bound to that endpoint.
 
+With terminal stdin and stdout, `pi --mode text` opens the same interactive
+terminal as `pi`. Use `--print` for one-shot text output on a terminal.
+Redirecting either stream selects non-interactive text output unless JSON or
+RPC mode is requested.
+
 `--resume` and `-r` open the session selector without consuming a following
 prompt. The picker uses the controlling terminal, keeping standard input and
 output available to print, JSON, and RPC modes. The native `--resume=PATH`
