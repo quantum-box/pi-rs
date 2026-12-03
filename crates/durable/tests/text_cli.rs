@@ -952,8 +952,8 @@ fn coding_tool_events_continue_after_context_overflow_compaction() {
             let (status, content_type, body) = if step == 2 {
                 ("400 Bad Request", "application/json", json!({"error":{"code":"context_length_exceeded","message":"context too long"}}).to_string())
             } else {
-                let events = if step == 0 || step == 4 {
-                    let call = json!({"type":"function_call", "call_id":"reused", "name":"read", "arguments":json!({"path":if step == 0 {"fixture.txt"} else {"missing.txt"}}).to_string()});
+                let events = if step == 1 || step == 4 {
+                    let call = json!({"type":"function_call", "call_id":"reused", "name":"read", "arguments":json!({"path":if step == 1 {"fixture.txt"} else {"missing.txt"}}).to_string()});
                     vec![
                         json!({"type":"response.output_item.added","output_index":0,"item":call}),
                         json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":call["arguments"]}),
@@ -961,7 +961,7 @@ fn coding_tool_events_continue_after_context_overflow_compaction() {
                     ]
                 } else {
                     let answer = match step {
-                        1 => "first answer",
+                        0 => "first answer",
                         3 => "summary",
                         _ => "second answer",
                     };
