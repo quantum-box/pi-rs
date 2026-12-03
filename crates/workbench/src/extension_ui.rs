@@ -272,7 +272,7 @@ impl Broker {
         context: ChromeRenderContext,
     ) -> Option<impl Future<Output = Option<RenderedExtensionRows>> + Send + use<>> {
         let budget = Duration::from_millis(500);
-        #[cfg(feature = "terminal-test-fixtures")]
+        #[cfg(all(test, unix))]
         let budget = if matches!(context, ChromeRenderContext::Widget { .. })
             && terminal_fixture_deadline_mode().is_some()
         {
@@ -809,7 +809,7 @@ impl ExtensionUi for Broker {
     }
 }
 
-#[cfg(feature = "terminal-test-fixtures")]
+#[cfg(all(test, unix))]
 pub(super) fn terminal_fixture_deadline_mode() -> Option<String> {
     std::env::var("PI_RS_TEST_TERMINAL_DEADLINES")
         .ok()

@@ -1,14 +1,8 @@
 use std::io::{BufRead, Read, Write};
 
-fn main() {
+pub(super) fn run(scenario: &str, mut output: impl Write) {
     use serde_json::{Value, json};
 
-    let executable = std::env::args_os().next().unwrap();
-    let scenario = std::path::Path::new(&executable)
-        .file_name()
-        .unwrap()
-        .to_str()
-        .unwrap();
     std::panic::set_hook(Box::new(|panic| {
         if let Ok(mut log) = std::fs::OpenOptions::new()
             .create(true)
@@ -18,7 +12,6 @@ fn main() {
             let _ = writeln!(log, "{panic}");
         }
     }));
-    let mut output = std::io::stdout().lock();
     let mut input = std::io::stdin().lock();
     let mut line = String::new();
     input.read_line(&mut line).unwrap();
@@ -366,6 +359,7 @@ fn rewrite_autocomplete_fixture_reply(request: &serde_json::Value) -> serde_json
             assert_eq!(call["result"]["text"], "[done]");
             assert_eq!(call["result"]["start"], 8);
             assert_eq!(call["result"]["cursor"], 14);
+            std::fs::write("rewrite-apply-verified", "ok").unwrap();
         }
     }
     Value::Null

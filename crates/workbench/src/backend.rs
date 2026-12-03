@@ -2413,7 +2413,7 @@ where
 
     // PTY tests coordinate real child processes. Their watchdogs diagnose
     // hangs independently of the production callback and chain deadlines.
-    #[cfg(feature = "terminal-test-fixtures")]
+    #[cfg(all(test, unix))]
     if let Some(mode) = super::extension_ui::terminal_fixture_deadline_mode() {
         let callback_timeout = match (mode.as_str(), call) {
             ("apply-timeout", pi_rs::AutocompleteCall::ApplyCompletion { .. }) => {

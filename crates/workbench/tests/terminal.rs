@@ -1,5 +1,3 @@
-#![cfg(unix)]
-
 use std::fs::File;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -455,7 +453,7 @@ async fn rpc_prestart_abort_during_agent_start_hook_reports_no_agent_lifecycle()
     let executable = shell_words::quote(executable.to_str().unwrap());
     std::fs::write(
         &extension,
-        format!("#!/bin/sh\nPI_RS_TEST_AGENT_START_GATE={} exec {executable} --exact agent_start_fixture_process --nocapture 3>&1 >/dev/null 2>>hook.stderr\n",
+        format!("#!/bin/sh\nPI_RS_TEST_AGENT_START_GATE={} exec {executable} --exact terminal::agent_start_fixture_process --nocapture 3>&1 >/dev/null 2>>hook.stderr\n",
             gate.local_addr().unwrap()),
     ).unwrap();
     std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -2522,7 +2520,13 @@ fn wait_for_fixture_record(
         Duration::from_secs(10),
         &format!("{mode} fixture callback record {file}"),
         |_| std::fs::read_to_string(&path).is_ok_and(|record| record == expected),
-        || format!("\ncallback record: {:?}", std::fs::read_to_string(&path)),
+        || {
+            format!(
+                "\ncallback record: {:?}\nfixture stderr: {}",
+                std::fs::read_to_string(&path),
+                std::fs::read_to_string(root.join("fixture.stderr")).unwrap_or_default()
+            )
+        },
     );
 }
 
@@ -3746,9 +3750,24 @@ fn start_ui_extension_executable(
         unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
         0
     );
+    use std::os::unix::fs::PermissionsExt;
+
+    let harness = std::env::current_exe().unwrap();
+    let quoted_harness = shell_words::quote(harness.to_str().unwrap());
+    let launcher = root.join("terminal-cli");
+    std::fs::write(
+        &launcher,
+        format!(
+            "#!/bin/sh\nexec {quoted_harness} --exact terminal_host --nocapture -- \"$@\" 3>&1 1>/dev/null\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
     let mut process = Process(
-        Command::new(env!("CARGO_BIN_EXE_pi"))
+        Command::new(&launcher)
+            .env("PI_RS_TEST_TERMINAL_WORKER", &launcher)
             .env("PI_RS_TEST_TERMINAL_DEADLINES", deadlines)
+            .env("RUST_MIN_STACK", (8 * 1024 * 1024).to_string())
             .current_dir(root)
             .env("PI_RS_HOME", home)
             .env("TERM", "xterm-256color")
@@ -3985,10 +4004,20 @@ fn start_autocomplete_fixture(
     scenario: &str,
     deadlines: &str,
 ) -> (File, Process) {
-    // The fixture selects its scenario by executable name. Copy across
-    // filesystems as well as within the Cargo target directory's volume.
+    use std::os::unix::fs::PermissionsExt;
+
     let executable = root.join(scenario);
-    std::fs::copy(env!("CARGO_BIN_EXE_pi-autocomplete-fixture"), &executable).unwrap();
+    let harness = std::env::current_exe().unwrap();
+    let harness = shell_words::quote(harness.to_str().unwrap());
+    // Keep libtest's stdout out of the extension protocol.
+    std::fs::write(
+        &executable,
+        format!(
+            "#!/bin/sh\nPI_RS_TEST_AUTOCOMPLETE_SCENARIO={scenario} exec {harness} --exact terminal_autocomplete_process --nocapture 3>&1 1>/dev/null\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
     start_ui_extension_executable(root, &["--tui-mode", mode], &executable, deadlines)
 }
 
@@ -4111,6 +4140,13 @@ fn native_autocomplete_rewrites_repeated_delegation_through_the_builtin_in_both_
         wait_for_fixture_frame(&mut master, root.path(), mode, "Rewritten built-in choice");
         master.write_all(b"\tX").unwrap();
         wait_for_fixture_frame(&mut master, root.path(), mode, "[done]X RIGHT");
+        wait_for_fixture_record(
+            &mut master,
+            root.path(),
+            mode,
+            "rewrite-apply-verified",
+            "ok",
+        );
     }
 }
 
