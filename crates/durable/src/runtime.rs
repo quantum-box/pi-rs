@@ -2594,6 +2594,11 @@ pub enum ViewWatchEnd {
 /// Call `close` (or drop the watch) to release its store ownership.
 pub struct ViewWatch {
     pub initial: ConversationView,
+    updates: ViewWatchUpdates,
+}
+
+/// The live watch state after the initial view has been moved to its caller.
+pub struct ViewWatchUpdates {
     end: Option<ViewWatchEnd>,
     reader: Option<Harness>,
     id: Uuid,
@@ -2603,6 +2608,41 @@ pub struct ViewWatch {
 }
 
 impl ViewWatch {
+    /// Move the initial view to the caller so the watch need not retain it.
+    pub fn into_parts(self) -> (ConversationView, ViewWatchUpdates) {
+        (self.initial, self.updates)
+    }
+
+    /// Wait for the latest changed view. Dropping the wait leaves the watch open.
+    pub async fn next(&mut self) -> Result<Option<ConversationView>, Error> {
+        self.updates.next().await
+    }
+
+    /// Wait for a change or abort the watch when the token is cancelled.
+    pub async fn next_with_cancel(
+        &mut self,
+        cancel: &CancellationToken,
+    ) -> Result<Option<ConversationView>, Error> {
+        self.updates.next_with_cancel(cancel).await
+    }
+
+    /// Return the first terminal reason, if the watch has ended.
+    pub fn end_reason(&self) -> Option<&ViewWatchEnd> {
+        self.updates.end_reason()
+    }
+
+    /// Abort the watch and release store ownership.
+    pub fn abort(&mut self) {
+        self.updates.abort();
+    }
+
+    /// Stop the watch and release store ownership.
+    pub fn close(&mut self) {
+        self.updates.close();
+    }
+}
+
+impl ViewWatchUpdates {
     /// Wait for a changed snapshot, or return `None` after close. A slow reader
     /// retains no queued frames and sees the latest snapshot on its next poll.
     pub async fn next(&mut self) -> Result<Option<ConversationView>, Error> {
@@ -2693,12 +2733,51 @@ pub struct CommittedViewFrame {
 /// are coalesced. Stop or abort releases its store owner.
 pub struct CommittedViewWatch {
     pub initial: CommittedViewFrame,
+    updates: CommittedViewWatchUpdates,
+}
+
+/// The committed watch state after its initial frame has been moved to its caller.
+pub struct CommittedViewWatchUpdates {
     reader: Option<Harness>,
     cursor: CommittedViewCursor,
     interval: Duration,
     end: Option<ViewWatchEnd>,
 }
 impl CommittedViewWatch {
+    /// Move the initial frame to the caller so the watch need not retain it.
+    pub fn into_parts(self) -> (CommittedViewFrame, CommittedViewWatchUpdates) {
+        (self.initial, self.updates)
+    }
+
+    pub fn cursor(&self) -> &CommittedViewCursor {
+        self.updates.cursor()
+    }
+
+    pub fn end_reason(&self) -> Option<&ViewWatchEnd> {
+        self.updates.end_reason()
+    }
+
+    pub fn close(&mut self) {
+        self.updates.close();
+    }
+
+    pub fn abort(&mut self) {
+        self.updates.abort();
+    }
+
+    pub async fn next(&mut self) -> Result<Option<CommittedViewFrame>, Error> {
+        self.updates.next().await
+    }
+
+    pub async fn next_with_cancel(
+        &mut self,
+        cancel: &CancellationToken,
+    ) -> Result<Option<CommittedViewFrame>, Error> {
+        self.updates.next_with_cancel(cancel).await
+    }
+}
+
+impl CommittedViewWatchUpdates {
     pub fn cursor(&self) -> &CommittedViewCursor {
         &self.cursor
     }
@@ -10845,10 +10924,12 @@ impl Harness {
         let initial = self.committed_view_frame(id, cursor.position)?;
         Ok(CommittedViewWatch {
             initial,
-            reader: Some(self.watch_worker()),
-            cursor,
-            interval,
-            end: None,
+            updates: CommittedViewWatchUpdates {
+                reader: Some(self.watch_worker()),
+                cursor,
+                interval,
+                end: None,
+            },
         })
     }
 
@@ -10866,12 +10947,14 @@ impl Harness {
         let last = view_fingerprint(&initial)?;
         Ok(ViewWatch {
             initial,
-            end: None,
-            reader: Some(self.watch_worker()),
-            id,
-            limit,
-            interval,
-            last,
+            updates: ViewWatchUpdates {
+                end: None,
+                reader: Some(self.watch_worker()),
+                id,
+                limit,
+                interval,
+                last,
+            },
         })
     }
 

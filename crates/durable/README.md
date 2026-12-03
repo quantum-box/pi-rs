@@ -331,7 +331,9 @@ paths still hydrate all messages. Store reads are synchronous and may block.
 
 `Harness::watch_view` and `Scheduler::watch_view` attach a pull watch with an
 initial `ConversationView`; `next().await` polls for the next changed bounded
-snapshot, including committed generation and tool progress. The interval must be nonzero.
+snapshot, including committed generation and tool progress. Call `into_parts`
+to move the initial view out and keep a watch that no longer owns it. Existing
+watches retain their publicly accessible `initial` field. The interval must be nonzero.
 Cancel a wait by dropping its future without ending the watch. `next_with_cancel`
 ends it when its cancellation token fires; `abort` and `close` also end it and
 release store ownership. `end_reason` records the first stopped, aborted, or
@@ -460,7 +462,8 @@ separate pull stream of runtime conversation observations. Attachment captures
 the latest observation and returns it as `initial`; pass a saved
 `CommittedViewCursor` to resume from that exact observation after reopen. Each
 `next` returns the next observation without coalescing, with a single Chord root
-replacement `["r", value]`. Stop, abort, cancellation and source failure have the
+replacement `["r", value]`. Its `into_parts` method similarly separates the
+initial frame from the remaining watch. Stop, abort, cancellation and source failure have the
 same first-wins end reasons as the latest-state watch. Each observation must have
 a matching runtime fork snapshot in the same tracked store commit; untracked
 legacy history, foreign observer appends and inconsistent snapshots fail closed.
