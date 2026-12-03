@@ -1145,7 +1145,7 @@ async fn granted_model_file_composes_saved_auth_with_exact_api_and_base_routes()
         .unwrap();
     models.push(models[0].clone());
     std::fs::write(&models_path, duplicate.to_string()).unwrap();
-    assert!(grants.load(&factory).is_err());
+    assert_eq!(grants.load(&factory).unwrap().identities().len(), 2);
     assert_eq!(catalog.identities().len(), 2);
     std::fs::remove_file(models_path).unwrap();
     assert_eq!(grants.load(&factory).unwrap().identities().len(), 0);
@@ -1727,9 +1727,13 @@ async fn file_thinking_snapshot_binds_models_and_keys_once() {
     std::fs::write(&file, json!({"providers":{"relay":{
         "api":"openai-completions", "baseUrl":base, "apiKey":"${KEY}",
         "models":[
-            {"id":"alpha","reasoning":true,"thinkingLevelMap":{"high":"old-a","low":null,"off":"off"}},
+            {"id":"alpha","reasoning":true,"name":"Original alpha","maxTokens":2048,
+             "thinkingLevelMap":{"low":"old-low","xhigh":"old-xhigh"},
+             "compat":{"supportsReasoningEffort":false}},
             {"id":"beta","reasoning":true,"thinkingLevelMap":{"high":"b-high","off":null}},
             {"id":"legacy","reasoning":true},
+            {"id":"alpha","api":"openai-completions","baseUrl":base,"name":"Replacement alpha",
+             "reasoning":true,"thinkingLevelMap":{"high":"new-a","low":null,"off":"off"}},
             {"id":"outside","reasoning":true,"baseUrl":"https://outside.example.test","thinkingLevelMap":false}
         ],
         "modelOverrides":{"alpha":{"thinkingLevelMap":{"high":"a-high"}}}
@@ -1770,11 +1774,35 @@ async fn file_thinking_snapshot_binds_models_and_keys_once() {
         HostCredential::new(HostCredentialKind::ApiKey, "host-key").unwrap(),
     )
     .unwrap();
+    let host_factory = ModelClientFactory::new(auth.build());
+    let catalog = grants.load(&host_factory).unwrap();
     let from_host = grants
-        .snapshot_with_api_keys(&ModelClientFactory::new(auth.build()), keys, |_, _| {
+        .snapshot_with_api_keys(&host_factory, keys, |_, _| {
             panic!("the exact host key takes precedence over the granted file key")
         })
         .unwrap();
+    let snapshot = grants.snapshot(&host_factory).unwrap();
+    for catalog in [
+        &catalog,
+        snapshot.catalog(),
+        from_file.catalog(),
+        from_host.catalog(),
+    ] {
+        assert_eq!(
+            catalog.identities().collect::<Vec<_>>(),
+            [("relay", "alpha"), ("relay", "beta"), ("relay", "legacy")]
+        );
+        let alpha = catalog.info("relay", "alpha").unwrap();
+        assert_eq!(alpha.display_name.as_deref(), Some("Replacement alpha"));
+        assert_eq!(alpha.max_output_tokens, Some(16_384));
+        let levels = catalog.thinking_levels("relay", "alpha").unwrap();
+        assert!(levels.iter().any(|level| level == "high"));
+        assert!(
+            !levels
+                .iter()
+                .any(|level| level == "low" || level == "xhigh")
+        );
+    }
     std::fs::remove_file(file).unwrap();
 
     for (model, level, rejection) in [
@@ -1813,7 +1841,7 @@ async fn file_thinking_snapshot_binds_models_and_keys_once() {
     for (snapshot, model, level, expected, key) in [
         (&from_file, "alpha", "high", "a-high", "file-key"),
         (&from_file, "beta", "high", "b-high", "file-key"),
-        (&from_host, "alpha", "off", "off", "host-key"),
+        (&snapshot, "alpha", "off", "off", "host-key"),
         (&from_host, "beta", "medium", "medium", "host-key"),
     ] {
         let client = snapshot.bind_thinking("relay", model, level).unwrap();
@@ -1829,6 +1857,93 @@ async fn file_thinking_snapshot_binds_models_and_keys_once() {
     let ordinary = from_file.catalog().get("relay", "alpha").unwrap();
     let (_, body) = capture_thinking_request(&listener, ordinary, "alpha").await;
     assert!(body.get("reasoning_effort").is_none());
+}
+
+#[test]
+fn model_file_rejects_duplicate_ids_across_routes_in_either_order() {
+    use pi_rs_workbench::model_file::{ModelFileReadGrants, ModelFileRoute};
+    use serde_json::json;
+
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("models.json");
+    let base = "https://relay.example.test/v1";
+    let endpoint = "https://relay.example.test/v1/chat/completions";
+    let other_base = "https://other.example.test/v1";
+    let route = ModelFileRoute {
+        provider: "relay".into(),
+        api: NativeModelApi::OpenAiChat,
+        base_url: base.into(),
+        endpoint: endpoint.into(),
+    };
+    let mut grants = ModelFileReadGrants {
+        file,
+        routes: vec![
+            route.clone(),
+            ModelFileRoute {
+                base_url: other_base.into(),
+                ..route
+            },
+        ],
+    };
+    let mut auth = HostAuthBuilder::new();
+    auth.register(
+        "relay",
+        endpoint,
+        HostCredential::new(HostCredentialKind::ApiKey, "host-key").unwrap(),
+    )
+    .unwrap();
+    let factory = ModelClientFactory::new(auth.build());
+    let write = |path: &std::path::Path, models| {
+        std::fs::write(
+            path,
+            json!({"providers":{"relay":{
+                "api":"openai-completions", "baseUrl":base, "models":models
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+    };
+    let first = json!({"id":"same"});
+    let other = json!({"id":"independent"});
+    write(&grants.file, vec![first.clone(), other.clone()]);
+    let previous = grants.snapshot(&factory).unwrap();
+
+    for conflicting in [
+        json!({"id":"same","baseUrl":other_base}),
+        json!({"id":"same","baseUrl":"https://ungranted.example.test/v1"}),
+        json!({"id":"same","api":"openai-responses"}),
+    ] {
+        for models in [
+            vec![first.clone(), other.clone(), conflicting.clone()],
+            vec![conflicting.clone(), other.clone(), first.clone()],
+        ] {
+            write(&grants.file, models);
+            for error in [
+                grants.load(&factory).err().unwrap(),
+                grants.snapshot(&factory).err().unwrap(),
+            ] {
+                assert!(
+                    error
+                        .to_string()
+                        .contains("duplicate model identity across routes")
+                );
+            }
+        }
+    }
+
+    // The same conflict fails after revoking the second route, while the
+    // already-published snapshot still has the original identities.
+    grants.routes.pop();
+    write(
+        &grants.file,
+        vec![first, json!({"id":"same","baseUrl":other_base})],
+    );
+    assert!(grants.load(&factory).is_err());
+    assert!(grants.snapshot(&factory).is_err());
+    assert_eq!(
+        previous.catalog().identities().collect::<Vec<_>>(),
+        [("relay", "independent"), ("relay", "same")]
+    );
 }
 
 #[tokio::test]

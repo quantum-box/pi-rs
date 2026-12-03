@@ -2,6 +2,7 @@
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::path::{Component, PathBuf};
 
+use indexmap::IndexMap;
 use pi_rs::{
     CatalogModelCost, CatalogModelInfo, Error, HostAuthBuilder, HostCredential, HostCredentialKind,
     ModelCatalog, ModelCatalogBuilder, Result,
@@ -43,6 +44,8 @@ impl ModelFileReadGrants {
     /// and base URL when that combination is also granted. The file does not
     /// supply credentials, request headers or provider compatibility options
     /// to clients. There is no built-in lookup or network discovery.
+    /// For a repeated model ID on the same granted route, the last declaration
+    /// wins. A repeated ID that mixes granted and other routes fails the load.
     /// An explicit thinking-level map supplies catalog choices only.
     pub fn load(&self, factory: &ModelClientFactory) -> Result<ModelCatalog> {
         self.load_with_api_keys(factory, &[], |_, _| None)
@@ -155,7 +158,6 @@ impl ModelFileReadGrants {
             serde_json::from_slice(&crate::models_json::normalize(text.as_bytes()))
                 .map_err(|_| Error::Config("invalid models file JSON".into()))?;
         for (provider, routes) in authorized {
-            let mut clients = BTreeMap::new();
             let Some(value) = config.providers.get(provider) else {
                 continue;
             };
@@ -171,6 +173,8 @@ impl ModelFileReadGrants {
                 .get("modelOverrides")
                 .map(|value| value.as_object().ok_or_else(|| invalid_provider(provider)))
                 .transpose()?;
+            let mut selected = IndexMap::<_, SelectedModel>::new();
+            let mut ungranted_ids = BTreeSet::new();
             for model_value in models {
                 let route = RouteDeclaration::deserialize(model_value)
                     .map_err(|_| invalid_provider(provider))?;
@@ -179,15 +183,28 @@ impl ModelFileReadGrants {
                 }
                 let api = route.api.or(declaration.api);
                 let base = route.base_url.or(declaration.base_url);
-                let Some(key) = api.zip(base) else {
-                    continue;
-                };
-                let Some(grant) = routes.get(&key) else {
+                let Some((key, grant)) = api
+                    .zip(base)
+                    .and_then(|key| routes.get(&key).map(|grant| (key, *grant)))
+                else {
+                    if let Some(id) = model_value.get("id").and_then(Value::as_str) {
+                        if selected.contains_key(id) {
+                            return Err(conflicting_model_routes(provider));
+                        }
+                        ungranted_ids.insert(id);
+                    }
                     continue;
                 };
                 let model = ModelMetadata::deserialize(model_value)
                     .map_err(|_| invalid_provider(provider))?;
                 let id = model.id;
+                if ungranted_ids.contains(id)
+                    || selected
+                        .get(id)
+                        .is_some_and(|previous| previous.grant != grant)
+                {
+                    return Err(conflicting_model_routes(provider));
+                }
                 let mut metadata = model.metadata;
                 let model_override = overrides.and_then(|overrides| overrides.get(id));
                 if let Some(value) = model_override {
@@ -195,10 +212,35 @@ impl ModelFileReadGrants {
                         .map_err(|_| invalid_provider(provider))?;
                     metadata.apply_overrides(overrides);
                 }
-                let levels = metadata.thinking_levels();
                 if metadata.context_window == Some(0) || metadata.max_tokens == Some(0) {
                     return Err(invalid_provider(provider));
                 }
+                // Replacing an entry keeps its first position and discards the
+                // previous declaration's metadata and binding settings.
+                selected.insert(
+                    id,
+                    SelectedModel {
+                        key,
+                        grant,
+                        model_value,
+                        metadata,
+                        model_override,
+                    },
+                );
+            }
+            let mut clients = BTreeMap::new();
+            for (
+                id,
+                SelectedModel {
+                    key,
+                    grant,
+                    model_value,
+                    metadata,
+                    model_override,
+                },
+            ) in selected
+            {
+                let levels = metadata.thinking_levels();
                 let client = match clients.entry(key) {
                     Entry::Occupied(entry) => entry.into_mut(),
                     Entry::Vacant(entry) => entry.insert(client_for_route(
@@ -231,6 +273,20 @@ impl ModelFileReadGrants {
         }
         Ok(catalog.build())
     }
+}
+
+struct SelectedModel<'a> {
+    key: (&'a str, &'a str),
+    grant: &'a ModelFileRoute,
+    model_value: &'a Value,
+    metadata: DisplayMetadata,
+    model_override: Option<&'a Value>,
+}
+
+fn conflicting_model_routes(provider: &str) -> Error {
+    Error::Config(format!(
+        "duplicate model identity across routes for provider {provider}"
+    ))
 }
 
 fn client_for_route(
