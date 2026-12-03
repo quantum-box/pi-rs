@@ -3657,6 +3657,11 @@ def autocomplete(request):
         if call['state']:
             result['items'].append({'value':'/help','label':'Second choice'})
         return result
+    if method == 'applyCompletion' and call['draft']['text'] == '/hotk':
+        from pathlib import Path
+        assert call['item']['value'] == 'hotkeys'
+        Path('native-command-item.txt').write_text(call['item']['value'])
+        return None
     if method == 'applyCompletion' and call['prefix'] == '/hotk':
         from pathlib import Path
         draft = call['draft']
@@ -3728,6 +3733,10 @@ def autocomplete(request):
             assert!(!text.contains("//hotkeysX"));
             text.contains("/hotkeysX")
         });
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("native-command-item.txt")).unwrap(),
+            "hotkeys",
+        );
     }
 }
 

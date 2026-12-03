@@ -466,13 +466,17 @@ impl View {
             draft,
             prefix,
             application,
-            ..
+            command,
         }) = self.dynamic_autocomplete.menu.take()
         else {
             return false;
         };
         if !self.autocomplete_current(&draft) {
             return true;
+        }
+        let mut provider_item = item.clone();
+        if command && matches!(application, DefaultApplication::Native(_)) {
+            pi_command_items(std::slice::from_mut(&mut provider_item));
         }
         let fallback = match application {
             DefaultApplication::Native(range) => {
@@ -486,7 +490,7 @@ impl View {
                 AutocompleteCall::ApplyCompletion {
                     draft,
                     prefix,
-                    item: item.clone(),
+                    item: provider_item,
                 },
                 fallback.clone(),
                 false,
