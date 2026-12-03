@@ -451,7 +451,7 @@ async fn rpc_prestart_abort_during_agent_start_hook_reports_no_agent_lifecycle()
     let executable = shell_words::quote(executable.to_str().unwrap());
     std::fs::write(
         &extension,
-        format!("#!/bin/sh\nPI_RS_TEST_AGENT_START_GATE={} exec {executable} --exact terminal::agent_start_fixture_process --nocapture 3>&1 >/dev/null 2>>hook.stderr\n",
+        format!("#!/bin/sh\nPI_RS_TEST_AGENT_START_GATE={} exec {executable} --exact agent_start_fixture_process --nocapture 3>&1 >/dev/null 2>>hook.stderr\n",
             gate.local_addr().unwrap()),
     ).unwrap();
     std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -593,7 +593,7 @@ async fn rpc_prestart_abort_during_agent_start_hook_reports_no_agent_lifecycle()
     );
 }
 
-fn agent_start_fixture_process() {
+pub(super) fn agent_start_fixture_process() {
     use serde_json::{Value, json};
 
     let Ok(gate) = std::env::var("PI_RS_TEST_AGENT_START_GATE") else {
@@ -9148,10 +9148,10 @@ fn mcp_manager_handles_loopback_oauth_sign_in_and_sign_out() {
     );
 }
 
-pub(super) fn trials() -> Vec<libtest_mimic::Trial> {
+pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
     macro_rules! terminal_trials {
         ($($(#[$attr:meta])* $test:ident,)*) => {
-            vec![$($(#[$attr])* super::trial(concat!("terminal::", stringify!($test)), $test)),*]
+            vec![$($(#[$attr])* (stringify!($test), $test)),*]
         };
     }
 
