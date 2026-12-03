@@ -998,6 +998,27 @@ results stay on the existing record stream. The JavaScript browser wrapper
 continues to return completed prompt and resume results.
 [Pinned Pi event dispatch](https://github.com/earendil-works/pi/blob/bf3f6a2228710cf457604f74b0aceb7bcc8a6b9e/packages/coding-agent/src/core/agent-session.ts#L1209-L1213)
 
+
+### SDK compaction events
+
+The native SDK exposes live manual, threshold, and overflow compaction on
+`AgentSession::subscribe_compaction()`. Manual start precedes compaction
+preparation. Automatic start follows the native eligibility checks. A successful
+end follows the committed compaction and its lifecycle callbacks. Failed and
+cancelled model summaries publish their end before failure callbacks, with an
+error message for failures.
+Successful overflow recovery reports whether the turn proceeds to a new
+attempt. If that turn still overflows, the exhausted recovery reports a failed
+end without starting another compaction. These events follow
+[Pi's public session events](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/coding-agent/src/core/agent-session.ts#L210-L251).
+
+Summary retries use the session retry settings and host request and output
+budgets. Scheduled, attempt start, and finished notifications are part of the
+compaction stream. The Rust result carries the native journal entry and its
+retention boundary. Native recovered summaries are observable when they are
+committed after resume. The regular session stream continues to publish its
+existing journal records and run events.
+
 ### SDK assistant content streaming
 
 Native Rust hosts can opt in to ordered, indexed text and reasoning starts,
