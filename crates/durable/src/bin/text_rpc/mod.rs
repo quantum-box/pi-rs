@@ -858,6 +858,11 @@ impl ToolEvents {
                 break;
             }
         }
+        if self.previous_projection != target && self.answered_submission != Some(turn.submission) {
+            return Err(io::Error::other(
+                "current conversation has no matching committed observation",
+            ));
+        }
         Ok(())
     }
 
@@ -1010,7 +1015,7 @@ fn messages_at(state: &Conversation, generation: Option<Uuid>) -> Vec<Value> {
     for (id, metadata) in &mut legacy_metadata {
         let visible = visible_text_results.get(id).copied().unwrap_or(0);
         while metadata.len() > visible {
-            metadata.pop_front();
+            let _ = metadata.pop_front();
         }
         while metadata.len() < visible {
             metadata.push_front(None);
