@@ -2772,6 +2772,13 @@ session ID validation remain in force, and arguments after `--` remain prompt
 text. Parser regressions cover these cases; a CLI fixture verifies that only
 the last named session is created.
 
+Session storage uses the first nonempty value from `--session-dir`,
+`PI_CODING_AGENT_SESSION_DIR`, and the `sessionDir` setting. The selected
+path expands `~` and `~/…` to the home directory and converts local
+`file://` URLs to filesystem paths. Relative paths resolve from the
+invocation directory. Creation and `--continue` use the same directory,
+as in [Pi's session startup](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/coding-agent/src/main.ts#L741-L751).
+
 Root CLI invocations report Pi-style argument diagnostics whether or not
 help or version was requested. A missing value for a Pi long option with no
 dedicated parse error is reported along with any unrecognized long options,

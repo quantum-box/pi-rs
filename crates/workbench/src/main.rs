@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use clap::builder::{OsStringValueParser, TypedValueParser};
 use clap::{FromArgMatches, Parser, Subcommand, ValueEnum};
 use pi_rs::{
     CancellationToken, Compaction, Error, Event, InputKind, Notification, OperationState, Outcome,
@@ -208,7 +209,7 @@ struct Cli {
     #[arg(short = 'n', long, global = true, value_parser = sessions::validate_name)]
     name: Option<String>,
     /// Override the directory in which sessions are stored.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, value_parser = OsStringValueParser::new().map(PathBuf::from))]
     session_dir: Option<PathBuf>,
     /// Continue the latest session for this working directory.
     #[arg(short = 'c', long = "continue", conflicts_with = "session")]
@@ -2541,11 +2542,26 @@ async fn run_cli(
                 .string("defaultThinkingLevel")
                 .map(str::to_owned);
         }
-        if args.session_dir.is_none() {
-            args.session_dir = std::env::var_os("PI_CODING_AGENT_SESSION_DIR")
-                .map(PathBuf::from)
-                .or_else(|| args.settings.string("sessionDir").map(PathBuf::from));
-        }
+        args.session_dir = args
+            .session_dir
+            .take()
+            .filter(|path| !path.as_os_str().is_empty())
+            .or_else(|| {
+                std::env::var_os("PI_CODING_AGENT_SESSION_DIR")
+                    .filter(|value| !value.is_empty())
+                    .map(PathBuf::from)
+            })
+            .or_else(|| {
+                args.settings
+                    .string("sessionDir")
+                    .filter(|value| !value.is_empty())
+                    .map(PathBuf::from)
+            })
+            .map(|path| match path.to_str() {
+                Some(value) => pi_rs_workbench::normalize_path(value),
+                None => Ok(path),
+            })
+            .transpose()?;
         if matches.value_source("session") != Some(clap::parser::ValueSource::CommandLine) {
             args.session = interactive::session_path(&args.workspace, args.session_dir.as_deref());
         }
