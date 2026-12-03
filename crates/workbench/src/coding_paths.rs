@@ -19,13 +19,25 @@ pub fn normalize_session_directory(value: &str) -> Result<PathBuf> {
         return normalize_plain(value);
     }
 
-    // Like Node's os.homedir(), fall back to the OS account when there
-    // is no environment override.
+    // On Unix, Node's os.homedir() honors HOME even when it is empty.
+    #[cfg(unix)]
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .or_else(std::env::home_dir);
+    #[cfg(not(unix))]
     let home = std::env::home_dir();
-    let path = plain_input(value, home.as_deref())?;
     if value == "~" {
-        return Ok(path);
+        return plain_input(value, home.as_deref());
     }
+    let path = if home
+        .as_deref()
+        .is_some_and(|home| home.as_os_str().is_empty())
+    {
+        // Joining an empty home leaves the suffix as supplied, including its root.
+        PathBuf::from(&value[2..])
+    } else {
+        plain_input(value, home.as_deref())?
+    };
 
     // Pi uses path.join for the tilde suffix. Resolve its dot components
     // lexically, before the filesystem has a chance to follow symlinks.

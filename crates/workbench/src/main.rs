@@ -2561,7 +2561,8 @@ async fn run_cli(
                 Some(value) => pi_rs_workbench::normalize_session_directory(value),
                 None => Ok(path),
             })
-            .transpose()?;
+            .transpose()?
+            .filter(|path| !path.as_os_str().is_empty());
         if matches.value_source("session") != Some(clap::parser::ValueSource::CommandLine) {
             args.session = interactive::session_path(&args.workspace, args.session_dir.as_deref());
         }

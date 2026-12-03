@@ -2775,8 +2775,10 @@ the last named session is created.
 Session storage uses the first nonempty value from `--session-dir`,
 `PI_CODING_AGENT_SESSION_DIR`, and the `sessionDir` setting. The selected
 path expands `~` and `~/…` to the home directory, using the OS account
-home when the environment does not override it. Dot components in an
-expanded `~/…` path are normalized before following filesystem links.
+home when the environment does not override it. On Unix, an explicitly
+empty `HOME` makes `~/sessions` relative to the invocation directory and
+a bare `~` selects default session storage. Dot components in an expanded
+`~/…` path are normalized before following filesystem links.
 Local `file://` URLs convert to filesystem paths. Other relative paths
 resolve from the invocation directory. Creation and `--continue` use
 the same directory, as in

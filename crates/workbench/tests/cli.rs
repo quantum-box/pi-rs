@@ -6430,6 +6430,46 @@ fn session_directory_uses_account_home_without_home_environment() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn session_directory_with_empty_home_resolves_relative_suffix_and_bare_tilde() {
+    use sha2::{Digest, Sha256};
+
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("project");
+    let agent = root.path().join("agent");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::create_dir(&agent).unwrap();
+    std::fs::write(
+        agent.join("settings.json"),
+        json!({"sessionDir": "~/nested/../sessions"}).to_string(),
+    )
+    .unwrap();
+    let command = || {
+        let mut command = session_directory_probe(&workspace, &agent);
+        command.env("HOME", "");
+        command
+    };
+    assert_session_directory_save_and_continue(command, &workspace, &workspace.join("sessions"));
+
+    let hash = Sha256::digest(
+        workspace
+            .canonicalize()
+            .unwrap()
+            .as_os_str()
+            .as_encoded_bytes(),
+    );
+    assert_session_directory_save_and_continue(
+        || {
+            let mut command = command();
+            command.args(["--session-dir", "~"]);
+            command
+        },
+        &workspace,
+        &agent.join("sessions").join(format!("{hash:x}")),
+    );
+}
+
 #[test]
 fn rpc_correlates_commands_and_rejects_unknown_commands() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_pi"))
