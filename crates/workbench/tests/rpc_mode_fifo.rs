@@ -1939,10 +1939,14 @@ fn gated_rpc_selection(root: &std::path::Path) -> (Rpc, std::net::TcpListener) {
 import json, socket, sys
 from pathlib import Path
 request = json.load(sys.stdin)
-result = None
+response = {'Ok':None}
+following = Path(sys.argv[0]).stem == 'following-selection'
 if request['type'] == 'describe':
-    result = {'id':'gated-selection','dependencies':[],'commands':[],'tools':[],
-              'lifecycle_hook':True,'model_selection_hook':True,'session_lifecycle_hook':True}
+    response['Ok'] = {
+        'id':'following-selection' if following else 'gated-selection',
+        'dependencies':['gated-selection'] if following else [], 'commands':[], 'tools':[],
+        'lifecycle_hook':True, 'model_selection_hook':True, 'session_lifecycle_hook':not following,
+    }
 elif request['type'] == 'lifecycle':
     event = request['event']
     name = event.get('level', event['type'])
@@ -1952,24 +1956,30 @@ elif request['type'] == 'lifecycle':
             gate.sendall(name.encode() + b'\n')
             assert gate.recv(1) == b'R'
     with open('selection-finished', 'a') as log:
-        log.write(name + '\n')
-print(json.dumps({'version':1,'response':{'Ok':result}}))
+        log.write(('following_' if following else '') + name + '\n')
+    if name == 'model_select' and not following and Path('model-error-sentinel').exists():
+        response = {'Err':'lifecycle hook timed out'}
+print(json.dumps({'version':1,'response':response}))
 "#,
     )
     .unwrap();
     std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let rpc = Rpc::start_with_args(
-        root,
-        &[
-            "--offline",
-            "--model",
-            "alpha",
-            "--thinking",
-            "off",
-            "--extension",
-            extension.to_str().unwrap(),
-        ],
-    );
+    let mut args = vec![
+        "--offline",
+        "--model",
+        "alpha",
+        "--thinking",
+        "off",
+        "--extension",
+        extension.to_str().unwrap(),
+    ];
+    let following = root.join("following-selection.py");
+    if root.join("model-error-sentinel").exists() {
+        std::fs::copy(&extension, &following).unwrap();
+        std::fs::set_permissions(&following, std::fs::Permissions::from_mode(0o755)).unwrap();
+        args.extend(["--extension", following.to_str().unwrap()]);
+    }
+    let rpc = Rpc::start_with_args(root, &args);
     (rpc, listener)
 }
 
@@ -2108,6 +2118,38 @@ fn rpc_drains_accepted_thinking_hooks_before_shutdown_and_replacement() {
 
 #[cfg(unix)]
 #[test]
+fn rpc_model_selection_logs_timeout_text_as_an_ordinary_hook_error() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("model-error-sentinel"), "").unwrap();
+    let (mut rpc, _listener) = gated_rpc_selection(dir.path());
+    rpc.send(json!({"type":"set_model","provider":"ollama","modelId":"beta","id":"model"}));
+
+    let mut logged = false;
+    let mut selected = false;
+    while !logged || !selected {
+        let event = rpc.next();
+        if event["type"] == "extension_error" {
+            assert_eq!(event["event"], "model_select");
+            assert_eq!(event["message"], "lifecycle hook timed out");
+            logged = true;
+        }
+        if event["type"] == "response" && event["id"] == "model" {
+            assert_eq!(event["success"], true, "{event}");
+            assert_eq!(event["data"]["id"], "beta");
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("selection-finished")).unwrap(),
+                "session_start\nmodel_select\nfollowing_model_select\n",
+            );
+            selected = true;
+        }
+    }
+    rpc.send(json!({"type":"shutdown","id":"stop"}));
+    expect_selection_response(&rpc, "stop");
+    assert!(rpc.child.wait().unwrap().success());
+}
+
+#[cfg(unix)]
+#[test]
 fn rpc_model_selection_reports_callback_timeout_after_dispatch() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("gate-model"), "").unwrap();
@@ -2123,6 +2165,10 @@ fn rpc_model_selection_reports_callback_timeout_after_dispatch() {
             .unwrap()
             .contains("model selection notification timed out"),
         "{response}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("selection-finished")).unwrap(),
+        "session_start\n",
     );
     rpc.send(json!({"type":"shutdown","id":"stop"}));
     expect_selection_response(&rpc, "stop");

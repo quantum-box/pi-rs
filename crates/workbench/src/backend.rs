@@ -3161,18 +3161,8 @@ impl RpcSelectionHooks {
             })) = receiver.recv().await
             {
                 let model = matches!(event, LifecycleEvent::ModelSelect { .. });
-                // The lifecycle runner has its own (possibly shorter)
-                // budget and reports its expiry through the observer.
-                let mut hook_timed_out = false;
-                let mut observer = |event: pi_rs::Notification<'_>| {
-                    if let pi_rs::Notification::ExtensionLifecycleError { message, .. } = &event
-                        && *message == "lifecycle hook timed out"
-                    {
-                        hook_timed_out = true;
-                    }
-                    observe(event, trace);
-                };
-                let notify = pi_rs::notify_extension_lifecycle(
+                let mut observer = |event: pi_rs::Notification<'_>| observe(event, trace);
+                let notify = pi_rs::notify_extension_lifecycle_with_outcome(
                     &registry,
                     event,
                     &states,
@@ -3180,11 +3170,10 @@ impl RpcSelectionHooks {
                     &mut observer,
                 );
                 let result = if model {
-                    if tokio::time::timeout(RPC_SELECTION_TIMEOUT, notify)
-                        .await
-                        .is_err()
-                        || hook_timed_out
-                    {
+                    if !matches!(
+                        tokio::time::timeout(RPC_SELECTION_TIMEOUT, notify).await,
+                        Ok(pi_rs::LifecycleNotificationOutcome::Completed)
+                    ) {
                         Err(Error::Config(
                             "model selection notification timed out".into(),
                         ))

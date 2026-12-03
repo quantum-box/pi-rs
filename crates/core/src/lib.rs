@@ -53,11 +53,12 @@ pub use host_auth::*;
 pub use journal::*;
 pub use lifecycle::{
     BeforeSessionTransition, CompactionReason, ExtensionTreeSummary, ForkPosition, LifecycleEvent,
-    LifecycleMessage, ModelSelectSource, SessionShutdownReason, SessionStartReason,
-    SessionSwitchReason, TreeDecision, TreePreparation, TreeSummary,
+    LifecycleMessage, LifecycleNotificationOutcome, ModelSelectSource, SessionShutdownReason,
+    SessionStartReason, SessionSwitchReason, TreeDecision, TreePreparation, TreeSummary,
     notify as notify_extension_lifecycle, notify_filtered as notify_extension_lifecycle_filtered,
     notify_filtered_with_ui as notify_extension_lifecycle_filtered_with_ui,
     notify_in_session as notify_extension_lifecycle_in_session, notify_session_start_with_entries,
+    notify_with_outcome as notify_extension_lifecycle_with_outcome,
 };
 pub use live_model::{LiveModelControl, LiveModelSelection, observed_request_thinking};
 pub use mcp_registration::{McpRegistryHost, McpServerDeclaration, RegisteredMcpServer};
