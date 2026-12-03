@@ -375,6 +375,9 @@ impl SessionEvents {
     }
 
     async fn with_run_events<T>(&self, future: impl Future<Output = T>) -> T {
+        // Keep the nested run future off the browser's limited WASM stack.
+        #[cfg(target_arch = "wasm32")]
+        let future = Box::pin(future);
         self.with_compaction_events(MODEL_TOOL_CALLS.scope(self.model_tool_calls.clone(), future))
             .await
     }
