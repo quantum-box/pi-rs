@@ -1560,6 +1560,7 @@ impl Bedrock {
         request: ModelRequest,
         prepared_tools: Option<Vec<types::Tool>>,
     ) -> Result<pi_rs_core::DetailedModelStream> {
+        let tool_call_boundaries = pi_rs_core::model_tool_call_boundaries_requested();
         if let Some(reason) = &self.unsupported {
             return Err(Error::Config(reason.clone()));
         }
@@ -2019,7 +2020,7 @@ impl Bedrock {
                     },
                     ConverseStreamOutput::ContentBlockStop(event) => {
                         let index = event.content_block_index;
-                        if open_tools.remove(&index) {
+                        if open_tools.remove(&index) && tool_call_boundaries {
                             let call = calls.get(&index).expect("open tool block has a call");
                             yield pi_rs_core::DetailedModelEvent::tool_call_end(index as u64, call.clone());
                         }

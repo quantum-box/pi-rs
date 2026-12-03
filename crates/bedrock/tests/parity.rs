@@ -225,6 +225,11 @@ async fn bearer_images_and_reasoning_replay_round_trip() {
 
 #[tokio::test]
 async fn claude_error_tool_image_follows_result() {
+    assert_claude_error_tool_image(false).await;
+    assert_claude_error_tool_image(true).await;
+}
+
+async fn assert_claude_error_tool_image(opt_in: bool) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (release, stopped) = tokio::sync::oneshot::channel();
@@ -333,32 +338,47 @@ async fn claude_error_tool_image_follows_result() {
         ],
     };
     let id = uuid::Uuid::new_v4();
-    let mut stream = model
-        .stream_detailed_in_session_with_identity(id, id, "fixture", request)
-        .await
-        .unwrap();
-    let closed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while let Some(event) = stream.next().await {
-            if let Some((index, call)) = event.unwrap().tool_call_end_ref() {
-                assert_eq!(index, 9);
-                assert_eq!(call.id, "new-call");
-                assert_eq!(call.arguments, r#"{"key":1}"#);
-                return call.clone();
-            }
-        }
-        panic!("tool block never closed");
-    })
-    .await
+    let open = model.stream_detailed_in_session_with_identity(id, id, "fixture", request);
+    let mut stream = if opt_in {
+        pi_rs_core::with_model_tool_call_boundaries(open).await
+    } else {
+        open.await
+    }
     .unwrap();
+    let closed = if opt_in {
+        Some(
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while let Some(event) = stream.next().await {
+                    if let Some((index, call)) = event.unwrap().tool_call_end_ref() {
+                        assert_eq!(index, 9);
+                        return call.clone();
+                    }
+                }
+                panic!("tool block never closed");
+            })
+            .await
+            .unwrap(),
+        )
+    } else {
+        None
+    };
     release.send(()).unwrap();
     let mut completed = false;
     while let Some(event) = stream.next().await {
         let event = event.unwrap();
         assert!(event.tool_call_end_ref().is_none());
+        assert!(
+            !matches!(&event.event, pi_rs_core::EnrichedModelEvent::Legacy(ModelEvent::Text(text)) if text.is_empty())
+        );
         if let pi_rs_core::EnrichedModelEvent::Legacy(ModelEvent::Complete { calls, .. }) =
             event.event
         {
-            assert_eq!(calls.as_slice(), std::slice::from_ref(&closed));
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].id, "new-call");
+            assert_eq!(calls[0].arguments, r#"{"key":1}"#);
+            if let Some(closed) = &closed {
+                assert_eq!(&calls[0], closed);
+            }
             completed = true;
         }
     }

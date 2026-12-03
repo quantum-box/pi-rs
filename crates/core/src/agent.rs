@@ -4322,8 +4322,16 @@ impl Agent<'_> {
                                         request_id,
                                         delta.index,
                                         || crate::ModelToolCallUpdate::Delta {
-                                            id: delta.id.clone(),
-                                            name: delta.name.clone(),
+                                            id: if first {
+                                                String::new()
+                                            } else {
+                                                delta.id.clone()
+                                            },
+                                            name: if first {
+                                                String::new()
+                                            } else {
+                                                delta.name.clone()
+                                            },
                                             arguments: delta.arguments.clone(),
                                         },
                                     );

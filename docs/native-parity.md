@@ -1026,8 +1026,8 @@ independently of subsequent execution.
 [Pi Gemini function-call events](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/ai/src/api/google-generative-ai.ts#L214-L229)
 [Pi Bedrock block closure](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/ai/src/api/bedrock-converse-stream.ts#L785-L803)
 
-The OpenAI adapter treats empty item arguments as provisional and uses the
-terminal response when it supplies the arguments. Anthropic validates malformed
+The OpenAI adapter treats empty or malformed item arguments as provisional and
+uses the terminal response when it supplies the arguments. Anthropic validates malformed
 tool arguments before accepting a successful response, while a subsequent
 provider error retains its retry classification.
 [Pi Responses item closure](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/ai/src/api/openai-responses-shared.ts#L815-L828)

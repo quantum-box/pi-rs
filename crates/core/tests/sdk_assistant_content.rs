@@ -412,7 +412,7 @@ async fn model_tool_blocks_publish_early_ends_and_authoritative_completion_argum
     use pi_rs_core::ModelToolCallUpdate::{Delta, End, Start};
 
     let release = Arc::new(Notify::new());
-    let a = tool_call("a", r#"{"a":1}"#);
+    let a = tool_call("call_9", r#"{"a":1}"#);
     let b = tool_call("b2", r#"{"b":2}"#);
     let c = tool_call("c", "{}");
     let mut model = ScriptedModel::new(vec![
@@ -420,7 +420,7 @@ async fn model_tool_blocks_publish_early_ends_and_authoritative_completion_argum
             start(0),
             delta(0, "before"),
             end(0, "before"),
-            tool_fragment(9, "", ""),
+            tool_fragment(9, "call_", ""),
             tool_fragment(3, "b", "{"),
             tool_fragment(9, "", r#"{ "a": 1 }"#),
             event(EnrichedModelEvent::Legacy(ModelEvent::ToolCallDelta(
@@ -453,13 +453,13 @@ async fn model_tool_blocks_publish_early_ends_and_authoritative_completion_argum
         assert_eq!(
             first.update,
             Start {
-                id: "".into(),
-                name: "".into()
+                id: "call_".into(),
+                name: "fixture_tool".into()
             }
         );
         assert_eq!(
             serde_json::to_value(&*first).unwrap(),
-            serde_json::json!({"requestId": first.request_id, "index":9, "update":{"type":"start","id":"","name":""}})
+            serde_json::json!({"requestId": first.request_id, "index":9, "update":{"type":"start","id":"call_","name":"fixture_tool"}})
         );
         for (index, update) in [
             (
@@ -472,8 +472,8 @@ async fn model_tool_blocks_publish_early_ends_and_authoritative_completion_argum
             (
                 3,
                 Delta {
-                    id: "b".into(),
-                    name: "fixture_tool".into(),
+                    id: String::new(),
+                    name: String::new(),
                     arguments: "{".into(),
                 },
             ),
@@ -531,12 +531,16 @@ async fn model_tool_blocks_publish_early_ends_and_authoritative_completion_argum
     assert_eq!(tool_calls.try_recv().unwrap_err(), TryRecvError::Empty);
     assert_eq!(progress.try_recv().unwrap_err(), TryRecvError::Empty);
     assert_eq!(std::iter::from_fn(|| content.try_recv().ok()).count(), 5);
-    assert_eq!(
-        std::iter::from_fn(|| regular.try_recv().ok())
-            .filter(|event| matches!(event, SessionEvent::ToolCallDelta(_)))
-            .count(),
-        4
-    );
+    let legacy_fragments: Vec<_> = std::iter::from_fn(|| regular.try_recv().ok())
+        .filter_map(|event| match event {
+            SessionEvent::ToolCallDelta(delta) => Some(delta),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(legacy_fragments.len(), 4);
+    assert_eq!(legacy_fragments[1].id, "b");
+    assert_eq!(legacy_fragments[1].name, "fixture_tool");
+    assert_eq!(legacy_fragments[1].arguments, "{");
     session.close().await.unwrap();
     assert_eq!(tool_calls.try_recv().unwrap_err(), TryRecvError::Closed);
 }
@@ -603,31 +607,33 @@ async fn model_tool_blocks_reuse_indices_across_retries_and_leave_cancelled_bloc
 }
 
 #[tokio::test]
-async fn model_tool_completion_resolves_a_single_anonymous_index() {
+async fn model_tool_completion_resolves_a_single_provisional_index() {
     use pi_rs_core::ModelToolCallUpdate::{End, Start};
-    let call = tool_call("late-id", "{}");
-    let model = ScriptedModel::new(vec![
-        vec![
-            start(0),
-            end(0, ""),
-            tool_fragment(9, "", ""),
-            event(EnrichedModelEvent::Legacy(ModelEvent::Complete {
-                calls: vec![call.clone()],
-                usage: None,
-            })),
-        ],
-        vec![delta(0, "done"), end(0, "done"), complete()],
-    ]);
-    let mut session = SessionBuilder::new(Arc::new(model), "fixture")
-        .in_memory()
-        .unwrap();
-    let mut calls = session.subscribe_model_tool_calls();
-    assert_eq!(session.prompt("generate tool").await.unwrap(), "done");
-    let first = calls.try_recv().unwrap();
-    let end = calls.try_recv().unwrap();
-    assert_eq!(first.index, 9);
-    assert!(matches!(first.update, Start { .. }));
-    assert_eq!((end.request_id, end.index), (first.request_id, 9));
-    assert_eq!(end.update, End { call });
-    assert_eq!(calls.try_recv().unwrap_err(), TryRecvError::Empty);
+    for (prefix, explicit_end) in [("", false), ("call_", false), ("call_", true)] {
+        let call = tool_call("call_9", "{}");
+        let mut events = vec![tool_fragment(9, prefix, "")];
+        if explicit_end {
+            events.push(Ok(DetailedModelEvent::tool_call_end(9, call.clone())));
+        }
+        events.push(event(EnrichedModelEvent::Legacy(ModelEvent::Complete {
+            calls: vec![call.clone()],
+            usage: None,
+        })));
+        let model = ScriptedModel::new(vec![
+            events,
+            vec![delta(0, "done"), end(0, "done"), complete()],
+        ]);
+        let mut session = SessionBuilder::new(Arc::new(model), "fixture")
+            .in_memory()
+            .unwrap();
+        let mut calls = session.subscribe_model_tool_calls();
+        assert_eq!(session.prompt("generate tool").await.unwrap(), "done");
+        let first = calls.try_recv().unwrap();
+        let end = calls.try_recv().unwrap();
+        assert_eq!(first.index, 9);
+        assert!(matches!(first.update, Start { .. }));
+        assert_eq!((end.request_id, end.index), (first.request_id, 9));
+        assert_eq!(end.update, End { call });
+        assert_eq!(calls.try_recv().unwrap_err(), TryRecvError::Empty);
+    }
 }

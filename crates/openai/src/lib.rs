@@ -2561,9 +2561,14 @@ impl OpenAiResponses {
                         if item.get("call_id").is_some_and(|id| id != &call.id) || item.get("name").is_some_and(|name| name != &call.name) { Err(Error::Model("OpenAI tool call changed during stream".into()))?; }
                         if let Some(value) = item.get("arguments") {
                             let final_arguments = value.as_str().ok_or_else(|| Error::Model("invalid OpenAI tool arguments".into()))?;
-                            // Some compatible servers use an empty item as a placeholder
-                            // and supply the authoritative arguments in response.completed.
-                            if final_arguments.is_empty() { continue; }
+                            // Compatible servers can put an unfinished snapshot in item.done
+                            // and send complete arguments with response.completed.
+                            if final_arguments.is_empty()
+                                || (kind == "response.output_item.done"
+                                    && serde_json::from_str::<serde::de::IgnoredAny>(final_arguments).is_err())
+                            {
+                                continue;
+                            }
                             let suffix = final_arguments.strip_prefix(&call.arguments).ok_or_else(|| Error::Model("OpenAI tool call changed during stream".into()))?.to_owned();
                             if closed_calls.contains(&index) && !suffix.is_empty() { Err(Error::Model("OpenAI tool arguments changed after item closure".into()))?; }
                             call.arguments.push_str(&suffix);
@@ -4832,6 +4837,8 @@ mod tests {
         for (initial, item_arguments, opt_in) in [
             (r#"{"path":"#, None, true),
             ("", Some(""), true),
+            ("", Some(r#"{"path":"#), true),
+            ("", Some(r#"{"path":"#), false),
             (r#"{"path":"#, Some(""), true),
             (r#"{"path":"#, Some(r#"{"path":"hello"}"#), true),
             (r#"{"path":"#, Some(r#"{"path":"hello"}"#), false),
@@ -4909,7 +4916,7 @@ mod tests {
             assert_eq!(
                 closed.as_ref(),
                 item_arguments
-                    .filter(|arguments| opt_in && !arguments.is_empty())
+                    .filter(|arguments| opt_in && *arguments == emitted)
                     .map(|_| &completed[0])
             );
             server.join().unwrap();

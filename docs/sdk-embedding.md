@@ -444,17 +444,20 @@ Calls can be interleaved and end in a different order from their starts.
 - `Start { id, name }` reports the first fragment of the block. Its identity
   fields can be empty or partial.
 - `Delta { id, name, arguments }` carries provider fragments. Empty fields
-  indicate that the fragment supplied no update for that field.
+  indicate that the fragment supplied no update for that field. Identity from
+  the first fragment appears in `Start` only, and any initial arguments arrive
+  in the following `Delta`.
 - `End { call }` carries the model's final `ToolCall`, including its raw
   arguments string. Use this string in place of concatenated fragments.
   Tool execution can subsequently validate or normalize the arguments.
 
 Anthropic Messages, OpenAI Responses, Gemini, and Bedrock report finalized
-blocks as their arguments become available. For models that only report final calls with response completion, the
-SDK matches them by call ID and emits ends then. A completion-only call gets a
-start and end at the first available index. If completion resolves a single
-anonymous block, its original index is retained. Failures and cancellation can leave
-blocks open, and an already-ended block can belong to a failed attempt.
+blocks as their arguments become available. For models that only report final
+calls with response completion, the SDK matches them by call ID and emits ends
+then. A completion-only call gets a start and end at the first available index.
+If completion resolves a single block with a missing or partial ID, its original
+index is retained. Failures and cancellation can leave blocks open, and an
+already-ended block can belong to a failed attempt.
 Use committed records to confirm which response was accepted.
 
 The subscription has its own 64-event buffer, reports `RecvError::Lagged` to

@@ -1297,6 +1297,7 @@ impl Google {
         &self,
         mut request: ModelRequest,
     ) -> Result<pi_rs_core::DetailedModelStream> {
+        let tool_call_boundaries = pi_rs_core::model_tool_call_boundaries_requested();
         let model = model_id(&request.model).to_owned();
         if !valid_model_id(&model) {
             return Err(Error::Config("invalid Google Gemini model ID".into()));
@@ -1525,7 +1526,9 @@ impl Google {
                             let index = calls.len() as u64;
                             calls.push(ToolCall { id: id.clone(), name: name.into(), arguments: arguments.clone() });
                             yield (ModelEvent::ToolCallDelta(pi_rs_core::ToolCallDelta { index, id, name: name.into(), arguments })).into();
-                            yield pi_rs_core::DetailedModelEvent::tool_call_end(index, calls.last().expect("just appended tool call").clone());
+                            if tool_call_boundaries {
+                                yield pi_rs_core::DetailedModelEvent::tool_call_end(index, calls.last().expect("just appended tool call").clone());
+                            }
                         }
                         // Preserve every part exactly: signatures belong to their original part.
                         blocks.push(part.clone());
@@ -3266,6 +3269,11 @@ mod tests {
 
     #[tokio::test]
     async fn streamed_parts_replay_with_original_signature_boundaries() {
+        assert_streamed_parts(false).await;
+        assert_streamed_parts(true).await;
+    }
+
+    async fn assert_streamed_parts(opt_in: bool) {
         use std::io::{BufRead, BufReader, Write};
         use std::net::TcpListener;
 
@@ -3317,15 +3325,24 @@ mod tests {
         let model = Google::new(&endpoint, "test")
             .unwrap()
             .with_context_probe(false);
-        let mut stream = model
-            .stream_detailed(ModelRequest {
+        let id = uuid::Uuid::new_v4();
+        let open = model.stream_detailed_in_session_with_identity(
+            id,
+            id,
+            "fixture",
+            ModelRequest {
                 model: "gemini-3.5-flash".into(),
                 messages: vec![],
                 tools: vec![],
                 max_output_tokens: 32,
-            })
-            .await
-            .unwrap();
+            },
+        );
+        let mut stream = if opt_in {
+            pi_rs_core::with_model_tool_call_boundaries(open).await
+        } else {
+            open.await
+        }
+        .unwrap();
         let mut events = Vec::new();
         let mut replay = None;
         let mut closed = None;
@@ -3348,7 +3365,8 @@ mod tests {
                     replay = metadata.replay;
                 }
                 ModelEvent::Complete { calls, usage } => {
-                    assert_eq!(closed.as_ref(), calls.first());
+                    assert_eq!(calls.len(), 1);
+                    assert_eq!(closed.as_ref(), opt_in.then(|| &calls[0]));
                     assert_eq!(usage.unwrap().output_tokens, 9);
                 }
                 _ => {}
