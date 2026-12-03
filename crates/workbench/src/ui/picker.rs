@@ -173,6 +173,8 @@ pub struct Picker {
     pub title: String,
     items: Vec<Item>,
     query: Editor,
+    input_search: bool,
+    action_input: Editor,
     selected: usize,
     page_size: std::cell::Cell<usize>,
     mouse_layout: std::cell::Cell<(usize, usize, usize)>,
@@ -207,7 +209,7 @@ enum SessionSort {
 enum SessionAction {
     Rename(PathBuf),
     Delete(PathBuf),
-    Label(u64, String),
+    Label(u64),
 }
 pub enum Input {
     Continue,
@@ -229,6 +231,8 @@ impl Picker {
             title: title.into(),
             items,
             query: Editor::default(),
+            input_search: false,
+            action_input: Editor::default(),
             selected: 0,
             page_size: std::cell::Cell::new(10),
             mouse_layout: std::cell::Cell::new((0, 0, 0)),
@@ -317,12 +321,25 @@ impl Picker {
         matches!(self.title.as_str(), "Warnings" | "Notices")
     }
 
+    pub fn with_input_query(mut self, value: String) -> Self {
+        self.input_search = true;
+        self.query.set_value(value);
+        self
+    }
+
     pub fn paste(&mut self, text: &str) {
+        if matches!(
+            self.session_action,
+            Some(SessionAction::Rename(_) | SessionAction::Label(_))
+        ) {
+            self.action_input.insert_settings_search(text);
+            return;
+        }
         if self.is_toggle_settings_submenu() {
             return;
         }
         let tree_focus = self.tree_filter_focus();
-        if self.title == "Settings" {
+        if self.title == "Settings" || self.input_search {
             self.query.insert_settings_search(text);
         } else {
             self.query
@@ -479,7 +496,7 @@ impl Picker {
                 catalog,
                 enabled,
             }),
-            ..Self::new("Model Configuration", vec![])
+            ..Self::new("Model Configuration", vec![]).with_input_query(String::new())
         };
         picker.refresh_model_scope(None);
         picker
@@ -532,7 +549,7 @@ impl Picker {
             && key.modifiers.contains(KeyModifiers::CONTROL)
             && !self.query.text.is_empty()
         {
-            self.query.text.clear();
+            self.query.set_value(String::new());
             self.selected = 0;
             return Some(Input::Continue);
         }
@@ -716,6 +733,7 @@ impl Picker {
         next.rebuild_visible();
         replacement.query = std::mem::take(&mut self.query);
         replacement.session_action = self.session_action.take();
+        replacement.action_input = std::mem::take(&mut self.action_input);
         replacement.focus_record(record);
         *self = replacement;
     }
@@ -896,13 +914,8 @@ impl Picker {
         if let Some(action) = self.session_action.clone() {
             if cancel {
                 self.session_action = None;
-                match action {
-                    SessionAction::Rename(_) => self.query.text.clear(),
-                    SessionAction::Label(id, search) => {
-                        self.query.text = search;
-                        self.focus_record(id);
-                    }
-                    SessionAction::Delete(_) => {}
+                if let SessionAction::Label(id) = action {
+                    self.focus_record(id);
                 }
                 return Input::Continue;
             }
@@ -915,15 +928,21 @@ impl Picker {
                     };
                 }
                 SessionAction::Rename(path) if confirm => {
-                    return Input::Select(Selection::RenameSession(path, self.query.text.clone()));
+                    return Input::Select(Selection::RenameSession(
+                        path,
+                        self.action_input.text.clone(),
+                    ));
                 }
-                SessionAction::Label(id, search) if confirm => {
-                    let label = std::mem::replace(&mut self.query.text, search);
+                SessionAction::Label(id) if confirm => {
+                    let label = std::mem::take(&mut self.action_input).text;
                     self.session_action = None;
                     self.focus_record(id);
                     return Input::SetTreeLabel(id, label);
                 }
-                SessionAction::Rename(_) | SessionAction::Label(..) => {}
+                SessionAction::Rename(_) | SessionAction::Label(_) => {
+                    edit_input(&mut self.action_input, key, keys);
+                    return Input::Continue;
+                }
             }
         } else if self.active_session.is_some() {
             if keys.matches("tui.input.tab", key) {
@@ -955,8 +974,12 @@ impl Picker {
                 .map(|item| item.selection.clone());
             if let Some(Selection::Resume(path)) = selected {
                 if keys.matches("app.session.rename", key) {
+                    let name = self
+                        .session_documents
+                        .get(&path)
+                        .map_or("", |doc| doc.name());
+                    self.action_input.set_value(name.to_owned());
                     self.session_action = Some(SessionAction::Rename(path));
-                    self.query.text.clear();
                     return Input::Continue;
                 }
                 if keys.matches("app.session.delete", key)
@@ -1006,8 +1029,9 @@ impl Picker {
                 }
                 if keys.matches("app.tree.editLabel", key) {
                     let label = tree.labels.get(&id).cloned().unwrap_or_default();
-                    let search = std::mem::replace(&mut self.query.text, label);
-                    self.session_action = Some(SessionAction::Label(id, search));
+                    self.action_input = Editor::default();
+                    self.action_input.set_value(label);
+                    self.session_action = Some(SessionAction::Label(id));
                     return Input::Continue;
                 }
                 if keys.matches("app.tree.foldOrUp", key) {
@@ -1106,6 +1130,14 @@ impl Picker {
             || (tree && keys.matches("tui.editor.cursorRight", key))
         {
             self.selected = (self.selected + self.page_size.get()).min(count.saturating_sub(1));
+            return Input::Continue;
+        }
+        if self.input_search {
+            let previous = self.query.text.clone();
+            edit_input(&mut self.query, key, keys);
+            if self.query.text != previous {
+                self.selected = 0;
+            }
             return Input::Continue;
         }
         if self.title == "Settings"
@@ -1272,21 +1304,39 @@ impl Picker {
     fn tree_input_prefix(&self) -> Option<String> {
         let tree = self.tree.as_ref()?;
         match &self.session_action {
-            Some(SessionAction::Label(id, _)) => Some(format!("Label record {id} · ")),
+            Some(SessionAction::Label(id)) => Some(format!("Label record {id} · ")),
             None => Some(format!("{} · {} · ", self.title, tree.filter.name())),
             _ => None,
         }
     }
 
-    pub fn tree_input_cursor(&self, width: usize, height: usize) -> Option<(usize, usize)> {
+    pub fn input_cursor(&self, width: usize, height: usize) -> Option<(usize, usize)> {
         if width == 0 || height == 0 {
             return None;
         }
-        let prefix = self.tree_input_prefix()?;
-        // Tree search and labels edit at the end of the input.
-        let column =
-            (prefix.width() + super::render::clean(&self.query.text).width()).min(width - 1);
-        Some((0, column))
+        let (prefix, editor, cursor) = match self.session_action.as_ref() {
+            Some(SessionAction::Rename(_)) => (
+                "Rename session · ".into(),
+                &self.action_input,
+                self.action_input.cursor,
+            ),
+            Some(SessionAction::Label(id)) => (
+                format!("Label record {id} · "),
+                &self.action_input,
+                self.action_input.cursor,
+            ),
+            Some(SessionAction::Delete(_)) => return None,
+            None if self.input_search => {
+                (format!("{} · ", self.title), &self.query, self.query.cursor)
+            }
+            None => (
+                self.tree_input_prefix()?,
+                &self.query,
+                self.query.text.len(),
+            ),
+        };
+        let column = prefix.width() + super::render::clean(&editor.text[..cursor]).width();
+        Some((0, column.min(width - 1)))
     }
 
     pub fn render(&self, theme: &Theme, width: usize, height: usize, keys: &Keys) -> Vec<Line> {
@@ -1307,11 +1357,11 @@ impl Picker {
             let cancel = hint("tui.select.cancel");
             let (title, hint) = match action {
                 SessionAction::Rename(_) => (
-                    format!("Rename session · {}", self.query.text),
+                    format!("Rename session · {}", self.action_input.text),
                     format!("Type the new name · {confirm} to save · {cancel} to cancel"),
                 ),
-                SessionAction::Label(id, _) => (
-                    format!("Label record {id} · {}", self.query.text),
+                SessionAction::Label(id) => (
+                    format!("Label record {id} · {}", self.action_input.text),
                     format!(
                         "Type the label · {confirm} to save · Empty to remove · {cancel} to cancel"
                     ),
@@ -1853,6 +1903,18 @@ fn setting_description(selection: &Selection) -> Option<&'static str> {
     })
 }
 
+fn edit_input(editor: &mut Editor, key: KeyEvent, keys: &Keys) {
+    if let Some(action) = keys.editor_action(key) {
+        editor.settings_search_action(action);
+    } else if let KeyCode::Char(character) = key.code
+        && !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+    {
+        editor.type_settings_search(character);
+    }
+}
+
 fn previous_word_start(text: &str) -> usize {
     let segmenter = icu_segmenter::WordSegmenter::new_dictionary(Default::default());
     let mut segments = Vec::new();
@@ -2363,6 +2425,7 @@ fn truncate(text: &str, width: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::keys;
     use super::*;
 
     #[test]
@@ -2921,11 +2984,11 @@ mod tests {
             &keys,
         );
         assert_eq!(
-            picker.tree_input_cursor(80, 12),
+            picker.input_cursor(80, 12),
             Some((0, "Session tree · default · 猫".width()))
         );
-        assert_eq!(picker.tree_input_cursor(12, 12), Some((0, 11)));
-        assert_eq!(picker.tree_input_cursor(80, 0), None);
+        assert_eq!(picker.input_cursor(12, 12), Some((0, 11)));
+        assert_eq!(picker.input_cursor(80, 0), None);
 
         picker.input(
             KeyEvent::new(KeyCode::Char('L'), KeyModifiers::SHIFT),
@@ -2933,12 +2996,12 @@ mod tests {
         );
         picker.paste("界");
         assert_eq!(
-            picker.tree_input_cursor(80, 12),
+            picker.input_cursor(80, 12),
             Some((0, "Label record 1 · 界".width()))
         );
         picker.input(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &keys);
         assert_eq!(
-            picker.tree_input_cursor(80, 12),
+            picker.input_cursor(80, 12),
             Some((0, "Session tree · default · 猫".width()))
         );
     }
@@ -3004,12 +3067,16 @@ mod tests {
             &keys,
         );
         picker.input(edit_label, &keys);
-        assert_eq!(picker.query.text, "root");
+        assert_eq!(picker.action_input.text, "root");
         assert!(matches!(picker.input(escape, &keys), Input::Continue));
         assert_eq!(picker.query.text, "node 1");
         assert!(matches!(picker.selected(), Some(Selection::Checkout(1))));
         picker.input(edit_label, &keys);
-        picker.query.text = "updated".into();
+        let mut keys = keys;
+        keys.set_test_binding("tui.editor.undo", "ctrl+-");
+        picker.input(keys::parse("ctrl+-").unwrap(), &keys);
+        assert!(picker.action_input.text.is_empty());
+        picker.paste("updated");
         assert!(
             matches!(picker.input(confirm, &keys), Input::SetTreeLabel(1, value) if value == "updated")
         );
@@ -3466,6 +3533,103 @@ mod tests {
         assert_eq!(picker.selected, 1);
         picker.input(control('d'), &keys);
         assert_eq!(rows(&picker), [2, 4, 5]);
+    }
+
+    #[test]
+    fn scoped_model_clear_undo_restores_the_empty_query_before_the_old_query() {
+        let mut picker =
+            Picker::scoped_models("ollama", vec!["alpha".into(), "beta".into()], vec![]);
+        let mut bindings = Keys::default();
+        bindings.set_test_binding("tui.editor.undo", "ctrl+-");
+        for character in "beta".chars() {
+            picker.input(
+                KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE),
+                &bindings,
+            );
+        }
+        let clear = keys::parse("ctrl+c").unwrap();
+        let undo = keys::parse("ctrl+-").unwrap();
+        assert_eq!(picker.matches().len(), 1);
+        assert!(matches!(picker.input(clear, &bindings), Input::Continue));
+        assert_eq!(picker.matches().len(), 2);
+        picker.input(
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+            &bindings,
+        );
+        picker.input(undo, &bindings);
+        assert_eq!(picker.query.text, "");
+        assert_eq!(picker.matches().len(), 2);
+        picker.input(undo, &bindings);
+        assert_eq!(picker.query.text, "beta");
+        assert_eq!(picker.matches().len(), 1);
+
+        picker.input(keys::parse("ctrl+w").unwrap(), &bindings);
+        picker.input(keys::parse("ctrl+y").unwrap(), &bindings);
+        picker.paste(" z");
+        picker.input(keys::parse("ctrl+w").unwrap(), &bindings);
+        picker.input(keys::parse("ctrl+y").unwrap(), &bindings);
+        picker.input(clear, &bindings);
+        picker.input(keys::parse("alt+y").unwrap(), &bindings);
+        assert!(picker.query.text.is_empty());
+        picker.input(keys::parse("ctrl+y").unwrap(), &bindings);
+        assert_eq!(picker.query.text, "z");
+    }
+
+    #[test]
+    fn model_query_prefill_is_an_undo_step_and_typing_starts_at_the_end() {
+        let mut picker = Picker::new("Select model", vec![]).with_input_query("son".into());
+        let mut bindings = Keys::default();
+        bindings.set_test_binding("tui.editor.undo", "ctrl+-");
+        for character in "net".chars() {
+            picker.input(
+                KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE),
+                &bindings,
+            );
+        }
+        assert_eq!(picker.query.text, "sonnet");
+        let undo = keys::parse("ctrl+-").unwrap();
+        picker.input(undo, &bindings);
+        assert_eq!(picker.query.text, "son");
+        picker.input(undo, &bindings);
+        assert!(picker.query.text.is_empty());
+    }
+
+    #[test]
+    fn session_rename_prefill_undo_keeps_search_separate() {
+        let mut bindings = Keys::default();
+        bindings.set_test_binding("tui.editor.undo", "ctrl+-");
+        let path = PathBuf::from("fixture.jsonl");
+        let mut picker = Picker::sessions(
+            vec![Item {
+                label: "fixture".into(),
+                selection: Selection::Resume(path.clone()),
+            }],
+            path.clone(),
+            [path.clone()].into(),
+        );
+        picker.set_session_documents(
+            [(
+                path.clone(),
+                super::super::session_search::Document::new(
+                    "fixture".into(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    true,
+                ),
+            )]
+            .into(),
+        );
+        picker.paste("fix");
+        picker.input(keys::parse("ctrl+r").unwrap(), &bindings);
+        assert_eq!(picker.action_input.text, "fixture");
+        picker.paste("!");
+        picker.input(keys::parse("ctrl+-").unwrap(), &bindings);
+        assert_eq!(picker.action_input.text, "fixture");
+        picker.input(keys::parse("ctrl+-").unwrap(), &bindings);
+        assert!(picker.action_input.text.is_empty());
+        picker.input(keys::parse("escape").unwrap(), &bindings);
+        assert_eq!(picker.query.text, "fix");
     }
 
     #[test]

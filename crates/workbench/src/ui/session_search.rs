@@ -25,6 +25,10 @@ impl Document {
             local,
         )
     }
+    pub(super) fn name(&self) -> &str {
+        &self.fields[0]
+    }
+
     pub fn cwd(&self) -> &str {
         &self.fields[2]
     }

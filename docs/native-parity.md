@@ -8651,3 +8651,17 @@ remain host responsibilities. Pi's default SDK loader resolves these sources
 through its package manager and loads extensions during reload.
 [Pi SDK](https://github.com/earendil-works/pi/blob/b882d08f34f8a245c8d3ea8b057759e1b8b2054c/packages/coding-agent/src/core/sdk.ts)
 · [Pi resource loader](https://github.com/earendil-works/pi/blob/b882d08f34f8a245c8d3ea8b057759e1b8b2054c/packages/coding-agent/src/core/resource-loader.ts)
+
+### Programmatic single-line input changes
+
+Pi's [single-line input fix](https://github.com/earendil-works/pi/commit/1baa42441c016606d1d936d52ebe0c55233096dc)
+treats a changed value as one undo step, moves the cursor to the end, and
+ends consecutive typing, kill accumulation, and yank-pop eligibility.
+Setting the same value still ends the current edit without adding an undo
+step. The kill ring remains available for a subsequent yank.
+
+The native extension input, prefilled model search, scoped-model search
+clear, session rename, and tree label input use the same boundary. Session
+rename and label editing keep their own input, so cancelling preserves the
+picker search. The native login flow routes provider arguments directly
+and creates a fresh input for each credential or authorization prompt.
