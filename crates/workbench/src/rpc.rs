@@ -80,6 +80,8 @@ pub(super) fn run(
     let mut pending_queries: Vec<Value> = Vec::new();
     let mut pending_inputs: Vec<Value> = Vec::new();
     let mut pending_modes: Vec<PendingMode> = Vec::new();
+    let mut pending_thinking: Option<PendingThinking> = None;
+    let mut live_prompt = false;
     let mut shutdown_waiting = false;
     let mut mode_worker_pid = None;
     let mut model_queries: Vec<(Value, mpsc::Receiver<Result<Value>>)> = Vec::new();
@@ -182,14 +184,21 @@ pub(super) fn run(
                 mode_worker_pid = Some(active.child.id());
             }
             for mut event in active.drain_events() {
-                if mode_event(&mut pending_modes, active, &mut event) {
+                if live_thinking_event(&mut pending_thinking, &mut args, &event)?
+                    || mode_event(&mut pending_modes, active, &mut event)
+                {
                     continue;
                 }
                 acknowledge(&mut pending_queries, &event);
                 acknowledge(&mut pending_inputs, &event);
                 match event["type"].as_str() {
+                    Some("agent_preparing") => live_prompt = true,
+                    Some("agent_settled") => {
+                        live_prompt = false;
+                        active.retrying = false;
+                    }
                     Some("auto_retry_start") => active.retrying = true,
-                    Some("auto_retry_end" | "agent_settled" | "request") => active.retrying = false,
+                    Some("auto_retry_end" | "request") => active.retrying = false,
                     Some("compaction_start") => active.compacting = true,
                     Some("compaction_end") => active.compacting = false,
                     Some("bash_execution_end") => active.bashing = false,
@@ -206,12 +215,15 @@ pub(super) fn run(
                 )?;
             }
             if let Some(status) = active.child.try_wait()? {
+                live_prompt = false;
                 let mut finished = worker.take().expect("active worker");
                 for reader in finished.readers.drain(..) {
                     let _ = reader.join();
                 }
                 for mut event in finished.drain_events() {
-                    if mode_event(&mut pending_modes, &mut finished, &mut event) {
+                    if live_thinking_event(&mut pending_thinking, &mut args, &event)?
+                        || mode_event(&mut pending_modes, &mut finished, &mut event)
+                    {
                         continue;
                     }
                     acknowledge(&mut pending_queries, &event);
@@ -224,6 +236,19 @@ pub(super) fn run(
                         &mut pending_compact,
                         &mut stream,
                         &args,
+                    )?;
+                }
+                if pending_thinking
+                    .as_ref()
+                    .is_some_and(|pending| matches!(pending.stage, ThinkingStage::Sent(_)))
+                {
+                    let pending = pending_thinking.take().expect("pending thinking");
+                    response(
+                        &pending.request,
+                        Err(Error::Config(
+                            "thinking selection worker exited before acknowledging the request"
+                                .into(),
+                        )),
                     )?;
                 }
                 for pending in pending_modes.drain(..) {
@@ -261,13 +286,13 @@ pub(super) fn run(
                     emit(manual_compaction_end(&event, false))?;
                     emit(event)?;
                 }
-                if finished.busy {
+                if finished.busy && stream.rpc_agent_active() {
                     for event in stream.settle(false, status.success()) {
                         emit(event)?;
                     }
                     emit(json!({"type":"agent_settled","aborted":stream.aborted()}))?;
-                    stream.reset();
                 }
+                stream.reset();
                 if let Some(request) = pending_abort.take() {
                     response(&request, Ok(None))?;
                 }
@@ -286,7 +311,18 @@ pub(super) fn run(
             std::thread::sleep(Duration::from_millis(20));
             continue;
         }
+        if pending_thinking
+            .as_ref()
+            .is_some_and(|pending| match pending.stage {
+                ThinkingStage::Starting => live_prompt || !busy(&worker),
+                ThinkingStage::Settling => !busy(&worker),
+                ThinkingStage::Sent(_) => false,
+            })
+        {
+            deferred.push_front(pending_thinking.take().expect("pending thinking").request);
+        }
         let from_deferred = transition.is_none()
+            && pending_thinking.is_none()
             && !pending_modes.iter().any(|pending| !pending.applied)
             && (pending_modes.is_empty()
                 || !deferred
@@ -303,7 +339,8 @@ pub(super) fn run(
                     if model_queries.is_empty()
                         && transition.is_none()
                         && deferred.is_empty()
-                        && pending_modes.is_empty() =>
+                        && pending_modes.is_empty()
+                        && pending_thinking.is_none() =>
                 {
                     break;
                 }
@@ -336,7 +373,8 @@ pub(super) fn run(
             continue;
         }
         if transition.is_none()
-            && (pending_modes.iter().any(|pending| !pending.applied)
+            && (pending_thinking.is_some()
+                || pending_modes.iter().any(|pending| !pending.applied)
                 || (mode_waits_for_settings(&request, &worker) && !pending_modes.is_empty())
                 || (!from_deferred && !deferred.is_empty()))
             && !matches!(
@@ -354,6 +392,13 @@ pub(super) fn run(
             } else {
                 if request["type"] == "shutdown" {
                     shutdown_waiting = true;
+                    // Cancel the operation while retaining FIFO acknowledgement:
+                    // the worker drains any accepted selection at settlement.
+                    if pending_thinking.is_some()
+                        && let Some(active) = &mut worker
+                    {
+                        let _ = active.send(json!({"type":"cancel"}));
+                    }
                 }
                 deferred.push_back(request);
             }
@@ -490,8 +535,10 @@ pub(super) fn run(
             }
             continue;
         }
+        let live_thinking = request["type"] == "set_thinking_level" && busy(&worker);
         if (!pending_inputs.is_empty() || !pending_modes.is_empty())
             && requires_idle(request["type"].as_str().unwrap_or_default())
+            && !live_thinking
         {
             response(
                 &request,
@@ -671,6 +718,17 @@ pub(super) fn run(
             }
             continue;
         }
+        if request["type"] == "set_thinking_level"
+            && let Some(active) = worker
+                .as_mut()
+                .filter(|active| active.busy && pending_compact.is_none())
+        {
+            match begin_live_thinking(&request, active, &mut args, live_prompt) {
+                Ok(pending) => pending_thinking = pending,
+                Err(error) => response(&request, Err(error))?,
+            }
+            continue;
+        }
         let previous_thinking = args.thinking.clone();
         let previous_records = if !busy(&worker)
             && matches!(
@@ -731,6 +789,89 @@ pub(super) fn run(
     }
     drop(worker);
     Ok(())
+}
+
+struct PendingThinking {
+    stage: ThinkingStage,
+    request: Value,
+    level: String,
+}
+
+enum ThinkingStage {
+    Starting,
+    Sent(uuid::Uuid),
+    Settling,
+}
+
+fn begin_live_thinking(
+    request: &Value,
+    worker: &mut Worker,
+    args: &mut Cli,
+    live_prompt: bool,
+) -> Result<Option<PendingThinking>> {
+    let requested = request["level"]
+        .as_str()
+        .ok_or_else(|| Error::Config("invalid thinking level".into()))?;
+    let level = super::thinking::resolve(args, requested)?;
+    if level == args.thinking.as_deref().unwrap_or("off") {
+        response(request, Ok(None))?;
+        return Ok(None);
+    }
+    if !live_prompt {
+        return Ok(Some(PendingThinking {
+            stage: ThinkingStage::Starting,
+            request: request.clone(),
+            level,
+        }));
+    }
+    let token = uuid::Uuid::new_v4();
+    worker.send(json!({
+        "type":"select_live_model", "id":token, "provider":args.provider.id(),
+        "model":args.model, "thinking":level,
+        "reported_thinking":super::thinking::reported(args).is_some(),
+        "reported_reasoning":super::thinking::adopted_reasoning(args),
+    }))?;
+    Ok(Some(PendingThinking {
+        stage: ThinkingStage::Sent(token),
+        request: request.clone(),
+        level,
+    }))
+}
+
+fn live_thinking_event(
+    pending: &mut Option<PendingThinking>,
+    args: &mut Cli,
+    event: &Value,
+) -> Result<bool> {
+    if event["type"] != "response" || event["command"] != "select_live_model" {
+        return Ok(false);
+    }
+    let Some(selection) = pending.as_mut().filter(|selection| {
+        matches!(selection.stage, ThinkingStage::Sent(token) if event["id"] == json!(token))
+    }) else {
+        return Ok(true);
+    };
+    if event["retryWhenIdle"] == true {
+        // The worker settled before staging the change. Use the idle journal
+        // path once the run releases its session, with the same public ID.
+        selection.stage = ThinkingStage::Settling;
+        return Ok(true);
+    }
+    let selection = pending.take().expect("pending thinking");
+    if event["success"] == true {
+        args.thinking = Some(selection.level);
+        emit(json!({"type":"thinking_level_changed","level":args.thinking}))?;
+        response(&selection.request, Ok(None))?;
+    } else {
+        let mut event = event.clone();
+        event["command"] = selection.request["type"].clone();
+        event.as_object_mut().expect("worker response").remove("id");
+        if let Some(id) = selection.request.get("id") {
+            event["id"] = id.clone();
+        }
+        emit(event)?;
+    }
+    Ok(true)
 }
 
 struct PendingMode {
@@ -2018,21 +2159,23 @@ pub(super) fn snapshot_response(
             entries.ensure_valid()?;
             entries.apply_message_counts(&mut native);
             let operations = super::sessions::model_operation_usage(session.records());
-            native.tokens.input = native.tokens.input.saturating_add(operations.input);
-            native.tokens.output = native.tokens.output.saturating_add(operations.output);
-            native.tokens.cache_read = native
-                .tokens
-                .cache_read
-                .saturating_add(operations.cache_read);
-            native.tokens.cache_write = native
-                .tokens
-                .cache_write
-                .saturating_add(operations.cache_write);
-            native.tokens.total = native.tokens.total.saturating_add(operations.total_tokens);
-            native.cost = native.cost.map(|cost| cost + operations.cost.total);
+            if let Some(operations) = &operations {
+                native.tokens.input = native.tokens.input.saturating_add(operations.input);
+                native.tokens.output = native.tokens.output.saturating_add(operations.output);
+                native.tokens.cache_read = native
+                    .tokens
+                    .cache_read
+                    .saturating_add(operations.cache_read);
+                native.tokens.cache_write = native
+                    .tokens
+                    .cache_write
+                    .saturating_add(operations.cache_write);
+                native.tokens.total = native.tokens.total.saturating_add(operations.total_tokens);
+                native.cost = native.cost.map(|cost| cost + operations.cost.total);
+            }
             let mut stats = serde_json::to_value(native)?;
             stats["sessionId"] = json!(session.external_session_id());
-            if operations.measured() {
+            if let Some(operations) = operations {
                 stats["operationUsage"] = serde_json::to_value(operations)?;
             }
             if state.get("sessionFile").is_some() || request["includeNative"] == true {
@@ -2368,7 +2511,7 @@ fn available_models_at(
             } else {
                 None
             };
-            if include_details && catalog.complete {
+            if include_details && catalog.advertised_models.is_some() {
                 complete_model_catalog(&args, &catalog.provider, &catalog.models, generation);
             }
             for model in catalog.models {
@@ -2463,7 +2606,7 @@ fn prepare_new_session(args: &mut Cli, parent: Option<&str>) -> Result<()> {
 
 fn prepare_new_session_draft(args: &mut Cli) -> Result<()> {
     args.settings.fork_worker_history();
-    args.refresh_workspace_selection();
+    args.refresh_workspace_selection()?;
     args.session = if args.no_session {
         args.session
             .with_file_name(format!("{}.jsonl", uuid::Uuid::new_v4()))
@@ -2657,13 +2800,22 @@ fn forward_event(
             }
             Ok(())
         }
+        Some("agent_preparing") => {
+            *busy = true;
+            Ok(())
+        }
         Some("agent_started") => {
             *busy = true;
-            stream.reset();
             if pending_compact.is_some() {
+                stream.reset();
                 return emit(json!({"type":"compaction_start","reason":"manual"}));
             }
-            emit(json!({"type":"agent_start"}))
+            emit(json!({"type":"agent_start"}))?;
+            for notification in stream.start_rpc_agent(args) {
+                emit(notification)?;
+            }
+            stream.set_request_thinking(event["thinking"].as_str().map(str::to_owned));
+            Ok(())
         }
         Some("agent_settled") if pending_compact.is_some() => {
             // The compact response ends this operation and releases any
@@ -2678,9 +2830,12 @@ fn forward_event(
                     emit(mapped)?;
                 }
             }
-            emit(
-                json!({"type":"agent_settled","aborted":event["aborted"] == true || (event["started"] != false && stream.aborted())}),
-            )?;
+            if event["started"] != false || event["preflight"] != true {
+                emit(
+                    json!({"type":"agent_settled","aborted":event["aborted"] == true || stream.aborted()}),
+                )?;
+            }
+            stream.reset();
             if let Some(request) = pending_abort.take() {
                 response(&request, Ok(None))?;
             }
@@ -2688,8 +2843,10 @@ fn forward_event(
         }
         _ => {
             let suppress_summary_record = stream.suppress_summary_record(&event);
-            for mapped in stream.observe(&event, args) {
-                emit(mapped)?;
+            if !stream.defer_rpc_initial_image(&event) {
+                for mapped in stream.observe(&event, args) {
+                    emit(mapped)?;
+                }
             }
             if suppress_summary_record {
                 return Ok(());
@@ -2709,6 +2866,7 @@ fn forward_event(
                         | "summary_request_start"
                         | "auto_retry_start"
                         | "auto_retry_end"
+                        | "internal_request_thinking"
                         | "internal_tool_result_metadata"
                         | "internal_tool_attempt"
                 )
@@ -2845,6 +3003,105 @@ fn emit(value: Value) -> Result<()> {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn image_operation_history_preserves_usage_without_double_counting() {
+        use pi_rs::{Event, Invocation, Outcome, Record, ToolCall};
+
+        let script = uuid::Uuid::new_v4();
+        let image = uuid::Uuid::new_v4();
+        let invocation = |operation_id, name: &str| Invocation {
+            operation_id,
+            call: ToolCall {
+                id: operation_id.to_string(),
+                name: name.into(),
+                arguments: "{}".into(),
+            },
+        };
+        let usage = json!({
+            "input":1,"output":3,"cacheRead":1,"cacheWrite":0,"totalTokens":9,
+            "imageOutput":2,"reasoning":0,"cacheWrite1h":0,
+            "cost":{"input":0.0,"output":0.0,"cacheRead":0.0,"cacheWrite":0.0,"total":0.125,"totalFromProvider":true}
+        });
+        let outcome = |data| Outcome::Structured {
+            data,
+            attachments: Vec::new(),
+        };
+        let mut records = Session::with_store(pi_rs::MemoryStore::default())
+            .unwrap()
+            .records()
+            .to_vec();
+        for event in [
+            Event::Assistant {
+                content: String::new(),
+                invocations: vec![invocation(script, "codemode")],
+                usage: None,
+                request_id: None,
+            },
+            Event::ToolStarted {
+                operation_id: script,
+                tool_execution: None,
+            },
+            Event::ToolPlanned {
+                invocation: invocation(image, super::super::operation_models::TOOL),
+                parent_operation: script,
+            },
+            Event::ToolStarted {
+                operation_id: image,
+                tool_execution: None,
+            },
+            Event::ToolFinished {
+                operation_id: image,
+                outcome: outcome(json!({"usage":usage})),
+                states: Default::default(),
+            },
+            Event::ToolFinished {
+                operation_id: script,
+                outcome: outcome(
+                    json!({"content":[{"type":"text","text":"created"}],"usage":usage}),
+                ),
+                states: Default::default(),
+            },
+        ] {
+            let parent = records.last().unwrap();
+            records.push(Record {
+                id: parent.id + 1,
+                parent: Some(parent.id),
+                version: parent.version,
+                timestamp: None,
+                run_id: None,
+                event,
+            });
+        }
+        let session = Session::from_records(records).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("history.jsonl");
+        session.export_jsonl(&path).unwrap();
+        let session = Session::snapshot(&path).unwrap();
+        let stats = snapshot_response(
+            &json!({"type":"get_session_stats"}),
+            &session,
+            &path,
+            None,
+            json!({}),
+        )
+        .unwrap();
+        assert_eq!(stats["operationUsage"], usage);
+        assert_eq!(stats["tokens"]["total"], 9);
+        assert_eq!(stats["tokens"]["output"], 3);
+        assert_eq!(stats["cost"], 0.125);
+        let summary =
+            serde_json::to_value(super::super::sessions::summary(&path, &session)).unwrap();
+        assert_eq!(summary["operation_usage"], usage);
+        assert_eq!(summary["output_tokens"], 3);
+        let (messages, _) = super::super::rpc_messages::snapshot(&session);
+        let results: Vec<_> = messages
+            .iter()
+            .filter(|message| message["role"] == "toolResult")
+            .collect();
+        assert_eq!(results.len(), 1, "{messages:?}");
+        assert_eq!(results[0]["usage"], usage);
+    }
 
     #[test]
     fn snapshot_state_uses_selected_modes_and_preserves_other_fallbacks() {
@@ -4391,7 +4648,8 @@ mod tests {
         args.remember_initial_selection();
         args.workspace = target.clone();
         args.settings = super::super::config::Settings::load(&target, true).unwrap();
-        args.refresh_workspace_selection_with_timeout(Duration::from_millis(100));
+        args.refresh_workspace_selection_with_timeout(Duration::from_millis(100))
+            .unwrap();
         assert_eq!(args.model, "fast");
         assert_eq!(
             args.model_scope
@@ -4402,7 +4660,8 @@ mod tests {
         );
         assert!(args.selection_discovery_pending);
         std::thread::sleep(Duration::from_millis(200));
-        args.refresh_workspace_selection_with_timeout(Duration::from_secs(2));
+        args.refresh_workspace_selection_with_timeout(Duration::from_secs(2))
+            .unwrap();
         assert!(
             args.model_scope.iter().any(|choice| choice.model == "late"),
             "catalog={:?} pending={}",
@@ -4544,7 +4803,7 @@ mod tests {
             .into();
         args.settings = super::super::config::Settings::load(&launch, true).unwrap();
         args.model = "alpha".into();
-        args.refresh_workspace_selection();
+        args.refresh_workspace_selection().unwrap();
         args.thinking = Some("low".into());
         args.remember_initial_selection();
         let mut thinking_override = args.clone();

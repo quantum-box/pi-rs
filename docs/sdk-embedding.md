@@ -40,19 +40,34 @@ levels stay available, and `xhigh` and `max` require a non-null mapping. An
 explicit map on a non-reasoning model yields only `off`. A declaration with
 no map retains `None`.
 
-The granted file loader binds the default `ModelClientFactory::client` for
-each route and shares that client across its model declarations. It publishes
-the selectable levels without passing the provider effort strings to the
-client. A host that owns the effort mapping and credentials can obtain a
-typed `chat_client` and call `with_mapped_reasoning_effort`, or obtain a
-typed Responses client and call `with_mapped_thinking`. The binding callbacks
-for [model cycling](https://github.com/quantum-box/pi-rs/pull/833) and
-[thinking selection](https://github.com/quantum-box/pi-rs/pull/846) take the
-configured client from the host. For historical branches the host supplies
-it through `cycled_model_resolver`. Automatic dispatch from a granted file
-would need to retain the merged effort map per exact model and build those
-level-specific clients through the same authorized route and credential
-resolution. The browser WASM SDK does not read native model files.
+Use `ModelFileReadGrants::snapshot` to opt into native wire bindings.
+`snapshot_with_api_keys` also accepts the exact file-key grants and variable
+resolver documented for `load_with_api_keys`. The snapshot resolves
+credentials once, keeps each model's merged map, and exposes the ordinary
+catalog through `snapshot.catalog()`. Build a fresh snapshot to adopt edits
+to the file or credentials. In a Tauri app, take the snapshot on a blocking
+worker and keep it in managed Rust state. Binding is synchronous and
+requires neither filesystem access nor credential resolution.
+
+```rust,ignore
+let snapshot = grants.snapshot(&factory)?;
+let client = snapshot.bind_thinking("relay", "chat", "high")?;
+```
+
+The configured client rejects requests for a different model ID. A reasoning
+model needs a declared map to bind. Inside that map, omitted ordinary levels
+use the adapter's default where it can represent the selection. A null entry
+returns `DisabledLevel`, including `off: null` on a reasoning model. An
+unmapped extended level returns `MissingMapping`. The exact model and level
+lookup returns `UnknownModel` or `UnknownLevel`, and a wire format that cannot
+represent the mapping returns `UnsupportedMapping`.
+
+The host can provide this client in the binding callbacks for
+[model cycling](https://github.com/quantum-box/pi-rs/pull/833) and
+[thinking selection](https://github.com/quantum-box/pi-rs/pull/846). Pass the
+selected Pi level alongside the client. For historical branches, resolve the
+recorded level through the snapshot authorized for that binding in
+`cycled_model_resolver`. The browser WASM SDK does not read native model files.
 
 For older journals that recorded a model name without its provider, the host
 may explicitly authorize that name with `session_builder_with_legacy_model`.
@@ -290,14 +305,24 @@ To use a host-configured session, construct it with `SessionBuilder` and pass it
 to `session_state_from_session`. The host owns the choice and authorization of
 its journal, resources, model and extensions; the IPC commands do not accept
 those settings. This constructor neither reloads resources nor switches sessions.
+
+To offer live reload, a native host can expose a command that selects a
+host-prepared `RegistryUpdate` and calls `AgentSession::reload` under the same
+managed session lock used for prompts. The mock IPC fixture uses a command with
+no webview arguments. It verifies that the next prompt uses the host's
+replacement tools and base prompt while retaining the session and its history.
+Ordinary builders can reuse shared extension instances. An owned reload claims
+the active and replacement instances for that session and its forks. Use fresh
+instances for each independent session that will reload.
+
 Closing requests SDK shutdown before waiting for the session lock. The SDK
 cancels the active run and makes later run tokens inherit cancellation; ordinary
 `abort` still affects only the current run. The fixture rejects queued prompts
-and waits for an admitted prompt to settle so SDK cleanup can finish. After SDK
-close completes, the state drops its owned session and releases its journal
-handle; another owner may then reopen it. Close can wait if startup itself never
-settles. The following minimal sketch uses an in-memory session without extension hooks
-or tools; it does not implement the fixture's supervised close lifecycle.
+and waits for an admitted prompt to settle so SDK cleanup can finish. The SDK
+releases the journal writer after Quit and bounds each connection shutdown by
+the configured tool timeout. Close can wait if startup itself never settles.
+The following minimal sketch uses an in-memory session without extension hooks
+or tools. It omits the fixture's supervised close lifecycle.
 Cancellation cannot undo work already begun.
 
 ```rust
@@ -361,8 +386,11 @@ committed records on `AgentSession::subscribe()`.
 
 The progress stream retains up to 32 updates per session. A slow subscription
 reports `RecvError::Lagged` and can then continue with the retained updates.
-Closing or dropping the session closes the stream after buffered updates are
-drained. Progress is transient and reopening the journal cannot replay it.
+Existing subscriptions continue across extension reload. Once close begins
+teardown, or when the session is dropped, the progress stream closes after
+buffered updates are drained. Regular subscribers receive `SessionEvent::Closed`
+when teardown finishes. Progress is transient and reopening the journal cannot
+replay it.
 
 In Tauri, create the receiver while you have access to the managed session,
 then release the state lock before reading the stream. An authorized frontend
@@ -377,6 +405,57 @@ This is a Rust API in `pi-rs-core` and also compiles for `wasm32-unknown-unknown
 The JavaScript browser SDK uses a separate `wasm-bindgen` wrapper around the core
 session. Its prompt and resume methods return promises for completed answers,
 and its current bindings do not expose this subscription.
+
+### Live assistant content
+
+Subscribe with `AgentSession::subscribe_assistant_content()` before starting
+a prompt, an image prompt, a run, or a run triggered by a cloned control.
+The receiver yields owned `Arc<AssistantContentEvent>` values in provider
+delivery order. Each carries the model request UUID and the provider's item
+index. `AssistantContentUpdate` identifies text and reasoning starts, deltas,
+and ends. Reasoning starts preserve the provider's redaction marker. If the
+final reasoning content exceeds the response budget, the end event carries
+the reasoning already delivered as deltas for that item.
+
+Each model retry or subsequent turn has its own request UUID, even when the
+provider reuses item indices. An interrupted attempt can leave an item without
+an end event. Reconcile provisional display with the committed assistant
+record. Legacy text or reasoning deltas without item metadata continue to
+arrive through `AgentSession::subscribe()`. The item stream forwards provider
+boundaries and excludes summary requests.
+
+This subscription retains up to 64 events per session and reports
+`RecvError::Lagged` to slow consumers. Session close or drop closes the
+stream after buffered items are drained. Reopening a journal doesn't replay
+the stream. Text and reasoning can contain private data. Native hosts can
+forward the serializable events through their own IPC after applying their
+disclosure policy. The Rust API compiles for wasm32. The JavaScript browser
+wrapper continues to return completed prompt and resume results.
+
+## Native HTML export
+
+Use `pi_rs_workbench::session_html::export_agent_session(&session, &path)`
+from the native host to export the selected branch. The host chooses the
+destination, for example through a native save dialog in a Tauri command.
+Both disk-backed and in-memory sessions use the CLI and RPC renderer. Export
+is synchronous and reports a busy journal through the usual SDK error.
+
+For a shared `Session`, `session_html::render(&journal)` returns the document
+without filesystem access. Use `session_html::export(&journal, &path)` to
+write it to a file.
+
+Both file exporters atomically create a new destination whose parent
+directory already exists. If the destination exists at publication, the
+exporter returns an I/O error with kind `AlreadyExists`. On Unix, a directory
+sync error after publication can leave the HTML in place.
+
+Pi's SDK chooses a default output filename, supports a theme override, and
+uses extension tool HTML renderers. The native SDK export requires an explicit
+path and uses the Workbench's fixed style and built-in tool formatting. It
+exports the journal's selected branch, with escaped Markdown and a restrictive
+content security policy. Browser WASM hosts can request export from a native
+backend. The HTML export API lives in native Workbench.
+[Pinned Pi SDK export](https://github.com/earendil-works/pi/blob/db79712854e5154f48f10564c3f235abadfcefdc/packages/coding-agent/src/core/agent-session.ts#L4462-L4486)
 
 ## Browser WASM status
 

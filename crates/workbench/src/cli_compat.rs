@@ -88,7 +88,12 @@ struct NormalizedArguments {
     flags: ExtensionFlags,
     flag_order: Vec<String>,
     native_subcommand: bool,
+    trailing_subcommand_args: usize,
     literal_export_output: Option<usize>,
+}
+
+pub(super) fn trailing_subcommand_args(args: &[OsString]) -> usize {
+    normalize(&command(), args.iter().cloned(), false, false).trailing_subcommand_args
 }
 
 fn normalize(
@@ -109,6 +114,7 @@ fn normalize(
     let mut selected_subcommand = false;
     let mut auth_login = false;
     let mut positional_index = 0;
+    let mut trailing_subcommand_args = 0;
     let mut value_owner: Option<usize> = None;
     let mut export_values = false;
     let mut export_waiting_output = false;
@@ -265,8 +271,10 @@ fn normalize(
                 }) {
                     // Clap gives the rest of argv to this positional, such as
                     // the child command in `mcp add`.
+                    let start = output.len();
                     output.push(arg);
                     output.extend(input);
+                    trailing_subcommand_args = output.len() - start;
                     break;
                 }
             }
@@ -420,6 +428,7 @@ fn normalize(
         flags,
         flag_order,
         native_subcommand: selected_subcommand,
+        trailing_subcommand_args,
         literal_export_output,
     }
 }

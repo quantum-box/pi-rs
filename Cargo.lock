@@ -2917,6 +2917,7 @@ dependencies = [
  "tokio-util",
  "uuid",
  "wasm-bindgen",
+ "wasm-bindgen-futures",
  "windows-sys 0.61.2",
 ]
 
@@ -3194,6 +3195,7 @@ dependencies = [
  "winapi",
  "windows-sys 0.61.2",
  "zip",
+ "zstd",
 ]
 
 [[package]]

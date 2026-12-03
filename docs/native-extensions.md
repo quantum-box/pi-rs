@@ -191,15 +191,79 @@ callback when the renderer's data changes. Only the owner can invalidate a
 mount. A repeated setter replaces the existing mount, and either disabling
 the renderer or clearing the static header restores the built-in banner.
 
-The executable protocol uses the same UI requests as `setHeaderRenderer` and
-`invalidateHeaderRenderer` and calls `render_header` with the read-only
-`context` in the existing v1 render protocol. Executable callbacks can read
-their own state on each request. Return styled rows, an empty row list to
-hide the header, or null for the built-in banner. Renders have a 500 ms
-deadline from worker admission and the same row limits as static headers.
-The worker waits for a cancelled executable to exit before admitting another
-render or shutting down the extension. Pi's arbitrary components and live
-footer data provider remain specific to its TypeScript UI.
+For a dynamic footer, implement `Extension::footer_renderer` and send
+`UiRequest::SetFooterRenderer { enabled: true }`. Its read-only context adds
+`gitBranch`, `extensionStatuses`, and `availableProviderCount` to the width
+and theme. The branch is null outside a Git repository and `detached` for a
+detached HEAD. Statuses come from `SetStatus` and each text is capped at
+1 KiB. The count is the number of distinct providers in the current model
+scope, or in the available model snapshot without a scope. Rendering
+does not trigger model discovery. Only the count is projected from that
+snapshot. Branch, status and count changes request a new render automatically.
+Use `InvalidateFooterRenderer` when the owning renderer's own data changes.
+
+Executable extensions use `setHeaderRenderer`, `invalidateHeaderRenderer`,
+`setFooterRenderer`, and `invalidateFooterRenderer`. The existing v1
+render protocol sends `render_header` or `render_footer` with the read-only
+`context`. Return styled rows, an empty list to hide the section, or null
+for built-in rows. Each section admits one render at a time with a 500 ms
+deadline from worker admission and a 16-row limit. The terminal uses built-in
+rows while it waits for a render for the current mount, width, theme, and
+footer data. Replacing or clearing a section cancels its pending render. The
+worker waits for a cancelled executable to exit before admitting another
+render for that section or shutting down the extension. Session changes and
+reload release both mounts. Pi's TypeScript factory also supports arbitrary
+interactive components and a branch-change subscription. Native footer
+renderers receive a fresh snapshot when the branch changes.
+
+## Customize editor widgets
+
+Use `UiRequest::SetWidget` for static text or implement
+`Extension::widget_renderer(key)` and send `UiRequest::SetWidgetRenderer`
+from a terminal presentation lifecycle callback such as `SessionStart`.
+Choose `WidgetPlacement::AboveEditor` (the default on the wire) or
+`WidgetPlacement::BelowEditor`.
+
+```rust
+host.ui(UiRequest::SetWidgetRenderer {
+    key: "progress".into(),
+    enabled: true,
+    placement: WidgetPlacement::BelowEditor,
+}).await?;
+```
+
+`WidgetRenderer` receives a read-only `WidgetRenderContext` with the current
+terminal column count and effective theme. Its styled rows use the same
+semantic theme roles as header and footer renderers. The terminal requests
+fresh rows when the width or theme changes. The owning extension can also
+send `UiRequest::InvalidateWidgetRenderer { key }` when its data changes.
+The terminal retains the current rows for the same width and theme during
+refresh. Invalidation during a render queues one follow-up, and the current
+render can still publish its result.
+Empty rows or `None` hide the widget. Renders have a 500 ms deadline and a
+16-row limit.
+
+Static and dynamic widgets share keys, registration order, and the 64-widget
+limit. Setting a key again replaces it and appends it at the selected
+position. Either `enabled: false` or `SetWidget { lines: None, .. }` removes
+the keyed widget from either position. Replacement, removal, session changes,
+and reload cancel outstanding renders and release the mounted renderer. An
+in-process renderer can use `Drop` to release resources owned by the mount.
+Replacement waits for render cleanup and releases the old mount before
+calling the new factory. If the factory returns no renderer, the request
+returns an error and the key stays empty. Cancellation before installation
+returns an error and drops any new renderer. A widget already retired for
+replacement stays removed. A static update for a new key beyond the limit is
+ignored with a terminal diagnostic, and the extension callback continues.
+
+Executable extensions use `setWidgetRenderer` with `widgetKey`, `enabled`,
+and optional `widgetPlacement`, or `invalidateWidgetRenderer` with
+`widgetKey`. The host sends `render_widget` over the existing v1 render
+protocol, with `key` and `context`. Each executable render runs in a fresh
+process, so render state must be available across process invocations. The
+host cancels and reaps active renders on unmount. As with the native header
+and footer, this API provides asynchronous styled rows and explicit
+invalidation. Pi's TypeScript components also have direct access to the TUI.
 
 ## Customize the working indicator
 
@@ -373,7 +437,9 @@ Pi v1.5.0 declares a `restore` source but its session restoration path does not
 emit a model selection event.
 
 To run an extension callback for a submitted user prompt or an idle custom
-trigger, opt into `handles_before_agent_start`. In Rust, implement
+trigger, automatic threshold compaction of prior conversation runs first. A summary failure or compaction veto still allows handlers to run; cancellation stops preflight.
+
+Opt into `handles_before_agent_start`. In Rust, implement
 `before_agent_start` for a custom message or an exact prompt replacement.
 Implement `before_agent_start_with_prompt_options` to also receive the ordered
 section bodies and return edits in `BeforeAgentStartPromptResult::system_prompt_options`.
@@ -407,7 +473,7 @@ Returned messages follow the starting input and the next-turn messages queued
 by the end of preflight. Cancellation interrupts delivery while a returned
 message's lifecycle hook is running. Handler failures are reported while
 subsequent handlers can still contribute within the shared deadline.
-Until the first model request is journaled, the SDK's `resume()` and native CLI
+Until the first turn request is journaled, the SDK's `resume()` and native CLI
 recovery reuse the saved plan and run ID on the selected branch. SDK hosts
 using `run` or `run_with_events` can also resume with the saved run ID and no
 new input, keeping their per-run observer.
