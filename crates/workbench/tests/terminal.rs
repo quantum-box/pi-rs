@@ -3620,6 +3620,7 @@ def autocomplete(request):
 fn rewritten_autocomplete_default_edit_matches_pi_in_both_modes() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("path-fixture.txt"), "").unwrap();
         let (mut master, _process) = start_ui_extension(
             root.path(),
             &["--tui-mode", mode],
@@ -3638,7 +3639,7 @@ def autocomplete(request):
     if method == 'getSuggestions':
         draft = call['draft']
         before = draft['text'].encode()[:draft['cursor']].decode()
-        if before in ('@le','/hotk'):
+        if before in ('@le','/hotk') or before.endswith('/path-fix'):
             return {'type':'next'}
         if before == '@leg':
             return {'type':'suggestions','prefix':'@leg',
@@ -3657,6 +3658,12 @@ def autocomplete(request):
         if call['state']:
             result['items'].append({'value':'/help','label':'Second choice'})
         return result
+    if method == 'applyCompletion' and call['draft']['text'].endswith('/path-fix'):
+        from pathlib import Path
+        expected = call['draft']['text'] + 'ture.txt'
+        assert call['item']['value'] == expected
+        Path('native-path-item.txt').write_text(expected)
+        return None
     if method == 'applyCompletion' and call['draft']['text'] == '/hotk':
         from pathlib import Path
         assert call['item']['value'] == 'hotkeys'
@@ -3736,6 +3743,18 @@ def autocomplete(request):
         assert_eq!(
             std::fs::read_to_string(root.path().join("native-command-item.txt")).unwrap(),
             "hotkeys",
+        );
+        let path_prefix = root.path().join("path-fix").display().to_string();
+        let path = format!("{path_prefix}ture.txt");
+        master
+            .write_all(format!("\x15{path_prefix}\t").as_bytes())
+            .unwrap();
+        output_until(&mut master, |text| {
+            completion_terminal_text(text).contains(&path)
+        });
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("native-path-item.txt")).unwrap(),
+            path
         );
     }
 }

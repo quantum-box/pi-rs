@@ -439,10 +439,7 @@ impl View {
             let builtin = (explicit || natural_builtin(self))
                 .then(|| builtin_candidates(args, &self.editor, &self.resources, true))
                 .flatten();
-            let command = builtin.as_ref().is_some_and(|(range, _)| {
-                draft.text[..range.start].trim().is_empty()
-                    && draft.text[range.start..].starts_with('/')
-            });
+            let command = slash && builtin.is_some();
             (builtin, command)
         };
         let fallback = fallback.map(|(range, items)| AutocompleteReply::Suggestions {
