@@ -143,6 +143,18 @@ fn utf16_byte_offset(line: &str, mut units: usize) -> Option<usize> {
     (units == 0).then_some(line.len())
 }
 
+/// Native commands carry a leading slash. Pi's provider supplies bare names
+/// because its application step inserts the slash.
+fn pi_command_items(items: &mut [UiAutocompleteItem]) {
+    for item in items {
+        if let Some(name) = item.value.strip_prefix('/') {
+            item.value = name.to_owned();
+        }
+        let label = item.label.as_deref().unwrap_or(&item.value);
+        item.label = Some(label.strip_prefix('/').unwrap_or(label).to_owned());
+    }
+}
+
 fn pi_whitespace(ch: char) -> bool {
     ch == '\u{feff}' || (ch != '\u{0085}' && ch.is_whitespace())
 }
@@ -309,10 +321,17 @@ impl DynamicAutocomplete {
     ) -> bool {
         self.invalidate();
         let id = Uuid::new_v4();
+        let mut provider_fallback = fallback.clone();
+        if command
+            && let Some(AutocompleteReply::Suggestions { items, .. }) = &mut provider_fallback
+        {
+            pi_command_items(items);
+        }
+
         if worker
             .send(json!({
                 "type":"autocomplete", "id":id, "providers":self.providers,
-                "call":call, "fallback":fallback,
+                "call":call, "fallback":provider_fallback,
             }))
             .is_err()
         {
@@ -518,19 +537,26 @@ impl View {
                 let line = before.rsplit_once('\n').map_or(before, |(_, line)| line);
                 let mut editor = Editor::default();
                 editor.replace(line.to_owned());
-                let candidates = catalog_candidates(&editor, &self.autocomplete_providers, *force)
-                    .or_else(|| {
-                        let path = &line[path_token_start(line)..];
-                        let builtin = *force
-                            || slash_name(line)
-                            || path.starts_with(['@', '"', '.'])
-                            || path.contains('/')
-                            || (!line.is_empty() && path.is_empty());
-                        builtin
-                            .then(|| builtin_candidates(args, &editor, &self.resources, !force))
-                            .flatten()
-                    })?;
-                let (range, items) = candidates;
+                let (range, items) = if let Some(catalog) =
+                    catalog_candidates(&editor, &self.autocomplete_providers, *force)
+                {
+                    catalog
+                } else {
+                    let path = &line[path_token_start(line)..];
+                    let slash = slash_name(line);
+                    let builtin = *force
+                        || slash
+                        || path.starts_with(['@', '"', '.'])
+                        || path.contains('/')
+                        || (!line.is_empty() && path.is_empty());
+                    let (range, mut items) = builtin
+                        .then(|| builtin_candidates(args, &editor, &self.resources, !force))
+                        .flatten()?;
+                    if slash && !force {
+                        pi_command_items(&mut items);
+                    }
+                    (range, items)
+                };
                 Some(AutocompleteReply::Suggestions {
                     prefix: line[range].to_owned(),
                     items,
@@ -573,7 +599,11 @@ impl View {
             .ok()
             .filter(|reply| reply.valid_for(&pending.call));
         let native = override_reply.is_none() || event["native_fallback"] == true;
-        let reply = override_reply.or(pending.fallback);
+        let reply = if native {
+            pending.fallback
+        } else {
+            override_reply
+        };
         match (pending.call, reply) {
             (
                 AutocompleteCall::GetSuggestions { force, .. },
@@ -649,6 +679,15 @@ mod tests {
         // These results came from CombinedAutocompleteProvider.applyCompletion
         // at upstream Pi 4fcd17e92, with the same lines, cursor, item, and prefix.
         let samples = [
+            (
+                "plain",
+                " RIGHT",
+                "/hotk",
+                "hotkeys",
+                "hotkeys",
+                "/hotkeys ",
+                " RIGHT",
+            ),
             (
                 "say #m",
                 " RIGHT",

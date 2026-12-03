@@ -297,8 +297,9 @@ follows Pi's `CombinedAutocompleteProvider.applyCompletion` on the original
 line and cursor with the returned prefix and selected item. This includes
 virtual prefixes, UTF-16 prefix lengths, and quoted-path handling. A forwarded
 application uses the draft, cursor, item and prefix supplied to that call.
-An unchanged native built-in or catalog result retains native insertion
-behavior. The editor retains its text if the result would contain an unpaired
+Built-in command suggestions passed to a callback use Pi's bare command
+names because Pi's application adds the slash. An unchanged native
+built-in or catalog result retains its native display and insertion behavior. The editor retains its text if the result would contain an unpaired
 UTF-16 surrogate. Native fallback still protects collapsed paste ranges.
 Enter submits only if the returned prefix starts with `/` and the editor is
 in a slash command-name context.

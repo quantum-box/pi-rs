@@ -3526,7 +3526,7 @@ def autocomplete(request):
         assert!(!root.path().join("autocomplete-slow-finished").exists());
 
         master.write_all(b"\x15/hotk").unwrap();
-        output_until(&mut master, |text| text.contains("Wrapped /hotkeys"));
+        output_until(&mut master, |text| text.contains("Wrapped hotkeys"));
         master.write_all(b"\t").unwrap();
         output_until(&mut master, |text| text.contains("/hotkeys"));
 
@@ -3591,7 +3591,8 @@ def autocomplete(request):
         if call['state'] == ['get',2]:
             assert call['delegatedCall']['draft']['text'] == 'context\n/hotk RIGHT'
             assert call['result']['prefix'] == '/hotk'
-            assert call['result']['items'][0]['value'] == '/hotkeys'
+            assert call['result']['items'][0]['value'] == 'hotkeys'
+            assert call['result']['items'][0]['label'] == 'hotkeys'
             call['result']['items'][0]['label'] = 'Rewritten built-in choice'
             return call['result']
         if call['state'] == ['apply']:
@@ -3637,15 +3638,18 @@ def autocomplete(request):
     if method == 'getSuggestions':
         draft = call['draft']
         before = draft['text'].encode()[:draft['cursor']].decode()
-        if before == '@le':
+        if before in ('@le','/hotk'):
             return {'type':'next'}
         if before == '@leg':
             return {'type':'suggestions','prefix':'@leg',
                     'items':[{'value':'@legacy','label':'Dynamic attachment'}]}
-        if before.endswith(('#m',' plain')):
+        if before.endswith(('#m','plain')):
             return {'type':'delegate', 'call':{
                 'method':'getSuggestions','draft':{'text':'/hotk','cursor':5},'force':False,
-            }, 'state':before.endswith(' plain')}
+            }, 'state':before.endswith('plain')}
+    if method == 'afterNext' and call['call']['draft']['text'] == '/hotk':
+        assert call['result']['items'][0]['value'] == 'hotkeys'
+        return None
     if method == 'afterDelegate':
         result = call['result']
         assert result['prefix'] == '/hotk'
@@ -3659,7 +3663,7 @@ def autocomplete(request):
         assert call['prefix'] == '/hotk'
         remaining = draft['text'].encode()[draft['cursor']:]
         assert remaining == b' RIGHT'
-        assert call['item']['value'] == '/hotkeys'
+        assert call['item']['value'] == 'hotkeys'
         with Path('apply-contexts.txt').open('a', encoding='utf-8') as observed:
             observed.write(draft['text'] + '\n')
         # Exercise the terminal's default application, using the original range.
@@ -3670,8 +3674,8 @@ def autocomplete(request):
         output_until(&mut master, |text| text.contains("Range fixture ready"));
         // Pi prints these results for the original draft and the forwarded /hotk prefix.
         for (before, expected) in [
-            ("say #m", "s/hotkeysX RIGHT"),
-            ("猫 café #m", "猫 ca/hotkeysX RIGHT"),
+            ("say #m", "shotkeysX RIGHT"),
+            ("猫 café #m", "猫 cahotkeysX RIGHT"),
         ] {
             master
                 .write_all(format!("\x05\x15 RIGHT\x01{before}").as_bytes())
@@ -3687,11 +3691,19 @@ def autocomplete(request):
         output_until(&mut master, |text| text.contains("Virtual slash choice"));
         master.write_all(b"\tX").unwrap();
         output_until(&mut master, |text| {
-            completion_terminal_text(text).contains("say /hotkeysX RIGHT")
+            completion_terminal_text(text).contains("say hotkeysX RIGHT")
+        });
+        master.write_all(b"\x05\x15 RIGHT\x01plain\t").unwrap();
+        output_until(&mut master, |text| text.contains("Virtual slash choice"));
+        master.write_all(b"\tX").unwrap();
+        output_until(&mut master, |text| {
+            let text = completion_terminal_text(text);
+            assert!(!text.contains("//hotkeys X RIGHT"));
+            text.contains("/hotkeys X RIGHT")
         });
         assert_eq!(
             std::fs::read_to_string(root.path().join("apply-contexts.txt")).unwrap(),
-            "say #m RIGHT\n猫 café #m RIGHT\nsay plain RIGHT\n",
+            "say #m RIGHT\n猫 café #m RIGHT\nsay plain RIGHT\nplain RIGHT\n",
         );
 
         for (before, label, expected) in [
@@ -3707,6 +3719,15 @@ def autocomplete(request):
                 completion_terminal_text(text).contains(expected)
             });
         }
+
+        master.write_all(b"\x05\x15/hotk").unwrap();
+        output_until(&mut master, |text| text.contains("/hotkeys"));
+        master.write_all(b"\tX").unwrap();
+        output_until(&mut master, |text| {
+            let text = completion_terminal_text(text);
+            assert!(!text.contains("//hotkeysX"));
+            text.contains("/hotkeysX")
+        });
     }
 }
 

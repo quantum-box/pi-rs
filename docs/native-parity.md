@@ -3321,8 +3321,9 @@ lower call or replace its result. The terminal calculates built-in and catalog
 fallback for the forwarded snapshot and keeps a delegated null distinct from
 falling through on the original snapshot. Application of a callback's
 suggestions uses Pi's combined provider semantics on the supplied draft and
-cursor, including virtual prefixes. Unmodified native built-in and catalog
-fallbacks retain native insertion behavior. Native UTF-8 drafts retain their
+cursor, including virtual prefixes. Built-in slash candidates passed to a callback carry bare command names,
+which the combined application prefixes with a slash. Unmodified native
+built-in and catalog results retain their native display and insertion behavior. Native UTF-8 drafts retain their
 text if the upstream operation would split a UTF-16 surrogate pair. Native
 fallback still protects collapsed paste ranges. A virtual prefix must start with
 `/` for Enter to submit a command. Static and default `#` triggers enter the same callback chain. Confirmed application serializes later input
