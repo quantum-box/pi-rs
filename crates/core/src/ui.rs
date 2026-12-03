@@ -70,6 +70,42 @@ pub trait HeaderRenderer: Send + Sync {
     }
 }
 
+/// Read-only layout information for a mounted widget.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WidgetRenderContext {
+    pub width: u16,
+    pub theme: UiRenderTheme,
+}
+
+/// A mounted widget. Returning `None` or empty rows hides it.
+/// The host cancels pending renders and releases this instance when it is unmounted.
+#[async_trait::async_trait]
+pub trait WidgetRenderer: Send + Sync {
+    async fn render(
+        &self,
+        context: &WidgetRenderContext,
+    ) -> ExtensionResult<Option<RenderedExtensionRows>>;
+
+    /// Render until completion or cancellation. Implementations that start
+    /// background work must finish its cleanup before returning.
+    async fn render_with_cancellation(
+        &self,
+        context: &WidgetRenderContext,
+        cancellation: &CancellationToken,
+    ) -> ExtensionResult<Option<RenderedExtensionRows>> {
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => Ok(None),
+            rows = self.render(context) => rows,
+        }
+    }
+}
+
+/// Constructs a widget after the previous renderer for its key has been released.
+pub type WidgetRendererFactory<'a> =
+    dyn Fn() -> Option<std::sync::Arc<dyn WidgetRenderer>> + Sync + 'a;
+
 /// Presentation data drawn from the current workspace and model snapshot.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -559,6 +595,19 @@ pub enum UiRequest {
         #[serde(default, rename = "widgetPlacement")]
         placement: WidgetPlacement,
     },
+    /// Mount a renderer for this key, or clear the widget when disabled.
+    SetWidgetRenderer {
+        #[serde(rename = "widgetKey", alias = "key")]
+        key: String,
+        enabled: bool,
+        #[serde(default, rename = "widgetPlacement")]
+        placement: WidgetPlacement,
+    },
+    /// Request a fresh render of the calling extension's mounted widget.
+    InvalidateWidgetRenderer {
+        #[serde(rename = "widgetKey", alias = "key")]
+        key: String,
+    },
     /// Replace the session header with styled rows. Clear it with `None`.
     SetHeader {
         #[serde(default)]
@@ -687,7 +736,10 @@ impl UiRequest {
         {
             return Err("extension UI selection needs 1–128 options".into());
         }
-        if let Self::SetStatus { key, .. } | Self::SetWidget { key, .. } = self
+        if let Self::SetStatus { key, .. }
+        | Self::SetWidget { key, .. }
+        | Self::SetWidgetRenderer { key, .. }
+        | Self::InvalidateWidgetRenderer { key } = self
             && (key.is_empty() || key.len() > 256)
         {
             return Err("extension UI key must contain 1–256 bytes".into());
@@ -867,6 +919,28 @@ pub enum UiResponse {
 
 #[async_trait::async_trait]
 pub trait ExtensionUi: Send + Sync {
+    /// Mount or clear the widget on behalf of a scoped extension callback.
+    async fn set_widget_renderer(
+        &self,
+        _owner: &str,
+        _key: &str,
+        _placement: WidgetPlacement,
+        _factory: Option<&WidgetRendererFactory<'_>>,
+        _cancellation: &CancellationToken,
+    ) -> ExtensionResult<()> {
+        Err("dynamic widgets are unavailable in this UI".into())
+    }
+
+    /// Invalidate this widget if it belongs to the calling extension.
+    fn invalidate_widget_renderer(
+        &self,
+        _owner: &str,
+        _key: &str,
+        _cancellation: &CancellationToken,
+    ) -> ExtensionResult<()> {
+        Err("dynamic widgets are unavailable in this UI".into())
+    }
+
     /// Mount (or clear) a renderer on behalf of an scoped extension callback.
     fn set_header_renderer(
         &self,

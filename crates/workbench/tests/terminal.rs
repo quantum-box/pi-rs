@@ -3281,6 +3281,9 @@ if '--pi-rs-extension-v1' in sys.argv:
         context = request['context']
         section = request['type'].split('_', 1)[1]
         result = {'lines': [[{'text': f"Mounted {section} {context['width']} {context['theme']['name']}"}]]}
+    if request['type'] == 'render_widget':
+        context = request['context']
+        result = {'lines': [[{'text': f"Widget {request['key']} {context['width']} {context['theme']['name']}", 'color': 'accent'}]]}
     print(json.dumps({'version':1,'response':{'Ok':result}}))
     sys.exit(0)
 event = json.loads(sys.stdin.readline())['request']['event']
@@ -3781,15 +3784,16 @@ fn paste_completion_payload(master: &mut File, mode: &str, token: &str) {
 }
 
 #[test]
-fn autocomplete_rewrite_preserves_collapsed_paste_bytes_in_both_modes() {
+fn autocomplete_and_dynamic_widget_preserve_collapsed_paste_during_resize_in_both_modes() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
-        let (mut master, _process) = start_ui_extension(
+        let (mut master, process) = start_ui_extension(
             root.path(),
             &["--tui-mode", mode],
             r#"
 if event['type'] == 'session_start':
     assert ui('setAutocompleteCallback', key='alias', extension='theme-extension') is True
+    assert ui('setWidgetRenderer', widgetKey='paste', enabled=True, widgetPlacement='belowEditor') is None
     notify('Paste fixture ready')
 "#,
             r#"
@@ -3818,13 +3822,19 @@ def autocomplete(request):
     return None
 "#,
         );
-        output_until(&mut master, |text| text.contains("Paste fixture ready"));
+        output_until(&mut master, |text| {
+            text.contains("Paste fixture ready") && text.contains("Widget paste 110 dark")
+        });
         paste_completion_payload(&mut master, mode, "#m");
         output_until(&mut master, |text| text.contains("Paste rewrite choice"));
+        resize_widget_terminal(&master, &process, 32, 84);
+        output_until(&mut master, |text| text.contains("Widget paste 84 dark"));
         master.write_all(b"\tX").unwrap();
         output_until(&mut master, |text| {
             completion_terminal_text(text).contains("[paste #1 1010 chars]hotkeysX RIGHT")
         });
+        resize_widget_terminal(&master, &process, 32, 96);
+        output_until(&mut master, |text| text.contains("Widget paste 96 dark"));
         master.write_all(b" #w").unwrap();
         output_until(&mut master, |text| text.contains("Expanded paste verified"));
         assert_eq!(
@@ -3836,17 +3846,18 @@ def autocomplete(request):
 }
 
 #[test]
-fn autocomplete_delegated_apply_remaps_collapsed_paste_in_both_modes() {
+fn autocomplete_delegated_apply_remaps_paste_while_dynamic_widget_resizes_in_both_modes() {
     for mode in ["regular", "fullscreen"] {
         for (token, added) in [("#m", ""), ("#s", "猫 ")] {
             let root = tempfile::tempdir().unwrap();
-            let (mut master, _process) = start_ui_extension(
+            let (mut master, process) = start_ui_extension(
                 root.path(),
                 &["--tui-mode", mode],
                 r#"
 if event['type'] == 'session_start':
     for key in ('inner', 'alias'):
         assert ui('setAutocompleteCallback', key=key, extension='theme-extension') is True
+    assert ui('setWidgetRenderer', widgetKey='delegated', enabled=True, widgetPlacement='belowEditor') is None
     notify('Delegated paste ready')
 "#,
                 r#"
@@ -3893,9 +3904,15 @@ def autocomplete(request):
     return None
 "#,
             );
-            output_until(&mut master, |text| text.contains("Delegated paste ready"));
+            output_until(&mut master, |text| {
+                text.contains("Delegated paste ready") && text.contains("Widget delegated 110 dark")
+            });
             paste_completion_payload(&mut master, mode, token);
             output_until(&mut master, |text| text.contains("Delegated paste choice"));
+            resize_widget_terminal(&master, &process, 32, 84);
+            output_until(&mut master, |text| {
+                text.contains("Widget delegated 84 dark")
+            });
             master.write_all(b"\tX #w").unwrap();
             output_until(&mut master, |text| {
                 text.contains("Delegated source verified")
@@ -4022,6 +4039,102 @@ elif event['type'] == 'thinking_level_select' and event['level'] == 'low':
             text.contains("Mounted header 110 light") && text.contains("Mounted footer 110 light")
         });
     }
+}
+
+#[test]
+fn native_dynamic_completion_and_widget_share_the_editor_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut master, process) = start_ui_extension(
+            root.path(),
+            &["--tui-mode", mode],
+            r#"
+if event['type'] == 'session_start':
+    assert ui('setAutocompleteCallback', key='joint', extension='theme-extension', triggers=[]) is True
+    assert ui('setWidgetRenderer', widgetKey='joint', enabled=True, widgetPlacement='belowEditor') is None
+"#,
+            r#"
+def autocomplete(request):
+    assert request['key'] == 'joint'
+    call = request['call']
+    draft = call['draft']
+    cursor = draft['cursor']
+    if call['method'] == 'getSuggestions' and draft['text'] == '#joint':
+        return {'type':'suggestions','prefix':'#joint','items':[
+            {'value':'first','label':'First dynamic choice'},
+            {'value':'second','label':'Second dynamic choice'},
+        ]}
+    if call['method'] == 'applyCompletion' and call['prefix'] == '#joint':
+        text = '[' + call['item']['value'] + ' via callback]'
+        return {'type':'edit','start':0,'end':cursor,'text':text,'cursor':len(text)}
+    return None
+"#,
+        );
+        output_until(&mut master, |text| text.contains("Widget joint 110 dark"));
+        master.write_all(b"#joint").unwrap();
+        output_until(&mut master, |text| text.contains("Second dynamic choice"));
+
+        // Rerender the widget while the completion picker owns editor navigation.
+        resize_widget_terminal(&master, &process, 32, 84);
+        output_until(&mut master, |text| text.contains("Widget joint 84 dark"));
+        master.write_all(b"\x1b[B\t").unwrap();
+        output_until(&mut master, |text| {
+            completion_terminal_text(text).contains("[second via callback]")
+        });
+    }
+}
+
+#[test]
+fn dynamic_widget_renders_through_native_host_at_current_width_and_theme() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut master, process) = start_theme_extension(
+            root.path(),
+            &["--tui-mode", mode],
+            r#"
+if event['type'] == 'session_start':
+    assert ui('setWidgetRenderer', widgetKey='progress', enabled=True, widgetPlacement='belowEditor') is None
+elif event['type'] == 'thinking_level_select' and event['level'] == 'low':
+    assert ui('setTheme', theme='light') == {'success':True}
+elif event['type'] == 'model_select':
+    assert ui('setWidget', widgetKey='progress', widgetLines=['Static replacement']) is None
+"#,
+        );
+        output_until(&mut master, |text| {
+            text.contains("Widget progress 110 dark")
+        });
+        resize_widget_terminal(&master, &process, 32, 76);
+        output_until(&mut master, |text| text.contains("Widget progress 76 dark"));
+        master.write_all(b"/thinking low\r").unwrap();
+        output_until(&mut master, |text| {
+            text.contains("Widget progress 76 light")
+        });
+        master.write_all(b"/model ollama/alternate\r").unwrap();
+        output_until(&mut master, |text| text.contains("Static replacement"));
+    }
+}
+
+#[test]
+fn static_widget_overflow_keeps_executable_callback_running() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut master, process) = start_theme_extension(
+        root.path(),
+        &["--tui-mode", "fullscreen"],
+        r#"
+if event['type'] == 'session_start':
+    for i in range(65):
+        assert ui('setWidget', widgetKey=f'widget-{i}', widgetLines=[f'Static row {i}']) is None
+    assert ui('setWidget', widgetKey='widget-0', widgetLines=None) is None
+    assert ui('setWidget', widgetKey='widget-65', widgetLines=['Added after removal']) is None
+    notify('Static widget callback continued')
+"#,
+    );
+    resize_widget_terminal(&master, &process, 80, 110);
+    output_until(&mut master, |text| {
+        text.contains("too many extension widgets")
+            && text.contains("Static widget callback continued")
+            && text.contains("Added after removal")
+    });
 }
 
 #[test]
