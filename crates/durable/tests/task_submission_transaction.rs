@@ -5993,3 +5993,137 @@ fn task_input_entry_retries_conflict_without_duplicate_or_metadata_loss() {
     );
     driver.shutdown().unwrap();
 }
+
+struct CrossSessionInputEntry {
+    target: Uuid,
+}
+impl Handler for CrossSessionInputEntry {
+    fn run(&self, _: &Task) -> Result<Step, String> {
+        unreachable!()
+    }
+    fn run_with_documents(
+        &self,
+        task: &Task,
+        docs: &mut TaskDocuments<'_>,
+    ) -> Result<Step, String> {
+        if task.checkpoint().phase == "waiting" {
+            return Ok(Step::Succeed(json!(null)));
+        }
+        if let Err(error) = docs.submit_input_entry_to_session_conversation(
+            self.target,
+            Some("cross-entry".into()),
+            "cross metadata".into(),
+            AdmissionOptions::default(),
+            Some(SubmissionNotify {
+                task_id: task.id(),
+                key: "cross-entry-settled".into(),
+            }),
+            pi_rs_durable::input_entry::InputEntry {
+                kind: "app.cross".into(),
+                data: Some(json!({"n":7})),
+            },
+        ) {
+            return Ok(Step::Fail(error.to_string()));
+        }
+        Ok(Step::Wait {
+            checkpoint: Checkpoint {
+                phase: "waiting".into(),
+                data: json!(null),
+            },
+            condition: WaitFor::TypedSleep {
+                until_millis: None,
+                signals: vec![
+                    submission_settled_signal()
+                        .key("cross-entry-settled")
+                        .unwrap(),
+                ],
+            },
+            children: vec![],
+        })
+    }
+}
+
+#[tokio::test]
+async fn same_session_task_input_entry_keeps_metadata_and_notifies() {
+    use std::num::NonZeroUsize;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let (mut h, owner, target, _) = cross_setup(&path);
+    let mut registry = Registry::default();
+    registry.register("cross-entry", true, CrossSessionInputEntry { target });
+    let driver = h.start_tasks(registry).unwrap();
+    let child = task(owner, "cross-entry");
+    driver.submit(&child).unwrap();
+    wait_task(&path, child.id(), |state| {
+        matches!(state, TaskState::Waiting(_))
+    });
+    assert!(h.conversation(owner).unwrap().submissions.is_empty());
+    h.resume_conversation(target, &CancellationToken::new())
+        .await
+        .unwrap();
+    wait_task(&path, child.id(), |state| {
+        matches!(state, TaskState::Succeeded(_))
+    });
+    driver.shutdown().unwrap();
+    drop(h);
+    let h = Harness::open_paused(&path, options()).unwrap();
+    let page = h
+        .session_messages(
+            &h.session_messages_start(target).unwrap(),
+            NonZeroUsize::new(32).unwrap(),
+        )
+        .unwrap();
+    let entry = page.entries.iter().find(|entry| matches!(&entry.message, pi_rs_core::Message::User { content } if content == "cross metadata")).unwrap().input_entry.as_ref().unwrap();
+    assert_eq!(entry.kind, "app.cross");
+    assert_eq!(entry.data, Some(json!({"n":7})));
+    let store = Store::open(&path).unwrap();
+    assert!(
+        TaskStore::new(&store)
+            .read_typed_signal(
+                child.id(),
+                &submission_settled_signal(),
+                "cross-entry-settled"
+            )
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn task_input_entry_rejects_a_conversation_outside_the_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let (mut h, owner, _, _) = cross_setup(&path);
+    let outsider = h
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 10,
+        })
+        .unwrap();
+    let mut registry = Registry::default();
+    registry.register(
+        "cross-entry",
+        true,
+        CrossSessionInputEntry { target: outsider },
+    );
+    let driver = h.start_tasks(registry).unwrap();
+    let child = task(owner, "cross-entry");
+    driver.submit(&child).unwrap();
+    wait_task(&path, child.id(), |state| {
+        matches!(state, TaskState::Failed(_))
+    });
+    assert!(h.conversation(owner).unwrap().submissions.is_empty());
+    assert!(h.conversation(outsider).unwrap().submissions.is_empty());
+    assert!(
+        TaskStore::new(&Store::open(&path).unwrap())
+            .read_typed_signal(
+                child.id(),
+                &submission_settled_signal(),
+                "cross-entry-settled"
+            )
+            .unwrap()
+            .is_none()
+    );
+    driver.shutdown().unwrap();
+}
