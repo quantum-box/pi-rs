@@ -1804,9 +1804,14 @@ The pi-rs `literal` flag preserves the key verbatim.
 
 Each load reads the file afresh and leaves existing clients and snapshots
 usable. The caller owns the lifetime of each client and should load the file
-off the UI thread. Unresolved variable or command references and OAuth entries
-leave the route unconfigured. The SDK host controls ambient environment access,
-OAuth, and any credential writes.
+off the UI thread. A saved empty API-key string leaves only its route
+unconfigured, including when `literal` is set. This matches upstream Pi's
+treatment of an empty stored key as unavailable for authentication. Unresolved
+variable or command references and OAuth entries also leave the route
+unconfigured. The SDK rejects the entire new snapshot if an applicable API key
+has the wrong JSON type or violates SDK key validation, including nonempty keys
+with whitespace or control characters. The SDK host controls ambient environment
+access, OAuth, and any credential writes.
 
 For SDK reloads, the host loads one immutable credential snapshot and builds a
 complete replacement with `ModelClientFactory::catalog` before publishing it.

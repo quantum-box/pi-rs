@@ -563,6 +563,67 @@ fn auth_file_snapshot_binds_only_granted_routes() {
     assert!(grants.load().unwrap().get("compatible", endpoint).is_none());
 }
 
+#[test]
+fn auth_file_empty_saved_keys_leave_other_granted_routes_available() {
+    use pi_rs_workbench::auth_factory::{AuthFileReadGrants, AuthRoute};
+
+    let directory = tempfile::tempdir().unwrap();
+    let endpoint = "https://model.example.test/v1/chat/completions";
+    let grants = AuthFileReadGrants {
+        file: directory.path().join("auth.json"),
+        routes: ["valid", "empty", "literal-empty"]
+            .into_iter()
+            .map(|provider| AuthRoute {
+                provider: provider.into(),
+                endpoint: endpoint.into(),
+            })
+            .collect(),
+    };
+    let mut keys = serde_json::json!({
+        "valid": { "type": "api_key", "key": "Fixture-Valid" },
+        "empty": { "type": "api_key", "key": "" },
+        "literal-empty": { "type": "api_key", "key": "", "literal": true, "endpoint": endpoint },
+    });
+    let write = |keys: &serde_json::Value| {
+        std::fs::write(&grants.file, keys.to_string()).unwrap();
+    };
+    write(&keys);
+    let auth = grants.load().unwrap();
+    assert_eq!(
+        auth.get("valid", endpoint).unwrap().secret(),
+        "Fixture-Valid"
+    );
+    for provider in ["empty", "literal-empty"] {
+        assert!(auth.get(provider, endpoint).is_none());
+    }
+    let factory = ModelClientFactory::new(auth);
+    assert!(
+        factory
+            .client(NativeModelApi::OpenAiChat, "valid", endpoint)
+            .is_ok()
+    );
+    for provider in ["empty", "literal-empty"] {
+        assert!(
+            factory
+                .client(NativeModelApi::OpenAiChat, provider, endpoint)
+                .is_err()
+        );
+    }
+
+    for invalid in [
+        serde_json::json!(" "),
+        serde_json::json!("key\nvalue"),
+        serde_json::json!("é"),
+        serde_json::json!("x".repeat(4097)),
+        serde_json::json!(null),
+        serde_json::json!(42),
+    ] {
+        keys["literal-empty"]["key"] = invalid;
+        write(&keys);
+        assert!(grants.load().is_err());
+    }
+}
+
 #[tokio::test]
 async fn auth_reload_publishes_only_a_complete_catalog_and_keeps_clients_route_bound() {
     use pi_rs::{ModelCatalog, ModelRequest};
