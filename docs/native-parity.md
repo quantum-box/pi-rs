@@ -1580,9 +1580,50 @@ one new handshake and one retry. Loopback checks cover reusing the original
 arguments and native operation ID, stopping after a second 404, and sending
 only one tool request on HTTP 503.
 
-For servers implementing the 2026-07-28 protocol, set
-`"protocolVersion": "2026-07-28"` on the server entry in `mcp.json` to use
-`server/discover` and subscribe to tool catalog changes. Legacy stdio servers
+For MCP 2026-07-28, set `"protocol": "2026-07-28"` in the server entry
+to start with `server/discover`. The existing pi-rs spelling
+`"protocolVersion": "2026-07-28"` still works. When both fields are supplied,
+a non-null `protocolVersion` wins, including when its value is unsupported.
+With neither field set, or with `"protocol": "auto"`, native sends
+`initialize` first. It tries `server/discover` after a matching JSON-RPC
+rejection, an invalid result in a matching initialize response, a valid
+initialize result selecting the stateless revision, or HTTP 400 on the
+initialize POST. Other HTTP failures, broken connections before a rejection,
+unmatched replies, and request timeouts do not select discovery. HTTP
+discovery reuses the client and its proxy and authentication configuration
+with a fresh MCP transport and no legacy session ID. For stdio, discovery
+first uses the same process. If that attempt fails with a rejection or
+connection loss, an omitted protocol setting permits one fresh process.
+Explicit `"auto"` and a discovery timeout suppress this restart. Each
+discovery attempt sends one request for 2026-07-28, even if a -32022 rejection
+lists the same revision in `data.supported`. A JSON-RPC rejection can trigger
+the implicit stdio restart. A successful discovery response listing only
+other revisions does not trigger a restart after a definite stateless signal.
+The first native request keeps ID 0 for older stdio servers. Discovery on
+the same process continues with the next small ID. On HTTP, server requests
+on that request's SSE stream retain their association after ID translation.
+SEP-2260 still rejects restricted requests on unrelated streams. Stdio
+continues to use rmcp's pending-request check because it shares one stream.
+Cancellation preserves the sender's request ID space on both transports.
+Only canonical unsigned decimal strings such as "0" and "8" can match
+numeric client IDs. Server-originated request IDs retain their exact types
+and spelling, including leading zeroes or signs.
+In stateless discovery, native handles inbound cancellations as Pi does.
+It looks up server-originated requests by exact ID and subscriptions by
+normalized client ID. A matching cancellation can end both operations.
+Stdio client cancellations send the original outbound wire ID. Modern HTTP
+cancellations close the corresponding response stream.
+[Pinned Pi receive behavior](https://github.com/earendil-works/pi/blob/c4031cfac9e6cea7141c73dc2548c5c2eef301fd/packages/mcp/src/client.ts#L903-L907).
+Native accepts the upstream legacy revisions and retains 2025-01-01 for
+existing servers that advertise it. An initialize result selecting any
+other unrecognized revision fails before `notifications/initialized`.
+Native
+keeps its 10-second timeout cap per stdio startup attempt and across the
+HTTP startup sequence, along with its existing HTTP retry policy.
+[Pinned Pi negotiation](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/mcp/src/client.ts#L352-L389)
+and [stdio restart](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/coding-agent/src/extensions/mcp/runtime.ts#L357-L392).
+
+Legacy stdio servers
 can send tool-list notifications after the default initialize handshake.
 Unchanged notified catalogs are reused for up to 30 seconds. Legacy HTTP
 servers and connections without an acknowledged subscription keep polling at

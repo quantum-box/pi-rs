@@ -447,3 +447,30 @@
 @@ -337,0 +340,2 @@
 +        let binding = self.proxy_auth_binding.get_or_insert_with(Default::default);
 +        req.extensions_mut().insert(binding.clone());
+--- a/src/async_impl/client.rs
++++ b/src/async_impl/client.rs
+@@ -329,0 +330,2 @@ impl Service<http::Request<Body>> for H3ProxyGuard {
++type StatusObserver = Arc<dyn Fn(http::StatusCode) + Send + Sync>;
++
+@@ -330,0 +333 @@ struct Config {
++    post_status_observer: Option<StatusObserver>,
+@@ -449,0 +453,7 @@ impl ClientBuilder {
++    /// Observe the final HTTP status of POST requests without exposing response data.
++    #[doc(hidden)]
++    pub fn observe_post_status(mut self, observer: impl Fn(http::StatusCode) + Send + Sync + 'static) -> Self {
++        self.config.post_status_observer = Some(Arc::new(observer));
++        self
++    }
++
+@@ -458,0 +469 @@ impl ClientBuilder {
++                post_status_observer: None,
+@@ -1241,0 +1253 @@ impl ClientBuilder {
++                post_status_observer: config.post_status_observer,
+@@ -3156,0 +3169 @@ struct ClientRef {
++    post_status_observer: Option<StatusObserver>,
+@@ -3333,0 +3347,5 @@ impl Future for PendingRequest {
++        if self.method == Method::POST {
++            if let Some(observer) = &self.client.post_status_observer {
++                observer(res.status());
++            }
++        }
