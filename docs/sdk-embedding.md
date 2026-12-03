@@ -437,9 +437,15 @@ wrapper continues to return completed prompt and resume results.
 Subscribe with `AgentSession::subscribe_model_tool_calls()` before starting a
 prompt or a control-triggered run. The receiver yields serializable
 `Arc<ModelToolCallEvent>` values. Correlate them by `(request_id, index)`.
-The request UUID changes on retry. Indices preserve the provider's tool-block
-indices, which can be sparse or use a separate namespace from text and reasoning.
-Calls can be interleaved and end in a different order from their starts.
+The request UUID changes on retry. `index` preserves the provider's tool-block
+index, which can be sparse or use a separate namespace from text and reasoning.
+`contentIndex` gives the tool's position in the assistant content array,
+including preceding text and reasoning blocks. Positions are assigned when a
+block first appears, so interleaved calls keep their positions even if they
+finish in a different order. Completion-only calls receive a position after
+the observed blocks. For custom models that only stream unindexed text and
+reasoning fragments, consecutive fragments of the same kind form one block
+because that stream does not carry boundaries.
 
 - `Start { id, name }` reports the first fragment of the block. Its identity
   fields can be empty or partial.
@@ -456,7 +462,9 @@ blocks as their arguments become available. For models that only report final
 calls with response completion, the SDK matches them by call ID and emits ends
 then. A completion-only call gets a start and end at the first available index.
 For missing or partial IDs, the SDK retains original indices only when the
-pairs are fixed across all maximum one-to-one matches. Ambiguous calls receive
+pairs are fixed across maximum one-to-one matches that honor exact IDs.
+Tied exact matches keep their candidate blocks available for other compatible
+calls. Ambiguous calls receive
 synthesized indices. Failures and cancellation can leave blocks open, and an
 already-ended block can belong to a failed attempt.
 Use committed records to confirm which response was accepted.

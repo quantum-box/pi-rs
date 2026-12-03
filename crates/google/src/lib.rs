@@ -1414,6 +1414,8 @@ impl Google {
             };
             let mut calls = Vec::new();
             let mut call_ids = BTreeSet::new();
+            let mut next_content_index = 0;
+            let mut current_text_kind = None;
             let mut blocks = Vec::new();
             let mut reasoning = String::new();
             let mut total_bytes = 0usize;
@@ -1495,6 +1497,12 @@ impl Google {
                         if thought {
                             report_progress(&progress, &mut last_progress, Progress::Thinking);
                         }
+                        // Pi opens a text or thinking block on a kind change,
+                        // including empty text parts that produce no legacy delta.
+                        if tool_call_boundaries && part["text"].is_string() && current_text_kind != Some(thought) {
+                            next_content_index += 1;
+                            current_text_kind = Some(thought);
+                        }
                         if let Some(text) = part["text"].as_str().filter(|text| !text.is_empty()) {
                             if thought {
                                 reasoning.push_str(text);
@@ -1525,7 +1533,15 @@ impl Google {
                             }
                             let index = calls.len() as u64;
                             calls.push(ToolCall { id: id.clone(), name: name.into(), arguments: arguments.clone() });
-                            yield (ModelEvent::ToolCallDelta(pi_rs_core::ToolCallDelta { index, id, name: name.into(), arguments })).into();
+                            let mut start = pi_rs_core::DetailedModelEvent::from(ModelEvent::ToolCallDelta(
+                                pi_rs_core::ToolCallDelta { index, id, name: name.into(), arguments },
+                            ));
+                            if tool_call_boundaries {
+                                start = start.with_assistant_content_index(next_content_index);
+                                next_content_index += 1;
+                                current_text_kind = None;
+                            }
+                            yield start;
                             if tool_call_boundaries {
                                 yield pi_rs_core::DetailedModelEvent::tool_call_end(index, calls.last().expect("just appended tool call").clone());
                             }
@@ -3297,6 +3313,7 @@ mod tests {
                 json!({"text":" unsigned"}),
                 json!({"text":"","thoughtSignature":"empty-text"}),
                 json!({"thoughtSignature":"signature-only"}),
+                json!({"thought":true,"text":""}),
                 json!({"functionCall":{"name":"read","args":{}},"thoughtSignature":"call"}),
                 json!({"text":"after"}),
             ];
@@ -3354,6 +3371,7 @@ mod tests {
                 assert!(closed.replace(call.clone()).is_none());
                 continue;
             }
+            let position = event.assistant_content_index();
             let pi_rs_core::EnrichedModelEvent::Legacy(event) = event.event else {
                 panic!("expected legacy event");
             };
@@ -3364,12 +3382,15 @@ mod tests {
                     assert_eq!(metadata.reasoning_output_tokens, Some(4));
                     replay = metadata.replay;
                 }
+                ModelEvent::ToolCallDelta(delta) => {
+                    assert_eq!(delta.index, 0);
+                    assert_eq!(position, opt_in.then_some(3));
+                }
                 ModelEvent::Complete { calls, usage } => {
                     assert_eq!(calls.len(), 1);
                     assert_eq!(closed.as_ref(), opt_in.then(|| &calls[0]));
                     assert_eq!(usage.unwrap().output_tokens, 9);
                 }
-                _ => {}
             }
         }
         serve.join().unwrap();
@@ -3395,6 +3416,7 @@ mod tests {
                 json!({"text":" unsigned"}),
                 json!({"text":"","thoughtSignature":"empty-text"}),
                 json!({"thoughtSignature":"signature-only"}),
+                json!({"thought":true,"text":""}),
                 json!({"functionCall":{"name":"read","args":{}},"thoughtSignature":"call"}),
                 json!({"text":"after"}),
             ]

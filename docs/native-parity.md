@@ -1013,9 +1013,16 @@ prompt and resume results.
 
 Pi forwards `toolcall_start`, `toolcall_delta`, and `toolcall_end` during
 assistant message updates. Pi uses positions in the partial message content
-array. The Rust SDK preserves provider indices and identifies the request
-attempt explicitly. It publishes authoritative raw arguments at the provider
-block boundary for Anthropic Messages, OpenAI Responses, Gemini, and Bedrock, or on successful
+array. The Rust SDK exposes the same position as `contentIndex` and retains
+the existing provider `index` and request UUID. For Anthropic Messages and
+OpenAI Responses, block starts establish positions. The Gemini adapter
+groups contiguous text or thinking parts, the Bedrock adapter counts wire
+blocks as they open, and Pi Messages supplies the position directly.
+Custom models with only unindexed fragments use contiguous runs of the
+same kind because they supply no block boundaries.
+
+The SDK publishes authoritative raw arguments at the provider block boundary
+for Anthropic Messages, OpenAI Responses, Gemini, and Bedrock, or on successful
 model completion when only the terminal call list is available. The dedicated
 `subscribe_model_tool_calls()` stream has its own buffer. Failed or aborted
 attempts can leave blocks open, and model block completion carries display data

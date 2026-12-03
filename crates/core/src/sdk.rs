@@ -106,7 +106,10 @@ pub enum AssistantContentUpdate {
 #[non_exhaustive]
 pub struct ModelToolCallEvent {
     pub request_id: Uuid,
+    /// The provider's tool index, or a generated index for completion-only calls.
     pub index: u64,
+    /// The position in the assistant content array, including text and reasoning.
+    pub content_index: u64,
     pub update: ModelToolCallUpdate,
 }
 
@@ -5898,6 +5901,7 @@ tokio::task_local! {
 pub(crate) fn emit_model_tool_call(
     request_id: Uuid,
     index: u64,
+    content_index: u64,
     update: impl FnOnce() -> ModelToolCallUpdate,
 ) {
     let _ = MODEL_TOOL_CALLS.try_with(|weak| {
@@ -5905,6 +5909,7 @@ pub(crate) fn emit_model_tool_call(
             let _ = sender.send(Arc::new(ModelToolCallEvent {
                 request_id,
                 index,
+                content_index,
                 update: update(),
             }));
         }

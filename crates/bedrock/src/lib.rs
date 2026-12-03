@@ -1993,7 +1993,16 @@ impl Bedrock {
                         if index < 0 || calls.contains_key(&index) || text_blocks.contains_key(&index) || reasoning.contains_key(&index) || stopped_blocks.contains(&index) { Err(Error::Model("invalid Bedrock tool index".into()))?; }
                         open_tools.insert(index);
                         let call=ToolCall {id:tool.tool_use_id().into(), name:tool.name().into(), arguments:String::new()};
-                        yield (ModelEvent::ToolCallDelta(ToolCallDelta {index:index as u64,id:call.id.clone(),name:call.name.clone(),arguments:String::new()})).into(); calls.insert(index,call);
+                        let mut start = pi_rs_core::DetailedModelEvent::from(ModelEvent::ToolCallDelta(
+                            ToolCallDelta { index:index as u64, id:call.id.clone(), name:call.name.clone(), arguments:String::new() },
+                        ));
+                        if tool_call_boundaries {
+                            // These maps retain blocks in all three kinds once opened.
+                            let position = calls.len() + text_blocks.len() + reasoning.len();
+                            start = start.with_assistant_content_index(position as u64);
+                        }
+                        yield start;
+                        calls.insert(index,call);
                     },
                     ConverseStreamOutput::ContentBlockDelta(event) => match event.delta {
                         Some(ContentBlockDelta::Text(text)) => { let index=event.content_block_index; if index < 0 || stopped_blocks.contains(&index) || reasoning.contains_key(&index) || calls.contains_key(&index) { Err(Error::Model("invalid Bedrock text block".into()))?; } received=received.saturating_add(text.len()); if received > 4 * 1024 * 1024 { Err(Error::Model("Bedrock stream exceeds size limit".into()))?; } text_blocks.entry(index).or_default().push_str(&text); yield (ModelEvent::Text(text)).into(); },

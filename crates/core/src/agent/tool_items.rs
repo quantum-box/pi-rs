@@ -15,6 +15,14 @@ struct Item {
     closed: bool,
 }
 
+#[derive(Clone, Copy)]
+enum ExactMatch {
+    Closed,
+    Unique(u64),
+    Tied,
+    Missing,
+}
+
 impl ToolItems {
     pub(super) fn observe(&mut self, delta: &ToolCallDelta) -> Option<bool> {
         if let Some(item) = self.items.get_mut(&delta.index) {
@@ -54,21 +62,32 @@ impl ToolItems {
         calls: impl Iterator<Item = &'a ToolCall> + Clone + 'a,
         index_in_use: impl Fn(u64) -> bool + 'a,
     ) -> impl Iterator<Item = (u64, &'a ToolCall, bool)> + 'a {
-        let late_identities = self.match_provisional_calls(calls.clone());
+        let exact: BTreeMap<_, _> = calls
+            .clone()
+            .map(|call| {
+                let mut slots = self.items.iter().filter(|(_, item)| item.id == call.id);
+                let resolution = match slots.next() {
+                    None => ExactMatch::Missing,
+                    Some((_, item))
+                        if item.closed || slots.clone().any(|(_, item)| item.closed) =>
+                    {
+                        ExactMatch::Closed
+                    }
+                    Some((&index, _)) if slots.next().is_none() => ExactMatch::Unique(index),
+                    Some(_) => ExactMatch::Tied,
+                };
+                (call.id.as_str(), resolution)
+            })
+            .collect();
+        let late_identities = self.match_provisional_calls(&exact);
         let mut next_index = 0;
         calls.filter_map(move |call| {
-            let mut exact = self.items.iter().filter(|(_, item)| item.id == call.id);
-            if let Some((&index, item)) = exact.next() {
-                if item.closed {
-                    return None;
+            match exact[call.id.as_str()] {
+                ExactMatch::Closed => return None,
+                ExactMatch::Unique(index) => {
+                    return self.include(call).then_some((index, call, false));
                 }
-                match exact.next() {
-                    None => return self.include(call).then_some((index, call, false)),
-                    Some((_, item)) if item.closed || exact.any(|(_, item)| item.closed) => {
-                        return None;
-                    }
-                    _ => {}
-                }
+                ExactMatch::Tied | ExactMatch::Missing => {}
             }
             if let Some(&index) = late_identities.get(call.id.as_str()) {
                 return self.include(call).then_some((index, call, false));
@@ -87,24 +106,39 @@ impl ToolItems {
 
     fn match_provisional_calls<'a>(
         &self,
-        calls: impl Iterator<Item = &'a ToolCall> + Clone,
+        exact: &BTreeMap<&'a str, ExactMatch>,
     ) -> BTreeMap<&'a str, u64> {
-        // Reserve exact IDs before considering provisional prefixes.
-        let slots: Vec<_> = self
-            .items
+        // Reserve only a uniquely identified slot. A tied exact call can use
+        // any of its exact slots, leaving the other slots available to prefixes.
+        let slots: Vec<_> = self.items.iter()
+            .filter(|(index, item)| {
+                !item.closed && !matches!(exact.get(item.id.as_str()), Some(ExactMatch::Unique(reserved)) if reserved == *index)
+            })
+            .collect();
+        let mut unmatched: Vec<_> = exact
             .iter()
-            .filter(|(_, item)| !item.closed && !calls.clone().any(|call| call.id == item.id))
+            .filter_map(|(&id, resolution)| match resolution {
+                ExactMatch::Tied => Some((id, true)),
+                ExactMatch::Missing => Some((id, false)),
+                _ => None,
+            })
             .collect();
-        let unmatched: Vec<_> = calls
-            .filter(|call| !self.items.values().any(|item| item.id == call.id))
-            .collect();
+        // Start with tied exact calls so extending the matching preserves them.
+        unmatched.sort_by_key(|&(_, tied)| !tied);
         let candidates: Vec<Vec<usize>> = unmatched
             .iter()
-            .map(|call| {
+            .map(|&(id, tied)| {
                 slots
                     .iter()
                     .enumerate()
-                    .filter_map(|(slot, (_, item))| call.id.starts_with(&item.id).then_some(slot))
+                    .filter_map(|(slot, (_, item))| {
+                        let compatible = if tied {
+                            id == item.id
+                        } else {
+                            id.starts_with(&item.id)
+                        };
+                        compatible.then_some(slot)
+                    })
                     .collect()
             })
             .collect();
@@ -135,7 +169,7 @@ impl ToolItems {
                 let mut alternative = matching.clone();
                 alternative[slot] = None;
                 let replaceable = (0..candidates.len()).any(|other| {
-                    (other == call || !matched[other])
+                    (other == call || (!matched[other] && !unmatched[call].1))
                         && augment(
                             other,
                             &candidates,
@@ -144,7 +178,7 @@ impl ToolItems {
                             Some((call, slot)),
                         )
                 });
-                (!replaceable).then_some((unmatched[call].id.as_str(), *slots[slot].0))
+                (!replaceable).then_some((unmatched[call].0, *slots[slot].0))
             })
             .collect()
     }
@@ -180,4 +214,73 @@ fn augment(
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn items(prefixes: impl IntoIterator<Item = (u64, &'static str)>) -> ToolItems {
+        let mut items = ToolItems::default();
+        for (index, prefix) in prefixes {
+            items
+                .observe(&ToolCallDelta {
+                    index,
+                    id: prefix.into(),
+                    name: "tool".into(),
+                    arguments: String::new(),
+                })
+                .expect("fixture block");
+        }
+        items
+    }
+
+    fn call(id: impl Into<String>) -> ToolCall {
+        ToolCall {
+            id: id.into(),
+            name: "tool".into(),
+            arguments: "{}".into(),
+        }
+    }
+
+    #[test]
+    fn tied_exact_slots_remain_candidates_for_other_calls() {
+        for ids in [["a", "ab"], ["ab", "a"]] {
+            let mut items = items([(1000, "a"), (1001, "a"), (1002, "")]);
+            let calls = ids.map(call);
+            let events: Vec<_> = items.finish(calls.iter(), |_| false).collect();
+            assert_eq!(events, [(0, &calls[0], true), (1, &calls[1], true)]);
+        }
+    }
+
+    #[test]
+    fn a_tied_exact_match_can_force_a_different_call_to_close() {
+        let mut items = items([(1000, "a"), (1001, "a"), (1002, "")]);
+        let calls = ["ab", "z", "a"].map(call);
+        let events: Vec<_> = items.finish(calls.iter(), |_| false).collect();
+        assert_eq!(
+            events,
+            [
+                (0, &calls[0], true),
+                (1002, &calls[1], false),
+                (1, &calls[2], true)
+            ]
+        );
+    }
+
+    #[test]
+    fn dense_prefix_matching_at_stream_limits_keeps_ambiguous_slots_open() {
+        let mut items = items((1000..1000 + MAX_ITEMS as u64).map(|index| (index, "a")));
+        let calls: Vec<_> = std::iter::once(call("a"))
+            .chain((1..64).map(|suffix| call(format!("a{suffix}"))))
+            .collect();
+        let events: Vec<_> = items.finish(calls.iter(), |_| false).collect();
+        assert_eq!(events.len(), 64);
+        assert!(
+            events
+                .into_iter()
+                .enumerate()
+                .all(|(expected, (index, _, start))| index == expected as u64 && start)
+        );
+    }
 }

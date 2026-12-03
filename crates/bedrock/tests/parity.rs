@@ -272,6 +272,12 @@ async fn assert_claude_error_tool_image(opt_in: bool) {
         assert!(blocks[4]["text"].as_str().unwrap().contains("Images"));
         assert_eq!(blocks[5]["image"]["source"]["bytes"], "aGVsbG8=");
         let frames = [
+            event("contentBlockDelta", json!({"contentBlockIndex":7,"delta":{"text":"first"}})),
+            event("contentBlockDelta", json!({"contentBlockIndex":4,"delta":{"reasoningContent":{"signature":"only-signature"}}})),
+            event("contentBlockDelta", json!({"contentBlockIndex":5,"delta":{"text":"second"}})),
+            event("contentBlockStop", json!({"contentBlockIndex":7})),
+            event("contentBlockStop", json!({"contentBlockIndex":4})),
+            event("contentBlockStop", json!({"contentBlockIndex":5})),
             event("contentBlockStart", json!({"contentBlockIndex":9,"start":{"toolUse":{"toolUseId":"new-call","name":"lookup"}}})),
             event("contentBlockDelta", json!({"contentBlockIndex":9,"delta":{"toolUse":{"input":"{\"key\":1}"}}})),
             event("contentBlockStop", json!({"contentBlockIndex":9})),
@@ -349,7 +355,14 @@ async fn assert_claude_error_tool_image(opt_in: bool) {
         Some(
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
                 while let Some(event) = stream.next().await {
-                    if let Some((index, call)) = event.unwrap().tool_call_end_ref() {
+                    let event = event.unwrap();
+                if let pi_rs_core::EnrichedModelEvent::Legacy(ModelEvent::ToolCallDelta(delta)) = &event.event
+                    && !delta.id.is_empty()
+                {
+                    assert_eq!(delta.index, 9);
+                    assert_eq!(event.assistant_content_index(), Some(3));
+                }
+                if let Some((index, call)) = event.tool_call_end_ref() {
                         assert_eq!(index, 9);
                         return call.clone();
                     }
@@ -367,6 +380,7 @@ async fn assert_claude_error_tool_image(opt_in: bool) {
     while let Some(event) = stream.next().await {
         let event = event.unwrap();
         assert!(event.tool_call_end_ref().is_none());
+        assert_eq!(event.assistant_content_index(), None);
         assert!(
             !matches!(&event.event, pi_rs_core::EnrichedModelEvent::Legacy(ModelEvent::Text(text)) if text.is_empty())
         );

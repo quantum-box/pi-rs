@@ -1,3 +1,4 @@
+mod content_order;
 mod display_layout;
 mod tool_items;
 use crate::runtime::time as platform_time;
@@ -3984,6 +3985,7 @@ impl Agent<'_> {
         let mut display_candidate = display_layout::Candidate::default();
         let mut tool_delta_bytes = 0_usize;
         let mut tool_items = tool_items::ToolItems::default();
+        let mut content_order = content_order::ContentOrder::default();
         let mut reasoning_delta_bytes = 0_usize;
         let mut text_item_ids = std::collections::HashMap::<u64, usize>::new();
         let mut text_parts = Vec::<String>::new();
@@ -4097,13 +4099,18 @@ impl Agent<'_> {
                 }
                 if let Some((index, call)) = event.tool_call_end_ref() {
                     if retain_reply && tool_items.close(index, call) {
-                        crate::sdk::emit_model_tool_call(request_id, index, || {
+                        let position = content_order.tool(index, event.assistant_content_index());
+                        crate::sdk::emit_model_tool_call(request_id, index, position, || {
                             crate::ModelToolCallUpdate::End { call: call.clone() }
                         });
                     }
                     continue;
                 }
                 let redacted_start = event.is_redacted_start();
+                let content_index_hint = event.assistant_content_index();
+                if retain_reply {
+                    content_order.observe(&event.event);
+                }
                 display_candidate.observe(&event.event);
                 match event.event {
                     EnrichedModelEvent::Legacy(ModelEvent::Text(delta)) => {
@@ -4305,10 +4312,12 @@ impl Agent<'_> {
                                 tool_call: delta.clone()
                             });
                             if let Some(first) = tool_items.observe(&delta) {
+                                let position = content_order.tool(delta.index, content_index_hint);
                                 if first {
                                     crate::sdk::emit_model_tool_call(
                                         request_id,
                                         delta.index,
+                                        position,
                                         || crate::ModelToolCallUpdate::Start {
                                             id: delta.id.clone(),
                                             name: delta.name.clone(),
@@ -4321,6 +4330,7 @@ impl Agent<'_> {
                                     crate::sdk::emit_model_tool_call(
                                         request_id,
                                         delta.index,
+                                        position,
                                         || crate::ModelToolCallUpdate::Delta {
                                             id: if first {
                                                 String::new()
@@ -4369,17 +4379,24 @@ impl Agent<'_> {
                                         || reasoning_item_ids.contains(&index)
                                 },
                             ) {
+                                let position = content_order.tool(index, None);
                                 if needs_start {
-                                    crate::sdk::emit_model_tool_call(request_id, index, || {
-                                        crate::ModelToolCallUpdate::Start {
+                                    crate::sdk::emit_model_tool_call(
+                                        request_id,
+                                        index,
+                                        position,
+                                        || crate::ModelToolCallUpdate::Start {
                                             id: call.id.clone(),
                                             name: call.name.clone(),
-                                        }
-                                    });
+                                        },
+                                    );
                                 }
-                                crate::sdk::emit_model_tool_call(request_id, index, || {
-                                    crate::ModelToolCallUpdate::End { call: call.clone() }
-                                });
+                                crate::sdk::emit_model_tool_call(
+                                    request_id,
+                                    index,
+                                    position,
+                                    || crate::ModelToolCallUpdate::End { call: call.clone() },
+                                );
                             }
                         }
                         return Ok(Reply {

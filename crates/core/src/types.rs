@@ -1023,6 +1023,7 @@ pub type EnrichedModelStream = futures_util::stream::BoxStream<'static, Result<E
 pub struct DetailedModelEvent {
     pub event: EnrichedModelEvent,
     redacted: bool,
+    assistant_content_index: Option<u64>,
     tool_call_end: Option<(u64, ToolCall)>,
 }
 impl DetailedModelEvent {
@@ -1030,6 +1031,7 @@ impl DetailedModelEvent {
         Self {
             event: EnrichedModelEvent::ReasoningStart { index },
             redacted: true,
+            assistant_content_index: None,
             tool_call_end: None,
         }
     }
@@ -1038,8 +1040,21 @@ impl DetailedModelEvent {
         Self {
             event: EnrichedModelEvent::Legacy(ModelEvent::Text(String::new())),
             redacted: false,
+            assistant_content_index: None,
             tool_call_end: Some((index, call)),
         }
+    }
+
+    /// Supply the position of a tool block in the assistant content array when
+    /// the provider has boundaries that the public model events cannot express.
+    pub fn with_assistant_content_index(mut self, index: u64) -> Self {
+        self.assistant_content_index = Some(index);
+        self
+    }
+
+    /// The provider-supplied assistant content position, if present.
+    pub fn assistant_content_index(&self) -> Option<u64> {
+        self.assistant_content_index
     }
 
     /// The detailed-only tool boundary carried by this event, if any.
@@ -1063,6 +1078,7 @@ impl From<EnrichedModelEvent> for DetailedModelEvent {
         Self {
             event,
             redacted: false,
+            assistant_content_index: None,
             tool_call_end: None,
         }
     }

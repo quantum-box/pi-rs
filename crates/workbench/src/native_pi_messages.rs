@@ -230,6 +230,17 @@ impl Transport {
         request: ModelRequest,
         options: RequestOptions,
     ) -> Result<ModelStream> {
+        Ok(pi_rs::legacy_model_events(
+            self.stream_detailed(token, request, options).await?,
+        ))
+    }
+
+    async fn stream_detailed(
+        &self,
+        token: &str,
+        request: ModelRequest,
+        options: RequestOptions,
+    ) -> Result<pi_rs::DetailedModelStream> {
         let error_secrets = pi_rs::provider_error_secrets(
             Some(token),
             options.headers.iter().filter_map(|(name, value)| {
@@ -355,10 +366,10 @@ impl Transport {
                             content.push_str(delta);
                         }
                         if text {
-                            yield ModelEvent::Text(delta.into());
+                            yield (ModelEvent::Text(delta.into())).into();
                         } else {
                             reasoning.push_str(delta);
-                            yield ModelEvent::Reasoning(delta.into());
+                            yield (ModelEvent::Reasoning(delta.into())).into();
                         }
                     }
                     kind @ ("text_end" | "thinking_end") => {
@@ -372,10 +383,10 @@ impl Transport {
                         })?;
                         if !suffix.is_empty() {
                             if text {
-                                yield ModelEvent::Text(suffix.into());
+                                yield (ModelEvent::Text(suffix.into())).into();
                             } else if event["redacted"] != true {
                                 reasoning.push_str(suffix);
-                                yield ModelEvent::Reasoning(suffix.into());
+                                yield (ModelEvent::Reasoning(suffix.into())).into();
                             }
                         }
                         block.raw[key] = json!(content);
@@ -393,18 +404,18 @@ impl Transport {
                         let id = field(&event, "id")?;
                         let name = field(&event, "toolName")?;
                         push_block(&mut blocks, index, Block::start(Kind::Tool, json!({"type":"toolCall","id":id,"name":name,"arguments":{}})))?;
-                        yield ModelEvent::ToolCallDelta(ToolCallDelta {
+                        yield pi_rs::DetailedModelEvent::from(ModelEvent::ToolCallDelta(ToolCallDelta {
                             index: index as u64, id: id.into(), name: name.into(), arguments: String::new(),
-                        });
+                        })).with_assistant_content_index(index as u64);
                     }
                     "toolcall_delta" => {
                         let index = index(&event)?;
                         let block = open(&mut blocks, index, Kind::Tool)?;
                         let delta = field(&event, "delta")?;
                         block.arguments.push_str(delta);
-                        yield ModelEvent::ToolCallDelta(ToolCallDelta {
+                        yield (ModelEvent::ToolCallDelta(ToolCallDelta {
                             index: index as u64, id: String::new(), name: String::new(), arguments: delta.into(),
-                        });
+                        })).into();
                     }
                     "toolcall_end" => {
                         let index = index(&event)?;
@@ -453,8 +464,8 @@ impl Transport {
                             identity: ResolvedModelIdentity { provider: identity, model: requested_model },
                             blocks: replay,
                         }));
-                        yield ModelEvent::Metadata(metadata);
-                        yield ModelEvent::Complete { calls: calls.into_values().collect(), usage };
+                        yield (ModelEvent::Metadata(metadata)).into();
+                        yield (ModelEvent::Complete { calls: calls.into_values().collect(), usage }).into();
                         return;
                     }
                     "error" => {
@@ -538,6 +549,25 @@ impl Model for HostModel {
     async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
         self.transport
             .stream(
+                &self.token,
+                request,
+                RequestOptions {
+                    thinking: self.thinking.clone(),
+                    ..RequestOptions::default()
+                },
+            )
+            .await
+    }
+
+    async fn stream_detailed_in_session_with_identity(
+        &self,
+        _request_id: uuid::Uuid,
+        _session_id: uuid::Uuid,
+        _external_id: &str,
+        request: ModelRequest,
+    ) -> Result<pi_rs::DetailedModelStream> {
+        self.transport
+            .stream_detailed(
                 &self.token,
                 request,
                 RequestOptions {

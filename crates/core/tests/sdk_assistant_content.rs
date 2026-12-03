@@ -420,8 +420,16 @@ async fn model_tool_blocks_publish_early_ends_and_authoritative_completion_argum
             start(0),
             delta(0, "before"),
             end(0, "before"),
+            event(EnrichedModelEvent::ReasoningStart { index: 9 }),
             tool_fragment(9, "call_", ""),
             tool_fragment(3, "b", "{"),
+            start(42),
+            delta(42, "parallel text"),
+            end(42, "parallel text"),
+            event(EnrichedModelEvent::ReasoningEnd {
+                index: 9,
+                content: String::new(),
+            }),
             tool_fragment(9, "", r#"{ "a": 1 }"#),
             event(EnrichedModelEvent::Legacy(ModelEvent::ToolCallDelta(
                 pi_rs_core::ToolCallDelta {
@@ -449,7 +457,7 @@ async fn model_tool_blocks_publish_early_ends_and_authoritative_completion_argum
     let mut progress = session.subscribe_tool_progress();
     let receive = async {
         let first = tool_calls.recv().await.unwrap();
-        assert_eq!(first.index, 9);
+        assert_eq!((first.index, first.content_index), (9, 2));
         assert_eq!(
             first.update,
             Start {
@@ -459,7 +467,7 @@ async fn model_tool_blocks_publish_early_ends_and_authoritative_completion_argum
         );
         assert_eq!(
             serde_json::to_value(&*first).unwrap(),
-            serde_json::json!({"requestId": first.request_id, "index":9, "update":{"type":"start","id":"call_","name":"fixture_tool"}})
+            serde_json::json!({"requestId": first.request_id, "index":9, "contentIndex":2, "update":{"type":"start","id":"call_","name":"fixture_tool"}})
         );
         for (index, update) in [
             (
@@ -497,6 +505,14 @@ async fn model_tool_blocks_publish_early_ends_and_authoritative_completion_argum
         ] {
             let item = tool_calls.recv().await.unwrap();
             assert_eq!(
+                item.content_index,
+                match index {
+                    9 => 2,
+                    3 => 3,
+                    _ => 5,
+                }
+            );
+            assert_eq!(
                 (item.request_id, item.index, &item.update),
                 (first.request_id, index, &update)
             );
@@ -516,6 +532,14 @@ async fn model_tool_blocks_publish_early_ends_and_authoritative_completion_argum
         ] {
             let item = tool_calls.recv().await.unwrap();
             assert_eq!(
+                item.content_index,
+                match index {
+                    9 => 2,
+                    3 => 3,
+                    _ => 5,
+                }
+            );
+            assert_eq!(
                 (item.request_id, item.index, &item.update),
                 (first.request_id, index, &update)
             );
@@ -530,7 +554,7 @@ async fn model_tool_blocks_publish_early_ends_and_authoritative_completion_argum
     assert_eq!(result.unwrap(), "done");
     assert_eq!(tool_calls.try_recv().unwrap_err(), TryRecvError::Empty);
     assert_eq!(progress.try_recv().unwrap_err(), TryRecvError::Empty);
-    assert_eq!(std::iter::from_fn(|| content.try_recv().ok()).count(), 5);
+    assert_eq!(std::iter::from_fn(|| content.try_recv().ok()).count(), 10);
     let legacy_fragments: Vec<_> = std::iter::from_fn(|| regular.try_recv().ok())
         .filter_map(|event| match event {
             SessionEvent::ToolCallDelta(delta) => Some(delta),
@@ -682,6 +706,7 @@ async fn model_tool_completion_matches_only_unambiguous_provisional_indices() {
         for (index, prefix) in [9, 3].into_iter().zip(prefixes) {
             let event = events.try_recv().unwrap();
             assert_eq!(event.index, index);
+            assert_eq!(event.content_index, if index == 9 { 0 } else { 1 });
             assert!(matches!(&event.update, Start { id, .. } if id == prefix));
         }
         for (fallback, (call, expected)) in calls.into_iter().zip(expected).enumerate() {
@@ -692,7 +717,16 @@ async fn model_tool_completion_matches_only_unambiguous_provisional_indices() {
                 assert!(matches!(&event.update, Start { id, .. } if id == &call.id));
             }
             let event = events.try_recv().unwrap();
-            assert_eq!((event.index, &event.update), (index, &End { call }));
+            let position = match expected {
+                Some(9) => 0,
+                Some(3) => 1,
+                None => 2 + fallback as u64,
+                _ => unreachable!("fixture index"),
+            };
+            assert_eq!(
+                (event.index, event.content_index, &event.update),
+                (index, position, &End { call })
+            );
         }
         assert_eq!(events.try_recv().unwrap_err(), TryRecvError::Empty);
     }
