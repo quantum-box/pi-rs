@@ -1160,3 +1160,114 @@ async fn both_sdk_subscriptions_survive_preflight_retry_recovery_with_stable_pos
     assert_eq!(calls.try_recv().unwrap_err(), TryRecvError::Closed);
     assert!(matches!(compactions.try_recv(), Err(TryRecvError::Closed)));
 }
+
+#[tokio::test]
+async fn explicit_positions_remain_exact_after_many_legacy_hints_and_retry() {
+    for revisit in [false, true] {
+        for subscribe in [false, true] {
+            let legacy = |hint| {
+                Ok(DetailedModelEvent::from(ModelEvent::Text(String::new()))
+                    .with_assistant_content_index(hint))
+            };
+            let tool = |hint| {
+                tool_fragment(7, "fixture", "{}")
+                    .map(|event| event.with_assistant_content_index(hint))
+            };
+            let mut retry: Vec<_> = (0..256).map(legacy).collect();
+            let expected = if revisit {
+                retry.extend([legacy(256), legacy(257), legacy(256)]);
+                258
+            } else {
+                retry.push(legacy(1000));
+                256
+            };
+            retry.extend([
+                tool(expected),
+                Ok(DetailedModelEvent::tool_call_end(
+                    7,
+                    tool_call("fixture", "{}"),
+                )),
+                delta(900, "done"),
+                complete(),
+            ]);
+            let model = ScriptedModel::new(vec![
+                vec![tool(3), Err(Error::RetryableModel("fixture retry".into()))],
+                retry,
+                vec![tool(0), delta(900, "again"), complete()],
+            ]);
+            let mut session = SessionBuilder::new(Arc::new(model), "fixture")
+                .in_memory()
+                .unwrap();
+            session
+                .controls()
+                .set_retry_settings(RetrySettings {
+                    enabled: true,
+                    max_retries: 1,
+                    base_delay_ms: 0,
+                    max_agent_delay_ms: 0,
+                })
+                .unwrap();
+            let mut listener = subscribe.then(|| session.subscribe_model_tool_calls());
+            assert_eq!(session.prompt("test").await.unwrap(), "done");
+            if let Some(events) = &mut listener {
+                let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+                assert_eq!(events.len(), 5);
+                assert_eq!(events[0].content_index, 3);
+                assert_ne!(events[0].request_id, events[2].request_id);
+                assert!(
+                    events[2..]
+                        .iter()
+                        .all(|event| event.request_id == events[2].request_id)
+                );
+                assert!(
+                    events[2..]
+                        .iter()
+                        .all(|event| event.content_index == expected)
+                );
+            }
+            assert_eq!(session.prompt("again").await.unwrap(), "again");
+            if let Some(events) = &mut listener {
+                assert_eq!(events.try_recv().unwrap().content_index, 0);
+            }
+        }
+    }
+}
+#[tokio::test]
+async fn fragmented_layout_keeps_the_answer_and_finishes_already_published_calls() {
+    for subscribe in [false, true] {
+        let shown = tool_call("shown", "{}");
+        let hidden = tool_call("hidden", "{}");
+        let mut events = vec![tool_fragment(7, "shown", "{}")];
+        events.extend((1..=1100).map(|i| Ok(DetailedModelEvent::assistant_content_start(i * 10))));
+        events.extend([
+            tool_fragment(8, "hidden", "{}"),
+            Ok(DetailedModelEvent::tool_call_end(7, shown.clone())),
+            Ok(DetailedModelEvent::tool_call_end(8, hidden.clone())),
+            event(EnrichedModelEvent::Legacy(ModelEvent::Complete {
+                calls: vec![shown.clone(), hidden],
+                usage: None,
+            })),
+        ]);
+        let model = ScriptedModel::new(vec![events, vec![delta(0, "done"), complete()]]);
+        let mut session = SessionBuilder::new(Arc::new(model), "fixture")
+            .in_memory()
+            .unwrap();
+        let mut listener = subscribe.then(|| session.subscribe_model_tool_calls());
+        assert_eq!(session.prompt("test").await.unwrap(), "done");
+        if let Some(listener) = &mut listener {
+            let start = listener.try_recv().unwrap();
+            let delta = listener.try_recv().unwrap();
+            let end = listener.try_recv().unwrap();
+            assert!(
+                [&start, &delta, &end]
+                    .iter()
+                    .all(|event| event.index == 7 && event.content_index == 0)
+            );
+            assert_eq!(
+                end.update,
+                pi_rs_core::ModelToolCallUpdate::End { call: shown }
+            );
+            assert_eq!(listener.try_recv().unwrap_err(), TryRecvError::Empty);
+        }
+    }
+}

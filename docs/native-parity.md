@@ -1043,10 +1043,11 @@ OpenAI Responses, block starts establish positions. The Gemini adapter
 groups contiguous text or thinking parts, the Bedrock adapter counts wire
 blocks as they open, and Pi Messages supplies the position directly. Text, thinking, and
 tools share the same occupied positions, including provider blocks that open
-without a visible text fragment. After 256 explicitly positioned legacy blocks,
-the SDK allocates legacy positions sequentially and continues the response.
-Gemini's contiguous positions remain exact across this boundary. Sparse or
-revisited overflow hints can affect later tool positions.
+without a visible text fragment. The tracker compresses adjacent positions and
+legacy hints into runs and keeps sparse hints exact within a bounded budget.
+If fragmentation exceeds that budget, the SDK retains previously assigned tool
+positions and omits new tool blocks from the subscription for that request.
+The model response and tool execution continue.
 Custom models with only unindexed fragments use contiguous runs of the
 same kind because they supply no block boundaries.
 

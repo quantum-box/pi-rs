@@ -707,3 +707,108 @@ async fn custom_headers_are_signed_and_cannot_override_authentication() {
         server.await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn interleaved_delta_keeps_the_bedrock_tool_position() {
+    for subscribe in [false, true] {
+        assert_interleaved_delta_position(subscribe).await;
+    }
+}
+
+async fn assert_interleaved_delta_position(subscribe: bool) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        for round in 0..2 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut reader = tokio::io::BufReader::new(&mut socket);
+            let mut content_length = 0;
+            loop {
+                use tokio::io::AsyncBufReadExt;
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).await.unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    content_length = value.trim().parse().unwrap();
+                }
+            }
+            reader
+                .read_exact(&mut vec![0; content_length])
+                .await
+                .unwrap();
+            let mut frames = vec![event("messageStart", json!({"role":"assistant"}))];
+            if round == 0 {
+                for i in 0..258 {
+                    frames.push(event(
+                        "contentBlockDelta",
+                        json!({"contentBlockIndex":i, "delta":{"text":""}}),
+                    ));
+                }
+                frames.push(event(
+                    "contentBlockDelta",
+                    json!({"contentBlockIndex":256, "delta":{"text":"visible"}}),
+                ));
+                for i in 0..258 {
+                    frames.push(event("contentBlockStop", json!({"contentBlockIndex":i})));
+                }
+                frames.push(event("contentBlockStart", json!({"contentBlockIndex":258, "start":{"toolUse":{"toolUseId":"id","name":"lookup"}}})));
+                frames.push(event(
+                    "contentBlockDelta",
+                    json!({"contentBlockIndex":258, "delta":{"toolUse":{"input":"{}"}}}),
+                ));
+                frames.push(event("contentBlockStop", json!({"contentBlockIndex":258})));
+                frames.push(event("messageStop", json!({"stopReason":"tool_use"})));
+            } else {
+                frames.push(event(
+                    "contentBlockDelta",
+                    json!({"contentBlockIndex":0,"delta":{"text":"done"}}),
+                ));
+                frames.push(event("contentBlockStop", json!({"contentBlockIndex":0})));
+                frames.push(event("messageStop", json!({"stopReason":"end_turn"})));
+            }
+            let frames = frames.concat();
+            socket.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/vnd.amazon.eventstream\r\ncontent-length: {}\r\n\r\n",frames.len()).as_bytes()).await.unwrap();
+            socket.write_all(&frames).await.unwrap();
+        }
+    });
+    let config = aws_sdk_bedrockruntime::Config::builder()
+        .behavior_version_latest()
+        .region(aws_sdk_bedrockruntime::config::Region::new("us-east-1"))
+        .credentials_provider(aws_credential_types::Credentials::new(
+            "test", "secret", None, None, "test",
+        ))
+        .endpoint_url(format!("http://{addr}"))
+        .build();
+    let model = Bedrock::new(aws_sdk_bedrockruntime::Client::from_conf(config))
+        .with_model_name(PROFILE_ARN, Some("Claude Sonnet"));
+    let mut session = pi_rs_core::SessionBuilder::new(std::sync::Arc::new(model), PROFILE_ARN)
+        .in_memory()
+        .unwrap();
+    let mut events = subscribe.then(|| session.subscribe_model_tool_calls());
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(10), session.prompt("test"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(answer, "done");
+    if let Some(events) = &mut events {
+        use pi_rs_core::ModelToolCallUpdate;
+        let start = events.try_recv().unwrap();
+        let delta = events.try_recv().unwrap();
+        let end = events.try_recv().unwrap();
+        for event in [&start, &delta, &end] {
+            assert_eq!((event.index, event.content_index), (258, 258));
+            assert_eq!(event.request_id, start.request_id);
+        }
+        assert!(matches!(&end.update, ModelToolCallUpdate::End { call }
+            if call.id == "id" && call.arguments == "{}"));
+        assert_eq!(
+            events.try_recv().unwrap_err(),
+            tokio::sync::broadcast::error::TryRecvError::Empty
+        );
+    }
+    server.await.unwrap();
+}

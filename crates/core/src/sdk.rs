@@ -6169,9 +6169,12 @@ tokio::task_local! {
 pub(crate) fn emit_model_tool_call(
     request_id: Uuid,
     index: u64,
-    content_index: u64,
+    content_index: Option<u64>,
     update: impl FnOnce() -> ModelToolCallUpdate,
 ) {
+    let Some(content_index) = content_index else {
+        return;
+    };
     let _ = MODEL_TOOL_CALLS.try_with(|weak| {
         if let Some(sender) = weak.upgrade().filter(|sender| sender.receiver_count() != 0) {
             let _ = sender.send(Arc::new(ModelToolCallEvent {

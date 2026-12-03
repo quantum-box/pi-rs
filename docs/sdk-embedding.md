@@ -473,12 +473,12 @@ earlier blocks. Completion-only calls receive a position after
 the observed blocks. For custom models that only stream unindexed text and
 reasoning fragments, consecutive fragments of the same kind form one block
 because that stream does not carry boundaries. A hint arriving in the middle of an adjacent
-run identifies that block without allocating a second position. The tracker retains up to
-256 distinct legacy hints plus the latest overflow hint. After 256 explicitly
-positioned legacy blocks, including empty ones, new legacy positions are
-assigned sequentially. This preserves positions for contiguous provider blocks.
-For sparse or revisited hints beyond the tracking budget, later tool positions
-can differ from the provider layout. Responses continue to completion.
+run identifies that block without allocating a second position. The tracker compresses adjacent positions and legacy hints into runs.
+Sparse hints reserve their exact positions while the layout fits the tracking
+budget. If either run map exceeds 1,024 entries, the subscription omits tool
+blocks whose positions have yet to be assigned for that request. Already
+assigned blocks continue to report updates at their original positions.
+Response content and tool execution continue, and a retry starts fresh.
 
 - `Start { id, name }` reports the first fragment of the block. Its identity
   fields can be empty or partial.
