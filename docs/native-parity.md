@@ -1546,6 +1546,9 @@ on that request's SSE stream retain their association after ID translation.
 SEP-2260 still rejects restricted requests on unrelated streams. Stdio
 continues to use rmcp's pending-request check because it shares one stream.
 Cancellation preserves the sender's request ID space on both transports.
+Only canonical unsigned decimal strings such as "0" and "8" can match
+numeric client IDs. Server-originated request IDs retain their exact types
+and spelling, including leading zeroes or signs.
 For stateless discovery, an untagged server cancellation targets a live
 server-originated request first, while an explicitly tagged cancellation
 can end the matching client subscription. When they share a wire ID,

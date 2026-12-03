@@ -254,7 +254,23 @@ async fn test_directions(http: bool) {
             .await
             .unwrap()
         };
-        for _ in 0..4 {
+        let mut subscription = service
+            .listen(SubscriptionFilter::builder().tools_list_changed().build())
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                subscription.next().await.unwrap(),
+                Some(rmcp::model::ServerNotification::ToolListChangedNotification(_))
+            ),
+            "a noncanonical string cancelled subscription 2"
+        );
+        assert!(subscription.next().await.unwrap().is_none());
+        assert!(matches!(
+            subscription.end(),
+            Some(rmcp::service::SubscriptionEnd::Cancelled)
+        ));
+        for _ in 0..3 {
             service.list_tools(None).await.unwrap();
         }
         let handle = service
@@ -305,7 +321,31 @@ async fn test_directions(http: bool) {
                 "supportedVersions":["2026-07-28"],"capabilities":{"tools":{}}
             }}),
         );
-        for id in 2..5 {
+        let (subscribe, reply) = wire.next().await;
+        assert_eq!(subscribe["method"], "subscriptions/listen");
+        assert_eq!(subscribe["id"], 2);
+        let subscription = wire.stream(reply);
+        let sub_meta = json!({"io.modelcontextprotocol/subscriptionId": 2});
+        subscription.send(
+            json!({"jsonrpc":"2.0","method":"notifications/subscriptions/acknowledged",
+            "params":{"notifications":{"toolsListChanged":true},"_meta":sub_meta}}),
+        );
+        for id in ["02", "+2", "-0"] {
+            subscription.send(cancel(json!(id)));
+        }
+        let mut bad_tag = cancel(json!(2));
+        bad_tag["params"]["_meta"] = json!({"io.modelcontextprotocol/subscriptionId": "02"});
+        subscription.send(bad_tag);
+        let mut bad_id = cancel(json!("02"));
+        bad_id["params"]["_meta"] = sub_meta.clone();
+        subscription.send(bad_id);
+        subscription.send(
+            json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed",
+            "params":{"_meta":sub_meta}}),
+        );
+        subscription.send(cancel(json!("2")));
+
+        for id in 3..5 {
             let (list, reply) = wire.next().await;
             assert_eq!(list["method"], "tools/list");
             assert_eq!(list["id"], id);
@@ -318,8 +358,12 @@ async fn test_directions(http: bool) {
         events.send(elicit(json!(4), "keep"));
         events.send(elicit(json!(5), "cancel"));
         events.send(elicit(json!("5"), "keep string"));
+        events.send(elicit(json!("+5"), "keep sign"));
+        events.send(elicit(json!("05"), "keep padding"));
+        events.send(elicit(json!(0), "keep numeric zero"));
+        events.send(elicit(json!("-0"), "cancel negative zero"));
         let mut pending = HashMap::new();
-        for _ in 0..3 {
+        for _ in 0..7 {
             let prompt = ui.recv().await.unwrap();
             pending.insert(
                 prompt.title.lines().next().unwrap().to_owned(),
@@ -334,7 +378,19 @@ async fn test_directions(http: bool) {
         assert_eq!(cancelled["result"]["action"], "cancel");
         Wire::accept(reply);
         assert!(pending.remove("cancel").unwrap().is_closed());
-        for title in ["keep", "keep string"] {
+        events.send(cancel(json!("-0")));
+        let (cancelled, reply) = wire.next().await;
+        assert_eq!(cancelled["id"], "-0");
+        assert_eq!(cancelled["result"]["action"], "cancel");
+        Wire::accept(reply);
+        assert!(pending.remove("cancel negative zero").unwrap().is_closed());
+        for title in [
+            "keep",
+            "keep string",
+            "keep sign",
+            "keep padding",
+            "keep numeric zero",
+        ] {
             pending
                 .remove(title)
                 .unwrap()
@@ -342,13 +398,22 @@ async fn test_directions(http: bool) {
                 .unwrap();
         }
         let mut accepted = BTreeSet::new();
-        for _ in 0..2 {
+        for _ in 0..5 {
             let (response, reply) = wire.next().await;
             assert_eq!(response["result"]["action"], "accept");
             accepted.insert(response["id"].to_string());
             Wire::accept(reply);
         }
-        assert_eq!(accepted, BTreeSet::from(["4".into(), "\"5\"".into()]));
+        assert_eq!(
+            accepted,
+            BTreeSet::from([
+                "0".into(),
+                "4".into(),
+                "\"5\"".into(),
+                "\"+5\"".into(),
+                "\"05\"".into()
+            ])
+        );
         assert!(ui.try_recv().is_err());
         // The simultaneous outbound tools/list with wire ID 5 still completes.
         events.send(empty_tools(&list["id"]));
@@ -375,11 +440,15 @@ async fn test_directions(http: bool) {
         assert_eq!(subscribe["method"], "subscriptions/listen");
         assert_eq!(subscribe["id"], 8);
         let events = wire.stream(reply);
-        let sub_meta = json!({"io.modelcontextprotocol/subscriptionId":8});
+        let sub_meta = json!({"io.modelcontextprotocol/subscriptionId":"8"});
         events.send(
             json!({"jsonrpc":"2.0","method":"notifications/subscriptions/acknowledged",
             "params":{"notifications":{"toolsListChanged":true},"_meta":sub_meta}}),
         );
+        events.send(cancel(json!("+8")));
+        let mut bad_tag = cancel(json!(8));
+        bad_tag["params"]["_meta"] = json!({"io.modelcontextprotocol/subscriptionId": "+8"});
+        events.send(bad_tag);
         events.send(elicit(json!("8"), "subscription overlap"));
         let prompt = ui.recv().await.unwrap();
         assert!(prompt.title.starts_with("subscription overlap"));

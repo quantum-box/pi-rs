@@ -181,12 +181,24 @@ impl<T: Transport<RoleClient>> Transport<RoleClient> for InitializeTransport<T> 
     }
 
     async fn receive(&mut self) -> Option<ServerJsonRpcMessage> {
-        let message = self
-            .inner
-            .as_mut()
-            .expect("MCP transport")
-            .receive()
-            .await?;
+        let message = loop {
+            let mut message = self
+                .inner
+                .as_mut()
+                .expect("MCP transport")
+                .receive()
+                .await?;
+            match normalize_response_id(&mut message) {
+                Ok(()) => break message,
+                Err(id) if self.initialize_id.is_some() => {
+                    // Preserve an uncorrelated rejection for HTTP 400
+                    // classification without letting rmcp match this ID.
+                    *id = RequestId::Number(-1);
+                    break message;
+                }
+                Err(_) => continue,
+            }
+        };
         let Some(expected) = self.initialize_id.clone() else {
             return Some(message);
         };
@@ -286,13 +298,41 @@ impl<T> DiscoveryTransport<T> {
 #[derive(Clone)]
 pub(super) struct ServerRequestCancellation(pub(super) pi_rs::CancellationToken);
 
+// Pi aliases canonical unsigned decimal echoes of its numeric request IDs.
+fn canonical_client_number(text: &str) -> Option<i64> {
+    match text.as_bytes() {
+        [b'0'] => Some(0),
+        [b'1'..=b'9', ..] => text.parse().ok(),
+        _ => None,
+    }
+}
+
 fn client_request_id(id: &RequestId) -> RequestId {
     match id {
-        RequestId::String(text) => text
-            .parse::<i64>()
-            .map_or_else(|_| id.clone(), RequestId::Number),
+        RequestId::String(text) => {
+            canonical_client_number(text).map_or_else(|| id.clone(), RequestId::Number)
+        }
         RequestId::Number(_) => id.clone(),
     }
+}
+
+fn normalize_response_id(
+    message: &mut ServerJsonRpcMessage,
+) -> std::result::Result<(), &mut RequestId> {
+    let id = match message {
+        ServerJsonRpcMessage::Response(response) => Some(&mut response.id),
+        ServerJsonRpcMessage::Error(error) => error.id.as_mut(),
+        _ => None,
+    };
+    if let Some(id @ RequestId::String(_)) = id {
+        if let RequestId::Number(number) = client_request_id(id) {
+            *id = RequestId::Number(number);
+        } else if matches!(id, RequestId::String(text) if text.parse::<i64>().is_ok()) {
+            // rmcp would otherwise accept an alias such as "+2" or "02".
+            return Err(id);
+        }
+    }
+    Ok(())
 }
 
 impl<T> DiscoveryTransport<T> {
@@ -325,17 +365,13 @@ impl<T> DiscoveryTransport<T> {
         }
         self.subscriptions.remove(&wire_id);
         *id = wire_id;
-        if self.after_initialize {
-            retreat(id);
-        }
+        translate_client_id(id, self.after_initialize);
         true
     }
 }
 
 fn matches_request_id(expected: &RequestId, received: &RequestId) -> bool {
-    expected == received
-        || matches!((expected, received), (RequestId::Number(number), RequestId::String(text))
-            if text.parse::<i64>() == Ok(*number))
+    expected == received || *expected == client_request_id(received)
 }
 
 fn advance(id: &mut RequestId) {
@@ -344,19 +380,15 @@ fn advance(id: &mut RequestId) {
     }
 }
 
-fn retreat(id: &mut RequestId) {
+fn translate_client_id(id: &mut RequestId, after_initialize: bool) {
+    *id = client_request_id(id);
     // Wire ID zero belonged to initialize. Translating it to -1 prevents
     // a late initialize reply from matching the discovery request.
-    match id {
-        RequestId::Number(number) if *number >= 0 => *number -= 1,
-        RequestId::String(text) => {
-            if let Ok(number) = text.parse::<i64>()
-                && number >= 0
-            {
-                *text = Arc::from((number - 1).to_string());
-            }
-        }
-        _ => {}
+    if after_initialize
+        && let RequestId::Number(number) = id
+        && *number >= 0
+    {
+        *number -= 1;
     }
 }
 
@@ -413,6 +445,9 @@ impl<T: Transport<RoleClient>> Transport<RoleClient> for DiscoveryTransport<T> {
     async fn receive(&mut self) -> Option<ServerJsonRpcMessage> {
         let mut message = loop {
             let mut message = self.inner.receive().await?;
+            if normalize_response_id(&mut message).is_err() {
+                continue;
+            }
             match &mut message {
                 ServerJsonRpcMessage::Request(request) if self.discover_id.is_none() => {
                     let std::collections::hash_map::Entry::Vacant(entry) =
@@ -470,40 +505,37 @@ impl<T: Transport<RoleClient>> Transport<RoleClient> for DiscoveryTransport<T> {
         ) {
             self.discover_id = None;
         }
-        if self.after_initialize {
-            match &mut message {
-                ServerJsonRpcMessage::Response(response) => {
-                    retreat(&mut response.id);
-                    if let ServerResult::SubscriptionsListenResult(result) = &mut response.result
-                        && let Some(mut id) = result.meta.subscription_id()
-                    {
-                        retreat(&mut id);
-                        result.meta.set_subscription_id(id);
-                    }
+        match &mut message {
+            ServerJsonRpcMessage::Response(response) => {
+                translate_client_id(&mut response.id, self.after_initialize);
+                if let ServerResult::SubscriptionsListenResult(result) = &mut response.result
+                    && let Some(mut id) = result.meta.subscription_id()
+                {
+                    translate_client_id(&mut id, self.after_initialize);
+                    result.meta.set_subscription_id(id);
                 }
-                ServerJsonRpcMessage::Error(error) => {
-                    if let Some(id) = &mut error.id {
-                        retreat(id);
-                    }
+            }
+            ServerJsonRpcMessage::Error(error) => {
+                if let Some(id) = &mut error.id {
+                    translate_client_id(id, self.after_initialize);
                 }
-                ServerJsonRpcMessage::Notification(notification) => {
-                    let notification = &mut notification.notification;
-                    let meta = notification.get_meta_mut();
-                    if let Some(mut id) = meta.subscription_id() {
-                        retreat(&mut id);
-                        meta.set_subscription_id(id);
-                    }
+            }
+            ServerJsonRpcMessage::Notification(notification) => {
+                let meta = notification.notification.get_meta_mut();
+                if let Some(mut id) = meta.subscription_id() {
+                    translate_client_id(&mut id, self.after_initialize);
+                    meta.set_subscription_id(id);
                 }
-                ServerJsonRpcMessage::Request(request) => {
-                    // HTTP already established the association from its SSE stream.
-                    // Translate that local marker without changing the server's own ID.
-                    if let Some(InboundStreamOrigin::OutboundRequest(id)) = request
-                        .request
-                        .extensions_mut()
-                        .get_mut::<InboundStreamOrigin>()
-                    {
-                        retreat(id);
-                    }
+            }
+            ServerJsonRpcMessage::Request(request) => {
+                // HTTP established the association from its SSE stream.
+                // Translate that local marker while retaining the server's own ID.
+                if let Some(InboundStreamOrigin::OutboundRequest(id)) = request
+                    .request
+                    .extensions_mut()
+                    .get_mut::<InboundStreamOrigin>()
+                {
+                    translate_client_id(id, self.after_initialize);
                 }
             }
         }
@@ -512,5 +544,67 @@ impl<T: Transport<RoleClient>> Transport<RoleClient> for DiscoveryTransport<T> {
 
     async fn close(&mut self) -> Result<(), Self::Error> {
         self.inner.close().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_canonical_unsigned_decimal_strings_alias_client_ids() {
+        for (text, number) in [
+            ("0", 0),
+            ("2", 2),
+            ("8", 8),
+            ("9223372036854775807", i64::MAX),
+        ] {
+            let id = RequestId::String(text.into());
+            assert_eq!(client_request_id(&id), RequestId::Number(number));
+            assert!(matches_request_id(&RequestId::Number(number), &id));
+        }
+        for text in [
+            "02",
+            "+8",
+            "-0",
+            "-8",
+            "00",
+            " 2",
+            "٢",
+            "9223372036854775808",
+        ] {
+            let id = RequestId::String(text.into());
+            assert_eq!(client_request_id(&id), id);
+            let mut translated = id.clone();
+            translate_client_id(&mut translated, true);
+            assert_eq!(translated, id);
+        }
+    }
+
+    #[test]
+    fn response_envelopes_cannot_reintroduce_noncanonical_numeric_aliases() {
+        for (text, expected) in [
+            ("0", Some(0)),
+            ("2", Some(2)),
+            ("02", None),
+            ("+8", None),
+            ("-0", None),
+        ] {
+            let mut message = ServerJsonRpcMessage::error(
+                ErrorData::invalid_request("fixture", None),
+                Some(RequestId::String(text.into())),
+            );
+            assert_eq!(
+                normalize_response_id(&mut message).is_ok(),
+                expected.is_some(),
+                "{text}"
+            );
+            if let Some(expected) = expected {
+                let ServerJsonRpcMessage::Error(error) = message else {
+                    unreachable!("fixture is an error response");
+                };
+                assert_eq!(error.id, Some(RequestId::Number(expected)));
+            }
+        }
     }
 }
