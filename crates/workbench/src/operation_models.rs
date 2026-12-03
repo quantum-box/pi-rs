@@ -852,6 +852,7 @@ pub(super) fn official_base(provider: &str) -> Option<&'static str> {
         "vercel-ai-gateway" => Some("https://ai-gateway.vercel.sh/typesafe/v1"),
         "cloudflare-workers-ai" => Some(CLOUDFLARE_TEMPLATE),
         "opencode" => Some("https://opencode.ai/inference/systemone/v1"),
+        "opencode-go" => Some("https://opencode.ai/inference/go/systemone/v1"),
         "github-copilot" => Some("https://api.individual.githubcopilot.com/v1"),
         _ => None,
     }
@@ -1077,7 +1078,7 @@ impl Entry {
                 ("openrouter", true) => "OPENROUTER_API_KEY",
                 ("vercel-ai-gateway", true) => "AI_GATEWAY_API_KEY",
                 ("cloudflare-workers-ai", true) => "CLOUDFLARE_API_KEY",
-                ("opencode", true) => "OPENCODE_API_KEY",
+                ("opencode" | "opencode-go", true) => "OPENCODE_API_KEY",
                 ("github-copilot", true) => "COPILOT_GITHUB_TOKEN",
                 _ => return None,
             };
@@ -2777,49 +2778,83 @@ mod tests {
     #[test]
     fn opencode_classifier_catalogue_uses_endpoint_bound_credentials() {
         let catalog = Catalogue::parse(&Map::new()).unwrap();
-        let models: Vec<_> = catalog
-            .0
-            .iter()
-            .filter(|entry| entry.provider == "opencode")
-            .collect();
-        assert_eq!(models.len(), 2);
-        let paid = models
-            .iter()
-            .find(|entry| entry.model.id == "jev-1.13")
-            .unwrap();
-        let free = models
-            .iter()
-            .find(|entry| entry.model.id == "jev-1.13-free")
-            .unwrap();
-        assert_eq!(
-            paid.endpoint.as_str(),
-            "https://opencode.ai/inference/systemone/v1/systemone"
-        );
-        assert_eq!(paid.descriptor()["contextWindow"], 32000);
-        assert_eq!(paid.descriptor()["input"], json!(["text"]));
-        assert_eq!(paid.descriptor()["cost"]["input"], 0.042);
-        assert_eq!(free.descriptor()["cost"]["input"].as_f64(), Some(0.0));
+        let common = [
+            ("jev-1.14", 64000, 0.042),
+            ("gemini-decision-1", 262144, 0.1),
+            ("gpt-6-luna-decision", 922000, 0.1),
+        ];
+        let zen_only = [("jev-1.13", 64000, 0.042), ("jev-1.13-free", 64000, 0.0)];
         let empty = Keys::parse(&json!({}));
         let env = |name: &str| (name == "OPENCODE_API_KEY").then(|| "fixture-key".to_owned());
-        assert_eq!(
-            paid.credential_with_env(&empty, env).unwrap().literal(),
-            Some("fixture-key")
-        );
-        let saved = Keys::parse(&json!({"opencode":{"type":"api_key","key":"saved-key"}}));
-        assert_eq!(
-            paid.credential_with_env(&saved, |_| None)
-                .unwrap()
-                .literal(),
-            Some("saved-key")
-        );
-        let config = json!({"opencode":{"baseUrl":"http://127.0.0.1:1"}});
-        let custom = Catalogue::parse(config.as_object().unwrap()).unwrap();
-        let model = custom
-            .0
-            .iter()
-            .find(|entry| entry.provider == "opencode")
-            .unwrap();
-        assert!(model.credential_with_env(&saved, env).is_none());
+
+        let context = json!({
+            "state": {"text": "fixture"},
+            "questions": {"ok": {"type": "bool", "instructions": "decide",
+                                 "criteria": {"true": "yes", "false": "no"}}},
+            "images": [{"type": "image", "mimeType": "image/png", "data": "aGVsbG8="}]
+        });
+
+        for (provider, route, extra) in [
+            ("opencode", "", zen_only.as_slice()),
+            ("opencode-go", "/go", &[]),
+        ] {
+            let models: Vec<_> = catalog
+                .0
+                .iter()
+                .filter(|entry| entry.provider == provider)
+                .collect();
+            assert_eq!(models.len(), common.len() + extra.len());
+
+            let saved = Keys::parse(&json!({provider:{"type":"api_key","key":"saved-key"}}));
+            let config = json!({provider:{"baseUrl":"http://127.0.0.1:1"}});
+            let custom = Catalogue::parse(config.as_object().unwrap()).unwrap();
+            for &(id, context_window, price) in common.iter().chain(extra) {
+                let entry = models.iter().find(|entry| entry.model.id == id).unwrap();
+                let descriptor = entry.descriptor();
+                assert_eq!(descriptor["type"], "classifier");
+                assert_eq!(descriptor["api"], "typesafe-system-one");
+                assert_eq!(descriptor["contextWindow"], context_window);
+                assert_eq!(descriptor["input"], json!(["text", "image"]));
+                assert_eq!(descriptor["cost"]["input"].as_f64(), Some(price));
+                assert_eq!(
+                    descriptor["compat"],
+                    json!({"imageInput":"state-image-urls","sendImageOptInHeader":false})
+                );
+                assert_eq!(
+                    entry.endpoint.as_str(),
+                    format!("https://opencode.ai/inference{route}/systemone/v1/systemone")
+                );
+                assert_eq!(
+                    entry.credential_with_env(&empty, env).unwrap().literal(),
+                    Some("fixture-key")
+                );
+                assert_eq!(
+                    entry
+                        .credential_with_env(&saved, |_| None)
+                        .unwrap()
+                        .literal(),
+                    Some("saved-key")
+                );
+                let (payload, image_opt_in) = classifier_payload(entry, &context).unwrap();
+                assert!(!image_opt_in);
+                assert_eq!(payload["model"], id);
+                assert_eq!(payload["questions"]["ok"]["type"], "noul");
+                assert_eq!(
+                    payload["state"],
+                    json!([
+                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGVsbG8="}},
+                        context["state"]
+                    ])
+                );
+
+                let overridden = custom
+                    .0
+                    .iter()
+                    .find(|entry| entry.provider == provider && entry.model.id == id)
+                    .unwrap();
+                assert!(overridden.credential_with_env(&saved, env).is_none());
+            }
+        }
     }
 
     #[tokio::test]
