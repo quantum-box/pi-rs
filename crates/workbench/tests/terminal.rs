@@ -95,6 +95,7 @@ fn settings_row_shows(text: &str, label: &str, value: &str) -> bool {
     })
 }
 
+#[track_caller]
 fn output_until(master: &mut File, predicate: impl Fn(&str) -> bool) {
     output_until_with_timeout(master, Duration::from_secs(10), predicate);
 }
@@ -448,23 +449,18 @@ async fn rpc_prestart_abort_during_agent_start_hook_reports_no_agent_lifecycle()
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
     let root = tempfile::tempdir().unwrap();
-    let extension = root.path().join("agent-start.py");
-    let ready = root.path().join("hook-ready");
-    std::fs::write(&extension, r#"#!/usr/bin/env python3
-import json, pathlib, sys
-if "--pi-rs-extension-v1" in sys.argv:
-    request = json.load(sys.stdin)
-    descriptor = {"id":"agent-start-gate","dependencies":[],"tools":[],"commands":[],"lifecycle_hook":True,"lifecycle_host_calls":True}
-    result = descriptor if request["type"] == "describe" else None
-    print(json.dumps({"version":1,"response":{"Ok":result}}), flush=True)
-else:
-    request = json.loads(sys.stdin.readline())["request"]
-    if request["event"]["type"] == "agent_start":
-        pathlib.Path(__file__).with_name("hook-ready").touch()
-        sys.stdin.read()
-    print(json.dumps({"type":"complete","response":{"Ok":None}}), flush=True)
-"#).unwrap();
+    let extension = root.path().join("agent-start");
+    let gate = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let executable = std::env::current_exe().unwrap();
+    let executable = shell_words::quote(executable.to_str().unwrap());
+    std::fs::write(
+        &extension,
+        format!("#!/bin/sh\nPI_RS_TEST_AGENT_START_GATE={} exec {executable} --exact agent_start_fixture_process --nocapture 3>&1 >/dev/null 2>>hook.stderr\n",
+            gate.local_addr().unwrap()),
+    ).unwrap();
     std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let stderr_path = root.path().join("rpc.stderr");
+    let stderr = File::create(&stderr_path).unwrap();
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_pi"))
         .current_dir(root.path())
         .env("PI_RS_HOME", root.path().join("home"))
@@ -485,37 +481,103 @@ else:
         .arg(extension)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .stderr(Stdio::from(stderr))
         .kill_on_drop(true)
         .spawn()
         .unwrap();
     let mut input = child.stdin.take().unwrap();
     let mut output = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
-    let events = tokio::time::timeout(Duration::from_secs(20), async {
-        input
-            .write_all(b"{\"id\":\"prompt\",\"type\":\"prompt\",\"message\":\"hello\"}\n")
-            .await
-            .unwrap();
-        while !ready.exists() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        input
-            .write_all(b"{\"id\":\"abort\",\"type\":\"abort\"}\n")
-            .await
-            .unwrap();
-        let mut events = Vec::new();
-        while let Some(line) = output.next_line().await.unwrap() {
+    let mut events = Vec::new();
+    let diagnostics = |stage: &str, events: &[Value]| {
+        format!(
+            "RPC {stage}; events={events:?}; stderr={}; hook stderr={}",
+            std::fs::read_to_string(&stderr_path).unwrap_or_default(),
+            std::fs::read_to_string(root.path().join("hook.stderr")).unwrap_or_default()
+        )
+    };
+    input
+        .write_all(b"{\"id\":\"ready\",\"type\":\"get_state\"}\n")
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let line = output
+                .next_line()
+                .await
+                .unwrap()
+                .unwrap_or_else(|| panic!("{}", diagnostics("closed during startup", &events)));
             let event: Value = serde_json::from_str(&line).unwrap();
-            if event["id"] == "abort" {
+            let ready = event["id"] == "ready";
+            if ready {
                 assert_eq!(event["success"], true, "{event}");
-                input.write_all(b"{\"type\":\"shutdown\"}\n").await.unwrap();
             }
             events.push(event);
+            if ready {
+                break;
+            }
         }
-        assert!(child.wait().await.unwrap().success());
-        events
     })
     .await
-    .expect("RPC did not settle after cancelling the agent-start hook");
+    .unwrap_or_else(|_| panic!("{}", diagnostics("get_state readiness timed out", &events)));
+
+    input
+        .write_all(b"{\"id\":\"prompt\",\"type\":\"prompt\",\"message\":\"hello\"}\n")
+        .await
+        .unwrap();
+    let mut ready_socket = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            tokio::select! {
+                ready = gate.accept() => break ready.unwrap().0,
+                line = output.next_line() => {
+                    let line = line.unwrap()
+                        .unwrap_or_else(|| panic!("{}", diagnostics("closed before hook-ready", &events)));
+                    let event: Value = serde_json::from_str(&line).unwrap();
+                    let prompt_settled = event["id"] == "prompt";
+                    events.push(event);
+                    assert!(!prompt_settled, "{}", diagnostics("prompt settled before hook-ready", &events));
+                }
+            }
+        }
+    }).await.unwrap_or_else(|_| panic!("{}", diagnostics("hook-ready timed out", &events)));
+
+    input
+        .write_all(b"{\"id\":\"abort\",\"type\":\"abort\"}\n")
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !["prompt", "abort"]
+            .iter()
+            .all(|id| events.iter().any(|event| event["id"] == *id))
+        {
+            let line = output.next_line().await.unwrap().unwrap_or_else(|| {
+                panic!("{}", diagnostics("closed before abort settled", &events))
+            });
+            events.push(serde_json::from_str(&line).unwrap());
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{}", diagnostics("abort settlement timed out", &events)));
+    assert_eq!(
+        events.iter().find(|event| event["id"] == "abort").unwrap()["success"],
+        true
+    );
+    input.write_all(b"{\"type\":\"shutdown\"}\n").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        // A settled abort must also release the blocked native hook.
+        let mut byte = [0];
+        use tokio::io::AsyncReadExt;
+        assert_eq!(ready_socket.read(&mut byte).await.unwrap(), 0);
+        while let Some(line) = output.next_line().await.unwrap() {
+            events.push(serde_json::from_str(&line).unwrap());
+        }
+        assert!(
+            child.wait().await.unwrap().success(),
+            "{}",
+            diagnostics("shutdown failed", &events)
+        );
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{}", diagnostics("shutdown timed out", &events)));
     let response = events.iter().find(|event| event["id"] == "prompt").unwrap();
     assert_eq!(response["success"], false, "{events:?}");
     assert!(response["error"].as_str().unwrap().contains("cancel"));
@@ -531,10 +593,61 @@ else:
     );
 }
 
+#[test]
+fn agent_start_fixture_process() {
+    use serde_json::{Value, json};
+
+    let Ok(gate) = std::env::var("PI_RS_TEST_AGENT_START_GATE") else {
+        return;
+    };
+    // The launcher routes protocol replies to fd 3, away from libtest stdout.
+    let mut output = unsafe { File::from_raw_fd(3) };
+    let mut input = std::io::stdin().lock();
+    let mut line = String::new();
+    input.read_line(&mut line).unwrap();
+    let request: Value = serde_json::from_str(&line).unwrap();
+    if request["type"] == "describe" {
+        writeln!(
+            output,
+            "{}",
+            json!({"version":1,"response":{"Ok":{
+                "id":"agent-start-gate","dependencies":[],"tools":[],"commands":[],
+                "lifecycle_hook":true,"lifecycle_host_calls":true
+            }}})
+        )
+        .unwrap();
+        return;
+    }
+    if request["request"]["event"]["type"] == "agent_start" {
+        // Connect only after decoding the event, then stay in the hook until
+        // the host cancels it. Readiness cannot be mistaken for CLI startup.
+        let _ready = std::net::TcpStream::connect(gate).unwrap();
+        std::io::copy(&mut input, &mut std::io::sink()).unwrap();
+    }
+    writeln!(
+        output,
+        "{}",
+        json!({"type":"complete","response":{"Ok":null}})
+    )
+    .unwrap();
+}
+
+#[track_caller]
 fn output_until_with_timeout(
     master: &mut File,
     timeout: Duration,
     predicate: impl Fn(&str) -> bool,
+) {
+    read_terminal_until(master, timeout, "expected input", predicate, String::new);
+}
+
+#[track_caller]
+fn read_terminal_until(
+    master: &mut File,
+    timeout: Duration,
+    expected: &str,
+    predicate: impl Fn(&str) -> bool,
+    diagnostic: impl FnOnce() -> String,
 ) {
     let deadline = Instant::now() + timeout;
     let mut output = Vec::new();
@@ -552,8 +665,9 @@ fn output_until_with_timeout(
         std::thread::sleep(Duration::from_millis(5));
     }
     panic!(
-        "terminal did not render expected input: {}",
-        String::from_utf8_lossy(&output)
+        "terminal did not render {expected}: {}{}",
+        String::from_utf8_lossy(&output),
+        diagnostic()
     );
 }
 
@@ -2370,6 +2484,44 @@ fn completed_frame(text: &str, check: impl Fn(&str) -> bool) -> bool {
         .any(|(frame, _)| check(frame))
 }
 
+#[track_caller]
+fn wait_for_fixture_frame(master: &mut File, root: &std::path::Path, mode: &str, expected: &str) {
+    read_terminal_until(
+        master,
+        Duration::from_secs(10),
+        &format!("{mode} fixture frame containing {expected:?}"),
+        |output| {
+            completed_frame(output, |frame| {
+                completion_terminal_text(frame).contains(expected)
+            })
+        },
+        || {
+            format!(
+                "\nfixture stderr: {}",
+                std::fs::read_to_string(root.join("fixture.stderr")).unwrap_or_default()
+            )
+        },
+    );
+}
+
+#[track_caller]
+fn wait_for_fixture_record(
+    master: &mut File,
+    root: &std::path::Path,
+    mode: &str,
+    file: &str,
+    expected: &str,
+) {
+    let path = root.join(file);
+    read_terminal_until(
+        master,
+        Duration::from_secs(10),
+        &format!("{mode} fixture callback record {file}"),
+        |_| std::fs::read_to_string(&path).is_ok_and(|record| record == expected),
+        || format!("\ncallback record: {:?}", std::fs::read_to_string(&path)),
+    );
+}
+
 fn write_image_settings(root: &std::path::Path, images: serde_json::Value, show_images: bool) {
     let value = serde_json::json!({
         "theme": "dark",
@@ -3581,7 +3733,7 @@ fn start_ui_extension_script(
         unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
         0
     );
-    let process = Process(
+    let mut process = Process(
         Command::new(env!("CARGO_BIN_EXE_pi"))
             .current_dir(root)
             .env("PI_RS_HOME", home)
@@ -3600,12 +3752,87 @@ fn start_ui_extension_script(
             .args(args)
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
-            .stderr(Stdio::from(slave))
+            .stderr(Stdio::from(slave.try_clone().unwrap()))
             .spawn()
             .unwrap(),
     );
-    master.write_all(b"\x1b[?1;2c").unwrap();
+    send_primary_device_attributes(&mut master, &slave, || {
+        if let Some(status) = process.0.try_wait().unwrap() {
+            panic!("terminal fixture exited before entering raw mode: {status}");
+        }
+    });
     (master, process)
+}
+
+fn send_primary_device_attributes(master: &mut File, slave: &File, mut check_child: impl FnMut()) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut attributes = std::mem::MaybeUninit::<libc::termios>::uninit();
+        // SAFETY: tcgetattr initializes attributes on success, and slave stays open.
+        assert_eq!(
+            unsafe { libc::tcgetattr(slave.as_raw_fd(), attributes.as_mut_ptr()) },
+            0,
+            "read terminal fixture attributes: {}",
+            std::io::Error::last_os_error()
+        );
+        let attributes = unsafe { attributes.assume_init() };
+        if attributes.c_lflag & (libc::ICANON | libc::ECHO) == 0 {
+            master.write_all(b"\x1b[?1;2c").unwrap();
+            return;
+        }
+        check_child();
+        assert!(
+            Instant::now() < deadline,
+            "terminal fixture did not enter raw mode"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn terminal_probe_reply_is_sent_after_raw_mode() {
+    let (mut master_fd, mut slave_fd) = (-1, -1);
+    assert_eq!(
+        unsafe {
+            libc::openpty(
+                &mut master_fd,
+                &mut slave_fd,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        },
+        0
+    );
+    let mut master = unsafe { File::from_raw_fd(master_fd) };
+    let mut slave = unsafe { File::from_raw_fd(slave_fd) };
+    let mut attributes = std::mem::MaybeUninit::<libc::termios>::uninit();
+    assert_eq!(
+        unsafe { libc::tcgetattr(slave_fd, attributes.as_mut_ptr()) },
+        0
+    );
+    let mut attributes = unsafe { attributes.assume_init() };
+    attributes.c_lflag |= libc::ECHO | libc::ICANON;
+    assert_eq!(
+        unsafe { libc::tcsetattr(slave_fd, libc::TCSANOW, &attributes) },
+        0
+    );
+    let raw = slave.try_clone().unwrap();
+    let mut installed = false;
+    send_primary_device_attributes(&mut master, &slave, || {
+        // The first observation of cooked mode releases the fixture startup.
+        // The pre-fix write echoes its response before this transition.
+        unsafe { libc::cfmakeraw(&mut attributes) };
+        assert_eq!(
+            unsafe { libc::tcsetattr(raw.as_raw_fd(), libc::TCSANOW, &attributes) },
+            0
+        );
+        installed = true;
+    });
+    assert!(installed, "probe response bypassed raw-mode readiness");
+    let mut reply = [0; 7];
+    slave.read_exact(&mut reply).unwrap();
+    assert_eq!(&reply, b"\x1b[?1;2c");
 }
 
 fn completion_terminal_text(text: &str) -> std::borrow::Cow<'_, str> {
@@ -3684,43 +3911,34 @@ fn native_dynamic_autocomplete_wraps_and_applies_in_both_terminal_modes() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
         let (mut master, _process) = start_autocomplete_fixture(root.path(), mode, "wrapped");
-        output_until(&mut master, |text| {
-            text.contains("Dynamic completion ready")
-        });
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Dynamic completion ready");
         master.write_all(b"tail\x01(#r").unwrap();
-        output_until(&mut master, |text| text.contains("Wrapped Right result"));
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Wrapped Right result");
         master.write_all(b"\t").unwrap();
-        output_until(&mut master, |text| {
-            completion_terminal_text(text).contains("(<#right>tail")
-        });
+        wait_for_fixture_frame(&mut master, root.path(), mode, "(<#right>tail");
 
         master.write_all(b"\x05\x15!g").unwrap();
-        output_until(&mut master, |text| text.contains("Wrapped Static choice"));
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Wrapped Static choice");
         master.write_all(b"\t").unwrap();
-        output_until(&mut master, |text| {
-            completion_terminal_text(text).contains("<!go>")
-        });
+        wait_for_fixture_frame(&mut master, root.path(), mode, "<!go>");
 
         master.write_all(b"\x15/hotk").unwrap();
-        output_until(&mut master, |text| text.contains("Wrapped hotkeys"));
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Wrapped hotkeys");
         master.write_all(b"\t").unwrap();
-        output_until(&mut master, |text| text.contains("/hotkeys"));
+        wait_for_fixture_frame(&mut master, root.path(), mode, "/hotkeys");
 
         master.write_all(b"\x1b[Z").unwrap();
-        output_until(&mut master, |text| text.contains("Thinking level: minimal"));
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Thinking level: minimal");
         master.write_all(b"\x1b[Z").unwrap();
-        output_until(&mut master, |text| {
-            text.contains("Outer completion released")
-        });
-        master.write_all(b"#r").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Outer completion released");
+        // Start the unwrapped request with a fresh draft.
+        master.write_all(b"\x15#r").unwrap();
         output_until(&mut master, |text| {
             assert!(!text.contains("Wrapped Right result"));
-            text.contains("Right result")
+            completed_frame(text, |frame| frame.contains("Right result"))
         });
         master.write_all(b"\t").unwrap();
-        output_until(&mut master, |text| {
-            completion_terminal_text(text).contains("[#right]")
-        });
+        wait_for_fixture_frame(&mut master, root.path(), mode, "[#right]");
     }
 }
 
@@ -3735,7 +3953,7 @@ fn start_autocomplete_fixture(
     let executable = std::env::current_exe().unwrap();
     let executable = shell_words::quote(executable.to_str().unwrap());
     let script = format!(
-        "#!/bin/sh\nPI_RS_TEST_AUTOCOMPLETE={scenario} exec {executable} --exact autocomplete_fixture_process --nocapture 3>&1 >/dev/null\n"
+        "#!/bin/sh\nPI_RS_TEST_AUTOCOMPLETE={scenario} exec {executable} --exact autocomplete_fixture_process --nocapture 3>&1 >/dev/null 2>>fixture.stderr\n"
     );
     start_ui_extension_script(root, &["--tui-mode", mode], &script)
 }
@@ -3759,7 +3977,16 @@ fn autocomplete_fixture_process() {
             "lifecycle_hook":true, "lifecycle_host_calls":true, "session_lifecycle_hook":true,
             "model_selection_hook":true, "autocomplete_hook":true,
         }),
-        Some("autocomplete") => autocomplete_fixture_reply(&request, scenario == "gated"),
+        Some("autocomplete") => match scenario.as_str() {
+            "joint" => joint_autocomplete_fixture_reply(&request),
+            "range" => range_autocomplete_fixture_reply(&request),
+            _ => autocomplete_fixture_reply(&request, scenario == "gated"),
+        },
+        Some("render_widget") if scenario == "joint" => json!({"lines":[[{
+            "text": format!("Widget joint {} {}", request["context"]["width"],
+                request["context"]["theme"]["name"].as_str().unwrap()),
+            "color":"accent"
+        }]]}),
         _ => {
             let mut ui = |request: Value| {
                 writeln!(output, "{}", json!({"type":"ui","request":request})).unwrap();
@@ -3770,12 +3997,12 @@ fn autocomplete_fixture_process() {
             };
             let event = &request["request"]["event"];
             if event["type"] == "session_start" {
-                let keys: &[_] =
-                    if scenario == "gated" && !std::path::Path::new("gate-suggestions").exists() {
-                        &["inner"]
-                    } else {
-                        &["inner", "outer"]
-                    };
+                let keys: &[_] = match scenario.as_str() {
+                    "joint" => &["joint"],
+                    "range" => &["alias"],
+                    "gated" => &["inner"],
+                    _ => &["inner", "outer"],
+                };
                 for key in keys {
                     assert_eq!(
                         ui(json!({"method":"setAutocompleteCallback","key":key,
@@ -3792,7 +4019,24 @@ fn autocomplete_fixture_process() {
                     ui(json!({"method":"setAutocompleteProvider","key":"static",
                         "provider":{"trigger":"!","items":[{"value":"!go","label":"Static choice"}]}}));
                 }
-                ui(json!({"method":"notify","message":"Dynamic completion ready"}));
+                let ready = match scenario.as_str() {
+                    "joint" => {
+                        assert!(
+                            ui(json!({"method":"setWidgetRenderer","widgetKey":"joint",
+                            "enabled":true,"widgetPlacement":"belowEditor"}))
+                            .is_null()
+                        );
+                        "Joint fixture ready"
+                    }
+                    "range" => {
+                        assert!(ui(json!({"method":"setAutocompleteProvider","key":"legacy",
+                            "provider":{"trigger":"@","items":[{"value":"@legacy","label":"Legacy attachment"}]}
+                        })).is_null());
+                        "Range fixture ready"
+                    }
+                    _ => "Dynamic completion ready",
+                };
+                ui(json!({"method":"notify","message":ready}));
             } else if event["type"] == "thinking_level_select" && event["level"] == "low" {
                 assert_eq!(
                     ui(json!({"method":"setAutocompleteCallback","key":"outer"})),
@@ -3812,6 +4056,95 @@ fn autocomplete_fixture_process() {
     writeln!(output, "{}", json!({"version":1,"response":{"Ok":reply}})).unwrap();
 }
 
+fn joint_autocomplete_fixture_reply(request: &serde_json::Value) -> serde_json::Value {
+    use serde_json::{Value, json};
+
+    assert_eq!(request["key"], "joint");
+    let call = &request["call"];
+    match call["method"].as_str() {
+        Some("getSuggestions") if call["draft"]["text"] == "#joint" => {
+            json!({"type":"suggestions","prefix":"#joint","items":[
+                {"value":"first","label":"First dynamic choice"},
+                {"value":"second","label":"Second dynamic choice"}
+            ]})
+        }
+        Some("applyCompletion") if call["prefix"] == "#joint" => {
+            let value = call["item"]["value"].as_str().unwrap();
+            let text = format!("[{value} via callback]");
+            json!({"type":"edit","start":0,"end":call["draft"]["cursor"],
+                "cursor":text.len(),"text":text})
+        }
+        _ => Value::Null,
+    }
+}
+
+fn range_autocomplete_fixture_reply(request: &serde_json::Value) -> serde_json::Value {
+    use serde_json::{Value, json};
+
+    let call = &request["call"];
+    match call["method"].as_str() {
+        Some("getSuggestions") => {
+            let draft = &call["draft"];
+            let before =
+                &draft["text"].as_str().unwrap()[..draft["cursor"].as_u64().unwrap() as usize];
+            if matches!(before, "@le" | "/hotk") || before.ends_with("/path-fix") {
+                return json!({"type":"next"});
+            }
+            if before == "@leg" {
+                return json!({"type":"suggestions","prefix":"@leg","items":[
+                    {"value":"@legacy","label":"Dynamic attachment"}
+                ]});
+            }
+            if before.ends_with("#m") || before.ends_with("plain") {
+                return json!({"type":"delegate","call":{"method":"getSuggestions",
+                    "draft":{"text":"/hotk","cursor":5},"force":false},"state":before.ends_with("plain")});
+            }
+        }
+        Some("afterNext") if call["call"]["draft"]["text"] == "/hotk" => {
+            assert_eq!(call["result"]["items"][0]["value"], "hotkeys");
+        }
+        Some("afterDelegate") => {
+            let mut result = call["result"].clone();
+            assert_eq!(result["prefix"], "/hotk");
+            result["items"][0]["label"] = json!("Virtual slash choice");
+            if call["state"] == true {
+                result["items"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"value":"/help","label":"Second choice"}));
+            }
+            return result;
+        }
+        Some("applyCompletion") => {
+            let draft = &call["draft"];
+            let text = draft["text"].as_str().unwrap();
+            if text.ends_with("/path-fix") {
+                let expected = format!("{text}ture.txt");
+                assert_eq!(call["item"]["value"], expected);
+                std::fs::write("native-path-item.txt", expected).unwrap();
+            } else if text == "/hotk" {
+                assert_eq!(call["item"]["value"], "hotkeys");
+                std::fs::write("native-command-item.txt", "hotkeys").unwrap();
+            } else if call["prefix"] == "/hotk" {
+                assert_eq!(
+                    &text[draft["cursor"].as_u64().unwrap() as usize..],
+                    " RIGHT"
+                );
+                assert_eq!(call["item"]["value"], "hotkeys");
+                let mut output = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open("apply-contexts.txt")
+                    .unwrap();
+                writeln!(output, "{text}").unwrap();
+            }
+        }
+        _ => {}
+    }
+    // Preserve the host's selection of the default edit and originating range.
+    Value::Null
+}
+
 fn autocomplete_fixture_reply(request: &serde_json::Value, gated: bool) -> serde_json::Value {
     use serde_json::{Value, json};
 
@@ -3826,15 +4159,6 @@ fn autocomplete_fixture_reply(request: &serde_json::Value, gated: bool) -> serde
     let call = &request["call"];
     let method = call["method"].as_str().unwrap();
     if request["key"] == "outer" {
-        if gated {
-            return if method == "getSuggestions" && call["draft"]["text"] == "#" {
-                json!({"type":"delegate","call":{
-                    "method":"getSuggestions","draft":{"text":"#slow","cursor":5},"force":false,
-                }})
-            } else {
-                Value::Null
-            };
-        }
         if method != "afterNext" {
             return json!({"type":"next"});
         }
@@ -3871,7 +4195,9 @@ fn autocomplete_fixture_reply(request: &serde_json::Value, gated: bool) -> serde
             ("#r", "#right", "Right result")
         } else if gated && left.ends_with("#f") {
             ("#f", "#fresh", "Fresh result")
-        } else if gated && left == "#slow" {
+        } else if gated && left == "#" && std::path::Path::new("gate-suggestions").exists() {
+            // Gate this callback directly. Delegation is covered by the wrapper
+            // fixture and would add a second process startup before readiness.
             if !wait_for_release() {
                 return Value::Null;
             }
@@ -3912,9 +4238,7 @@ fn start_gated_autocomplete(
     )
     .unwrap();
     let (mut master, process) = start_autocomplete_fixture(root, mode, "gated");
-    output_until(&mut master, |text| {
-        text.contains("Dynamic completion ready")
-    });
+    wait_for_fixture_frame(&mut master, root, mode, "Dynamic completion ready");
     (master, process, listener)
 }
 
@@ -3924,22 +4248,28 @@ fn wait_for_autocomplete_callback(
     master: &mut File,
 ) -> std::net::TcpStream {
     let socket = std::cell::Cell::new(None);
-    output_until_with_timeout(master, Duration::from_secs(5), |_| {
-        // Keep draining the PTY while the callback starts. In fullscreen
-        // mode the frame can span multiple reads before the next key is read.
-        match listener.accept() {
-            Ok((connection, _)) => {
-                socket.set(Some(connection));
-                true
+    read_terminal_until(
+        master,
+        Duration::from_secs(5),
+        &format!("{mode} autocomplete callback gate"),
+        |_| {
+            // Keep draining the PTY while the callback starts. In fullscreen
+            // mode the frame can span multiple reads before the next key is read.
+            match listener.accept() {
+                Ok((connection, _)) => {
+                    socket.set(Some(connection));
+                    true
+                }
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
+                {
+                    false
+                }
+                Err(error) => panic!("waiting for autocomplete callback in {mode}: {error}"),
             }
-            Err(error)
-                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
-            {
-                false
-            }
-            Err(error) => panic!("waiting for autocomplete callback in {mode}: {error}"),
-        }
-    });
+        },
+        String::new,
+    );
     let mut socket = socket.into_inner().unwrap();
     prepare_gate(&socket);
     let mut started = [0];
@@ -3983,7 +4313,7 @@ fn native_dynamic_autocomplete_refreshes_suggestions_after_edit_in_both_terminal
         master.write_all(b"f").unwrap();
         output_until(&mut master, |text| {
             assert!(!text.contains("Stale result"), "{mode}");
-            text.contains("Fresh result")
+            completed_frame(text, |frame| frame.contains("Fresh result"))
         });
     }
 }
@@ -3994,18 +4324,14 @@ fn native_dynamic_autocomplete_falls_back_when_apply_times_out_in_both_terminal_
         let root = tempfile::tempdir().unwrap();
         let (mut master, _process, gate) = start_gated_autocomplete(root.path(), mode);
         master.write_all(b"#").unwrap();
-        output_until(&mut master, |text| {
-            completed_frame(text, |body| body.contains("Right result"))
-        });
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Right result");
         master.write_all(b"\t").unwrap();
         let mut apply = wait_for_autocomplete_callback(&gate, mode, &mut master);
 
         // Keep the gate closed. The host deadline must cancel the child and
         // apply the selected item using the default edit.
         assert_eq!(apply.read(&mut [0]).unwrap(), 0, "{mode}");
-        output_until(&mut master, |text| {
-            completion_terminal_text(text).contains("#right")
-        });
+        wait_for_fixture_frame(&mut master, root.path(), mode, "#right");
     }
 }
 
@@ -4084,69 +4410,8 @@ fn rewritten_autocomplete_default_edit_matches_pi_in_both_modes() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("path-fixture.txt"), "").unwrap();
-        let (mut master, _process) = start_ui_extension(
-            root.path(),
-            &["--tui-mode", mode],
-            r#"
-if event['type'] == 'session_start':
-    assert ui('setAutocompleteCallback', key='alias', extension='theme-extension') is True
-    assert ui('setAutocompleteProvider', key='legacy', provider={
-        'trigger':'@', 'items':[{'value':'@legacy','label':'Legacy attachment'}],
-    }) is None
-    notify('Range fixture ready')
-"#,
-            r#"
-def autocomplete(request):
-    call = request['call']
-    method = call['method']
-    if method == 'getSuggestions':
-        draft = call['draft']
-        before = draft['text'].encode()[:draft['cursor']].decode()
-        if before in ('@le','/hotk') or before.endswith('/path-fix'):
-            return {'type':'next'}
-        if before == '@leg':
-            return {'type':'suggestions','prefix':'@leg',
-                    'items':[{'value':'@legacy','label':'Dynamic attachment'}]}
-        if before.endswith(('#m','plain')):
-            return {'type':'delegate', 'call':{
-                'method':'getSuggestions','draft':{'text':'/hotk','cursor':5},'force':False,
-            }, 'state':before.endswith('plain')}
-    if method == 'afterNext' and call['call']['draft']['text'] == '/hotk':
-        assert call['result']['items'][0]['value'] == 'hotkeys'
-        return None
-    if method == 'afterDelegate':
-        result = call['result']
-        assert result['prefix'] == '/hotk'
-        result['items'][0]['label'] = 'Virtual slash choice'
-        if call['state']:
-            result['items'].append({'value':'/help','label':'Second choice'})
-        return result
-    if method == 'applyCompletion' and call['draft']['text'].endswith('/path-fix'):
-        from pathlib import Path
-        expected = call['draft']['text'] + 'ture.txt'
-        assert call['item']['value'] == expected
-        Path('native-path-item.txt').write_text(expected)
-        return None
-    if method == 'applyCompletion' and call['draft']['text'] == '/hotk':
-        from pathlib import Path
-        assert call['item']['value'] == 'hotkeys'
-        Path('native-command-item.txt').write_text(call['item']['value'])
-        return None
-    if method == 'applyCompletion' and call['prefix'] == '/hotk':
-        from pathlib import Path
-        draft = call['draft']
-        assert call['prefix'] == '/hotk'
-        remaining = draft['text'].encode()[draft['cursor']:]
-        assert remaining == b' RIGHT'
-        assert call['item']['value'] == 'hotkeys'
-        with Path('apply-contexts.txt').open('a', encoding='utf-8') as observed:
-            observed.write(draft['text'] + '\n')
-        # Exercise the terminal's default application, using the original range.
-        return None
-    return None
-"#,
-        );
-        output_until(&mut master, |text| text.contains("Range fixture ready"));
+        let (mut master, _process) = start_autocomplete_fixture(root.path(), mode, "range");
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Range fixture ready");
         // Pi prints these results for the original draft and the forwarded /hotk prefix.
         for (before, expected) in [
             ("say #m", "shotkeysX RIGHT"),
@@ -4155,29 +4420,32 @@ def autocomplete(request):
             master
                 .write_all(format!("\x05\x15 RIGHT\x01{before}").as_bytes())
                 .unwrap();
-            output_until(&mut master, |text| text.contains("Virtual slash choice"));
+            wait_for_fixture_frame(&mut master, root.path(), mode, "Virtual slash choice");
             master.write_all(b"\tX").unwrap();
-            output_until(&mut master, |text| {
-                completion_terminal_text(text).contains(expected)
-            });
+            wait_for_fixture_frame(&mut master, root.path(), mode, expected);
         }
 
-        master.write_all(b"\x05\x15 RIGHT\x01say plain\t").unwrap();
-        output_until(&mut master, |text| text.contains("Virtual slash choice"));
+        master.write_all(b"\x05\x15 RIGHT\x01say plain").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "say plain RIGHT");
+        master.write_all(b"\t").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Virtual slash choice");
         master.write_all(b"\tX").unwrap();
-        output_until(&mut master, |text| {
-            completion_terminal_text(text).contains("say hotkeysX RIGHT")
-        });
-        master.write_all(b"\x05\x15 RIGHT\x01plain\t").unwrap();
-        output_until(&mut master, |text| text.contains("Virtual slash choice"));
+        wait_for_fixture_frame(&mut master, root.path(), mode, "say hotkeysX RIGHT");
+        master.write_all(b"\x05\x15 RIGHT\x01plain").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "plain RIGHT");
+        master.write_all(b"\t").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Virtual slash choice");
         master.write_all(b"\tX").unwrap();
         output_until(&mut master, |text| {
             let text = completion_terminal_text(text);
             assert!(!text.contains("//hotkeys X RIGHT"));
             text.contains("/hotkeys X RIGHT")
         });
-        assert_eq!(
-            std::fs::read_to_string(root.path().join("apply-contexts.txt")).unwrap(),
+        wait_for_fixture_record(
+            &mut master,
+            root.path(),
+            mode,
+            "apply-contexts.txt",
             "say #m RIGHT\n猫 café #m RIGHT\nsay plain RIGHT\nplain RIGHT\n",
         );
 
@@ -4188,36 +4456,40 @@ def autocomplete(request):
             master
                 .write_all(format!("\x05\x15 RIGHT\x01{before}").as_bytes())
                 .unwrap();
-            output_until(&mut master, |text| text.contains(label));
+            wait_for_fixture_frame(&mut master, root.path(), mode, label);
             master.write_all(b"\tX").unwrap();
-            output_until(&mut master, |text| {
-                completion_terminal_text(text).contains(expected)
-            });
+            wait_for_fixture_frame(&mut master, root.path(), mode, expected);
         }
 
         master.write_all(b"\x05\x15/hotk").unwrap();
-        output_until(&mut master, |text| text.contains("/hotkeys"));
+        wait_for_fixture_frame(&mut master, root.path(), mode, "/hotkeys");
         master.write_all(b"\tX").unwrap();
         output_until(&mut master, |text| {
             let text = completion_terminal_text(text);
             assert!(!text.contains("//hotkeysX"));
             text.contains("/hotkeysX")
         });
-        assert_eq!(
-            std::fs::read_to_string(root.path().join("native-command-item.txt")).unwrap(),
+        wait_for_fixture_record(
+            &mut master,
+            root.path(),
+            mode,
+            "native-command-item.txt",
             "hotkeys",
         );
         let path_prefix = root.path().join("path-fix").display().to_string();
         let path = format!("{path_prefix}ture.txt");
         master
-            .write_all(format!("\x15{path_prefix}\t").as_bytes())
+            .write_all(format!("\x15{path_prefix}").as_bytes())
             .unwrap();
-        output_until(&mut master, |text| {
-            completion_terminal_text(text).contains(&path)
-        });
-        assert_eq!(
-            std::fs::read_to_string(root.path().join("native-path-item.txt")).unwrap(),
-            path
+        wait_for_fixture_frame(&mut master, root.path(), mode, &path_prefix);
+        master.write_all(b"\t").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, &path);
+        wait_for_fixture_record(
+            &mut master,
+            root.path(),
+            mode,
+            "native-path-item.txt",
+            &path,
         );
     }
 }
@@ -4561,42 +4833,16 @@ def autocomplete(request):
 fn native_dynamic_completion_and_widget_share_the_editor_in_both_modes() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
-        let (mut master, process) = start_ui_extension(
-            root.path(),
-            &["--tui-mode", mode],
-            r#"
-if event['type'] == 'session_start':
-    assert ui('setAutocompleteCallback', key='joint', extension='theme-extension', triggers=[]) is True
-    assert ui('setWidgetRenderer', widgetKey='joint', enabled=True, widgetPlacement='belowEditor') is None
-"#,
-            r#"
-def autocomplete(request):
-    assert request['key'] == 'joint'
-    call = request['call']
-    draft = call['draft']
-    cursor = draft['cursor']
-    if call['method'] == 'getSuggestions' and draft['text'] == '#joint':
-        return {'type':'suggestions','prefix':'#joint','items':[
-            {'value':'first','label':'First dynamic choice'},
-            {'value':'second','label':'Second dynamic choice'},
-        ]}
-    if call['method'] == 'applyCompletion' and call['prefix'] == '#joint':
-        text = '[' + call['item']['value'] + ' via callback]'
-        return {'type':'edit','start':0,'end':cursor,'text':text,'cursor':len(text)}
-    return None
-"#,
-        );
-        output_until(&mut master, |text| text.contains("Widget joint 110 dark"));
+        let (mut master, process) = start_autocomplete_fixture(root.path(), mode, "joint");
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Widget joint 110 dark");
         master.write_all(b"#joint").unwrap();
-        output_until(&mut master, |text| text.contains("Second dynamic choice"));
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Second dynamic choice");
 
         // Rerender the widget while the completion picker owns editor navigation.
         resize_widget_terminal(&master, &process, 32, 84);
-        output_until(&mut master, |text| text.contains("Widget joint 84 dark"));
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Widget joint 84 dark");
         master.write_all(b"\x1b[B\t").unwrap();
-        output_until(&mut master, |text| {
-            completion_terminal_text(text).contains("[second via callback]")
-        });
+        wait_for_fixture_frame(&mut master, root.path(), mode, "[second via callback]");
     }
 }
 
