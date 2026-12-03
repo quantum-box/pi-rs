@@ -18,8 +18,14 @@ TOOLS = {"tools": [{"name": "hello", "inputSchema": {"type": "object"}}]}
 def answer(request, case):
     method = request["method"]
     if method == "initialize":
-        if case in {"legacy", "stateless_result", "notification_error"}:
-            protocol = VERSION if case == "stateless_result" else request["params"]["protocolVersion"]
+        if case in {"legacy", "legacy_january", "unknown_version", "stateless_result", "version_restart", "version_mismatch", "notification_error"}:
+            protocol = {
+                "legacy_january": "2025-01-01",
+                "unknown_version": "2025-01-02",
+                "stateless_result": VERSION,
+                "version_restart": VERSION,
+                "version_mismatch": VERSION,
+            }.get(case, request["params"]["protocolVersion"])
             result = {
                 "protocolVersion": protocol,
                 "capabilities": {"tools": {}},
@@ -51,13 +57,27 @@ def answer(request, case):
     return {"jsonrpc": "2.0", "id": request["id"], "result": result}
 
 
+def version_rejection(request):
+    return {
+        "jsonrpc": "2.0", "id": request["id"],
+        "error": {"code": -32022, "message": "Version refused", "data": {"supported": [VERSION]}},
+    }
+
+
 def stdio(case, trace_path):
     with open(trace_path, "a", encoding="utf-8", buffering=1) as trace:
         print(f"spawn:{os.getpid()}", file=trace)
+        initialized = False
+        next_id = 0
         for line in sys.stdin:
             request = json.loads(line)
             method = request["method"]
             print(method, file=trace)
+            if "id" in request:
+                # The old native client started at zero. The stateless retry
+                # must continue the same small sequence within each process.
+                assert request["id"] == next_id <= 2**31 - 1, request
+                next_id += 1
             if case == "disconnect":
                 return
             if case == "timeout" and method == "server/discover":
@@ -65,6 +85,13 @@ def stdio(case, trace_path):
                 time.sleep(20)
                 return
             response = answer(request, case)
+            if method == "initialize":
+                initialized = True
+            if method == "server/discover":
+                if case == "version_reject" or (case == "version_restart" and initialized):
+                    response = version_rejection(request)
+                if case == "version_mismatch":
+                    response["result"]["supportedVersions"] = ["2025-11-25"]
             if response is not None:
                 print(json.dumps(response), flush=True)
             if case == "restart" and method == "initialize":
@@ -128,6 +155,12 @@ def check_stdio(cli, root):
         "old_invalid": ("reject", {"protocolVersion": "unknown", "protocol": VERSION}, [], False, 0),
         "new_invalid": ("reject", {"protocol": "unknown"}, [], False, 0),
         "legacy": ("legacy", {}, legacy, True, 1),
+        "legacy_january": ("legacy_january", {}, legacy, True, 1),
+        "unknown_version": ("unknown_version", {}, ["initialize"], False, 1),
+        "version_restart": ("version_restart", {}, ["initialize", "server/discover", *discovery], True, 2),
+        "version_auto": ("version_restart", {"protocol": "auto"}, ["initialize", "server/discover"], False, 1),
+        "version_reject": ("version_reject", {"protocol": VERSION}, ["server/discover"], False, 1),
+        "version_mismatch": ("version_mismatch", {}, ["initialize", "server/discover"], False, 1),
         "implicit": ("reject", {}, auto, True, 1),
         "auto": ("reject", {"protocol": "auto"}, auto, True, 1),
         "stateless_result": ("stateless_result", {}, auto, True, 1),
@@ -155,7 +188,7 @@ def check_stdio(cli, root):
         methods = [event for event in trace if not event.startswith("spawn:")]
         assert len(set(pids)) == launches, (name, trace)
         assert_case(reports, name, methods, expected, connected)
-        if name in {"restart", "timeout"}:
+        if name in {"restart", "version_restart", "timeout"}:
             assert_stopped(pids)
     # A failed discovery may leave the server's stdout open. After the CLI
     # closes, the same entry can be started again with an explicit revision.
@@ -179,6 +212,10 @@ def check_http(cli, root):
         "old_key": ({"protocolVersion": VERSION}, discovery, True),
         "legacy": ({}, ["initialize", "notifications/initialized", "tools/list"], True),
         "rpc_rejection": ({}, auto, True),
+        "legacy_january": ({}, ["initialize", "notifications/initialized", "tools/list"], True),
+        "unknown_version": ({}, ["initialize"], False),
+        "version_restart": ({}, ["initialize", "server/discover"], False),
+        "version_reject": ({"protocol": VERSION}, ["server/discover"], False),
         "sse_rejection": ({}, auto, True),
         "stateless_result": ({}, auto, True),
         "bad_request": ({}, auto, True),
@@ -242,6 +279,10 @@ def check_http(cli, root):
             elif method == "server/discover":
                 assert self.headers.get("Mcp-Session-Id") is None
                 assert self.headers["Mcp-Protocol-Version"] == VERSION
+                assert request["id"] == int(case in {"rpc_rejection", "sse_rejection", "stateless_result", "bad_request", "bad_request_code", "invalid_result", "version_restart"})
+                if case in {"version_restart", "version_reject"}:
+                    status = 400
+                    body = json.dumps(version_rejection(request))
             raw = body.encode()
             self.send_response(status)
             self.send_header("Content-Type", content_type)

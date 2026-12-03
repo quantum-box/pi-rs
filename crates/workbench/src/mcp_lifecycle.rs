@@ -8,8 +8,8 @@ use std::{
 use rmcp::{
     RoleClient,
     model::{
-        ClientJsonRpcMessage, ClientRequest, ProtocolVersion, RequestId, ServerJsonRpcMessage,
-        ServerResult,
+        ClientJsonRpcMessage, ClientNotification, ClientRequest, ErrorCode, ErrorData, GetMeta,
+        ProtocolVersion, RequestId, ServerJsonRpcMessage, ServerNotification, ServerResult,
     },
     service::{ClientInitializeError, ClientLifecycleMode},
     transport::Transport,
@@ -140,7 +140,6 @@ pub(super) struct InitializeTransport<T> {
     returned: Arc<Mutex<Option<T>>>,
     observation: Arc<Mutex<InitializeObservation>>,
     initialize_id: Option<RequestId>,
-    reserve_id: bool,
 }
 
 impl<T> InitializeTransport<T> {
@@ -148,14 +147,12 @@ impl<T> InitializeTransport<T> {
         transport: T,
         returned: Arc<Mutex<Option<T>>>,
         observation: Arc<Mutex<InitializeObservation>>,
-        reserve_id: bool,
     ) -> Self {
         Self {
             inner: Some(transport),
             returned,
             observation,
             initialize_id: None,
-            reserve_id,
         }
     }
 }
@@ -166,30 +163,23 @@ impl<T> Drop for InitializeTransport<T> {
     }
 }
 
-// rmcp starts a new request sequence in discovery mode. Use a distinct ID for
-// the initial probe when both handshakes may use the same stdio process.
-const INITIALIZE_ID: i64 = u32::MAX as i64 + 1;
-
 impl<T: Transport<RoleClient>> Transport<RoleClient> for InitializeTransport<T> {
     type Error = T::Error;
 
     fn send(
         &mut self,
-        mut message: ClientJsonRpcMessage,
+        message: ClientJsonRpcMessage,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
-        if let ClientJsonRpcMessage::Request(request) = &mut message
+        if let ClientJsonRpcMessage::Request(request) = &message
             && matches!(request.request, ClientRequest::InitializeRequest(_))
         {
             self.initialize_id = Some(request.id.clone());
-            if self.reserve_id {
-                request.id = RequestId::Number(INITIALIZE_ID);
-            }
         }
         self.inner.as_mut().expect("MCP transport").send(message)
     }
 
     async fn receive(&mut self) -> Option<ServerJsonRpcMessage> {
-        let mut message = self
+        let message = self
             .inner
             .as_mut()
             .expect("MCP transport")
@@ -204,24 +194,14 @@ impl<T: Transport<RoleClient>> Transport<RoleClient> for InitializeTransport<T> 
                 .expect("MCP initialize response")
                 .error_code = Some(error.error.code.0);
         }
-        let id = match &mut message {
-            ServerJsonRpcMessage::Response(response) => Some(&mut response.id),
-            ServerJsonRpcMessage::Error(error) => error.id.as_mut(),
+        let id = match &message {
+            ServerJsonRpcMessage::Response(response) => Some(&response.id),
+            ServerJsonRpcMessage::Error(error) => error.id.as_ref(),
             _ => return Some(message),
         };
-        let wire_id = if self.reserve_id {
-            &RequestId::Number(INITIALIZE_ID)
-        } else {
-            &expected
-        };
         let correlated = id.is_some();
-        if let Some(id) = id {
-            if *id != *wire_id
-                && !matches!((wire_id, &*id), (RequestId::Number(number), RequestId::String(text)) if text.parse::<i64>() == Ok(*number))
-            {
-                return Some(message);
-            }
-            *id = expected.clone();
+        if id.is_some_and(|id| !matches_request_id(&expected, id)) {
+            return Some(message);
         }
         self.initialize_id = None;
         let mut observation = self.observation.lock().expect("MCP initialize response");
@@ -240,12 +220,26 @@ impl<T: Transport<RoleClient>> Transport<RoleClient> for InitializeTransport<T> 
                     Some(expected),
                 ));
             }
-            ServerJsonRpcMessage::Response(response)
-                if matches!(response.result, ServerResult::InitializeResult(_)) =>
-            {
-                observation.legacy_result = true;
+            ServerJsonRpcMessage::Response(response) => {
+                if let ServerResult::InitializeResult(result) = &response.result {
+                    observation.legacy_result = true;
+                    let version = result.protocol_version.as_str();
+                    if !matches!(
+                        version,
+                        "2025-11-25" | "2025-06-18" | "2025-03-26" | "2025-01-01" | "2024-11-05"
+                    ) {
+                        return Some(ServerJsonRpcMessage::error(
+                            ErrorData::invalid_request(
+                                format!("Unsupported MCP protocol version: {version}"),
+                                None,
+                            ),
+                            Some(expected),
+                        ));
+                    }
+                } else {
+                    observation.invalid_result = true;
+                }
             }
-            ServerJsonRpcMessage::Response(_) => observation.invalid_result = true,
             ServerJsonRpcMessage::Error(_) => observation.correlated_error = correlated,
             _ => {}
         }
@@ -254,5 +248,148 @@ impl<T: Transport<RoleClient>> Transport<RoleClient> for InitializeTransport<T> 
 
     async fn close(&mut self) -> Result<(), Self::Error> {
         self.inner.as_mut().expect("MCP transport").close().await
+    }
+}
+
+// rmcp starts both handshakes at zero. After a rejected initialize, continue
+// the wire sequence at one while keeping rmcp's internal request IDs intact.
+pub(super) struct DiscoveryTransport<T> {
+    inner: T,
+    after_initialize: bool,
+    version_rejection: Arc<Mutex<Option<ErrorData>>>,
+    discover_id: Option<RequestId>,
+}
+
+impl<T> DiscoveryTransport<T> {
+    pub(super) fn new(
+        inner: T,
+        after_initialize: bool,
+        version_rejection: Arc<Mutex<Option<ErrorData>>>,
+    ) -> Self {
+        Self {
+            inner,
+            after_initialize,
+            version_rejection,
+            discover_id: None,
+        }
+    }
+}
+
+fn matches_request_id(expected: &RequestId, received: &RequestId) -> bool {
+    expected == received
+        || matches!((expected, received), (RequestId::Number(number), RequestId::String(text))
+            if text.parse::<i64>() == Ok(*number))
+}
+
+fn advance(id: &mut RequestId) {
+    if let RequestId::Number(number) = id {
+        *number += 1;
+    }
+}
+
+fn retreat(id: &mut RequestId) {
+    // Wire ID zero belonged to initialize. Translating it to -1 prevents
+    // a late initialize reply from matching the discovery request.
+    match id {
+        RequestId::Number(number) if *number >= 0 => *number -= 1,
+        RequestId::String(text) => {
+            if let Ok(number) = text.parse::<i64>()
+                && number >= 0
+            {
+                *text = Arc::from((number - 1).to_string());
+            }
+        }
+        _ => {}
+    }
+}
+
+impl<T: Transport<RoleClient>> Transport<RoleClient> for DiscoveryTransport<T> {
+    type Error = T::Error;
+
+    fn send(
+        &mut self,
+        mut message: ClientJsonRpcMessage,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
+        match &mut message {
+            ClientJsonRpcMessage::Request(request) => {
+                if self.after_initialize {
+                    advance(&mut request.id);
+                }
+                if matches!(request.request, ClientRequest::DiscoverRequest(_)) {
+                    self.discover_id = Some(request.id.clone());
+                }
+            }
+            ClientJsonRpcMessage::Notification(notification) if self.after_initialize => {
+                if let ClientNotification::CancelledNotification(cancelled) =
+                    &mut notification.notification
+                    && let Some(id) = &mut cancelled.params.request_id
+                {
+                    advance(id);
+                }
+            }
+            _ => {}
+        }
+        self.inner.send(message)
+    }
+
+    async fn receive(&mut self) -> Option<ServerJsonRpcMessage> {
+        let mut message = self.inner.receive().await?;
+        if let ServerJsonRpcMessage::Error(error) = &mut message
+            && let Some(expected) = &self.discover_id
+            && error
+                .id
+                .as_ref()
+                .is_none_or(|id| matches_request_id(expected, id))
+            && error.error.code == ErrorCode::UNSUPPORTED_PROTOCOL_VERSION
+        {
+            // rmcp would renegotiate or turn this into NoCompatibleProtocolVersion.
+            // Pi's single-version probe treats it like any other JSON-RPC error.
+            *self.version_rejection.lock().expect("MCP discovery error") =
+                Some(error.error.clone());
+            error.error.code = ErrorCode::HEADER_MISMATCH;
+        }
+        if matches!(
+            message,
+            ServerJsonRpcMessage::Response(_) | ServerJsonRpcMessage::Error(_)
+        ) {
+            self.discover_id = None;
+        }
+        if self.after_initialize {
+            match &mut message {
+                ServerJsonRpcMessage::Response(response) => {
+                    retreat(&mut response.id);
+                    if let ServerResult::SubscriptionsListenResult(result) = &mut response.result
+                        && let Some(mut id) = result.meta.subscription_id()
+                    {
+                        retreat(&mut id);
+                        result.meta.set_subscription_id(id);
+                    }
+                }
+                ServerJsonRpcMessage::Error(error) => {
+                    if let Some(id) = &mut error.id {
+                        retreat(id);
+                    }
+                }
+                ServerJsonRpcMessage::Notification(notification) => {
+                    let notification = &mut notification.notification;
+                    let meta = notification.get_meta_mut();
+                    if let Some(mut id) = meta.subscription_id() {
+                        retreat(&mut id);
+                        meta.set_subscription_id(id);
+                    }
+                    if let ServerNotification::CancelledNotification(cancelled) = notification
+                        && let Some(id) = &mut cancelled.params.request_id
+                    {
+                        retreat(id);
+                    }
+                }
+                ServerJsonRpcMessage::Request(_) => {}
+            }
+        }
+        Some(message)
+    }
+
+    async fn close(&mut self) -> Result<(), Self::Error> {
+        self.inner.close().await
     }
 }

@@ -31,7 +31,8 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::mcp_lifecycle::{
-    InitializeObservation, InitializeTransport, Protocol, Rejection, STARTUP_LIMIT,
+    DiscoveryTransport, InitializeObservation, InitializeTransport, Protocol, Rejection,
+    STARTUP_LIMIT,
 };
 use crate::mcp_progress::{self, ProgressTransport, ToolProgress};
 use crate::mcp_provider_auth::ProviderClient;
@@ -1422,6 +1423,25 @@ fn transient_http_initialization(error: &ClientInitializeError) -> bool {
 
 type McpService = RunningService<RoleClient, NativeClient>;
 
+async fn discover_once<T: Transport<RoleClient> + 'static>(
+    native: NativeClient,
+    transport: T,
+    after_initialize: bool,
+) -> std::result::Result<McpService, ClientInitializeError> {
+    let rejection = Arc::new(Mutex::new(None));
+    let transport = DiscoveryTransport::new(transport, after_initialize, rejection.clone());
+    native
+        .serve_with_lifecycle(transport, Protocol::Stateless.lifecycle())
+        .await
+        .map_err(|error| {
+            rejection
+                .lock()
+                .expect("MCP discovery error")
+                .take()
+                .map_or(error, ClientInitializeError::JsonRpcError)
+        })
+}
+
 async fn start_stdio_service<T: Transport<RoleClient> + 'static>(
     native: NativeClient,
     protocol: Protocol,
@@ -1439,17 +1459,14 @@ async fn start_stdio_service<T: Transport<RoleClient> + 'static>(
     let (first, child) = spawn()?;
     let first = transport(first);
     if protocol == Protocol::Stateless {
-        return tokio::time::timeout(
-            timeout,
-            native.serve_with_lifecycle(first, protocol.lifecycle()),
-        )
-        .await
-        .map_err(|_| timed_out())?
-        .map_err(failure);
+        return tokio::time::timeout(timeout, discover_once(native, first, false))
+            .await
+            .map_err(|_| timed_out())?
+            .map_err(failure);
     }
     let returned = Arc::new(Mutex::new(None));
     let observation = Arc::new(Mutex::new(InitializeObservation::default()));
-    let first = InitializeTransport::new(first, returned.clone(), observation.clone(), true);
+    let first = InitializeTransport::new(first, returned.clone(), observation.clone());
     let result = tokio::time::timeout(
         timeout,
         native
@@ -1477,16 +1494,8 @@ async fn start_stdio_service<T: Transport<RoleClient> + 'static>(
         .expect("failed MCP startup returned transport");
     let returned = Arc::new(Mutex::new(None));
     // Keep the failed discovery transport available for cleanup before respawn.
-    let wrapped =
-        InitializeTransport::new(first, returned.clone(), Arc::new(Mutex::default()), false);
-    let discover = Protocol::Stateless.lifecycle();
-    let result = tokio::time::timeout(
-        timeout,
-        native
-            .clone()
-            .serve_with_lifecycle(wrapped, discover.clone()),
-    )
-    .await;
+    let wrapped = InitializeTransport::new(first, returned.clone(), Arc::new(Mutex::default()));
+    let result = tokio::time::timeout(timeout, discover_once(native.clone(), wrapped, true)).await;
     let error = match result {
         Ok(Ok(service)) => return Ok(service),
         Ok(Err(error)) => error,
@@ -1513,14 +1522,8 @@ async fn start_stdio_service<T: Transport<RoleClient> + 'static>(
     }
     drop(first);
     let (next, _) = spawn()?;
-    match tokio::time::timeout(
-        timeout,
-        native
-            .clone()
-            .serve_with_lifecycle(transport(next), discover),
-    )
-    .await
-    {
+    let next = transport(next);
+    match tokio::time::timeout(timeout, discover_once(native, next, false)).await {
         Ok(Ok(service)) => Ok(service),
         _ => Err(failure(initial_error)),
     }
@@ -1543,17 +1546,13 @@ async fn start_http_service<C: StreamableHttpClient + Clone>(
     for delay in [Some(250), Some(1000), None] {
         status.store(0, Ordering::Relaxed);
         let result = if protocol == Protocol::Stateless {
-            native
-                .clone()
-                .serve_with_lifecycle(transport(), protocol.lifecycle())
-                .await
+            discover_once(native.clone(), transport(), false).await
         } else {
             let observation = Arc::new(Mutex::new(InitializeObservation::default()));
             let first = InitializeTransport::new(
                 transport(),
                 Arc::new(Mutex::default()),
                 observation.clone(),
-                false,
             );
             match native
                 .clone()
@@ -1571,9 +1570,7 @@ async fn start_http_service<C: StreamableHttpClient + Clone>(
                     if let Some(rejection) = rejection {
                         // The legacy HTTP worker waits for notifications/initialized.
                         // Start a worker with no session, reusing the same HTTP client.
-                        native
-                            .clone()
-                            .serve_with_lifecycle(transport(), Protocol::Stateless.lifecycle())
+                        discover_once(native.clone(), transport(), true)
                             .await
                             .map_err(|failure| rejection.discovery_error(error, failure))
                     } else {

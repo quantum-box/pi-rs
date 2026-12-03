@@ -1535,7 +1535,17 @@ discovery reuses the client and its proxy and authentication configuration
 with a fresh MCP transport and no legacy session ID. For stdio, discovery
 first uses the same process. If that attempt fails with a rejection or
 connection loss, an omitted protocol setting permits one fresh process.
-Explicit `"auto"` and a discovery timeout suppress this restart. Native
+Explicit `"auto"` and a discovery timeout suppress this restart. Each
+discovery attempt sends one request for 2026-07-28, even if a -32022 rejection
+lists the same revision in `data.supported`. A JSON-RPC rejection can trigger
+the implicit stdio restart. A successful discovery response listing only
+other revisions does not trigger a restart after a definite stateless signal.
+The first native request keeps ID 0 for older stdio servers. Discovery on
+the same process continues with the next small ID.
+Native accepts the upstream legacy revisions and retains 2025-01-01 for
+existing servers that advertise it. An initialize result selecting any
+other unrecognized revision fails before `notifications/initialized`.
+Native
 keeps its 10-second timeout cap per stdio startup attempt and across the
 HTTP startup sequence, along with its existing HTTP retry policy.
 [Pinned Pi negotiation](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/mcp/src/client.ts#L352-L389)
