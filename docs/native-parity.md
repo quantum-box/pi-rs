@@ -5211,6 +5211,16 @@ binding and emits only the thinking selection hook. Native journals preserve a
 binding ID so hosts can restore distinct clients for repeated selections at the
 same level. The SDK leaves global defaults to the host. Native RPC retains its
 host-managed capability and provider resolution.
+Native RPC acknowledges a thinking change after queueing its extension
+notification, including during streaming. Native selection callbacks run in
+mutation order, so a subsequent model callback waits for earlier thinking
+callbacks. The model notification's 15-second completion guard starts on
+dispatch, and the lifecycle runner's shorter callback budget still applies.
+Expiry reports an RPC error even though the selection is already committed. Normal shutdown and session replacement allow up to 15 seconds for
+accepted notifications to drain before the shutdown hook. Interruption or
+drain expiry cancels the remaining notifications and reports why. Pi starts
+the thinking notification before the model notification and allows
+asynchronous extension handlers to overlap.
 [Pinned Pi thinking-level implementation](https://github.com/earendil-works/pi/blob/db79712854e5154f48f10564c3f235abadfcefdc/packages/coding-agent/src/core/agent-session.ts#L2782-L2857)
 
 Scope diagnostics warn about unmatched patterns and invalid thinking suffixes.
