@@ -12,6 +12,7 @@ import time
 
 
 VERSION = "2026-07-28"
+STDIO_TIMEOUT = 5
 TOOLS = {"tools": [{"name": "hello", "inputSchema": {"type": "object"}}]}
 
 
@@ -83,6 +84,7 @@ def stdio(case, trace_path):
             if case == "timeout" and method == "server/discover":
                 os.close(sys.stderr.fileno())
                 time.sleep(20)
+                print("stall expired", file=trace)
                 return
             response = answer(request, case)
             if method == "initialize":
@@ -142,6 +144,39 @@ def assert_stopped(pids):
             raise AssertionError(f"MCP fixture process {pid} survived CLI shutdown")
 
 
+def read_stdio_trace(path):
+    trace = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    pids = [int(event.removeprefix("spawn:")) for event in trace if event.startswith("spawn:")]
+    methods = [event for event in trace if not event.startswith("spawn:")]
+    return pids, methods
+
+
+def check_stdio_timeout(cli, root):
+    # Run alone so other stdio peers cannot contend with Python startup for
+    # this connection's deadline. Use the normal fixture budget for both launches.
+    trace = root / "timeout"
+    entry = {
+        "command": sys.executable,
+        "args": [__file__, "--stdio", "timeout", str(trace)],
+        "timeout": STDIO_TIMEOUT,
+    }
+    reports = run_cli(cli, root, {"timeout": entry})
+    pids, methods = read_stdio_trace(trace)
+    assert len(pids) == 1, ("timeout", pids, methods, reports)
+    assert_case(reports, "timeout", methods, ["initialize", "server/discover"], False)
+    assert_stopped(pids)
+
+    # Reopen the entry with an explicit revision after the timed-out child exits.
+    trace.unlink()
+    entry["args"][2] = "reject"
+    entry["protocolVersion"] = VERSION
+    reports = run_cli(cli, root, {"timeout": entry})
+    restarted, methods = read_stdio_trace(trace)
+    assert len(restarted) == 1 and restarted != pids, ("reconnect", pids, restarted, methods, reports)
+    assert_case(reports, "timeout", methods, ["server/discover", "tools/list"], True)
+    assert_stopped(restarted)
+
+
 def check_stdio(cli, root):
     discovery = ["server/discover", "tools/list"]
     auto = ["initialize", *discovery]
@@ -169,37 +204,23 @@ def check_stdio(cli, root):
         "restart": ("restart", {}, auto, True, 2),
         "explicit_auto": ("restart", {"protocol": "auto"}, ["initialize"], False, 1),
         "disconnect": ("disconnect", {}, ["initialize"], False, 1),
-        "timeout": ("timeout", {}, ["initialize", "server/discover"], False, 1),
     }
     entries = {
         name: {
             "command": sys.executable,
             "args": [__file__, "--stdio", case, str(root / name)],
-            "timeout": 1 if case == "timeout" else 5,
+            "timeout": STDIO_TIMEOUT,
             **settings,
         }
         for name, (case, settings, _, _, _) in cases.items()
     }
     reports = run_cli(cli, root, entries)
     for name, (_, _, expected, connected, launches) in cases.items():
-        path = root / name
-        trace = path.read_text().splitlines() if path.exists() else []
-        pids = [int(event.split(":")[1]) for event in trace if event.startswith("spawn:")]
-        methods = [event for event in trace if not event.startswith("spawn:")]
-        assert len(set(pids)) == launches, (name, trace)
+        pids, methods = read_stdio_trace(root / name)
+        assert len(set(pids)) == launches, (name, pids, methods)
         assert_case(reports, name, methods, expected, connected)
-        if name in {"restart", "version_restart", "timeout"}:
+        if name in {"restart", "version_restart"}:
             assert_stopped(pids)
-    # A failed discovery may leave the server's stdout open. After the CLI
-    # closes, the same entry can be started again with an explicit revision.
-    trace = root / "timeout"
-    trace.unlink()
-    entry = entries["timeout"]
-    entry["args"][2] = "reject"
-    entry["protocolVersion"] = VERSION
-    reports = run_cli(cli, root, {"timeout": entry})
-    methods = [line for line in trace.read_text().splitlines() if not line.startswith("spawn:")]
-    assert_case(reports, "timeout", methods, discovery, True)
 
 
 def roots_request(request_id):
@@ -401,5 +422,6 @@ if __name__ == "__main__":
         with tempfile.TemporaryDirectory(prefix="pi-mcp-protocol-") as directory:
             root = Path(directory)
             check_stdio(sys.argv[1], root)
+            check_stdio_timeout(sys.argv[1], root)
             check_http(sys.argv[1], root)
             check_http_roots_association(sys.argv[1], root)
