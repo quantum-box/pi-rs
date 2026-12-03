@@ -265,6 +265,7 @@ struct Chain<'a, F> {
     registry: &'a Registry,
     fallback: F,
     remaining: usize,
+    callback_timeout: std::time::Duration,
 }
 
 impl<F, Fut> Chain<'_, F>
@@ -282,7 +283,7 @@ where
         let future =
             std::panic::AssertUnwindSafe(self.registry.autocomplete_callback(provider, call))
                 .catch_unwind();
-        crate::runtime::time::timeout(std::time::Duration::from_millis(300), future)
+        crate::runtime::time::timeout(self.callback_timeout, future)
             .await
             .ok()?
             .ok()?
@@ -446,6 +447,27 @@ impl Registry {
         F: Fn(AutocompleteCall) -> Fut + Send + Sync,
         Fut: std::future::Future<Output = Option<AutocompleteReply>> + Send,
     {
+        self.autocomplete_resolution_with_timeout(
+            providers,
+            call,
+            fallback,
+            std::time::Duration::from_millis(300),
+        )
+        .await
+    }
+
+    /// Resolve autocomplete with a caller-supplied deadline for each callback.
+    pub async fn autocomplete_resolution_with_timeout<F, Fut>(
+        &self,
+        providers: &[AutocompleteCallback],
+        call: &AutocompleteCall,
+        fallback: F,
+        callback_timeout: std::time::Duration,
+    ) -> Option<AutocompleteResolution>
+    where
+        F: Fn(AutocompleteCall) -> Fut + Send + Sync,
+        Fut: std::future::Future<Output = Option<AutocompleteReply>> + Send,
+    {
         if !call.valid_input() || providers.len() > 32 {
             return None;
         }
@@ -453,6 +475,7 @@ impl Registry {
             registry: self,
             fallback,
             remaining: MAX_STEPS,
+            callback_timeout,
         }
         .run(providers, call, false)
         .await

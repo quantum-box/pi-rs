@@ -3164,6 +3164,7 @@ dependencies = [
  "pi-rs-remote-grep",
  "pi-rs-remote-ls",
  "pi-rs-review",
+ "pi-rs-workbench",
  "process-wrap",
  "pulldown-cmark",
  "regex",

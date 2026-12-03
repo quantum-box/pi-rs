@@ -17,7 +17,16 @@ path = "src/pi.rs"
 # This alias includes main.rs, whose unit tests already run in the pi-rs target.
 test = false
 
+[[bin]]
+name = "pi-autocomplete-fixture"
+path = "tests/fixtures/autocomplete_process.rs"
+required-features = ["terminal-test-fixtures"]
+test = false
+bench = false
+doc = false
+
 [features]
+terminal-test-fixtures = []
 evaluation-fixtures = ["dep:pi-rs-fixture-tools"]
 
 [dependencies]
@@ -87,6 +96,8 @@ filetime = "0.2.29"
 zip = { version = "9.8.2", default-features = false }
 
 [dev-dependencies]
+# Enable fixture binaries and deadline injection only for Cargo test targets.
+pi-rs-workbench = { path = ".", features = ["terminal-test-fixtures"] }
 reqwest = { version = "0.12", default-features = false, features = ["socks"] }
 reqwest-mcp = { package = "reqwest", version = "0.13", default-features = false, features = ["socks"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }

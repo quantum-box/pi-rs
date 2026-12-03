@@ -2399,6 +2399,51 @@ impl AutocompleteTask {
     }
 }
 
+async fn resolve_terminal_autocomplete<F, Fut>(
+    registry: &pi_rs::Registry,
+    providers: &[pi_rs::AutocompleteCallback],
+    call: &pi_rs::AutocompleteCall,
+    fallback: F,
+) -> Option<pi_rs::AutocompleteResolution>
+where
+    F: Fn(pi_rs::AutocompleteCall) -> Fut + Send + Sync,
+    Fut: std::future::Future<Output = Option<pi_rs::AutocompleteReply>> + Send,
+{
+    use std::time::Duration;
+
+    // PTY tests coordinate real child processes. Their watchdogs diagnose
+    // hangs independently of the production callback and chain deadlines.
+    #[cfg(feature = "terminal-test-fixtures")]
+    if let Some(mode) = super::extension_ui::terminal_fixture_deadline_mode() {
+        let callback_timeout = match (mode.as_str(), call) {
+            ("apply-timeout", pi_rs::AutocompleteCall::ApplyCompletion { .. }) => {
+                Duration::from_secs(2)
+            }
+            _ => Duration::from_secs(60),
+        };
+        return tokio::time::timeout(
+            Duration::from_secs(60),
+            registry.autocomplete_resolution_with_timeout(
+                providers,
+                call,
+                fallback,
+                callback_timeout,
+            ),
+        )
+        .await
+        .ok()
+        .flatten();
+    }
+
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        registry.autocomplete_resolution_with(providers, call, fallback),
+    )
+    .await
+    .ok()
+    .flatten()
+}
+
 #[cfg(test)]
 #[tokio::test(start_paused = true)]
 async fn autocomplete_cancel_aborts_only_the_matching_worker_task() {
@@ -2665,10 +2710,9 @@ fn read_requests(
                                 receive.await.ok().flatten()
                             }
                         };
-                        let reply = tokio::time::timeout(
-                            std::time::Duration::from_secs(1),
-                            processor.registry.autocomplete_resolution_with(&providers, &call, fallback_for),
-                        ).await.ok().flatten();
+                        let reply = resolve_terminal_autocomplete(
+                            &processor.registry, &providers, &call, fallback_for,
+                        ).await;
                         output(json!({
                             "type":"autocomplete_result", "id":id,
                             "reply":reply.as_ref().map(|result| &result.reply),

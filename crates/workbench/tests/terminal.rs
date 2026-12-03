@@ -3702,13 +3702,14 @@ fn start_ui_extension_script(
     let extension = root.join("theme-extension.py");
     std::fs::write(&extension, script).unwrap();
     std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
-    start_ui_extension_executable(root, args, &extension)
+    start_ui_extension_executable(root, args, &extension, "success")
 }
 
 fn start_ui_extension_executable(
     root: &std::path::Path,
     args: &[&str],
     extension: &std::path::Path,
+    deadlines: &str,
 ) -> (File, Process) {
     let home = root.join("home");
     std::fs::create_dir_all(&home).unwrap();
@@ -3747,6 +3748,7 @@ fn start_ui_extension_executable(
     );
     let mut process = Process(
         Command::new(env!("CARGO_BIN_EXE_pi"))
+            .env("PI_RS_TEST_TERMINAL_DEADLINES", deadlines)
             .current_dir(root)
             .env("PI_RS_HOME", home)
             .env("TERM", "xterm-256color")
@@ -3944,7 +3946,8 @@ if event['type'] == 'session_start':
 fn native_dynamic_autocomplete_wraps_and_applies_in_both_terminal_modes() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
-        let (mut master, _process) = start_autocomplete_fixture(root.path(), mode, "wrapped");
+        let (mut master, _process) =
+            start_autocomplete_fixture(root.path(), mode, "wrapped", "success");
         wait_for_fixture_frame(&mut master, root.path(), mode, "Dynamic completion ready");
         master.write_all(b"tail\x01(#r").unwrap();
         wait_for_fixture_frame(&mut master, root.path(), mode, "Wrapped Right result");
@@ -3965,8 +3968,8 @@ fn native_dynamic_autocomplete_wraps_and_applies_in_both_terminal_modes() {
         wait_for_fixture_frame(&mut master, root.path(), mode, "Thinking level: minimal");
         master.write_all(b"\x1b[Z").unwrap();
         wait_for_fixture_frame(&mut master, root.path(), mode, "Outer completion released");
-        // Start the unwrapped request with a fresh draft.
-        master.write_all(b"\x05\x15#r").unwrap();
+        // Seed the trigger with paste so only the final draft starts completion.
+        master.write_all(b"\x05\x15\x1b[200~#\x1b[201~r").unwrap();
         output_until(&mut master, |text| {
             assert!(!text.contains("Wrapped Right result"));
             completed_frame(text, |frame| frame.contains("Right result"))
@@ -3976,65 +3979,23 @@ fn native_dynamic_autocomplete_wraps_and_applies_in_both_terminal_modes() {
     }
 }
 
-fn autocomplete_fixture_executable() -> &'static std::path::Path {
-    static EXECUTABLE: std::sync::OnceLock<(tempfile::TempDir, std::path::PathBuf)> =
-        std::sync::OnceLock::new();
-    &EXECUTABLE
-        .get_or_init(|| {
-            let dir = tempfile::tempdir().unwrap();
-            let executable = dir.path().join("autocomplete-fixture");
-            let deps = std::env::current_exe()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .to_owned();
-            let serde_json = std::fs::read_dir(&deps)
-                .unwrap()
-                .map(|entry| entry.unwrap().path())
-                .find(|path| {
-                    path.file_name().is_some_and(|name| {
-                        let name = name.to_string_lossy();
-                        name.starts_with("libserde_json-") && name.ends_with(".rlib")
-                    })
-                })
-                .expect("Cargo must build serde_json before running terminal tests");
-            let source = dir.path().join("autocomplete_process.rs");
-            std::fs::write(&source, include_str!("fixtures/autocomplete_process.rs")).unwrap();
-            let output = Command::new("rustc")
-                .arg("--edition=2024")
-                .arg(source)
-                .arg("--extern")
-                .arg(format!("serde_json={}", serde_json.display()))
-                .arg("-L")
-                .arg(format!("dependency={}", deps.display()))
-                .arg("-o")
-                .arg(&executable)
-                .output()
-                .expect("compile autocomplete fixture");
-            assert!(
-                output.status.success(),
-                "autocomplete fixture compile failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            (dir, executable)
-        })
-        .1
-}
-
 fn start_autocomplete_fixture(
     root: &std::path::Path,
     mode: &str,
     scenario: &str,
+    deadlines: &str,
 ) -> (File, Process) {
-    // Run a small native executable directly for each protocol request.
+    // The fixture selects its scenario by executable name. Copy across
+    // filesystems as well as within the Cargo target directory's volume.
     let executable = root.join(scenario);
-    std::fs::hard_link(autocomplete_fixture_executable(), &executable).unwrap();
-    start_ui_extension_executable(root, &["--tui-mode", mode], &executable)
+    std::fs::copy(env!("CARGO_BIN_EXE_pi-autocomplete-fixture"), &executable).unwrap();
+    start_ui_extension_executable(root, &["--tui-mode", mode], &executable, deadlines)
 }
 
 fn start_gated_autocomplete(
     root: &std::path::Path,
     mode: &str,
+    deadlines: &str,
 ) -> (File, Process, std::net::TcpListener) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -4043,7 +4004,7 @@ fn start_gated_autocomplete(
         listener.local_addr().unwrap().port().to_string(),
     )
     .unwrap();
-    let (mut master, process) = start_autocomplete_fixture(root, mode, "gated");
+    let (mut master, process) = start_autocomplete_fixture(root, mode, "gated", deadlines);
     wait_for_fixture_frame(&mut master, root, mode, "Dynamic completion ready");
     (master, process, listener)
 }
@@ -4088,7 +4049,7 @@ fn wait_for_autocomplete_callback(
 fn native_dynamic_autocomplete_accepts_input_around_apply_in_both_terminal_modes() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
-        let (mut master, _process, gate) = start_gated_autocomplete(root.path(), mode);
+        let (mut master, _process, gate) = start_gated_autocomplete(root.path(), mode, "success");
         master.write_all(b"tail\x01(#").unwrap();
         wait_for_fixture_frame(&mut master, root.path(), mode, "Right result");
         master.write_all(b"\t").unwrap();
@@ -4107,7 +4068,7 @@ fn native_dynamic_autocomplete_refreshes_suggestions_after_edit_in_both_terminal
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("gate-suggestions"), "").unwrap();
-        let (mut master, _process, gate) = start_gated_autocomplete(root.path(), mode);
+        let (mut master, _process, gate) = start_gated_autocomplete(root.path(), mode, "success");
         master.write_all(b"#").unwrap();
         // Keep the old callback's reply withheld while editing. Cancellation
         // and late replies are checked separately without a real-time deadline.
@@ -4124,7 +4085,8 @@ fn native_dynamic_autocomplete_refreshes_suggestions_after_edit_in_both_terminal
 fn native_dynamic_autocomplete_falls_back_when_apply_times_out_in_both_terminal_modes() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
-        let (mut master, _process, gate) = start_gated_autocomplete(root.path(), mode);
+        let (mut master, _process, gate) =
+            start_gated_autocomplete(root.path(), mode, "apply-timeout");
         master.write_all(b"#").unwrap();
         wait_for_fixture_frame(&mut master, root.path(), mode, "Right result");
         master.write_all(b"\t").unwrap();
@@ -4141,7 +4103,8 @@ fn native_dynamic_autocomplete_falls_back_when_apply_times_out_in_both_terminal_
 fn native_autocomplete_rewrites_repeated_delegation_through_the_builtin_in_both_modes() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
-        let (mut master, _process) = start_autocomplete_fixture(root.path(), mode, "rewrite");
+        let (mut master, _process) =
+            start_autocomplete_fixture(root.path(), mode, "rewrite", "success");
         wait_for_fixture_frame(&mut master, root.path(), mode, "Rewrite fixture ready");
         // Seed the trigger with paste, then start one natural completion with m.
         master.write_all(b"\x1b[200~#\x1b[201~m").unwrap();
@@ -4156,7 +4119,8 @@ fn rewritten_autocomplete_default_edit_matches_pi_in_both_modes() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("path-fixture.txt"), "").unwrap();
-        let (mut master, _process) = start_autocomplete_fixture(root.path(), mode, "range");
+        let (mut master, _process) =
+            start_autocomplete_fixture(root.path(), mode, "range", "success");
         wait_for_fixture_frame(&mut master, root.path(), mode, "Range fixture ready");
         // Pi prints these results for the original draft and the forwarded /hotk prefix.
         for (before, expected) in [
@@ -4579,7 +4543,8 @@ def autocomplete(request):
 fn native_dynamic_completion_and_widget_share_the_editor_in_both_modes() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
-        let (mut master, process) = start_autocomplete_fixture(root.path(), mode, "joint");
+        let (mut master, process) =
+            start_autocomplete_fixture(root.path(), mode, "joint", "success");
         wait_for_fixture_frame(&mut master, root.path(), mode, "Widget joint 110 dark");
         master.write_all(b"#joint").unwrap();
         wait_for_fixture_frame(&mut master, root.path(), mode, "Second dynamic choice");

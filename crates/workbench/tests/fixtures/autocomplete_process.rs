@@ -206,9 +206,11 @@ fn autocomplete_fixture_reply(request: &serde_json::Value, gated: bool) -> serde
     fn wait_for_release() -> bool {
         let port = std::fs::read_to_string("autocomplete-gate").unwrap();
         let mut socket = std::net::TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
-        let timeout = Some(std::time::Duration::from_secs(5));
-        socket.set_read_timeout(timeout).unwrap();
-        socket.set_write_timeout(timeout).unwrap();
+        socket
+            .set_write_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        // The timeout test must observe the host cancelling this child.
+        // The parent closes the socket on any test failure.
         socket.write_all(b"S").unwrap();
         let mut release = [0];
         socket.read_exact(&mut release).is_ok() && release == *b"R"
