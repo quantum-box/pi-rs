@@ -17,7 +17,6 @@ fn prepare_gate(socket: &std::net::TcpStream) {
         .unwrap();
 }
 
-#[test]
 fn gate_waits_for_delayed_bytes_even_if_accepted_socket_was_nonblocking() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -265,7 +264,7 @@ fn prestart_compaction_fixture(
     (endpoint, release, received, server)
 }
 
-#[tokio::test]
+#[tokio::main(flavor = "current_thread")]
 async fn rpc_prestart_compaction_finishes_before_agent_start_and_can_abort() {
     use serde_json::{Value, json};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -390,7 +389,6 @@ async fn rpc_prestart_compaction_finishes_before_agent_start_and_can_abort() {
     }
 }
 
-#[test]
 fn terminal_streams_live_output_after_rejecting_prestart_summary() {
     let root = tempfile::tempdir().unwrap();
     let (endpoint, release, _, server) =
@@ -440,7 +438,7 @@ fn terminal_streams_live_output_after_rejecting_prestart_summary() {
     server.join().unwrap();
 }
 
-#[tokio::test]
+#[tokio::main(flavor = "current_thread")]
 async fn rpc_prestart_abort_during_agent_start_hook_reports_no_agent_lifecycle() {
     use serde_json::Value;
     use std::os::unix::fs::PermissionsExt;
@@ -595,7 +593,6 @@ async fn rpc_prestart_abort_during_agent_start_hook_reports_no_agent_lifecycle()
     );
 }
 
-#[test]
 fn agent_start_fixture_process() {
     use serde_json::{Value, json};
 
@@ -723,7 +720,6 @@ fn spawn_child_pty(command: &mut Command) -> (File, File, Process) {
     (master, slave, process)
 }
 
-#[test]
 fn auth_login_uses_a_hidden_prompt_and_saves_the_selected_endpoint() {
     let root = tempfile::tempdir().unwrap();
     let models = serde_json::json!({"providers":{"relay":{
@@ -759,7 +755,6 @@ fn auth_login_uses_a_hidden_prompt_and_saves_the_selected_endpoint() {
     assert_ne!(settings.c_lflag & libc::ECHO, 0);
 }
 
-#[test]
 fn auth_login_sigint_exits_while_waiting_for_browser_authorization() {
     let root = tempfile::tempdir().unwrap();
     let (mut master, _slave, mut process) =
@@ -787,7 +782,6 @@ fn auth_login_sigint_exits_while_waiting_for_browser_authorization() {
     assert!(!root.path().join("auth.json").exists());
 }
 
-#[test]
 fn bug_report_completion_consent_and_branch_export_in_both_modes() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -978,7 +972,6 @@ fn bug_report_completion_consent_and_branch_export_in_both_modes() {
     }
 }
 
-#[test]
 fn typing_redraws_in_a_synchronized_frame() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
@@ -1132,7 +1125,6 @@ fn resize_widget_terminal(master: &File, process: &Process, rows: u16, columns: 
     );
 }
 
-#[test]
 fn dialog_prefill_scrolls_to_unicode_tail_and_keeps_empty_rename_open() {
     let set_column = regex::Regex::new(r"\x1b\[(?:[0-9]+;)?([0-9]+)[GH]\x1b\[\?25h").unwrap();
     for mode in ["regular", "fullscreen"] {
@@ -1382,7 +1374,6 @@ fn tall_widget(label: &str) -> Vec<String> {
         .collect()
 }
 
-#[test]
 fn fullscreen_extension_widgets_stay_with_editor_when_scrolling_and_resizing() {
     let (_root, mut master, process) = fullscreen_widget_terminal(&[
         ("aboveEditor", tall_widget("dock-above")),
@@ -1444,7 +1435,6 @@ fn fullscreen_extension_widgets_stay_with_editor_when_scrolling_and_resizing() {
     });
 }
 
-#[test]
 fn fullscreen_extension_widgets_yield_to_search_on_a_short_terminal() {
     let (_root, mut master, process) = fullscreen_widget_terminal(&[
         ("aboveEditor", tall_widget("dock-above")),
@@ -1486,7 +1476,6 @@ fn fullscreen_extension_widgets_yield_to_search_on_a_short_terminal() {
     });
 }
 
-#[test]
 fn fullscreen_extension_widgets_yield_to_settings_pagination() {
     let (_root, mut master, _process) = fullscreen_widget_terminal(&[
         ("aboveEditor", tall_widget("above-first")),
@@ -1522,7 +1511,6 @@ fn fullscreen_extension_widgets_yield_to_settings_pagination() {
     });
 }
 
-#[test]
 fn terminal_appearance_notifications_follow_the_saved_theme_selection() {
     let root = tempfile::tempdir().unwrap();
     let mut master_fd = -1;
@@ -1587,7 +1575,6 @@ fn terminal_appearance_notifications_follow_the_saved_theme_selection() {
     output_until(&mut master, |text| text.contains("\x1b[?2031l"));
 }
 
-#[test]
 fn reload_applies_saved_theme_changes_without_overriding_cli_selection() {
     for explicit_theme in [false, true] {
         let root = tempfile::tempdir().unwrap();
@@ -1679,7 +1666,6 @@ fn reload_applies_saved_theme_changes_without_overriding_cli_selection() {
     }
 }
 
-#[test]
 fn malformed_models_json_warns_at_terminal_startup_and_reload() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
@@ -1887,7 +1873,6 @@ fn malformed_models_json_warns_at_terminal_startup_and_reload() {
     output_until(&mut master, |text| text.contains("prompt-still-usable"));
 }
 
-#[test]
 fn terminal_color_and_hyperlink_capabilities_apply_at_startup_and_reload_in_both_modes() {
     const RGB: &str = "\x1b[38;2;255;0;0m";
     const INDEXED: &str = "\x1b[38;5;196m";
@@ -2029,7 +2014,6 @@ fn spawn_capability_test_terminal(command: &mut Command) -> (File, Process) {
     (master, process)
 }
 
-#[test]
 fn terminal_hyperlink_capabilities_reprobe_tmux_after_override() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -2174,7 +2158,6 @@ fn resume_report_bodies<'a>(text: &'a str, token: &'a str) -> impl Iterator<Item
     })
 }
 
-#[test]
 fn terminal_reports_persistent_resume_command_and_keeps_token_out_of_children() {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     const TOKEN: &str = "terminal-test-token";
@@ -2317,27 +2300,22 @@ fn terminal_reports_persistent_resume_command_and_keeps_token_out_of_children() 
     });
 }
 
-#[test]
 fn terminal_resume_prompts_again_for_a_shared_workspace() {
     assert_terminal_resume_project_trust(ResumeTrustFixture::SharedWorkspace, false);
 }
 
-#[test]
 fn terminal_resume_prompts_again_for_shared_project_configuration() {
     assert_terminal_resume_project_trust(ResumeTrustFixture::SharedConfiguration, false);
 }
 
-#[test]
 fn terminal_resume_preserves_saved_project_denial() {
     assert_terminal_resume_project_trust(ResumeTrustFixture::SharedConfiguration, true);
 }
 
-#[test]
 fn terminal_resume_prompts_before_a_project_stdio_launch() {
     assert_terminal_resume_project_trust(ResumeTrustFixture::Stdio, false);
 }
 
-#[test]
 fn terminal_resume_prompts_before_a_project_enables_global_stdio() {
     assert_terminal_resume_project_trust(ResumeTrustFixture::StdioOverride, false);
 }
@@ -2443,7 +2421,6 @@ fn assert_terminal_resume_project_trust(fixture: ResumeTrustFixture, saved_denia
     });
 }
 
-#[test]
 fn terminal_resume_worker_rejects_a_missing_journal_before_startup() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
@@ -2618,7 +2595,6 @@ fn spawn_image_terminal(
     (master, slave, process, size)
 }
 
-#[test]
 fn terminal_image_protocol_applies_at_startup_reload_and_resize_in_both_modes() {
     const DELETE_KITTY: &str = "\x1b_Ga=d,d=I,";
     const QUERY_CELL: &str = "\x1b[16t";
@@ -2696,7 +2672,6 @@ fn terminal_image_protocol_applies_at_startup_reload_and_resize_in_both_modes() 
     }
 }
 
-#[test]
 fn terminal_image_protocol_switch_preserves_regular_scrollback_without_images() {
     let root = tempfile::tempdir().unwrap();
     let (mut master, _slave, _process, _) =
@@ -2738,7 +2713,6 @@ fn switch_image_terminal_mode(master: &mut File, mode: &str, check: impl Fn(&str
     });
 }
 
-#[test]
 fn terminal_image_visibility_reflows_the_regular_screen_after_fullscreen_reload() {
     let root = tempfile::tempdir().unwrap();
     let (mut master, _slave, _process, _) =
@@ -2796,7 +2770,6 @@ exit 1
     master.write_all(b"/reload\r").unwrap();
 }
 
-#[test]
 fn terminal_image_exit_replay_uses_settings_from_an_interrupted_reload() {
     let root = tempfile::tempdir().unwrap();
     let (mut master, _slave, process, _) =
@@ -2821,7 +2794,6 @@ fn terminal_image_exit_replay_uses_settings_from_an_interrupted_reload() {
     std::fs::File::create(home.join("probe-release")).unwrap();
 }
 
-#[test]
 fn terminal_image_interrupt_during_reload_keeps_regular_transcript() {
     let root = tempfile::tempdir().unwrap();
     let (mut master, slave, mut process, _) =
@@ -2880,7 +2852,6 @@ fn terminal_image_interrupt_during_reload_keeps_regular_transcript() {
     );
 }
 
-#[test]
 fn initial_appearance_report_keeps_late_color_replies() {
     let root = tempfile::tempdir().unwrap();
     let mut master_fd = -1;
@@ -2993,7 +2964,6 @@ fn initial_appearance_report_keeps_late_color_replies() {
     }
 }
 
-#[test]
 fn settings_picker_can_be_operated_with_the_mouse() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
@@ -3104,7 +3074,6 @@ fn settings_picker_can_be_operated_with_the_mouse() {
     assert_eq!(settings["warnings"]["anthropicExtraUsage"], false);
 }
 
-#[test]
 fn project_settings_do_not_prevent_live_compaction_and_retry_toggles() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
@@ -3213,7 +3182,6 @@ fn project_settings_do_not_prevent_live_compaction_and_retry_toggles() {
     });
 }
 
-#[test]
 fn editor_component_edits_then_restores_native_keys_in_both_modes() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -3323,7 +3291,6 @@ else:
     }
 }
 
-#[test]
 fn delayed_color_reply_does_not_type_tail_or_open_editor() {
     use std::os::unix::fs::PermissionsExt;
     fn wait_for(master: &mut File, expected: &str, timeout: Duration) -> String {
@@ -3427,7 +3394,6 @@ fn delayed_color_reply_does_not_type_tail_or_open_editor() {
     assert!(!marker.exists(), "OSC BEL opened the external editor");
 }
 
-#[test]
 fn debug_command_and_global_shortcut_write_session_snapshots() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
@@ -3495,7 +3461,6 @@ fn debug_command_and_global_shortcut_write_session_snapshots() {
     output_until(&mut master, |text| text.contains("Enter to send"));
 }
 
-#[test]
 fn startup_extension_lists_and_reads_named_theme_palettes() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -3822,7 +3787,6 @@ fn send_primary_device_attributes(master: &mut File, slave: &File, mut check_chi
     }
 }
 
-#[test]
 fn terminal_probe_reply_is_sent_after_raw_mode() {
     let (mut master_fd, mut slave_fd) = (-1, -1);
     assert_eq!(
@@ -3896,7 +3860,6 @@ fn completion_terminal_text(text: &str) -> std::borrow::Cow<'_, str> {
         .replace_all(text, "")
 }
 
-#[test]
 fn native_autocomplete_renders_and_applies_in_both_terminal_modes() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
@@ -3961,7 +3924,6 @@ if event['type'] == 'session_start':
     }
 }
 
-#[test]
 fn native_dynamic_autocomplete_wraps_and_applies_in_both_terminal_modes() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
@@ -4074,7 +4036,6 @@ fn wait_for_autocomplete_callback(
     socket
 }
 
-#[test]
 fn native_dynamic_autocomplete_accepts_input_around_apply_in_both_terminal_modes() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
@@ -4092,7 +4053,6 @@ fn native_dynamic_autocomplete_accepts_input_around_apply_in_both_terminal_modes
     }
 }
 
-#[test]
 fn native_dynamic_autocomplete_refreshes_suggestions_after_edit_in_both_terminal_modes() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
@@ -4110,7 +4070,6 @@ fn native_dynamic_autocomplete_refreshes_suggestions_after_edit_in_both_terminal
     }
 }
 
-#[test]
 fn native_dynamic_autocomplete_falls_back_when_apply_times_out_in_both_terminal_modes() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
@@ -4128,7 +4087,6 @@ fn native_dynamic_autocomplete_falls_back_when_apply_times_out_in_both_terminal_
     }
 }
 
-#[test]
 fn native_autocomplete_rewrites_repeated_delegation_through_the_builtin_in_both_modes() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
@@ -4150,7 +4108,6 @@ fn native_autocomplete_rewrites_repeated_delegation_through_the_builtin_in_both_
     }
 }
 
-#[test]
 fn rewritten_autocomplete_default_edit_matches_pi_in_both_modes() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
@@ -4261,7 +4218,6 @@ fn paste_completion_payload(master: &mut File, mode: &str, token: &str) {
     }
 }
 
-#[test]
 fn autocomplete_and_dynamic_widget_preserve_collapsed_paste_during_resize_in_both_modes() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
@@ -4323,7 +4279,6 @@ def autocomplete(request):
     }
 }
 
-#[test]
 fn autocomplete_delegated_apply_remaps_paste_while_dynamic_widget_resizes_in_both_modes() {
     for mode in ["regular", "fullscreen"] {
         for (token, added) in [("#m", ""), ("#s", "猫 ")] {
@@ -4419,7 +4374,6 @@ def autocomplete(request):
     }
 }
 
-#[test]
 fn enter_applies_a_virtual_non_slash_prefix_without_submitting_in_both_modes() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
@@ -4451,7 +4405,6 @@ def autocomplete(request):
     }
 }
 
-#[test]
 fn theme_requests_finish_during_selection_callbacks() {
     let root = tempfile::tempdir().unwrap();
     let (mut master, _process) = start_theme_extension(
@@ -4492,7 +4445,6 @@ elif event['type'] == 'model_select':
     });
 }
 
-#[test]
 fn mounted_header_and_footer_redraw_after_extension_theme_selection_in_both_modes() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
@@ -4519,7 +4471,6 @@ elif event['type'] == 'thinking_level_select' and event['level'] == 'low':
     }
 }
 
-#[test]
 fn quoted_attachment_directory_completion_continues_in_both_terminal_modes() {
     for mode in ["regular", "fullscreen"] {
         for wrapped in [false, true] {
@@ -4575,7 +4526,6 @@ def autocomplete(request):
     }
 }
 
-#[test]
 fn native_dynamic_completion_and_widget_share_the_editor_in_both_modes() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
@@ -4593,7 +4543,6 @@ fn native_dynamic_completion_and_widget_share_the_editor_in_both_modes() {
     }
 }
 
-#[test]
 fn dynamic_widget_renders_through_native_host_at_current_width_and_theme() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
@@ -4623,7 +4572,6 @@ elif event['type'] == 'model_select':
     }
 }
 
-#[test]
 fn static_widget_overflow_keeps_executable_callback_running() {
     let root = tempfile::tempdir().unwrap();
     let (mut master, process) = start_theme_extension(
@@ -4646,7 +4594,6 @@ if event['type'] == 'session_start':
     });
 }
 
-#[test]
 fn final_selection_callback_can_read_but_cannot_change_theme() {
     let root = tempfile::tempdir().unwrap();
     let (mut master, mut process) = start_theme_extension(
@@ -4698,7 +4645,6 @@ elif event['type'] == 'thinking_level_select':
     assert_eq!(settings["theme"], "dark");
 }
 
-#[test]
 fn reload_discards_extension_palette_if_saved_theme_is_missing() {
     let root = tempfile::tempdir().unwrap();
     let (mut master, _process) = start_theme_extension(
@@ -4728,7 +4674,6 @@ elif event['type'] == 'session_start' and event['reason'] == 'reload':
     });
 }
 
-#[test]
 fn reload_reads_saved_theme_after_named_extension_selection() {
     for cli_theme in [None, Some("system")] {
         let root = tempfile::tempdir().unwrap();
@@ -4759,7 +4704,6 @@ elif event['type'] == 'session_start' and event['reason'] == 'reload':
     }
 }
 
-#[test]
 fn named_theme_lookup_and_selection_share_snapshot_until_reload() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("theme.json");
@@ -4805,7 +4749,6 @@ elif event['type'] == 'session_start' and event['reason'] == 'reload':
     });
 }
 
-#[test]
 fn extension_tool_renderer_displays_resumed_result_and_updates_on_expand() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -4922,7 +4865,6 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
     });
 }
 
-#[test]
 fn delayed_thinking_callback_preserves_the_next_selection() {
     use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
@@ -5073,7 +5015,6 @@ print(json.dumps({'version':1, 'response':{'Ok':result}}))
     );
 }
 
-#[test]
 fn thinking_command_notifies_native_extension_from_terminal() {
     use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
@@ -5178,7 +5119,6 @@ print(json.dumps({'version':1, 'response':{'Ok':result}}))
     );
 }
 
-#[test]
 fn follow_up_submits_the_selected_command_with_a_remapped_key() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
@@ -5210,7 +5150,6 @@ fn follow_up_submits_the_selected_command_with_a_remapped_key() {
     output_until(&mut master, |text| text.contains("Reloaded settings"));
 }
 
-#[test]
 fn follow_up_confirms_a_file_completion_and_leaves_the_draft_editable() {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("follow-up-a.txt"), "").unwrap();
@@ -5237,7 +5176,6 @@ fn follow_up_confirms_a_file_completion_and_leaves_the_draft_editable() {
     output_until(&mut master, |text| text.contains("check @follow-up-a.txt!"));
 }
 
-#[test]
 fn autocomplete_settings_cycle_starts_at_first_preset_for_custom_value() {
     for mode in ["regular", "fullscreen"] {
         check_setting_cycle(
@@ -5256,7 +5194,6 @@ fn autocomplete_settings_cycle_starts_at_first_preset_for_custom_value() {
     }
 }
 
-#[test]
 fn settings_treats_integer_equivalent_editor_padding_as_the_same_preset() {
     for mode in ["regular", "fullscreen"] {
         check_setting_cycle(
@@ -5271,7 +5208,6 @@ fn settings_treats_integer_equivalent_editor_padding_as_the_same_preset() {
     }
 }
 
-#[test]
 fn settings_keeps_custom_fullscreen_wheel_speed_in_the_cycle() {
     use serde_json::json;
 
@@ -5296,7 +5232,6 @@ fn settings_keeps_custom_fullscreen_wheel_speed_in_the_cycle() {
     }
 }
 
-#[test]
 fn settings_applies_fullscreen_wheel_choice_over_a_trusted_project_value() {
     use serde_json::json;
 
@@ -5322,7 +5257,6 @@ fn settings_applies_fullscreen_wheel_choice_over_a_trusted_project_value() {
     }
 }
 
-#[test]
 fn settings_reopen_shows_project_wheel_speed_without_resetting_live_scroll() {
     let (_root, mut master, _process, _) = wheel_project_terminal("fullscreen");
     choose_live_fullscreen_wheel_speed(&mut master);
@@ -5337,7 +5271,6 @@ fn settings_reopen_shows_project_wheel_speed_without_resetting_live_scroll() {
     assert_fullscreen_wheel_scroll(&mut master, 10, |frame| frame.contains("history-row-79"));
 }
 
-#[test]
 fn settings_live_wheel_speed_resets_when_forking_or_cloning() {
     for command in ["fork", "clone"] {
         let (root, mut master, _process, last) = wheel_project_terminal("fullscreen");
@@ -5369,7 +5302,6 @@ fn settings_live_wheel_speed_resets_when_forking_or_cloning() {
     }
 }
 
-#[test]
 fn settings_switching_into_fullscreen_reapplies_project_wheel_speed() {
     let label = "Fullscreen wheel scrolling";
     for initial in ["regular", "fullscreen"] {
@@ -5603,7 +5535,6 @@ fn check_setting_cycle(
     }
 }
 
-#[test]
 fn settings_stays_open_after_changes_and_editor_cancel() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
@@ -5877,19 +5808,16 @@ fn settings_stays_open_after_changes_and_editor_cancel() {
     }
 }
 
-#[test]
 fn resize_and_suspend_preserve_input_and_restore_terminal() {
     exercise_terminal_suspend("fullscreen", SuspendTrigger::Key);
 }
 
-#[test]
 fn external_suspend_restores_the_terminal_and_preserves_the_draft() {
     for mode in ["regular", "fullscreen"] {
         exercise_terminal_suspend(mode, SuspendTrigger::Signal);
     }
 }
 
-#[test]
 fn external_suspend_interrupts_the_wait_during_reload_without_losing_preparation() {
     exercise_terminal_suspend("fullscreen", SuspendTrigger::Reload);
 }
@@ -6144,7 +6072,6 @@ exit 1
     assert_eq!(original.c_cc, restored.c_cc);
 }
 
-#[test]
 fn resume_picker_and_runtime_skip_malformed_theme_before_journal_update() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
@@ -6274,7 +6201,6 @@ fn resume_picker_and_runtime_skip_malformed_theme_before_journal_update() {
     assert!(std::fs::read(&journal).unwrap().starts_with(&original));
 }
 
-#[test]
 fn rpc_resume_uses_controlling_terminal_without_corrupting_protocol() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
@@ -6473,7 +6399,6 @@ fn rpc_resume_uses_controlling_terminal_without_corrupting_protocol() {
     );
 }
 
-#[test]
 fn resume_selector_escape_cancels_with_redirected_stdio() {
     let root = tempfile::tempdir().unwrap();
     let mut master_fd = -1;
@@ -6568,7 +6493,6 @@ fn resume_selector_escape_cancels_with_redirected_stdio() {
     assert!(output.is_empty(), "unexpected stdout: {output}");
 }
 
-#[test]
 fn settings_switches_terminal_modes_and_restores_input() {
     for initial in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
@@ -6726,7 +6650,6 @@ fn settings_switches_terminal_modes_and_restores_input() {
     }
 }
 
-#[test]
 fn settings_theme_preview_cancel_and_automatic_selection() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
@@ -6856,22 +6779,18 @@ fn settings_theme_preview_cancel_and_automatic_selection() {
     assert_eq!(read_theme(), "system/dark");
 }
 
-#[test]
 fn settings_choose_and_clear_per_model_thinking() {
     check_per_model_thinking_settings(false, false, false);
 }
 
-#[test]
 fn project_per_model_thinking_preserves_live_edits_and_disk_precedence() {
     check_per_model_thinking_settings(true, false, false);
 }
 
-#[test]
 fn clearing_per_model_thinking_uses_unqualified_model_fallback() {
     check_per_model_thinking_settings(false, true, false);
 }
 
-#[test]
 fn delayed_per_model_thinking_callback_preserves_next_selection() {
     check_per_model_thinking_settings(false, true, true);
 }
@@ -7202,7 +7121,6 @@ print(json.dumps({'version':1, 'response':{'Ok':result}}))
     });
 }
 
-#[test]
 fn thinking_model_discovery_can_be_cancelled_while_server_is_slow() {
     let root = tempfile::tempdir().unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -7300,7 +7218,6 @@ fn thinking_model_discovery_can_be_cancelled_while_server_is_slow() {
     server.join().unwrap();
 }
 
-#[test]
 fn save_default_model_persists_provider_and_extends_scope() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
@@ -7448,7 +7365,6 @@ fn save_default_model_persists_provider_and_extends_scope() {
     assert_eq!(state["data"]["model"]["id"], "second");
 }
 
-#[test]
 fn exit_during_shell_restores_terminal_and_drains_late_key_release() {
     let root = tempfile::tempdir().unwrap();
     let (mut master_fd, mut slave_fd) = (-1, -1);
@@ -7626,7 +7542,6 @@ fn exit_during_shell_restores_terminal_and_drains_late_key_release() {
     }
 }
 
-#[test]
 fn reload_preserves_broken_settings_in_restarted_worker() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
@@ -7847,7 +7762,6 @@ fn reload_preserves_broken_settings_in_restarted_worker() {
     server.join().unwrap();
 }
 
-#[test]
 fn reload_waits_for_auth_lock_without_closing_terminal() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
@@ -7939,7 +7853,6 @@ fn reload_waits_for_auth_lock_without_closing_terminal() {
     );
 }
 
-#[test]
 fn sigint_cancels_interactive_startup_model_discovery() {
     use std::net::TcpListener;
     let root = tempfile::tempdir().unwrap();
@@ -8018,7 +7931,6 @@ fn sigint_cancels_interactive_startup_model_discovery() {
     assert_eq!(status.and_then(|status| status.code()), Some(130));
 }
 
-#[test]
 fn external_sigint_interrupts_stalled_interactive_transition() {
     use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
@@ -8130,7 +8042,6 @@ print(json.dumps({'version':1, 'response':{'Ok':result}}))
     );
 }
 
-#[test]
 fn sigint_restores_terminal_before_waiting_for_refresh_barrier() {
     use std::net::TcpListener;
     let root = tempfile::tempdir().unwrap();
@@ -8285,7 +8196,6 @@ fn sigint_restores_terminal_before_waiting_for_refresh_barrier() {
     assert_eq!(stored["kimi-coding"]["refresh"], "rotated");
 }
 
-#[test]
 fn bedrock_login_selects_profile_chain_and_logout() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
@@ -8386,7 +8296,6 @@ fn bedrock_login_selects_profile_chain_and_logout() {
     assert!(auth.get("amazon-bedrock").is_none());
 }
 
-#[test]
 fn tree_navigation_during_streaming_restores_the_queue_before_checkout() {
     for mode in ["regular", "fullscreen"] {
         check_streaming_tree_navigation(mode);
@@ -8565,7 +8474,6 @@ fn check_streaming_tree_navigation(mode: &str) {
     server.join().unwrap();
 }
 
-#[test]
 fn vertex_login_saves_service_account_configuration() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
@@ -8680,7 +8588,6 @@ fn vertex_login_saves_service_account_configuration() {
     );
 }
 
-#[test]
 fn external_editor_ctrl_c_does_not_cancel_active_backend_shell() {
     use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
@@ -8784,7 +8691,6 @@ fn external_editor_ctrl_c_does_not_cancel_active_backend_shell() {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-#[test]
 fn extension_editor_timeout_disconnects_reparented_terminal_reader() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -9050,7 +8956,6 @@ pathlib.Path('editor-end').write_text(line if line else 'disconnected')
     assert_eq!(restored.c_cc, baseline.c_cc);
 }
 
-#[test]
 fn mcp_inspector_lists_servers_and_announced_tool_exposure() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
@@ -9228,7 +9133,6 @@ for line in sys.stdin:
     output_until(&mut master, |text| text.contains("fixture_tool · hidden"));
 }
 
-#[test]
 fn mcp_manager_handles_loopback_oauth_sign_in_and_sign_out() {
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/mcp_manager_oauth.py");
@@ -9242,4 +9146,114 @@ fn mcp_manager_handles_loopback_oauth_sign_in_and_sign_out() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+pub(super) fn trials() -> Vec<libtest_mimic::Trial> {
+    macro_rules! terminal_trials {
+        ($($(#[$attr:meta])* $test:ident,)*) => {
+            vec![$($(#[$attr])* super::trial(concat!("terminal::", stringify!($test)), $test)),*]
+        };
+    }
+
+    terminal_trials! {
+        gate_waits_for_delayed_bytes_even_if_accepted_socket_was_nonblocking,
+        rpc_prestart_compaction_finishes_before_agent_start_and_can_abort,
+        terminal_streams_live_output_after_rejecting_prestart_summary,
+        rpc_prestart_abort_during_agent_start_hook_reports_no_agent_lifecycle,
+        agent_start_fixture_process,
+        auth_login_uses_a_hidden_prompt_and_saves_the_selected_endpoint,
+        auth_login_sigint_exits_while_waiting_for_browser_authorization,
+        bug_report_completion_consent_and_branch_export_in_both_modes,
+        typing_redraws_in_a_synchronized_frame,
+        dialog_prefill_scrolls_to_unicode_tail_and_keeps_empty_rename_open,
+        fullscreen_extension_widgets_stay_with_editor_when_scrolling_and_resizing,
+        fullscreen_extension_widgets_yield_to_search_on_a_short_terminal,
+        fullscreen_extension_widgets_yield_to_settings_pagination,
+        terminal_appearance_notifications_follow_the_saved_theme_selection,
+        reload_applies_saved_theme_changes_without_overriding_cli_selection,
+        malformed_models_json_warns_at_terminal_startup_and_reload,
+        terminal_color_and_hyperlink_capabilities_apply_at_startup_and_reload_in_both_modes,
+        terminal_hyperlink_capabilities_reprobe_tmux_after_override,
+        terminal_reports_persistent_resume_command_and_keeps_token_out_of_children,
+        terminal_resume_prompts_again_for_a_shared_workspace,
+        terminal_resume_prompts_again_for_shared_project_configuration,
+        terminal_resume_preserves_saved_project_denial,
+        terminal_resume_prompts_before_a_project_stdio_launch,
+        terminal_resume_prompts_before_a_project_enables_global_stdio,
+        terminal_resume_worker_rejects_a_missing_journal_before_startup,
+        terminal_image_protocol_applies_at_startup_reload_and_resize_in_both_modes,
+        terminal_image_protocol_switch_preserves_regular_scrollback_without_images,
+        terminal_image_visibility_reflows_the_regular_screen_after_fullscreen_reload,
+        terminal_image_exit_replay_uses_settings_from_an_interrupted_reload,
+        terminal_image_interrupt_during_reload_keeps_regular_transcript,
+        initial_appearance_report_keeps_late_color_replies,
+        settings_picker_can_be_operated_with_the_mouse,
+        project_settings_do_not_prevent_live_compaction_and_retry_toggles,
+        editor_component_edits_then_restores_native_keys_in_both_modes,
+        delayed_color_reply_does_not_type_tail_or_open_editor,
+        debug_command_and_global_shortcut_write_session_snapshots,
+        startup_extension_lists_and_reads_named_theme_palettes,
+        terminal_probe_reply_is_sent_after_raw_mode,
+        native_autocomplete_renders_and_applies_in_both_terminal_modes,
+        native_dynamic_autocomplete_wraps_and_applies_in_both_terminal_modes,
+        native_dynamic_autocomplete_accepts_input_around_apply_in_both_terminal_modes,
+        native_dynamic_autocomplete_refreshes_suggestions_after_edit_in_both_terminal_modes,
+        native_dynamic_autocomplete_falls_back_when_apply_times_out_in_both_terminal_modes,
+        native_autocomplete_rewrites_repeated_delegation_through_the_builtin_in_both_modes,
+        rewritten_autocomplete_default_edit_matches_pi_in_both_modes,
+        autocomplete_and_dynamic_widget_preserve_collapsed_paste_during_resize_in_both_modes,
+        autocomplete_delegated_apply_remaps_paste_while_dynamic_widget_resizes_in_both_modes,
+        enter_applies_a_virtual_non_slash_prefix_without_submitting_in_both_modes,
+        theme_requests_finish_during_selection_callbacks,
+        mounted_header_and_footer_redraw_after_extension_theme_selection_in_both_modes,
+        quoted_attachment_directory_completion_continues_in_both_terminal_modes,
+        native_dynamic_completion_and_widget_share_the_editor_in_both_modes,
+        dynamic_widget_renders_through_native_host_at_current_width_and_theme,
+        static_widget_overflow_keeps_executable_callback_running,
+        final_selection_callback_can_read_but_cannot_change_theme,
+        reload_discards_extension_palette_if_saved_theme_is_missing,
+        reload_reads_saved_theme_after_named_extension_selection,
+        named_theme_lookup_and_selection_share_snapshot_until_reload,
+        extension_tool_renderer_displays_resumed_result_and_updates_on_expand,
+        delayed_thinking_callback_preserves_the_next_selection,
+        thinking_command_notifies_native_extension_from_terminal,
+        follow_up_submits_the_selected_command_with_a_remapped_key,
+        follow_up_confirms_a_file_completion_and_leaves_the_draft_editable,
+        autocomplete_settings_cycle_starts_at_first_preset_for_custom_value,
+        settings_treats_integer_equivalent_editor_padding_as_the_same_preset,
+        settings_keeps_custom_fullscreen_wheel_speed_in_the_cycle,
+        settings_applies_fullscreen_wheel_choice_over_a_trusted_project_value,
+        settings_reopen_shows_project_wheel_speed_without_resetting_live_scroll,
+        settings_live_wheel_speed_resets_when_forking_or_cloning,
+        settings_switching_into_fullscreen_reapplies_project_wheel_speed,
+        settings_stays_open_after_changes_and_editor_cancel,
+        resize_and_suspend_preserve_input_and_restore_terminal,
+        external_suspend_restores_the_terminal_and_preserves_the_draft,
+        external_suspend_interrupts_the_wait_during_reload_without_losing_preparation,
+        resume_picker_and_runtime_skip_malformed_theme_before_journal_update,
+        rpc_resume_uses_controlling_terminal_without_corrupting_protocol,
+        resume_selector_escape_cancels_with_redirected_stdio,
+        settings_switches_terminal_modes_and_restores_input,
+        settings_theme_preview_cancel_and_automatic_selection,
+        settings_choose_and_clear_per_model_thinking,
+        project_per_model_thinking_preserves_live_edits_and_disk_precedence,
+        clearing_per_model_thinking_uses_unqualified_model_fallback,
+        delayed_per_model_thinking_callback_preserves_next_selection,
+        thinking_model_discovery_can_be_cancelled_while_server_is_slow,
+        save_default_model_persists_provider_and_extends_scope,
+        exit_during_shell_restores_terminal_and_drains_late_key_release,
+        reload_preserves_broken_settings_in_restarted_worker,
+        reload_waits_for_auth_lock_without_closing_terminal,
+        sigint_cancels_interactive_startup_model_discovery,
+        external_sigint_interrupts_stalled_interactive_transition,
+        sigint_restores_terminal_before_waiting_for_refresh_barrier,
+        bedrock_login_selects_profile_chain_and_logout,
+        tree_navigation_during_streaming_restores_the_queue_before_checkout,
+        vertex_login_saves_service_account_configuration,
+        external_editor_ctrl_c_does_not_cancel_active_backend_shell,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        extension_editor_timeout_disconnects_reparented_terminal_reader,
+        mcp_inspector_lists_servers_and_announced_tool_exposure,
+        mcp_manager_handles_loopback_oauth_sign_in_and_sign_out,
+    }
 }

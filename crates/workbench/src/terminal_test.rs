@@ -1,15 +1,20 @@
 // Compile the real frontend into the integration test so only this harness
 // can opt into the slower process-fixture deadlines.
-#![cfg(unix)]
+// cfg(test) also enables frontend unit-test helpers. Without libtest,
+// their test functions are stripped, leaving some helpers and imports unused.
+#![cfg_attr(unix, allow(dead_code, unused_imports))]
 
+#[cfg(unix)]
 include!("main.rs");
 
+#[cfg(unix)]
 #[path = "../tests/fixtures/autocomplete_process.rs"]
 mod autocomplete_process;
+#[cfg(unix)]
 #[path = "../tests/terminal.rs"]
 mod terminal;
 
-#[test]
+#[cfg(unix)]
 fn terminal_host() {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
@@ -19,7 +24,7 @@ fn terminal_host() {
     let args = std::env::args_os().skip_while(|arg| arg != "--").skip(1);
     // SAFETY: the PTY launcher passes the original stdout on fd 3.
     let output = unsafe { OwnedFd::from_raw_fd(3) };
-    // Restore protocol stdout after libtest has printed its startup banner.
+    // The launcher redirects stdout and passes the protocol output separately.
     assert_eq!(
         unsafe { libc::dup2(output.as_raw_fd(), libc::STDOUT_FILENO) },
         libc::STDOUT_FILENO
@@ -32,7 +37,7 @@ fn terminal_host() {
     std::process::exit(run_cli(None, argv, profile));
 }
 
-#[test]
+#[cfg(unix)]
 fn terminal_autocomplete_process() {
     use std::os::fd::FromRawFd;
 
@@ -43,3 +48,57 @@ fn terminal_autocomplete_process() {
     let output = unsafe { std::fs::File::from_raw_fd(3) };
     autocomplete_process::run(&scenario, output);
 }
+
+#[cfg(unix)]
+fn trial(name: &'static str, run: fn()) -> libtest_mimic::Trial {
+    libtest_mimic::Trial::test(name, move || {
+        run();
+        Ok(())
+    })
+}
+
+#[cfg(unix)]
+fn main() {
+    // Subprocesses use fd 3 for protocol output. Dispatch before parsing test
+    // options, since the worker receives frontend arguments after `--`.
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|arg| arg == "--exact") {
+        match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
+            Some("terminal_host") if std::env::var_os("PI_RS_TEST_TERMINAL_WORKER").is_some() => {
+                terminal_host();
+                return;
+            }
+            Some("terminal_autocomplete_process")
+                if std::env::var_os("PI_RS_TEST_AUTOCOMPLETE_SCENARIO").is_some() =>
+            {
+                terminal_autocomplete_process();
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    let mut args = libtest_mimic::Arguments::from_args();
+    // Match libtest's serial-run setting used by the acceptance workflow.
+    if args.test_threads.is_none()
+        && let Some(threads) = std::env::var_os("RUST_TEST_THREADS")
+    {
+        args.test_threads = Some(
+            threads
+                .to_str()
+                .and_then(|value| value.parse::<std::num::NonZeroUsize>().ok())
+                .expect("RUST_TEST_THREADS must be a positive integer")
+                .get(),
+        );
+    }
+    let mut tests = terminal::trials();
+    tests.push(trial("terminal_host", terminal_host));
+    tests.push(trial(
+        "terminal_autocomplete_process",
+        terminal_autocomplete_process,
+    ));
+    libtest_mimic::run(&args, tests).exit();
+}
+
+#[cfg(not(unix))]
+fn main() {}
