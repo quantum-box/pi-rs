@@ -447,7 +447,10 @@ collides with an occupied position gets a fresh position without moving
 earlier blocks. Completion-only calls receive a position after
 the observed blocks. For custom models that only stream unindexed text and
 reasoning fragments, consecutive fragments of the same kind form one block
-because that stream does not carry boundaries.
+because that stream does not carry boundaries. A hint arriving in the middle of an adjacent
+run identifies that block without allocating a second position. The request
+accepts up to 256 distinct legacy hints and 256 explicitly positioned legacy
+blocks, including empty ones.
 
 - `Start { id, name }` reports the first fragment of the block. Its identity
   fields can be empty or partial.

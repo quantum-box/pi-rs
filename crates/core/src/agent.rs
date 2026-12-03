@@ -3979,7 +3979,7 @@ impl Agent<'_> {
         });
         observer(Notification::Request(&portable_request(&request)));
         const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
-        const MAX_ENRICHED_ITEMS: usize = 256;
+        const MAX_ENRICHED_ITEMS: usize = content_order::MAX_INDEXED_ITEMS;
         const MAX_LEGACY_TEXT_SEGMENTS: usize = 128;
         let mut metadata = ModelMetadata::default();
         let mut display_candidate = display_layout::Candidate::default();
@@ -4099,7 +4099,7 @@ impl Agent<'_> {
                 }
                 if let Some(index) = event.assistant_content_start_index() {
                     if retain_reply {
-                        content_order.observe_legacy_start(index);
+                        content_order.observe_legacy_start(index)?;
                     }
                     continue;
                 }
@@ -4115,7 +4115,7 @@ impl Agent<'_> {
                 let redacted_start = event.is_redacted_start();
                 let content_index_hint = event.assistant_content_index();
                 if retain_reply {
-                    content_order.observe(&event.event, content_index_hint);
+                    content_order.observe(&event.event, content_index_hint)?;
                 }
                 display_candidate.observe(&event.event);
                 match event.event {

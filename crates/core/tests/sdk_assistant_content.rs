@@ -732,3 +732,64 @@ async fn model_tool_completion_matches_only_unambiguous_provisional_indices() {
         assert_eq!(events.try_recv().unwrap_err(), TryRecvError::Empty);
     }
 }
+
+#[tokio::test]
+async fn mixed_legacy_text_hints_do_not_shift_the_tool_content_position() {
+    for hints in [[None, Some(0)], [Some(0), None]] {
+        let mut events: Vec<_> = ["first", "second"]
+            .into_iter()
+            .zip(hints)
+            .map(|(text, hint)| {
+                let event = DetailedModelEvent::from(ModelEvent::Text(text.into()));
+                Ok(if let Some(hint) = hint {
+                    event.with_assistant_content_index(hint)
+                } else {
+                    event
+                })
+            })
+            .collect();
+        let call = tool_call("call", "{}");
+        events.push(tool_fragment(7, "call", ""));
+        events.push(event(EnrichedModelEvent::Legacy(ModelEvent::Complete {
+            calls: vec![call.clone()],
+            usage: None,
+        })));
+        let model = ScriptedModel::new(vec![events, vec![delta(0, "done"), complete()]]);
+        let mut session = SessionBuilder::new(Arc::new(model), "fixture")
+            .in_memory()
+            .unwrap();
+        let mut events = session.subscribe_model_tool_calls();
+        assert_eq!(session.prompt("generate a tool").await.unwrap(), "done");
+        let start = events.try_recv().unwrap();
+        let end = events.try_recv().unwrap();
+        assert_eq!((start.index, start.content_index), (7, 1));
+        assert_eq!((end.index, end.content_index), (7, 1));
+        assert_eq!(end.update, pi_rs_core::ModelToolCallUpdate::End { call });
+        assert_eq!(events.try_recv().unwrap_err(), TryRecvError::Empty);
+    }
+}
+
+#[tokio::test]
+async fn empty_legacy_fragments_respect_the_indexed_item_limit() {
+    for count in [256, 257] {
+        let mut events: Vec<_> = (0..count)
+            .map(|hint| {
+                Ok(DetailedModelEvent::from(ModelEvent::Text(String::new()))
+                    .with_assistant_content_index(hint))
+            })
+            .collect();
+        events.extend([delta(500, "done"), complete()]);
+        let mut session =
+            SessionBuilder::new(Arc::new(ScriptedModel::new(vec![events])), "fixture")
+                .in_memory()
+                .unwrap();
+        let result = session.prompt("emit sparse content").await;
+        if count == 256 {
+            assert_eq!(result.unwrap(), "done");
+        } else {
+            assert!(
+                matches!(result, Err(Error::Model(message)) if message.contains("too many hinted assistant content blocks"))
+            );
+        }
+    }
+}
