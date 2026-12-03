@@ -24475,6 +24475,15 @@ impl Scheduler {
     ) -> Result<CommittedViewWatch, Error> {
         self.harness.watch_committed_view(id, after, interval)
     }
+    /// Capture the current committed-view cursor, including an empty legacy stream.
+    pub fn committed_view_head(&self, id: Uuid) -> Result<CommittedViewCursor, Error> {
+        self.harness.load(id)?;
+        let head = crate::observer::Observer::new(self.harness.owner.store(), id).head()?;
+        Ok(CommittedViewCursor {
+            conversation: id,
+            position: head.0,
+        })
+    }
     /// Read the next committed view without waiting for a future observation.
     pub fn next_committed_view(
         &self,

@@ -760,15 +760,17 @@ struct ToolEvents {
 
 impl ToolEvents {
     fn new(scheduler: &Scheduler, id: Uuid, state: &Conversation) -> io::Result<Self> {
-        let watch = scheduler
-            .watch_committed_view(id, None, Duration::from_millis(50))
+        // RPC startup has not scheduled the paused conversation yet. The
+        // saved state and cursor therefore describe the same initial boundary.
+        let cursor = scheduler
+            .committed_view_head(id)
             .map_err(io::Error::other)?;
-        let (initial, generation) = projected_snapshot(state, &watch.initial.value)?;
+        let generation = state.context_generation();
         Ok(Self {
-            delivered: messages_at(&initial, generation).len(),
-            cursor: watch.initial.cursor.clone(),
-            previous_projection: projection_key(&initial, generation),
-            previous_messages: initial.messages,
+            delivered: messages_at(state, generation).len(),
+            cursor,
+            previous_projection: projection_key(state, generation),
+            previous_messages: state.messages.clone(),
             generation,
             answered_submission: None,
             partial: None,
