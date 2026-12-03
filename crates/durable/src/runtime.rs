@@ -819,6 +819,9 @@ pub struct Submission {
     /// Ordered fitted input, including its durable occurrence identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_blocks: Option<crate::transcript::MessageContentBlocks>,
+    /// Optional application metadata for the user entry when this input is placed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_entry: Option<crate::input_entry::InputEntry>,
     /// Policy for a conversation abort while this input is queued.
     #[serde(default, skip_serializing_if = "OnAbort::is_withdraw")]
     pub on_abort: OnAbort,
@@ -2470,6 +2473,7 @@ impl Conversation {
             content: content.clone(),
             image_notes: Vec::new(),
             input_blocks: None,
+            input_entry: None,
             on_abort: OnAbort::Withdraw,
             status: Status::Running,
         });
@@ -4971,6 +4975,7 @@ impl crate::session_transaction::SessionTransaction<'_> {
             content: content.clone(),
             image_notes: Vec::new(),
             input_blocks: None,
+            input_entry: None,
             on_abort: options.on_abort,
             status: if place_now {
                 Status::Running
@@ -5176,6 +5181,7 @@ impl crate::session_transaction::SessionTransaction<'_> {
             content: String::new(),
             image_notes: Vec::new(),
             input_blocks: None,
+            input_entry: None,
             on_abort: OnAbort::Withdraw,
             status: Status::Running,
         });
@@ -6831,6 +6837,11 @@ impl Harness {
         }
         let mut ids = std::collections::HashSet::new();
         for submission in &state.submissions {
+            if let Some(entry) = &submission.input_entry
+                && (submission.kind != SubmissionKind::Input || entry.validate().is_err())
+            {
+                return Err(Error::Invalid("invalid input entry metadata".into()));
+            }
             if let Some(binding) = &submission.input_blocks
                 && (submission.kind != SubmissionKind::Input
                     || !submission.content.is_empty()
@@ -17521,6 +17532,7 @@ impl Harness {
                 content: String::new(),
                 image_notes: notes.clone(),
                 input_blocks: Some(input),
+                input_entry: None,
                 on_abort: options.on_abort,
                 status: if place_now {
                     Status::Running
@@ -18062,6 +18074,7 @@ impl Harness {
                 content: content.clone(),
                 image_notes: Vec::new(),
                 input_blocks: None,
+                input_entry: None,
                 on_abort: options.on_abort,
                 status: if place_now {
                     Status::Running
@@ -18240,6 +18253,7 @@ impl Harness {
                 content: String::new(),
                 image_notes: Vec::new(),
                 input_blocks: None,
+                input_entry: None,
                 on_abort: OnAbort::Withdraw,
                 status: Status::Running,
             });
@@ -29637,6 +29651,7 @@ fn summary_progress_only(base: &Conversation, latest: &Conversation) -> Result<b
             || old.content != new.content
             || old.image_notes != new.image_notes
             || old.input_blocks != new.input_blocks
+            || old.input_entry != new.input_entry
             || base.input_modes.get(&old.id) != latest.input_modes.get(&old.id)
         {
             return Ok(false);
@@ -37537,6 +37552,7 @@ mod scheduler_tests {
                 content: content.into(),
                 image_notes: Vec::new(),
                 input_blocks: None,
+                input_entry: None,
                 on_abort: OnAbort::Withdraw,
                 status: Status::Queued,
             });
@@ -37668,6 +37684,7 @@ mod scheduler_tests {
             content: "queued".into(),
             image_notes: Vec::new(),
             input_blocks: None,
+            input_entry: None,
             on_abort: OnAbort::Withdraw,
             status: Status::Queued,
         });

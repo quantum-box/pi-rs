@@ -103,6 +103,7 @@ fn task_tool_panic_withdraws_failed_idle_owned_conversation_inputs() {
             content: "queued".into(),
             image_notes: vec![],
             input_blocks: None,
+            input_entry: None,
             on_abort,
             status: Status::Queued,
         });
@@ -201,6 +202,7 @@ fn failed_idle_panic_and_explicit_abort_serialize_at_failure_commit() {
                 content: "queued".into(),
                 image_notes: vec![],
                 input_blocks: None,
+                input_entry: None,
                 on_abort,
                 status: Status::Queued,
             });
@@ -335,6 +337,7 @@ fn panic_failure_drains_failed_idle_input_through_multiple_foreground_owners() {
             content: "queued".into(),
             image_notes: vec![],
             input_blocks: None,
+            input_entry: None,
             on_abort: OnAbort::Withdraw,
             status: Status::Queued,
         });
@@ -472,6 +475,7 @@ fn failed_idle_panic_kill_worker() {
             content: "queued".into(),
             image_notes: vec![],
             input_blocks: None,
+            input_entry: None,
             on_abort,
             status: Status::Queued,
         });
