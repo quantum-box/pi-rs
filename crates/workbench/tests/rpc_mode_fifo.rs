@@ -1779,100 +1779,140 @@ fn rpc_thinking_and_shutdown_during_mcp_catalog_refresh() {
 #[cfg(unix)]
 #[test]
 fn rpc_thinking_is_acknowledged_during_turn_end_hooks() {
-    for gate in ["gate-boundary", "gate-observer"] {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(gate), "").unwrap();
-        let model = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let endpoint = format!("http://{}/v1/chat/completions", model.local_addr().unwrap());
-        std::fs::write(dir.path().join("models.json"), json!({"providers":{"fixture":{
+    check_thinking_during_turn_end("gate-boundary", false);
+    check_thinking_during_turn_end("gate-observer", false);
+}
+
+#[cfg(unix)]
+#[test]
+fn rpc_shutdown_cancels_a_blocked_structural_turn_end_hook() {
+    check_thinking_during_turn_end("gate-boundary", true);
+}
+
+#[cfg(unix)]
+fn check_thinking_during_turn_end(gate: &str, shutdown_while_blocked: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(gate), "").unwrap();
+    let model = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}/v1/chat/completions", model.local_addr().unwrap());
+    std::fs::write(dir.path().join("models.json"), json!({"providers":{"fixture":{
             "api":"openai-completions","baseUrl":endpoint,"apiKey":"loopback-fixture",
             "models":[{"id":"fixture-thinking","reasoning":true,"thinkingLevelMap":{"low":"low","high":"high"}}]
         }}}).to_string()).unwrap();
-        let server = std::thread::spawn(move || {
-            let (socket, input) = read_loopback_request(&model);
-            assert_eq!(input["reasoning_effort"], "low");
-            write_loopback_response(
-                socket,
-                "200 OK",
-                "text/event-stream",
-                concat!(
-                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":null}]}\n\n",
-                    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
-                    "data: [DONE]\n\n"
-                ),
-            );
-        });
-        let session = dir.path().join("session.jsonl");
-        let extension = selection_hook(dir.path());
-        let mut rpc = Rpc::start_inner(
-            dir.path(),
-            false,
-            &[
-                "--offline",
-                "--no-skills",
-                "--endpoint",
-                &endpoint,
-                "--provider",
-                "fixture",
-                "--model",
-                "fixture-thinking",
-                "--thinking",
-                "low",
-                "--session",
-                session.to_str().unwrap(),
-                "--extension",
-                extension.to_str().unwrap(),
-            ],
+    let server = std::thread::spawn(move || {
+        let (socket, input) = read_loopback_request(&model);
+        assert_eq!(input["reasoning_effort"], "low");
+        write_loopback_response(
+            socket,
+            "200 OK",
+            "text/event-stream",
+            concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
         );
-        rpc.send(json!({"type":"prompt","id":"prompt","message":"finish a turn"}));
-        let wait_file = |file: &str| {
-            let deadline = Instant::now() + Duration::from_secs(6);
-            while !dir.path().join(file).exists() {
-                assert!(Instant::now() < deadline, "{gate} did not create {file}");
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        };
-        wait_file("turn-end-started");
-        rpc.send(json!({"type":"set_thinking_level","id":"thinking","level":"high"}));
-        let deadline = Instant::now() + Duration::from_secs(4);
-        let mut committed = false;
-        loop {
-            let event = rpc
-                .events
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .unwrap_or_else(|error| {
-                    panic!("{gate} held the thinking acknowledgement: {error}")
-                });
-            assert_ne!(event["type"], "agent_settled", "{event}");
-            if event["type"] == "entry_appended"
-                && event["entry"]["type"] == "thinking_level_change"
-                && event["entry"]["thinkingLevel"] == "high"
-            {
-                committed = true;
-            }
-            if event["type"] == "response" && event["id"] == "thinking" {
-                assert!(committed);
-                assert_eq!(event["success"], true, "{event}");
-                break;
-            }
+    });
+    let session = dir.path().join("session.jsonl");
+    let extension = selection_hook(dir.path());
+    let mut rpc = Rpc::start_inner(
+        dir.path(),
+        false,
+        &[
+            "--offline",
+            "--no-skills",
+            "--endpoint",
+            &endpoint,
+            "--provider",
+            "fixture",
+            "--model",
+            "fixture-thinking",
+            "--thinking",
+            "low",
+            "--session",
+            session.to_str().unwrap(),
+            "--extension",
+            extension.to_str().unwrap(),
+        ],
+    );
+    rpc.send(json!({"type":"prompt","id":"prompt","message":"finish a turn"}));
+    let wait_file = |file: &str| {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while !dir.path().join(file).exists() {
+            assert!(Instant::now() < deadline, "{gate} did not create {file}");
+            std::thread::sleep(Duration::from_millis(10));
         }
-        wait_file("selections.jsonl");
-        std::fs::write(dir.path().join("release-hook"), "").unwrap();
+    };
+    wait_file("turn-end-started");
+    rpc.send(json!({"type":"set_thinking_level","id":"thinking","level":"high"}));
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut committed = false;
+    loop {
+        let event = rpc
+            .events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or_else(|error| panic!("{gate} held the thinking acknowledgement: {error}"));
+        assert_ne!(event["type"], "agent_settled", "{event}");
+        if event["type"] == "entry_appended"
+            && event["entry"]["type"] == "thinking_level_change"
+            && event["entry"]["thinkingLevel"] == "high"
+        {
+            committed = true;
+        }
+        if event["type"] == "response" && event["id"] == "thinking" {
+            assert!(committed);
+            assert_eq!(event["success"], true, "{event}");
+            break;
+        }
+    }
+    wait_file("selections.jsonl");
+    std::fs::write(dir.path().join("release-hook"), "").unwrap();
+    if !shutdown_while_blocked {
         std::fs::write(dir.path().join("release-turn-end"), "").unwrap();
         loop {
             if rpc.next()["type"] == "agent_settled" {
                 break;
             }
         }
-        rpc.send(json!({"type":"shutdown","id":"shutdown"}));
-        loop {
-            let event = rpc.next();
-            if event["id"] == "shutdown" {
-                assert_eq!(event["success"], true, "{event}");
-                break;
-            }
+    }
+    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let event = rpc
+            .events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or_else(|error| {
+                std::fs::write(dir.path().join("release-turn-end"), "").unwrap();
+                panic!("{gate} delayed shutdown after acknowledging thinking: {error}");
+            });
+        if event["id"] == "shutdown" {
+            assert_eq!(event["success"], true, "{event}");
+            break;
         }
-        assert!(rpc.child.wait().unwrap().success());
-        server.join().unwrap();
+    }
+    assert!(rpc.child.wait().unwrap().success());
+    server.join().unwrap();
+    let saved = pi_rs::Session::snapshot(&session).unwrap();
+    assert_eq!(saved.model_selection().unwrap().1.as_deref(), Some("high"));
+    if shutdown_while_blocked {
+        assert!(!dir.path().join("release-turn-end").exists());
+        let plan = saved
+            .records()
+            .iter()
+            .find_map(|record| match &record.event {
+                pi_rs::Event::SourceEntry { format, entry }
+                    if format == "pi-rs:turn-end-plan-v1" =>
+                {
+                    Some(entry)
+                }
+                _ => None,
+            })
+            .expect("cancelled turn still records its boundary plan");
+        assert_eq!(plan["should_continue"], false);
+        assert_eq!(plan["entries"], json!([]));
+        assert_eq!(saved.pending_extension_boundary_run(), None);
+        assert!(saved.records().iter().any(|record| {
+            matches!(&record.event, pi_rs::Event::Assistant { content, .. } if content == "done")
+        }));
     }
 }

@@ -774,6 +774,7 @@ async fn persist_boundary(
     let states = session.extension_states();
     let kind = event.kind();
     let format = event.format();
+    let is_turn_end = matches!(&event, StructuralBoundary::Turn(_));
     let mut invalid_entries = None;
     for extension in &registry.extensions {
         if !event.supported_by(extension.as_ref()) {
@@ -797,13 +798,21 @@ async fn persist_boundary(
                 .await
         })
         .catch_unwind();
-        let result: ExtensionResult<BoundaryDecision> = match session
-            .wait_with_live_model(
-                observer,
-                crate::runtime::time::timeout_at(deadline, callback),
-            )
-            .await
-        {
+        let completed = session
+            .wait_with_live_model(observer, async {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled(), if is_turn_end => None,
+                    result = crate::runtime::time::timeout_at(deadline, callback) => Some(result),
+                }
+            })
+            .await;
+        // Keep the accepted proposals from earlier handlers, then persist
+        // their plan with continuation disabled on cancellation.
+        let Some(completed) = completed else {
+            break;
+        };
+        let result: ExtensionResult<BoundaryDecision> = match completed {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err("boundary handler panicked".into()),
             Err(_) => Err("boundary handler timed out".into()),
@@ -992,6 +1001,114 @@ mod tests {
 
     use super::*;
     use crate::{Extension, MemoryStore};
+
+    #[tokio::test]
+    async fn cancelled_turn_end_persists_and_replays_only_completed_proposals() {
+        struct Handler {
+            id: &'static str,
+            blocked: Option<Arc<tokio::sync::Notify>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Extension for Handler {
+            fn id(&self) -> &str {
+                self.id
+            }
+            fn handles_turn_end_boundary(&self) -> bool {
+                true
+            }
+            async fn turn_end_boundary(
+                &self,
+                _: &TurnEndBoundary,
+                _: Option<&crate::ExtensionState>,
+            ) -> ExtensionResult<BoundaryDecision> {
+                if let Some(blocked) = &self.blocked {
+                    blocked.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                Ok(BoundaryDecision {
+                    entries: Some(vec![BoundaryDraft::Custom {
+                        entry: CustomEntry {
+                            custom_type: self.id.into(),
+                            data: None,
+                        },
+                    }]),
+                    should_continue: Some(true),
+                })
+            }
+        }
+
+        let blocked = Arc::new(tokio::sync::Notify::new());
+        let mut registry = Registry::default();
+        for (id, blocked) in [
+            ("completed", None),
+            ("blocked", Some(blocked.clone())),
+            ("later", None),
+        ] {
+            registry
+                .register(Arc::new(Handler { id, blocked }))
+                .unwrap();
+        }
+        let mut session = Session::with_store(MemoryStore::default()).unwrap();
+        let run = uuid::Uuid::new_v4();
+        session.set_run_id(Some(run));
+        session
+            .append(Event::Run {
+                state: crate::RunState::Running,
+                initial: None,
+            })
+            .unwrap();
+        let assistant = session
+            .append(Event::Assistant {
+                content: "done".into(),
+                invocations: Vec::new(),
+                usage: None,
+                request_id: None,
+            })
+            .unwrap()
+            .id;
+        let turn = (run, 0, assistant);
+        let cancel = crate::CancellationToken::new();
+        let mut observe = |_: Notification<'_>| {};
+        let (requested, ()) = tokio::join!(
+            dispatch_turn_end(
+                &registry,
+                &mut session,
+                turn,
+                &cancel,
+                Duration::from_secs(4),
+                &mut observe
+            ),
+            async {
+                blocked.notified().await;
+                cancel.cancel();
+            },
+        );
+        assert!(!requested.unwrap());
+        let entries = session
+            .records()
+            .iter()
+            .filter_map(|record| match &record.event {
+                Event::CustomEntry { entry } => Some(entry.custom_type.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(entries, ["completed"]);
+        let head = session.head();
+        assert!(
+            !dispatch_turn_end(
+                &registry,
+                &mut session,
+                turn,
+                &crate::CancellationToken::new(),
+                Duration::from_secs(4),
+                &mut |_| {},
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(session.head(), head);
+    }
 
     #[tokio::test]
     async fn actionable_turn_end_continues_without_new_input_and_replays_the_durable_plan() {
