@@ -983,7 +983,7 @@
           }
         },
         "name": "Black Forest Labs: FLUX 3 Image",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text",
           "image"
@@ -995,7 +995,8 @@
           "input": 0,
           "output": 0,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 9.82035928143713
         }
       },
       {
@@ -1012,7 +1013,7 @@
           }
         },
         "name": "Black Forest Labs: FLUX 3 Image Klein",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text",
           "image"
@@ -1024,7 +1025,8 @@
           "input": 0,
           "output": 0,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 1.91616766467066
         }
       },
       {
@@ -1041,7 +1043,7 @@
           }
         },
         "name": "Black Forest Labs: FLUX.2 Flex",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text",
           "image"
@@ -1053,7 +1055,8 @@
           "input": 0,
           "output": 0,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 14.6484375
         }
       },
       {
@@ -1070,7 +1073,7 @@
           }
         },
         "name": "Black Forest Labs: FLUX.2 Klein 4B",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text",
           "image"
@@ -1082,7 +1085,8 @@
           "input": 0,
           "output": 0,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 3.41796875
         }
       },
       {
@@ -1099,7 +1103,7 @@
           }
         },
         "name": "Black Forest Labs: FLUX.2 Max",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text",
           "image"
@@ -1111,7 +1115,8 @@
           "input": 0,
           "output": 0,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 17.08984375
         }
       },
       {
@@ -1128,7 +1133,7 @@
           }
         },
         "name": "Black Forest Labs: FLUX.2 Pro",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text",
           "image"
@@ -1140,7 +1145,8 @@
           "input": 0,
           "output": 0,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 7.32421875
         }
       },
       {
@@ -1157,7 +1163,7 @@
           }
         },
         "name": "ByteDance Seed: Seedream 4.5",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "image",
           "text"
@@ -1169,7 +1175,8 @@
           "input": 0,
           "output": 0,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 9.58083832335329
         }
       },
       {
@@ -1186,7 +1193,7 @@
           }
         },
         "name": "ByteDance Seed: Seedream 5.0 Flash",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text",
           "image"
@@ -1198,7 +1205,8 @@
           "input": 0,
           "output": 0,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 4.31137724550898
         }
       },
       {
@@ -1215,7 +1223,7 @@
           }
         },
         "name": "ByteDance Seed: Seedream 5.0 Lite",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text",
           "image"
@@ -1227,7 +1235,8 @@
           "input": 0,
           "output": 0,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 8.38323353293413
         }
       },
       {
@@ -1244,7 +1253,7 @@
           }
         },
         "name": "ByteDance Seed: Seedream 5.0 Pro",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text",
           "image"
@@ -1256,14 +1265,15 @@
           "input": 0,
           "output": 0,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 10.7784431137725
         }
       },
       {
         "type": "image",
         "id": "bytedance-seed/seedream-5-5",
         "name": "ByteDance Seed: Seedream 5.5",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text",
           "image"
@@ -1275,7 +1285,8 @@
           "input": 0,
           "output": 0,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 4.79041916167665
         },
         "inputLimits": {
           "images": {
@@ -1315,7 +1326,8 @@
           "input": 0.3,
           "output": 2.5,
           "cacheRead": 0.03,
-          "cacheWrite": 0.083333
+          "cacheWrite": 0.083333,
+          "imageOutput": 30
         }
       },
       {
@@ -1345,7 +1357,8 @@
           "input": 2,
           "output": 12,
           "cacheRead": 0.2,
-          "cacheWrite": 0.375
+          "cacheWrite": 0.375,
+          "imageOutput": 120
         }
       },
       {
@@ -1375,7 +1388,8 @@
           "input": 2,
           "output": 12,
           "cacheRead": 0.2,
-          "cacheWrite": 0.375
+          "cacheWrite": 0.375,
+          "imageOutput": 120
         }
       },
       {
@@ -1405,7 +1419,8 @@
           "input": 0.5,
           "output": 3,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 60
         }
       },
       {
@@ -1435,7 +1450,8 @@
           "input": 0.5,
           "output": 3,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 60
         }
       },
       {
@@ -1465,7 +1481,8 @@
           "input": 0.25,
           "output": 1.5,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 30
         }
       },
       {
@@ -1495,7 +1512,8 @@
           "input": 1.5,
           "output": 7.5,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 30
         }
       },
       {
@@ -1512,7 +1530,7 @@
           }
         },
         "name": "Krea: K3 Edit",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text",
           "image"
@@ -1524,7 +1542,8 @@
           "input": 0,
           "output": 0,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 14.3712574850299
         }
       },
       {
@@ -1541,7 +1560,7 @@
           }
         },
         "name": "Krea: Krea 2 Large",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text",
           "image"
@@ -1553,7 +1572,8 @@
           "input": 0,
           "output": 0,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 14.3712574850299
         }
       },
       {
@@ -1570,7 +1590,7 @@
           }
         },
         "name": "Krea: Krea 2 Medium",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text",
           "image"
@@ -1582,7 +1602,8 @@
           "input": 0,
           "output": 0,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 7.18562874251497
         }
       },
       {
@@ -1599,7 +1620,7 @@
           }
         },
         "name": "Krea: Krea 2 Medium Turbo",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text",
           "image"
@@ -1611,7 +1632,8 @@
           "input": 0,
           "output": 0,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 3.59281437125749
         }
       },
       {
@@ -1628,7 +1650,7 @@
           }
         },
         "name": "Meta: Muse Image",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text",
           "image"
@@ -1640,7 +1662,8 @@
           "input": 0,
           "output": 0,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 2.39520958083832
         }
       },
       {
@@ -1715,7 +1738,7 @@
           }
         },
         "name": "Microsoft AI: MAI-Image-2.6",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text",
           "image"
@@ -1727,7 +1750,8 @@
           "input": 5,
           "output": 0,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 38
         }
       },
       {
@@ -1744,7 +1768,7 @@
           }
         },
         "name": "Microsoft AI: MAI-Image-2.6 Flash",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text",
           "image"
@@ -1756,14 +1780,15 @@
           "input": 1.75,
           "output": 0,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 19
         }
       },
       {
         "type": "image",
         "id": "microsoft/mai-image-2.7",
         "name": "Microsoft AI: MAI-Image-2.7",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text",
           "image"
@@ -1775,7 +1800,8 @@
           "input": 5,
           "output": 0,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 34
         },
         "inputLimits": {
           "images": {
@@ -1792,7 +1818,7 @@
         "type": "image",
         "id": "microsoft/mai-image-2.7-flash",
         "name": "Microsoft AI: MAI-Image-2.7 Flash",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text",
           "image"
@@ -1804,7 +1830,8 @@
           "input": 1.75,
           "output": 0,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 10
         },
         "inputLimits": {
           "images": {
@@ -1821,7 +1848,7 @@
         "type": "image",
         "id": "minimax/minimax-h3-image",
         "name": "MiniMax: MiniMax H3 Image",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text",
           "image"
@@ -1833,7 +1860,8 @@
           "input": 2.3,
           "output": 0,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 3.8
         },
         "inputLimits": {
           "images": {
@@ -1850,7 +1878,7 @@
         "type": "image",
         "id": "minimax/minimax-h3-image-highspeed",
         "name": "MiniMax: MiniMax H3 Image Highspeed",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text",
           "image"
@@ -1862,7 +1890,8 @@
           "input": 2.3,
           "output": 0,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 7.6
         },
         "inputLimits": {
           "images": {
@@ -1902,7 +1931,8 @@
           "input": 10,
           "output": 10,
           "cacheRead": 1.25,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 40
         }
       },
       {
@@ -1962,7 +1992,8 @@
           "input": 8,
           "output": 15,
           "cacheRead": 2,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 30
         }
       },
       {
@@ -2037,7 +2068,7 @@
           }
         },
         "name": "OpenAI: GPT Image 2",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text",
           "image"
@@ -2049,7 +2080,8 @@
           "input": 8,
           "output": 8,
           "cacheRead": 2,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 30
         }
       },
       {
@@ -2066,7 +2098,7 @@
           }
         },
         "name": "OpenAI: GPT Image 2.5 Flare",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text",
           "image"
@@ -2078,7 +2110,8 @@
           "input": 8,
           "output": 8,
           "cacheRead": 2,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 30
         }
       },
       {
@@ -2095,7 +2128,7 @@
           }
         },
         "name": "OpenAI: GPT Image 2.5 Sunburst",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text",
           "image"
@@ -2107,14 +2140,15 @@
           "input": 8,
           "output": 8,
           "cacheRead": 2,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 30
         }
       },
       {
         "type": "image",
         "id": "openai/gpt-image-2.6-flare",
         "name": "OpenAI: GPT Image 2.6 Flare",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text",
           "image"
@@ -2126,7 +2160,8 @@
           "input": 8,
           "output": 8,
           "cacheRead": 2,
-          "cacheWrite": 10
+          "cacheWrite": 10,
+          "imageOutput": 30
         },
         "inputLimits": {
           "images": {
@@ -2143,7 +2178,7 @@
         "type": "image",
         "id": "openai/gpt-image-2.6-sunburst",
         "name": "OpenAI: GPT Image 2.6 Sunburst",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text",
           "image"
@@ -2155,7 +2190,8 @@
           "input": 8,
           "output": 8,
           "cacheRead": 2,
-          "cacheWrite": 10
+          "cacheWrite": 10,
+          "imageOutput": 30
         },
         "inputLimits": {
           "images": {
@@ -2272,7 +2308,7 @@
           }
         },
         "name": "Qwen: Qwen Image 2.1 Pro",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text",
           "image"
@@ -2284,7 +2320,8 @@
           "input": 0,
           "output": 0,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 11.0179640718563
         }
       },
       {
@@ -2301,7 +2338,7 @@
           }
         },
         "name": "Qwen: Qwen Image 2.1 Turbo",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text",
           "image"
@@ -2313,7 +2350,8 @@
           "input": 0,
           "output": 0,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 4.40718562874251
         }
       },
       {
@@ -2330,7 +2368,7 @@
           }
         },
         "name": "Qwen: Qwen Image 3",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text",
           "image"
@@ -2342,7 +2380,8 @@
           "input": 0,
           "output": 0,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 7.18562874251497
         }
       },
       {
@@ -2359,7 +2398,7 @@
           }
         },
         "name": "Qwen: Qwen Image 3 Pro",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text",
           "image"
@@ -2371,7 +2410,8 @@
           "input": 0,
           "output": 0,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 9.58083832335329
         }
       },
       {
@@ -2388,7 +2428,7 @@
           }
         },
         "name": "Recraft: Recraft V3",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text",
           "image"
@@ -2400,7 +2440,8 @@
           "input": 0,
           "output": 0,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 9.58083832335329
         }
       },
       {
@@ -2417,7 +2458,7 @@
           }
         },
         "name": "Recraft: Recraft V4",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text",
           "image"
@@ -2429,7 +2470,8 @@
           "input": 0,
           "output": 0,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 9.58083832335329
         }
       },
       {
@@ -2446,7 +2488,7 @@
           }
         },
         "name": "Recraft: Recraft V4 Pro",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text",
           "image"
@@ -2458,7 +2500,8 @@
           "input": 0,
           "output": 0,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 59.8802395209581
         }
       },
       {
@@ -2475,7 +2518,7 @@
           }
         },
         "name": "Recraft: Recraft V4 Pro Vector",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text",
           "image"
@@ -2487,7 +2530,8 @@
           "input": 0,
           "output": 0,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 71.8562874251497
         }
       },
       {
@@ -2504,7 +2548,7 @@
           }
         },
         "name": "Recraft: Recraft V4 Styles",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text",
           "image"
@@ -2516,7 +2560,8 @@
           "input": 0,
           "output": 0,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 8.38323353293413
         }
       },
       {
@@ -2533,7 +2578,7 @@
           }
         },
         "name": "Recraft: Recraft V4 Styles Pro",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text",
           "image"
@@ -2545,7 +2590,8 @@
           "input": 0,
           "output": 0,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 23.9520958083832
         }
       },
       {
@@ -2562,7 +2608,7 @@
           }
         },
         "name": "Recraft: Recraft V4 Styles Pro Vector",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text",
           "image"
@@ -2574,7 +2620,8 @@
           "input": 0,
           "output": 0,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 28.7425149700599
         }
       },
       {
@@ -2591,7 +2638,7 @@
           }
         },
         "name": "Recraft: Recraft V4 Styles Vector",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text",
           "image"
@@ -2603,7 +2650,8 @@
           "input": 0,
           "output": 0,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 11.9760479041916
         }
       },
       {
@@ -2620,7 +2668,7 @@
           }
         },
         "name": "Recraft: Recraft V4 Vector",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text",
           "image"
@@ -2632,7 +2680,8 @@
           "input": 0,
           "output": 0,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 19.1616766467066
         }
       },
       {
@@ -2649,7 +2698,7 @@
           }
         },
         "name": "Recraft: Recraft V4.1",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text",
           "image"
@@ -2661,14 +2710,15 @@
           "input": 0,
           "output": 0,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 8.38323353293413
         }
       },
       {
         "type": "image",
         "id": "recraft/recraft-v4.1-flash",
         "name": "Recraft: Recraft V4.1 Flash",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text"
         ],
@@ -2679,14 +2729,15 @@
           "input": 0,
           "output": 0,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 1.67664670658683
         }
       },
       {
         "type": "image",
         "id": "recraft/recraft-v4.1-flash-v2",
         "name": "Recraft: Recraft V4.1 Flash V2",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text"
         ],
@@ -2697,7 +2748,8 @@
           "input": 0,
           "output": 0,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 1.67664670658683
         }
       },
       {
@@ -2732,7 +2784,7 @@
           }
         },
         "name": "Recraft: Recraft V4.1 Pro",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text",
           "image"
@@ -2744,7 +2796,8 @@
           "input": 0,
           "output": 0,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 50.2994011976048
         }
       },
       {
@@ -2761,7 +2814,7 @@
           }
         },
         "name": "Recraft: Recraft V4.1 Pro Vector",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text",
           "image"
@@ -2773,7 +2826,8 @@
           "input": 0,
           "output": 0,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 71.8562874251497
         }
       },
       {
@@ -2790,7 +2844,7 @@
           }
         },
         "name": "Recraft: Recraft V4.1 Utility",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text",
           "image"
@@ -2802,7 +2856,8 @@
           "input": 0,
           "output": 0,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 8.38323353293413
         }
       },
       {
@@ -2819,7 +2874,7 @@
           }
         },
         "name": "Recraft: Recraft V4.1 Utility Pro",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text",
           "image"
@@ -2831,7 +2886,8 @@
           "input": 0,
           "output": 0,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 50.2994011976048
         }
       },
       {
@@ -2848,7 +2904,7 @@
           }
         },
         "name": "Recraft: Recraft V4.1 Vector",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text",
           "image"
@@ -2860,7 +2916,8 @@
           "input": 0,
           "output": 0,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 19.1616766467066
         }
       },
       {
@@ -2877,7 +2934,7 @@
           }
         },
         "name": "Sourceful: Riverflow V2 Fast",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text",
           "image"
@@ -2889,7 +2946,8 @@
           "input": 0,
           "output": 0,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 4.79041916167665
         }
       },
       {
@@ -2906,7 +2964,7 @@
           }
         },
         "name": "Sourceful: Riverflow V2 Pro",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text",
           "image"
@@ -2918,7 +2976,8 @@
           "input": 0,
           "output": 0,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 35.9281437125749
         }
       },
       {
@@ -2935,7 +2994,7 @@
           }
         },
         "name": "Sourceful: Riverflow V2.5 Fast",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text",
           "image"
@@ -2947,7 +3006,8 @@
           "input": 0,
           "output": 0,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 4.55089820359281
         }
       },
       {
@@ -2964,7 +3024,7 @@
           }
         },
         "name": "Sourceful: Riverflow V2.5 Pro",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text",
           "image"
@@ -2976,7 +3036,8 @@
           "input": 0,
           "output": 0,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 31.1377245508982
         }
       },
       {
@@ -2993,7 +3054,7 @@
           }
         },
         "name": "Sourceful: Riverflow V2.6 Pro",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text",
           "image"
@@ -3005,7 +3066,8 @@
           "input": 0,
           "output": 0,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 31.1377245508982
         }
       },
       {
@@ -3022,7 +3084,7 @@
           }
         },
         "name": "Tencent: Hy Image 3.5 Preview",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text",
           "image"
@@ -3034,14 +3096,15 @@
           "input": 0,
           "output": 0,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 1.6
         }
       },
       {
         "type": "image",
         "id": "tencent/hy-world-2.1-panorama",
         "name": "Tencent: HY-World 2.1 Panorama",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text"
         ],
@@ -3052,7 +3115,8 @@
           "input": 0,
           "output": 0,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 1.6
         }
       },
       {
@@ -3069,7 +3133,7 @@
           }
         },
         "name": "xAI: Grok Imagine Image 2.0",
-        "api": "openrouter-images",
+        "api": "openrouter-image-generation",
         "input": [
           "text",
           "image"
@@ -3081,7 +3145,8 @@
           "input": 0,
           "output": 0,
           "cacheRead": 0,
-          "cacheWrite": 0
+          "cacheWrite": 0,
+          "imageOutput": 9.58083832335329
         }
       }
     ]

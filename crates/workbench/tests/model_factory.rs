@@ -1149,6 +1149,45 @@ async fn granted_model_file_composes_saved_auth_with_exact_api_and_base_routes()
     assert_eq!(catalog.identities().len(), 2);
     std::fs::remove_file(models_path).unwrap();
     assert_eq!(grants.load(&factory).unwrap().identities().len(), 0);
+    std::fs::write(&grants.file, "{").unwrap();
+    assert!(matches!(
+        grants.load(&factory),
+        Err(pi_rs::Error::Config(message)) if message == "invalid models file JSON"
+    ));
+}
+
+#[test]
+fn granted_model_file_rejects_bare_and_repeated_commas() {
+    use pi_rs_workbench::model_file::{ModelFileReadGrants, ModelFileRoute};
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("models.json");
+    let grants = ModelFileReadGrants {
+        file: file.clone(),
+        routes: vec![ModelFileRoute {
+            provider: "relay".into(),
+            api: NativeModelApi::OpenAiChat,
+            base_url: "https://relay.example.test/v1".into(),
+            endpoint: "https://relay.example.test/v1/chat/completions".into(),
+        }],
+    };
+    let factory = ModelClientFactory::default();
+    for malformed in [
+        "{,}",
+        "[,]",
+        "{ // comment\n ,}",
+        r#"{"providers":{"relay":{,}}}"#,
+        r#"{"providers":[,]}"#,
+        r#"{"providers":{},,}"#,
+    ] {
+        std::fs::write(&file, malformed).unwrap();
+        assert!(
+            matches!(grants.load(&factory), Err(pi_rs::Error::Config(message)) if message == "invalid models file JSON"),
+            "{malformed}"
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), malformed);
+    }
+    std::fs::write(&file, "{\"providers\":{}, // valid\n }").unwrap();
+    assert_eq!(grants.load(&factory).unwrap().identities().len(), 0);
 }
 
 fn load_file_thinking_catalog(declaration: serde_json::Value) -> pi_rs::ModelCatalog {
@@ -1625,6 +1664,447 @@ async fn pi_messages_streams_on_explicit_sdk_routes() {
     }
 }
 
+async fn capture_thinking_request(
+    listener: &tokio::net::TcpListener,
+    client: std::sync::Arc<dyn pi_rs::Model>,
+    model: &str,
+) -> (String, serde_json::Value) {
+    use tokio::io::AsyncWriteExt;
+
+    let serve = async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let captured = read_model_json_request(&mut socket).await;
+        socket
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        captured
+    };
+    let request = pi_rs::ModelRequest {
+        model: model.into(),
+        messages: vec![pi_rs::Message::User {
+            content: "hello".into(),
+        }],
+        tools: vec![],
+        max_output_tokens: 2_048,
+    };
+    let (captured, _) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(serve, client.stream(request))
+    })
+    .await
+    .unwrap();
+    captured
+}
+
+#[tokio::test]
+async fn file_thinking_snapshot_binds_models_and_keys_once() {
+    use pi_rs_workbench::model_file::{
+        ModelFileBindingError as Rejection, ModelFileReadGrants, ModelFileRoute,
+    };
+    use serde_json::json;
+
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("models.json");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let base = "https://relay.example.test/v1";
+    let route = ModelFileRoute {
+        provider: "relay".into(),
+        api: NativeModelApi::OpenAiChat,
+        base_url: base.into(),
+        endpoint: endpoint.clone(),
+    };
+    let grants = ModelFileReadGrants {
+        file: file.clone(),
+        routes: vec![route.clone()],
+    };
+    let keys = std::slice::from_ref(&route);
+    std::fs::write(&file, json!({"providers":{"relay":{
+        "api":"openai-completions", "baseUrl":base, "apiKey":"${KEY}",
+        "models":[
+            {"id":"alpha","reasoning":true,"thinkingLevelMap":{"high":"old-a","low":null,"off":"off"}},
+            {"id":"beta","reasoning":true,"thinkingLevelMap":{"high":"b-high","off":null}},
+            {"id":"legacy","reasoning":true},
+            {"id":"outside","reasoning":true,"baseUrl":"https://outside.example.test","thinkingLevelMap":false}
+        ],
+        "modelOverrides":{"alpha":{"thinkingLevelMap":{"high":"a-high"}}}
+    }}}).to_string()).unwrap();
+
+    let factory = ModelClientFactory::default();
+    assert!(grants.snapshot(&factory).is_err());
+    let wrong_key_route = ModelFileRoute {
+        endpoint: format!("{endpoint}/other"),
+        ..route.clone()
+    };
+    assert!(
+        grants
+            .snapshot_with_api_keys(&factory, &[wrong_key_route], |_, _| {
+                panic!("ungranted key route must fail before lookup")
+            })
+            .is_err()
+    );
+    assert!(
+        grants
+            .snapshot_with_api_keys(&factory, keys, |_, _| Some("bad\nkey".into()))
+            .is_err()
+    );
+    let mut lookups = 0;
+    let from_file = grants
+        .snapshot_with_api_keys(&factory, keys, |requested, name| {
+            assert_eq!(requested, &route);
+            assert_eq!(name, "KEY");
+            lookups += 1;
+            Some("file-key".into())
+        })
+        .unwrap();
+    assert_eq!(lookups, 1);
+    let mut auth = HostAuthBuilder::new();
+    auth.register(
+        "relay",
+        &endpoint,
+        HostCredential::new(HostCredentialKind::ApiKey, "host-key").unwrap(),
+    )
+    .unwrap();
+    let from_host = grants
+        .snapshot_with_api_keys(&ModelClientFactory::new(auth.build()), keys, |_, _| {
+            panic!("the exact host key takes precedence over the granted file key")
+        })
+        .unwrap();
+    std::fs::remove_file(file).unwrap();
+
+    for (model, level, rejection) in [
+        ("outside", "high", Rejection::UnknownModel),
+        ("alpha", "HIGH", Rejection::UnknownLevel),
+        ("alpha", "low", Rejection::DisabledLevel),
+        ("beta", "off", Rejection::DisabledLevel),
+        ("beta", "xhigh", Rejection::MissingMapping),
+        ("legacy", "high", Rejection::MissingMapping),
+    ] {
+        assert_eq!(
+            from_file.bind_thinking("relay", model, level).err(),
+            Some(rejection)
+        );
+    }
+    assert_eq!(
+        from_file.bind_thinking("Relay", "alpha", "high").err(),
+        Some(Rejection::UnknownModel)
+    );
+    let alpha = from_file.bind_thinking("relay", "alpha", "high").unwrap();
+    let wrong_model = pi_rs::ModelRequest {
+        model: "beta".into(),
+        messages: vec![],
+        tools: vec![],
+        max_output_tokens: 2_048,
+    };
+    assert!(matches!(
+        alpha.prepare_context(&wrong_model).await,
+        Err(pi_rs::Error::Config(_))
+    ));
+    assert!(matches!(
+        alpha.stream(wrong_model).await,
+        Err(pi_rs::Error::Config(_))
+    ));
+
+    for (snapshot, model, level, expected, key) in [
+        (&from_file, "alpha", "high", "a-high", "file-key"),
+        (&from_file, "beta", "high", "b-high", "file-key"),
+        (&from_host, "alpha", "off", "off", "host-key"),
+        (&from_host, "beta", "medium", "medium", "host-key"),
+    ] {
+        let client = snapshot.bind_thinking("relay", model, level).unwrap();
+        let (head, body) = capture_thinking_request(&listener, client, model).await;
+        assert!(head.starts_with("POST /v1/chat/completions HTTP/1.1"));
+        assert!(
+            head.lines()
+                .any(|line| line.eq_ignore_ascii_case(&format!("authorization: Bearer {key}")))
+        );
+        assert_eq!(body["model"], model);
+        assert_eq!(body["reasoning_effort"], expected);
+    }
+    let ordinary = from_file.catalog().get("relay", "alpha").unwrap();
+    let (_, body) = capture_thinking_request(&listener, ordinary, "alpha").await;
+    assert!(body.get("reasoning_effort").is_none());
+}
+
+#[tokio::test]
+async fn file_thinking_responses_off_is_literal_and_has_no_summary() {
+    use pi_rs_workbench::model_file::{
+        ModelFileBindingError as Rejection, ModelFileReadGrants, ModelFileRoute,
+    };
+    use serde_json::json;
+
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("models.json");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1/responses", listener.local_addr().unwrap());
+    let base = "https://relay.example.test/v1";
+    std::fs::write(
+        &file,
+        json!({"providers":{"relay":{
+            "api":"openai-responses","baseUrl":base,"models":[
+                {"id":"one","reasoning":true,"thinkingLevelMap":{"off":"off","xhigh":"ultra"}},
+                {"id":"two","reasoning":true,"thinkingLevelMap":{}},
+                {"id":"three","reasoning":true,"thinkingLevelMap":{"off":null}}
+            ]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let mut auth = HostAuthBuilder::new();
+    auth.register(
+        "relay",
+        &endpoint,
+        HostCredential::new(HostCredentialKind::ApiKey, "fixture-key").unwrap(),
+    )
+    .unwrap();
+    let snapshot = ModelFileReadGrants {
+        file,
+        routes: vec![ModelFileRoute {
+            provider: "relay".into(),
+            api: NativeModelApi::OpenAiResponses,
+            base_url: base.into(),
+            endpoint,
+        }],
+    }
+    .snapshot(&ModelClientFactory::new(auth.build()))
+    .unwrap();
+    for (model, level, reasoning) in [
+        ("one", "off", json!({"effort":"off"})),
+        ("one", "xhigh", json!({"effort":"ultra","summary":"auto"})),
+        ("two", "off", json!({"effort":"none"})),
+    ] {
+        let client = snapshot.bind_thinking("relay", model, level).unwrap();
+        let (_, body) = capture_thinking_request(&listener, client, model).await;
+        assert_eq!(body["reasoning"], reasoning);
+    }
+    assert_eq!(
+        snapshot.bind_thinking("relay", "three", "off").err(),
+        Some(Rejection::DisabledLevel)
+    );
+}
+
+#[tokio::test]
+async fn file_thinking_uses_native_adapter_shapes() {
+    use pi_rs_workbench::model_file::{
+        ModelFileBindingError as Rejection, ModelFileReadGrants, ModelFileRoute,
+    };
+    use serde_json::json;
+
+    for (provider, api, protocol, model, effort, pointer, expected) in [
+        (
+            "openrouter",
+            NativeModelApi::OpenAiChat,
+            "openai-completions",
+            "fixture",
+            "strong",
+            "/reasoning/effort",
+            "strong",
+        ),
+        (
+            "relay",
+            NativeModelApi::AnthropicMessages,
+            "anthropic-messages",
+            "fixture",
+            "max",
+            "/output_config/effort",
+            "max",
+        ),
+        (
+            "relay",
+            NativeModelApi::GoogleGemini,
+            "google-generative-ai",
+            "gemini-3-flash",
+            "LOW",
+            "/generationConfig/thinkingConfig/thinkingLevel",
+            "LOW",
+        ),
+        (
+            "relay",
+            NativeModelApi::PiMessages,
+            "pi-messages",
+            "fixture",
+            "high",
+            "/options/reasoning",
+            "high",
+        ),
+        (
+            "openai-codex",
+            NativeModelApi::OpenAiCodexResponses,
+            "openai-codex-responses",
+            "fixture",
+            "strong",
+            "/reasoning/effort",
+            "strong",
+        ),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("models.json");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let path = match api {
+            NativeModelApi::AnthropicMessages => "/v1/messages",
+            NativeModelApi::GoogleGemini => "/v1beta",
+            NativeModelApi::PiMessages => "/messages",
+            NativeModelApi::OpenAiCodexResponses => "/backend-api/codex/responses",
+            _ => "/v1/chat/completions",
+        };
+        let endpoint = format!("http://{}{path}", listener.local_addr().unwrap());
+        let base = "https://relay.example.test/v1";
+        std::fs::write(
+            &file,
+            json!({"providers":{(provider):{
+                "api":protocol,"baseUrl":base,"compat":{"forceAdaptiveThinking":true},
+                "models":[{"id":model,"reasoning":true,
+                "thinkingLevelMap":{"high":effort,"xhigh":"opaque-effort"}}]
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        let mut auth = HostAuthBuilder::new();
+        let credential = if api == NativeModelApi::OpenAiCodexResponses {
+            use base64::Engine;
+            let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(br#"{"https://api.openai.com/auth":{"chatgpt_account_id":"fixture"}}"#);
+            HostCredential::new(
+                HostCredentialKind::Bearer,
+                format!("fixture.{payload}.signature"),
+            )
+        } else {
+            HostCredential::new(HostCredentialKind::ApiKey, "fixture-key")
+        }
+        .unwrap();
+        auth.register(provider, &endpoint, credential).unwrap();
+        let snapshot = ModelFileReadGrants {
+            file,
+            routes: vec![ModelFileRoute {
+                provider: provider.into(),
+                api,
+                base_url: base.into(),
+                endpoint,
+            }],
+        }
+        .snapshot(&ModelClientFactory::new(auth.build()))
+        .unwrap();
+        let client = snapshot.bind_thinking(provider, model, "high").unwrap();
+        let (_, body) = capture_thinking_request(&listener, client, model).await;
+        assert_eq!(
+            body.pointer(pointer),
+            Some(&json!(expected)),
+            "{api:?}: {body}"
+        );
+        if matches!(
+            api,
+            NativeModelApi::AnthropicMessages
+                | NativeModelApi::GoogleGemini
+                | NativeModelApi::PiMessages
+        ) {
+            assert_eq!(
+                snapshot.bind_thinking(provider, model, "xhigh").err(),
+                Some(Rejection::UnsupportedMapping { api })
+            );
+        }
+    }
+}
+
+#[test]
+fn file_thinking_bedrock_keeps_the_adapter_context_reuse_policy() {
+    use pi_rs_workbench::model_file::{ModelFileReadGrants, ModelFileRoute};
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("models.json");
+    let endpoint = "https://bedrock-runtime.us-east-1.amazonaws.com";
+    let provider = "amazon-bedrock";
+    let model = "moonshotai.kimi-k3";
+    std::fs::write(
+        &file,
+        json!({"providers":{(provider):{
+            "api":"bedrock-converse-stream", "baseUrl":endpoint,
+            "models":[{"id":model,"reasoning":true,"thinkingLevelMap":{"high":"high"}}]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let mut auth = HostAuthBuilder::new();
+    auth.register(
+        provider,
+        endpoint,
+        HostCredential::new(HostCredentialKind::Bearer, "fixture-key").unwrap(),
+    )
+    .unwrap();
+    let snapshot = ModelFileReadGrants {
+        file,
+        routes: vec![ModelFileRoute {
+            provider: provider.into(),
+            api: NativeModelApi::BedrockConverse,
+            base_url: endpoint.into(),
+            endpoint: endpoint.into(),
+        }],
+    }
+    .snapshot(&ModelClientFactory::new(auth.build()))
+    .unwrap();
+    let bound = snapshot.bind_thinking(provider, model, "high").unwrap();
+    let request = pi_rs::ModelRequest {
+        model: model.into(),
+        messages: vec![],
+        tools: vec![],
+        max_output_tokens: 2048,
+    };
+    assert!(!bound.can_reuse_measured_context(&request));
+}
+
+#[tokio::test]
+async fn bedrock_snapshot_effort_reaches_converse_fields() {
+    use serde_json::json;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/gateway", listener.local_addr().unwrap());
+    let client =
+        pi_rs::bedrock::Bedrock::from_bearer_endpoint(&endpoint, "us-east-1", "fixture-key".into())
+            .unwrap();
+    for (model, level, effort, fields) in [
+        ("kimi.k3", "off", "none", json!({"reasoning_effort":"none"})),
+        (
+            "openai.gpt-5",
+            "high",
+            "xhigh",
+            json!({"reasoning":{"effort":"xhigh"}}),
+        ),
+        (
+            "openai.gpt-5",
+            "off",
+            "none",
+            json!({"reasoning":{"effort":"none"}}),
+        ),
+        (
+            "openai.gpt-oss-120b",
+            "high",
+            "low",
+            json!({"reasoning_effort":"low"}),
+        ),
+    ] {
+        let bound = client
+            .clone()
+            .with_model_reasoning(model, None, level, Some(effort))
+            .unwrap();
+        let (_, body) =
+            capture_thinking_request(&listener, std::sync::Arc::new(bound), model).await;
+        assert_eq!(body["additionalModelRequestFields"], fields);
+    }
+    let model = "anthropic.claude-fable-5";
+    let plain = client.clone().without_reasoning_fields();
+    let (_, body) = capture_thinking_request(&listener, std::sync::Arc::new(plain), model).await;
+    assert!(body.get("additionalModelRequestFields").is_none(), "{body}");
+    assert!(
+        client
+            .with_model_reasoning("anthropic.claude-3-7-sonnet", None, "high", Some("high"))
+            .is_err()
+    );
+}
+
 async fn read_model_json_request(
     socket: &mut tokio::net::TcpStream,
 ) -> (String, serde_json::Value) {
@@ -1657,9 +2137,392 @@ async fn read_model_json_request(
     let head = std::str::from_utf8(&bytes[..header_end])
         .unwrap()
         .to_owned();
-    let body: serde_json::Value =
-        serde_json::from_slice(&bytes[header_end..header_end + body_size]).unwrap();
+    let bytes = &bytes[header_end..header_end + body_size];
+    let body = if head
+        .lines()
+        .any(|line| line.eq_ignore_ascii_case("content-encoding: zstd"))
+    {
+        serde_json::from_slice(&zstd::bulk::decompress(bytes, 65_536).unwrap()).unwrap()
+    } else {
+        serde_json::from_slice(bytes).unwrap()
+    };
     (head, body)
+}
+
+async fn serve_chat_deltas(
+    listener: &tokio::net::TcpListener,
+    deltas: &[serde_json::Value],
+    finish_reason: Option<&str>,
+) -> serde_json::Value {
+    use serde_json::json;
+    use tokio::io::AsyncWriteExt;
+
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let (_, body) = read_model_json_request(&mut socket).await;
+    let mut events = String::new();
+    for delta in deltas {
+        let chunk = json!({"choices":[{"index":0,"delta":delta}]});
+        events.push_str(&format!("data: {chunk}\n\n"));
+    }
+    if let Some(finish_reason) = finish_reason {
+        let chunk = json!({"choices":[{"index":0,"delta":{},"finish_reason":finish_reason}]});
+        events.push_str(&format!("data: {chunk}\n\ndata: [DONE]\n\n"));
+    }
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}",
+        events.len()
+    );
+    socket.write_all(response.as_bytes()).await.unwrap();
+    body
+}
+
+#[tokio::test]
+async fn copilot_opaque_reasoning_survives_reopen_and_stays_on_its_route() {
+    use pi_rs::{Message, Model, ModelRequest, Notification, SessionBuilder};
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/chat/completions", listener.local_addr().unwrap());
+    let other_endpoint = format!(
+        "http://{}/other/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let factory = ModelClientFactory::new(HostAuthBuilder::new().build());
+    let client = |provider: &str, endpoint: &str| {
+        Arc::new(factory.anonymous_chat(provider, endpoint).unwrap()) as Arc<dyn Model>
+    };
+    let copilot = client("github-copilot", &endpoint);
+    let model = "fixture";
+    let directory = tempfile::tempdir().unwrap();
+    let detail = json!({"type":"reasoning.encrypted","id":"fixture","data":"signed"});
+    for (name, deltas, reasoning, expected) in [
+        (
+            "with-text",
+            vec![
+                json!({"reasoning_text":"First.", "reasoning_opaque":"discarded", "content":"Check"}),
+                json!({"reasoning_content":" Second.", "reasoning":"duplicate", "reasoning_opaque":"private-value"}),
+                json!({"reasoning_opaque":17}),
+                json!({"content":"ing.", "reasoning_opaque":""}),
+            ],
+            vec!["First.", " Second."],
+            json!({"role":"assistant","content":"Checking.","reasoning_content":"First. Second.","reasoning_opaque":"private-value"}),
+        ),
+        (
+            "without-text",
+            vec![json!({"content":"Checking.","reasoning_opaque":"private-value"})],
+            vec![],
+            json!({"role":"assistant","content":"Checking.","reasoning_opaque":"private-value"}),
+        ),
+        (
+            "structured",
+            vec![json!({
+                "content":"Checking.","reasoning_text":"Plan.",
+                "reasoning_opaque":"discarded","reasoning_details":[detail]
+            })],
+            vec!["Plan."],
+            json!({"role":"assistant","content":"Checking.","reasoning_details":[detail]}),
+        ),
+    ] {
+        let path = directory.path().join(format!("{name}.jsonl"));
+        let open = || {
+            SessionBuilder::new(copilot.clone(), model)
+                .provider("github-copilot")
+                .unwrap()
+                .open(&path)
+                .unwrap()
+        };
+        let mut session = open();
+        let mut visible = Vec::new();
+        let mut observer = |event: Notification<'_>| match event {
+            Notification::Reasoning(text) => visible.push(("reasoning", text.to_owned())),
+            Notification::Text(text) => visible.push(("text", text.to_owned())),
+            _ => {}
+        };
+        let (_, result) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(
+                serve_chat_deltas(&listener, &deltas, Some("stop")),
+                session.prompt_with_observer("start", &mut observer)
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap(), "Checking.");
+        assert_eq!(
+            visible
+                .iter()
+                .filter(|(kind, _)| *kind == "reasoning")
+                .map(|(_, text)| text.as_str())
+                .collect::<Vec<_>>(),
+            reasoning
+        );
+        if name == "with-text" {
+            assert_eq!(
+                visible
+                    .iter()
+                    .map(|(kind, text)| (*kind, text.as_str()))
+                    .collect::<Vec<_>>(),
+                [
+                    ("reasoning", "First."),
+                    ("text", "Check"),
+                    ("reasoning", " Second."),
+                    ("text", "ing.")
+                ]
+            );
+        }
+        session.close().await.unwrap();
+        drop(session);
+
+        let mut session = open();
+        assert_eq!(
+            session.get_last_assistant_text().unwrap().as_deref(),
+            Some("Checking.")
+        );
+        let history = {
+            let journal = session.journal().unwrap();
+            journal.model_conversation_at(journal.head()).unwrap()
+        };
+        assert!(history.iter().any(|message| matches!(
+            message,
+            Message::Assistant {
+                replay: Some(_),
+                ..
+            }
+        )));
+        let reply = [json!({"content":"Done."})];
+        let (body, result) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(
+                serve_chat_deltas(&listener, &reply, Some("stop")),
+                session.prompt("continue")
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap(), "Done.");
+        let assistant = |body: &Value| {
+            body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|message| message["role"] == "assistant")
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(assistant(&body), expected, "{name}");
+
+        for (provider, endpoint, model) in [
+            ("github-copilot", endpoint.as_str(), "different-model"),
+            ("github-copilot", other_endpoint.as_str(), model),
+            ("other-provider", endpoint.as_str(), model),
+        ] {
+            let client = client(provider, endpoint);
+            let request = ModelRequest {
+                model: model.into(),
+                messages: history.clone(),
+                tools: vec![],
+                max_output_tokens: 32,
+            };
+            let (body, stream) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(
+                    serve_chat_deltas(&listener, &reply, Some("stop")),
+                    client.stream(request)
+                )
+            })
+            .await
+            .unwrap();
+            drop(stream.unwrap());
+            assert_eq!(
+                assistant(&body),
+                json!({"role":"assistant","content":"Checking."})
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn copilot_context_replacement_replays_legacy_opaque_signatures_only_on_the_origin_route() {
+    use pi_rs::{Event, Model, ModelRequest, SessionBuilder};
+    use serde_json::json;
+    use std::sync::Arc;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/chat/completions", listener.local_addr().unwrap());
+    let other_endpoint = format!(
+        "http://{}/other/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let factory = ModelClientFactory::new(HostAuthBuilder::new().build());
+    let copilot = Arc::new(factory.anonymous_chat("github-copilot", &endpoint).unwrap());
+    let mut session = SessionBuilder::new(copilot, "fixture")
+        .provider("github-copilot")
+        .unwrap()
+        .in_memory()
+        .unwrap();
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let reply = [json!({"content":"Original."})];
+        let (_, result) = tokio::join!(
+            serve_chat_deltas(&listener, &reply, Some("stop")),
+            session.prompt("start")
+        );
+        assert_eq!(result.unwrap(), "Original.");
+        let target = session
+            .journal()
+            .unwrap()
+            .records()
+            .iter()
+            .find(|record| matches!(record.event, Event::Assistant { .. }))
+            .unwrap()
+            .id;
+
+        for (thinking, signature, expected) in [
+            (
+                "Plan.",
+                r#"{"field":"reasoning_text","reasoning_opaque":"edited-state"}"#,
+                json!({"role":"assistant","content":"Edited.","reasoning_text":"Plan.","reasoning_opaque":"edited-state"}),
+            ),
+            (
+                "",
+                r#"{"reasoning_opaque":"edited-state"}"#,
+                json!({"role":"assistant","content":"Edited.","reasoning_opaque":"edited-state"}),
+            ),
+        ] {
+            let replacement = serde_json::from_value(json!([
+                {"type":"thinking","thinking":thinking,"thinkingSignature":signature},
+                {"type":"text","text":"Edited."}
+            ])).unwrap();
+            session.edit_context(target, Some(replacement)).unwrap();
+            let history = {
+                let journal = session.journal().unwrap();
+                journal.model_conversation_at(journal.head()).unwrap()
+            };
+            for (provider, route, model) in [
+                ("github-copilot", endpoint.as_str(), "fixture"),
+                ("github-copilot", other_endpoint.as_str(), "fixture"),
+                ("github-copilot", endpoint.as_str(), "other-model"),
+                ("other-provider", endpoint.as_str(), "fixture"),
+            ] {
+                let client = factory.anonymous_chat(provider, route).unwrap();
+                let request = ModelRequest {
+                    model: model.into(),
+                    messages: history.clone(),
+                    tools: vec![],
+                    max_output_tokens: 32,
+                };
+                let (body, stream) = tokio::join!(
+                    serve_chat_deltas(&listener, &reply, Some("stop")),
+                    client.stream(request)
+                );
+                drop(stream.unwrap());
+                let assistant = body["messages"].as_array().unwrap().iter()
+                    .find(|message| message["role"] == "assistant").unwrap();
+                if provider == "github-copilot" && route == endpoint && model == "fixture" {
+                    assert_eq!(assistant, &expected);
+                } else {
+                    assert_eq!(assistant, &json!({"role":"assistant","content":"Edited."}));
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn copilot_replays_opaque_reasoning_on_a_tool_only_assistant_turn() {
+    use futures_util::StreamExt;
+    use pi_rs::{Message, Model, ModelEvent, ModelRequest};
+    use serde_json::json;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/chat/completions", listener.local_addr().unwrap());
+    let factory = ModelClientFactory::new(HostAuthBuilder::new().build());
+    let client = factory.anonymous_chat("github-copilot", &endpoint).unwrap();
+    let call = json!({"id":"call_fixture","type":"function","function":{"name":"lookup","arguments":"{}"}});
+    let deltas = [
+        json!({"reasoning_opaque":"private-tool-state"}),
+        json!({"tool_calls":[{"index":0,"id":call["id"],"type":call["type"],"function":call["function"]}]}),
+    ];
+    let mut request = ModelRequest {
+        model: "fixture".into(),
+        messages: vec![],
+        tools: vec![],
+        max_output_tokens: 32,
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let (_, stream) = tokio::join!(
+            serve_chat_deltas(&listener, &deltas, Some("tool_calls")),
+            client.stream(request.clone())
+        );
+        let mut stream = stream.unwrap();
+        let mut replay = None;
+        let mut calls = Vec::new();
+        while let Some(event) = stream.next().await {
+            match event.unwrap() {
+                ModelEvent::Metadata(metadata) => replay = metadata.replay,
+                ModelEvent::Complete { calls: completed, .. } => calls = completed,
+                ModelEvent::Reasoning(_) | ModelEvent::Text(_) => panic!("unexpected visible delta"),
+                _ => {}
+            }
+        }
+        request.messages.push(Message::Assistant { content: String::new(), calls, replay });
+        let reply = [json!({"content":"Done."})];
+        let (body, stream) = tokio::join!(
+            serve_chat_deltas(&listener, &reply, Some("stop")),
+            client.stream(request)
+        );
+        drop(stream.unwrap());
+        assert_eq!(
+            body["messages"][0],
+            json!({"role":"assistant","content":null,"tool_calls":[call],"reasoning_opaque":"private-tool-state"})
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn copilot_incomplete_stream_keeps_opaque_metadata_private() {
+    use futures_util::StreamExt;
+    use pi_rs::{Model, ModelEvent, ModelRequest};
+    use serde_json::json;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client =
+        pi_rs::ollama::Ollama::new(&format!("http://{}", listener.local_addr().unwrap()), None)
+            .unwrap()
+            .with_provider("github-copilot");
+    let deltas = [json!({"reasoning_text":"Plan.","reasoning_opaque":"private-value"})];
+    let request = ModelRequest {
+        model: "fixture".into(),
+        messages: vec![],
+        tools: vec![],
+        max_output_tokens: 32,
+    };
+    let (_, stream) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(
+            serve_chat_deltas(&listener, &deltas, None),
+            client.stream(request)
+        )
+    })
+    .await
+    .unwrap();
+    let events = stream.unwrap().collect::<Vec<_>>().await;
+    assert!(events.last().unwrap().is_err());
+    assert!(events.iter().any(|event| matches!(event,
+        Ok(ModelEvent::Metadata(metadata)) if metadata.replay.as_ref().is_some_and(|replay|
+            replay.blocks.iter().any(|block| block["opaque"] == "private-value")))));
+    assert_eq!(
+        events
+            .iter()
+            .filter_map(|event| match event {
+                Ok(ModelEvent::Reasoning(text) | ModelEvent::Text(text)) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        ["Plan."]
+    );
 }
 
 #[tokio::test]
@@ -1704,4 +2567,234 @@ async fn pi_messages_does_not_follow_redirects_from_the_granted_endpoint() {
             }
         }
     }).await.unwrap();
+}
+
+#[tokio::test]
+async fn file_thinking_rejects_unrepresentable_off_and_gemini_family_levels() {
+    use pi_rs_workbench::model_file::{
+        ModelFileBindingError as Rejection, ModelFileReadGrants, ModelFileRoute,
+    };
+    use serde_json::json;
+
+    for (provider, api, protocol, model, path) in [
+        (
+            "relay",
+            NativeModelApi::GoogleGemini,
+            "google-generative-ai",
+            "gemini-3.1-pro",
+            "/v1beta",
+        ),
+        (
+            "relay",
+            NativeModelApi::AnthropicMessages,
+            "anthropic-messages",
+            "fixture",
+            "/v1/messages",
+        ),
+        (
+            "relay",
+            NativeModelApi::PiMessages,
+            "pi-messages",
+            "fixture",
+            "/messages",
+        ),
+        (
+            "github-copilot",
+            NativeModelApi::OpenAiResponses,
+            "openai-responses",
+            "fixture",
+            "/v1/responses",
+        ),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("models.json");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}{path}", listener.local_addr().unwrap());
+        let base = "https://relay.example.test/v1";
+        std::fs::write(&file, json!({"providers":{(provider):{
+            "api":protocol,"baseUrl":base,"models":[
+                {"id":model,"reasoning":true,"thinkingLevelMap":{"off":"opaque", "minimal":"MINIMAL", "medium":"MEDIUM", "high":"HIGH"}},
+                {"id":"plain","reasoning":false,"thinkingLevelMap":{"off":"opaque"}},
+                {"id":"gemini-2.5-flash","reasoning":true,"thinkingLevelMap":{"high":"OFF"}}
+            ]
+        }}}).to_string()).unwrap();
+        let mut auth = HostAuthBuilder::new();
+        auth.register(
+            provider,
+            &endpoint,
+            HostCredential::new(HostCredentialKind::ApiKey, "fixture-key").unwrap(),
+        )
+        .unwrap();
+        let snapshot = ModelFileReadGrants {
+            file,
+            routes: vec![ModelFileRoute {
+                provider: provider.into(),
+                api,
+                base_url: base.into(),
+                endpoint,
+            }],
+        }
+        .snapshot(&ModelClientFactory::new(auth.build()))
+        .unwrap();
+        for id in [model, "plain"] {
+            assert_eq!(
+                snapshot.bind_thinking(provider, id, "off").err(),
+                Some(Rejection::UnsupportedMapping { api })
+            );
+        }
+        if api == NativeModelApi::GoogleGemini {
+            assert_eq!(
+                snapshot
+                    .bind_thinking(provider, "gemini-2.5-flash", "high")
+                    .err(),
+                Some(Rejection::UnsupportedMapping { api })
+            );
+            for level in ["minimal", "medium"] {
+                assert_eq!(
+                    snapshot.bind_thinking(provider, model, level).err(),
+                    Some(Rejection::UnsupportedMapping { api })
+                );
+            }
+            let high = snapshot.bind_thinking(provider, model, "high").unwrap();
+            let (_, body) = capture_thinking_request(&listener, high, model).await;
+            assert_eq!(
+                body.pointer("/generationConfig/thinkingConfig/thinkingLevel"),
+                Some(&json!("HIGH"))
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn file_thinking_gemini_bindings_are_isolated_concurrently() {
+    use pi_rs_workbench::model_file::{ModelFileReadGrants, ModelFileRoute};
+    use serde_json::json;
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("models.json");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1beta", listener.local_addr().unwrap());
+    let base = "https://relay.example.test/v1";
+    std::fs::write(
+        &file,
+        json!({"providers":{"relay":{"api":"google-generative-ai","baseUrl":base,"models":[
+            {"id":"gemini-3-flash","reasoning":true,"thinkingLevelMap":{"low":"LOW","high":"HIGH"}}
+        ]}}})
+        .to_string(),
+    )
+    .unwrap();
+    let mut auth = HostAuthBuilder::new();
+    auth.register(
+        "relay",
+        &endpoint,
+        HostCredential::new(HostCredentialKind::ApiKey, "fixture-key").unwrap(),
+    )
+    .unwrap();
+    let snapshot = ModelFileReadGrants {
+        file,
+        routes: vec![ModelFileRoute {
+            provider: "relay".into(),
+            api: NativeModelApi::GoogleGemini,
+            base_url: base.into(),
+            endpoint,
+        }],
+    }
+    .snapshot(&ModelClientFactory::new(auth.build()))
+    .unwrap();
+    let low = snapshot
+        .bind_thinking("relay", "gemini-3-flash", "low")
+        .unwrap();
+    let high = snapshot
+        .bind_thinking("relay", "gemini-3-flash", "high")
+        .unwrap();
+    let (a, b) = tokio::join!(
+        capture_thinking_request(&listener, low, "gemini-3-flash"),
+        capture_thinking_request(&listener, high, "gemini-3-flash")
+    );
+    let mut values = [
+        a.1["generationConfig"]["thinkingConfig"]["thinkingLevel"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+        b.1["generationConfig"]["thinkingConfig"]["thinkingLevel"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+    ];
+    values.sort();
+    assert_eq!(values, ["HIGH", "LOW"]);
+}
+
+#[tokio::test]
+async fn file_thinking_unmapped_off_keeps_native_request_shapes() {
+    use pi_rs_workbench::model_file::{ModelFileReadGrants, ModelFileRoute};
+    use serde_json::json;
+    for (provider, api, protocol, model, path) in [
+        (
+            "relay",
+            NativeModelApi::GoogleGemini,
+            "google-generative-ai",
+            "gemini-2.5-flash",
+            "/v1beta",
+        ),
+        (
+            "relay",
+            NativeModelApi::AnthropicMessages,
+            "anthropic-messages",
+            "fixture",
+            "/v1/messages",
+        ),
+        (
+            "relay",
+            NativeModelApi::PiMessages,
+            "pi-messages",
+            "fixture",
+            "/messages",
+        ),
+        (
+            "github-copilot",
+            NativeModelApi::OpenAiResponses,
+            "openai-responses",
+            "fixture",
+            "/v1/responses",
+        ),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("models.json");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}{path}", listener.local_addr().unwrap());
+        let base = "https://relay.example.test/v1";
+        std::fs::write(&file, json!({"providers":{(provider):{"api":protocol,"baseUrl":base,"models":[{"id":model,"reasoning":true,"thinkingLevelMap":{}}]}}}).to_string()).unwrap();
+        let mut auth = HostAuthBuilder::new();
+        auth.register(
+            provider,
+            &endpoint,
+            HostCredential::new(HostCredentialKind::ApiKey, "fixture-key").unwrap(),
+        )
+        .unwrap();
+        let snapshot = ModelFileReadGrants {
+            file,
+            routes: vec![ModelFileRoute {
+                provider: provider.into(),
+                api,
+                base_url: base.into(),
+                endpoint,
+            }],
+        }
+        .snapshot(&ModelClientFactory::new(auth.build()))
+        .unwrap();
+        let client = snapshot.bind_thinking(provider, model, "off").unwrap();
+        let (_, body) = capture_thinking_request(&listener, client, model).await;
+        match api {
+            NativeModelApi::GoogleGemini => assert_eq!(
+                body.pointer("/generationConfig/thinkingConfig/thinkingBudget"),
+                Some(&json!(0))
+            ),
+            NativeModelApi::AnthropicMessages => {
+                assert_eq!(body.pointer("/thinking/type"), Some(&json!("disabled")))
+            }
+            NativeModelApi::PiMessages => assert!(body.pointer("/options/reasoning").is_none()),
+            NativeModelApi::OpenAiResponses => assert!(body.get("reasoning").is_none()),
+            _ => unreachable!(),
+        }
+    }
 }

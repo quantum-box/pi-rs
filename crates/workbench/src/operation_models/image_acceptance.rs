@@ -12,12 +12,17 @@ use super::*;
 const WAIT: Duration = Duration::from_secs(10);
 const IMAGE: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jCUcAAAAASUVORK5CYII=";
-const GENERATE: &str = r#"
+fn generate(options: Option<&str>) -> String {
+    let options = options.map_or_else(String::new, |options| format!(", {options}"));
+    format!(
+        r#"
 const result = await models.generateImages(
-    {provider:"relay", id:"image-fixture", baseUrl:"http://127.0.0.1:1", headers:{authorization:"wrong"}},
-    {input:[{type:"text",text:"private fixture prompt"}]}
+    {{provider:"relay", id:"image-fixture", baseUrl:"http://127.0.0.1:1", headers:{{authorization:"wrong"}}}},
+    {{input:[{{type:"text",text:"private fixture prompt"}}]}}{options}
 );
-"#;
+"#
+    )
+}
 
 struct ImageHost {
     operations: Operations,
@@ -25,12 +30,12 @@ struct ImageHost {
 }
 
 impl ImageHost {
-    fn new(address: SocketAddr) -> Arc<Self> {
+    fn new(address: SocketAddr, api: &str) -> Arc<Self> {
         let mut args = Cli::parse_from(["pi", "--offline"]);
         args.model_profiles = super::super::model_profiles::Profiles::parse(&json!({
             "providers":{"relay":{"baseUrl":format!("http://{address}/v1"),"apiKey":"fixture-key",
-                "models":[{"type":"image","id":"image-fixture","api":"openrouter-images",
-                    "input":["text"],"output":["image","text"]}]}}
+                "models":[{"type":"image","id":"image-fixture","api":api,
+                    "input":["text","image"],"output":["image","text"],"cost":{"output":2,"imageOutput":8}}]}}
         }))
         .unwrap();
         let client = reqwest::Client::builder()
@@ -123,12 +128,12 @@ impl ToolHost for ImageHost {
     }
 }
 
-async fn receive(listener: &TcpListener) -> TcpStream {
+async fn receive_request(listener: &TcpListener, route: &str, expected: Value) -> TcpStream {
     let (mut socket, _) = timeout(WAIT, listener.accept()).await.unwrap().unwrap();
     let mut reader = BufReader::new(&mut socket);
     let mut line = String::new();
     reader.read_line(&mut line).await.unwrap();
-    assert_eq!(line, "POST /v1/chat/completions HTTP/1.1\r\n");
+    assert_eq!(line, format!("POST /v1/{route} HTTP/1.1\r\n"));
     let mut length = None;
     let mut authorization = None;
     loop {
@@ -148,20 +153,52 @@ async fn receive(listener: &TcpListener) -> TcpStream {
     let mut body = vec![0; length.unwrap()];
     reader.read_exact(&mut body).await.unwrap();
     assert_eq!(authorization.as_deref(), Some("Bearer fixture-key"));
-    assert_eq!(
-        serde_json::from_slice::<Value>(&body).unwrap(),
-        json!({
-            "model":"image-fixture","stream":false,"modalities":["image","text"],
-            "messages":[{"role":"user","content":[{"type":"text","text":"private fixture prompt"}]}]
-        })
-    );
+    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), expected);
     socket
+}
+
+async fn receive(listener: &TcpListener, image_config: Option<Value>) -> TcpStream {
+    let mut expected = json!({
+        "model":"image-fixture","stream":false,"modalities":["image","text"],
+        "messages":[{"role":"user","content":[{"type":"text","text":"private fixture prompt"}]}]
+    });
+    if let Some(image_config) = image_config {
+        expected["image_config"] = image_config;
+    }
+    receive_request(listener, "chat/completions", expected).await
 }
 
 async fn fixture() -> (TcpListener, Arc<ImageHost>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let host = ImageHost::new(listener.local_addr().unwrap());
+    let host = ImageHost::new(listener.local_addr().unwrap(), "openrouter-images");
     (listener, host)
+}
+
+pub(super) async fn run_radius_image_options(operations: Operations) -> ToolReply {
+    Arc::new(ImageHost {
+        operations,
+        progress: Mutex::default(),
+    })
+    .run(
+        r#"
+const result = await models.generateImages(
+    {provider:"radius", id:"radius-paint"},
+    {input:[{type:"text", text:"draw"}]},
+    {size:" 1K ", sessionId:"fixture-session", metadata:{nested:{enabled:true}, labels:["fixture"]}}
+);
+if (result.stopReason !== "stop" || result.responseId !== "fixture-image" ||
+    result.usage.cost.total !== 0.25 || result.output.length !== 2 ||
+    result.output[0].type !== "text" || result.output[0].text !== "caption" ||
+    result.output[1].type !== "image" || result.output[1].mimeType !== "image/png" ||
+    result.output[1].data !== "YQ==") {
+    throw new Error("unexpected Radius image result: " + JSON.stringify(result));
+}
+text("Radius image options reached the gateway");
+"#
+        .into(),
+        CancellationToken::new(),
+    )
+    .await
 }
 
 #[tokio::test]
@@ -187,18 +224,59 @@ async fn codemode_openrouter_image_loopback_acceptance() {
         return;
     }
 
-    for (response, expected) in [
-        ("HTTP/1.1 429 Fixture\r\nx-should-retry: true\r\nretry-after-ms: 0\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_owned(), "HTTP 429"),
-        (format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", RESPONSE_LIMIT + 1), "exceeds the size limit"),
+    let rejected_value = "HTTP/1.1 400 Fixture\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+    for (options, image_config, response, expected) in [
+        (
+            None,
+            None,
+            concat!(
+                "HTTP/1.1 429 Fixture\r\nx-should-retry: true\r\n",
+                "retry-after-ms: 0\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            )
+            .into(),
+            "HTTP 429",
+        ),
+        (
+            Some(r#"{aspectRatio:" 4:3 "}"#),
+            Some(json!({"aspect_ratio":"4:3"})),
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                RESPONSE_LIMIT + 1
+            ),
+            "exceeds the size limit",
+        ),
+        (
+            Some(r#"{size:" 1024x1536 "}"#),
+            Some(json!({"image_size":"1024x1536"})),
+            rejected_value.into(),
+            "HTTP 400",
+        ),
+        (Some("null"), None, rejected_value.into(), "HTTP 400"),
+        (
+            Some("{size:undefined}"),
+            None,
+            rejected_value.into(),
+            "HTTP 400",
+        ),
     ] {
         let (listener, host) = fixture().await;
         let server = tokio::spawn(async move {
-            let mut socket = receive(&listener).await;
+            let mut socket = receive(&listener, image_config).await;
             socket.write_all(response.as_bytes()).await.unwrap();
             drop(socket);
-            assert!(timeout(Duration::from_millis(200), listener.accept()).await.is_err());
+            assert!(
+                timeout(Duration::from_millis(200), listener.accept())
+                    .await
+                    .is_err()
+            );
         });
-        let reply = host.run(format!("{GENERATE} text(result.stopReason + ': ' + result.errorMessage);"), Default::default()).await;
+        let generate = generate(options);
+        let reply = host
+            .run(
+                format!("{generate} text(result.stopReason + ': ' + result.errorMessage);"),
+                Default::default(),
+            )
+            .await;
         assert!(!reply.outcome.is_error(), "{:?}", reply.outcome);
         let text = reply.outcome.tool_content();
         assert!(text.contains("error:") && text.contains(expected), "{text}");
@@ -211,7 +289,7 @@ async fn codemode_openrouter_image_loopback_acceptance() {
         let cancellation = CancellationToken::new();
         let cancel = cancellation.clone();
         let server = tokio::spawn(async move {
-            let mut socket = receive(&listener).await;
+            let mut socket = receive(&listener, abort.then(|| json!({"image_size":"1K"}))).await;
             socket
                 .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 1024\r\n\r\n{")
                 .await
@@ -230,7 +308,8 @@ async fn codemode_openrouter_image_loopback_acceptance() {
         } else {
             "// @options: {\"timeout_ms\":1000}\n"
         };
-        let reply = host.run(format!("{options}text('partial text'); store('discard', true); {GENERATE} text('unexpected completion');"), cancellation).await;
+        let generate = generate(abort.then_some(r#"{size:"1K"}"#));
+        let reply = host.run(format!("{options}text('partial text'); store('discard', true); {generate} text('unexpected completion');"), cancellation).await;
         assert!(reply.outcome.is_error(), "{:?}", reply.outcome);
         assert!(reply.state.is_none());
         let text = reply.outcome.tool_content();
@@ -247,7 +326,11 @@ async fn codemode_openrouter_image_loopback_acceptance() {
 
     let (listener, host) = fixture().await;
     let server = tokio::spawn(async move {
-        let mut socket = receive(&listener).await;
+        let mut socket = receive(
+            &listener,
+            Some(json!({"aspect_ratio":"16:9","image_size":"2K"})),
+        )
+        .await;
         let body = json!({"id":"loopback-image","choices":[{"message":{"content":"generated description","images":[
             {"image_url":{"url":format!("data:image/png;base64,{IMAGE}")}}
         ]}}],"usage":{"prompt_tokens":2,"completion_tokens":3}}).to_string();
@@ -262,7 +345,8 @@ async fn codemode_openrouter_image_loopback_acceptance() {
             .await
             .unwrap();
     });
-    let reply = host.run(format!("// @options: {{\"max_output_tokens\":0}}\n{GENERATE} text(result.output[0].text); image(result.output[1]);"), Default::default()).await;
+    let generate = generate(Some(r#"{aspectRatio:" 16:9 ", size:"2K"}"#));
+    let reply = host.run(format!("// @options: {{\"max_output_tokens\":0}}\n{generate} text(result.output[0].text); image(result.output[1]);"), Default::default()).await;
     let Outcome::Structured { data, .. } = reply.outcome else {
         panic!("expected structured image output")
     };
@@ -295,5 +379,74 @@ async fn codemode_openrouter_image_loopback_acceptance() {
     );
     std::fs::remove_file(label).unwrap();
     host.assert_progress("ok");
+    server.await.unwrap();
+    dedicated_route_preserves_provider_and_estimated_usage().await;
+}
+
+async fn dedicated_route_preserves_provider_and_estimated_usage() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = ImageHost::new(
+        listener.local_addr().unwrap(),
+        "openrouter-image-generation",
+    );
+    let server = tokio::spawn(async move {
+        for body in [
+            json!({"error":{"message":"fixture charged failure"},"usage":{"cost":0.125}}),
+            json!({"data":[{"b64_json":IMAGE,"media_type":"image/png"},{"b64_json":IMAGE}],
+                "usage":{"cost":0.25}}),
+            json!({"data":[{"b64_json":IMAGE,"media_type":"image/png"},
+                {"b64_json":"invalid!","media_type":"image/png"}],"usage":{"cost":0.5}}),
+            json!({"data":[{"b64_json":IMAGE,"media_type":"image/png"}],"usage":{
+                "prompt_tokens":2,"completion_tokens":3,"total_tokens":9,
+                "completion_tokens_details":{"image_tokens":2,"reasoning_tokens":0}
+            }}),
+        ] {
+            let mut socket = receive_request(&listener, "images", json!({
+                "model":"image-fixture","prompt":"private fixture prompt","response_format":"b64_json",
+                "aspect_ratio":"16:9","resolution":"2K"
+            })).await;
+            let body = body.to_string();
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        }
+    });
+    let call = generate(Some(r#"{aspectRatio:"16:9",size:"2K"}"#));
+    let reply = host
+        .run(
+            format!(
+                r#"
+                {{ {call} text(result.stopReason); text(result.usage.cost.totalFromProvider); }}
+                for (const [cost, error] of [[0.25, "media type"], [0.5, "base64"]]) {{
+                    {call}
+                    if (result.stopReason !== "error" || result.output.length !== 0 ||
+                        !result.errorMessage.includes(error) ||
+                        result.usage?.cost.total !== cost || !result.usage.cost.totalFromProvider) {{
+                        throw new Error("invalid image response: " + JSON.stringify(result));
+                    }}
+                }}
+                {{ {call} text(result.output[0].mimeType); }}
+                "#
+            ),
+            Default::default(),
+        )
+        .await;
+    assert!(!reply.outcome.is_error(), "{:?}", reply.outcome);
+    assert!(reply.outcome.tool_content().contains("image/png"));
+    assert!(reply.outcome.tool_content().contains("true"));
+    let usage = pi_rs_extensions::codemode::ModelUsage::from_outcome(&reply.outcome).unwrap();
+    assert_eq!(usage.total_tokens, 9);
+    assert_eq!(usage.output, 3);
+    assert_eq!(usage.image_output, Some(2));
+    assert_eq!(usage.reasoning, Some(0));
+    assert_eq!(usage.cost.total_from_provider, Some(false));
+    assert!((usage.cost.total - (0.125 + 0.25 + 0.5 + 0.000018)).abs() < 1e-12);
     server.await.unwrap();
 }

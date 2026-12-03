@@ -99,6 +99,438 @@ fn output_until(master: &mut File, predicate: impl Fn(&str) -> bool) {
     output_until_with_timeout(master, Duration::from_secs(10), predicate);
 }
 
+fn prestart_compaction_command(root: &std::path::Path, endpoint: &str) -> Command {
+    let session_path = root.join("session.jsonl");
+    let mut events = vec![pi_rs::Event::Created {
+        session_id: uuid::Uuid::new_v4(),
+    }];
+    for question in ["old question", "recent question"] {
+        events.push(pi_rs::Event::User {
+            content: question.into(),
+            input_id: None,
+        });
+        events.push(pi_rs::Event::Assistant {
+            content: "earlier answer".into(),
+            invocations: vec![],
+            request_id: None,
+            usage: Some(pi_rs::Usage {
+                input_tokens: 3950,
+                output_tokens: 5,
+            }),
+        });
+    }
+    let records = events
+        .into_iter()
+        .zip(1..)
+        .map(|(event, id)| pi_rs::Record {
+            id,
+            parent: (id > 1).then_some(id - 1),
+            run_id: None,
+            version: 3,
+            timestamp: None,
+            event,
+        });
+    pi_rs::Session::from_records(records.collect())
+        .unwrap()
+        .export_jsonl(&session_path)
+        .unwrap();
+    let home = root.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        home.join("settings.json"),
+        r#"{"compaction":{"enabled":true,"reserveTokens":4500,"keepRecentTokens":1}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        home.join("models.json"),
+        serde_json::json!({"providers":{"preflight":{
+            "api":"openai-completions","baseUrl":endpoint,"apiKey":"fixture",
+            "models":[{"id":"fixture","contextWindow":8192,"maxTokens":64}]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+    command
+        .current_dir(root)
+        .env("PI_RS_HOME", home)
+        .env("TERM", "xterm-256color")
+        .args([
+            "--no-trust",
+            "--no-extensions",
+            "--no-mcp",
+            "--no-tools",
+            "--provider",
+            "preflight",
+            "--model",
+            "fixture",
+            "--context-window",
+            "8192",
+            "--max-output-tokens",
+            "64",
+            "--session",
+        ])
+        .arg(session_path);
+    command
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrestartSummaryFixture {
+    Truncated,
+    HoldForAbort,
+    Overrun,
+}
+
+fn prestart_compaction_fixture(
+    outcome: PrestartSummaryFixture,
+) -> (
+    String,
+    std::sync::mpsc::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+    std::thread::JoinHandle<()>,
+) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (release, gate) = std::sync::mpsc::channel();
+    let (summary_received, received) = tokio::sync::oneshot::channel();
+    let server = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        for summary in [true, false] {
+            let mut socket = loop {
+                let mut socket = loop {
+                    match listener.accept() {
+                        Ok((socket, _)) => break socket,
+                        Err(error)
+                            if error.kind() == ErrorKind::WouldBlock
+                                && Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("waiting for model request: {error}"),
+                    }
+                };
+                prepare_gate(&socket);
+                let mut reader = BufReader::new(&socket);
+                let mut request = String::new();
+                reader.read_line(&mut request).unwrap();
+                let mut length = 0;
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap() == 0 || header == "\r\n" {
+                        break;
+                    }
+                    if let Some((key, value)) = header.split_once(':')
+                        && key.eq_ignore_ascii_case("content-length")
+                    {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                if !request.starts_with("POST /v1/chat/completions ") {
+                    socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    continue;
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let body = String::from_utf8(body).unwrap();
+                assert_eq!(
+                    body.contains("Summarize only this older conversation."),
+                    summary,
+                    "{body}"
+                );
+                assert_eq!(body.contains("next question"), !summary, "{body}");
+                break socket;
+            };
+            if summary && outcome == PrestartSummaryFixture::HoldForAbort {
+                summary_received.send(()).unwrap();
+                gate.recv_timeout(Duration::from_secs(30)).unwrap();
+                return;
+            }
+            let text = if summary {
+                "discarded summary"
+            } else {
+                "Live output from the turn."
+            };
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{text}\"}},\"finish_reason\":null}}]}}\n\n").unwrap();
+            if !summary {
+                gate.recv_timeout(Duration::from_secs(30)).unwrap();
+            }
+            if summary && outcome == PrestartSummaryFixture::Overrun {
+                socket.write_all(b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":65}}\n\ndata: [DONE]\n\n").unwrap();
+                return;
+            }
+            let finish = if summary { "length" } else { "stop" };
+            write!(socket, "data: {{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{finish}\"}}]}}\n\ndata: [DONE]\n\n").unwrap();
+        }
+    });
+    (endpoint, release, received, server)
+}
+
+#[tokio::test]
+async fn rpc_prestart_compaction_finishes_before_agent_start_and_can_abort() {
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    for outcome in [
+        PrestartSummaryFixture::Truncated,
+        PrestartSummaryFixture::HoldForAbort,
+        PrestartSummaryFixture::Overrun,
+    ] {
+        let abort_summary = outcome == PrestartSummaryFixture::HoldForAbort;
+        let overrun = outcome == PrestartSummaryFixture::Overrun;
+        let root = tempfile::tempdir().unwrap();
+        let (endpoint, release, received, server) = prestart_compaction_fixture(outcome);
+        let mut child =
+            tokio::process::Command::from(prestart_compaction_command(root.path(), &endpoint))
+                .args(["--mode", "rpc"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        let events = tokio::time::timeout(Duration::from_secs(30), async {
+            input
+                .write_all(
+                    b"{\"id\":\"prompt\",\"type\":\"prompt\",\"message\":\"next question\"}\n",
+                )
+                .await
+                .unwrap();
+            let mut events = Vec::new();
+            let mut received = Some(received);
+            while let Some(line) = output.next_line().await.unwrap() {
+                let event: Value = serde_json::from_str(&line).unwrap();
+                if abort_summary && event["type"] == "compaction_start" {
+                    received.take().unwrap().await.unwrap();
+                    input
+                        .write_all(b"{\"id\":\"abort\",\"type\":\"abort\"}\n")
+                        .await
+                        .unwrap();
+                }
+                if !abort_summary && !overrun && event["type"] == "agent_start" {
+                    release.send(()).unwrap();
+                }
+                let done = event["type"] == "agent_settled"
+                    || event["id"] == "abort"
+                    || (overrun && event["id"] == "prompt" && event["success"] == false);
+                events.push(event);
+                if done {
+                    break;
+                }
+            }
+            if abort_summary {
+                release.send(()).unwrap();
+            }
+            input.write_all(b"{\"type\":\"shutdown\"}\n").await.unwrap();
+            drop(input);
+            while let Some(line) = output.next_line().await.unwrap() {
+                events.push(serde_json::from_str(&line).unwrap());
+            }
+            assert!(child.wait().await.unwrap().success());
+            events
+        })
+        .await
+        .expect("RPC pre-start compaction did not settle");
+        server.join().unwrap();
+        let lifecycle: Vec<_> = events
+            .iter()
+            .filter_map(|event| {
+                let kind = event["type"].as_str()?;
+                (matches!(
+                    kind,
+                    "compaction_start"
+                        | "compaction_end"
+                        | "agent_start"
+                        | "agent_end"
+                        | "agent_settled"
+                ) || event["id"] == "prompt")
+                    .then_some(kind)
+            })
+            .collect();
+        if abort_summary || overrun {
+            assert_eq!(
+                lifecycle,
+                ["compaction_start", "compaction_end", "response"],
+                "{events:?}"
+            );
+        } else {
+            assert_eq!(
+                lifecycle,
+                [
+                    "compaction_start",
+                    "compaction_end",
+                    "response",
+                    "agent_start",
+                    "agent_end",
+                    "agent_settled"
+                ],
+                "{events:?}"
+            );
+            assert!(events.iter().any(|event| event["type"] == "message_update"));
+        }
+        let end = events
+            .iter()
+            .find(|event| event["type"] == "compaction_end")
+            .unwrap();
+        assert_eq!(end["aborted"], abort_summary);
+        let prompt = events.iter().find(|event| event["id"] == "prompt").unwrap();
+        assert_eq!(prompt["success"], !abort_summary && !overrun);
+        if overrun {
+            assert!(
+                prompt["error"].as_str().unwrap().contains("budget"),
+                "{prompt}"
+            );
+            assert!(
+                end["errorMessage"].as_str().unwrap().contains("budget"),
+                "{end}"
+            );
+        } else if !abort_summary {
+            assert_eq!(prompt["data"], json!({"disposition":"started"}));
+        }
+    }
+}
+
+#[test]
+fn terminal_streams_live_output_after_rejecting_prestart_summary() {
+    let root = tempfile::tempdir().unwrap();
+    let (endpoint, release, _, server) =
+        prestart_compaction_fixture(PrestartSummaryFixture::Truncated);
+    let (mut master, mut slave) = (-1, -1);
+    let mut size = libc::winsize {
+        ws_row: 32,
+        ws_col: 110,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    assert_eq!(
+        unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::addr_of_mut!(size),
+            )
+        },
+        0
+    );
+    let mut master = unsafe { File::from_raw_fd(master) };
+    let slave = unsafe { File::from_raw_fd(slave) };
+    let flags = unsafe { libc::fcntl(master.as_raw_fd(), libc::F_GETFL) };
+    assert_eq!(
+        unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
+        0
+    );
+    let _process = Process(
+        prestart_compaction_command(root.path(), &endpoint)
+            .args(["--tui-mode", "fullscreen"])
+            .stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(Stdio::from(slave.try_clone().unwrap()))
+            .stderr(Stdio::from(slave))
+            .spawn()
+            .unwrap(),
+    );
+    output_until(&mut master, |text| text.contains("Enter to send"));
+    master.write_all(b"next question\r").unwrap();
+    output_until_with_timeout(&mut master, Duration::from_secs(20), |text| {
+        assert!(!text.contains("discarded summary"));
+        text.contains("Live output from the turn.")
+    });
+    release.send(()).unwrap();
+    server.join().unwrap();
+}
+
+#[tokio::test]
+async fn rpc_prestart_abort_during_agent_start_hook_reports_no_agent_lifecycle() {
+    use serde_json::Value;
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    let root = tempfile::tempdir().unwrap();
+    let extension = root.path().join("agent-start.py");
+    let ready = root.path().join("hook-ready");
+    std::fs::write(&extension, r#"#!/usr/bin/env python3
+import json, pathlib, sys
+if "--pi-rs-extension-v1" in sys.argv:
+    request = json.load(sys.stdin)
+    descriptor = {"id":"agent-start-gate","dependencies":[],"tools":[],"commands":[],"lifecycle_hook":True,"lifecycle_host_calls":True}
+    result = descriptor if request["type"] == "describe" else None
+    print(json.dumps({"version":1,"response":{"Ok":result}}), flush=True)
+else:
+    request = json.loads(sys.stdin.readline())["request"]
+    if request["event"]["type"] == "agent_start":
+        pathlib.Path(__file__).with_name("hook-ready").touch()
+        sys.stdin.read()
+    print(json.dumps({"type":"complete","response":{"Ok":None}}), flush=True)
+"#).unwrap();
+    std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_pi"))
+        .current_dir(root.path())
+        .env("PI_RS_HOME", root.path().join("home"))
+        .args([
+            "--offline",
+            "--no-tools",
+            "--no-mcp",
+            "--no-trust",
+            "--no-session",
+            "--mode",
+            "rpc",
+            "--provider",
+            "ollama",
+            "--model",
+            "fixture",
+            "--extension",
+        ])
+        .arg(extension)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    let events = tokio::time::timeout(Duration::from_secs(20), async {
+        input
+            .write_all(b"{\"id\":\"prompt\",\"type\":\"prompt\",\"message\":\"hello\"}\n")
+            .await
+            .unwrap();
+        while !ready.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        input
+            .write_all(b"{\"id\":\"abort\",\"type\":\"abort\"}\n")
+            .await
+            .unwrap();
+        let mut events = Vec::new();
+        while let Some(line) = output.next_line().await.unwrap() {
+            let event: Value = serde_json::from_str(&line).unwrap();
+            if event["id"] == "abort" {
+                assert_eq!(event["success"], true, "{event}");
+                input.write_all(b"{\"type\":\"shutdown\"}\n").await.unwrap();
+            }
+            events.push(event);
+        }
+        assert!(child.wait().await.unwrap().success());
+        events
+    })
+    .await
+    .expect("RPC did not settle after cancelling the agent-start hook");
+    let response = events.iter().find(|event| event["id"] == "prompt").unwrap();
+    assert_eq!(response["success"], false, "{events:?}");
+    assert!(response["error"].as_str().unwrap().contains("cancel"));
+    assert!(events.iter().any(|event| event["id"] == "abort"));
+    assert!(
+        !events.iter().any(|event| {
+            matches!(
+                event["type"].as_str(),
+                Some("agent_start" | "agent_end" | "agent_settled")
+            ) || event["record"]["event"]["type"] == "model_requested"
+        }),
+        "{events:?}"
+    );
+}
+
 fn output_until_with_timeout(
     master: &mut File,
     timeout: Duration,
@@ -126,8 +558,25 @@ fn output_until_with_timeout(
 }
 
 fn spawn_auth_login(root: &std::path::Path, args: &[&str]) -> (File, File, Process) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+    command
+        .current_dir(root)
+        .env("PI_RS_HOME", root)
+        .env("TERM", "xterm-256color")
+        .args(["auth", "login"])
+        .args(args);
+    spawn_child_pty(&mut command)
+}
+
+fn spawn_child_pty(command: &mut Command) -> (File, File, Process) {
     let mut master_fd = -1;
     let mut slave_fd = -1;
+    let mut size = libc::winsize {
+        ws_row: 32,
+        ws_col: 110,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
     assert_eq!(
         unsafe {
             libc::openpty(
@@ -135,7 +584,7 @@ fn spawn_auth_login(root: &std::path::Path, args: &[&str]) -> (File, File, Proce
                 &mut slave_fd,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
-                std::ptr::null_mut(),
+                std::ptr::addr_of_mut!(size),
             )
         },
         0
@@ -148,12 +597,7 @@ fn spawn_auth_login(root: &std::path::Path, args: &[&str]) -> (File, File, Proce
         0
     );
     let process = Process(
-        Command::new(env!("CARGO_BIN_EXE_pi"))
-            .current_dir(root)
-            .env("PI_RS_HOME", root)
-            .env("TERM", "xterm-256color")
-            .args(["auth", "login"])
-            .args(args)
+        command
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave.try_clone().unwrap()))
@@ -876,6 +1320,214 @@ fn reload_applies_saved_theme_changes_without_overriding_cli_selection() {
 }
 
 #[test]
+fn malformed_models_json_warns_at_terminal_startup_and_reload() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let models = home.join("models.json");
+    std::fs::write(&models, "{,}").unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        prepare_gate(&socket);
+        let mut request = String::new();
+        let mut reader = BufReader::new(&socket);
+        reader.read_line(&mut request).unwrap();
+        assert!(request.starts_with("GET /v1/models "), "{request}");
+        loop {
+            request.clear();
+            if reader.read_line(&mut request).unwrap() == 0 || request == "\r\n" {
+                break;
+            }
+        }
+        let body = r#"{"data":[
+            {"id":"qwen2.5:7b"},
+            {"id":"company/private-model"},
+            {"id":"company/private-model:high"},
+            {"id":"company/ambiguous:high"},
+            {"id":"company/shared"}
+        ]}"#;
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+    });
+    let mut master_fd = -1;
+    let mut slave_fd = -1;
+    let mut size = libc::winsize {
+        ws_row: 32,
+        ws_col: 180,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    assert_eq!(
+        unsafe {
+            libc::openpty(
+                &mut master_fd,
+                &mut slave_fd,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::addr_of_mut!(size),
+            )
+        },
+        0
+    );
+    let mut master = unsafe { File::from_raw_fd(master_fd) };
+    let slave = unsafe { File::from_raw_fd(slave_fd) };
+    let flags = unsafe { libc::fcntl(master_fd, libc::F_GETFL) };
+    assert_eq!(
+        unsafe { libc::fcntl(master_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+        0
+    );
+    let _process = Process(
+        Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(root.path())
+            .env("PI_RS_HOME", &home)
+            .env("TERM", "xterm-256color")
+            .env("ANTHROPIC_API_KEY", "fixture-builtin-key")
+            .env_remove("PI_RS_MODEL_TOKEN")
+            .args([
+                "--offline",
+                "--no-trust",
+                "--no-mcp",
+                "--no-extensions",
+                "--no-session",
+                "--tui-mode",
+                "regular",
+                "--provider",
+                "ollama",
+                "--model",
+                "qwen2.5:7b",
+                "--endpoint",
+                &endpoint,
+            ])
+            .stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(Stdio::from(slave.try_clone().unwrap()))
+            .stderr(Stdio::from(slave))
+            .spawn()
+            .unwrap(),
+    );
+    output_until(&mut master, |text| {
+        text.contains("models.json error:") && text.contains("Enter to send")
+    });
+
+    let mut profiles = serde_json::json!({
+        "providers": {
+            "ollama": {"models": [{"id": "company/cold:high"}]},
+            "anthropic": {
+                "baseUrl": "http://127.0.0.1:1",
+                "apiKey": "fixture-key",
+                "models": [
+                    {"id": "company/literal:high"},
+                    {"id": "company/ambiguous:high"},
+                    {"id": "company/cold:high"},
+                    {"id": "inactive/stale-model"},
+                    {"id": "ollama/qwen2.5:7b"}
+                ]
+            }
+        }
+    });
+    std::fs::write(&models, profiles.to_string()).unwrap();
+    master.write_all(b"/model company/cold:high\r").unwrap();
+    output_until(&mut master, |text| {
+        text.contains(r#"Model "company/cold:high" is ambiguous"#)
+    });
+
+    master.write_all(b"/model qwen2.5:7b\r").unwrap();
+    output_until(&mut master, |text| text.contains("Model: qwen2.5:7b"));
+    server.join().unwrap();
+
+    master
+        .write_all(b"/model company/ambiguous:high\r")
+        .unwrap();
+    output_until(&mut master, |text| {
+        text.contains(r#"Model "company/ambiguous:high" is ambiguous"#)
+    });
+    master
+        .write_all(b"/model ollama/company/ambiguous:high\r")
+        .unwrap();
+    output_until(&mut master, |text| {
+        text.contains("Model: company/ambiguous:high")
+    });
+
+    master.write_all(b"/model company/shared\r").unwrap();
+    output_until(&mut master, |text| text.contains("Model: company/shared"));
+    profiles["providers"]["anthropic"]["models"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"id": "company/shared"}));
+    std::fs::write(&models, profiles.to_string()).unwrap();
+    master.write_all(b"/model company/shared\r").unwrap();
+    output_until(&mut master, |text| {
+        text.contains(r#"Model "company/shared" is ambiguous"#)
+    });
+
+    master.write_all(b"/model inactive/stale-model\r").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("Model: inactive/stale-model")
+    });
+    // The exact literal belongs to Anthropic even when Ollama is active.
+    master.write_all(b"/model ollama/qwen2.5:7b\r").unwrap();
+    output_until(&mut master, |text| text.contains("Model: qwen2.5:7b"));
+    master.write_all(b"/model COMPANY/LITERAL:HIGH\r").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("Model: company/literal:high")
+    });
+    master.write_all(b"/model ollama/qwen2.5:7b\r").unwrap();
+    output_until(&mut master, |text| text.contains("Model: qwen2.5:7b"));
+
+    std::fs::write(&models, "{,}").unwrap();
+    master.write_all(b"/model inactive/stale-model\r").unwrap();
+    output_until(&mut master, |text| {
+        text.contains(r#"unknown model provider "inactive""#)
+    });
+    master.write_all(b"/model company/private-model\r").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("Model: company/private-model")
+    });
+    master
+        .write_all(b"/model anthropic/claude-opus-4-6\r")
+        .unwrap();
+    output_until(&mut master, |text| text.contains("Model: claude-opus-4-6"));
+    master
+        .write_all(b"/model company/private-model:high\r")
+        .unwrap();
+    output_until(&mut master, |text| {
+        text.contains("Model: company/private-model:high")
+    });
+    master.write_all(b"/model company/private\r").unwrap();
+    output_until(&mut master, |text| {
+        text.contains(r#"unknown model provider "company""#)
+    });
+
+    std::fs::write(&models, r#"{"providers":[]}"#).unwrap();
+    master.write_all(b"/reload\r").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("invalid model configuration") && text.contains("Reloaded settings")
+    });
+
+    std::fs::remove_file(&models).unwrap();
+    std::fs::create_dir(&models).unwrap();
+    master.write_all(b"/reload\r").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("could not read the file") && text.contains("Reloaded settings")
+    });
+
+    std::fs::remove_dir(&models).unwrap();
+    std::fs::write(&models, "{}").unwrap();
+    master.write_all(b"/reload\r").unwrap();
+    output_until(&mut master, |text| text.contains("Reloaded settings"));
+    master.write_all(b"prompt-still-usable").unwrap();
+    output_until(&mut master, |text| text.contains("prompt-still-usable"));
+}
+
+#[test]
 fn terminal_color_and_hyperlink_capabilities_apply_at_startup_and_reload_in_both_modes() {
     const RGB: &str = "\x1b[38;2;255;0;0m";
     const INDEXED: &str = "\x1b[38;5;196m";
@@ -956,15 +1608,23 @@ fn terminal_color_and_hyperlink_capabilities_apply_at_startup_and_reload_in_both
             master.write_all(b"/reload\r").unwrap();
             output_until(&mut master, |text| {
                 let background = if configured { INDEXED_BG } else { RGB_BG };
-                let ready = text.contains("Reloaded settings")
-                    && text.contains(TRANSCRIPT)
-                    && text.contains(after)
-                    && text.contains(background)
-                    && text.contains(URL);
-                if ready {
-                    assert_eq!(text.contains(&osc_link), !configured, "{mode}");
-                }
-                ready
+                // Typing /reload can redraw the transcript using the old settings.
+                // Match the transcript and its link in the completed reload frame.
+                text.split("\x1b[?2026h")
+                    .skip(1)
+                    .filter_map(|frame| frame.split_once("\x1b[?2026l"))
+                    .map(|(frame, _)| frame)
+                    .any(|frame| {
+                        let ready = frame.contains("Reloaded settings")
+                            && frame.contains(TRANSCRIPT)
+                            && frame.contains(after)
+                            && frame.contains(background)
+                            && frame.contains(URL);
+                        if ready {
+                            assert_eq!(frame.contains(&osc_link), !configured, "{mode}");
+                        }
+                        ready
+                    })
             });
         }
     }
@@ -1111,6 +1771,348 @@ fn terminal_hyperlink_capabilities_reprobe_tmux_after_override() {
         output_until(&mut master, |text| text.contains("cached probe fixture"));
         assert_eq!(probes(), 2, "{mode}");
     }
+}
+
+fn osc_test_mount_supported(root: &std::path::Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        root.ancestors().all(|path| {
+            let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+            let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+            // SAFETY: path is NUL-terminated, and statfs initializes stat on success.
+            unsafe {
+                libc::statfs(path.as_ptr(), stat.as_mut_ptr()) == 0
+                    && [
+                        libc::EXT4_SUPER_MAGIC as u32,
+                        libc::BTRFS_SUPER_MAGIC as u32,
+                        libc::XFS_SUPER_MAGIC as u32,
+                        libc::TMPFS_MAGIC as u32,
+                    ]
+                    .contains(&(stat.assume_init().f_type as u32))
+            }
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = root;
+        cfg!(target_os = "macos")
+    }
+}
+
+fn resume_report_bodies<'a>(text: &'a str, token: &'a str) -> impl Iterator<Item = &'a str> {
+    use sha2::{Digest, Sha256};
+    text.split("\x1b]7577;").skip(1).filter_map(move |report| {
+        let (report, _) = report.split_once("\x1b\\")?;
+        let (body, mac) = report.rsplit_once(":mac=")?;
+        assert_eq!(
+            mac,
+            format!("{:x}", Sha256::digest(format!("{body}:{token}")))
+        );
+        assert!(!report.contains(token));
+        Some(body)
+    })
+}
+
+#[test]
+fn terminal_reports_persistent_resume_command_and_keeps_token_out_of_children() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    const TOKEN: &str = "terminal-test-token";
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().canonicalize().unwrap();
+    if !osc_test_mount_supported(&workspace) {
+        return;
+    }
+    let session_path = workspace.join("session with spaces.jsonl");
+    let session_dir = workspace.join("new journals");
+    let profile = workspace.join("profile with spaces");
+    pi_rs::Session::open(&session_path)
+        .unwrap()
+        .append_user_with_images("resume test transcript".into(), vec![], None)
+        .unwrap();
+
+    let mut master_fd = -1;
+    let mut slave_fd = -1;
+    let mut size = libc::winsize {
+        ws_row: 32,
+        ws_col: 110,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    assert_eq!(
+        unsafe {
+            libc::openpty(
+                &mut master_fd,
+                &mut slave_fd,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::addr_of_mut!(size),
+            )
+        },
+        0
+    );
+    let mut master = unsafe { File::from_raw_fd(master_fd) };
+    let slave = unsafe { File::from_raw_fd(slave_fd) };
+    let flags = unsafe { libc::fcntl(master_fd, libc::F_GETFL) };
+    assert_eq!(
+        unsafe { libc::fcntl(master_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+        0
+    );
+    let _process = Process(
+        Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(&workspace)
+            .env("PI_RS_HOME", workspace.join("home"))
+            .env("TERM", "xterm-256color")
+            .env("OSC7577_TOKEN", TOKEN)
+            .args([
+                "--offline",
+                "--no-trust",
+                "--no-mcp",
+                "--coding-tools",
+                "--tui-mode=regular",
+                "--models=qwen*,mistral*",
+                "--use-theme=dark",
+                "--max-requests=4",
+                "--max-output-tokens=256",
+                "--output-budget=512",
+                "--model-timeout-secs=20",
+                "--context-window=4096",
+                "--terminal-resume",
+                "--workspace",
+            ])
+            .arg(&workspace)
+            .arg("--agent-dir")
+            .arg(&profile)
+            .arg("--session")
+            .arg(&session_path)
+            .arg("--session-dir")
+            .arg(&session_dir)
+            .stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(Stdio::from(slave.try_clone().unwrap()))
+            .stderr(Stdio::from(slave))
+            .spawn()
+            .unwrap(),
+    );
+
+    let verify = |text: &str, path: &std::path::Path| {
+        let expected = [
+            "--terminal-resume",
+            "--session",
+            path.to_str().unwrap(),
+            "--workspace",
+            workspace.to_str().unwrap(),
+            "--agent-dir",
+            profile.to_str().unwrap(),
+            "--no-trust",
+            "--no-mcp",
+            "--offline",
+            "--coding-tools",
+            "--tui-mode=regular",
+            "--models=qwen*,mistral*",
+            "--use-theme=dark",
+            "--max-requests=4",
+            "--max-output-tokens=256",
+            "--output-budget=512",
+            "--model-timeout-secs=20",
+            "--context-window=4096",
+            "--session-dir",
+            session_dir.to_str().unwrap(),
+        ];
+        let expected = expected.map(|arg| STANDARD.encode(arg)).join(",");
+        resume_report_bodies(text, TOKEN).any(|body| {
+            body.ends_with(&format!(
+                ",{expected}:cwd={}",
+                STANDARD.encode(workspace.to_str().unwrap())
+            ))
+        })
+    };
+    output_until(&mut master, |text| {
+        text.contains("Enter to send") && verify(text, &session_path)
+    });
+
+    master.write_all(b"/new\r").unwrap();
+    output_until(&mut master, |text| {
+        let Some(new_path) = std::fs::read_dir(&session_dir)
+            .ok()
+            .and_then(|mut dir| dir.find_map(|entry| entry.ok().map(|entry| entry.path())))
+        else {
+            return false;
+        };
+        assert_ne!(new_path, session_path);
+        verify(text, &new_path)
+    });
+    master
+        .write_all(b"!test -z \"${OSC7577_TOKEN+x}\" && test \"$PI_RS_HOME\" = \"$PI_CODING_AGENT_DIR\" && printf %s \"$PI_RS_HOME\" > child-profile && touch child-token-absent\r")
+        .unwrap();
+    output_until_with_timeout(&mut master, Duration::from_secs(20), |_| {
+        workspace.join("child-token-absent").is_file()
+    });
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("child-profile")).unwrap(),
+        profile.to_str().unwrap()
+    );
+    master.write_all(b"/quit\r").unwrap();
+    output_until(&mut master, |text| {
+        resume_report_bodies(text, TOKEN).any(|body| body.ends_with(":clear=1"))
+    });
+}
+
+#[test]
+fn terminal_resume_prompts_again_for_a_shared_workspace() {
+    assert_terminal_resume_project_trust(ResumeTrustFixture::SharedWorkspace, false);
+}
+
+#[test]
+fn terminal_resume_prompts_again_for_shared_project_configuration() {
+    assert_terminal_resume_project_trust(ResumeTrustFixture::SharedConfiguration, false);
+}
+
+#[test]
+fn terminal_resume_preserves_saved_project_denial() {
+    assert_terminal_resume_project_trust(ResumeTrustFixture::SharedConfiguration, true);
+}
+
+#[test]
+fn terminal_resume_prompts_before_a_project_stdio_launch() {
+    assert_terminal_resume_project_trust(ResumeTrustFixture::Stdio, false);
+}
+
+#[test]
+fn terminal_resume_prompts_before_a_project_enables_global_stdio() {
+    assert_terminal_resume_project_trust(ResumeTrustFixture::StdioOverride, false);
+}
+
+#[derive(Clone, Copy)]
+enum ResumeTrustFixture {
+    SharedWorkspace,
+    SharedConfiguration,
+    Stdio,
+    StdioOverride,
+}
+
+fn assert_terminal_resume_project_trust(fixture: ResumeTrustFixture, saved_denial: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    if !osc_test_mount_supported(&root) {
+        return;
+    }
+    let workspace = root.join("shared workspace");
+    let project = workspace.join(".pi");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir(workspace.join(".git")).unwrap();
+    let home = root.join("home");
+    std::fs::create_dir(&home).unwrap();
+    let stdio = matches!(
+        fixture,
+        ResumeTrustFixture::Stdio | ResumeTrustFixture::StdioOverride
+    );
+    match fixture {
+        ResumeTrustFixture::SharedWorkspace | ResumeTrustFixture::SharedConfiguration => {
+            let shared = if matches!(fixture, ResumeTrustFixture::SharedWorkspace) {
+                &workspace
+            } else {
+                &project
+            };
+            std::fs::set_permissions(shared, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        }
+        ResumeTrustFixture::Stdio => {
+            std::fs::write(
+                project.join("mcp.json"),
+                r#"{"mcpServers":{"fixture":{"command":"/usr/bin/true","cwd":"."}}}"#,
+            )
+            .unwrap();
+        }
+        ResumeTrustFixture::StdioOverride => {
+            std::fs::write(
+                home.join("mcp.json"),
+                r#"{"mcpServers":{"fixture":{"command":"/usr/bin/true","enabled":false}}}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                project.join("mcp.json"),
+                r#"{"mcpServers":{"fixture":{"enabled":true}}}"#,
+            )
+            .unwrap();
+        }
+    }
+    std::fs::write(
+        home.join("settings.json"),
+        r#"{"defaultProjectTrust":"always"}"#,
+    )
+    .unwrap();
+    if saved_denial {
+        std::fs::write(
+            home.join("trust.json"),
+            serde_json::json!({(workspace.to_str().unwrap()): false}).to_string(),
+        )
+        .unwrap();
+    }
+    let journal = root.join("session.jsonl");
+    pi_rs::Session::open(&journal)
+        .unwrap()
+        .set_working_directory(&workspace)
+        .unwrap();
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+    command
+        .current_dir(&workspace)
+        .env("PI_RS_HOME", home)
+        .env("TERM", "xterm-256color")
+        .args(["--terminal-resume", "--offline", "--workspace"])
+        .arg(&workspace)
+        .arg("--session")
+        .arg(&journal);
+    if !stdio {
+        command.args(["--no-mcp", "--no-extensions"]);
+    }
+    let (mut master, _slave, _process) = spawn_child_pty(&mut command);
+    if saved_denial {
+        output_until(&mut master, |text| {
+            assert!(!text.contains("Load project configuration?"));
+            text.contains("Enter to send")
+        });
+        return;
+    }
+    output_until(&mut master, |text| {
+        text.contains("Load project configuration?")
+    });
+    master.write_all(b"\x1b[B\r").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("Project configuration skipped")
+    });
+}
+
+#[test]
+fn terminal_resume_worker_rejects_a_missing_journal_before_startup() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let journal = root.join("missing.jsonl");
+    let home = root.join("unused home");
+    let output = Command::new(env!("CARGO_BIN_EXE_pi"))
+        .env("PI_RS_HOME", &home)
+        .args([
+            "--terminal-managed-worker",
+            "--terminal-resume-worker",
+            "--stdin-control",
+            "--offline",
+            "--no-trust",
+            "--workspace",
+        ])
+        .arg(&root)
+        .arg("--session")
+        .arg(&journal)
+        .arg("serve")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("requires an existing private regular journal"),
+        "{stderr}"
+    );
+    assert!(!journal.exists());
+    assert!(!home.exists());
 }
 
 const KITTY_IMAGE: &str = "\x1b_Ga=t,";
@@ -1452,7 +2454,7 @@ fn terminal_image_interrupt_during_reload_keeps_regular_transcript() {
     );
     output_until(&mut master, |text| {
         record_erase(text);
-        text.contains("Resume this session with pi --session")
+        text.contains("Resume this session with pi --agent-dir") && text.contains(" --session ")
     });
     let deadline = Instant::now() + Duration::from_secs(5);
     let status = loop {
@@ -2263,9 +3265,13 @@ import json, sys
 if '--pi-rs-extension-v1' in sys.argv:
     request = json.load(sys.stdin)
     result = {'id':'theme-extension','dependencies':[],'commands':[],'tools':[],'lifecycle_hook':True,'lifecycle_host_calls':True,'session_lifecycle_hook':True,'model_selection_hook':True} if request['type'] == 'describe' else None
-    if request['type'] == 'render_header':
+    if request['type'] in ('render_header', 'render_footer'):
         context = request['context']
-        result = {'lines': [[{'text': f"Mounted header {context['width']} {context['theme']['name']}"}]]}
+        section = request['type'].split('_', 1)[1]
+        result = {'lines': [[{'text': f"Mounted {section} {context['width']} {context['theme']['name']}"}]]}
+    if request['type'] == 'render_widget':
+        context = request['context']
+        result = {'lines': [[{'text': f"Widget {request['key']} {context['width']} {context['theme']['name']}", 'color': 'accent'}]]}
     print(json.dumps({'version':1,'response':{'Ok':result}}))
     sys.exit(0)
 event = json.loads(sys.stdin.readline())['request']['event']
@@ -2381,7 +3387,7 @@ elif event['type'] == 'model_select':
 }
 
 #[test]
-fn mounted_header_redraws_after_extension_theme_selection_in_both_modes() {
+fn mounted_header_and_footer_redraw_after_extension_theme_selection_in_both_modes() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
         let (mut master, _process) = start_theme_extension(
@@ -2391,17 +3397,73 @@ fn mounted_header_redraws_after_extension_theme_selection_in_both_modes() {
 if event['type'] == 'session_start':
     assert active() == 'dark'
     assert ui('setHeaderRenderer', enabled=True) is None
+    assert ui('setFooterRenderer', enabled=True) is None
 elif event['type'] == 'thinking_level_select' and event['level'] == 'low':
     assert ui('setTheme', theme='light') == {'success':True}
     assert active() == 'light'
 "#,
         );
-        output_until(&mut master, |text| text.contains("Mounted header 110 dark"));
+        output_until(&mut master, |text| {
+            text.contains("Mounted header 110 dark") && text.contains("Mounted footer 110 dark")
+        });
         master.write_all(b"/thinking low\r").unwrap();
         output_until(&mut master, |text| {
-            text.contains("Mounted header 110 light")
+            text.contains("Mounted header 110 light") && text.contains("Mounted footer 110 light")
         });
     }
+}
+
+#[test]
+fn dynamic_widget_renders_through_native_host_at_current_width_and_theme() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut master, process) = start_theme_extension(
+            root.path(),
+            &["--tui-mode", mode],
+            r#"
+if event['type'] == 'session_start':
+    assert ui('setWidgetRenderer', widgetKey='progress', enabled=True, widgetPlacement='belowEditor') is None
+elif event['type'] == 'thinking_level_select' and event['level'] == 'low':
+    assert ui('setTheme', theme='light') == {'success':True}
+elif event['type'] == 'model_select':
+    assert ui('setWidget', widgetKey='progress', widgetLines=['Static replacement']) is None
+"#,
+        );
+        output_until(&mut master, |text| {
+            text.contains("Widget progress 110 dark")
+        });
+        resize_widget_terminal(&master, &process, 32, 76);
+        output_until(&mut master, |text| text.contains("Widget progress 76 dark"));
+        master.write_all(b"/thinking low\r").unwrap();
+        output_until(&mut master, |text| {
+            text.contains("Widget progress 76 light")
+        });
+        master.write_all(b"/model ollama/alternate\r").unwrap();
+        output_until(&mut master, |text| text.contains("Static replacement"));
+    }
+}
+
+#[test]
+fn static_widget_overflow_keeps_executable_callback_running() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut master, process) = start_theme_extension(
+        root.path(),
+        &["--tui-mode", "fullscreen"],
+        r#"
+if event['type'] == 'session_start':
+    for i in range(65):
+        assert ui('setWidget', widgetKey=f'widget-{i}', widgetLines=[f'Static row {i}']) is None
+    assert ui('setWidget', widgetKey='widget-0', widgetLines=None) is None
+    assert ui('setWidget', widgetKey='widget-65', widgetLines=['Added after removal']) is None
+    notify('Static widget callback continued')
+"#,
+    );
+    resize_widget_terminal(&master, &process, 80, 110);
+    output_until(&mut master, |text| {
+        text.contains("too many extension widgets")
+            && text.contains("Static widget callback continued")
+            && text.contains("Added after removal")
+    });
 }
 
 #[test]
@@ -2937,15 +3999,79 @@ print(json.dumps({'version':1, 'response':{'Ok':result}}))
 }
 
 #[test]
+fn follow_up_submits_the_selected_command_with_a_remapped_key() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::write(
+        home.join("keybindings.json"),
+        br#"{"app.message.followUp":"ctrl+q"}"#,
+    )
+    .unwrap();
+    let (mut master, _process) = spawn_capability_test_terminal(
+        Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(root.path())
+            .env("PI_RS_HOME", home)
+            .env("TERM", "xterm-256color")
+            .args([
+                "--offline",
+                "--no-trust",
+                "--no-mcp",
+                "--no-extensions",
+                "--no-session",
+            ]),
+    );
+    output_until(&mut master, |text| text.contains("Enter to send"));
+    master.write_all(b"/re\t").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("/reload") && text.contains("/resume")
+    });
+    master.write_all(b"\x11").unwrap(); // Ctrl+Q
+    output_until(&mut master, |text| text.contains("Reloaded settings"));
+}
+
+#[test]
+fn follow_up_confirms_a_file_completion_and_leaves_the_draft_editable() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("follow-up-a.txt"), "").unwrap();
+    std::fs::write(root.path().join("follow-up-b.txt"), "").unwrap();
+    let (mut master, _process) = spawn_capability_test_terminal(
+        Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(root.path())
+            .env("PI_RS_HOME", root.path().join("home"))
+            .env("TERM", "xterm-256color")
+            .args([
+                "--offline",
+                "--no-trust",
+                "--no-mcp",
+                "--no-extensions",
+                "--no-session",
+            ]),
+    );
+    output_until(&mut master, |text| text.contains("Enter to send"));
+    master.write_all(b"check @follow-up-\t").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("@follow-up-a.txt") && text.contains("@follow-up-b.txt")
+    });
+    master.write_all(b"\x1b\r!").unwrap(); // Alt+Enter, then keep typing
+    output_until(&mut master, |text| text.contains("check @follow-up-a.txt!"));
+}
+
+#[test]
 fn autocomplete_settings_cycle_starts_at_first_preset_for_custom_value() {
     for mode in ["regular", "fullscreen"] {
-        check_numeric_setting_cycle(
+        check_setting_cycle(
             mode,
             r#"{"autocompleteMaxVisible":4}"#,
+            None,
             "Autocomplete max items",
             "autocompleteMaxVisible",
             "4",
-            &[3, 5, 7],
+            &[
+                serde_json::json!(3),
+                serde_json::json!(5),
+                serde_json::json!(7),
+            ],
         );
     }
 }
@@ -2953,79 +4079,288 @@ fn autocomplete_settings_cycle_starts_at_first_preset_for_custom_value() {
 #[test]
 fn settings_treats_integer_equivalent_editor_padding_as_the_same_preset() {
     for mode in ["regular", "fullscreen"] {
-        check_numeric_setting_cycle(
+        check_setting_cycle(
             mode,
             r#"{"editorPaddingX":2.0}"#,
+            None,
             "Editor padding",
             "editorPaddingX",
             "2",
-            &[3, 0],
+            &[serde_json::json!(3), serde_json::json!(0)],
         );
     }
 }
 
-fn check_numeric_setting_cycle(
-    mode: &str,
-    settings: &str,
-    label: &str,
-    key: &str,
-    initial_value: &str,
-    expected: &[u64],
-) {
+#[test]
+fn settings_keeps_custom_fullscreen_wheel_speed_in_the_cycle() {
+    use serde_json::json;
+
+    for mode in ["regular", "fullscreen"] {
+        check_setting_cycle(
+            mode,
+            r#"{"fullscreenWheelScrollLines":7}"#,
+            None,
+            "Fullscreen wheel scrolling",
+            "fullscreenWheelScrollLines",
+            "7",
+            &[
+                json!(10),
+                json!("auto"),
+                json!(1),
+                json!(2),
+                json!(3),
+                json!(5),
+                json!(7),
+            ],
+        );
+    }
+}
+
+#[test]
+fn settings_applies_fullscreen_wheel_choice_over_a_trusted_project_value() {
+    use serde_json::json;
+
+    for mode in ["regular", "fullscreen"] {
+        check_setting_cycle(
+            mode,
+            r#"{"fullscreenWheelScrollLines":2}"#,
+            Some(r#"{"fullscreenWheelScrollLines":7}"#),
+            "Fullscreen wheel scrolling",
+            "fullscreenWheelScrollLines",
+            "7",
+            &[
+                json!(10),
+                json!("auto"),
+                json!(1),
+                json!(2),
+                json!(3),
+                json!(5),
+                json!(7),
+                json!(10),
+            ],
+        );
+    }
+}
+
+#[test]
+fn settings_reopen_shows_project_wheel_speed_without_resetting_live_scroll() {
+    let (_root, mut master, _process, _) = wheel_project_terminal("fullscreen");
+    choose_live_fullscreen_wheel_speed(&mut master);
+
+    master.write_all(b"/settings\r").unwrap();
+    output_until(&mut master, |text| text.contains("Auto-compact"));
+    master.write_all(b"Fullscreen wheel scrolling").unwrap();
+    output_until(&mut master, |text| {
+        settings_row_shows(text, "Fullscreen wheel scrolling", "7")
+    });
+    master.write_all(b"\x1b").unwrap();
+    assert_fullscreen_wheel_scroll(&mut master, 10, |frame| frame.contains("history-row-79"));
+}
+
+#[test]
+fn settings_live_wheel_speed_resets_when_forking_or_cloning() {
+    for command in ["fork", "clone"] {
+        let (root, mut master, _process, last) = wheel_project_terminal("fullscreen");
+        choose_live_fullscreen_wheel_speed(&mut master);
+        let input = if command == "fork" {
+            format!("/fork {last}\r")
+        } else {
+            "/clone\r".into()
+        };
+        master.write_all(input.as_bytes()).unwrap();
+        // The destination file can exist while a pre-fork frame is still
+        // buffered. Anchor scrolling to a frame drawn after the new input.
+        let marker = "wheel-transition-ready";
+        master.write_all(marker.as_bytes()).unwrap();
+        assert_fullscreen_wheel_scroll(&mut master, 7, |frame| {
+            frame.contains(marker)
+                && frame.contains("history-row-78")
+                && std::fs::read_dir(root.path().join("copies")).is_ok_and(|mut entries| {
+                    entries.any(|entry| {
+                        entry.is_ok_and(|entry| {
+                            entry
+                                .path()
+                                .extension()
+                                .is_some_and(|extension| extension == "jsonl")
+                        })
+                    })
+                })
+        });
+    }
+}
+
+#[test]
+fn settings_switching_into_fullscreen_reapplies_project_wheel_speed() {
+    let label = "Fullscreen wheel scrolling";
+    for initial in ["regular", "fullscreen"] {
+        let (_root, mut master, _process, _) = wheel_project_terminal(initial);
+        master.write_all(b"/settings\r").unwrap();
+        output_until(&mut master, |text| text.contains("Auto-compact"));
+        master.write_all(label.as_bytes()).unwrap();
+        output_until(&mut master, |text| settings_row_shows(text, label, "7"));
+        master.write_all(b"\r").unwrap();
+        output_until(&mut master, |text| settings_row_shows(text, label, "10"));
+
+        master.write_all(b"\x15TUI mode").unwrap();
+        output_until(&mut master, |text| {
+            settings_row_shows(text, "TUI mode", initial)
+        });
+        if initial == "fullscreen" {
+            master.write_all(b"\r").unwrap();
+            output_until(&mut master, |text| {
+                text.contains("\x1b[?1049l") && settings_row_shows(text, "TUI mode", "regular")
+            });
+            master.write_all(b"\x15Fullscreen wheel scrolling").unwrap();
+            output_until(&mut master, |text| settings_row_shows(text, label, "10"));
+            master.write_all(b"\x15TUI mode").unwrap();
+            output_until(&mut master, |text| {
+                settings_row_shows(text, "TUI mode", "regular")
+            });
+        }
+        master.write_all(b"\r").unwrap();
+        output_until(&mut master, |text| {
+            text.contains("\x1b[?1049h") && settings_row_shows(text, "TUI mode", "fullscreen")
+        });
+        master.write_all(b"\x15Fullscreen wheel scrolling").unwrap();
+        output_until(&mut master, |text| settings_row_shows(text, label, "10"));
+        master.write_all(b"\x1b").unwrap();
+        assert_fullscreen_wheel_scroll(&mut master, 7, |frame| frame.contains("history-row-79"));
+    }
+}
+
+fn wheel_project_terminal(mode: &str) -> (tempfile::TempDir, File, Process, u64) {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
-    std::fs::create_dir_all(&home).unwrap();
-    std::fs::write(home.join("settings.json"), settings).unwrap();
-    let mut master_fd = -1;
-    let mut slave_fd = -1;
-    let mut size = libc::winsize {
-        ws_row: 32,
-        ws_col: 110,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    assert_eq!(
-        unsafe {
-            libc::openpty(
-                &mut master_fd,
-                &mut slave_fd,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::addr_of_mut!(size),
-            )
-        },
-        0
-    );
-    let mut master = unsafe { File::from_raw_fd(master_fd) };
-    let slave = unsafe { File::from_raw_fd(slave_fd) };
-    let flags = unsafe { libc::fcntl(master.as_raw_fd(), libc::F_GETFL) };
-    assert_eq!(
-        unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
-        0
-    );
-    let _process = Process(
+    std::fs::create_dir(&home).unwrap();
+    std::fs::create_dir(root.path().join(".pi")).unwrap();
+    std::fs::write(
+        root.path().join(".pi/settings.json"),
+        r#"{"fullscreenWheelScrollLines":7}"#,
+    )
+    .unwrap();
+    let session_path = root.path().join("wheel-session.jsonl");
+    let last = seed_wheel_history(&session_path);
+    let (mut master, process) = spawn_capability_test_terminal(
         Command::new(env!("CARGO_BIN_EXE_pi"))
             .current_dir(root.path())
             .env("PI_RS_HOME", &home)
             .env("TERM", "xterm-256color")
             .args([
-                "--no-trust",
+                "--trust",
+                "--offline",
                 "--no-mcp",
-                "--no-skills",
                 "--no-extensions",
                 "--no-context-files",
-                "--offline",
                 "--model",
                 "fixture",
                 "--tui-mode",
                 mode,
+                "--session",
             ])
-            .stdin(Stdio::from(slave.try_clone().unwrap()))
-            .stdout(Stdio::from(slave.try_clone().unwrap()))
-            .stderr(Stdio::from(slave))
-            .spawn()
-            .unwrap(),
+            .arg(session_path)
+            .arg("--session-dir")
+            .arg(root.path().join("copies")),
     );
+    output_until(&mut master, |text| text.contains("Enter to send"));
+    (root, master, process, last)
+}
+
+fn seed_wheel_history(path: &std::path::Path) -> u64 {
+    let mut session = pi_rs::Session::open(path).unwrap();
+    for index in 0..80 {
+        session
+            .append_user_with_images(format!("history-row-{index:02}"), vec![], None)
+            .unwrap();
+    }
+    session.head()
+}
+
+fn choose_live_fullscreen_wheel_speed(master: &mut File) {
+    master.write_all(b"/settings\r").unwrap();
+    output_until(master, |text| text.contains("Auto-compact"));
+    master.write_all(b"Fullscreen wheel scrolling").unwrap();
+    output_until(master, |text| {
+        settings_row_shows(text, "Fullscreen wheel scrolling", "7")
+    });
+    master.write_all(b"\r").unwrap();
+    output_until(master, |text| {
+        settings_row_shows(text, "Fullscreen wheel scrolling", "10")
+    });
+    master.write_all(b"\x1b").unwrap();
+    wait_for_widget_frame(master, |frame| {
+        frame.contains("history-row-79") && !frame.contains("Fullscreen wheel scrolling")
+    });
+}
+
+fn assert_fullscreen_wheel_scroll(master: &mut File, lines: u16, ready: impl Fn(&str) -> bool) {
+    let history =
+        regex::Regex::new(r"\x1b\[(\d+);1H(?:\x1b\[[0-9;]*m| )*history-row-(\d+)").unwrap();
+    let anchor = std::cell::Cell::new(None);
+    wait_for_widget_frame(master, |frame| {
+        if !ready(frame) || frame.contains("Fullscreen wheel scrolling") {
+            return false;
+        }
+        anchor.set(history.captures(frame).map(|captures| {
+            (
+                captures[1].parse::<u16>().unwrap(),
+                captures[2].parse::<u16>().unwrap(),
+            )
+        }));
+        anchor.get().is_some()
+    });
+    let (row, record) = anchor.get().unwrap();
+    master.write_all(b"\x1b[<64;5;10M").unwrap();
+    wait_for_widget_frame(master, |frame| {
+        history.captures_iter(frame).any(|captures| {
+            captures[1].parse::<u16>().unwrap() == row + lines
+                && captures[2].parse::<u16>().unwrap() == record
+        })
+    });
+}
+
+fn check_setting_cycle(
+    mode: &str,
+    settings: &str,
+    project_settings: Option<&str>,
+    label: &str,
+    key: &str,
+    initial_value: &str,
+    expected: &[serde_json::Value],
+) {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("settings.json"), settings).unwrap();
+    let project_path = root.path().join(".pi/settings.json");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+    command
+        .current_dir(root.path())
+        .env("PI_RS_HOME", &home)
+        .env("TERM", "xterm-256color")
+        .args([
+            "--no-mcp",
+            "--no-skills",
+            "--no-extensions",
+            "--no-context-files",
+            "--offline",
+            "--model",
+            "fixture",
+            "--tui-mode",
+            mode,
+        ]);
+    if let Some(project) = project_settings {
+        std::fs::create_dir(root.path().join(".pi")).unwrap();
+        std::fs::write(&project_path, project).unwrap();
+        command.arg("--trust");
+        if mode == "fullscreen" {
+            let session_path = root.path().join("wheel-session.jsonl");
+            seed_wheel_history(&session_path);
+            command.arg("--session").arg(session_path);
+        }
+    } else {
+        command.arg("--no-trust");
+    }
+    let (mut master, _process) = spawn_capability_test_terminal(&mut command);
     output_until(&mut master, |text| text.contains("Enter to send"));
     for name in ["sample-a", "sample-b"] {
         std::fs::File::create(root.path().join(name)).unwrap();
@@ -3057,12 +4392,34 @@ fn check_numeric_setting_cycle(
     });
     for expected in expected {
         master.write_all(b"\r").unwrap();
+        let display = expected
+            .as_str()
+            .map_or_else(|| expected.to_string(), str::to_owned);
         output_until(&mut master, |text| {
-            settings_row_shows(text, label, &expected.to_string())
+            settings_row_shows(text, label, &display)
         });
         let saved: serde_json::Value =
             serde_json::from_slice(&std::fs::read(home.join("settings.json")).unwrap()).unwrap();
         assert_eq!(saved[key], *expected);
+    }
+    if let Some(project) = project_settings {
+        assert_eq!(std::fs::read_to_string(project_path).unwrap(), project);
+        master.write_all(b"\x1b").unwrap();
+        if mode == "fullscreen" {
+            assert_fullscreen_wheel_scroll(&mut master, 10, |frame| {
+                frame.contains("history-row-79")
+            });
+        } else {
+            wait_for_widget_frame(&mut master, |frame| {
+                frame.contains("tokens") && !frame.contains("Settings")
+            });
+        }
+        master.write_all(b"/reload\r").unwrap();
+        output_until(&mut master, |text| text.contains("Reloaded settings"));
+        master.write_all(b"/settings\r").unwrap();
+        output_until(&mut master, |text| text.contains("Auto-compact"));
+        master.write_all(label.as_bytes()).unwrap();
+        output_until(&mut master, |text| settings_row_shows(text, label, "7"));
     }
 }
 
@@ -3365,7 +4722,9 @@ enum SuspendTrigger {
 }
 
 fn exercise_terminal_suspend(mode: &str, trigger: SuspendTrigger) {
+    const TOKEN: &str = "test-suspend-resume-token";
     let root = tempfile::tempdir().unwrap();
+    let report_resume = osc_test_mount_supported(&root.path().canonicalize().unwrap());
     let home = root.path().join("home");
     let mut master_fd = -1;
     let mut slave_fd = -1;
@@ -3404,6 +4763,11 @@ fn exercise_terminal_suspend(mode: &str, trigger: SuspendTrigger) {
     let original = unsafe { original.assume_init() };
     let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
     command.process_group(0);
+    if report_resume {
+        command.env("OSC7577_TOKEN", TOKEN);
+    } else {
+        command.env_remove("OSC7577_TOKEN");
+    }
     // The test owns this child job, so suspension cannot stop the test runner.
     unsafe {
         command.pre_exec(|| {
@@ -3430,7 +4794,11 @@ fn exercise_terminal_suspend(mode: &str, trigger: SuspendTrigger) {
             .spawn()
             .unwrap(),
     );
-    output_until(&mut master, |text| text.contains("Enter to send"));
+    output_until(&mut master, |text| {
+        text.contains("Enter to send")
+            && (!report_resume
+                || resume_report_bodies(text, TOKEN).any(|body| body.contains(":argv=")))
+    });
     for round in 0..16 {
         size.ws_col = 90 + round;
         assert_eq!(
@@ -3533,16 +4901,29 @@ exit 1
         unsafe { libc::kill(-(process.0.id() as libc::pid_t), libc::SIGCONT) },
         0
     );
-    let expected_after_resume = if trigger == SuspendTrigger::Reload {
+    if trigger == SuspendTrigger::Reload && report_resume {
+        output_until(&mut master, |text| {
+            assert!(!text.contains("\x1b]11;?"));
+            resume_report_bodies(text, TOKEN).any(|body| body.contains(":argv="))
+                && text.contains("\x1b[>4;2m")
+        });
         std::fs::File::create(home.join("probe-release")).unwrap();
-        "Reloaded settings"
+        output_until(&mut master, |text| text.contains("Reloaded settings"));
     } else {
-        "resume-draft"
-    };
-    output_until(&mut master, |text| {
-        assert!(!text.contains("\x1b]11;?"));
-        text.contains(expected_after_resume) && text.contains("\x1b[>4;2m")
-    });
+        let marker = if trigger == SuspendTrigger::Reload {
+            std::fs::File::create(home.join("probe-release")).unwrap();
+            "Reloaded settings"
+        } else {
+            "resume-draft"
+        };
+        output_until(&mut master, |text| {
+            assert!(!text.contains("\x1b]11;?"));
+            text.contains(marker)
+                && text.contains("\x1b[>4;2m")
+                && (!report_resume
+                    || resume_report_bodies(text, TOKEN).any(|body| body.contains(":argv=")))
+        });
+    }
     // An old or foreign DA1 and late OSC must not launch another query after
     // the shell owned the terminal, and ordinary input must still be usable.
     master
@@ -4922,6 +6303,20 @@ fn exit_during_shell_restores_terminal_and_drains_late_key_release() {
         0
     );
     let original = unsafe { original.assume_init() };
+    // Open the slave separately so nonblocking reads in the test cannot
+    // change the file status flags of the child's inherited stdio.
+    use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
+    let mut slave_name = [0; libc::PATH_MAX as usize];
+    assert_eq!(
+        unsafe { libc::ttyname_r(slave.as_raw_fd(), slave_name.as_mut_ptr(), slave_name.len()) },
+        0
+    );
+    let slave_name = unsafe { std::ffi::CStr::from_ptr(slave_name.as_ptr()) };
+    let mut input_probe = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
+        .open(std::ffi::OsStr::from_bytes(slave_name.to_bytes()))
+        .unwrap();
     #[cfg(debug_assertions)]
     let barrier_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     #[cfg(debug_assertions)]
@@ -5000,19 +6395,13 @@ fn exit_during_shell_restores_terminal_and_drains_late_key_release() {
         );
         std::thread::sleep(Duration::from_millis(5));
     }
-    let flags = unsafe { libc::fcntl(slave.as_raw_fd(), libc::F_GETFL) };
-    assert_eq!(
-        unsafe { libc::fcntl(slave.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
-        0
-    );
     // Canonical input is released only after a newline, so complete the line
     // to reveal any escape bytes that the shutdown left for the parent shell.
     master.write_all(b"\n").unwrap();
     let mut remaining = [0; 64];
-    let mut slave = slave;
     let deadline = Instant::now() + Duration::from_secs(1);
     loop {
-        match slave.read(&mut remaining) {
+        match input_probe.read(&mut remaining) {
             Ok(count) if count > 0 => {
                 assert_eq!(
                     &remaining[..count],
@@ -5031,14 +6420,28 @@ fn exit_during_shell_restores_terminal_and_drains_late_key_release() {
         std::thread::sleep(Duration::from_millis(5));
     }
     let deadline = Instant::now() + Duration::from_secs(15);
+    let mut shutdown_output = Vec::new();
     loop {
-        if let Some(status) = process.0.try_wait().unwrap() {
-            assert!(status.success(), "interactive process failed: {status}");
+        let status = process.0.try_wait().unwrap();
+        // Both child output streams share the PTY. Drain after try_wait as
+        // well, so the final panic message is captured even on a quick exit.
+        // The nonblocking read retains any bytes read before WouldBlock.
+        let _ = (&mut master)
+            .take(64 * 1024)
+            .read_to_end(&mut shutdown_output);
+        if let Some(status) = status {
+            assert!(
+                status.success(),
+                "interactive process failed: {status}\nchild PTY shutdown output:\n{}",
+                String::from_utf8_lossy(&shutdown_output).escape_debug()
+            );
             break;
         }
-        assert!(Instant::now() < deadline, "worker shutdown did not finish");
-        let mut output = [0; 8192];
-        let _ = master.read(&mut output);
+        assert!(
+            Instant::now() < deadline,
+            "worker shutdown did not finish\nchild PTY shutdown output:\n{}",
+            String::from_utf8_lossy(&shutdown_output).escape_debug()
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
 }
