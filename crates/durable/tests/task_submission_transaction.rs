@@ -5828,3 +5828,168 @@ async fn task_input_entry_and_document_commit_atomically_and_reopen() {
             .is_some()
     );
 }
+
+struct FailInputEntry;
+impl Handler for FailInputEntry {
+    fn run(&self, _: &Task) -> Result<Step, String> {
+        unreachable!()
+    }
+    fn run_with_documents(
+        &self,
+        task: &Task,
+        docs: &mut TaskDocuments<'_>,
+    ) -> Result<Step, String> {
+        docs.submit_input_with_entry(
+            Some("entry-rollback".into()),
+            "discard".into(),
+            AdmissionOptions::default(),
+            Some(SubmissionNotify {
+                task_id: task.id(),
+                key: "rollback".into(),
+            }),
+            pi_rs_durable::input_entry::InputEntry {
+                kind: "app.rollback".into(),
+                data: Some(json!(null)),
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        docs.get(&address()).map_err(|e| e.to_string())?;
+        docs.put(
+            &address(),
+            json!({"committed":true}).as_object().unwrap().clone(),
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(Step::Fail("discard".into()))
+    }
+}
+
+#[test]
+fn failed_task_input_entry_rolls_back_input_document_and_notification() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let (h, id) = setup(&path);
+    let mut registry = Registry::default();
+    registry.register("entry-fail", true, FailInputEntry);
+    let driver = h.start_tasks(registry).unwrap();
+    let task = task(id, "entry-fail");
+    driver.submit(&task).unwrap();
+    wait_task(&path, task.id(), |state| {
+        matches!(state, TaskState::Failed(_))
+    });
+    assert!(h.conversation(id).unwrap().submissions.is_empty());
+    let store = Store::open(&path).unwrap();
+    assert!(Documents::new(&store).get(&address()).unwrap().is_none());
+    assert!(
+        TaskStore::new(&store)
+            .read_typed_signal(task.id(), &submission_settled_signal(), "rollback")
+            .unwrap()
+            .is_none()
+    );
+    driver.shutdown().unwrap();
+}
+
+struct RacingInputEntry {
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    staged: std::sync::mpsc::Sender<()>,
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+impl Handler for RacingInputEntry {
+    fn run(&self, _: &Task) -> Result<Step, String> {
+        unreachable!()
+    }
+    fn run_with_documents(&self, _: &Task, docs: &mut TaskDocuments<'_>) -> Result<Step, String> {
+        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        docs.submit_input_with_entry(
+            Some("entry-race".into()),
+            "raced".into(),
+            AdmissionOptions::default(),
+            None,
+            pi_rs_durable::input_entry::InputEntry {
+                kind: "app.race".into(),
+                data: Some(json!({"n":1})),
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        docs.get(&address()).map_err(|e| e.to_string())?;
+        docs.put(
+            &address(),
+            json!({"committed":true}).as_object().unwrap().clone(),
+        )
+        .map_err(|e| e.to_string())?;
+        if call == 0 {
+            self.staged.send(()).map_err(|e| e.to_string())?;
+            self.release
+                .lock()
+                .map_err(|e| e.to_string())?
+                .recv_timeout(Duration::from_secs(10))
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(Step::Succeed(json!(null)))
+    }
+}
+
+#[test]
+fn task_input_entry_retries_conflict_without_duplicate_or_metadata_loss() {
+    use std::num::NonZeroUsize;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let (mut h, id) = setup(&path);
+    let (staged_tx, staged_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut registry = Registry::default();
+    registry.register(
+        "entry-race",
+        true,
+        RacingInputEntry {
+            calls: calls.clone(),
+            staged: staged_tx,
+            release: std::sync::Mutex::new(release_rx),
+        },
+    );
+    let driver = h.start_tasks(registry).unwrap();
+    let task = task(id, "entry-race");
+    driver.submit(&task).unwrap();
+    staged_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    h.submit_write(id, None, "app.concurrent".into(), None)
+        .unwrap();
+    release_tx.send(()).unwrap();
+    wait_task(&path, task.id(), |state| {
+        matches!(state, TaskState::Succeeded(_))
+    });
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    let state = h.conversation(id).unwrap();
+    assert_eq!(state.submissions.len(), 1);
+    assert_eq!(
+        state.submissions[0]
+            .input_entry
+            .as_ref()
+            .unwrap()
+            .entry
+            .kind,
+        "app.race"
+    );
+    let page = h
+        .session_messages(
+            &h.session_messages_start(id).unwrap(),
+            NonZeroUsize::new(32).unwrap(),
+        )
+        .unwrap();
+    let entries: Vec<_> = page
+        .entries
+        .iter()
+        .filter(|entry| entry.input_entry.is_some())
+        .collect();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        entries[0].input_entry.as_ref().unwrap().data,
+        Some(json!({"n":1}))
+    );
+    assert!(
+        Documents::new(&Store::open(&path).unwrap())
+            .get(&address())
+            .unwrap()
+            .is_some()
+    );
+    driver.shutdown().unwrap();
+}
