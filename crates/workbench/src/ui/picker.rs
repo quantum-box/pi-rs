@@ -177,6 +177,7 @@ pub struct Picker {
     mouse_layout: std::cell::Cell<(usize, usize, usize)>,
     mouse_pressed: Option<usize>,
     completion_limit: Option<usize>,
+    extension_completion: bool,
     active_session: Option<PathBuf>,
     session_action: Option<SessionAction>,
     feedback: Option<Result<String, String>>,
@@ -232,6 +233,7 @@ impl Picker {
             mouse_layout: std::cell::Cell::new((0, 0, 0)),
             mouse_pressed: None,
             completion_limit: None,
+            extension_completion: false,
             active_session: None,
             session_action: None,
             feedback: None,
@@ -265,6 +267,33 @@ impl Picker {
             completion_limit: Some(limit),
             ..Self::new("Autocomplete", items)
         }
+    }
+
+    pub fn extension_completion(
+        candidates: Vec<pi_rs::UiAutocompleteItem>,
+        range: std::ops::Range<usize>,
+        limit: usize,
+    ) -> Self {
+        let items = candidates
+            .into_iter()
+            .map(|item| Item {
+                label: item.label.unwrap_or_else(|| item.value.clone()),
+                selection: Selection::Completion {
+                    range: range.clone(),
+                    text: item.value,
+                    description: item.description,
+                },
+            })
+            .collect();
+        Self {
+            completion_limit: Some(limit),
+            extension_completion: true,
+            ..Self::new("Autocomplete", items)
+        }
+    }
+
+    pub fn is_extension_completion(&self) -> bool {
+        self.extension_completion
     }
 
     pub fn is_completion(&self) -> bool {
@@ -1493,17 +1522,14 @@ impl Picker {
                 ));
                 continue;
             }
-            if let Selection::Completion {
-                text, description, ..
-            } = &item.selection
-            {
+            if let Selection::Completion { description, .. } = &item.selection {
                 let selected = index == self.selected;
                 let role = if selected { "accent" } else { "text" };
                 let prefix = if selected { "› " } else { "  " };
                 let mut spans = vec![super::render::Span::themed(prefix, theme, role)];
                 let normalized = description.as_deref().map(normalize_completion_description);
                 let column = completion_column.min(width.saturating_sub(6)).max(1);
-                let primary = clip_completion(text, column.saturating_sub(2).max(1));
+                let primary = clip_completion(&item.label, column.saturating_sub(2).max(1));
                 let spacing = column.saturating_sub(primary.width()).max(1);
                 let remaining = width.saturating_sub(2 + primary.width() + spacing + 2);
                 if width > 40
@@ -1523,7 +1549,7 @@ impl Picker {
                     ));
                 } else {
                     spans.push(super::render::Span::themed(
-                        clip_completion(text, width.saturating_sub(4)),
+                        clip_completion(&item.label, width.saturating_sub(4)),
                         theme,
                         role,
                     ));

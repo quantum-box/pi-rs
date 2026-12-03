@@ -3343,6 +3343,40 @@ def notify(message):
 }
 
 #[test]
+fn native_autocomplete_renders_and_applies_in_both_terminal_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut master, _process) = start_theme_extension(
+            root.path(),
+            &["--tui-mode", mode],
+            r#"
+if event['type'] == 'session_start':
+    assert ui('setAutocompleteProvider', key='issues', provider={
+        'trigger':'#', 'items':[
+            {'value':'#123', 'label':'First issue', 'description':'First description'},
+            {'value':'#456', 'label':'Second issue', 'description':'Second description'},
+        ],
+    }) is None
+    notify('Autocomplete fixture ready')
+"#,
+        );
+        output_until(&mut master, |text| {
+            text.contains("Autocomplete fixture ready")
+        });
+        master.write_all(b"#").unwrap();
+        output_until(&mut master, |text| {
+            text.contains("First issue") && text.contains("Second issue")
+        });
+        master.write_all(b"4").unwrap();
+        output_until(&mut master, |text| {
+            text.contains("#4") && text.contains("Second issue")
+        });
+        master.write_all(b"\t").unwrap();
+        output_until(&mut master, |text| text.contains("#456"));
+    }
+}
+
+#[test]
 fn theme_requests_finish_during_selection_callbacks() {
     let root = tempfile::tempdir().unwrap();
     let (mut master, _process) = start_theme_extension(

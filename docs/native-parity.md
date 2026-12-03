@@ -2066,7 +2066,7 @@ loading. Prompt templates accept Pi string `argument-hint` frontmatter; native m
 completion displays the hint before the description and inserts only the command
 name. Built-in and skill candidates take precedence over same-named templates. Completion
 descriptions use Pi's single-line normalization, selected and muted theme roles,
-and narrow-width visibility. Native completion still opens on explicit Tab and
+and narrow-width visibility. Built-in native completion opens on explicit Tab and
 inserts a sole match directly, rather than reproducing Pi's continuously displayed
 autocomplete.
 Prompt template parsing strips one leading BOM and applies ECMAScript trim to
@@ -3308,6 +3308,15 @@ and application and completion bindings continue through the host. Reset by
 omitting `component` or sending `null`. A response-capable interactive callback
 can use `getEditorComponent` to read the descriptor or receive null for the
 default. Headless RPC treats both requests as local no-ops.
+
+Native extensions can register a bounded main-editor completion catalog with
+`setAutocompleteProvider` in both terminal modes. A matching trigger token
+opens the menu during typing. Tab also checks the catalogs before falling
+back to built-in command and path completion. Catalogs are tried in reverse
+registration order, can be updated or released by key, and are cleared on
+extension UI reset. Selecting an item replaces the token before the cursor
+with its value and preserves the rest of the draft. Pi's arbitrary
+`getSuggestions` and `applyCompletion` callbacks remain open.
 
 Replacement and restoration use the existing draft buffer and callbacks.
 Expanded paste text, cursor, undo history, autocomplete, and open dialog

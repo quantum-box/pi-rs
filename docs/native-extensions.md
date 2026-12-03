@@ -248,6 +248,43 @@ as a terminal or text clipboard paste. It normalizes line endings and tabs
 and collapses long pastes to a visual marker. `GetEditorText`, draft
 submission, and the external editor receive the full text.
 
+## Register main-editor completions
+
+Use `host.ui(UiRequest::SetAutocompleteProvider { .. })` from a callback
+with UI access. Register a catalog on session start, or update it from a
+later callback. The interactive terminal opens the completion menu as the
+user types a matching token. Tab also requests completion, and inserts a sole
+match directly. An item can carry a display label and description in addition
+to the value that replaces the token.
+
+```rust,ignore
+host.ui(pi_rs::UiRequest::SetAutocompleteProvider {
+    key: "my-extension:issues".into(),
+    provider: Some(pi_rs::UiAutocompleteProvider {
+        trigger: '#',
+        items: vec![pi_rs::UiAutocompleteItem {
+            value: "#123".into(),
+            label: Some("Issue 123".into()),
+            description: Some("Track editor completions".into()),
+        }],
+    }),
+}).await?;
+```
+
+Choose a key qualified by your extension ID. New catalogs are tried newest
+first for the current token, with fallback to earlier catalogs and then to
+built-in Tab completion. Updating a key keeps its position. Send
+`provider: None` to release a catalog. The terminal clears the catalogs when
+it resets the extension UI.
+
+The native executable protocol carries the same UI request as
+`setAutocompleteProvider`. For example, its fields are
+`{"key":"my-extension:issues","provider":{"trigger":"#","items":[{"value":"#123"}]}}`.
+An RPC frontend receives the UI request and can implement the same behavior.
+The native terminal accepts up to 32 catalogs of up to 256 items each. Replace
+a catalog when its data changes. Per-keystroke callbacks and custom application functions
+from Pi's JavaScript `addAutocompleteProvider` are still open.
+
 ## Customize the native editor
 
 Rust extensions send `SetEditorComponent` with a `UiEditorComponent`.
