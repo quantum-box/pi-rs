@@ -355,7 +355,7 @@ mod tests {
     fn public_radius_baseline_contains_the_pinned_chat_catalog() {
         let gateway = Url::parse(super::super::radius_auth::DEFAULT_GATEWAY).unwrap();
         let public = baseline(&gateway).unwrap();
-        assert_eq!(public.models.len(), 39);
+        assert_eq!(public.models.len(), 40);
         let fable = public
             .models
             .iter()
@@ -364,6 +364,24 @@ mod tests {
         assert!(fable.details().images.unwrap());
         assert!(public.models.iter().any(|model| model.id == "gpt-6.2-sol"));
         assert!(baseline(&Url::parse("https://other.example/").unwrap()).is_none());
+
+        let flint = public
+            .models
+            .iter()
+            .find(|model| model.id == "recursive/flint")
+            .unwrap();
+        let details = flint.details();
+        assert_eq!(details.max_output_tokens, Some(235_929));
+        assert_eq!(
+            details.thinking_levels.unwrap(),
+            ["off", "low", "medium", "high"]
+        );
+        let glm = public
+            .models
+            .iter()
+            .find(|model| model.id == "glm-5.4")
+            .unwrap();
+        assert_eq!(glm.details().images, Some(true));
 
         let mut row = json!({});
         public.metadata("balanced").unwrap().apply(None, &mut row);

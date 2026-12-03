@@ -2981,11 +2981,52 @@ mod tests {
     }
 
     #[test]
+    fn nix_chat_catalog_updates_request_capabilities() {
+        let profiles = Profiles::default();
+        let deepseek = profiles.provider("deepseek").unwrap();
+        for (id, system_updates) in [("deepseek-flash", true), ("deepseek-v4-pro", false)] {
+            let model = profiles.model(&deepseek, id).unwrap();
+            let compat = profiles.chat_compatibility(&deepseek, Some(&model));
+            assert_eq!(
+                compat.supports_mid_conversation_system_messages(),
+                system_updates
+            );
+        }
+
+        let groq = profiles.provider("groq").unwrap();
+        for id in [
+            "openai/gpt-oss-120b",
+            "openai/gpt-oss-20b",
+            "openai/gpt-oss-safeguard-20b",
+            "qwen/qwen3.8-27b",
+        ] {
+            let model = profiles.model(&groq, id).unwrap();
+            assert_eq!(
+                profiles
+                    .chat_compatibility(&groq, Some(&model))
+                    .supports_strict_mode(),
+                Some(false),
+                "{id}"
+            );
+        }
+
+        let baseten = profiles.provider("baseten").unwrap();
+        let model = profiles.model(&baseten, "zai-org/GLM-5.4").unwrap();
+        assert_eq!(model.supports_images(), Some(true));
+        assert_eq!(model.mapped_effort("max"), Some(Some("max")));
+        assert_eq!(model.mapped_effort("off"), Some(None));
+        assert_eq!(
+            profiles.model_endpoint(&baseten, "zai-org/GLM-5.4"),
+            Some("https://inference.baseten.co/v1/chat/completions")
+        );
+    }
+
+    #[test]
     fn openrouter_chat_catalog_uses_pi_model_routes_and_instruction_defaults() {
         let profiles = Profiles::default();
         let provider = Provider::named("openrouter").unwrap();
         let models = profiles.model_ids(&provider);
-        assert_eq!(models.len(), 417);
+        assert_eq!(models.len(), 420);
         assert_eq!(
             models
                 .iter()
@@ -3317,7 +3358,7 @@ mod tests {
         assert_eq!(model.max_tokens, Some(10_000));
         let nova_cost = model.cost.unwrap().value();
         assert_eq!(nova_cost["cacheWrite"], 0.06);
-        assert_eq!(profiles.model_ids(&provider).len(), 208);
+        assert_eq!(profiles.model_ids(&provider).len(), 210);
         let sol = profiles
             .model(&provider, "global.openai.gpt-6.2-sol")
             .unwrap();
@@ -3467,7 +3508,7 @@ mod tests {
             builtin_chat::find(provider.id()).unwrap().env(),
             "AI_GATEWAY_API_KEY"
         );
-        assert_eq!(profiles.model_ids(&provider).len(), 305);
+        assert_eq!(profiles.model_ids(&provider).len(), 309);
         assert!(profiles.model(&provider, "alibaba/qwen-3-235b").is_none());
         let model = profiles
             .model(&provider, "anthropic/claude-fable-5.2")
@@ -4388,7 +4429,7 @@ mod tests {
             (
                 "opencode",
                 "/inference",
-                84,
+                83,
                 "kimi-k2.6",
                 "claude-fable-5-2",
                 "gpt-6.2-sol",
@@ -4396,7 +4437,7 @@ mod tests {
             (
                 "opencode-go",
                 "/inference/go",
-                33,
+                34,
                 "kimi-k3",
                 "claude-haiku-5-5",
                 "gpt-6-luna",
@@ -4488,8 +4529,8 @@ mod tests {
         let profiles = Profiles::parse(&json!({})).unwrap();
         let baseten = profiles.provider("baseten").unwrap();
         let nvidia = profiles.provider("nvidia").unwrap();
-        assert_eq!(profiles.model_ids(&baseten).len(), 15);
-        assert_eq!(profiles.model_ids(&nvidia).len(), 12);
+        assert_eq!(profiles.model_ids(&baseten).len(), 18);
+        assert_eq!(profiles.model_ids(&nvidia).len(), 10);
         assert!(
             !profiles
                 .model_ids(&nvidia)
@@ -4657,7 +4698,7 @@ mod tests {
     fn huggingface_catalog_uses_text_and_vision_metadata_from_the_router() {
         let profiles = Profiles::default();
         let provider = profiles.provider("huggingface").unwrap();
-        assert_eq!(profiles.model_ids(&provider).len(), 87);
+        assert_eq!(profiles.model_ids(&provider).len(), 112);
         let model = profiles
             .model(&provider, "moonshotai/Kimi-K3.1-Pro")
             .unwrap();
@@ -5063,7 +5104,7 @@ mod tests {
         let provider = profiles.provider("mistral").unwrap();
         assert_eq!(provider.adapter(), Adapter::MistralConversations);
         let models = profiles.model_ids(&provider);
-        assert_eq!(models.len(), 34);
+        assert_eq!(models.len(), 35);
         assert_eq!(models[0], "devstral-medium-latest");
         assert_eq!(
             crate::model_selection::default_for_provider(&provider, &models).map(String::as_str),
