@@ -392,6 +392,16 @@ fn finish_terminal(view: &mut View, mode: Option<TuiMode>) -> Result<()> {
     Ok(())
 }
 
+fn poll_theme(watcher: &mut ThemeWatcher, theme: &mut Theme, view: &mut View) -> bool {
+    match watcher.poll(theme) {
+        Ok(changed) => changed,
+        Err(error) => {
+            view.append(&format!("Theme reload: {error}"));
+            true
+        }
+    }
+}
+
 pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         return Err(Error::Config(
@@ -460,7 +470,7 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
             }
             dirty |= view.poll_clipboard();
             if last_theme_check.elapsed() >= Duration::from_millis(500) {
-                dirty |= watcher.poll(&mut theme)?;
+                dirty |= poll_theme(&mut watcher, &mut theme, &mut view);
                 last_theme_check = Instant::now();
             }
             #[cfg(any(unix, windows))]
@@ -729,6 +739,34 @@ mod tests {
             .unwrap();
             assert_eq!(theme.name, "durable-fixture");
         }
+    }
+
+    #[test]
+    fn invalid_theme_reload_keeps_the_draft_and_last_valid_theme() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("theme.json");
+        let mut value: Value =
+            serde_json::from_str(include_str!("../../assets/themes/dark.json")).unwrap();
+        value["name"] = json!("before");
+        std::fs::write(&path, value.to_string()).unwrap();
+        let mut theme = Theme::parse(&value.to_string(), Some(path.clone())).unwrap();
+        let mut watcher = ThemeWatcher::new(&theme);
+        let mut view = View::default();
+        view.editor.text = "unsent draft".into();
+        std::fs::write(&path, "{invalid json").unwrap();
+        assert!(poll_theme(&mut watcher, &mut theme, &mut view));
+        assert_eq!(theme.name, "before");
+        assert_eq!(view.editor.text, "unsent draft");
+        assert!(
+            view.lines.iter().any(
+                |entry| matches!(entry, Entry::Notice(text) if text.contains("Theme reload:"))
+            )
+        );
+        value["name"] = json!("after");
+        std::fs::write(&path, value.to_string()).unwrap();
+        assert!(poll_theme(&mut watcher, &mut theme, &mut view));
+        assert_eq!(theme.name, "after");
+        assert_eq!(view.editor.text, "unsent draft");
     }
 
     #[cfg(any(unix, windows))]
