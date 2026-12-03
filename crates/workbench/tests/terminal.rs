@@ -1096,11 +1096,26 @@ fn dialog_prefill_scrolls_to_unicode_tail_and_keeps_empty_rename_open() {
             &format!("Select model · {}", "界".repeat(11)),
             "16",
         );
+        send(&mut master, "\x1b[F");
+        wait_for_heading(
+            &mut master,
+            &format!("Select model · {}-TAIL", "界".repeat(8)),
+            "37",
+        );
+        resize_widget_terminal(&master, &process, 30, 15);
+        wait_for_heading(&mut master, &format!("{}-TAIL", "界".repeat(4)), "14");
+        resize_widget_terminal(&master, &process, 30, 12);
+        wait_for_heading(&mut master, &format!("{}-TAIL", "界".repeat(3)), "12");
+        send(&mut master, "\x1b[H");
+        wait_for_heading(&mut master, &"界".repeat(6), "1");
+        send(&mut master, "x");
+        wait_for_heading(&mut master, &format!("x{}", "界".repeat(5)), "2");
         send(&mut master, "\x1b");
         wait_for_widget_frame(&mut master, |frame| {
             !frame.contains("Select model") && frame.contains("\x1b[?25h")
         });
 
+        resize_widget_terminal(&master, &process, 30, 38);
         send(&mut master, "/resume\r");
         wait_for_widget_frame(&mut master, |frame| frame.contains("Resume session"));
         send(&mut master, "\x12");
@@ -1110,32 +1125,61 @@ fn dialog_prefill_scrolls_to_unicode_tail_and_keeps_empty_rename_open() {
             "37",
         );
 
+        resize_widget_terminal(&master, &process, 30, 17);
+        wait_for_heading(&mut master, &format!("{}-TAIL", "界".repeat(5)), "16");
+        resize_widget_terminal(&master, &process, 30, 13);
+        wait_for_heading(&mut master, &format!("{}-TAIL", "界".repeat(3)), "12");
+        send(&mut master, "!");
+        wait_for_heading(&mut master, "-TAIL!", "13");
         send(&mut master, "\x1b[45;5u");
-        wait_for_heading(&mut master, "Rename session · ", "18");
+        wait_for_heading(&mut master, "-TAIL", "12");
+        send(&mut master, "\x1b[45;5u");
+        wait_for_heading(&mut master, "Rename sessio", "1");
         send(&mut master, "\r");
-        wait_for_heading(&mut master, "Rename session · ", "18");
+        wait_for_heading(&mut master, "Rename sessio", "1");
         assert_eq!(
             pi_rs::Session::snapshot(&path).unwrap().name(),
             Some(long.as_str())
         );
         send(&mut master, "\x1b");
         wait_for_widget_frame(&mut master, |frame| {
-            frame.contains("Resume session") && !frame.contains("Rename session")
+            frame.contains("Resume sessio") && !frame.contains("Rename sessio")
         });
         send(&mut master, "\x1b");
         wait_for_widget_frame(&mut master, |frame| {
-            !frame.contains("Resume session") && frame.contains("\x1b[?25h")
+            !frame.contains("Resume sessio") && frame.contains("\x1b[?25h")
         });
 
+        resize_widget_terminal(&master, &process, 30, 38);
         send(&mut master, "/tree\r");
         wait_for_widget_frame(&mut master, |frame| frame.contains("Session tree"));
         send(&mut master, "L");
         wait_for_widget_frame(&mut master, |frame| {
             frame.contains("Label record") && frame.contains("existing label")
         });
-        send(&mut master, "\x1b[45;5u\r");
+        send(
+            &mut master,
+            "\x1b[45;5u\x1b[200~ \u{3000}trimmed label\u{00a0} \x1b[201~\r",
+        );
+        wait_for_widget_frame(&mut master, |frame| frame.contains("Session tree"));
+        assert_eq!(
+            pi_rs::Session::snapshot(&path)
+                .unwrap()
+                .labels()
+                .get(&record)
+                .map(String::as_str),
+            Some("trimmed label")
+        );
+        send(&mut master, "L");
         wait_for_widget_frame(&mut master, |frame| {
-            frame.contains("Session tree") && !frame.contains("existing label")
+            frame.contains("Label record") && frame.contains("trimmed label")
+        });
+        send(
+            &mut master,
+            "\x1b[45;5u\x1b[200~ \u{3000}\u{feff}\x1b[201~\r",
+        );
+        wait_for_widget_frame(&mut master, |frame| {
+            frame.contains("Session tree") && !frame.contains("trimmed label")
         });
         assert!(
             !pi_rs::Session::snapshot(&path)

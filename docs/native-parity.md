@@ -8674,7 +8674,9 @@ The native extension input, prefilled model search, scoped-model search
 clear, session rename, and tree label input use the same boundary. Session
 rename and label editing keep their own input, so cancelling preserves the
 picker search. These input fields scroll horizontally in display columns, so
-a long prefill keeps the cursor and its surrounding text visible. An empty or
-whitespace-only session rename keeps the field open. Submitting an empty tree
-label still removes the label. The native login flow routes provider arguments directly
-and creates a fresh input for each credential or authorization prompt.
+a long prefill keeps the cursor and its surrounding text visible. At narrow
+widths the input moves below its heading. An empty or whitespace-only session
+rename keeps the field open. Tree labels are trimmed on submission, and a
+label that becomes empty is removed. The native login flow routes provider
+arguments directly and creates a fresh input for each credential or
+authorization prompt.

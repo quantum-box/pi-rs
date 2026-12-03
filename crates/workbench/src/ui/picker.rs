@@ -177,7 +177,7 @@ pub struct Picker {
     action_input: Editor,
     selected: usize,
     page_size: std::cell::Cell<usize>,
-    mouse_layout: std::cell::Cell<(usize, usize, usize)>,
+    mouse_layout: std::cell::Cell<(usize, usize, usize, usize)>,
     mouse_pressed: Option<usize>,
     completion_limit: Option<usize>,
     extension_completion: bool,
@@ -235,7 +235,7 @@ impl Picker {
             action_input: Editor::default(),
             selected: 0,
             page_size: std::cell::Cell::new(10),
-            mouse_layout: std::cell::Cell::new((0, 0, 0)),
+            mouse_layout: std::cell::Cell::new((0, 0, 0, 0)),
             mouse_pressed: None,
             completion_limit: None,
             extension_completion: false,
@@ -376,7 +376,7 @@ impl Picker {
 
     /// Handle pointer input in the rendered selector body, with row zero at its title.
     pub fn mouse(&mut self, kind: MouseEventKind, row: usize) -> MouseInput {
-        let (start, visible, height) = self.mouse_layout.get();
+        let (start, visible, height, items_row) = self.mouse_layout.get();
         if self.session_action.is_some() || row >= height {
             self.mouse_pressed = None;
             return MouseInput::Ignored;
@@ -393,9 +393,10 @@ impl Picker {
                 MouseInput::Changed
             }
             MouseEventKind::Down(MouseButton::Left)
-                if row > 0 && row <= visible && start + row - 1 < self.matches().len() =>
+                if (items_row..items_row + visible).contains(&row)
+                    && start + row - items_row < self.matches().len() =>
             {
-                self.selected = start + row - 1;
+                self.selected = start + row - items_row;
                 self.mouse_pressed = Some(self.selected);
                 MouseInput::Changed
             }
@@ -420,9 +421,9 @@ impl Picker {
     }
 
     pub fn limit_mouse_height(&self, height: usize) {
-        let (start, visible, rendered_height) = self.mouse_layout.get();
+        let (start, visible, rendered_height, items_row) = self.mouse_layout.get();
         self.mouse_layout
-            .set((start, visible, rendered_height.min(height)));
+            .set((start, visible, rendered_height.min(height), items_row));
     }
 
     pub fn clear_mouse_press(&mut self) {
@@ -939,7 +940,7 @@ impl Picker {
                     let label = std::mem::take(&mut self.action_input).text;
                     self.session_action = None;
                     self.focus_record(id);
-                    return Input::SetTreeLabel(id, label);
+                    return Input::SetTreeLabel(id, trim_input_whitespace(&label).to_owned());
                 }
                 SessionAction::Rename(_) | SessionAction::Label(_) => {
                     edit_input(&mut self.action_input, key, keys);
@@ -1303,19 +1304,35 @@ impl Picker {
         }
     }
 
-    fn field_heading(&self, width: usize) -> Option<String> {
+    fn field_heading(&self, width: usize, height: usize) -> Option<FieldHeading> {
         let (prefix, editor) = self.input_field()?;
-        Some(input_window(&prefix, editor, width).0)
+        if width.saturating_sub(prefix.width()) < 2 {
+            let title =
+                (height > 1).then(|| clip_completion(prefix.trim_end_matches(" · "), width));
+            let (input, cursor) = input_window("", editor, width);
+            Some(FieldHeading {
+                title,
+                input,
+                cursor,
+            })
+        } else {
+            let (input, cursor) = input_window(&prefix, editor, width);
+            Some(FieldHeading {
+                title: None,
+                input,
+                cursor,
+            })
+        }
     }
 
     pub fn input_cursor(&self, width: usize, height: usize) -> Option<(usize, usize)> {
         if width == 0 || height == 0 {
             return None;
         }
-        if let Some((prefix, editor)) = self.input_field() {
-            return input_window(&prefix, editor, width)
-                .1
-                .map(|column| (0, column));
+        if let Some(field) = self.field_heading(width, height) {
+            return field
+                .cursor
+                .map(|column| (usize::from(field.title.is_some()), column));
         }
         let prefix = self.tree_input_prefix()?;
         let column = prefix.width() + super::render::clean(&self.query.text).width();
@@ -1335,48 +1352,56 @@ impl Picker {
         keys: &Keys,
     ) -> Vec<Line> {
         let hint = |action| keys.hint(action);
+        let field = self.field_heading(width, height);
         if let Some(action) = &self.session_action {
             let confirm = hint("tui.select.confirm");
             let cancel = hint("tui.select.cancel");
-            let (title, hint) = match action {
+            let (mut lines, hint) = match action {
                 SessionAction::Rename(_) => (
-                    self.field_heading(width).expect("rename input"),
+                    field.expect("rename input").lines(theme),
                     format!("Type the new name · {confirm} to save · {cancel} to cancel"),
                 ),
                 SessionAction::Label(_) => (
-                    self.field_heading(width).expect("label input"),
+                    field.expect("label input").lines(theme),
                     format!(
                         "Type the label · {confirm} to save · Empty to remove · {cancel} to cancel"
                     ),
                 ),
                 SessionAction::Delete(path) => (
-                    format!(
-                        "Delete {}?",
-                        path.file_name().unwrap_or_default().to_string_lossy()
-                    ),
+                    vec![Line::themed(
+                        &format!(
+                            "Delete {}?",
+                            path.file_name().unwrap_or_default().to_string_lossy()
+                        ),
+                        theme,
+                        "accent",
+                    )],
                     format!("{confirm} to delete · {cancel} to cancel"),
                 ),
             };
-            return vec![
-                Line::themed(&title, theme, "accent"),
-                Line::themed(&hint, theme, "dim"),
-            ];
+            if lines.len() < height {
+                lines.push(Line::themed(&hint, theme, "dim"));
+            }
+            return lines;
         }
         let settings = self.title == "Settings" || self.is_toggle_settings_submenu();
-        let prefix = self
-            .tree_input_prefix()
-            .unwrap_or_else(|| format!("{} · ", self.title));
-        let mut lines = vec![match self.title.as_str() {
-            "Settings" => self.settings_heading(&prefix, theme, width),
-            "Warnings" | "Notices" => Line::themed(&self.title, theme, "accent"),
-            _ => Line::themed(
-                &self
-                    .field_heading(width)
-                    .unwrap_or_else(|| format!("{prefix}{}", self.query.text)),
-                theme,
-                "accent",
-            ),
-        }];
+        let mut lines = if let Some(field) = field {
+            field.lines(theme)
+        } else {
+            let prefix = self
+                .tree_input_prefix()
+                .unwrap_or_else(|| format!("{} · ", self.title));
+            vec![match self.title.as_str() {
+                "Settings" => self.settings_heading(&prefix, theme, width),
+                "Warnings" | "Notices" => Line::themed(&self.title, theme, "accent"),
+                _ => Line::themed(&format!("{prefix}{}", self.query.text), theme, "accent"),
+            }]
+        };
+        let items_row = lines.len();
+        if self.input_search && height <= items_row {
+            self.mouse_layout.set((0, 0, height, items_row));
+            return lines;
+        }
         let items = self.matches();
         let description = if settings {
             items
@@ -1432,7 +1457,8 @@ impl Picker {
         }
         let mut available = height
             .saturating_sub(
-                3 + usize::from(self.feedback.is_some())
+                2 + items_row
+                    + usize::from(self.feedback.is_some())
                     + usize::from(self.active_session.is_some())
                     + description_lines.len(),
             )
@@ -1464,6 +1490,7 @@ impl Picker {
             start,
             items.len().saturating_sub(start).min(available),
             height,
+            items_row,
         ));
         let tree_scroll = if let (Some(tree), Some(layout)) = (&self.tree, &tree_layout) {
             let viewport = width.saturating_sub(2);
@@ -1890,6 +1917,22 @@ fn setting_description(selection: &Selection) -> Option<&'static str> {
         "treeFilterMode" => "Choose the default filter when opening /tree.",
         _ => return None,
     })
+}
+
+struct FieldHeading {
+    title: Option<String>,
+    input: String,
+    cursor: Option<usize>,
+}
+
+impl FieldHeading {
+    fn lines(self, theme: &Theme) -> Vec<Line> {
+        self.title
+            .into_iter()
+            .chain([self.input])
+            .map(|text| Line::themed(&text, theme, "accent"))
+            .collect()
+    }
 }
 
 fn input_window(prefix: &str, editor: &Editor, width: usize) -> (String, Option<usize>) {
@@ -2404,9 +2447,11 @@ fn normalize_completion_description(text: &str) -> String {
             in_newline = false;
         }
     }
-    result
-        .trim_matches(|ch: char| (ch.is_whitespace() && ch != '\u{0085}') || ch == '\u{feff}')
-        .to_owned()
+    trim_input_whitespace(&result).to_owned()
+}
+
+fn trim_input_whitespace(text: &str) -> &str {
+    text.trim_matches(|ch: char| (ch.is_whitespace() && ch != '\u{0085}') || ch == '\u{feff}')
 }
 
 fn clip_completion(text: &str, width: usize) -> String {
@@ -2940,7 +2985,7 @@ mod tests {
             picker.selected = selected;
             let lines = picker.render(&theme, 80, 32, &keys);
             assert!(contains(&lines, format!("({}/19)", selected + 1).as_str()));
-            assert_eq!(picker.mouse_layout.get(), (first, 10, 32));
+            assert_eq!(picker.mouse_layout.get(), (first, 10, 32, 1));
             for index in 0..19 {
                 assert_eq!(
                     contains(&lines, format!("Setting {index:02}").as_str()),
@@ -3202,7 +3247,7 @@ mod tests {
                 picker.input(KeyEvent::new(key, KeyModifiers::NONE), &keys);
             }
             let rows = picker.render_in_terminal(&theme, 80, 22, 28, &keys);
-            assert_eq!(picker.mouse_layout.get(), (first - 1, 14, 22));
+            assert_eq!(picker.mouse_layout.get(), (first - 1, 14, 22, 1));
             assert_eq!(picker.selected + 1, expected);
             assert_eq!(rows[15].spans[0].text, format!("  ({expected}/40)"));
             let selected = rows

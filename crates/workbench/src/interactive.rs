@@ -5061,7 +5061,8 @@ render_call_id: None,
         } else {
             self.picker
                 .as_ref()
-                .and_then(|picker| picker.input_cursor(width, body_height))
+                .and_then(|picker| picker.input_cursor(width, available))
+                .filter(|(row, _)| *row < body_height)
         };
         if !hardware_cursor
             && let Some((row, column)) = modal_cursor
@@ -5622,8 +5623,9 @@ render_call_id: None,
             active.extend(widgets);
             self.picker
                 .as_ref()
-                .and_then(|picker| picker.input_cursor(width, keep))
+                .and_then(|picker| picker.input_cursor(width, dialog_height))
                 .and_then(|(row, column)| row.checked_sub(hidden).map(|row| (row, column)))
+                .filter(|(row, _)| *row < keep)
         };
         if !hardware_cursor
             && let Some((row, column)) = modal_cursor
