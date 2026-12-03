@@ -602,8 +602,8 @@ stay bound to it. The environment key applies to the official endpoint.
 The bundled metadata follows [Pi commit `f6b8d974f`](https://github.com/earendil-works/pi/commit/f6b8d974f)
 and its [models.dev v2 catalog source](https://models.dev/experimental/v2.0/api.json).
 
-OpenCode Zen and Go expose the 84 and 33 chat models from Pi AI v1.6.0,
-respectively, using `OPENCODE_API_KEY`. The model selects the Messages, Gemini, Chat
+OpenCode Zen and Go expose 83 and 34 bundled chat models, respectively,
+using `OPENCODE_API_KEY`. The model selects the Messages, Gemini, Chat
 Completions or Responses route. Session requests include `x-opencode-session`
 unless configuration supplies the header explicitly. Endpointless saved keys
 apply to the official routes for the corresponding provider. Gemini prepared
@@ -618,18 +618,18 @@ account has not been verified.
 
 ### Vercel AI Gateway checkpoint
 
-Vercel AI Gateway exposes the 305 chat models from Pi 1.6.0 using
+Vercel AI Gateway exposes 309 bundled chat models using
 `AI_GATEWAY_API_KEY`, including the Claude Fable 5.2 variants and updated
 model prices and limits. Model-specific reasoning and empty-signature rules
 apply on the Messages route. Messages accepts configured per-model
 temperature when the model supports it, thinking is disabled or absent, and
-the route does not manage effort through the transcript. The 14 existing
-System One classifier entries use endpoint-scoped credentials and remain
+the route does not manage effort through the transcript. Its 28 bundled
+System One classifier entries use endpoint-scoped credentials and are
 available to Codemode. Live Vercel authentication and inference were unverified.
 
 ### Mistral checkpoint
 
-Mistral exposes the 34 Pi 1.6.0 chat models using `MISTRAL_API_KEY` and the
+Mistral exposes 35 bundled chat models using `MISTRAL_API_KEY` and the
 `mistral-conversations` transport. The bundled default is
 `mistral-medium-latest`, matching the pinned Pi startup preference. An
 explicit or saved model still takes precedence. DeepSeek V4.1 Flash 1017 supports images
@@ -6757,7 +6757,7 @@ emitted no image, Codemode tells the model to pass each generated block to
 The note follows the script's output budget, as in Pi. When the budget is
 zero, it appears in the saved full output.
 Usage estimates identify their total as locally calculated.
-The published OpenRouter catalog marks 56 of the 74 pinned image models as
+The published OpenRouter catalog marks 56 of the 73 bundled image models as
 `/images`-only. Native sends these to `POST /images` with the prompt, optional
 references, aspect ratio and resolution. It accepts inline base64 images with
 an explicit media type and publishes the images only after all inline blocks
@@ -6868,15 +6868,40 @@ output, image and thinking capabilities from the pinned Pi AI release.
 User models and overrides take precedence. The CLI lists available providers
 together, and `--provider` can restrict the list to one. Built-in environment
 keys and endpoint-bound saved credentials stay off user-configured relays.
-Baseten and NVIDIA's pinned chat-completions catalogs include model-specific
-compatibility, NVIDIA polling headers and Baseten's thinking template. Pi
-1.6.0 supplies 15 Baseten, 12 NVIDIA NIM and 87 Hugging Face Router entries.
+Baseten and NVIDIA's bundled chat-completions catalogs include model-specific
+compatibility, NVIDIA polling headers and Baseten's thinking template. The
+native catalog includes 18 Baseten, 10 NVIDIA NIM and 112 Hugging Face Router
+entries.
 Together has a separate, newer catalog snapshot. Baseten and Together expose
 Kimi K3.1 Pro with image input. Baseten lists a 262,144-token output maximum,
 and Together lists 1,048,576 for both Kimi K3 and K3.1 Pro. Hugging Face uses the system instruction role.
 Users can configure additional NVIDIA deployments by ID. Catalog entries that
 use other upstream APIs still need their own adapters. Live inference on the
 updated catalogs was unverified.
+
+### Nix model catalog revision b7931392
+
+The native offline catalog applies the model identities and supported metadata
+changed between Pi's Nix revisions `16e033d6` and `b7931392`. Chat changes
+include new models and aliases, price and token-limit updates, DeepSeek
+system-message support, and Groq strict-tool compatibility. Existing native
+model entries and metadata outside that delta retain their separate sources,
+including Together's catalog and the Bedrock Nova cache-write estimate.
+Radius applies this delta to its offline fallback. The authenticated Radius
+catalog controls account-specific model availability and upstream routing.
+
+OpenRouter lists the two Perplexity Decider free aliases as System One
+classifiers with images in state URLs. Vercel lists Liquid d1.3 Ultra,
+SubQ Snap 1.2 and Drex Max v1.2. The upstream removals apply to bundled
+entries, including OpenRouter's legacy `openai/gpt-image-1` image model.
+Explicit user models can still supply those IDs. Baseten decision models,
+the OpenCode Zen and Go classifier additions, and the Zen JEV image
+metadata were already present. The Rust SDK's classifier backend and
+Codemode resolve the same native operation catalog. The CLI's
+`--list-models` lists chat models.
+
+[Pi Nix catalog revision](https://github.com/earendil-works/pi/blob/b31a891949ca4a3dbac8cf6bf39c8cc647d64800/nix/model-catalog.json)
+· [Pi System One transport](https://github.com/earendil-works/pi/blob/b31a891949ca4a3dbac8cf6bf39c8cc647d64800/packages/ai/src/api/typesafe-system-one.ts)
 
 ### Together catalog
 
@@ -8055,7 +8080,7 @@ credentials, and credential refresh. It also accepts `AWS_BEARER_TOKEN_BEDROCK`
 or a configured API key as a Bedrock bearer token. The optional library feature
 is `bedrock`.
 
-The bundled Pi 1.6 catalog provides offline selection and metadata for 208
+The bundled catalog provides offline selection and metadata for 210
 chat models, including long-context pricing tiers where published. The runtime
 uses the configured AWS region, and the account determines which models can be
 invoked. Live access to the newly listed models was unverified.
