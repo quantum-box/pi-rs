@@ -4160,7 +4160,7 @@ impl Agent<'_> {
                 }
                 if let Some(index) = event.assistant_content_start_index() {
                     if retain_reply {
-                        content_order.observe_legacy_start(index)?;
+                        content_order.observe_legacy_start(index);
                     }
                     continue;
                 }
@@ -4176,7 +4176,7 @@ impl Agent<'_> {
                 let redacted_start = event.is_redacted_start();
                 let content_index_hint = event.assistant_content_index();
                 if retain_reply {
-                    content_order.observe(&event.event, content_index_hint)?;
+                    content_order.observe(&event.event, content_index_hint);
                 }
                 display_candidate.observe(&event.event);
                 match event.event {

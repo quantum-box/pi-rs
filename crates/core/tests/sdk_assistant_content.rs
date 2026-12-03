@@ -929,25 +929,24 @@ async fn mixed_legacy_text_hints_do_not_shift_the_tool_content_position() {
 }
 
 #[tokio::test]
-async fn empty_legacy_fragments_respect_the_indexed_item_limit() {
-    for count in [256, 257] {
-        let mut events: Vec<_> = (0..count)
-            .map(|hint| {
-                Ok(DetailedModelEvent::from(ModelEvent::Text(String::new()))
-                    .with_assistant_content_index(hint))
-            })
-            .collect();
-        events.extend([delta(500, "done"), complete()]);
-        let mut session =
-            SessionBuilder::new(Arc::new(ScriptedModel::new(vec![events])), "fixture")
-                .in_memory()
-                .unwrap();
-        let result = session.prompt("emit sparse content").await;
-        if count == 256 {
-            assert_eq!(result.unwrap(), "done");
-        } else {
-            assert!(
-                matches!(result, Err(Error::Model(message)) if message.contains("too many hinted assistant content blocks"))
+async fn empty_legacy_fragments_complete_across_the_position_tracking_limit() {
+    for count in [255, 256, 257, 1024] {
+        for subscribe in [false, true] {
+            let mut events: Vec<_> = (0..count)
+                .map(|hint| {
+                    Ok(DetailedModelEvent::from(ModelEvent::Text(String::new()))
+                        .with_assistant_content_index(hint))
+                })
+                .collect();
+            events.extend([delta(500, "done"), complete()]);
+            let mut session =
+                SessionBuilder::new(Arc::new(ScriptedModel::new(vec![events])), "fixture")
+                    .in_memory()
+                    .unwrap();
+            let _receiver = subscribe.then(|| session.subscribe_model_tool_calls());
+            assert_eq!(
+                session.prompt("emit many content fragments").await.unwrap(),
+                "done"
             );
         }
     }

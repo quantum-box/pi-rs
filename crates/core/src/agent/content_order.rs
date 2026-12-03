@@ -1,4 +1,4 @@
-use crate::{EnrichedModelEvent, Error, ModelEvent, Result};
+use crate::{EnrichedModelEvent, ModelEvent};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(super) const MAX_INDEXED_ITEMS: usize = 256;
@@ -14,6 +14,7 @@ pub(super) struct ContentOrder {
     reasoning: HashSet<u64>,
     tools: HashMap<u64, u64>,
     legacy_hints: HashMap<u64, LegacyHint>,
+    recent_legacy_hint: Option<(u64, LegacyHint)>,
     hinted_blocks: usize,
     occupied: BTreeMap<u64, u64>,
 }
@@ -38,7 +39,7 @@ struct LegacyHint {
 }
 
 impl ContentOrder {
-    pub(super) fn observe(&mut self, event: &EnrichedModelEvent, hint: Option<u64>) -> Result<()> {
+    pub(super) fn observe(&mut self, event: &EnrichedModelEvent, hint: Option<u64>) {
         use EnrichedModelEvent::*;
         match event {
             TextStart { index } | TextDelta { index, .. } | TextEnd { index, .. } => {
@@ -54,14 +55,13 @@ impl ContentOrder {
                 }
             }
             Legacy(ModelEvent::Text(text)) if hint.is_some() || !text.is_empty() => {
-                self.observe_legacy(LegacyBlock::Text, hint)?;
+                self.observe_legacy(LegacyBlock::Text, hint);
             }
             Legacy(ModelEvent::Reasoning(text)) if hint.is_some() || !text.is_empty() => {
-                self.observe_legacy(LegacyBlock::Reasoning, hint)?;
+                self.observe_legacy(LegacyBlock::Reasoning, hint);
             }
             _ => {}
         }
-        Ok(())
     }
 
     pub(super) fn tool(&mut self, provider_index: u64, hint: Option<u64>) -> u64 {
@@ -73,18 +73,17 @@ impl ContentOrder {
         index
     }
 
-    pub(super) fn observe_legacy_start(&mut self, hint: u64) -> Result<()> {
-        self.legacy_hint(hint)?.reserved_by_start = true;
-        self.allocate_hinted(hint)?;
+    pub(super) fn observe_legacy_start(&mut self, hint: u64) {
+        self.legacy_hint(hint).reserved_by_start = true;
+        self.allocate_hinted(hint);
         self.pending_start = Some(hint);
-        Ok(())
     }
 
-    fn observe_legacy(&mut self, kind: LegacyBlock, hint: Option<u64>) -> Result<()> {
+    fn observe_legacy(&mut self, kind: LegacyBlock, hint: Option<u64>) {
         let pending = self.pending_start.take();
         let adjacent = self.legacy.filter(|run| run.kind == kind);
         if let Some(hint) = hint.or(pending) {
-            let previous = self.legacy_hint(hint)?;
+            let previous = self.legacy_hint(hint);
             let reserved = std::mem::take(&mut previous.reserved_by_start);
             let seen_kind = match kind {
                 LegacyBlock::Text => &mut previous.text,
@@ -94,7 +93,7 @@ impl ContentOrder {
             // A late hint identifies the open run rather than opening another
             // block. A different explicit hint still splits adjacent runs.
             if !seen && !reserved && adjacent.is_none_or(|run| run.hinted) {
-                self.allocate_hinted(hint)?;
+                self.allocate_hinted(hint);
             }
             self.legacy = Some(LegacyRun { kind, hinted: true });
         } else if adjacent.is_none() {
@@ -104,27 +103,31 @@ impl ContentOrder {
                 hinted: false,
             });
         }
-        Ok(())
     }
 
-    fn legacy_hint(&mut self, hint: u64) -> Result<&mut LegacyHint> {
-        if self.legacy_hints.len() >= MAX_INDEXED_ITEMS && !self.legacy_hints.contains_key(&hint) {
-            return Err(Error::Model(
-                "too many hinted assistant content blocks".into(),
-            ));
+    fn legacy_hint(&mut self, hint: u64) -> &mut LegacyHint {
+        if self.legacy_hints.len() < MAX_INDEXED_ITEMS || self.legacy_hints.contains_key(&hint) {
+            return self.legacy_hints.entry(hint).or_default();
         }
-        Ok(self.legacy_hints.entry(hint).or_default())
+        // Retain the current overflow block so its start and fragments still
+        // coalesce. Revisiting an older overflow hint can open a new block.
+        let recent = self
+            .recent_legacy_hint
+            .get_or_insert_with(|| (hint, LegacyHint::default()));
+        if recent.0 != hint {
+            *recent = (hint, LegacyHint::default());
+        }
+        &mut recent.1
     }
 
-    fn allocate_hinted(&mut self, hint: u64) -> Result<()> {
-        if self.hinted_blocks >= MAX_INDEXED_ITEMS {
-            return Err(Error::Model(
-                "too many hinted assistant content blocks".into(),
-            ));
-        }
-        self.hinted_blocks += 1;
-        self.allocate(Some(hint));
-        Ok(())
+    fn allocate_hinted(&mut self, hint: u64) {
+        // After the tracking budget, sequential allocation keeps normal
+        // provider positions exact and does not create more sparse ranges.
+        let hint = (self.hinted_blocks < MAX_INDEXED_ITEMS).then(|| {
+            self.hinted_blocks += 1;
+            hint
+        });
+        self.allocate(hint);
     }
 
     fn allocate(&mut self, hint: Option<u64>) -> u64 {
@@ -169,12 +172,8 @@ mod tests {
     #[test]
     fn tools_cannot_reuse_text_or_reasoning_positions() {
         let mut order = ContentOrder::default();
-        order
-            .observe(&EnrichedModelEvent::TextStart { index: 20 }, None)
-            .unwrap();
-        order
-            .observe(&EnrichedModelEvent::ReasoningStart { index: 7 }, None)
-            .unwrap();
+        order.observe(&EnrichedModelEvent::TextStart { index: 20 }, None);
+        order.observe(&EnrichedModelEvent::ReasoningStart { index: 7 }, None);
         assert_eq!(order.tool(42, Some(1)), 2);
         assert_eq!(order.tool(42, Some(2)), 2);
         assert_eq!(order.tool(3, Some(0)), 3);
@@ -184,28 +183,20 @@ mod tests {
     #[test]
     fn adjacent_indexed_blocks_reserve_positions_without_recounting_deltas() {
         let mut order = ContentOrder::default();
-        order
-            .observe(&EnrichedModelEvent::TextStart { index: 5 }, Some(0))
-            .unwrap();
-        order
-            .observe(&EnrichedModelEvent::TextStart { index: 6 }, None)
-            .unwrap();
-        order.observe_legacy_start(2).unwrap();
-        order
-            .observe(
-                &EnrichedModelEvent::Legacy(ModelEvent::Reasoning("thought".into())),
-                Some(2),
-            )
-            .unwrap();
-        order
-            .observe(
-                &EnrichedModelEvent::TextDelta {
-                    index: 5,
-                    delta: "late".into(),
-                },
-                Some(3),
-            )
-            .unwrap();
+        order.observe(&EnrichedModelEvent::TextStart { index: 5 }, Some(0));
+        order.observe(&EnrichedModelEvent::TextStart { index: 6 }, None);
+        order.observe_legacy_start(2);
+        order.observe(
+            &EnrichedModelEvent::Legacy(ModelEvent::Reasoning("thought".into())),
+            Some(2),
+        );
+        order.observe(
+            &EnrichedModelEvent::TextDelta {
+                index: 5,
+                delta: "late".into(),
+            },
+            Some(3),
+        );
 
         assert_eq!(order.tool(7, Some(1)), 3);
         assert_eq!(order.tool(42, Some(2)), 4);
@@ -216,24 +207,18 @@ mod tests {
     #[test]
     fn distinct_legacy_kinds_with_the_same_hint_reserve_distinct_positions() {
         let mut order = ContentOrder::default();
-        order
-            .observe(
-                &EnrichedModelEvent::Legacy(ModelEvent::Text("first".into())),
-                Some(0),
-            )
-            .unwrap();
-        order
-            .observe(
-                &EnrichedModelEvent::Legacy(ModelEvent::Reasoning("thought".into())),
-                Some(0),
-            )
-            .unwrap();
-        order
-            .observe(
-                &EnrichedModelEvent::Legacy(ModelEvent::Text("more".into())),
-                Some(0),
-            )
-            .unwrap();
+        order.observe(
+            &EnrichedModelEvent::Legacy(ModelEvent::Text("first".into())),
+            Some(0),
+        );
+        order.observe(
+            &EnrichedModelEvent::Legacy(ModelEvent::Reasoning("thought".into())),
+            Some(0),
+        );
+        order.observe(
+            &EnrichedModelEvent::Legacy(ModelEvent::Text("more".into())),
+            Some(0),
+        );
         assert_eq!(order.tool(7, Some(1)), 2);
     }
 
@@ -242,44 +227,46 @@ mod tests {
         for hints in [[None, Some(0)], [Some(0), None]] {
             let mut order = ContentOrder::default();
             for (text, hint) in ["first", "second"].into_iter().zip(hints) {
-                order
-                    .observe(
-                        &EnrichedModelEvent::Legacy(ModelEvent::Text(text.into())),
-                        hint,
-                    )
-                    .unwrap();
+                order.observe(
+                    &EnrichedModelEvent::Legacy(ModelEvent::Text(text.into())),
+                    hint,
+                );
             }
             assert_eq!(order.tool(7, None), 1);
         }
     }
 
     #[test]
-    fn empty_hinted_text_cannot_grow_tracking_past_the_indexed_limit() {
+    fn overflow_legacy_hints_keep_sequential_positions_and_bounded_state() {
         let mut order = ContentOrder::default();
-        let event = EnrichedModelEvent::Legacy(ModelEvent::Text(String::new()));
-        for hint in 0..MAX_INDEXED_ITEMS as u64 {
-            order.observe(&event, Some(hint)).unwrap();
+        let text = EnrichedModelEvent::Legacy(ModelEvent::Text(String::new()));
+        let limit = MAX_INDEXED_ITEMS as u64;
+        for hint in 0..limit {
+            order.observe(&text, Some(hint));
         }
-        assert!(matches!(
-            order.observe(&event, Some(MAX_INDEXED_ITEMS as u64)),
-            Err(Error::Model(_))
-        ));
+        assert_eq!(order.tool(7, Some(limit)), limit);
+
+        for hint in limit + 1..limit + 1025 {
+            order.observe_legacy_start(hint);
+            order.observe(&text, Some(hint));
+            order.observe(&text, Some(hint));
+        }
+        assert_eq!(order.tool(9, None), limit + 1025);
+        assert_eq!(order.tool(7, None), limit);
         assert_eq!(order.legacy_hints.len(), MAX_INDEXED_ITEMS);
-        order.observe(&event, Some(0)).unwrap();
+        assert_eq!(order.occupied.len(), 1);
     }
 
     #[test]
-    fn repeated_start_markers_are_also_bounded() {
+    fn overflow_sparse_hints_and_repeated_start_markers_cannot_grow_ranges() {
         let mut order = ContentOrder::default();
-        for _ in 0..MAX_INDEXED_ITEMS {
-            order.observe_legacy_start(0).unwrap();
+        for index in 0..1024 {
+            order.observe_legacy_start(index * 10);
+            order.observe_legacy_start(index * 10);
         }
-        assert!(matches!(
-            order.observe_legacy_start(0),
-            Err(Error::Model(_))
-        ));
-        assert_eq!(order.legacy_hints.len(), 1);
-        assert_eq!(order.occupied.len(), 1);
+        assert_eq!(order.hinted_blocks, MAX_INDEXED_ITEMS);
+        assert_eq!(order.legacy_hints.len(), MAX_INDEXED_ITEMS);
+        assert!(order.occupied.len() <= MAX_INDEXED_ITEMS + 1);
     }
 
     #[test]
@@ -287,11 +274,11 @@ mod tests {
         let mut order = ContentOrder::default();
         let text = EnrichedModelEvent::Legacy(ModelEvent::Text("text".into()));
         let reasoning = EnrichedModelEvent::Legacy(ModelEvent::Reasoning("thought".into()));
-        order.observe(&text, None).unwrap();
+        order.observe(&text, None);
         assert_eq!(order.tool(7, Some(1_000_000)), 1_000_000);
         for _ in 0..1024 {
-            order.observe(&text, None).unwrap();
-            order.observe(&reasoning, None).unwrap();
+            order.observe(&text, None);
+            order.observe(&reasoning, None);
         }
         assert_eq!(order.occupied.len(), 2);
         assert_eq!(order.tool(9, None), 1_002_049);
