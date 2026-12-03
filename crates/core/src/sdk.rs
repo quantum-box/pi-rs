@@ -1,6 +1,7 @@
 //! Owned session API for embedding the agent in long-lived native applications.
 use crate::journal::CycledModelSelection;
 use crate::runtime::time as platform_time;
+use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -100,14 +101,246 @@ pub enum AssistantContentUpdate {
     ReasoningEnd { content: String },
 }
 
+/// Transient progress of a native SDK compaction.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum CompactionEvent {
+    Started {
+        reason: crate::CompactionTrigger,
+    },
+    Ended {
+        reason: crate::CompactionTrigger,
+        result: Option<Box<SdkCompactionResult>>,
+        aborted: bool,
+        will_retry: bool,
+        error_message: Option<String>,
+    },
+    RetryScheduled {
+        reason: crate::CompactionTrigger,
+        attempt: u32,
+        max_attempts: u32,
+        delay_ms: u64,
+        error_message: String,
+    },
+    RetryAttemptStarted {
+        reason: crate::CompactionTrigger,
+    },
+    RetryFinished {
+        reason: crate::CompactionTrigger,
+    },
+}
+
+/// A committed summary and its resulting context size. The record contains
+/// the summary, retention boundary, pre-compaction tokens and optional usage.
+#[derive(Clone, Debug)]
+pub struct SdkCompactionResult {
+    pub entry: Record,
+    pub estimated_tokens_after: u64,
+    pub details: Option<serde_json::Value>,
+}
+
+tokio::task_local! {
+    static COMPACTION_EVENTS: RefCell<CompactionPublication>;
+}
+
+// One scope covers one SDK operation. Its drop also runs when the operation
+// is abandoned during a provider call, a retry wait, or an extension hook.
+struct CompactionPublication {
+    sender: broadcast::WeakSender<Arc<CompactionEvent>>,
+    active: Option<crate::CompactionTrigger>,
+    committed: Option<Box<SdkCompactionResult>>,
+    retrying: bool,
+}
+
+impl CompactionPublication {
+    fn publish(&mut self, event: impl FnOnce() -> CompactionEvent) {
+        let Some(sender) = self.sender.upgrade() else {
+            return;
+        };
+        if self.active.is_none() && sender.receiver_count() == 0 {
+            return;
+        }
+        let mut event = event();
+        match &mut event {
+            CompactionEvent::Started { reason } => self.active = Some(*reason),
+            CompactionEvent::RetryScheduled { reason, .. } => {
+                self.active.get_or_insert(*reason);
+                self.retrying = true;
+            }
+            CompactionEvent::RetryFinished { .. } => self.retrying = false,
+            CompactionEvent::Ended {
+                result,
+                aborted,
+                error_message,
+                ..
+            } => {
+                if let Some(committed) = self.committed.take() {
+                    *result = Some(committed);
+                    *aborted = false;
+                    *error_message = None;
+                }
+                self.active = None;
+                self.retrying = false;
+            }
+            CompactionEvent::RetryAttemptStarted { .. } => {}
+        }
+        let _ = sender.send(Arc::new(event));
+    }
+}
+
+impl Drop for CompactionPublication {
+    fn drop(&mut self) {
+        let Some(reason) = self.active else {
+            return;
+        };
+        if self.retrying {
+            self.publish(|| CompactionEvent::RetryFinished { reason });
+        }
+        self.publish(|| CompactionEvent::Ended {
+            reason,
+            result: None,
+            aborted: true,
+            will_retry: false,
+            error_message: None,
+        });
+    }
+}
+
+pub(crate) fn publish_compaction_event(event: impl FnOnce() -> CompactionEvent) {
+    let _ = COMPACTION_EVENTS.try_with(|state| state.borrow_mut().publish(event));
+}
+
+// Keep the committed result across the asynchronous SessionCompact callbacks.
+pub(crate) fn capture_committed_compaction(session: &Session, entry: &Record) {
+    let _ = COMPACTION_EVENTS.try_with(|state| {
+        let mut state = state.borrow_mut();
+        if state.active.is_some() {
+            state.committed = Some(Box::new(SdkCompactionResult {
+                entry: entry.clone(),
+                details: session
+                    .record_metadata(entry.id)
+                    .and_then(|metadata| metadata.get("details"))
+                    .cloned(),
+                estimated_tokens_after: session.estimated_context_tokens(),
+            }));
+        }
+    });
+}
+
+pub(crate) fn publish_compaction_update(
+    reason: crate::CompactionTrigger,
+    update: &crate::AutoCompactionUpdate,
+) {
+    publish_compaction_event(|| match update {
+        crate::AutoCompactionUpdate::Started => CompactionEvent::Started { reason },
+        crate::AutoCompactionUpdate::Completed {
+            compaction_entry,
+            details,
+            estimated_tokens_after,
+            will_retry,
+        } => CompactionEvent::Ended {
+            reason,
+            result: Some(Box::new(SdkCompactionResult {
+                entry: (**compaction_entry).clone(),
+                details: details.clone(),
+                estimated_tokens_after: *estimated_tokens_after,
+            })),
+            aborted: false,
+            will_retry: *will_retry,
+            error_message: None,
+        },
+        crate::AutoCompactionUpdate::Failed {
+            aborted,
+            error_message,
+        } => CompactionEvent::Ended {
+            reason,
+            result: None,
+            aborted: *aborted,
+            will_retry: false,
+            error_message: error_message.clone(),
+        },
+    });
+}
+
+struct ManualCompaction;
+
+impl ManualCompaction {
+    fn start() -> Self {
+        publish_compaction_update(
+            crate::CompactionTrigger::Manual,
+            &crate::AutoCompactionUpdate::Started,
+        );
+        Self
+    }
+
+    fn finish(
+        self,
+        journal: &Session,
+        first_record: usize,
+        cancel: &CancellationToken,
+        result: &Result<()>,
+    ) {
+        let reason = crate::CompactionTrigger::Manual;
+        match result {
+            Ok(()) => {
+                if let Some(entry) = journal.records()[first_record..]
+                    .iter()
+                    .rev()
+                    .find(|record| matches!(record.event, crate::Event::Compacted { .. }))
+                {
+                    publish_compaction_event(|| CompactionEvent::Ended {
+                        reason,
+                        result: Some(Box::new(SdkCompactionResult {
+                            entry: entry.clone(),
+                            estimated_tokens_after: journal.estimated_context_tokens(),
+                            details: journal
+                                .record_metadata(entry.id)
+                                .and_then(|metadata| metadata.get("details"))
+                                .cloned(),
+                        })),
+                        aborted: false,
+                        will_retry: false,
+                        error_message: None,
+                    });
+                }
+            }
+            Err(error) => {
+                let aborted = cancel.is_cancelled() || matches!(error, Error::Cancelled);
+                publish_compaction_event(|| CompactionEvent::Ended {
+                    reason,
+                    result: None,
+                    aborted,
+                    will_retry: false,
+                    error_message: (!aborted).then(|| format!("Compaction failed: {error}")),
+                });
+            }
+        }
+    }
+}
+
 struct SessionEvents {
     regular: broadcast::Sender<SessionEvent>,
+    compaction: broadcast::WeakSender<Arc<CompactionEvent>>,
     // In-flight observers can outlive close. Only the session owns these senders.
     tool_progress: broadcast::WeakSender<Arc<ToolProgressUpdate>>,
     assistant_content: broadcast::WeakSender<Arc<AssistantContentEvent>>,
 }
 
 impl SessionEvents {
+    async fn with_compaction_events<T>(&self, future: impl Future<Output = T>) -> T {
+        COMPACTION_EVENTS
+            .scope(
+                RefCell::new(CompactionPublication {
+                    sender: self.compaction.clone(),
+                    active: None,
+                    committed: None,
+                    retrying: false,
+                }),
+                future,
+            )
+            .await
+    }
+
     fn assistant_content_target(
         &self,
     ) -> Option<(broadcast::Sender<Arc<AssistantContentEvent>>, Uuid)> {
@@ -1479,15 +1712,15 @@ impl SessionControl {
                 system_prompt: &config.system_prompt,
                 limits: config.limits,
             };
-            let result = agent
-                .run_correlated_with_events(
+            let result = events
+                .with_compaction_events(agent.run_correlated_with_events(
                     &mut journal,
                     trigger_id,
                     None,
                     &mut inputs,
                     &active.token,
                     &mut |event| emit_run_event(&events, self, &event),
-                )
+                ))
                 .await;
             let final_inputs = active.finish_inputs(&mut journal, &mut inputs, &mut observe);
             result?;
@@ -2191,7 +2424,9 @@ impl SessionBuilder {
         let (sender, input) = mpsc::channel(32);
         let (tool_progress, _) = broadcast::channel(32);
         let (assistant_content, _) = broadcast::channel(64);
+        let (compaction_events, _) = broadcast::channel(32);
         let events = Arc::new(SessionEvents {
+            compaction: compaction_events.downgrade(),
             regular: broadcast::channel(64).0,
             tool_progress: tool_progress.downgrade(),
             assistant_content: assistant_content.downgrade(),
@@ -2241,6 +2476,7 @@ impl SessionBuilder {
             events: Some(events),
             tool_progress: Some(tool_progress),
             assistant_content: Some(assistant_content),
+            compaction_events: Some(compaction_events),
             control: SessionControl {
                 scope: None,
                 owner,
@@ -2294,6 +2530,7 @@ pub struct AgentSession {
     events: Option<Arc<SessionEvents>>,
     tool_progress: Option<broadcast::Sender<Arc<ToolProgressUpdate>>>,
     assistant_content: Option<broadcast::Sender<Arc<AssistantContentEvent>>>,
+    compaction_events: Option<broadcast::Sender<Arc<CompactionEvent>>>,
     closed: bool,
     close_shutdown: Option<tokio::sync::oneshot::Receiver<Result<()>>>,
     reload_shutdown: Option<tokio::sync::oneshot::Receiver<ReloadShutdown>>,
@@ -2560,6 +2797,15 @@ impl AgentSession {
     pub fn subscribe_assistant_content(&self) -> broadcast::Receiver<Arc<AssistantContentEvent>> {
         match &self.assistant_content {
             Some(content) => content.subscribe(),
+            None => broadcast::channel(1).1,
+        }
+    }
+
+    /// Subscribe before starting manual compaction or a run that can compact.
+    /// The stream retains up to 32 events and closes with this session.
+    pub fn subscribe_compaction(&self) -> broadcast::Receiver<Arc<CompactionEvent>> {
+        match &self.compaction_events {
+            Some(events) => events.subscribe(),
             None => broadcast::channel(1).1,
         }
     }
@@ -4393,15 +4639,15 @@ impl AgentSession {
             system_prompt: &self.system_prompt,
             limits: self.limits.clone(),
         };
-        let result = agent
-            .run_correlated_with_events(
+        let result = events
+            .with_compaction_events(agent.run_correlated_with_events(
                 &mut journal,
                 trigger_id,
                 None,
                 &mut input_queue,
                 &active.token,
                 &mut |event| emit_run_event(&events, &self.control, &event),
-            )
+            ))
             .await;
         let final_inputs = active.finish_inputs(&mut journal, &mut input_queue, &mut observe);
         let answer = result?;
@@ -5105,7 +5351,7 @@ impl AgentSession {
             system_prompt: &config.system_prompt,
             limits: config.limits.clone(),
         };
-        let mut result = async {
+        let run = async {
             if prepare && self.registry.has_input_hooks() {
                 let event = crate::InputEvent {
                     text: input.take().unwrap_or_default(),
@@ -5173,8 +5419,8 @@ impl AgentSession {
                     },
                 )
                 .await
-        }
-        .await;
+        };
+        let mut result = events.with_compaction_events(run).await;
         let final_inputs = active.finish_inputs(&mut journal, &mut input_queue, &mut observe);
         if result.is_ok()
             && let Err(error) = final_inputs
@@ -5295,17 +5541,25 @@ impl AgentSession {
             self.control.observe(&event);
             emit(&events, &event);
         };
-        let result = agent
-            .compact_with_host_and_inputs(
-                &mut journal,
-                compaction,
-                &active.token,
-                &mut observer,
-                &mut input_queue,
-            )
+        let first_record = journal.records().len();
+        let result = events
+            .with_compaction_events(async {
+                let progress = ManualCompaction::start();
+                let result = agent
+                    .compact_with_host_and_inputs(
+                        &mut journal,
+                        compaction,
+                        &active.token,
+                        &mut observer,
+                        &mut input_queue,
+                    )
+                    .await;
+                let final_inputs =
+                    active.finish_inputs(&mut journal, &mut input_queue, &mut observer);
+                progress.finish(&journal, first_record, &active.token, &result);
+                result.and(final_inputs)
+            })
             .await;
-        let final_inputs = active.finish_inputs(&mut journal, &mut input_queue, &mut observer);
-        let result = result.and(final_inputs);
         drop(input_queue);
         drop(journal);
         let triggered = self.drain_idle_triggers().await.map(|_| ());
@@ -5349,33 +5603,43 @@ impl AgentSession {
             self.control.observe(&event);
             emit(&events, &event);
         };
-        let result = match keep_turns {
-            Some(keep_turns) => {
-                agent
-                    .summarize_with_instructions(
-                        &mut journal,
-                        keep_turns,
-                        &active.token,
-                        &mut observer,
-                        Some(&mut input_queue),
-                        instructions,
-                    )
-                    .await
-            }
-            None => {
-                agent
-                    .summarize_configured(
-                        &mut journal,
-                        &active.token,
-                        &mut observer,
-                        Some(&mut input_queue),
-                        instructions,
-                    )
-                    .await
-            }
-        };
-        let final_inputs = active.finish_inputs(&mut journal, &mut input_queue, &mut observer);
-        let result = result.and(final_inputs);
+        let first_record = journal.records().len();
+        let result = events
+            .with_compaction_events(async {
+                let progress = ManualCompaction::start();
+                let result = match keep_turns {
+                    Some(keep_turns) => {
+                        agent
+                            .summarize_with_instructions(
+                                &mut journal,
+                                keep_turns,
+                                &active.token,
+                                &mut observer,
+                                Some(&mut input_queue),
+                                instructions,
+                            )
+                            .await
+                    }
+                    None => {
+                        agent
+                            .summarize_configured(
+                                &mut journal,
+                                &active.token,
+                                &mut observer,
+                                Some(&mut input_queue),
+                                instructions,
+                            )
+                            .await
+                    }
+                };
+                let final_inputs =
+                    active.finish_inputs(&mut journal, &mut input_queue, &mut observer);
+                if result.is_ok() {
+                    progress.finish(&journal, first_record, &active.token, &result);
+                }
+                result.and(final_inputs)
+            })
+            .await;
         drop(input_queue);
         drop(journal);
         let triggered = self.drain_idle_triggers().await.map(|_| ());
@@ -5391,6 +5655,7 @@ impl AgentSession {
             self.closed = true;
             drop(self.tool_progress.take());
             drop(self.assistant_content.take());
+            let compaction_events = self.compaction_events.take();
             self.control.owner.closed.cancel();
             self.control.request_shutdown();
 
@@ -5413,6 +5678,9 @@ impl AgentSession {
                     input.close();
                     while input.try_recv().is_ok() {}
                 }
+                // Active cloned controls hold the input receiver until their
+                // compaction scope has delivered its terminal events.
+                drop(compaction_events);
                 let notification_result = {
                     // A rename can outlive its journal acknowledgement. Drain
                     // that callback lane before Quit or connection shutdown.
@@ -13973,7 +14241,7 @@ mod tests {
     #[tokio::test]
     async fn sdk_resume_reopens_and_settles_saved_overflow_summaries() {
         use crate::journal::{Event, RecordedReply, RunState};
-        for silent in [false, true] {
+        for (silent, retried) in [(false, false), (true, false), (false, true), (true, true)] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("resume.jsonl");
             let run_id = Uuid::new_v4();
@@ -14068,6 +14336,39 @@ mod tests {
                     entry: serde_json::json!({"requestId":turn_id}),
                 })
                 .unwrap();
+            if retried {
+                let first_attempt = Uuid::new_v4();
+                journal
+                    .append(Event::SourceEntry {
+                        format: "pi-rs:overflow-retention-v1".into(),
+                        entry: serde_json::json!({"boundary":boundary,"keepTurns":1,"splitTurn":false}),
+                    })
+                    .unwrap();
+                journal
+                    .append(Event::ModelRequested {
+                        model: "fixture".into(),
+                        messages: 1,
+                        tools: 0,
+                        max_output_tokens: 16,
+                        request_id: Some(first_attempt),
+                        context_head: None,
+                        context_sha256: None,
+                        context_transformed: None,
+                        context_configuration_sha256: None,
+                        tool_decision: None,
+                    })
+                    .unwrap();
+                journal
+                    .append(Event::ModelFinished {
+                        request_id: first_attempt,
+                        metadata: Default::default(),
+                        usage: crate::UsageReport::Unconfirmed,
+                        failure: Some(crate::ModelFailure::Retryable),
+                        partial: String::new(),
+                        reply: None,
+                    })
+                    .unwrap();
+            }
             journal
                 .append(Event::SourceEntry {
                     format: "pi-rs:overflow-retention-v1".into(),
@@ -14126,7 +14427,7 @@ mod tests {
             let limits = Limits {
                 context_window: Some(1000),
                 output_tokens_per_request: 16,
-                model_requests: 2,
+                model_requests: 2 + usize::from(retried),
                 compaction_tokens: Some(crate::CompactionTokens {
                     reserve_tokens: Some(0),
                     keep_recent_tokens: None,
@@ -14233,7 +14534,24 @@ mod tests {
                 .limits(limits)
                 .open(&path)
                 .unwrap();
+            let mut compactions = session.subscribe_compaction();
             assert_eq!(session.resume().await.unwrap(), "answer");
+            assert!(matches!(
+                &*compactions.try_recv().unwrap(),
+                CompactionEvent::Started {
+                    reason: crate::CompactionTrigger::Overflow
+                }
+            ));
+            assert!(matches!(&*compactions.try_recv().unwrap(),
+                CompactionEvent::Ended { reason: crate::CompactionTrigger::Overflow,
+                    result: Some(result), will_retry, aborted: false, error_message: None }
+                if *will_retry != silent && matches!(&result.entry.event,
+                    Event::Compacted { summary, .. } if summary == "saved summary")
+            ));
+            assert!(matches!(
+                compactions.try_recv(),
+                Err(broadcast::error::TryRecvError::Empty)
+            ));
             assert_eq!(model.calls.load(Ordering::SeqCst), usize::from(!silent));
             {
                 let attempts = model.attempts.lock().unwrap();

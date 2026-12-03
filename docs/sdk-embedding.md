@@ -406,6 +406,31 @@ The JavaScript browser SDK uses a separate `wasm-bindgen` wrapper around the cor
 session. Its prompt and resume methods return promises for completed answers,
 and its current bindings do not expose this subscription.
 
+## Compaction events
+
+Call `AgentSession::subscribe_compaction()` before running a prompt, resuming a
+run, or calling a manual compaction method. It delivers transient
+`CompactionEvent` values through a bounded broadcast channel. Slow subscribers
+can detect lag, and the channel closes when the session closes.
+
+`Started` identifies manual, threshold, or overflow compaction. `Ended`
+reports a committed compaction record, estimated context size after compaction,
+and optional details on success. The record includes the summary, retention
+boundary, earlier context size, and usage when available. An unsuccessful end
+carries the error or indicates cancellation. An overflow recovery can complete
+with `will_retry` when the interrupted turn will be attempted again. A second
+overflow after this recovery emits another failed end for the exhausted recovery.
+
+Retryable summary responses follow the session retry settings and the remaining
+request and output limits. The stream delivers `RetryScheduled` before backoff,
+`RetryAttemptStarted` before the new attempt, and `RetryFinished` before the
+compaction ends, including when backoff is cancelled. Dropping a running future
+(for example, through a timeout) finishes any outstanding retry. Before the
+compaction is committed, dropping the future emits an aborted end. After commit,
+it emits the saved result even if a completion callback is still running.
+Closing a session lets cloned controls deliver terminal compaction events before
+the stream closes.
+
 ### Live assistant content
 
 Subscribe with `AgentSession::subscribe_assistant_content()` before starting
