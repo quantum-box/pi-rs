@@ -176,7 +176,10 @@ fn normalize(
             output.extend(input);
             break;
         }
-        if remaining > 0 && (!option || hyphen_values) {
+        if remaining > 0
+            && (!option || hyphen_values || bare_root_dash)
+            && !(bare_root_dash && export_values && remaining == 1)
+        {
             if metadata_ownership
                 && export_values
                 && remaining == 1
@@ -718,7 +721,9 @@ pub(super) fn export_plan(args: &[OsString]) -> Option<ExportPlan> {
                 let unconditional = pi_unconditional_value(canonical);
                 if !unconditional
                     && (next == "--"
-                        || (next_bytes.starts_with(b"-") && !allow_hyphen)
+                        || (next_bytes.starts_with(b"-")
+                            && (next != "-" || unknown_long)
+                            && !allow_hyphen)
                         || (unknown_long
                             && (next_bytes.starts_with(b"@")
                                 || next.to_str().is_none()
@@ -829,7 +834,9 @@ pub(super) fn metadata(args: &[OsString]) -> Option<Metadata> {
             .split_once('=')
             .map_or((arg, None), |(a, b)| (a, Some(b)));
         match option {
-            "-" => result.diagnostics.push((true, "Unknown option: -".into())),
+            "-" if attached.is_none() => {
+                result.diagnostics.push((true, "Unknown option: -".into()))
+            }
             "--help" | "-h" if attached.is_none() => {
                 if !help {
                     result.short_help = option == "-h";
@@ -977,7 +984,9 @@ pub(super) fn metadata(args: &[OsString]) -> Option<Metadata> {
                 for _ in 0..if consumed_value { 0 } else { count } {
                     if iter.peek().is_some_and(|next| {
                         next != &"--"
-                            && (hyphen_values || !next.as_encoded_bytes().starts_with(b"-"))
+                            && (hyphen_values
+                                || !next.as_encoded_bytes().starts_with(b"-")
+                                || (option != "--export" && *next == "-"))
                     }) {
                         iter.next();
                     } else {

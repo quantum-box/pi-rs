@@ -113,6 +113,53 @@ fn root_bare_hyphen_is_rejected_unless_owned_by_an_option_or_delimiter() {
 }
 
 #[test]
+fn workspace_consumes_a_separate_dash_before_help_or_version() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir(home.path().join("-")).unwrap();
+    for flag in ["--version", "--help"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(home.path())
+            .env("PI_RS_HOME", home.path())
+            .args([flag, "--workspace", "-"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{flag}: {output:?}");
+        if flag == "--version" {
+            assert_eq!(output.stdout, run(&[flag]).stdout);
+        } else {
+            assert!(output.stdout.starts_with(b"Usage: pi "));
+        }
+        assert!(output.stderr.is_empty(), "{flag}: {output:?}");
+    }
+    let input = home.path().join("session.jsonl");
+    write_export_session(&input, "workspace dash");
+    let output = Command::new(env!("CARGO_BIN_EXE_pi"))
+        .current_dir(home.path())
+        .env("PI_RS_HOME", home.path())
+        .args(["--workspace", "-", "--export"])
+        .arg(&input)
+        .args(["--help", "output.html"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        std::fs::read_to_string(home.path().join("output.html"))
+            .unwrap()
+            .contains("workspace dash")
+    );
+}
+
+#[test]
+fn unknown_dash_with_equals_retains_the_original_token() {
+    for args in [&["-=foo"][..], &["--version", "-=foo"][..]] {
+        let output = run(args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
+        assert_eq!(output.stderr, b"Error: Unknown option: -=foo\n", "{args:?}");
+    }
+}
+
+#[test]
 fn unknown_long_options_use_pi_wording_and_first_occurrence_order() {
     for (args, expected) in [
         (&["--export"][..], "Error: Unknown option: --export\n"),
