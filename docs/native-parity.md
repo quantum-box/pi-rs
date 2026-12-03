@@ -1549,12 +1549,12 @@ Cancellation preserves the sender's request ID space on both transports.
 Only canonical unsigned decimal strings such as "0" and "8" can match
 numeric client IDs. Server-originated request IDs retain their exact types
 and spelling, including leading zeroes or signs.
-For stateless discovery, an untagged server cancellation targets a live
-server-originated request first, while an explicitly tagged cancellation
-can end the matching client subscription. When they share a wire ID,
-a repeated untagged cancellation cannot end that subscription. Stdio
-client cancellations send the original outbound wire ID. Modern HTTP
+In stateless discovery, native handles inbound cancellations as Pi does.
+It looks up server-originated requests by exact ID and subscriptions by
+normalized client ID. A matching cancellation can end both operations.
+Stdio client cancellations send the original outbound wire ID. Modern HTTP
 cancellations close the corresponding response stream.
+[Pinned Pi receive behavior](https://github.com/earendil-works/pi/blob/c4031cfac9e6cea7141c73dc2548c5c2eef301fd/packages/mcp/src/client.ts#L903-L907).
 Native accepts the upstream legacy revisions and retains 2025-01-01 for
 existing servers that advertise it. An initialize result selecting any
 other unrecognized revision fails before `notifications/initialized`.

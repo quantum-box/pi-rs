@@ -333,9 +333,6 @@ async fn test_directions(http: bool) {
         for id in ["02", "+2", "-0"] {
             subscription.send(cancel(json!(id)));
         }
-        let mut bad_tag = cancel(json!(2));
-        bad_tag["params"]["_meta"] = json!({"io.modelcontextprotocol/subscriptionId": "02"});
-        subscription.send(bad_tag);
         let mut bad_id = cancel(json!("02"));
         bad_id["params"]["_meta"] = sub_meta.clone();
         subscription.send(bad_id);
@@ -446,9 +443,11 @@ async fn test_directions(http: bool) {
             "params":{"notifications":{"toolsListChanged":true},"_meta":sub_meta}}),
         );
         events.send(cancel(json!("+8")));
-        let mut bad_tag = cancel(json!(8));
-        bad_tag["params"]["_meta"] = json!({"io.modelcontextprotocol/subscriptionId": "+8"});
-        events.send(bad_tag);
+        events.send(
+            json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed",
+            "params":{"_meta":sub_meta}}),
+        );
+        can_end_subscription.await.unwrap();
         events.send(elicit(json!("8"), "subscription overlap"));
         let prompt = ui.recv().await.unwrap();
         assert!(prompt.title.starts_with("subscription overlap"));
@@ -458,15 +457,6 @@ async fn test_directions(http: bool) {
         assert_eq!(response["result"]["action"], "cancel");
         assert!(prompt.reply.is_closed());
         Wire::accept(reply);
-        events.send(cancel(json!("8"))); // a repeated server-request cancellation
-        events.send(
-            json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed",
-            "params":{"_meta":sub_meta}}),
-        );
-        can_end_subscription.await.unwrap();
-        let mut end = cancel(json!("8"));
-        end["params"]["_meta"] = sub_meta;
-        events.send(end);
     };
     tokio::time::timeout(Duration::from_secs(10), async {
         tokio::join!(client, server);
