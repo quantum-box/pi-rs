@@ -8411,6 +8411,10 @@ impl Harness {
                     serde_json::to_value(state.occurrence_epoch_proven)?,
                 ),
                 (
+                    "pi-rs/runtime/context-generation".into(),
+                    serde_json::to_value(state.context_generation)?,
+                ),
+                (
                     "pi-rs/runtime/resets".into(),
                     serde_json::to_value(&state.resets)?,
                 ),
@@ -10899,6 +10903,10 @@ impl Harness {
             || value.get("resets") != snapshot.pointer("/documents/pi-rs~1runtime~1resets")
             || value.get("application_writes")
                 != snapshot.pointer("/documents/pi-rs~1runtime~1application-writes")
+            || value.get("context_generation").is_some_and(|generation| {
+                Some(generation)
+                    != snapshot.pointer("/documents/pi-rs~1runtime~1context-generation")
+            })
         {
             return Err(Error::Invalid(
                 "inconsistent committed view snapshot".into(),
