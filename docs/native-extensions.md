@@ -251,9 +251,10 @@ and reload cancel outstanding renders and release the mounted renderer. An
 in-process renderer can use `Drop` to release resources owned by the mount.
 Replacement waits for render cleanup and releases the old mount before
 calling the new factory. If the factory returns no renderer, the request
-returns an error and the key stays empty. A static update for a new key
-beyond the limit is ignored with a terminal diagnostic, and the extension
-callback continues.
+returns an error and the key stays empty. Cancellation before installation
+returns an error and drops any new renderer. A widget already retired for
+replacement stays removed. A static update for a new key beyond the limit is
+ignored with a terminal diagnostic, and the extension callback continues.
 
 Executable extensions use `setWidgetRenderer` with `widgetKey`, `enabled`,
 and optional `widgetPlacement`, or `invalidateWidgetRenderer` with

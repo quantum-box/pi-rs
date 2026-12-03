@@ -377,6 +377,15 @@ impl Broker {
         }
     }
 
+    fn check_widget_cancellation(cancellation: &CancellationToken) -> ExtensionResult<()> {
+        if cancellation.is_cancelled()
+            || pi_rs::ui_requester_cancellation().is_some_and(|requester| requester.is_cancelled())
+        {
+            return Err("extension UI cancelled".into());
+        }
+        Ok(())
+    }
+
     fn widget_limit_reached(&self, key: &str) -> bool {
         let mut widgets = self.widgets.lock().expect("extension widgets");
         // A dropped setter can leave a cleanup slot until its render exits.
@@ -398,6 +407,10 @@ impl Broker {
     async fn remove_widget(&self, key: &str, notify_static: bool) {
         let (previous, rendering) = {
             let mut widgets = self.widgets.lock().expect("extension widgets");
+            // Static updates can replace existing static rows at commit time.
+            if !notify_static && matches!(widgets.get(key), Some(WidgetRegistration::Static)) {
+                return;
+            }
             let previous = widgets.remove(key);
             let rendering = match &previous {
                 Some(WidgetRegistration::Dynamic(mount)) => {
@@ -522,21 +535,22 @@ impl ExtensionUi for Broker {
         if self.themes.is_none() {
             return Ok(());
         }
+        Self::check_widget_cancellation(cancellation)?;
         let _updates = self.widget_updates.lock().await;
-        if cancellation.is_cancelled() {
-            return Err("extension UI cancelled".into());
-        }
+        Self::check_widget_cancellation(cancellation)?;
         if factory.is_some() && self.widget_limit_reached(key) {
             return Err("too many extension widgets".into());
         }
         self.remove_widget(key, true).await;
+        Self::check_widget_cancellation(cancellation)?;
         let Some(factory) = factory else {
             return Ok(());
         };
-        if cancellation.is_cancelled() {
-            return Err("extension UI cancelled".into());
-        }
-        let renderer = factory().ok_or("extension has no renderer for this widget")?;
+        let renderer = factory();
+        // Authorize the new mount after extension code returns. Cancellation
+        // here drops the candidate and leaves the retired widget removed.
+        Self::check_widget_cancellation(cancellation)?;
+        let renderer = renderer.ok_or("extension has no renderer for this widget")?;
         let id = Uuid::new_v4();
         let mount = MountedChrome {
             id,
@@ -545,10 +559,8 @@ impl ExtensionUi for Broker {
             cancellation: CancellationToken::new(),
             rendering: Arc::default(),
         };
-        self.widgets
-            .lock()
-            .expect("extension widgets")
-            .insert(key.into(), WidgetRegistration::Dynamic(mount));
+        let mut widgets = self.widgets.lock().expect("extension widgets");
+        widgets.insert(key.into(), WidgetRegistration::Dynamic(mount));
         super::output(json!({
             "type":"chrome_renderer_changed", "section":ChromeSection::Widget(key.into()),
             "renderer":id, "placement":placement,
@@ -708,17 +720,19 @@ impl ExtensionUi for Broker {
         } = request
             && self.themes.is_some()
         {
+            Self::check_widget_cancellation(&cancellation)?;
             let _updates = self.widget_updates.lock().await;
-            if cancellation.is_cancelled() {
-                return Err("extension UI cancelled".into());
-            }
+            Self::check_widget_cancellation(&cancellation)?;
             if lines.is_none() || !self.widget_limit_reached(key) {
                 self.remove_widget(key, false).await;
+                // Render cleanup can yield. Authorize the new static rows
+                // and their frontend event only after cleanup has finished.
+                Self::check_widget_cancellation(&cancellation)?;
+                let mut widgets = self.widgets.lock().expect("extension widgets");
                 if lines.is_some() {
-                    self.widgets
-                        .lock()
-                        .expect("extension widgets")
-                        .insert(key.clone(), WidgetRegistration::Static);
+                    widgets.insert(key.clone(), WidgetRegistration::Static);
+                } else {
+                    widgets.remove(key);
                 }
             }
             // The terminal reports overflow locally. SetWidget has no response
@@ -1169,6 +1183,165 @@ else:
         .unwrap();
         assert!(resource.try_lock().is_ok());
         assert!(ui.widgets.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelled_static_widget_replacement_does_not_publish_after_cleanup() {
+        struct Renderer {
+            entered: Arc<tokio::sync::Notify>,
+            cancelled: Arc<tokio::sync::Notify>,
+            cleanup: Arc<tokio::sync::Notify>,
+        }
+
+        #[async_trait::async_trait]
+        impl WidgetRenderer for Renderer {
+            async fn render(
+                &self,
+                _: &WidgetRenderContext,
+            ) -> ExtensionResult<Option<RenderedExtensionRows>> {
+                unreachable!("the broker passes a cancellation token")
+            }
+
+            async fn render_with_cancellation(
+                &self,
+                _: &WidgetRenderContext,
+                cancellation: &CancellationToken,
+            ) -> ExtensionResult<Option<RenderedExtensionRows>> {
+                self.entered.notify_one();
+                cancellation.cancelled().await;
+                self.cancelled.notify_one();
+                self.cleanup.notified().await;
+                Ok(None)
+            }
+        }
+
+        let ui = Broker::new(true);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let cancelled = Arc::new(tokio::sync::Notify::new());
+        let cleanup = Arc::new(tokio::sync::Notify::new());
+        let token = CancellationToken::new();
+        let factory = || {
+            Some(Arc::new(Renderer {
+                entered: entered.clone(),
+                cancelled: cancelled.clone(),
+                cleanup: cleanup.clone(),
+            }) as Arc<dyn WidgetRenderer>)
+        };
+        ui.set_widget_renderer(
+            "test",
+            "progress",
+            WidgetPlacement::AboveEditor,
+            Some(&factory),
+            &token,
+        )
+        .await
+        .unwrap();
+        let id = {
+            let widgets = ui.widgets.lock().unwrap();
+            let WidgetRegistration::Dynamic(mount) = &widgets["progress"] else {
+                panic!("expected a mounted widget");
+            };
+            mount.id
+        };
+        let context = ChromeRenderContext::Widget {
+            key: "progress".into(),
+            context: WidgetRenderContext {
+                width: 72,
+                theme: crate::ui::theme::Theme::system().extension_render_theme(),
+            },
+        };
+        let running = tokio::spawn(ui.admit_chrome_render(id, context.clone()).unwrap());
+        entered.notified().await;
+        let request = UiRequest::SetWidget {
+            key: "progress".into(),
+            lines: Some(vec!["new static rows".into()]),
+            placement: WidgetPlacement::AboveEditor,
+        };
+        let mut replacing = std::pin::pin!(ui.request(request.clone(), token.clone()));
+        assert!(futures_util::poll!(&mut replacing).is_pending());
+        cancelled.notified().await;
+        token.cancel();
+        cleanup.notify_one();
+        assert_eq!(replacing.await.unwrap_err(), "extension UI cancelled");
+        assert!(running.await.unwrap().is_none());
+        assert!(ui.admit_chrome_render(id, context).is_none());
+        assert!(ui.widgets.lock().unwrap().is_empty());
+
+        let retry = CancellationToken::new();
+        assert_eq!(
+            ui.request(request, retry).await.unwrap(),
+            UiResponse::Cancelled
+        );
+        assert!(matches!(
+            ui.widgets.lock().unwrap().get("progress"),
+            Some(WidgetRegistration::Static)
+        ));
+    }
+
+    #[tokio::test]
+    async fn cancelled_dynamic_widget_factory_result_is_dropped_without_installing() {
+        struct Renderer(tokio::sync::OwnedMutexGuard<()>);
+
+        #[async_trait::async_trait]
+        impl WidgetRenderer for Renderer {
+            async fn render(
+                &self,
+                _: &WidgetRenderContext,
+            ) -> ExtensionResult<Option<RenderedExtensionRows>> {
+                let _resource = &self.0;
+                Ok(None)
+            }
+        }
+
+        let ui = Broker::new(true);
+        let resource = Arc::new(tokio::sync::Mutex::new(()));
+        let token = CancellationToken::new();
+        let factory = || {
+            Some(
+                Arc::new(Renderer(resource.clone().try_lock_owned().unwrap()))
+                    as Arc<dyn WidgetRenderer>,
+            )
+        };
+        ui.set_widget_renderer(
+            "test",
+            "progress",
+            WidgetPlacement::AboveEditor,
+            Some(&factory),
+            &token,
+        )
+        .await
+        .unwrap();
+
+        let cancelling_factory = || {
+            let renderer = factory();
+            token.cancel();
+            renderer
+        };
+        assert_eq!(
+            ui.set_widget_renderer(
+                "test",
+                "progress",
+                WidgetPlacement::BelowEditor,
+                Some(&cancelling_factory),
+                &token
+            )
+            .await
+            .unwrap_err(),
+            "extension UI cancelled",
+        );
+        assert!(ui.widgets.lock().unwrap().is_empty());
+        assert!(resource.try_lock().is_ok());
+
+        ui.set_widget_renderer(
+            "test",
+            "progress",
+            WidgetPlacement::BelowEditor,
+            Some(&factory),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(resource.try_lock().is_err());
     }
 
     #[tokio::test(start_paused = true)]
