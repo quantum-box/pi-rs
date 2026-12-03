@@ -541,6 +541,8 @@ mod tests {
 
             fixture.entered.notified().await;
             tokio::time::advance(std::time::Duration::from_millis(299)).await;
+            // Poll the provider chain after advancing the clock before observing it.
+            tokio::task::yield_now().await;
             assert!(
                 !task.is_finished(),
                 "fallback ran before the callback deadline"
