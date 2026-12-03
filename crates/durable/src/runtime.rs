@@ -821,7 +821,7 @@ pub struct Submission {
     pub input_blocks: Option<crate::transcript::MessageContentBlocks>,
     /// Optional application metadata for the user entry when this input is placed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub input_entry: Option<crate::input_entry::InputEntry>,
+    pub input_entry: Option<crate::input_entry::InputEntryBinding>,
     /// Policy for a conversation abort while this input is queued.
     #[serde(default, skip_serializing_if = "OnAbort::is_withdraw")]
     pub on_abort: OnAbort,
@@ -6836,9 +6836,16 @@ impl Harness {
             }
         }
         let mut ids = std::collections::HashSet::new();
+        let mut input_entry_ids = std::collections::HashSet::new();
         for submission in &state.submissions {
-            if let Some(entry) = &submission.input_entry
-                && (submission.kind != SubmissionKind::Input || entry.validate().is_err())
+            if let Some(binding) = &submission.input_entry
+                && (submission.kind != SubmissionKind::Input
+                    || binding.message_id.is_nil()
+                    || !input_entry_ids.insert(binding.message_id)
+                    || binding.entry.validate().is_err()
+                    || submission.input_blocks.as_ref().is_some_and(|blocks| {
+                        blocks.message_id != binding.message_id
+                    }))
             {
                 return Err(Error::Invalid("invalid input entry metadata".into()));
             }
@@ -6854,6 +6861,16 @@ impl Harness {
                     .is_none())
             {
                 return Err(Error::Invalid("invalid fitted input binding".into()));
+            }
+        }
+        for submission in &state.submissions {
+            if submission.input_blocks.is_none()
+                && submission
+                    .input_entry
+                    .as_ref()
+                    .is_some_and(|binding| ids.contains(&binding.message_id))
+            {
+                return Err(Error::Invalid("input entry occurrence collision".into()));
             }
         }
         Ok(())

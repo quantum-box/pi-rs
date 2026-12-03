@@ -18,6 +18,13 @@ pub struct InputEntry {
     pub data: Option<Value>,
 }
 
+/// Binds application metadata to one durable user-message occurrence.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputEntryBinding {
+    pub message_id: uuid::Uuid,
+    pub entry: InputEntry,
+}
+
 fn present_data<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
     Value::deserialize(deserializer).map(Some)
 }
