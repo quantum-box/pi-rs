@@ -1009,7 +1009,9 @@ impl ExecutableExtension {
     }
 }
 
-fn compatible_lifecycle_event(event: &LifecycleEvent, transition_reasons: bool) -> LifecycleEvent {
+// Only detached v1 lifecycle requests translate reasons. Existing duplex
+// callbacks receive the original reasons regardless of the descriptor flag.
+fn v1_lifecycle_event(event: &LifecycleEvent, transition_reasons: bool) -> LifecycleEvent {
     use pi_rs_core::{SessionShutdownReason as Shutdown, SessionStartReason as Start};
     let mut event = event.clone();
     if !transition_reasons {
@@ -1607,7 +1609,7 @@ impl Extension for ExecutableExtension {
             return Ok(());
         }
         self.request_async(ProtocolRequest::Lifecycle {
-            event: compatible_lifecycle_event(event, self.description.session_transition_reasons),
+            event: v1_lifecycle_event(event, self.description.session_transition_reasons),
             state: state.cloned(),
         })
         .await
@@ -1632,7 +1634,7 @@ impl Extension for ExecutableExtension {
             return self.lifecycle_with_host(event, state, host).await;
         }
         let request = ProtocolRequest::Lifecycle {
-            event: compatible_lifecycle_event(event, self.description.session_transition_reasons),
+            event: event.clone(),
             state: state.cloned(),
         };
         let endpoint = self.endpoint.clone();
@@ -1662,7 +1664,7 @@ impl Extension for ExecutableExtension {
             return self.lifecycle(event, state).await;
         }
         let request = ProtocolRequest::Lifecycle {
-            event: compatible_lifecycle_event(event, self.description.session_transition_reasons),
+            event: event.clone(),
             state: state.cloned(),
         };
         let path = self.endpoint.clone();
@@ -6066,7 +6068,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn executable_lifecycle_transition_reasons_respect_opt_in_in_both_protocols() {
+    async fn executable_lifecycle_preserves_each_protocols_transition_reasons() {
         use std::os::unix::fs::PermissionsExt;
 
         let root = tempfile::tempdir().unwrap();
@@ -6081,8 +6083,12 @@ if request['type'] == 'describe':
     result = dict(id='reason', dependencies=[], commands=[], tools=[], lifecycle_host_calls=True,
                   session_transition_reasons=OPT_IN)
 else:
-    assert request['event']['type'] == 'session_shutdown', request
-    assert request['event']['reason'] == ('new' if OPT_IN else 'resume'), request
+    event = request['event']
+    expected = {
+        'session_start': ('reload', 'startup'),
+        'session_shutdown': ('new', 'resume'),
+    }[event['type']]
+    assert event['reason'] == expected[0 if duplex or OPT_IN else 1], request
 reply = dict(type='complete') if duplex else dict(version=1)
 print(json.dumps(dict(reply, response={'Ok':result})), flush=True)
 "#
@@ -6091,15 +6097,22 @@ print(json.dumps(dict(reply, response={'Ok':result})), flush=True)
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
 
             let extension = ExecutableExtension::load_async(path).await.unwrap();
-            let event = LifecycleEvent::SessionShutdown {
-                reason: pi_rs_core::SessionShutdownReason::New,
-                target_session_file: None,
-            };
-            extension.lifecycle(&event, None).await.unwrap();
-            extension
-                .lifecycle_with_host(&event, None, Arc::new(DetachedHost))
-                .await
-                .unwrap();
+            for event in [
+                LifecycleEvent::SessionStart {
+                    reason: pi_rs_core::SessionStartReason::Reload,
+                    previous_session_file: None,
+                },
+                LifecycleEvent::SessionShutdown {
+                    reason: pi_rs_core::SessionShutdownReason::New,
+                    target_session_file: None,
+                },
+            ] {
+                extension.lifecycle(&event, None).await.unwrap();
+                extension
+                    .lifecycle_with_host(&event, None, Arc::new(DetachedHost))
+                    .await
+                    .unwrap();
+            }
         }
     }
 
