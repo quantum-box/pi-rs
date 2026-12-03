@@ -140,6 +140,26 @@ pub(crate) fn with_request_thinking(level: Option<String>, observe: impl FnOnce(
 }
 
 impl Session {
+    /// Keep the journal owner responsive while waiting on independent I/O.
+    #[doc(hidden)]
+    pub async fn wait_with_live_model<T>(
+        &mut self,
+        observe: &mut (dyn FnMut(Notification<'_>) + Send),
+        future: impl std::future::Future<Output = T>,
+    ) -> T {
+        let Some(control) = self.live_model.clone() else {
+            return future.await;
+        };
+        tokio::pin!(future);
+        loop {
+            tokio::select! {
+                biased;
+                ready = LiveModelControl::ready(Some(&control)) => ready.commit_pending(self, observe),
+                result = &mut future => return result,
+            }
+        }
+    }
+
     /// Persist a prepared selection while retaining the exclusive journal lock.
     pub fn apply_live_model_selection(
         &mut self,

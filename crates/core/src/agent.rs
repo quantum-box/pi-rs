@@ -593,15 +593,19 @@ impl Agent<'_> {
         };
         match hooks {
             Some(mut hooks) => {
-                let event = match event {
-                    Event::CustomMessageDelivered { id, message } => {
-                        Event::CustomMessageDelivered {
-                            id,
-                            message: hooks.custom(message).await,
+                let event = session
+                    .wait_with_live_model(observer, async {
+                        match event {
+                            Event::CustomMessageDelivered { id, message } => {
+                                Event::CustomMessageDelivered {
+                                    id,
+                                    message: hooks.custom(message).await,
+                                }
+                            }
+                            event => hooks.user(event).await,
                         }
-                    }
-                    event => hooks.user(event).await,
-                };
+                    })
+                    .await;
                 hooks.report_errors(observer);
                 event
             }
@@ -1036,7 +1040,8 @@ impl Agent<'_> {
             .any(|ext| ext.handles_agent_before_settle());
         let recovered_summary_overrun = cfg!(not(target_family = "wasm"))
             && recovered.is_none()
-            && Box::pin(self.settle_interrupted_prestart_compaction(session, run_id)).await?;
+            && Box::pin(self.settle_interrupted_prestart_compaction(session, run_id, observer))
+                .await?;
         let branch = session.branch();
         let accepted = branch.iter().any(
             |record| matches!(record.event, Event::User { input_id: Some(id), .. } | Event::UserWithImages { input_id: Some(id), .. } if id == run_id),
@@ -1109,7 +1114,10 @@ impl Agent<'_> {
             let resuming_failed_activity = recovered_failure.is_some();
             let start = if let Some(error) = recovered_failure.take() {
                 let records = durable_recovery_usage(session, run_id);
-                self.settle_recorded_recovery(records).await.and(Err(error))
+                session
+                    .wait_with_live_model(observer, self.settle_recorded_recovery(records))
+                    .await
+                    .and(Err(error))
             } else if prior_result.is_ok() && lifecycle {
                 let states = session.extension_states();
                 self.observe_active_lifecycle_with_inputs(
@@ -1367,34 +1375,37 @@ impl Agent<'_> {
             )
             .await
         } else {
-            self.observe_lifecycle(end, &session.extension_states(), None, observer)
+            let states = session.extension_states();
+            let mut errors = Vec::new();
+            session
+                .wait_with_live_model(
+                    observer,
+                    crate::lifecycle::notify(
+                        self.registry,
+                        end,
+                        &states,
+                        self.limits.model_timeout,
+                        &mut |event| {
+                            if let Notification::ExtensionLifecycleError {
+                                extension,
+                                event,
+                                message,
+                            } = event
+                            {
+                                errors.push((extension.to_owned(), event, message.to_owned()));
+                            }
+                        },
+                    ),
+                )
                 .await;
-            Ok(())
-        }
-    }
-
-    async fn observe_lifecycle(
-        &self,
-        event: crate::LifecycleEvent,
-        states: &ExtensionStates,
-        cancel: Option<&CancellationToken>,
-        observer: &mut Observer<'_>,
-    ) {
-        let notify = crate::lifecycle::notify(
-            self.registry,
-            event,
-            states,
-            self.limits.model_timeout,
-            observer,
-        );
-        if let Some(cancel) = cancel {
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {}
-                _ = notify => {}
+            for (extension, event, message) in &errors {
+                observer(Notification::ExtensionLifecycleError {
+                    extension,
+                    event,
+                    message,
+                });
             }
-        } else {
-            notify.await;
+            Ok(())
         }
     }
 
@@ -1487,6 +1498,7 @@ impl Agent<'_> {
                 None,
             );
             tokio::pin!(notify);
+            let live_model = session.live_model.clone();
             loop {
                 let (message, reply) = if let Some(scoped) = &mut agent_start_incoming {
                     tokio::select! {
@@ -1504,6 +1516,10 @@ impl Agent<'_> {
                             }
                             (message, reply)
                         }
+                        control = crate::LiveModelControl::ready(live_model.as_ref()) => {
+                            control.commit_pending(session, observer);
+                            continue;
+                        }
                         Some(input) = receive_input(&mut inputs) => {
                             queue_input(session, input.into(), observer)?;
                             continue;
@@ -1513,6 +1529,10 @@ impl Agent<'_> {
                     tokio::select! {
                         biased;
                         Some(request) = incoming.recv() => request,
+                        control = crate::LiveModelControl::ready(live_model.as_ref()) => {
+                            control.commit_pending(session, observer);
+                            continue;
+                        }
                         Some(input) = receive_input(&mut inputs) => {
                             queue_input(session, input.into(), observer)?;
                             continue;
@@ -2026,7 +2046,9 @@ impl Agent<'_> {
         let mut settled = HashSet::new();
         if !settled_previous_pass {
             for (id, usage, metadata) in durable_recovery_usage(session, run_id) {
-                self.settle_usage(id, &usage, &metadata).await?;
+                session
+                    .wait_with_live_model(observer, self.settle_usage(id, &usage, &metadata))
+                    .await?;
                 settled.insert(id);
             }
         }
@@ -2034,14 +2056,18 @@ impl Agent<'_> {
             && metadata.finish_reason.as_deref() == Some("length")
             && settled.insert(*id)
         {
-            self.settle_usage(*id, usage, metadata).await?;
+            session
+                .wait_with_live_model(observer, self.settle_usage(*id, usage, metadata))
+                .await?;
         }
         let saved_summary =
             completed_overflow_summary(session, run_id, "pi-rs:overflow-recovery", self.model_name);
         if let Some((_, _, _, _, id, usage, metadata)) = &saved_summary
             && settled.insert(*id)
         {
-            self.settle_usage(*id, usage, metadata).await?;
+            session
+                .wait_with_live_model(observer, self.settle_usage(*id, usage, metadata))
+                .await?;
         }
         let saved_summary_id = saved_summary.as_ref().map(|(_, _, _, _, id, _, _)| *id);
         let excluded = [pending_id, saved_summary_id];
@@ -2094,11 +2120,11 @@ impl Agent<'_> {
         while next_request_index < self.limits.model_requests {
             let request_index = next_request_index;
             next_request_index += 1;
-            let update = tokio::select! {
+            let update = session.wait_with_live_model(observer, async { tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(Error::Cancelled),
-                update = platform_time::timeout(self.limits.model_timeout, runtime_registry.refreshed()) => update.map_err(|_| Error::Config("tool catalog refresh timed out".into()))??,
-            };
+                update = platform_time::timeout(self.limits.model_timeout, runtime_registry.refreshed()) => update.unwrap_or_else(|_| Err(Error::Config("tool catalog refresh timed out".into()))),
+            } }).await?;
             if let Some(update) = update {
                 runtime_registry = update.registry;
                 if let Some(prompt) = update.system_prompt {
@@ -2283,7 +2309,12 @@ impl Agent<'_> {
                         .await?;
                 }
                 if !settled.contains(&request) {
-                    active.settle_usage(request, &usage, &metadata).await?;
+                    session
+                        .wait_with_live_model(
+                            observer,
+                            active.settle_usage(request, &usage, &metadata),
+                        )
+                        .await?;
                 }
                 let allowance = recorded
                     .max_output_tokens
@@ -2384,7 +2415,7 @@ impl Agent<'_> {
                     active.limits.model_timeout,
                 );
                 let mutable_headers = header_hooks.is_some();
-                let preparation = tokio::select! {
+                let preparation = session.wait_with_live_model(observer, async { tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Err(Error::Cancelled),
                     result = platform_time::timeout(
@@ -2393,7 +2424,7 @@ impl Agent<'_> {
                             header_hooks.clone(), active.model.prepare_context_with_tool_transcript(&request, &tool_transcript),
                         ),
                     ) => result.unwrap_or_else(|_| Err(Error::RetryableModel("model preparation timed out".into()))),
-                };
+                } }).await;
                 if let Some(hooks) = header_hooks {
                     hooks.report_errors(observer);
                 }
@@ -2528,7 +2559,9 @@ impl Agent<'_> {
                 };
                 attempt.transformed |= projected_system;
                 let budget_request = attempt.reservation_request();
-                let capacity = active.context_capacity(budget_request, cancel).await?;
+                let capacity = session
+                    .wait_with_live_model(observer, active.context_capacity(budget_request, cancel))
+                    .await?;
                 let input_tokens = capacity.map_or(0, |_| {
                     let estimate = session.context_budget_estimate();
                     active.request_budget_tokens(
@@ -2788,11 +2821,13 @@ impl Agent<'_> {
             let dispatch_update = if invocations.is_empty() || truncated {
                 Ok(None)
             } else {
+                session.wait_with_live_model(observer, async {
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => Err(Error::Cancelled),
                     update = platform_time::timeout(active.limits.model_timeout, active.registry.refreshed_for_dispatch()) => update.unwrap_or_else(|_| Err(Error::Config("tool catalog refresh timed out".into()))),
                 }
+                }).await
             };
             let dispatch_update = match dispatch_update {
                 Ok(update) => update,
@@ -2939,6 +2974,7 @@ impl Agent<'_> {
         &self,
         session: &mut Session,
         run_id: Uuid,
+        observer: &mut Observer<'_>,
     ) -> Result<bool> {
         let branch = session.branch();
         // A checkout can rewind context, but it cannot undo a summary dispatch.
@@ -2976,7 +3012,9 @@ impl Agent<'_> {
                         _ => None,
                     })
                     .unwrap_or((UsageReport::Unconfirmed, ModelMetadata::default()));
-                self.settle_usage(id, &usage, &metadata).await?;
+                session
+                    .wait_with_live_model(observer, self.settle_usage(id, &usage, &metadata))
+                    .await?;
                 return Ok(matches!(usage, UsageReport::Measured { usage }
                     if usage.output_tokens > u64::from(allowance)));
             }
@@ -3160,7 +3198,12 @@ impl Agent<'_> {
                         self.model_name,
                     )
             {
-                self.settle_usage(request_id, &usage, &metadata).await?;
+                session
+                    .wait_with_live_model(
+                        observer,
+                        self.settle_usage(request_id, &usage, &metadata),
+                    )
+                    .await?;
                 self.commit_recovered_overflow(
                     session, summary, retention, states, billing, cancel, observer, followups,
                     false,
@@ -3202,7 +3245,9 @@ impl Agent<'_> {
                         _ => None,
                     })
                     .unwrap_or((UsageReport::Unconfirmed, ModelMetadata::default()));
-                self.settle_usage(id, &usage, &metadata).await?;
+                session
+                    .wait_with_live_model(observer, self.settle_usage(id, &usage, &metadata))
+                    .await?;
             }
             commit(
                 session,
@@ -3582,6 +3627,7 @@ impl Agent<'_> {
         } else {
             None
         };
+        let live_model = session.live_model.clone();
         for extension in &self.registry.extensions {
             let mut portable = portable_request(&request);
             let mut guarded = crate::ContextRequest::new(&mut portable);
@@ -3625,6 +3671,9 @@ impl Agent<'_> {
                             }
                         }
                         _ = cancel.cancelled() => return Err(Error::Cancelled),
+                        control = crate::LiveModelControl::ready(live_model.as_ref()) => {
+                            control.commit_pending(session, observer);
+                        }
                         result = &mut future => break result.map_err(|_| Error::Config("request context hook timed out".into()))?,
                     }
                 }
@@ -3685,6 +3734,9 @@ impl Agent<'_> {
                             }
                         }
                         _ = cancel.cancelled() => return Err(Error::Cancelled),
+                        control = crate::LiveModelControl::ready(live_model.as_ref()) => {
+                            control.commit_pending(session, observer);
+                        }
                         result = &mut future => break result.map_err(|_| Error::Config("context with system hook timed out".into()))?,
                     }
                 }
@@ -3973,7 +4025,9 @@ impl Agent<'_> {
             macro_rules! message_update {
                 ($update:expr) => {
                     if let Some(hooks) = &mut message_hooks {
-                        hooks.update(&text_parts, $update).await;
+                        session
+                            .wait_with_live_model(observer, hooks.update(&text_parts, $update))
+                            .await;
                     }
                 };
             }
@@ -4028,7 +4082,9 @@ impl Agent<'_> {
                 };
                 let event = event?;
                 if let Some(hooks) = &mut message_hooks {
-                    hooks.start(false).await;
+                    session
+                        .wait_with_live_model(observer, hooks.start(false))
+                        .await;
                 }
                 let redacted_start = event.is_redacted_start();
                 display_candidate.observe(&event.event);
@@ -4287,12 +4343,15 @@ impl Agent<'_> {
                         .collect();
                     // A complete provider response must be journaled consistently.
                     // Finish the bounded edits even if cancellation arrived while observing.
-                    let edited = hooks
-                        .end(
-                            &reply.content,
-                            &calls,
-                            crate::MessageStatus::Complete,
-                            MAX_RESPONSE_BYTES,
+                    let edited = session
+                        .wait_with_live_model(
+                            observer,
+                            hooks.end(
+                                &reply.content,
+                                &calls,
+                                crate::MessageStatus::Complete,
+                                MAX_RESPONSE_BYTES,
+                            ),
                         )
                         .await;
                     if let Some(content) = edited {
@@ -4311,7 +4370,12 @@ impl Agent<'_> {
                         crate::MessageStatus::Failed
                     };
                     let partial = text_parts.concat();
-                    hooks.fail(&partial, status, MAX_RESPONSE_BYTES).await;
+                    session
+                        .wait_with_live_model(
+                            observer,
+                            hooks.fail(&partial, status, MAX_RESPONSE_BYTES),
+                        )
+                        .await;
                 }
             }
             hooks.report_errors(observer);
@@ -4425,7 +4489,9 @@ impl Agent<'_> {
         with_record_event_metadata(record_id, record_metadata, || {
             observer(Notification::Committed(record));
         });
-        self.settle_usage(request_id, &usage, &metadata).await?;
+        session
+            .wait_with_live_model(observer, self.settle_usage(request_id, &usage, &metadata))
+            .await?;
         match result {
             Err(error) if input_failed => Err(error),
             outcome => Ok(ReplyAttempt {
@@ -6239,12 +6305,14 @@ impl Agent<'_> {
             content.push_str("\n\nAdditional focus: ");
             content.push_str(instructions);
         }
-        let prepared = tokio::select! {
+        let prepared = session.wait_with_live_model(observer, async {
+            tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(Error::Cancelled),
             result = platform_time::timeout(self.limits.model_timeout, self.model.prepare_context(&request)) =>
                 result.map_err(|_| Error::Config("model preparation timed out".into()))?,
         }
+        }).await
         .inspect_err(|error| progress.failure = SummaryFailure::from_model_error(error))?;
         let active = Agent {
             model: prepared.as_deref().unwrap_or(self.model),
@@ -6262,8 +6330,11 @@ impl Agent<'_> {
                 inputs.as_deref_mut(),
             )
             .await?;
-        if active
-            .exceeds_context(attempt.reservation_request(), cancel)
+        if session
+            .wait_with_live_model(
+                observer,
+                active.exceeds_context(attempt.reservation_request(), cancel),
+            )
             .await?
         {
             return Err(Error::Model(
@@ -7369,6 +7440,7 @@ async fn serve_compaction_hook<T, I: Into<AgentInput> + Send>(
 ) -> Result<crate::ExtensionResult<T>> {
     let future = platform_time::timeout(timeout, future);
     tokio::pin!(future);
+    let live_model = session.live_model.clone();
     loop {
         tokio::select! {
             biased;
@@ -7380,6 +7452,9 @@ async fn serve_compaction_hook<T, I: Into<AgentInput> + Send>(
                     session.append_custom_message(input.message).map(|()| observer(Notification::Committed(session.records().last().expect("appended custom message"))))
                 };
                 match result { Ok(()) => { let _ = reply.send(Ok(())); }, Err(error) => { let _ = reply.send(Err(error.to_string())); return Err(error); } }
+            }
+            control = crate::LiveModelControl::ready(live_model.as_ref()) => {
+                control.commit_pending(session, observer);
             }
             Some(input) = receive_input(inputs) => queue_input(session, input.into(), observer)?,
             result = &mut future => return result.map_err(|_| Error::Config("compaction hook timed out".into())),

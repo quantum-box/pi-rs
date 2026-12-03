@@ -1501,20 +1501,15 @@ async fn run_worker(
             cache.clone(),
         );
         let mut operation = Box::pin(async {
-            if matches!(
-                &request,
-                Request::Prompt { .. }
-                    | Request::TriggerCustom { .. }
-                    | Request::McpStatus { inspect: false }
-            ) {
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => return Err(Error::Cancelled),
-                    result = async {
-                        runtime.authorize_pending_mcp(&args, ui.as_ref(), &cancel).await?;
-                        runtime.refresh_mcp(&args).await
-                    } => result?,
-                }
+            if !rpc_agent
+                && matches!(
+                    &request,
+                    Request::Prompt { .. }
+                        | Request::TriggerCustom { .. }
+                        | Request::McpStatus { inspect: false }
+                )
+            {
+                prepare_worker_mcp(&mut runtime, &args, ui.as_ref(), &cancel).await?;
             }
             let session = run_session.insert(args.open_session()?);
             session.set_auto_compaction_control(runtime.auto_compaction.clone());
@@ -1544,6 +1539,16 @@ async fn run_worker(
                 entries
             };
             emit_refreshed_entries(refreshed);
+            if rpc_agent {
+                session
+                    .wait_with_live_model(
+                        &mut |event| observe_snapshot(event, args.trace, &snapshot),
+                        prepare_worker_mcp(&mut runtime, &args, ui.as_ref(), &cancel),
+                    )
+                    .await?;
+                snapshot.lock().expect("session snapshot").share_base =
+                    Some(Arc::new(runtime.share_base()));
+            }
             cache_capture.initialize(session, &runtime.registry);
             let agent = runtime.agent(&args, session);
             let mut tool_model_context = live_model
@@ -2083,6 +2088,22 @@ async fn run_worker(
     )
     .await;
     runtime.close().await
+}
+
+async fn prepare_worker_mcp(
+    runtime: &mut runtime::Runtime,
+    args: &Cli,
+    ui: &dyn pi_rs::ExtensionUi,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(Error::Cancelled),
+        result = async {
+            runtime.authorize_pending_mcp(args, ui, cancel).await?;
+            runtime.refresh_mcp(args).await
+        } => result,
+    }
 }
 
 fn pending_worker_run(session: &Session) -> Option<Uuid> {

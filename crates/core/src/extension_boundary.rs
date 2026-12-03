@@ -797,12 +797,17 @@ async fn persist_boundary(
                 .await
         })
         .catch_unwind();
-        let result: ExtensionResult<BoundaryDecision> =
-            match crate::runtime::time::timeout_at(deadline, callback).await {
-                Ok(Ok(result)) => result,
-                Ok(Err(_)) => Err("boundary handler panicked".into()),
-                Err(_) => Err("boundary handler timed out".into()),
-            };
+        let result: ExtensionResult<BoundaryDecision> = match session
+            .wait_with_live_model(
+                observer,
+                crate::runtime::time::timeout_at(deadline, callback),
+            )
+            .await
+        {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err("boundary handler panicked".into()),
+            Err(_) => Err("boundary handler timed out".into()),
+        };
         let (drafts, continuation, projection) = event.proposal();
         match result {
             Ok(decision) => {

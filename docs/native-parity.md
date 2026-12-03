@@ -2847,11 +2847,11 @@ Forking returns the selected user text and starts its copy before that message.
 Source journals remain intact. `get_entries` accepts a native record ID in
 `since`; entries and tree nodes retain the native journal schema.
 
-During an RPC prompt, including while a tool is running, `set_thinking_level`
-records each effective change in the session journal before the success
-response. It starts the extension hook asynchronously, without waiting for
-the hook to finish. An in-flight model
-request and its response metadata keep the original level. The next model
+During an RPC prompt, `set_thinking_level` records each effective change in
+the session journal before the success response, including while waiting for
+a tool, an MCP catalog refresh, or a turn-end hook. The extension hook starts
+asynchronously. An in-flight model request and its response metadata keep the
+original level. The next model
 request, including a follow-up within the same run, uses the new selection.
 RPC selection leaves the global default alone and retains native validation
 for invalid input and model-specific clamping.

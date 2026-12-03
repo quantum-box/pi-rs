@@ -392,6 +392,13 @@ pub(super) fn run(
             } else {
                 if request["type"] == "shutdown" {
                     shutdown_waiting = true;
+                    // Cancel the operation while retaining FIFO acknowledgement:
+                    // the worker drains any accepted selection at settlement.
+                    if pending_thinking.is_some()
+                        && let Some(active) = &mut worker
+                    {
+                        let _ = active.send(json!({"type":"cancel"}));
+                    }
                 }
                 deferred.push_back(request);
             }
@@ -530,6 +537,7 @@ pub(super) fn run(
         }
         if (!pending_inputs.is_empty() || !pending_modes.is_empty())
             && requires_idle(request["type"].as_str().unwrap_or_default())
+            && !(request["type"] == "set_thinking_level" && busy(&worker))
         {
             response(
                 &request,

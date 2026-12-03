@@ -17,13 +17,22 @@ impl Rpc {
         Self::start_inner(root, true, extra)
     }
     fn start_inner(root: &std::path::Path, no_session: bool, extra: &[&str]) -> Self {
+        Self::start_configured(root, no_session, false, extra)
+    }
+    fn start_configured(
+        root: &std::path::Path,
+        no_session: bool,
+        mcp: bool,
+        extra: &[&str],
+    ) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
         command.current_dir(root).env("PI_RS_HOME", root);
         if no_session {
             command.arg("--no-session");
         }
         let mut child = command
-            .args(["--no-trust", "--no-mcp", "--mode", "rpc"])
+            .args(["--no-trust", "--mode", "rpc"])
+            .args((!mcp).then_some("--no-mcp"))
             .args(extra)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -957,16 +966,30 @@ fn selection_hook(root: &std::path::Path) -> std::path::PathBuf {
 import json, os, pathlib, sys, time
 request = json.load(sys.stdin)
 result = None
+root = pathlib.Path(os.environ["PI_RS_HOME"])
+boundary_gate = (root / "gate-boundary").exists()
+observer_gate = (root / "gate-observer").exists()
+def wait_for_release():
+    (root / "turn-end-started").touch()
+    while not (root / "release-turn-end").exists():
+        time.sleep(0.02)
 if request["type"] == "describe":
     result = {"id":"selection","dependencies":[],"commands":[],"tools":[],
-              "lifecycle_hook":True,"model_selection_hook":True}
+              "lifecycle_hook":True,"model_selection_hook":True,
+              "turn_end_boundary_hook":boundary_gate}
 elif request["type"] in ("context", "before_request"):
     result = request["request"]
+elif request["type"] == "turn_end_boundary":
+    if boundary_gate:
+        wait_for_release()
+    result = {}
+elif request["type"] == "lifecycle" and request["event"]["type"] == "turn_end":
+    if observer_gate:
+        wait_for_release()
 elif request["type"] == "before_tool":
     result = {"allow":True,"reason":None}
 elif request["type"] == "lifecycle" and request["event"]["type"] == "thinking_level_select":
     event = request["event"]
-    root = pathlib.Path(os.environ["PI_RS_HOME"])
     with (root / "selections.jsonl").open("a") as log:
         log.write(json.dumps(event) + "\n")
     if event["level"] == "high":
@@ -1528,4 +1551,328 @@ fn rpc_journals_thinking_while_a_tool_is_blocked() {
         Some(("fixture-thinking".into(), Some("low".into())))
     );
     server.join().unwrap();
+}
+
+fn read_loopback_request(listener: &std::net::TcpListener) -> (std::net::TcpStream, Value) {
+    use std::io::Read;
+    let (socket, _) = listener.accept().unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut reader = BufReader::new(socket);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let mut length = 0;
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+            break;
+        }
+        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            length = value.trim().parse().unwrap();
+        }
+    }
+    let mut bytes = vec![0; length];
+    reader.read_exact(&mut bytes).unwrap();
+    (
+        reader.into_inner(),
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+fn write_loopback_response(mut socket: std::net::TcpStream, status: &str, mime: &str, body: &str) {
+    let _ = write!(
+        socket,
+        "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+}
+
+#[test]
+fn rpc_thinking_and_shutdown_during_mcp_catalog_refresh() {
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // No list-change subscription: the client refreshes before provider
+    // requests and again before dispatching a returned tool call.
+    for (gate, pipelined_shutdown) in [(2, false), (3, false), (4, false), (4, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mcp = TcpListener::bind("127.0.0.1:0").unwrap();
+        let model = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/v1/chat/completions", model.local_addr().unwrap());
+        std::fs::write(
+            dir.path().join("mcp.json"),
+            json!({"mcpServers":{"fixture":{
+                "url":format!("http://{}/mcp",mcp.local_addr().unwrap()),"oauth":false,"timeout":60
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("models.json"), json!({"providers":{"fixture":{
+            "api":"openai-completions","baseUrl":endpoint,"apiKey":"loopback-fixture",
+            "models":[{"id":"fixture-thinking","reasoning":true,"thinkingLevelMap":{"low":"low","high":"high"}}]
+        }}}).to_string()).unwrap();
+        let (blocked, waiting) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let posts = Arc::new(AtomicUsize::new(0));
+        let model_posts = posts.clone();
+        let resume = gate == 3;
+        let model_thread = (gate == 4 || resume).then(|| std::thread::spawn(move || {
+            let (socket, input) = read_loopback_request(&model);
+            assert_eq!(input["reasoning_effort"], if resume { "high" } else { "low" });
+            if resume {
+                write_loopback_response(socket, "200 OK", "text/event-stream", concat!(
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"updated\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                ));
+                return;
+            }
+            model_posts.fetch_add(1, Ordering::SeqCst);
+            write_loopback_response(
+                socket,
+                "200 OK",
+                "text/event-stream",
+                concat!(
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo ok\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+            );
+        }));
+        let mcp_thread = std::thread::spawn(move || {
+            let mut lists = 0;
+            loop {
+                let (socket, input) = read_loopback_request(&mcp);
+                let result = match input["method"].as_str() {
+                    Some("initialize") => {
+                        json!({"protocolVersion":input["params"]["protocolVersion"],"capabilities":{"tools":{}},"serverInfo":{"name":"fixture","version":"1"}})
+                    }
+                    Some("tools/list") => {
+                        lists += 1;
+                        if lists == gate {
+                            blocked.send(posts.load(Ordering::SeqCst)).unwrap();
+                            if released.recv_timeout(Duration::from_secs(15)).is_err() || !resume {
+                                break;
+                            }
+                        }
+                        json!({"tools":[{"name":"sample","description":"Example","inputSchema":{"type":"object"}}]})
+                    }
+                    _ => {
+                        write_loopback_response(socket, "202 Accepted", "application/json", "");
+                        continue;
+                    }
+                };
+                write_loopback_response(
+                    socket,
+                    "200 OK",
+                    "application/json",
+                    &json!({"jsonrpc":"2.0","id":input["id"],"result":result}).to_string(),
+                );
+                if lists == gate {
+                    break;
+                }
+            }
+        });
+        let session = dir.path().join("session.jsonl");
+        let mut rpc = Rpc::start_configured(
+            dir.path(),
+            false,
+            true,
+            &[
+                "--offline",
+                "--no-skills",
+                "--endpoint",
+                &endpoint,
+                "--provider",
+                "fixture",
+                "--model",
+                "fixture-thinking",
+                "--thinking",
+                "low",
+                "--session",
+                session.to_str().unwrap(),
+            ],
+        );
+        rpc.send(json!({"type":"prompt","id":"prompt","message":"run a tool"}));
+        let count = waiting
+            .recv_timeout(Duration::from_secs(7))
+            .unwrap_or_else(|error| {
+                panic!(
+                    "MCP listing {gate} did not reach gate: {error}; {:?}",
+                    rpc.events
+                        .try_iter()
+                        .filter(|e| e["type"] == "error")
+                        .collect::<Vec<_>>()
+                )
+            });
+        assert_eq!(
+            count,
+            usize::from(gate == 4),
+            "unexpected model dispatch count for listing {gate}"
+        );
+        rpc.send(json!({"type":"set_thinking_level","id":"thinking","level":"high"}));
+        if pipelined_shutdown {
+            rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut thinking = false;
+        let mut saved = false;
+        let result = loop {
+            let event = match rpc
+                .events
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            {
+                Ok(event) => event,
+                Err(error) => break Err(error),
+            };
+            if event["type"] == "entry_appended"
+                && event["entry"]["type"] == "thinking_level_change"
+                && event["entry"]["thinkingLevel"] == "high"
+            {
+                saved = true;
+            }
+            if event["type"] == "response" && event["id"] == "thinking" {
+                assert_eq!(event["success"], true, "{event}");
+                assert!(saved, "selection acknowledged before it was recorded");
+                thinking = true;
+                if resume {
+                    release.send(()).unwrap();
+                } else if !pipelined_shutdown {
+                    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+                }
+            }
+            if resume && event["type"] == "agent_settled" {
+                assert!(thinking, "{event}");
+                assert_eq!(event["aborted"], false, "{event}");
+                rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+            }
+            if event["type"] == "response" && event["id"] == "shutdown" {
+                assert!(thinking, "shutdown overtook selection");
+                assert_eq!(event["success"], true, "{event}");
+                break Ok(());
+            }
+        };
+        let _ = release.send(());
+        mcp_thread.join().unwrap();
+        assert!(
+            result.is_ok(),
+            "MCP listing {gate} held thinking or shutdown: {result:?}, thinking={thinking}"
+        );
+        if let Some(model_thread) = model_thread {
+            model_thread.join().unwrap();
+        }
+        assert!(rpc.child.wait().unwrap().success());
+        assert_eq!(
+            pi_rs::Session::snapshot(&session)
+                .unwrap()
+                .model_selection()
+                .unwrap()
+                .1
+                .as_deref(),
+            Some("high")
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn rpc_thinking_is_acknowledged_during_turn_end_hooks() {
+    for gate in ["gate-boundary", "gate-observer"] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(gate), "").unwrap();
+        let model = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/v1/chat/completions", model.local_addr().unwrap());
+        std::fs::write(dir.path().join("models.json"), json!({"providers":{"fixture":{
+            "api":"openai-completions","baseUrl":endpoint,"apiKey":"loopback-fixture",
+            "models":[{"id":"fixture-thinking","reasoning":true,"thinkingLevelMap":{"low":"low","high":"high"}}]
+        }}}).to_string()).unwrap();
+        let server = std::thread::spawn(move || {
+            let (socket, input) = read_loopback_request(&model);
+            assert_eq!(input["reasoning_effort"], "low");
+            write_loopback_response(
+                socket,
+                "200 OK",
+                "text/event-stream",
+                concat!(
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+            );
+        });
+        let session = dir.path().join("session.jsonl");
+        let extension = selection_hook(dir.path());
+        let mut rpc = Rpc::start_inner(
+            dir.path(),
+            false,
+            &[
+                "--offline",
+                "--no-skills",
+                "--endpoint",
+                &endpoint,
+                "--provider",
+                "fixture",
+                "--model",
+                "fixture-thinking",
+                "--thinking",
+                "low",
+                "--session",
+                session.to_str().unwrap(),
+                "--extension",
+                extension.to_str().unwrap(),
+            ],
+        );
+        rpc.send(json!({"type":"prompt","id":"prompt","message":"finish a turn"}));
+        let wait_file = |file: &str| {
+            let deadline = Instant::now() + Duration::from_secs(6);
+            while !dir.path().join(file).exists() {
+                assert!(Instant::now() < deadline, "{gate} did not create {file}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        wait_file("turn-end-started");
+        rpc.send(json!({"type":"set_thinking_level","id":"thinking","level":"high"}));
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut committed = false;
+        loop {
+            let event = rpc
+                .events
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|error| {
+                    panic!("{gate} held the thinking acknowledgement: {error}")
+                });
+            assert_ne!(event["type"], "agent_settled", "{event}");
+            if event["type"] == "entry_appended"
+                && event["entry"]["type"] == "thinking_level_change"
+                && event["entry"]["thinkingLevel"] == "high"
+            {
+                committed = true;
+            }
+            if event["type"] == "response" && event["id"] == "thinking" {
+                assert!(committed);
+                assert_eq!(event["success"], true, "{event}");
+                break;
+            }
+        }
+        wait_file("selections.jsonl");
+        std::fs::write(dir.path().join("release-hook"), "").unwrap();
+        std::fs::write(dir.path().join("release-turn-end"), "").unwrap();
+        loop {
+            if rpc.next()["type"] == "agent_settled" {
+                break;
+            }
+        }
+        rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+        loop {
+            let event = rpc.next();
+            if event["id"] == "shutdown" {
+                assert_eq!(event["success"], true, "{event}");
+                break;
+            }
+        }
+        assert!(rpc.child.wait().unwrap().success());
+        server.join().unwrap();
+    }
 }
