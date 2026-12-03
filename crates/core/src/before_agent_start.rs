@@ -1678,6 +1678,193 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn before_agent_start_resume_settles_latest_interrupted_summary_retry() {
+        use crate::{
+            CompactionEvent, CompactionTrigger, ModelMetadata, RetrySettings, Usage, UsageReport,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct RetriedSummary {
+            attempt: AtomicUsize,
+            output_tokens: u64,
+            measured_settlements: AtomicUsize,
+            summary_entered: tokio::sync::Notify,
+            settled: Mutex<Vec<(Uuid, UsageReport, Option<String>)>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Model for RetriedSummary {
+            async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
+                let summary = is_summary_request(&request);
+                if summary && self.attempt.fetch_add(1, Ordering::SeqCst) == 0 {
+                    assert_eq!(request.max_output_tokens, 32);
+                    return Err(Error::RetryableModel("temporary summary failure".into()));
+                }
+                if summary {
+                    assert_eq!(request.max_output_tokens, 16);
+                }
+                Ok(Box::pin(futures_util::stream::iter([
+                    Ok(ModelEvent::Metadata(ModelMetadata {
+                        provider_request_id: Some(
+                            if summary { "retried summary" } else { "turn" }.into(),
+                        ),
+                        ..Default::default()
+                    })),
+                    Ok(ModelEvent::Text(
+                        if summary { "summary" } else { "answer" }.into(),
+                    )),
+                    Ok(ModelEvent::Complete {
+                        calls: vec![],
+                        usage: Some(Usage {
+                            input_tokens: 24,
+                            output_tokens: if summary { self.output_tokens } else { 3 },
+                        }),
+                    }),
+                ])))
+            }
+
+            async fn record_usage_with_metadata(
+                &self,
+                id: Uuid,
+                usage: &UsageReport,
+                metadata: &ModelMetadata,
+            ) -> Result<()> {
+                if metadata.provider_request_id.as_deref() == Some("retried summary")
+                    && self.measured_settlements.fetch_add(1, Ordering::SeqCst) == 0
+                {
+                    self.summary_entered.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                self.settled.lock().unwrap().push((
+                    id,
+                    usage.clone(),
+                    metadata.provider_request_id.clone(),
+                ));
+                Ok(())
+            }
+        }
+
+        for output_tokens in [16, 17] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("session.jsonl");
+            seed_compaction_history(&mut Session::open(&path).unwrap(), false);
+            let run_id = Uuid::new_v4();
+            let model = Arc::new(RetriedSummary {
+                attempt: AtomicUsize::new(0),
+                output_tokens,
+                measured_settlements: AtomicUsize::new(0),
+                summary_entered: tokio::sync::Notify::new(),
+                settled: Mutex::default(),
+            });
+            let reopen = || {
+                SessionBuilder::new(model.clone(), "fixture")
+                    .system_prompt("base prompt")
+                    .limits(crate::Limits {
+                        output_tokens_per_run: 96,
+                        ..compaction_limits()
+                    })
+                    .open(&path)
+                    .unwrap()
+            };
+            let mut sdk = reopen();
+            sdk.controls()
+                .set_retry_settings(RetrySettings {
+                    enabled: true,
+                    max_retries: 1,
+                    base_delay_ms: 0,
+                    max_agent_delay_ms: 0,
+                })
+                .unwrap();
+            let mut events = sdk.subscribe_compaction();
+            {
+                let mut observe = |_: Notification<'_>| {};
+                let run = sdk.run(Some("new question".into()), run_id, &mut observe);
+                tokio::pin!(run);
+                tokio::select! {
+                    _ = model.summary_entered.notified() => {}
+                    result = &mut run => panic!("run completed before summary settlement: {result:?}"),
+                }
+            }
+            let updates: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+            let updates: Vec<_> = updates.iter().map(Arc::as_ref).collect();
+            assert!(matches!(
+                updates.as_slice(),
+                [
+                    CompactionEvent::Started {
+                        reason: CompactionTrigger::Threshold
+                    },
+                    CompactionEvent::RetryScheduled { attempt: 1, .. },
+                    CompactionEvent::RetryAttemptStarted { .. },
+                    CompactionEvent::RetryFinished { .. },
+                    CompactionEvent::Ended {
+                        aborted: true,
+                        result: None,
+                        ..
+                    },
+                ]
+            ));
+            drop(sdk);
+
+            let mut sdk = reopen();
+            let (first, second) = {
+                let journal = sdk.journal().unwrap();
+                assert_eq!(journal.pending_before_agent_start_run(), Some(run_id));
+                let attempts: Vec<_> = journal
+                    .records()
+                    .iter()
+                    .filter_map(|record| match record.event {
+                        Event::ModelRequested {
+                            request_id: Some(id),
+                            max_output_tokens,
+                            ..
+                        } if record.run_id == Some(run_id) => Some((id, max_output_tokens)),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(attempts.len(), 2);
+                assert_eq!((attempts[0].1, attempts[1].1), (32, 16));
+                assert!(matches!(&journal.records().last().unwrap().event,
+                    Event::ModelFinished { request_id, failure: None, .. } if *request_id == attempts[1].0));
+                (attempts[0].0, attempts[1].0)
+            };
+            assert_eq!(
+                *model.settled.lock().unwrap(),
+                [(first, UsageReport::Unconfirmed, None)]
+            );
+
+            let mut events = sdk.subscribe_compaction();
+            let result = sdk.resume().await;
+            let settled = model.settled.lock().unwrap();
+            let expected = (
+                second,
+                UsageReport::Measured {
+                    usage: Usage {
+                        input_tokens: 24,
+                        output_tokens,
+                    },
+                },
+                Some("retried summary".into()),
+            );
+            assert_eq!(settled.get(1), Some(&expected));
+            assert_eq!(settled.iter().filter(|entry| entry.0 == first).count(), 1);
+            assert_eq!(settled.iter().filter(|entry| entry.0 == second).count(), 1);
+            assert_eq!(model.attempt.load(Ordering::SeqCst), 2);
+            assert!(matches!(
+                events.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ));
+            if output_tokens > 16 {
+                assert!(matches!(result, Err(Error::Budget)), "{result:?}");
+                assert_eq!(settled.len(), 2);
+            } else {
+                assert_eq!(result.unwrap(), "answer");
+                assert_eq!(settled.len(), 3);
+                assert_eq!(settled[2].2.as_deref(), Some("turn"));
+            }
+        }
+    }
+
     #[tokio::test]
     async fn before_agent_start_resume_settles_then_enforces_the_recorded_summary_allowance() {
         for output_tokens in [8, 9] {

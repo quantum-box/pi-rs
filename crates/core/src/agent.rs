@@ -3024,19 +3024,22 @@ impl Agent<'_> {
         if let Some(started_at) = crate::before_agent_start::interrupted_compaction(&branch, run_id)
         {
             let following = &branch[branch.partition_point(|record| record.id <= started_at)..];
-            // Compaction is committed after usage settlement. If interrupted
-            // earlier, settle the original request and skip the ambiguous work.
+            // A retry is dispatched only after settling the previous attempt.
+            // Reconcile the latest dispatch unless the compaction was committed.
             if !following.iter().any(|record| {
                 record.run_id == Some(run_id) && matches!(record.event, Event::Compacted { .. })
             }) && let Some((id, allowance)) =
-                following.iter().find_map(|record| match record.event {
-                    Event::ModelRequested {
-                        request_id: Some(id),
-                        max_output_tokens,
-                        ..
-                    } if record.run_id == Some(run_id) => Some((id, max_output_tokens)),
-                    _ => None,
-                })
+                following
+                    .iter()
+                    .rev()
+                    .find_map(|record| match record.event {
+                        Event::ModelRequested {
+                            request_id: Some(id),
+                            max_output_tokens,
+                            ..
+                        } if record.run_id == Some(run_id) => Some((id, max_output_tokens)),
+                        _ => None,
+                    })
             {
                 let (usage, metadata) = following
                     .iter()
