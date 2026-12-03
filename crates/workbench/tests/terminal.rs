@@ -3676,12 +3676,44 @@ def autocomplete(request):
         output_until(&mut master, |text| text.contains("Virtual slash choice"));
         master.write_all(b"\tX").unwrap();
         output_until(&mut master, |text| {
-            completion_terminal_text(text).contains("say plainX RIGHT")
+            completion_terminal_text(text).contains("say /hotkeysX RIGHT")
         });
         assert_eq!(
             std::fs::read_to_string(root.path().join("apply-contexts.txt")).unwrap(),
             "say #m RIGHT\n猫 café #m RIGHT\nsay plain RIGHT\n",
         );
+    }
+}
+
+#[test]
+fn enter_applies_a_virtual_non_slash_prefix_without_submitting_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut master, mut process) = start_ui_extension(
+            root.path(),
+            &["--tui-mode", mode],
+            r#"
+if event['type'] == 'session_start':
+    assert ui('setAutocompleteCallback', key='alias', extension='theme-extension') is True
+    notify('Enter fixture ready')
+"#,
+            r#"
+def autocomplete(request):
+    call = request['call']
+    if call['method'] == 'getSuggestions' and call['draft']['text'] == '/hotk':
+        return {'type':'suggestions','prefix':'#alias',
+                'items':[{'value':'/quit','label':'Virtual quit choice'}]}
+    return None
+"#,
+        );
+        output_until(&mut master, |text| text.contains("Enter fixture ready"));
+        master.write_all(b"/hotk").unwrap();
+        output_until(&mut master, |text| text.contains("Virtual quit choice"));
+        master.write_all(b"\rX").unwrap();
+        output_until(&mut master, |text| {
+            completion_terminal_text(text).contains("/quitX")
+        });
+        assert!(process.0.try_wait().unwrap().is_none(), "{mode}");
     }
 }
 

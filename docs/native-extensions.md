@@ -294,11 +294,15 @@ assert_eq!(registered, pi_rs::UiResponse::Confirmed(true));
 
 When a wrapper returns a virtual prefix, the terminal still passes that
 prefix and the original draft to `ApplyCompletion`. Native default
-application uses a literal suffix in the original draft or the original
-trigger or command token captured at suggestion time. If neither identifies
-a replacement range, the default leaves the draft unchanged. The wrapper
-can return an explicit edit or delegate application with a prefix that
-matches the supplied draft.
+application uses a literal suffix or the original trigger or command
+token when available. This keeps a rewrite such as `say #m` to `/hotk`
+from changing the surrounding text. When the editor has no such range,
+the default follows Pi's `CombinedAutocompleteProvider.applyCompletion`
+on the original line and cursor, including UTF-16 prefix lengths and
+quoted-path handling. The original draft is retained if the edit would
+split an astral character into an unpaired surrogate or cross a collapsed
+paste boundary. Enter submits only if the returned prefix starts with
+`/` and the editor is in a slash command-name context.
 
 The last registered callback runs first. Updating an existing key preserves
 its position. A draft encodes the lines joined with newline characters and

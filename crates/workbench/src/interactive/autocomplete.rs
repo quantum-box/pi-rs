@@ -9,9 +9,7 @@ use pi_rs::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{
-    Cli, Editor, Picker, View, Worker, builtin_candidates, catalog_candidates, insert_completion,
-};
+use super::{Cli, Editor, Picker, View, Worker, builtin_candidates, catalog_candidates};
 
 fn token_separator(ch: char) -> bool {
     ch.is_whitespace() || "，．：；！？（）［］｛｝“”‘’…—、。".contains(ch)
@@ -123,6 +121,77 @@ pub(super) fn default_edit(
         }
     }
     (range, cursor)
+}
+
+fn native_edit(draft: &AutocompleteDraft, range: Range<usize>, value: &str) -> AutocompleteReply {
+    let (range, cursor) = default_edit(&draft.text, range, value);
+    AutocompleteReply::Edit {
+        start: range.start,
+        end: range.end,
+        text: value.to_owned(),
+        cursor,
+    }
+}
+
+fn utf16_byte_offset(line: &str, mut units: usize) -> Option<usize> {
+    for (byte, ch) in line.char_indices() {
+        if units == 0 {
+            return Some(byte);
+        }
+        units = units.checked_sub(ch.len_utf16())?;
+    }
+    (units == 0).then_some(line.len())
+}
+
+/// Pi's CombinedAutocompleteProvider applies a prefix in UTF-16 coordinates.
+fn combined_edit(
+    draft: &AutocompleteDraft,
+    prefix: &str,
+    item: &UiAutocompleteItem,
+) -> Option<AutocompleteReply> {
+    let before = &draft.text[..draft.cursor];
+    let line_start = before.rfind('\n').map_or(0, |index| index + 1);
+    let after = &draft.text[draft.cursor..];
+    let line_end = draft.cursor + after.find('\n').unwrap_or(after.len());
+    let line = &draft.text[line_start..line_end];
+    let column = before[line_start..].encode_utf16().count();
+    let prefix_len = prefix.encode_utf16().count();
+    // A negative end in JavaScript's slice(0, end) is relative to the line end.
+    let kept = if column >= prefix_len {
+        column - prefix_len
+    } else {
+        line.encode_utf16()
+            .count()
+            .saturating_sub(prefix_len - column)
+    };
+    let kept = utf16_byte_offset(line, kept)?;
+    let before_prefix = &line[..kept];
+    let quoted = prefix.starts_with('"') || prefix.starts_with("@\"");
+    let item_closes_quote = item.value.ends_with('"');
+    let end = draft.cursor + usize::from(quoted && item_closes_quote && after.starts_with('"'));
+    let slash = prefix.strip_prefix('/').is_some_and(|name| {
+        before_prefix
+            .chars()
+            .all(|ch| ch == '\u{feff}' || (ch != '\u{0085}' && ch.is_whitespace()))
+            && !name.contains('/')
+    });
+    let directory = item.label.as_deref().unwrap_or(&item.value).ends_with('/');
+    let attachment_space = prefix.starts_with('@') && !directory;
+    let suffix = if slash || attachment_space { " " } else { "" };
+    let opening = if slash { "/" } else { "" };
+    let cursor = line_start + kept + opening.len() + item.value.len() + suffix.len()
+        - usize::from(!slash && directory && item_closes_quote);
+    let (start, kept_right) = if line_start + kept <= draft.cursor {
+        (line_start + kept, "")
+    } else {
+        (draft.cursor, &before_prefix[draft.cursor - line_start..])
+    };
+    Some(AutocompleteReply::Edit {
+        start,
+        end,
+        text: format!("{kept_right}{opening}{}{suffix}", item.value),
+        cursor,
+    })
 }
 
 #[derive(Default)]
@@ -387,15 +456,18 @@ impl View {
         if !self.autocomplete_current(&draft) {
             return true;
         }
-        let fallback = replacement.clone().map(|range| {
-            let (range, cursor) = default_edit(&draft.text, range, &item.value);
-            AutocompleteReply::Edit {
-                start: range.start,
-                end: range.end,
-                text: item.value.clone(),
-                cursor,
-            }
-        });
+        let fallback = if let Some(range) = replacement {
+            Some(native_edit(&draft, range, &item.value))
+        } else {
+            let visible = self
+                .editor
+                .completion_prefix()
+                .map(|(boundary, _)| boundary);
+            combined_edit(&draft, &prefix, item).filter(|reply| {
+                matches!(reply, AutocompleteReply::Edit { start, .. }
+                    if visible.is_some_and(|boundary| *start >= boundary))
+            })
+        };
         if let Some(worker) = worker
             && self.dynamic_autocomplete.send(
                 worker,
@@ -404,15 +476,22 @@ impl View {
                     prefix,
                     item: item.clone(),
                 },
-                fallback,
+                fallback.clone(),
                 None,
                 false,
             )
         {
             return true;
         }
-        if let Some(range) = replacement {
-            insert_completion(self, range, &item.value);
+        if let Some(AutocompleteReply::Edit {
+            start,
+            end,
+            text,
+            cursor,
+        }) = fallback
+        {
+            self.editor.replace_range(start..end, &text);
+            self.editor.cursor = cursor;
         }
         true
     }
@@ -469,16 +548,9 @@ impl View {
                 draft,
                 prefix,
                 item,
-            } => {
-                let range = literal_prefix_range(draft, prefix)?;
-                let (range, cursor) = default_edit(&draft.text, range, &item.value);
-                Some(AutocompleteReply::Edit {
-                    start: range.start,
-                    end: range.end,
-                    text: item.value.clone(),
-                    cursor,
-                })
-            }
+            } => literal_prefix_range(draft, prefix)
+                .map(|range| native_edit(draft, range, &item.value))
+                .or_else(|| combined_edit(draft, prefix, item)),
             _ => None,
         }
     }
@@ -518,7 +590,8 @@ impl View {
                 Some(AutocompleteReply::Suggestions { prefix, items }),
             ) => {
                 // The wrapper's prefix belongs to its supplied snapshot. Keep it for
-                // ApplyCompletion, and use only a verified range in the editor fallback.
+                // ApplyCompletion. Prefer a literal or captured native range before
+                // falling back to Pi's default application on the original draft.
                 let replacement = literal_prefix_range(&draft, &prefix)
                     .filter(|range| {
                         self.editor
@@ -527,10 +600,11 @@ impl View {
                     })
                     .or(pending.original_token);
                 let command = if overridden {
-                    replacement.as_ref().is_some_and(|range| {
-                        draft.text[..range.start].trim().is_empty()
-                            && draft.text[range.clone()].starts_with('/')
-                    })
+                    prefix.starts_with('/')
+                        && replacement.as_ref().is_some_and(|range| {
+                            draft.text[..range.start].trim().is_empty()
+                                && draft.text[range.clone()].starts_with('/')
+                        })
                 } else {
                     pending.command
                 };
@@ -569,5 +643,105 @@ impl View {
             _ => {}
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn autocomplete_virtual_prefix_matches_upstream_combined_application() {
+        // These results came from CombinedAutocompleteProvider.applyCompletion
+        // at upstream Pi 4fcd17e92, with the same lines, cursor, item, and prefix.
+        let samples = [
+            (
+                "say plain",
+                " RIGHT",
+                "/hotk",
+                "/hotkeys",
+                "/hotkeys",
+                "say /hotkeys",
+                " RIGHT",
+            ),
+            (
+                "猫 café plain",
+                " RIGHT",
+                "/hotk",
+                "/hotkeys",
+                "/hotkeys",
+                "猫 café /hotkeys",
+                " RIGHT",
+            ),
+            (
+                "x",
+                " RIGHT",
+                "/hotk",
+                "/hotkeys",
+                "/hotkeys",
+                "x R/hotkeys",
+                " RIGHT",
+            ),
+            (
+                "abc",
+                "\" right",
+                "@\"a",
+                "@\"archive/\"",
+                "archive/",
+                "@\"archive/",
+                "\" right",
+            ),
+            (
+                "abc",
+                "\" right",
+                "@\"a",
+                "@\"read me\"",
+                "read me",
+                "@\"read me\" ",
+                " right",
+            ),
+            ("abc", " RIGHT", "/xx", "quit", "quit", "/quit ", " RIGHT"),
+        ];
+        for (left, right, prefix, value, label, expected_left, expected_right) in samples {
+            let draft = AutocompleteDraft {
+                text: format!("{left}{right}"),
+                cursor: left.len(),
+            };
+            let item = UiAutocompleteItem {
+                value: value.into(),
+                label: Some(label.into()),
+                description: None,
+            };
+            let Some(AutocompleteReply::Edit {
+                start,
+                end,
+                text,
+                cursor,
+            }) = combined_edit(&draft, prefix, &item)
+            else {
+                panic!("expected a representable edit for {left:?}");
+            };
+            let mut actual = draft.text;
+            actual.replace_range(start..end, &text);
+            assert_eq!(
+                (&actual[..cursor], &actual[cursor..]),
+                (expected_left, expected_right)
+            );
+        }
+    }
+
+    #[test]
+    fn autocomplete_virtual_prefix_does_not_split_a_surrogate_pair() {
+        let draft = AutocompleteDraft {
+            text: "😀abc RIGHT".into(),
+            cursor: "😀abc".len(),
+        };
+        let item = UiAutocompleteItem {
+            value: "done".into(),
+            label: None,
+            description: None,
+        };
+        // Pi returns a string containing an unpaired high surrogate for this input.
+        assert!(combined_edit(&draft, "xxxx", &item).is_none());
     }
 }
