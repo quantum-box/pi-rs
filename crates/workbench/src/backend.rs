@@ -13,7 +13,7 @@ use pi_rs::{
 use pi_rs_workbench::coding::{CodingTools, UserShellExecution};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 use super::{Cli, observe, output, rpc_messages::MetadataSource, runtime};
@@ -71,6 +71,20 @@ enum Request {
         id: Uuid,
         record_id: u64,
         options: pi_rs::CustomMessageRenderOptions,
+    },
+    Autocomplete {
+        id: Uuid,
+        providers: Vec<pi_rs::AutocompleteCallback>,
+        call: pi_rs::AutocompleteCall,
+        fallback: Option<pi_rs::AutocompleteReply>,
+    },
+    AutocompleteFallback {
+        id: Uuid,
+        query: Uuid,
+        reply: Option<pi_rs::AutocompleteReply>,
+    },
+    CancelAutocomplete {
+        id: Uuid,
     },
     TransformTranscriptMarkdown {
         id: Uuid,
@@ -1010,9 +1024,13 @@ async fn run_worker(
             json!({"type":"worker_extension_sources", "sources":runtime.extension_sources}),
         );
     }
-    let ui = Arc::new(super::extension_ui::Broker::new(
-        args.terminal_managed_worker,
-    ));
+    let mut ui = super::extension_ui::Broker::new(args.terminal_managed_worker);
+    ui.autocomplete_extensions = runtime
+        .registry
+        .autocomplete_extension_ids()
+        .map(str::to_owned)
+        .collect();
+    let ui = Arc::new(ui);
     let base_theme_paths = runtime.resources.themes.clone();
     ui.refresh_themes(&base_theme_paths);
     runtime.registry.set_ui(ui.clone());
@@ -2349,6 +2367,56 @@ impl TranscriptRenderRecord {
     }
 }
 
+type AutocompleteFallback = (Uuid, oneshot::Sender<Option<pi_rs::AutocompleteReply>>);
+
+struct AutocompleteTask {
+    id: Uuid,
+    task: tokio::task::JoinHandle<()>,
+    pending: Arc<Mutex<Option<AutocompleteFallback>>>,
+}
+
+impl AutocompleteTask {
+    fn cancel(current: &mut Option<Self>, id: Uuid) {
+        if current.as_ref().is_some_and(|request| request.id == id) {
+            drop(current.take());
+        }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn autocomplete_cancel_aborts_only_the_matching_worker_task() {
+    let (started, running) = oneshot::channel();
+    let (mut release, until_released) = oneshot::channel::<()>();
+    let id = Uuid::new_v4();
+    let mut current = Some(AutocompleteTask {
+        id,
+        pending: Arc::new(Mutex::new(None)),
+        task: tokio::spawn(async move {
+            started.send(()).unwrap();
+            let _ = until_released.await;
+        }),
+    });
+    running.await.unwrap();
+    let now = tokio::time::Instant::now();
+
+    AutocompleteTask::cancel(&mut current, Uuid::new_v4());
+    assert_eq!(current.as_ref().map(|task| task.id), Some(id));
+    assert!(!release.is_closed());
+    AutocompleteTask::cancel(&mut current, id);
+    assert!(current.is_none());
+    tokio::time::timeout(std::time::Duration::from_secs(1), release.closed())
+        .await
+        .expect("the worker callback was not aborted");
+    assert_eq!(tokio::time::Instant::now(), now);
+}
+
+impl Drop for AutocompleteTask {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 fn read_requests(
     commands: mpsc::Sender<Request>,
     inputs: mpsc::Sender<AgentInput>,
@@ -2398,6 +2466,7 @@ fn read_requests(
     let (queue_requests, queue) = mpsc::channel(32);
     let queue = prepare_in_background.then(|| runtime.spawn(processor.clone().run(queue)));
     std::thread::spawn(move || {
+        let mut autocomplete: Option<AutocompleteTask> = None;
         for line in std::io::stdin().lock().lines() {
             if stopping.load(Ordering::SeqCst) {
                 break;
@@ -2547,6 +2616,65 @@ fn read_requests(
                             json!({"type":"transcript_extension_rendered","id":id,"rendered":null}),
                         ),
                     }
+                }
+                Request::Autocomplete {
+                    id,
+                    providers,
+                    call,
+                    fallback,
+                } => {
+                    drop(autocomplete.take());
+                    if !terminal_managed || providers.len() > 32 || !call.valid_input() {
+                        output(json!({"type":"autocomplete_result","id":id,"reply":null}));
+                        continue;
+                    }
+                    let processor = processor.clone();
+                    let pending = Arc::new(Mutex::new(None));
+                    let replies = pending.clone();
+                    let task = runtime.spawn(async move {
+                        let fallback_for = |delegated: pi_rs::AutocompleteCall| {
+                            let same = delegated == call;
+                            let fallback = same.then(|| fallback.clone()).flatten();
+                            let replies = &replies;
+                            async move {
+                                if same {
+                                    return fallback;
+                                }
+                                let query = Uuid::new_v4();
+                                let (send, receive) = oneshot::channel();
+                                *replies.lock().expect("autocomplete fallback") = Some((query, send));
+                                output(json!({"type":"autocomplete_fallback","id":id,"query":query,"call":delegated}));
+                                receive.await.ok().flatten()
+                            }
+                        };
+                        let reply = tokio::time::timeout(
+                            std::time::Duration::from_secs(1),
+                            processor.registry.autocomplete_resolution_with(&providers, &call, fallback_for),
+                        ).await.ok().flatten();
+                        output(json!({
+                            "type":"autocomplete_result", "id":id,
+                            "reply":reply.as_ref().map(|result| &result.reply),
+                            "native_fallback":reply.is_none_or(|result| result.used_original_fallback),
+                        }));
+                    });
+                    autocomplete = Some(AutocompleteTask { id, task, pending });
+                }
+                Request::AutocompleteFallback { id, query, reply } => {
+                    if let Some(task) = &autocomplete
+                        && task.id == id
+                    {
+                        let mut pending = task.pending.lock().expect("autocomplete fallback");
+                        if pending
+                            .as_ref()
+                            .is_some_and(|(current, _)| *current == query)
+                            && let Some((_, send)) = pending.take()
+                        {
+                            let _ = send.send(reply);
+                        }
+                    }
+                }
+                Request::CancelAutocomplete { id } => {
+                    AutocompleteTask::cancel(&mut autocomplete, id);
                 }
                 Request::TransformTranscriptMarkdown {
                     id,
@@ -2831,6 +2959,7 @@ fn read_requests(
                 }
             }
         }
+        drop(autocomplete);
         if let Some(queue) = queue {
             queue.abort();
         }

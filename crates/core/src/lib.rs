@@ -1,5 +1,6 @@
 //! Model, session, and tool execution primitives for an embeddable agent.
 mod agent;
+mod autocomplete;
 mod before_agent_start;
 mod compaction_files;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -37,6 +38,7 @@ mod ui;
 mod ui_prompt;
 
 pub use agent::*;
+pub use autocomplete::*;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub use context::*;
 pub use context_fingerprint::protected_model_fingerprint;

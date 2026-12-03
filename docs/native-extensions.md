@@ -297,6 +297,106 @@ as a terminal or text clipboard paste. It normalizes line endings and tabs
 and collapses long pastes to a visual marker. `GetEditorText`, draft
 submission, and the external editor receive the full text.
 
+## Register main-editor completions
+
+Use `host.ui(UiRequest::SetAutocompleteCallback { .. })` to install a
+dynamic provider from a callback with UI access. Return `true` from
+`Extension::handles_autocomplete` and implement `Extension::autocomplete`.
+Qualify the provider key with your extension ID. Supply the loaded extension
+ID and the trigger characters when mounting. Tab also queries providers
+without a trigger. An omitted extension releases the key. Acknowledgements
+are `UiResponse::Confirmed(true)` when the terminal accepts the operation and
+`Confirmed(false)` when the registry is full or the capability is unavailable.
+
+```rust,ignore
+let registered = host.ui(pi_rs::UiRequest::SetAutocompleteCallback {
+    key: "my-extension:issues".into(),
+    extension: Some("my-extension".into()),
+    triggers: vec!['#'],
+}).await?;
+assert_eq!(registered, pi_rs::UiResponse::Confirmed(true));
+```
+
+- `GetSuggestions` receives the draft, including text after the cursor.
+  Return `Suggestions` with items and the prefix immediately before the cursor.
+- `ApplyCompletion` receives the chosen item and prefix. Return an `Edit`
+  with a range in the original draft and a cursor offset in the resulting text.
+  Offsets are UTF-8 byte offsets. The host preserves the text outside the range
+  and records the edit as one undo step. A full-draft replacement uses the
+  entire original byte range.
+- Return `None` to delegate unchanged. Return `Next` to receive
+  `AfterNext` with the original call and the downstream result.
+- Return `Delegate { call, state }` to change the arguments to the lower
+  provider. The supplied call can change the draft, cursor, and force option
+  for suggestions, or the draft, cursor, item, and prefix for application.
+  The host reruns the built-in and catalog fallback against those arguments
+  if no lower callback handles them. `AfterDelegate` receives the original
+  `call`, the actual `delegatedCall`, the downstream `result` or null, and
+  your serializable `state`. Return another `Delegate` to call the same lower
+  chain again.
+- From `AfterDelegate`, return `None` to forward the lower result unchanged.
+  The host applies a forwarded edit to the delegated draft and projects
+  its resulting text and cursor onto the original editor. An explicit edit
+  from the wrapper uses original draft offsets. Return `Empty` to suppress
+  suggestions. A forwarded null remains empty even if the original input
+  would have matched the built-in fallback.
+
+When a wrapper returns suggestions and delegates application, the terminal
+follows Pi's `CombinedAutocompleteProvider.applyCompletion` on the original
+line and cursor with the returned prefix and selected item. This includes
+virtual prefixes, UTF-16 prefix lengths, and quoted-path handling. A forwarded
+application uses the draft, cursor, item and prefix supplied to that call.
+Built-in command suggestions and selections passed to a callback use Pi's
+bare command names because Pi's application adds the slash. An unchanged native
+built-in or catalog result retains its native display and insertion behavior. The editor retains its text if the result would contain an unpaired
+UTF-16 surrogate. With collapsed pastes, the default application remaps
+the original pasted payloads into a forwarded draft before calculating
+coordinates on its visible markers. A marker is atomic, so a prefix that
+reaches into it clips at the visible span. When the forwarded draft lacks
+an unambiguous ordered placement for the original payloads, the delegated
+default returns no edit. A callback can still return an explicit edit.
+
+Enter submits only if the returned prefix starts with `/` and the editor is
+in a slash command-name context.
+
+The last registered callback runs first. Updating an existing key preserves
+its position. A draft encodes the lines joined with newline characters and
+a UTF-8 byte cursor. This preserves the supplied line and column without
+relying on JavaScript's UTF-16 offsets.
+
+The terminal cancels pending suggestion requests on draft changes, replacement
+requests, Escape, release, or extension UI reset. After selection, it queues
+subsequent editor input until application completes or falls back, so typing
+during a native apply call edits the applied draft. It checks the request ID and the
+draft before using a result. A failing or expired callback delegates when
+there is time left in the request budget. The native host bounds callback
+latency to 300 ms per invocation and one second per request, with at most
+128 callback invocations.
+
+A native executable advertises `autocomplete_hook: true` in its description
+and handles the version-1 `autocomplete` request with `key` and `call`
+fields. For example, the get-suggestions call is
+`{"method":"getSuggestions","draft":{"text":"#2","cursor":2},"force":false}`.
+Transport replies use the existing response envelope. Return `null` to pass,
+`{"type":"next"}` to request the continuation, or a typed
+`suggestions` or `edit` result. A rewritten continuation uses
+`{"type":"delegate","call":{"method":"getSuggestions","draft":{"text":"/hotk","cursor":5},"force":false},"state":{"step":1}}`.
+Each stage can run in a fresh process. Pass state needed for a continuation
+in its reply, or store longer-lived state outside the request process.
+
+Use `SetAutocompleteProvider` for a bounded catalog with `trigger` and
+`items`. Each item has a `value` and can carry a display label and
+description. Catalogs are tried newest first below the callback chain and
+above built-in completion. Pass `provider: None` to release a catalog. The
+terminal accepts up to 32 callbacks and 32 catalogs with up to 256 items
+each. Both registration requests use the native executable UI channel and
+acknowledge capacity failures with `Confirmed(false)`. A successful catalog
+update or release retains the legacy null response. Catalog triggers and
+Pi’s default `#` trigger enter the dynamic chain in both terminal modes.
+Headless RPC returns `Confirmed(false)`. Embedded presentation hosts can
+track their own registrations and supply a fallback for each forwarded
+input through `AgentSession::autocomplete_chain_with`.
+
 ## Customize the native editor
 
 Rust extensions send `SetEditorComponent` with a `UiEditorComponent`.

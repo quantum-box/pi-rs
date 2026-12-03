@@ -3032,6 +3032,35 @@ impl AgentSession {
         self.registry.markdown_transformers()
     }
 
+    /// Run the presentation host's registered autocomplete chain for this session.
+    /// The host supplies its fallback and discards results for stale drafts.
+    pub async fn autocomplete_chain(
+        &self,
+        providers: &[crate::AutocompleteCallback],
+        call: &crate::AutocompleteCall,
+        fallback: Option<crate::AutocompleteReply>,
+    ) -> Option<crate::AutocompleteReply> {
+        self.registry
+            .autocomplete_chain(providers, call, fallback)
+            .await
+    }
+
+    /// Drive delegated completions with a fallback that accepts rewritten inputs.
+    pub async fn autocomplete_chain_with<F, Fut>(
+        &self,
+        providers: &[crate::AutocompleteCallback],
+        call: &crate::AutocompleteCall,
+        fallback: F,
+    ) -> Option<crate::AutocompleteReply>
+    where
+        F: Fn(crate::AutocompleteCall) -> Fut + Send + Sync,
+        Fut: std::future::Future<Output = Option<crate::AutocompleteReply>> + Send,
+    {
+        self.registry
+            .autocomplete_chain_with(providers, call, fallback)
+            .await
+    }
+
     /// Inspect configured extension commands, including collision-resolved
     /// invocation names and extension provenance. Prompt templates, skills and
     /// built-in host commands remain the host's responsibility. Per-request

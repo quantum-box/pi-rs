@@ -2205,9 +2205,9 @@ loading. Prompt templates accept Pi string `argument-hint` frontmatter; native m
 completion displays the hint before the description and inserts only the command
 name. Built-in and skill candidates take precedence over same-named templates. Completion
 descriptions use Pi's single-line normalization, selected and muted theme roles,
-and narrow-width visibility. Native completion still opens on explicit Tab and
-inserts a sole match directly, rather than reproducing Pi's continuously displayed
-autocomplete.
+and narrow-width visibility. The native editor opens command-name completion
+while typing a leading slash. Tab also opens completion. The editor handles
+cursor movement when a completion list is visible.
 Prompt template parsing strips one leading BOM and applies ECMAScript trim to
 the body after frontmatter. When no explicit description is present, the first
 nonblank line uses ECMAScript whitespace rules and the first 60 UTF-16 code
@@ -3487,6 +3487,36 @@ and application and completion bindings continue through the host. Reset by
 omitting `component` or sending `null`. A response-capable interactive callback
 can use `getEditorComponent` to read the descriptor or receive null for the
 default. Headless RPC treats both requests as local no-ops.
+
+Native extensions can register dynamic autocomplete callbacks or a bounded
+catalog in both terminal modes. Callback registrations acknowledge acceptance
+and can be released by key. Typing a trigger token or requesting Tab completion
+runs asynchronous `GetSuggestions`; selection runs `ApplyCompletion` against
+the original draft. Older responses are discarded on edits and release.
+The last registered callback wraps earlier callbacks and the native fallback.
+`Next` continues with the same input. `Delegate` can forward rewritten
+lines and cursor, force, item, or prefix, and `AfterDelegate` can repeat the
+lower call or replace its result. The terminal calculates built-in and catalog
+fallback for the forwarded snapshot and keeps a delegated null distinct from
+falling through on the original snapshot. Application of a callback's
+suggestions uses Pi's combined provider semantics on the supplied draft and
+cursor, including virtual prefixes. Built-in slash candidates passed to a callback carry bare command names,
+which the combined application prefixes with a slash. Quoted built-in directory
+candidates carry slash-terminated labels, so forwarded application leaves the
+cursor inside the closing quote for continued completion. Unmodified native
+built-in and catalog results retain their native display and insertion behavior. Native UTF-8 drafts retain their
+text if the upstream operation would split a UTF-16 surrogate pair. The
+dynamic default remaps intact paste payloads into forwarded drafts, computes
+against their visible markers, and projects the edit back into expanded text.
+Bounds at the markers protect the pasted payload even when a virtual prefix
+reaches into a marker. An ambiguous placement yields no delegated default
+edit. A virtual prefix must start with
+`/` for Enter to submit a command. Static and default `#` triggers enter the same callback chain. Confirmed application serializes later input
+behind the selected edit. Static catalog registration acknowledges rejection
+with false and retains null for success. The executable protocol carries
+serializable continuation state across fresh request processes. Native
+callbacks use UTF-8 byte offsets and can express a full editor replacement
+as one edit. The terminal keeps its native built-in insertion conventions.
 
 Replacement and restoration use the existing draft buffer and callbacks.
 Expanded paste text, cursor, undo history, autocomplete, and open dialog
