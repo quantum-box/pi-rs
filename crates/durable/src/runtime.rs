@@ -2391,6 +2391,11 @@ pub fn conversation_wake(
 }
 
 impl Conversation {
+    /// Identity of the current model context, changed when it is compacted or reset.
+    pub fn context_generation(&self) -> Option<Uuid> {
+        self.context_generation
+    }
+
     /// The persisted destination, if this submission was admitted with one.
     pub fn submission_notification(&self, id: Uuid) -> Option<&SubmissionNotify> {
         self.submission_notifications.get(&id)
@@ -8349,7 +8354,7 @@ impl Harness {
         let mut persisted = state.clone();
         persisted.messages.clear();
         let value = serde_json::to_vec(&persisted)?;
-        let mut event = serde_json::json!({"_transcript": state.transcript, "submissions": state.submissions, "aborted_generations": state.aborted_generations, "resets": state.resets, "abort_requested": state.abort_requested, "application_writes": state.application_writes, "tool_results": state.tool_results});
+        let mut event = serde_json::json!({"_transcript": state.transcript, "submissions": state.submissions, "aborted_generations": state.aborted_generations, "resets": state.resets, "abort_requested": state.abort_requested, "application_writes": state.application_writes, "tool_results": state.tool_results, "context_generation": state.context_generation});
         let reset_baseline: Option<serde_json::Value> = if state.pending_reset_blocks.is_empty() {
             None
         } else {
@@ -24469,6 +24474,13 @@ impl Scheduler {
         interval: Duration,
     ) -> Result<CommittedViewWatch, Error> {
         self.harness.watch_committed_view(id, after, interval)
+    }
+    /// Read the next committed view without waiting for a future observation.
+    pub fn next_committed_view(
+        &self,
+        cursor: &CommittedViewCursor,
+    ) -> Result<Option<CommittedViewFrame>, Error> {
+        self.harness.next_committed_view(cursor)
     }
     pub fn watch_view(
         &self,

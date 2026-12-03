@@ -910,6 +910,160 @@ fn coding_tool_calls_are_committed_and_reopened_through_rpc() {
     provider.join().unwrap();
 }
 
+#[test]
+fn coding_tool_events_continue_after_context_overflow_compaction() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}/v1/responses", listener.local_addr().unwrap());
+    let provider = thread::spawn(move || {
+        for step in 0..6 {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let mut socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "provider request {step} timed out"
+                        );
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("accept provider request: {error}"),
+                }
+            };
+            socket.set_nonblocking(false).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut length = None;
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = Some(value.trim().parse().unwrap());
+                }
+            }
+            let mut request = vec![0; length.unwrap()];
+            reader.read_exact(&mut request).unwrap();
+            let (status, content_type, body) = if step == 2 {
+                ("400 Bad Request", "application/json", json!({"error":{"code":"context_length_exceeded","message":"context too long"}}).to_string())
+            } else {
+                let events = if step == 0 || step == 4 {
+                    let call = json!({"type":"function_call", "call_id":if step == 0 {"before"} else {"after"}, "name":"read", "arguments":json!({"path":"fixture.txt"}).to_string()});
+                    vec![
+                        json!({"type":"response.output_item.added","output_index":0,"item":call}),
+                        json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":call["arguments"]}),
+                        json!({"type":"response.completed","response":{"status":"completed","output":[call],"usage":{"input_tokens":1,"output_tokens":1}}}),
+                    ]
+                } else {
+                    let answer = match step {
+                        1 => "first answer",
+                        3 => "summary",
+                        _ => "second answer",
+                    };
+                    vec![
+                        json!({"type":"response.output_text.delta","output_index":0,"delta":answer}),
+                        json!({"type":"response.completed","response":{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":answer}]}],"usage":{"input_tokens":1,"output_tokens":1}}}),
+                    ]
+                };
+                (
+                    "200 OK",
+                    "text/event-stream",
+                    events
+                        .into_iter()
+                        .map(|event| format!("data: {event}\n\n"))
+                        .collect(),
+                )
+            };
+            write!(socket, "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("fixture.txt"), "contents").unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pi-rs-durable"))
+        .env("OPENAI_API_KEY", "fixture-key")
+        .args([
+            "--endpoint",
+            &endpoint,
+            "--rpc",
+            "--model",
+            "fixture",
+            "--db",
+        ])
+        .arg(dir.path().join("db"))
+        .arg("--coding-tools")
+        .arg(dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (send, receive) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            if send
+                .send(serde_json::from_str::<Value>(&line.unwrap()).unwrap())
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    writeln!(
+        stdin,
+        "{}",
+        json!({"type":"prompt", "message":"read first"})
+    )
+    .unwrap();
+    let mut events = Vec::new();
+    let mut ends = 0;
+    while ends < 2 {
+        let event = match receive.recv_timeout(Duration::from_secs(60)) {
+            Ok(event) => event,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("RPC did not finish both turns: {error}");
+            }
+        };
+        if event["type"] == "agent_end" {
+            ends += 1;
+            if ends == 1 {
+                writeln!(
+                    stdin,
+                    "{}",
+                    json!({"type":"prompt", "message":"read again"})
+                )
+                .unwrap();
+            }
+        }
+        events.push(event);
+    }
+    drop(stdin);
+    let status = child.wait().unwrap();
+    reader.join().unwrap();
+    provider.join().unwrap();
+    assert!(status.success());
+    for call in ["before", "after"] {
+        for kind in ["tool_execution_start", "tool_execution_end"] {
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| event["type"] == kind && event["toolCallId"] == call)
+                    .count(),
+                1,
+                "{call} {kind}: {events:#?}"
+            );
+        }
+    }
+}
+
 fn frames(output: Output) -> Vec<Value> {
     assert!(
         output.status.success(),

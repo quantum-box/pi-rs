@@ -9,8 +9,8 @@ use pi_rs_core::{CancellationToken, Invocation, Message, Outcome, ToolCall};
 use pi_rs_durable::images::{BuiltinImageProcessor, UserImageAdmission};
 use pi_rs_durable::progress;
 use pi_rs_durable::runtime::{
-    AdmissionError, AdmissionOptions, Conversation, ConversationStatusView, Error, InputMode,
-    OnAbort, QueueMode, Scheduler, Status, Submission, ToolAttempt,
+    AdmissionError, AdmissionOptions, CommittedViewCursor, Conversation, ConversationStatusView,
+    Error, InputMode, OnAbort, QueueMode, Scheduler, Status, Submission, ToolAttempt,
 };
 use pi_rs_durable::tool_progress;
 use pi_rs_durable::worker_activity::WorkerKind;
@@ -242,11 +242,15 @@ pub(super) async fn run(
             Turn::start(input)
         })
         .transpose()?;
+    let mut tools = if model.has_coding_tools {
+        Some(ToolEvents::new(scheduler, id, &state)?)
+    } else {
+        None
+    };
     let mut watching = state.has_runnable_input();
     if watching {
         scheduler.schedule(id);
     }
-    let mut tools = model.has_coding_tools.then(|| ToolEvents::new(&state));
     let mut input = input_reader();
     let mut input_open = true;
     let mut poll = tokio::time::interval(Duration::from_millis(50));
@@ -332,7 +336,7 @@ async fn respond(
         "prompt" | "steer" | "follow_up" => {
             let state = prepare_input_adapter(scheduler, id, has_image_adapter)
                 .map_err(io::Error::other)?;
-            publish_turns(&state, active, seen, tools, None, true, None)?;
+            publish_turns(scheduler, &state, active, seen, tools, None, true, None)?;
             let idle_queue = command != "prompt" && !state.input_run_active();
             let mut result = submit_input(scheduler, &state, command, &request, false).await;
             if matches!(result, Err(Error::Admission(AdmissionError::Idle)))
@@ -343,7 +347,7 @@ async fn respond(
                 // before admission can clear its persisted failure record.
                 let settled = prepare_input_adapter(scheduler, id, has_image_adapter)
                     .map_err(io::Error::other)?;
-                publish_turns(&settled, active, seen, tools, None, true, None)?;
+                publish_turns(scheduler, &settled, active, seen, tools, None, true, None)?;
                 result = submit_input(scheduler, &settled, command, &request, true)
                     .await.map(|(id, _)| (id, false));
             }
@@ -392,7 +396,7 @@ async fn respond(
                 let settled = scheduler.wait(id).await;
                 let state = scheduler.conversation(id).map_err(io::Error::other)?;
                 publish_turns(
-                    &state, active, seen, tools, None, false,
+                    scheduler, &state, active, seen, tools, None, false,
                     settled.as_ref().err().map(ToString::to_string),
                 )?;
                 settled.map(|_| None).map_err(|error| error.to_string())
@@ -633,14 +637,25 @@ async fn advance(
     } else {
         view.state.clone()
     };
-    publish_turns(&state, active, seen, tools, Some(&view), running, failure)?;
+    publish_turns(
+        scheduler,
+        &state,
+        active,
+        seen,
+        tools,
+        Some(&view),
+        running,
+        failure,
+    )?;
     if let Some(tools) = tools {
         tools.publish_progress(&state, tool_attempt, view.tool_progress.as_ref())?;
     }
     Ok(running)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn publish_turns(
+    scheduler: &Scheduler,
     state: &Conversation,
     active: &mut Option<Turn>,
     seen: &mut HashSet<Uuid>,
@@ -684,7 +699,7 @@ fn publish_turns(
             .status;
         turn.emit_joined_inputs(state, seen, status)?;
         if let Some(tools) = tools {
-            tools.publish(state, turn)?;
+            tools.publish(scheduler, state, turn)?;
         }
         if running && !matches!(status, Status::Done { .. } | Status::Unanswered { .. }) {
             if let Some(view) = view {
@@ -734,19 +749,31 @@ struct PendingToolTurn {
 
 struct ToolEvents {
     delivered: usize,
+    cursor: CommittedViewCursor,
+    previous_messages: Vec<Message>,
+    previous_projection: Value,
+    generation: Option<Uuid>,
     answered_submission: Option<Uuid>,
     partial: Option<(ToolAttempt, Value)>,
     pending_turn: Option<PendingToolTurn>,
 }
 
 impl ToolEvents {
-    fn new(state: &Conversation) -> Self {
-        Self {
-            delivered: messages(state).len(),
+    fn new(scheduler: &Scheduler, id: Uuid, state: &Conversation) -> io::Result<Self> {
+        let watch = scheduler
+            .watch_committed_view(id, None, Duration::from_millis(50))
+            .map_err(io::Error::other)?;
+        let (initial, generation) = projected_snapshot(state, &watch.initial.value)?;
+        Ok(Self {
+            delivered: messages_at(&initial, generation).len(),
+            cursor: watch.initial.cursor.clone(),
+            previous_projection: projection_key(&initial, generation),
+            previous_messages: initial.messages,
+            generation,
             answered_submission: None,
             partial: None,
             pending_turn: None,
-        }
+        })
     }
 
     fn finish_pending_turn(&mut self) -> io::Result<()> {
@@ -787,11 +814,58 @@ impl ToolEvents {
         Ok(())
     }
 
-    fn publish(&mut self, state: &Conversation, turn: &mut Turn) -> io::Result<()> {
+    fn publish(
+        &mut self,
+        scheduler: &Scheduler,
+        state: &Conversation,
+        turn: &mut Turn,
+    ) -> io::Result<()> {
         if self.answered_submission == Some(turn.submission) {
             return Ok(());
         }
-        let history = messages(state);
+        let target = projection_key(state, state.context_generation());
+        if self.previous_projection == target {
+            return Ok(());
+        }
+        while let Some(frame) = scheduler
+            .next_committed_view(&self.cursor)
+            .map_err(io::Error::other)?
+        {
+            let (snapshot, generation) = projected_snapshot(state, &frame.value)?;
+            let projection = projection_key(&snapshot, generation);
+            if generation != self.generation
+                && !snapshot.messages.starts_with(&self.previous_messages)
+            {
+                if self.pending_turn.is_some() {
+                    return Err(io::Error::other(
+                        "context changed during an unfinished tool turn",
+                    ));
+                }
+                // All earlier observations were consumed in commit order. The
+                // replacement contains retained messages and a summary, not a
+                // new tool turn; later observations begin after this boundary.
+                self.delivered = messages_at(&snapshot, generation).len();
+            } else {
+                self.publish_snapshot(&snapshot, generation, turn)?;
+            }
+            self.previous_messages = snapshot.messages;
+            self.previous_projection = projection.clone();
+            self.generation = generation;
+            self.cursor = frame.cursor;
+            if projection == target || self.answered_submission == Some(turn.submission) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn publish_snapshot(
+        &mut self,
+        state: &Conversation,
+        generation: Option<Uuid>,
+        turn: &mut Turn,
+    ) -> io::Result<()> {
+        let history = messages_at(state, generation);
         for (index, message) in history.iter().enumerate().skip(self.delivered) {
             self.delivered = index + 1;
             if let Some(invocations) = message["durableInvocations"].as_array() {
@@ -859,7 +933,54 @@ impl ToolEvents {
     }
 }
 
+fn projected_snapshot(
+    current: &Conversation,
+    value: &Value,
+) -> io::Result<(Conversation, Option<Uuid>)> {
+    let mut snapshot = current.clone();
+    snapshot.messages = serde_json::from_value(value["messages"].clone())?;
+    snapshot.content_blocks = match value.get("content_blocks") {
+        Some(blocks) => serde_json::from_value(blocks.clone())?,
+        None => Default::default(),
+    };
+    snapshot.tool_results = serde_json::from_value(value["tool_results"].clone())?;
+    snapshot.submissions = serde_json::from_value(value["submissions"].clone())?;
+    let generation = match value.get("context_generation") {
+        Some(value) => serde_json::from_value(value.clone())?,
+        None => current.context_generation(),
+    };
+    Ok((snapshot, generation))
+}
+
+fn projection_key(state: &Conversation, generation: Option<Uuid>) -> Value {
+    json!({
+        "messages": state.messages,
+        "content_blocks": state.content_blocks,
+        "tool_results": state.tool_results,
+        "submissions": state.submissions,
+        "context_generation": generation,
+    })
+}
+
+fn projected_call_id(generation: Option<Uuid>, index: usize, ordinal: usize) -> Uuid {
+    let Some(generation) = generation else {
+        return Uuid::from_u128(((index as u128) << 64) | (ordinal as u128 + 1));
+    };
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    digest.update(b"pi-rs durable RPC invocation\0");
+    digest.update(generation.as_bytes());
+    digest.update((index as u64).to_be_bytes());
+    digest.update((ordinal as u64).to_be_bytes());
+    let bytes = digest.finalize();
+    Uuid::from_bytes(bytes[..16].try_into().expect("SHA-256 has 16 bytes"))
+}
+
 fn messages(state: &Conversation) -> Vec<Value> {
+    messages_at(state, state.context_generation())
+}
+
+fn messages_at(state: &Conversation, generation: Option<Uuid>) -> Vec<Value> {
     let mut pending: HashMap<&str, VecDeque<Invocation>> = HashMap::new();
     let mut metadata_by_block = HashMap::new();
     let mut legacy_metadata: HashMap<&str, VecDeque<_>> = HashMap::new();
@@ -892,9 +1013,7 @@ fn messages(state: &Conversation) -> Vec<Value> {
                             // A transcript-occurrence identity for rendering. Provider
                             // call IDs may repeat in one conversation.
                             let invocation = Invocation {
-                                operation_id: Uuid::from_u128(
-                                    ((index as u128) << 64) | (ordinal as u128 + 1),
-                                ),
+                                operation_id: projected_call_id(generation, index, ordinal),
                                 call: call.clone(),
                             };
                             pending
