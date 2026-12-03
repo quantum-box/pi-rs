@@ -2122,7 +2122,7 @@ impl Agent<'_> {
             next_request_index += 1;
             let update = session.wait_with_live_model(observer, async { tokio::select! {
                 biased;
-                _ = cancel.cancelled() => return Err(Error::Cancelled),
+                _ = cancel.cancelled() => Err(Error::Cancelled),
                 update = platform_time::timeout(self.limits.model_timeout, runtime_registry.refreshed()) => update.unwrap_or_else(|_| Err(Error::Config("tool catalog refresh timed out".into()))),
             } }).await?;
             if let Some(update) = update {
@@ -2417,7 +2417,7 @@ impl Agent<'_> {
                 let mutable_headers = header_hooks.is_some();
                 let preparation = session.wait_with_live_model(observer, async { tokio::select! {
                     biased;
-                    _ = cancel.cancelled() => return Err(Error::Cancelled),
+                    _ = cancel.cancelled() => Err(Error::Cancelled),
                     result = platform_time::timeout(
                         active.limits.model_timeout,
                         crate::provider_hooks::ProviderHooks::scope(
@@ -6308,7 +6308,7 @@ impl Agent<'_> {
         let prepared = session.wait_with_live_model(observer, async {
             tokio::select! {
             biased;
-            _ = cancel.cancelled() => return Err(Error::Cancelled),
+            _ = cancel.cancelled() => Err(Error::Cancelled),
             result = platform_time::timeout(self.limits.model_timeout, self.model.prepare_context(&request)) =>
                 result.map_err(|_| Error::Config("model preparation timed out".into()))?,
         }

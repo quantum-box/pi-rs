@@ -535,9 +535,10 @@ pub(super) fn run(
             }
             continue;
         }
+        let live_thinking = request["type"] == "set_thinking_level" && busy(&worker);
         if (!pending_inputs.is_empty() || !pending_modes.is_empty())
             && requires_idle(request["type"].as_str().unwrap_or_default())
-            && !(request["type"] == "set_thinking_level" && busy(&worker))
+            && !live_thinking
         {
             response(
                 &request,
