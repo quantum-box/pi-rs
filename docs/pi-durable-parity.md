@@ -210,7 +210,9 @@ P0 means recovery/effect safety or fundamental execution semantics; P1 means cor
 **Historical view-watch checkpoint:** `watch_view` returns the bounded view at attachment
 and polls for changed committed conversation state and generation progress. It
 has no frame queue: slow readers get a replacement snapshot and can miss
-intermediate commits. Stop, explicit abort and cancellation through `next_with_cancel` expose the first end reason; source read failures also end the watch with an error reason. Unlike upstream's [watch](https://github.com/earendil-works/pi/blob/main/packages/durable/README.md#watching-a-conversation), it has no per-commit Chord operations or callback,
+intermediate commits. Both view-watch types offer `into_parts` to transfer the
+initial value to the caller, leaving a watch that does not retain it. The
+existing public `initial` field remains available on unsplit watches. Stop, explicit abort and cancellation through `next_with_cancel` expose the first end reason; source read failures also end the watch with an error reason. Unlike upstream's [watch](https://github.com/earendil-works/pi/blob/main/packages/durable/README.md#watching-a-conversation), it has no per-commit Chord operations or callback,
 and does not end when its originating handle closes. Later merged-watch checkpoints
 describe the separate opt-in callback, operation and source-close support. See
 the durable README for ownership, cancellation, memory and persistence limitations.
