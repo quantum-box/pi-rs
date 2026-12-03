@@ -34,6 +34,7 @@ struct Profile {
     base_url: Option<String>,
     configured_cloudflare_base: Option<String>,
     provider_endpoints: BTreeSet<String>,
+    model_credential_endpoints: Option<BTreeSet<String>>,
     api_key: Option<String>,
     headers: BTreeMap<String, String>,
     auth_header: bool,
@@ -41,6 +42,19 @@ struct Profile {
     models: Vec<ConfiguredModel>,
     model_endpoints: BTreeMap<String, String>,
     overrides: BTreeMap<String, ModelMetadata>,
+}
+
+impl Profile {
+    fn configured_credential_matches(&self, endpoint: &str) -> bool {
+        self.model_credential_endpoints
+            .as_ref()
+            .unwrap_or(&self.provider_endpoints)
+            .contains(endpoint)
+    }
+
+    fn scopes_provider_headers(&self) -> bool {
+        self.provider.id() == "baseten" || self.model_credential_endpoints.is_some()
+    }
 }
 
 #[derive(Clone, Default, PartialEq)]
@@ -951,7 +965,7 @@ impl Profiles {
         cloudflare_gateway_route: Option<super::cloudflare_gateway::Route>,
         env: impl Fn(&str) -> Option<String>,
     ) -> Result<Self> {
-        use super::operation_models::{Catalogue, pi_operation_defaults};
+        use super::operation_models::{Catalogue, configured_model_binding, pi_operation_defaults};
 
         let empty = serde_json::Map::new();
         let providers = match data.get("providers") {
@@ -994,17 +1008,6 @@ impl Profiles {
                 providers.insert(name.clone(), serde_json::json!({"models": models}));
             }
         }
-        if let Some((_, entry)) = providers
-            .iter_mut()
-            .find(|(name, _)| name.eq_ignore_ascii_case("baseten"))
-            && operations.baseten_operations_own_credentials(entry)
-            && let Some(profile) = entry.as_object_mut()
-        {
-            // Model-only credentials were bound by the operation catalogue.
-            for field in ["apiKey", "authHeader", "headers"] {
-                profile.remove(field);
-            }
-        }
         configure_azure(&mut providers, env)?;
         configure_cloudflare_workers(&mut providers, account)?;
         if let Some(route) = &cloudflare_gateway_route {
@@ -1038,6 +1041,13 @@ impl Profiles {
         let mut entries = BTreeMap::new();
         for (name, entry) in &providers {
             let builtin = Provider::named(name);
+            let id = name.to_ascii_lowercase();
+            // Derive the credential scope from the original user models, before
+            // filtering by API or adding the built-in chat and operation routes.
+            let model_binding = (id == "baseten" || builtin.is_none())
+                .then(|| configured_providers.get(name))
+                .flatten()
+                .and_then(|configured| configured_model_binding(&id, configured));
             let provider = if let Some(provider) = &builtin {
                 if provider.id() == "openai" && entry["api"] == "openai-completions" {
                     Provider::Custom {
@@ -1059,6 +1069,7 @@ impl Profiles {
                     return Err(Error::Config("invalid custom model provider name".into()));
                 }
                 if entry["baseUrl"].as_str().is_none()
+                    && model_binding.is_none()
                     && !configured_providers
                         .get(name)
                         .is_some_and(pi_operation_defaults)
@@ -1097,6 +1108,7 @@ impl Profiles {
                 |base| endpoint_from_base(&provider, provider.adapter(), base),
             )?;
             let mut provider_endpoints = BTreeSet::from([endpoint.clone()]);
+            let mut chat_adapters = vec![provider.adapter()];
             profile
                 .models
                 .retain(|model| model.kind.as_deref().is_none_or(|kind| kind == "chat"));
@@ -1125,6 +1137,17 @@ impl Profiles {
                         ))
                     })?,
                 };
+                if builtin.is_none() && profile.base_url.is_none() && model.base_url.is_none() {
+                    return Err(Error::Config(format!(
+                        "model {}/{} requires baseUrl for the {} API",
+                        provider.id(),
+                        model.id,
+                        adapter.api()
+                    )));
+                }
+                if !chat_adapters.contains(&adapter) {
+                    chat_adapters.push(adapter);
+                }
                 if let Some(base) = profile.base_url.as_deref() {
                     provider_endpoints.insert(endpoint_from_base(&provider, adapter, base)?);
                 } else if let Some(official) = builtin_chat::find(provider.id())
@@ -1177,6 +1200,9 @@ impl Profiles {
                     let Some(adapter) = model.api.as_deref().and_then(Adapter::named) else {
                         continue;
                     };
+                    if !chat_adapters.contains(&adapter) {
+                        chat_adapters.push(adapter);
+                    }
                     let endpoint =
                         match (profile.base_url.as_deref(), builtin.endpoint_for(adapter)) {
                             (Some(base), official)
@@ -1202,6 +1228,15 @@ impl Profiles {
                 metadata.validate(&provider, adapter, id)?;
                 metadata.headers = validate_headers(std::mem::take(&mut metadata.headers))?;
             }
+            let model_credential_endpoints = model_binding
+                .map(|binding| {
+                    binding
+                        .iter()
+                        .flat_map(|base| chat_adapters.iter().map(move |adapter| (base, *adapter)))
+                        .map(|(base, adapter)| endpoint_from_base(&provider, adapter, base))
+                        .collect::<Result<BTreeSet<_>>>()
+                })
+                .transpose()?;
             let configured_cloudflare_base = configured_providers
                 .get(name)
                 .filter(|configured| {
@@ -1224,6 +1259,7 @@ impl Profiles {
                         base_url: profile.base_url,
                         configured_cloudflare_base,
                         provider_endpoints,
+                        model_credential_endpoints,
                         api_key: profile.api_key,
                         headers: validate_headers(profile.headers)?,
                         auth_header: profile.auth_header,
@@ -1388,7 +1424,7 @@ impl Profiles {
         let key = profile
             .api_key
             .as_deref()
-            .filter(|_| profile.provider_endpoints.contains(endpoint))?;
+            .filter(|_| profile.configured_credential_matches(endpoint))?;
         Credential::configured(key)
     }
 
@@ -1404,11 +1440,16 @@ impl Profiles {
         endpoint: &str,
         model: Option<&str>,
     ) -> RequestHeaders {
-        let Some(profile) = self.entries.get(provider.id()).filter(|profile| {
+        let matches_model_route = |profile: &Profile| {
             profile.endpoint == endpoint
                 || model
                     .and_then(|id| profile.model_endpoints.get(id))
                     .is_some_and(|value| value == endpoint)
+        };
+        let Some(profile) = self.entries.get(provider.id()).filter(|profile| {
+            matches_model_route(profile)
+                || (profile.scopes_provider_headers()
+                    && profile.configured_credential_matches(endpoint))
         }) else {
             let values = builtin_chat::find(provider.id())
                 .filter(|builtin| builtin.is_official_endpoint(endpoint))
@@ -1420,13 +1461,21 @@ impl Profiles {
                 ..RequestHeaders::default()
             };
         };
-        let mut configured = profile.headers.clone();
-        if let Some(metadata) = model.and_then(|id| self.model(provider, id)) {
+        let inherit =
+            !profile.scopes_provider_headers() || profile.configured_credential_matches(endpoint);
+        let mut configured = if inherit {
+            profile.headers.clone()
+        } else {
+            BTreeMap::new()
+        };
+        if matches_model_route(profile)
+            && let Some(metadata) = model.and_then(|id| self.model(provider, id))
+        {
             configured.extend(metadata.headers);
         }
         RequestHeaders {
             values: configured,
-            auth_header: profile.auth_header,
+            auth_header: inherit && profile.auth_header,
             env: None,
         }
     }

@@ -574,10 +574,12 @@ and joey-1 as classifiers through `models.classify()`. Their
 `https://inference.baseten.co/v1/systemone` and `BASETEN_API_KEY` or the saved
 official Baseten provider key. Images go into the request state as data URLs
 without the TypeSafe opt-in header. Custom endpoints retain the wire format
-and require credentials scoped to their own route. In an operations-only
-profile without a provider `baseUrl`, a shared model URL binds the provider
-key and headers to that route, including mixtures of classifiers and image
-models. Credentials for a custom route stay off the official routes.
+and require credentials scoped to their own route. Without a provider
+`baseUrl`, a single URL explicitly shared by all configured models binds the
+provider key and headers to the matching chat, classifier, and image routes.
+When model-level URLs are used, differing URLs or an omitted URL leave the
+shared credentials unbound. Official Baseten routes can still use
+`BASETEN_API_KEY`.
 
 The entries follow [Pi commit `1a6fcaeb09`](https://github.com/earendil-works/pi/commit/1a6fcaeb09e7f809daa6f35855515780cd24239f)
 and the [published Pi classifier catalog revision](https://pi.dev/api/models/revisions/sha256-3eedf0d8fcb16b2b3ef4ff8ac176e96daff98e9260638841025afbd5b020eb3a?types=classifier).

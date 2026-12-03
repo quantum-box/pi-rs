@@ -820,7 +820,7 @@ fn model_level_binding(provider: &Value) -> Option<Option<String>> {
         .map(|_| unambiguous_model_base(provider))
 }
 
-fn configured_model_binding(name: &str, provider: &Value) -> Option<Option<String>> {
+pub(super) fn configured_model_binding(name: &str, provider: &Value) -> Option<Option<String>> {
     if provider["baseUrl"].as_str().is_some() || pi_operation_defaults(provider) {
         return None;
     }
@@ -828,40 +828,22 @@ fn configured_model_binding(name: &str, provider: &Value) -> Option<Option<Strin
         "cloudflare-workers-ai" => provider["models"]
             .as_array()
             .and_then(|models| cloudflare_model_binding(models)),
-        "baseten" | "vercel-ai-gateway" | "github-copilot" | "opencode-go" => {
-            model_level_binding(provider)
-        }
-        _ => None,
-    }
-}
-
-impl Catalogue {
-    pub(super) fn baseten_operations_own_credentials(&self, provider: &Value) -> bool {
-        let Some(binding) = configured_model_binding("baseten", provider) else {
-            return false;
-        };
-        let Some(models) = provider["models"].as_array().filter(|models| {
-            models
-                .iter()
-                .all(|model| matches!(model["type"].as_str(), Some("classifier" | "image")))
-        }) else {
-            return false;
-        };
-        // An ambiguous model-only binding cannot authorize inherited chat
-        // credentials. For a single binding, use the resolved operation routes.
-        binding.is_none()
-            || !self.0.iter().any(|entry| {
-                entry.provider == "baseten"
-                    && entry.is_official()
-                    && models.iter().any(|model| {
-                        model["id"] == entry.model.id
-                            && matches!(
-                                (model["type"].as_str(), entry.api.kind()),
-                                (Some("classifier"), Kind::Classifier)
-                                    | (Some("image"), Kind::Image)
-                            )
-                    })
+        "baseten" => model_level_binding(provider).map(|binding| {
+            binding.map(|base| {
+                let official = official_base("baseten").expect("Baseten official base");
+                if ["systemone", "chat/completions"]
+                    .into_iter()
+                    .any(|route| base == format!("{official}/{route}"))
+                {
+                    official.to_owned()
+                } else {
+                    base
+                }
             })
+        }),
+        "vercel-ai-gateway" | "github-copilot" | "opencode-go" => model_level_binding(provider),
+        _ if official_base(name).is_none() => model_level_binding(provider),
+        _ => None,
     }
 }
 
@@ -3558,6 +3540,232 @@ mod tests {
                 assert!(headers.starts_with(&format!("post {path} ")));
                 assert!(headers.contains("\r\nauthorization: bearer custom-key"));
                 assert!(headers.contains("\r\nx-fixture-secret: custom-header"));
+            }
+        }
+        check_baseten_shared_credentials_across_model_routes(&args, &keys);
+    }
+
+    #[test]
+    fn explicit_baseten_official_classifier_endpoint_binds_official_chat() {
+        use super::super::model_profiles::Profiles;
+
+        let profiles = Profiles::parse(&json!({"providers":{"BaSeTeN":{
+            "apiKey":"explicit-official-key","headers":{"x-fixture-secret":"explicit-official"},
+            "models":[{"id":"official-classifier","type":"classifier","api":"typesafe-system-one",
+                "baseUrl":"https://inference.baseten.co/v1/systemone/"}],
+        }}}))
+        .unwrap();
+        let provider = profiles.provider("baseten").unwrap();
+        let endpoint = profiles.endpoint(&provider);
+        assert_eq!(
+            profiles.credential(&provider, endpoint).unwrap().literal(),
+            Some("explicit-official-key")
+        );
+        assert_eq!(
+            profiles
+                .header_settings(&provider, endpoint, None)
+                .static_headers(&provider, None)
+                .unwrap()["x-fixture-secret"],
+            "explicit-official"
+        );
+        let entry = profiles
+            .operations()
+            .0
+            .iter()
+            .find(|entry| entry.model.id == "official-classifier")
+            .unwrap();
+        assert!(entry.is_official());
+        assert_eq!(entry.api_key.as_deref(), Some("explicit-official-key"));
+        assert_eq!(entry.model.headers["x-fixture-secret"], "explicit-official");
+    }
+
+    fn check_baseten_shared_credentials_across_model_routes(args: &Cli, keys: &Keys) {
+        use super::super::model_profiles::Profiles;
+
+        const OFFICIAL: &str = "https://inference.baseten.co/v1";
+        const CUSTOM: &str = "http://127.0.0.1:1/relay/v1";
+        const OTHER: &str = "http://127.0.0.1:1/other/v1";
+        let model_specs = [
+            ("chat", "openai-completions", "chat/completions"),
+            ("classifier", "typesafe-system-one", "systemone"),
+            ("image", "openrouter-images", "chat/completions"),
+        ];
+        let mut saved = args.clone();
+        saved.model_keys = Keys::parse(&json!({"baseten":{
+            "type":"api_key","key":"saved-official-key","env":{"BASE_FIXTURE":"official"},
+        }}));
+        for name in ["baseten", "BaSeTeN", "baseten-relay"] {
+            let provider_id = name.to_ascii_lowercase();
+            let built_in = provider_id == "baseten";
+            for mask in [7_u8, 1, 2, 3, 4, 5, 6] {
+                for (scope, bases, provider_base) in [
+                    (Some(CUSTOM), [CUSTOM; 3], None),
+                    (Some(OFFICIAL), [OFFICIAL; 3], None),
+                    (None, [CUSTOM, OTHER, CUSTOM], None),
+                    (None, [CUSTOM, OFFICIAL, OFFICIAL], None),
+                    (Some(OFFICIAL), [CUSTOM; 3], Some(OFFICIAL)),
+                    (Some(CUSTOM), [CUSTOM, OTHER, CUSTOM], Some(CUSTOM)),
+                ] {
+                    if !built_in && provider_base.is_some() {
+                        continue;
+                    }
+                    let models: Vec<_> = model_specs
+                        .iter()
+                        .zip(bases)
+                        .enumerate()
+                        .filter(|(index, _)| mask & (1 << index) != 0)
+                        .map(|(_, ((kind, api, _), base))| {
+                            json!({
+                                "id": format!("fixture-{kind}"),
+                                "type": kind, "api": api, "baseUrl": base,
+                                "headers": {"x-model-fixture": kind},
+                            })
+                        })
+                        .collect();
+                    let binding = provider_base.or_else(|| {
+                        let first = models[0]["baseUrl"].as_str()?;
+                        models
+                            .iter()
+                            .all(|model| model["baseUrl"] == first)
+                            .then_some(first)
+                    });
+                    if let Some(scope) = scope {
+                        assert_eq!(binding, Some(scope));
+                    }
+                    let mut config = json!({"apiKey":"custom-key","authHeader":true,
+                        "headers":{"x-fixture-secret":"custom-header"},"models":models});
+                    if let Some(base) = provider_base {
+                        config["baseUrl"] = json!(base);
+                    }
+                    let profiles = Profiles::parse(&json!({"providers":{name:config}}))
+                        .unwrap_or_else(|error| panic!("{name} {mask} {bases:?}: {error}"));
+                    let official = profiles.provider("baseten").unwrap();
+                    let official_endpoint = profiles
+                        .model_endpoint(&official, "zai-org/GLM-5.2")
+                        .unwrap_or_else(|| profiles.endpoint(&official));
+                    let expected_official_base = if built_in {
+                        provider_base.unwrap_or(OFFICIAL)
+                    } else {
+                        OFFICIAL
+                    };
+                    assert_eq!(
+                        official_endpoint,
+                        format!("{expected_official_base}/chat/completions")
+                    );
+                    let shares_official = built_in && binding == Some(expected_official_base);
+                    let headers = profiles
+                        .header_settings(&official, official_endpoint, Some("zai-org/GLM-5.2"))
+                        .static_headers(&official, Some("test-token"))
+                        .unwrap();
+                    assert_eq!(
+                        headers.contains_key("x-fixture-secret"),
+                        shares_official,
+                        "{name} {mask} {bases:?}"
+                    );
+                    assert_eq!(headers.contains_key("authorization"), shares_official);
+                    assert_eq!(
+                        args.configured_model_credential_for_profiles(
+                            &profiles,
+                            &official,
+                            official_endpoint
+                        )
+                        .unwrap()
+                        .literal(),
+                        Some(if shares_official {
+                            "custom-key"
+                        } else {
+                            "official-env-key"
+                        }),
+                        "{name} {mask} {bases:?}",
+                    );
+                    for (index, ((kind, _, route), base)) in
+                        model_specs.iter().zip(bases).enumerate()
+                    {
+                        if mask & (1 << index) == 0 {
+                            continue;
+                        }
+                        let id = format!("fixture-{kind}");
+                        let shares = binding == Some(base);
+                        let expected_key = if shares {
+                            Some("custom-key")
+                        } else if built_in && base == OFFICIAL {
+                            Some("official-env-key")
+                        } else {
+                            None
+                        };
+                        let expected_endpoint = format!("{base}/{route}");
+                        if *kind == "chat" {
+                            let provider = profiles.provider(&provider_id).unwrap();
+                            let endpoint = profiles.model_endpoint(&provider, &id).unwrap();
+                            assert_eq!(endpoint, expected_endpoint);
+                            let headers = profiles
+                                .header_settings(&provider, endpoint, Some(&id))
+                                .static_headers(&provider, Some("test-token"))
+                                .unwrap();
+                            assert_eq!(
+                                headers.contains_key("x-fixture-secret"),
+                                shares,
+                                "{name} {mask} {bases:?}"
+                            );
+                            assert_eq!(headers["x-model-fixture"], *kind);
+                            if built_in && provider_base.is_none() && base != OFFICIAL {
+                                assert!(
+                                    saved
+                                        .model_keys
+                                        .environment(&provider, endpoint, &profiles)
+                                        .is_none()
+                                );
+                                assert_eq!(
+                                    saved
+                                        .configured_model_credential_for_profiles(
+                                            &profiles, &provider, endpoint
+                                        )
+                                        .as_ref()
+                                        .and_then(Credential::literal),
+                                    expected_key,
+                                );
+                            }
+                            assert_eq!(headers.contains_key("authorization"), shares);
+                            let endpoint_headers = profiles
+                                .header_settings(&provider, endpoint, None)
+                                .static_headers(&provider, Some("test-token"))
+                                .unwrap();
+                            assert_eq!(endpoint_headers.contains_key("x-fixture-secret"), shares);
+                            assert!(!endpoint_headers.contains_key("x-model-fixture"));
+                            assert_eq!(
+                                args.configured_model_credential_for_profiles(
+                                    &profiles, &provider, endpoint
+                                )
+                                .as_ref()
+                                .and_then(Credential::literal),
+                                expected_key,
+                                "{name} {mask} {bases:?}",
+                            );
+                        } else {
+                            let entry = profiles
+                                .operations()
+                                .0
+                                .iter()
+                                .find(|entry| entry.provider == provider_id && entry.model.id == id)
+                                .unwrap();
+                            assert_eq!(entry.endpoint.as_str(), expected_endpoint);
+                            assert_eq!(
+                                entry.model.headers.contains_key("x-fixture-secret"),
+                                shares,
+                                "{name} {mask} {bases:?}"
+                            );
+                            assert_eq!(entry.model.headers["x-model-fixture"], *kind);
+                            assert_eq!(
+                                entry
+                                    .credential(keys)
+                                    .as_ref()
+                                    .and_then(Credential::literal),
+                                expected_key,
+                                "{name} {mask} {bases:?}"
+                            );
+                        }
+                    }
+                }
             }
         }
     }
