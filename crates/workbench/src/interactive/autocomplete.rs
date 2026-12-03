@@ -1,4 +1,6 @@
 //! Correlate background autocomplete calls with the draft that requested them.
+use std::ops::Range;
+
 use crossterm::event::KeyEvent;
 use pi_rs::{
     AutocompleteCall, AutocompleteCallback, AutocompleteDraft, AutocompleteReply,
@@ -98,15 +100,10 @@ pub(super) fn natural_builtin(view: &View) -> bool {
         })
 }
 
-fn prefix_start(draft: &AutocompleteDraft, prefix: &str) -> usize {
-    let line_start = draft.text[..draft.cursor]
-        .rfind('\n')
-        .map_or(0, |index| index + 1);
-    let mut start = draft.cursor.saturating_sub(prefix.len()).max(line_start);
-    while !draft.text.is_char_boundary(start) {
-        start += 1;
-    }
-    start
+fn literal_prefix_range(draft: &AutocompleteDraft, prefix: &str) -> Option<Range<usize>> {
+    let left = draft.text[..draft.cursor].rsplit('\n').next()?;
+    left.strip_suffix(prefix)?;
+    Some(draft.cursor - prefix.len()..draft.cursor)
 }
 
 pub(super) fn default_edit(
@@ -140,6 +137,7 @@ pub(super) struct DynamicAutocomplete {
 struct Menu {
     draft: AutocompleteDraft,
     prefix: String,
+    replacement: Option<Range<usize>>,
     command: bool,
 }
 
@@ -147,6 +145,7 @@ struct Pending {
     id: Uuid,
     call: AutocompleteCall,
     fallback: Option<AutocompleteReply>,
+    original_token: Option<Range<usize>>,
     command: bool,
     submit: Option<KeyEvent>,
 }
@@ -232,6 +231,7 @@ impl DynamicAutocomplete {
         worker: &mut Worker,
         call: AutocompleteCall,
         fallback: Option<AutocompleteReply>,
+        original_token: Option<Range<usize>>,
         command: bool,
     ) -> bool {
         self.invalidate();
@@ -249,6 +249,7 @@ impl DynamicAutocomplete {
             id,
             call,
             fallback,
+            original_token,
             command,
             submit: None,
         });
@@ -296,6 +297,31 @@ impl View {
         }
     }
 
+    fn original_completion_token(&self) -> Option<Range<usize>> {
+        let (boundary, prefix) = self.editor.completion_prefix()?;
+        let line = prefix.rsplit('\n').next()?;
+        let offset = if boundary == 0 && slash_name(prefix) {
+            line.len() - line.trim_start().len()
+        } else {
+            let start = symbol_token_start(line);
+            let trigger = line[start..].chars().next()?;
+            let registered = self
+                .dynamic_autocomplete
+                .providers
+                .iter()
+                .any(|provider| provider.triggers.contains(&trigger))
+                || self
+                    .autocomplete_providers
+                    .iter()
+                    .any(|(_, provider)| provider.trigger == trigger);
+            if !matches!(trigger, '#' | '@') && !registered {
+                return None;
+            }
+            start
+        };
+        Some(self.editor.cursor - line.len() + offset..self.editor.cursor)
+    }
+
     pub(super) fn request_dynamic_suggestions(
         &mut self,
         args: &Cli,
@@ -311,26 +337,9 @@ impl View {
             .editor
             .completion_prefix()
             .is_some_and(|(boundary, prefix)| boundary == 0 && slash_name(prefix));
-        if !explicit && !refresh && !natural_builtin(self) {
-            let Some((_, prefix)) = self.editor.completion_prefix() else {
-                return false;
-            };
-            let token = &prefix[symbol_token_start(prefix)..];
-            let Some(trigger) = token.chars().next() else {
-                return false;
-            };
-            let registered = self
-                .dynamic_autocomplete
-                .providers
-                .iter()
-                .any(|provider| provider.triggers.contains(&trigger))
-                || self
-                    .autocomplete_providers
-                    .iter()
-                    .any(|(_, provider)| provider.trigger == trigger);
-            if trigger != '#' && !registered {
-                return false;
-            }
+        let original_token = self.original_completion_token();
+        if !explicit && !refresh && original_token.is_none() {
+            return false;
         }
         let force = explicit && !slash;
         let draft = self.autocomplete_draft();
@@ -356,6 +365,7 @@ impl View {
             worker,
             AutocompleteCall::GetSuggestions { draft, force },
             fallback,
+            original_token,
             command,
         )
     }
@@ -365,24 +375,27 @@ impl View {
         worker: Option<&mut Worker>,
         item: &UiAutocompleteItem,
     ) -> bool {
-        let Some(Menu { draft, prefix, .. }) = self.dynamic_autocomplete.menu.take() else {
+        let Some(Menu {
+            draft,
+            prefix,
+            replacement,
+            ..
+        }) = self.dynamic_autocomplete.menu.take()
+        else {
             return false;
         };
         if !self.autocomplete_current(&draft) {
             return true;
         }
-        let boundary = self
-            .editor
-            .completion_prefix()
-            .map_or(draft.cursor, |(boundary, _)| boundary);
-        let range = prefix_start(&draft, &prefix).max(boundary)..draft.cursor;
-        let (edited_range, cursor) = default_edit(&draft.text, range.clone(), &item.value);
-        let fallback = AutocompleteReply::Edit {
-            start: edited_range.start,
-            end: edited_range.end,
-            text: item.value.clone(),
-            cursor,
-        };
+        let fallback = replacement.clone().map(|range| {
+            let (range, cursor) = default_edit(&draft.text, range, &item.value);
+            AutocompleteReply::Edit {
+                start: range.start,
+                end: range.end,
+                text: item.value.clone(),
+                cursor,
+            }
+        });
         if let Some(worker) = worker
             && self.dynamic_autocomplete.send(
                 worker,
@@ -391,13 +404,16 @@ impl View {
                     prefix,
                     item: item.clone(),
                 },
-                Some(fallback),
+                fallback,
+                None,
                 false,
             )
         {
             return true;
         }
-        insert_completion(self, range, &item.value);
+        if let Some(range) = replacement {
+            insert_completion(self, range, &item.value);
+        }
         true
     }
 
@@ -454,7 +470,7 @@ impl View {
                 prefix,
                 item,
             } => {
-                let range = prefix_start(draft, prefix)..draft.cursor;
+                let range = literal_prefix_range(draft, prefix)?;
                 let (range, cursor) = default_edit(&draft.text, range, &item.value);
                 Some(AutocompleteReply::Edit {
                     start: range.start,
@@ -501,33 +517,40 @@ impl View {
                 AutocompleteCall::GetSuggestions { force, .. },
                 Some(AutocompleteReply::Suggestions { prefix, items }),
             ) => {
-                let start = prefix_start(&draft, &prefix);
-                if self
-                    .editor
-                    .completion_prefix()
-                    .is_some_and(|(boundary, _)| start >= boundary)
-                {
-                    let command = if overridden {
-                        draft.text[..start].trim().is_empty() && prefix.starts_with('/')
-                    } else {
-                        pending.command
-                    };
-                    self.dynamic_autocomplete.menu = Some(Menu {
-                        draft,
-                        prefix: prefix.clone(),
-                        command,
-                    });
-                    if force && items.len() == 1 {
-                        self.apply_dynamic_completion(Some(worker), &items[0]);
-                    } else {
-                        let mut picker = Picker::extension_completion(
-                            items,
-                            start..self.editor.cursor,
-                            args.settings.autocomplete_max_visible(),
-                        );
-                        picker.focus_completion(&prefix);
-                        self.picker = Some(picker);
-                    }
+                // The wrapper's prefix belongs to its supplied snapshot. Keep it for
+                // ApplyCompletion, and use only a verified range in the editor fallback.
+                let replacement = literal_prefix_range(&draft, &prefix)
+                    .filter(|range| {
+                        self.editor
+                            .completion_prefix()
+                            .is_some_and(|(boundary, _)| range.start >= boundary)
+                    })
+                    .or(pending.original_token);
+                let command = if overridden {
+                    replacement.as_ref().is_some_and(|range| {
+                        draft.text[..range.start].trim().is_empty()
+                            && draft.text[range.clone()].starts_with('/')
+                    })
+                } else {
+                    pending.command
+                };
+                let range = replacement.clone().unwrap_or(draft.cursor..draft.cursor);
+                self.dynamic_autocomplete.menu = Some(Menu {
+                    draft,
+                    prefix: prefix.clone(),
+                    replacement,
+                    command,
+                });
+                if force && items.len() == 1 {
+                    self.apply_dynamic_completion(Some(worker), &items[0]);
+                } else {
+                    let mut picker = Picker::extension_completion(
+                        items,
+                        range,
+                        args.settings.autocomplete_max_visible(),
+                    );
+                    picker.focus_completion(&prefix);
+                    self.picker = Some(picker);
                 }
             }
             (

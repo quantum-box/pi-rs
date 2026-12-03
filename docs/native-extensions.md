@@ -292,6 +292,14 @@ assert_eq!(registered, pi_rs::UiResponse::Confirmed(true));
   suggestions. A forwarded null remains empty even if the original input
   would have matched the built-in fallback.
 
+When a wrapper returns a virtual prefix, the terminal still passes that
+prefix and the original draft to `ApplyCompletion`. Native default
+application uses a literal suffix in the original draft or the original
+trigger or command token captured at suggestion time. If neither identifies
+a replacement range, the default leaves the draft unchanged. The wrapper
+can return an explicit edit or delegate application with a prefix that
+matches the supplied draft.
+
 The last registered callback runs first. Updating an existing key preserves
 its position. A draft encodes the lines joined with newline characters and
 a UTF-8 byte cursor. This preserves the supplied line and column without

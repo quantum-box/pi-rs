@@ -3319,7 +3319,10 @@ The last registered callback wraps earlier callbacks and the native fallback.
 lines and cursor, force, item, or prefix, and `AfterDelegate` can repeat the
 lower call or replace its result. The terminal calculates built-in and catalog
 fallback for the forwarded snapshot and keeps a delegated null distinct from
-falling through on the original snapshot. Static and default `#` triggers
+falling through on the original snapshot. A virtual suggestion prefix is
+passed through to application callbacks. Native default application uses
+a verified literal or original trigger range and leaves the draft unchanged
+when that range is unknown. Static and default `#` triggers
 enter the same callback chain. Confirmed application serializes later input
 behind the selected edit. Static catalog registration acknowledges rejection
 with false and retains null for success. The executable protocol carries

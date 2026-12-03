@@ -3616,6 +3616,76 @@ def autocomplete(request):
 }
 
 #[test]
+fn rewritten_autocomplete_default_edit_uses_the_original_token_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut master, _process) = start_ui_extension(
+            root.path(),
+            &["--tui-mode", mode],
+            r#"
+if event['type'] == 'session_start':
+    assert ui('setAutocompleteCallback', key='alias', extension='theme-extension') is True
+    notify('Range fixture ready')
+"#,
+            r#"
+def autocomplete(request):
+    call = request['call']
+    method = call['method']
+    if method == 'getSuggestions':
+        draft = call['draft']
+        before = draft['text'].encode()[:draft['cursor']].decode()
+        if before.endswith(('#m',' plain')):
+            return {'type':'delegate', 'call':{
+                'method':'getSuggestions','draft':{'text':'/hotk','cursor':5},'force':False,
+            }, 'state':before.endswith(' plain')}
+    if method == 'afterDelegate':
+        result = call['result']
+        assert result['prefix'] == '/hotk'
+        result['items'][0]['label'] = 'Virtual slash choice'
+        if call['state']:
+            result['items'].append({'value':'/help','label':'Second choice'})
+        return result
+    if method == 'applyCompletion':
+        from pathlib import Path
+        draft = call['draft']
+        assert call['prefix'] == '/hotk'
+        remaining = draft['text'].encode()[draft['cursor']:]
+        assert remaining == b' RIGHT'
+        assert call['item']['value'] == '/hotkeys'
+        with Path('apply-contexts.txt').open('a', encoding='utf-8') as observed:
+            observed.write(draft['text'] + '\n')
+        # Exercise the terminal's default application, using the original range.
+        return None
+    return None
+"#,
+        );
+        output_until(&mut master, |text| text.contains("Range fixture ready"));
+        for before in ["say #m", "猫 café #m"] {
+            master
+                .write_all(format!("\x05\x15 RIGHT\x01{before}").as_bytes())
+                .unwrap();
+            output_until(&mut master, |text| text.contains("Virtual slash choice"));
+            master.write_all(b"\tX").unwrap();
+            let expected = format!("{}/hotkeysX RIGHT", before.strip_suffix("#m").unwrap());
+            output_until(&mut master, |text| {
+                completion_terminal_text(text).contains(&expected)
+            });
+        }
+
+        master.write_all(b"\x05\x15 RIGHT\x01say plain\t").unwrap();
+        output_until(&mut master, |text| text.contains("Virtual slash choice"));
+        master.write_all(b"\tX").unwrap();
+        output_until(&mut master, |text| {
+            completion_terminal_text(text).contains("say plainX RIGHT")
+        });
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("apply-contexts.txt")).unwrap(),
+            "say #m RIGHT\n猫 café #m RIGHT\nsay plain RIGHT\n",
+        );
+    }
+}
+
+#[test]
 fn theme_requests_finish_during_selection_callbacks() {
     let root = tempfile::tempdir().unwrap();
     let (mut master, _process) = start_theme_extension(
