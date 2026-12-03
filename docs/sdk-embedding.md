@@ -6,6 +6,37 @@ the webview does not need to compile pi-rs to WebAssembly. The SDK does not
 automatically install the workbench's tools, load its configuration, or manage
 credentials for an embedding host.
 
+## Classifier calls
+
+Install a host-owned `Arc<dyn Classifier>` with `SessionBuilder::classifier`
+or `Registry::set_classifier`. Call `AgentSession::classify` or
+`Registry::classify` with an explicit provider and model, a
+`ClassifierContext` containing state, questions and optional images, and a
+cancellation token. The backend resolves the exact classifier identity and
+owns credentials, endpoint selection, image compatibility, and provider
+request options. SDK lookup performs no ambient credential discovery.
+
+```rust,ignore
+let result = session.classify(&pi_rs::ClassifierRequest {
+    provider: "my-provider".into(),
+    model: "my-classifier".into(),
+    context,
+    options: Default::default(),
+}, &cancellation).await;
+assert_eq!(result.stop_reason, pi_rs::ClassifierStopReason::Stop);
+```
+
+Results use Pi's `stop`, `error`, and `aborted` reasons and typed choice,
+score, and boolean answers. Authentication and provider failures return an
+error result. Route failures can omit `api` when no backend identifies the
+model. Classification does not start a chat turn, dispatch a tool, or mutate
+the journal. Native extensions can call `ToolHost::classify` from their tool
+invocations and supported session and run callbacks. Result transformation
+hooks and read-only tool profiles retain their existing effect boundary.
+The Workbench supplies
+its configured classifier service independently of Codemode. The executable
+extension protocol and browser JavaScript wrapper do not expose this API.
+
 ## Host-owned model catalog
 
 `ModelCatalogBuilder` collects already constructed clients by exact provider
