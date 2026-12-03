@@ -1016,6 +1016,136 @@ fn resize_widget_terminal(master: &File, process: &Process, rows: u16, columns: 
     );
 }
 
+#[test]
+fn dialog_prefill_scrolls_to_unicode_tail_and_keeps_empty_rename_open() {
+    let set_column = regex::Regex::new(r"\x1b\[(?:[0-9]+;)?([0-9]+)[GH]\x1b\[\?25h").unwrap();
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let sessions = root.path().join("sessions");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir(&sessions).unwrap();
+        std::fs::write(
+            home.join("settings.json"),
+            br#"{"showHardwareCursor":true}"#,
+        )
+        .unwrap();
+        std::fs::write(home.join("models.json"), br#"{"providers":{"ollama":{"baseUrl":"http://127.0.0.1:1/v1","models":[{"id":"alpha"}]}}}"#).unwrap();
+
+        let path = sessions.join("fixture.jsonl");
+        let mut session = pi_rs::Session::open(&path).unwrap();
+        session.set_working_directory(root.path()).unwrap();
+        session
+            .append_user_with_images("fixture user".into(), vec![], None)
+            .unwrap();
+        let record = session.head();
+        session
+            .set_label(record, Some("existing label".into()))
+            .unwrap();
+        let long = format!("{}-TAIL", "界".repeat(40));
+        session.set_name(&long).unwrap();
+        drop(session);
+
+        let (mut master, _slave, process) = spawn_child_pty(
+            Command::new(env!("CARGO_BIN_EXE_pi"))
+                .current_dir(root.path())
+                .env("PI_RS_HOME", &home)
+                .env("TERM", "xterm-256color")
+                .args([
+                    "--offline",
+                    "--no-trust",
+                    "--no-mcp",
+                    "--tui-mode",
+                    mode,
+                    "--provider",
+                    "ollama",
+                    "--model",
+                    "alpha",
+                    "--endpoint",
+                    "http://127.0.0.1:1/v1/chat/completions",
+                    "--session",
+                ])
+                .arg(&path)
+                .arg("--session-dir")
+                .arg(&sessions),
+        );
+        output_until(&mut master, |text| text.contains("Enter to send"));
+        resize_widget_terminal(&master, &process, 30, 38);
+        let send = |master: &mut File, text: &str| master.write_all(text.as_bytes()).unwrap();
+        let wait_for_heading = |master: &mut File, heading: &str, column: &str| {
+            wait_for_widget_frame(master, |frame| {
+                frame.contains(heading)
+                    && set_column
+                        .captures_iter(frame)
+                        .last()
+                        .is_some_and(|cursor| &cursor[1] == column)
+            });
+        };
+
+        send(&mut master, &format!("\x1b[200~/model {long}\x1b[201~\r"));
+        // A left edge that lands inside a wide glyph omits that glyph. The
+        // displayed suffix ends at column 36, so the end cursor is at 37.
+        wait_for_heading(
+            &mut master,
+            &format!("Select model · {}-TAIL", "界".repeat(8)),
+            "37",
+        );
+        send(&mut master, "\x1b[H");
+        wait_for_heading(
+            &mut master,
+            &format!("Select model · {}", "界".repeat(11)),
+            "16",
+        );
+        send(&mut master, "\x1b");
+        wait_for_widget_frame(&mut master, |frame| {
+            !frame.contains("Select model") && frame.contains("\x1b[?25h")
+        });
+
+        send(&mut master, "/resume\r");
+        wait_for_widget_frame(&mut master, |frame| frame.contains("Resume session"));
+        send(&mut master, "\x12");
+        wait_for_heading(
+            &mut master,
+            &format!("Rename session · {}-TAIL", "界".repeat(7)),
+            "37",
+        );
+
+        send(&mut master, "\x1b[45;5u");
+        wait_for_heading(&mut master, "Rename session · ", "18");
+        send(&mut master, "\r");
+        wait_for_heading(&mut master, "Rename session · ", "18");
+        assert_eq!(
+            pi_rs::Session::snapshot(&path).unwrap().name(),
+            Some(long.as_str())
+        );
+        send(&mut master, "\x1b");
+        wait_for_widget_frame(&mut master, |frame| {
+            frame.contains("Resume session") && !frame.contains("Rename session")
+        });
+        send(&mut master, "\x1b");
+        wait_for_widget_frame(&mut master, |frame| {
+            !frame.contains("Resume session") && frame.contains("\x1b[?25h")
+        });
+
+        send(&mut master, "/tree\r");
+        wait_for_widget_frame(&mut master, |frame| frame.contains("Session tree"));
+        send(&mut master, "L");
+        wait_for_widget_frame(&mut master, |frame| {
+            frame.contains("Label record") && frame.contains("existing label")
+        });
+        send(&mut master, "\x1b[45;5u\r");
+        wait_for_widget_frame(&mut master, |frame| {
+            frame.contains("Session tree") && !frame.contains("existing label")
+        });
+        assert!(
+            !pi_rs::Session::snapshot(&path)
+                .unwrap()
+                .labels()
+                .contains_key(&record)
+        );
+    }
+}
+
 fn tall_widget(label: &str) -> Vec<String> {
     std::iter::once(label.to_owned())
         .chain((0..9).map(|i| format!("{label}-filler-{i}")))

@@ -928,10 +928,12 @@ impl Picker {
                     };
                 }
                 SessionAction::Rename(path) if confirm => {
-                    return Input::Select(Selection::RenameSession(
-                        path,
-                        self.action_input.text.clone(),
-                    ));
+                    let name = pi_rs::sanitize_session_name(&self.action_input.text);
+                    return if name.is_empty() {
+                        Input::Continue
+                    } else {
+                        Input::Select(Selection::RenameSession(path, name))
+                    };
                 }
                 SessionAction::Label(id) if confirm => {
                     let label = std::mem::take(&mut self.action_input).text;
@@ -1275,67 +1277,48 @@ impl Picker {
     }
 
     fn settings_heading(&self, prefix: &str, theme: &Theme, width: usize) -> Line {
-        let query = super::render::clean(&self.query.text);
-        let available = width.saturating_sub(prefix.width());
-        if available == 0 {
-            return Line::themed(prefix, theme, "accent");
+        let (heading, cursor) = input_window(prefix, &self.query, width);
+        let mut line = Line::themed(&heading, theme, "accent");
+        if let Some(column) = cursor {
+            line.mark_cursor(column);
         }
-        let before_cursor = &self.query.text[..self.query.cursor.min(self.query.text.len())];
-        let cursor = super::render::clean(before_cursor).width();
-        let scroll_width = available.saturating_sub(usize::from(cursor == query.width()));
-        let first_column = cursor
-            .saturating_sub(scroll_width / 2)
-            .min(query.width().saturating_sub(scroll_width));
-        let mut start_column = 0;
-        let mut first_byte = 0;
-        for grapheme in query.graphemes(true) {
-            if start_column >= first_column {
-                break;
-            }
-            start_column += grapheme.width();
-            first_byte += grapheme.len();
-        }
-        let visible = clip_completion(&query[first_byte..], available);
-        let mut line = Line::themed(&format!("{prefix}{visible}"), theme, "accent");
-        line.mark_cursor(prefix.width() + cursor.saturating_sub(start_column));
         line
     }
 
     fn tree_input_prefix(&self) -> Option<String> {
         let tree = self.tree.as_ref()?;
-        match &self.session_action {
-            Some(SessionAction::Label(id)) => Some(format!("Label record {id} · ")),
-            None => Some(format!("{} · {} · ", self.title, tree.filter.name())),
+        Some(format!("{} · {} · ", self.title, tree.filter.name()))
+    }
+
+    fn input_field(&self) -> Option<(String, &Editor)> {
+        match self.session_action.as_ref() {
+            Some(SessionAction::Rename(_)) => {
+                Some(("Rename session · ".into(), &self.action_input))
+            }
+            Some(SessionAction::Label(id)) => {
+                Some((format!("Label record {id} · "), &self.action_input))
+            }
+            None if self.input_search => Some((format!("{} · ", self.title), &self.query)),
             _ => None,
         }
+    }
+
+    fn field_heading(&self, width: usize) -> Option<String> {
+        let (prefix, editor) = self.input_field()?;
+        Some(input_window(&prefix, editor, width).0)
     }
 
     pub fn input_cursor(&self, width: usize, height: usize) -> Option<(usize, usize)> {
         if width == 0 || height == 0 {
             return None;
         }
-        let (prefix, editor, cursor) = match self.session_action.as_ref() {
-            Some(SessionAction::Rename(_)) => (
-                "Rename session · ".into(),
-                &self.action_input,
-                self.action_input.cursor,
-            ),
-            Some(SessionAction::Label(id)) => (
-                format!("Label record {id} · "),
-                &self.action_input,
-                self.action_input.cursor,
-            ),
-            Some(SessionAction::Delete(_)) => return None,
-            None if self.input_search => {
-                (format!("{} · ", self.title), &self.query, self.query.cursor)
-            }
-            None => (
-                self.tree_input_prefix()?,
-                &self.query,
-                self.query.text.len(),
-            ),
-        };
-        let column = prefix.width() + super::render::clean(&editor.text[..cursor]).width();
+        if let Some((prefix, editor)) = self.input_field() {
+            return input_window(&prefix, editor, width)
+                .1
+                .map(|column| (0, column));
+        }
+        let prefix = self.tree_input_prefix()?;
+        let column = prefix.width() + super::render::clean(&self.query.text).width();
         Some((0, column.min(width - 1)))
     }
 
@@ -1357,11 +1340,11 @@ impl Picker {
             let cancel = hint("tui.select.cancel");
             let (title, hint) = match action {
                 SessionAction::Rename(_) => (
-                    format!("Rename session · {}", self.action_input.text),
+                    self.field_heading(width).expect("rename input"),
                     format!("Type the new name · {confirm} to save · {cancel} to cancel"),
                 ),
-                SessionAction::Label(id) => (
-                    format!("Label record {id} · {}", self.action_input.text),
+                SessionAction::Label(_) => (
+                    self.field_heading(width).expect("label input"),
                     format!(
                         "Type the label · {confirm} to save · Empty to remove · {cancel} to cancel"
                     ),
@@ -1386,7 +1369,13 @@ impl Picker {
         let mut lines = vec![match self.title.as_str() {
             "Settings" => self.settings_heading(&prefix, theme, width),
             "Warnings" | "Notices" => Line::themed(&self.title, theme, "accent"),
-            _ => Line::themed(&format!("{prefix}{}", self.query.text), theme, "accent"),
+            _ => Line::themed(
+                &self
+                    .field_heading(width)
+                    .unwrap_or_else(|| format!("{prefix}{}", self.query.text)),
+                theme,
+                "accent",
+            ),
         }];
         let items = self.matches();
         let description = if settings {
@@ -1901,6 +1890,34 @@ fn setting_description(selection: &Selection) -> Option<&'static str> {
         "treeFilterMode" => "Choose the default filter when opening /tree.",
         _ => return None,
     })
+}
+
+fn input_window(prefix: &str, editor: &Editor, width: usize) -> (String, Option<usize>) {
+    let prefix_width = prefix.width();
+    let available = width.saturating_sub(prefix_width);
+    if available == 0 {
+        return (clip_completion(prefix, width), None);
+    }
+
+    let text = super::render::clean(&editor.text);
+    let cursor = super::render::clean(&editor.text[..editor.cursor]).width();
+    let total = text.width();
+    let scroll_width = available - usize::from(cursor == total);
+    let first_column = cursor
+        .saturating_sub(scroll_width / 2)
+        .min(total.saturating_sub(scroll_width));
+    let mut first_byte = 0;
+    let mut start_column = 0;
+    for grapheme in text.graphemes(true) {
+        if start_column >= first_column {
+            break;
+        }
+        start_column += grapheme.width();
+        first_byte += grapheme.len();
+    }
+    let visible = clip_completion(&text[first_byte..], scroll_width);
+    let column = cursor.saturating_sub(start_column).min(available - 1);
+    (format!("{prefix}{visible}"), Some(prefix_width + column))
 }
 
 fn edit_input(editor: &mut Editor, key: KeyEvent, keys: &Keys) {
@@ -3628,6 +3645,20 @@ mod tests {
         assert_eq!(picker.action_input.text, "fixture");
         picker.input(keys::parse("ctrl+-").unwrap(), &bindings);
         assert!(picker.action_input.text.is_empty());
+        assert!(matches!(
+            picker.input(keys::parse("enter").unwrap(), &bindings),
+            Input::Continue
+        ));
+        picker.paste("   ");
+        assert!(matches!(
+            picker.input(keys::parse("enter").unwrap(), &bindings),
+            Input::Continue
+        ));
+        assert!(matches!(
+            picker.session_action,
+            Some(SessionAction::Rename(_))
+        ));
+
         picker.input(keys::parse("escape").unwrap(), &bindings);
         assert_eq!(picker.query.text, "fix");
     }
