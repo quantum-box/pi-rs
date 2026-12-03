@@ -1042,7 +1042,7 @@ fn dialog_prefill_scrolls_to_unicode_tail_and_keeps_empty_rename_open() {
         session
             .set_label(record, Some("existing label".into()))
             .unwrap();
-        let long = format!("{}-TAIL", "界".repeat(40));
+        let long = format!("{}-TAIL終", "界".repeat(40));
         session.set_name(&long).unwrap();
         drop(session);
 
@@ -1087,7 +1087,7 @@ fn dialog_prefill_scrolls_to_unicode_tail_and_keeps_empty_rename_open() {
         // displayed suffix ends at column 36, so the end cursor is at 37.
         wait_for_heading(
             &mut master,
-            &format!("Select model · {}-TAIL", "界".repeat(8)),
+            &format!("Select model · {}-TAIL終", "界".repeat(7)),
             "37",
         );
         send(&mut master, "\x1b[H");
@@ -1099,13 +1099,25 @@ fn dialog_prefill_scrolls_to_unicode_tail_and_keeps_empty_rename_open() {
         send(&mut master, "\x1b[F");
         wait_for_heading(
             &mut master,
-            &format!("Select model · {}-TAIL", "界".repeat(8)),
+            &format!("Select model · {}-TAIL終", "界".repeat(7)),
             "37",
         );
+        resize_widget_terminal(&master, &process, 30, 18);
+        wait_for_heading(&mut master, "Select model · 終", "18");
+        resize_widget_terminal(&master, &process, 30, 17);
+        wait_for_heading(&mut master, &format!("{}-TAIL終", "界".repeat(4)), "16");
+        send(&mut master, "\x1b[D");
+        wait_for_heading(&mut master, "Select model · 終", "16");
+        send(&mut master, "x\x1b[D");
+        wait_for_heading(&mut master, "Select model · Lx", "17");
+        send(&mut master, "\x1b[45;5u");
+        wait_for_heading(&mut master, "Select model · 終", "16");
+        send(&mut master, "\x1b[F");
+        wait_for_heading(&mut master, &format!("{}-TAIL終", "界".repeat(4)), "16");
         resize_widget_terminal(&master, &process, 30, 15);
-        wait_for_heading(&mut master, &format!("{}-TAIL", "界".repeat(4)), "14");
+        wait_for_heading(&mut master, &format!("{}-TAIL終", "界".repeat(3)), "14");
         resize_widget_terminal(&master, &process, 30, 12);
-        wait_for_heading(&mut master, &format!("{}-TAIL", "界".repeat(3)), "12");
+        wait_for_heading(&mut master, &format!("{}-TAIL終", "界".repeat(2)), "12");
         send(&mut master, "\x1b[H");
         wait_for_heading(&mut master, &"界".repeat(6), "1");
         send(&mut master, "x");
@@ -1121,18 +1133,30 @@ fn dialog_prefill_scrolls_to_unicode_tail_and_keeps_empty_rename_open() {
         send(&mut master, "\x12");
         wait_for_heading(
             &mut master,
-            &format!("Rename session · {}-TAIL", "界".repeat(7)),
+            &format!("Rename session · {}-TAIL終", "界".repeat(6)),
             "37",
         );
 
-        resize_widget_terminal(&master, &process, 30, 17);
-        wait_for_heading(&mut master, &format!("{}-TAIL", "界".repeat(5)), "16");
-        resize_widget_terminal(&master, &process, 30, 13);
-        wait_for_heading(&mut master, &format!("{}-TAIL", "界".repeat(3)), "12");
-        send(&mut master, "!");
-        wait_for_heading(&mut master, "-TAIL!", "13");
+        resize_widget_terminal(&master, &process, 30, 20);
+        wait_for_heading(&mut master, "Rename session · 終", "20");
+        resize_widget_terminal(&master, &process, 30, 19);
+        wait_for_heading(&mut master, &format!("{}-TAIL終", "界".repeat(5)), "18");
+        send(&mut master, "\x1b[D");
+        wait_for_heading(&mut master, "Rename session · 終", "18");
+        send(&mut master, "x\x1b[D");
+        wait_for_heading(&mut master, "Rename session · Lx", "19");
         send(&mut master, "\x1b[45;5u");
-        wait_for_heading(&mut master, "-TAIL", "12");
+        wait_for_heading(&mut master, "Rename session · 終", "18");
+        send(&mut master, "\x1b[F");
+        wait_for_heading(&mut master, &format!("{}-TAIL終", "界".repeat(5)), "18");
+        resize_widget_terminal(&master, &process, 30, 17);
+        wait_for_heading(&mut master, &format!("{}-TAIL終", "界".repeat(4)), "16");
+        resize_widget_terminal(&master, &process, 30, 13);
+        wait_for_heading(&mut master, &format!("{}-TAIL終", "界".repeat(2)), "12");
+        send(&mut master, "!");
+        wait_for_heading(&mut master, "-TAIL終!", "13");
+        send(&mut master, "\x1b[45;5u");
+        wait_for_heading(&mut master, "-TAIL終", "12");
         send(&mut master, "\x1b[45;5u");
         wait_for_heading(&mut master, "Rename sessio", "1");
         send(&mut master, "\r");

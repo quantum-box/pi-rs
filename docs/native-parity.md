@@ -8675,8 +8675,10 @@ clear, session rename, and tree label input use the same boundary. Session
 rename and label editing keep their own input, so cancelling preserves the
 picker search. These input fields scroll horizontally in display columns, so
 a long prefill keeps the cursor and its surrounding text visible. At narrow
-widths the input moves below its heading. An empty or whitespace-only session
-rename keeps the field open. Tree labels are trimmed on submission, and a
+widths the input moves below its heading when the inline space cannot show
+the grapheme at the cursor or the last grapheme and the end cursor. An empty
+or whitespace-only session rename keeps the field open. Tree labels are
+trimmed on submission, and a
 label that becomes empty is removed. The native login flow routes provider
 arguments directly and creates a fresh input for each credential or
 authorization prompt.

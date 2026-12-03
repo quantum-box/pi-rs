@@ -1278,7 +1278,7 @@ impl Picker {
     }
 
     fn settings_heading(&self, prefix: &str, theme: &Theme, width: usize) -> Line {
-        let (heading, cursor) = input_window(prefix, &self.query, width);
+        let (heading, cursor) = InputText::new(&self.query).window(prefix, width);
         let mut line = Line::themed(&heading, theme, "accent");
         if let Some(column) = cursor {
             line.mark_cursor(column);
@@ -1306,17 +1306,18 @@ impl Picker {
 
     fn field_heading(&self, width: usize, height: usize) -> Option<FieldHeading> {
         let (prefix, editor) = self.input_field()?;
-        if width.saturating_sub(prefix.width()) < 2 {
+        let text = InputText::new(editor);
+        if width.saturating_sub(prefix.width()) < text.minimum_width().max(2) {
             let title =
                 (height > 1).then(|| clip_completion(prefix.trim_end_matches(" · "), width));
-            let (input, cursor) = input_window("", editor, width);
+            let (input, cursor) = text.window("", width);
             Some(FieldHeading {
                 title,
                 input,
                 cursor,
             })
         } else {
-            let (input, cursor) = input_window(&prefix, editor, width);
+            let (input, cursor) = text.window(&prefix, width);
             Some(FieldHeading {
                 title: None,
                 input,
@@ -1935,32 +1936,77 @@ impl FieldHeading {
     }
 }
 
-fn input_window(prefix: &str, editor: &Editor, width: usize) -> (String, Option<usize>) {
-    let prefix_width = prefix.width();
-    let available = width.saturating_sub(prefix_width);
-    if available == 0 {
-        return (clip_completion(prefix, width), None);
+struct InputText {
+    text: String,
+    cursor: usize,
+    grapheme_width: usize,
+    at_end: bool,
+}
+
+impl InputText {
+    fn new(editor: &Editor) -> Self {
+        let text = super::render::clean(&editor.text);
+        let offset = super::render::clean(&editor.text[..editor.cursor]).len();
+        let at_cursor = if offset == text.len() {
+            None
+        } else {
+            text.grapheme_indices(true)
+                .skip_while(|(start, grapheme)| start + grapheme.len() <= offset)
+                .map(|(start, grapheme)| (start, grapheme.width()))
+                .find(|&(_, width)| width > 0)
+        };
+        let at_end = at_cursor.is_none();
+        let (start, grapheme_width) = at_cursor.unwrap_or_else(|| {
+            let last_visible = text
+                .graphemes(true)
+                .rev()
+                .map(UnicodeWidthStr::width)
+                .find(|&width| width > 0)
+                .unwrap_or_default();
+            (text.len(), last_visible)
+        });
+        let cursor = text[..start].width();
+        Self {
+            text,
+            cursor,
+            grapheme_width,
+            at_end,
+        }
     }
 
-    let text = super::render::clean(&editor.text);
-    let cursor = super::render::clean(&editor.text[..editor.cursor]).width();
-    let total = text.width();
-    let scroll_width = available - usize::from(cursor == total);
-    let first_column = cursor
-        .saturating_sub(scroll_width / 2)
-        .min(total.saturating_sub(scroll_width));
-    let mut first_byte = 0;
-    let mut start_column = 0;
-    for grapheme in text.graphemes(true) {
-        if start_column >= first_column {
-            break;
-        }
-        start_column += grapheme.width();
-        first_byte += grapheme.len();
+    fn minimum_width(&self) -> usize {
+        self.grapheme_width + usize::from(self.at_end)
     }
-    let visible = clip_completion(&text[first_byte..], scroll_width);
-    let column = cursor.saturating_sub(start_column).min(available - 1);
-    (format!("{prefix}{visible}"), Some(prefix_width + column))
+
+    fn window(&self, prefix: &str, width: usize) -> (String, Option<usize>) {
+        let prefix_width = prefix.width();
+        let available = width.saturating_sub(prefix_width);
+        if available == 0 {
+            return (clip_completion(prefix, width), None);
+        }
+
+        let scroll_width = available - usize::from(self.at_end);
+        let cursor_end = self.cursor + if self.at_end { 0 } else { self.grapheme_width };
+        let first_column = self
+            .cursor
+            .saturating_sub(scroll_width / 2)
+            .min(self.text.width().saturating_sub(scroll_width))
+            // A centered window can clip the grapheme under the cursor.
+            .max(cursor_end.saturating_sub(scroll_width))
+            .min(self.cursor);
+        let mut first_byte = 0;
+        let mut start_column = 0;
+        for grapheme in self.text.graphemes(true) {
+            if start_column >= first_column {
+                break;
+            }
+            start_column += grapheme.width();
+            first_byte += grapheme.len();
+        }
+        let visible = clip_completion(&self.text[first_byte..], scroll_width);
+        let column = self.cursor.saturating_sub(start_column).min(available - 1);
+        (format!("{prefix}{visible}"), Some(prefix_width + column))
+    }
 }
 
 fn edit_input(editor: &mut Editor, key: KeyEvent, keys: &Keys) {
