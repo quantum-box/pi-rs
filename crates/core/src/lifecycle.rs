@@ -1104,16 +1104,18 @@ async fn notify_inner_once(
                         None => {
                             let cancellation = crate::CancellationToken::new();
                             let _lifetime = cancellation.clone().drop_guard();
-                            let ui_host =
-                                (ui.is_some() || registry.classifier.is_some()).then(|| {
-                                    std::sync::Arc::new(LifecycleUiHost {
-                                        extension: std::sync::Arc::downgrade(extension),
-                                        ui: ui.cloned(),
-                                        classifier: registry.classifier.clone(),
-                                        cancellation,
-                                    })
-                                        as std::sync::Arc<dyn crate::ToolHost>
-                                });
+                            let ui_host = (ui.is_some()
+                                || (registry.classifier.is_some()
+                                    && extension.supports_lifecycle_classification()))
+                            .then(|| {
+                                std::sync::Arc::new(LifecycleUiHost {
+                                    extension: std::sync::Arc::downgrade(extension),
+                                    ui: ui.cloned(),
+                                    classifier: registry.classifier.clone(),
+                                    cancellation,
+                                })
+                                    as std::sync::Arc<dyn crate::ToolHost>
+                            });
                             if let Some(scope) = registry.mcp_callback_scope(extension.as_ref()) {
                                 extension
                                     .lifecycle_with_mcp_registry(

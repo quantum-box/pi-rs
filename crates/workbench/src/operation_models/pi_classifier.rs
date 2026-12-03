@@ -12,7 +12,7 @@ fn label(api: Api) -> &'static str {
     }
 }
 
-pub(super) fn payload(entry: &Entry, context: &Value) -> Result<Value> {
+pub(super) fn payload(entry: &Entry, context: &Value, options: &Value) -> Result<Value> {
     let (state, questions) = wire::classifier_context(context)?;
     let images = wire::image_parts(&context["images"], false)?;
     let mut context = json!({"state":state,"questions":questions});
@@ -33,7 +33,13 @@ pub(super) fn payload(entry: &Entry, context: &Value) -> Result<Value> {
                 .collect::<Vec<_>>()
         );
     }
-    Ok(json!({"model":entry.model.id,"context":context}))
+    let mut body = json!({"model":entry.model.id,"context":context});
+    if matches!(entry.api, Api::PiDecision)
+        && let Some(session_id) = options["sessionId"].as_str()
+    {
+        body["options"] = json!({"sessionId":session_id});
+    }
+    Ok(body)
 }
 
 pub(super) fn answers(api: Api, questions: &Value, values: &Value) -> Result<Value> {
@@ -746,14 +752,17 @@ mod tests {
         let text = json!({"state":{"subject":"fixture"},"questions":questions()});
         let mut with_image = text.clone();
         with_image["images"] = json!([{"type":"image","data":"YQ==","mimeType":"image/png"}]);
-        let image_request = json!({"model":"judge","context":with_image});
+        let codemode_request = json!({"model":"judge","context":with_image,
+            "options":{"sessionId":"codemode-fixture"}});
+        let sdk_request = json!({"model":"judge","context":with_image,
+            "options":{"sessionId":"sdk-fixture"}});
         let text_request = json!({"model":"judge","context":text});
         let (received, pending_request) = tokio::sync::oneshot::channel();
         let (close, finished) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
             for (index, expected) in [
-                image_request.clone(),
-                image_request,
+                codemode_request,
+                sdk_request,
                 text_request.clone(),
                 text_request,
             ]
@@ -790,36 +799,97 @@ mod tests {
             json!({"action":"classify","provider":"decision-fixture",
             "id":"judge","context":context})
         };
-        let success = invoke(&operation, classify(&with_image), CancellationToken::new()).await;
+        struct CodemodeHost(Operations);
+        #[async_trait::async_trait]
+        impl pi_rs::ToolHost for CodemodeHost {
+            fn tools(&self) -> Vec<pi_rs::ToolSpec> {
+                vec![self.0.spec()]
+            }
+
+            fn cancellation_safe_calls(&self) -> bool {
+                true
+            }
+
+            async fn call(&self, name: &str, args: Value) -> Outcome {
+                self.call_with_cancellation(name, args, CancellationToken::new())
+                    .await
+            }
+
+            async fn call_with_cancellation(
+                &self,
+                name: &str,
+                args: Value,
+                cancellation: CancellationToken,
+            ) -> Outcome {
+                assert_eq!(name, super::super::TOOL);
+                self.0.invoke_operation(args, &cancellation).await
+            }
+        }
+        use pi_rs::Extension as _;
+        let codemode = pi_rs_extensions::codemode::Codemode {
+            only: false,
+            inline_budget: 0,
+            timeout: Duration::from_secs(5),
+        };
+        let script = format!(
+            r#"const result = await models.classify({{provider:"decision-fixture",id:"judge"}}, {with_image}, {{sessionId:"codemode-fixture"}});
+            if (result.stopReason !== "stop" || result.responseId !== "decision-response") throw new Error(JSON.stringify(result));
+            text(JSON.stringify(result));"#
+        );
+        let reply = codemode.tools()[0]
+            .invoke_transaction(
+                json!({"code":script}),
+                ToolContext {
+                    operation_id: uuid::Uuid::new_v4(),
+                    cancellation: CancellationToken::new(),
+                },
+                None,
+                std::sync::Arc::new(CodemodeHost(operation.clone())),
+            )
+            .await;
+        let Outcome::Structured { data, .. } = reply.outcome else {
+            panic!("expected Codemode result: {:?}", reply.outcome);
+        };
+        assert_eq!(data["isError"], false, "{data}");
+        let report = data["content"][0]["text"].as_str().unwrap();
+        let success: Value = serde_json::from_str(report.lines().last().unwrap()).unwrap();
         assert_eq!(success["api"], "pi-decision");
         assert_eq!(success["provider"], "decision-fixture");
         assert_eq!(success["model"], "judge");
         assert_eq!(success["stopReason"], "stop");
         assert_eq!(success["answers"], fixture_answers());
         assert_eq!(success["responseId"], "decision-response");
-        assert_eq!(success["usage"]["totalTokens"], 17.0);
-        assert_eq!(success["usage"]["reasoning"], 0.0);
-        assert_eq!(success["usage"]["imageOutput"], 2.0);
-        assert_eq!(success["usage"]["cost"]["total"], 0.02);
-        assert_eq!(success["usage"]["cost"]["totalFromProvider"], true);
 
         // The SDK entry point must use the same route, authorization, image
         // shape and normalized result as the private Codemode operation.
         let mut registry = pi_rs::Registry::default();
         registry.set_classifier(std::sync::Arc::new(operation.clone()));
-        let typed = registry
+        let mut typed = registry
             .classify(
                 &pi_rs::ClassifierRequest {
                     provider: "decision-fixture".into(),
                     model: "judge".into(),
                     context: serde_json::from_value(with_image.clone()).unwrap(),
-                    options: Default::default(),
+                    options: pi_rs::ClassifierOptions {
+                        session_id: Some("sdk-fixture".into()),
+                        ..Default::default()
+                    },
                 },
                 &CancellationToken::new(),
             )
             .await;
         let mut expected: pi_rs::ClassifierResult =
             serde_json::from_value(success.clone()).unwrap();
+        // QuickJS serializes integral usage values without their fractional part.
+        let native_usage = typed.usage.take().unwrap();
+        let codemode_usage = expected.usage.take().unwrap();
+        for usage in [&native_usage, &codemode_usage] {
+            assert_eq!(usage["totalTokens"].as_f64(), Some(17.0));
+            assert_eq!(usage["reasoning"].as_f64(), Some(0.0));
+            assert_eq!(usage["imageOutput"].as_f64(), Some(2.0));
+            assert_eq!(usage["cost"]["total"].as_f64(), Some(0.02));
+            assert_eq!(usage["cost"]["totalFromProvider"], true);
+        }
         expected.timestamp = typed.timestamp;
         assert_eq!(typed, expected);
 
@@ -841,7 +911,7 @@ mod tests {
                 .contains("invalid answer for q")
         );
         assert_eq!(malformed["responseId"], success["responseId"]);
-        assert_eq!(malformed["usage"], success["usage"]);
+        assert_eq!(malformed["usage"], native_usage);
 
         let cancel = CancellationToken::new();
         let request = tokio::spawn({

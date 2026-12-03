@@ -1622,8 +1622,8 @@ async fn configure_after(
         let codemode_enabled = enabled("builtin:codemode")?;
         let operation_models = if codemode_enabled || !args.no_extensions {
             let mut operations = super::operation_models::Operations::new(args)?;
+            operations.discover_llama().await;
             if codemode_enabled {
-                operations.discover_llama().await;
                 extensions.push(Arc::new(operations.clone()));
             }
             Some(operations)

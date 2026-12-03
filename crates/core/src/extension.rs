@@ -1845,6 +1845,12 @@ pub trait Extension: Send + Sync {
         Ok(())
     }
 
+    /// Whether a classifier alone warrants a hosted lifecycle callback.
+    /// Executable adapters can preserve their existing transport selection.
+    fn supports_lifecycle_classification(&self) -> bool {
+        true
+    }
+
     /// Observe an active-run lifecycle event with access to its message host.
     /// Existing extensions continue to use `lifecycle` by default.
     async fn lifecycle_with_host(

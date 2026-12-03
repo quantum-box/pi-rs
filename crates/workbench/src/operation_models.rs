@@ -1817,7 +1817,9 @@ impl Operations {
             }
             Api::SystemOne | Api::WorkersAiSystemOne => classifier_payload(entry, context)?,
             Api::OpenAiDecisions => (decisions::payload(entry, context)?, false),
-            Api::PiClassifier | Api::PiDecision => (pi_classifier::payload(entry, context)?, false),
+            Api::PiClassifier | Api::PiDecision => {
+                (pi_classifier::payload(entry, context, options)?, false)
+            }
             Api::OpenRouterImages => (image_payload(entry, context, options)?, false),
             Api::PiImage => (wire::pi_image_payload(entry, context, options)?, false),
             Api::OpenRouterImageGeneration => (
