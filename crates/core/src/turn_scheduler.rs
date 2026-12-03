@@ -2417,6 +2417,7 @@ impl Agent<'_> {
         let (progress_output, mut progress) = mpsc::channel::<TurnProgress>(32);
         let (lifecycle_sender, mut lifecycle_messages) = mpsc::channel(32);
         let lifecycle_host = Arc::new(LifecycleMessageHost {
+            classifier: self.registry.classifier.clone(),
             sender: lifecycle_sender.clone(),
             idle: false,
         });
@@ -2806,7 +2807,7 @@ impl Agent<'_> {
                 let cancel = calls[index].cancellation.clone();
                 let timeout = self.limits.tool_timeout;
                 let hook_host = callback_root_host(
-                    session,
+                    None,
                     lifecycle_sender.clone(),
                     invocation.operation_id,
                     "recovered_tool_result",
@@ -3026,7 +3027,7 @@ impl Agent<'_> {
                                     parent_tool_call_id: calls[index].parent.clone(),
                                     settlement: Arc::default(),
                                 };
-                                let host = Arc::new(NestedHost { ui: ui.clone(), requests: requests.clone(), specs: specs.clone(), parent_operation: calls[index].invocation.operation_id, cancellation, depth: calls[index].depth, call_count: calls[index].call_count.clone(), progress: Some(reporter.clone()) });
+                                let host = Arc::new(NestedHost { classifier: self.registry.classifier.clone(), ui: ui.clone(), requests: requests.clone(), specs: specs.clone(), parent_operation: calls[index].invocation.operation_id, cancellation, depth: calls[index].depth, call_count: calls[index].call_count.clone(), progress: Some(reporter.clone()) });
                                 let cancel = calls[index].cancellation.clone(); let programmatic = calls[index].depth > 0;
                                 let omit = self.registry.omit_default_tool_timeout; let timeout = self.limits.tool_timeout;
                                 calls[index].phase = TurnPhase::Running;

@@ -2,6 +2,7 @@
 mod agent;
 mod autocomplete;
 mod before_agent_start;
+mod classification;
 mod compaction_files;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod context;
@@ -39,6 +40,7 @@ mod ui_prompt;
 
 pub use agent::*;
 pub use autocomplete::*;
+pub use classification::*;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub use context::*;
 pub use context_fingerprint::protected_model_fingerprint;

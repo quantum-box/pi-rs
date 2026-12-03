@@ -1450,6 +1450,40 @@ impl Tool for Operations {
     }
 
     async fn invoke(&self, args: Value, context: ToolContext) -> Outcome {
+        self.invoke_operation(args, &context.cancellation).await
+    }
+}
+
+#[async_trait::async_trait]
+impl pi_rs::Classifier for Operations {
+    async fn classify(
+        &self,
+        request: &pi_rs::ClassifierRequest,
+        cancellation: &pi_rs::CancellationToken,
+    ) -> Result<pi_rs::ClassifierResult> {
+        let args = json!({
+            "action": "classify",
+            "provider": request.provider,
+            "id": request.model,
+            "context": request.context,
+            "options": request.options,
+        });
+        match self.invoke_operation(args, cancellation).await {
+            Outcome::Structured { data, .. } => serde_json::from_value(data)
+                .map_err(|_| Error::Model("invalid native classifier result".into())),
+            Outcome::Failed(_) if cancellation.is_cancelled() => Err(Error::Cancelled),
+            Outcome::Failed(message) => Err(Error::Model(message)),
+            _ => Err(Error::Model("invalid native classifier outcome".into())),
+        }
+    }
+}
+
+impl Operations {
+    async fn invoke_operation(
+        &self,
+        args: Value,
+        cancellation: &pi_rs::CancellationToken,
+    ) -> Outcome {
         let catalogue = self.args.model_profiles.operations();
         let provider = args["provider"].as_str();
         if args["action"] == "resolve" {
@@ -1463,10 +1497,7 @@ impl Tool for Operations {
                 && provider == Some("radius")
                 && let Some(kind @ (Kind::Classifier | Kind::Image)) = kind
             {
-                match self
-                    .radius_operations(kind, &context.cancellation, true)
-                    .await
-                {
+                match self.radius_operations(kind, cancellation, true).await {
                     Ok(entries) => entries
                         .iter()
                         .any(|entry| Some(entry.model.id.as_str()) == args["id"].as_str()),
@@ -1534,7 +1565,7 @@ impl Tool for Operations {
         if args["action"] == "list" {
             // Unfiltered catalogue lookups do not consult credentials in Pi.
             let keys = if args["available"] == true {
-                match load_operation_keys(&context.cancellation).await {
+                match load_operation_keys(cancellation).await {
                     Ok(keys) => keys,
                     Err(error) => return Outcome::Failed(error.to_string()),
                 }
@@ -1548,14 +1579,14 @@ impl Tool for Operations {
                 let id = args["id"].as_str();
                 let mut entries = tokio::select! {
                     biased;
-                    _ = context.cancellation.cancelled() => {
+                    _ = cancellation.cancelled() => {
                         return Outcome::Failed(Error::Cancelled.to_string());
                     }
                     entries = catalogue.list(kind, provider, id, args["available"] == true, &keys) => entries,
                 };
                 if provider.is_none_or(|provider| provider == "radius") {
                     let discovered = match self
-                        .radius_operations(kind, &context.cancellation, args["available"] == true)
+                        .radius_operations(kind, cancellation, args["available"] == true)
                         .await
                     {
                         Ok(entries) => entries,
@@ -1605,14 +1636,14 @@ impl Tool for Operations {
             }
             Outcome::Failed(error.to_string())
         };
-        let keys = match load_operation_keys(&context.cancellation).await {
+        let keys = match load_operation_keys(cancellation).await {
             Ok(keys) => keys,
             Err(error) => return unavailable(error),
         };
         let radius = if configured.is_none() && provider == Some("radius") {
             let binding = tokio::select! {
                 biased;
-                _ = context.cancellation.cancelled() => Err(Error::Cancelled),
+                _ = cancellation.cancelled() => Err(Error::Cancelled),
                 result = self.radius_operation(kind, args["id"].as_str()) => result,
             };
             match binding {
@@ -1636,7 +1667,7 @@ impl Tool for Operations {
                 .as_array()
                 .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "image"))
         };
-        let result = if context.cancellation.is_cancelled() {
+        let result = if cancellation.is_cancelled() {
             Err(Error::Cancelled)
         } else if has_images && self.args.settings.block_model_images() {
             Err(Error::Config(super::image_policy::BLOCKED_IMAGE.into()))
@@ -1653,7 +1684,7 @@ impl Tool for Operations {
             );
             tokio::select! {
                 biased;
-                _ = context.cancellation.cancelled() => Err(Error::Cancelled),
+                _ = cancellation.cancelled() => Err(Error::Cancelled),
                 result = operation => result,
             }
         };
@@ -1806,7 +1837,9 @@ impl Operations {
             }
             Api::SystemOne | Api::WorkersAiSystemOne => classifier_payload(entry, context)?,
             Api::OpenAiDecisions => (decisions::payload(entry, context)?, false),
-            Api::PiClassifier | Api::PiDecision => (pi_classifier::payload(entry, context)?, false),
+            Api::PiClassifier | Api::PiDecision => {
+                (pi_classifier::payload(entry, context, options)?, false)
+            }
             Api::OpenRouterImages => (image_payload(entry, context, options)?, false),
             Api::PiImage => (wire::pi_image_payload(entry, context, options)?, false),
             Api::OpenRouterImageGeneration => (

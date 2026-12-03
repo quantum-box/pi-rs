@@ -6588,6 +6588,22 @@ reference while the worker locks are held. Preparing metadata does not block
 the terminal event loop; extension dialogs remain interactive. PTY and loopback checks covered idle and
 in-flight sharing; live Radius acceptance remains open.
 
+### SDK and native extension classification
+
+Like upstream `ctx.modelRegistry.classify()`, Rust SDK callers and native
+extension hosts can classify without a chat turn. `AgentSession::classify`,
+`Registry::classify`, and `ToolHost::classify` use the host-installed classifier
+and return Pi-shaped typed answers with `stop`, `error`, or `aborted`.
+Workbench installs the same backend used by Codemode, preserving configured
+provider authentication, image policy, retries, and cancellation. Pi Decision
+requests forward the optional `sessionId` from both the SDK and
+`models.classify(model, context, { sessionId })`. Workbench discovers llama.cpp
+router classifiers when the classification backend is enabled, including when
+Codemode is disabled. SDK
+embedders install a classifier explicitly. The executable extension wire
+protocol and browser JavaScript wrapper have no classification method.
+[Upstream registry classification](https://github.com/earendil-works/pi/blob/9f9eb42d977966e375cc42ec8cf432b32012dab3/packages/coding-agent/src/core/model-registry.ts#L172).
+
 ### Native Codemode model operations
 
 Codemode lists classifier and image entries using `models.getModelsOfType`,
