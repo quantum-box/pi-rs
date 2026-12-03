@@ -1082,6 +1082,44 @@ fn dialog_prefill_scrolls_to_unicode_tail_and_keeps_empty_rename_open() {
             });
         };
 
+        let exercise_joined_grapheme = |master: &mut File, widths: [u16; 2]| {
+            for width in widths {
+                let column = width.to_string();
+                resize_widget_terminal(master, &process, 30, width);
+                send(
+                    master,
+                    &format!("\x1b[F\x15\x1b[200~{}👩💻\x1b[201~", "ab".repeat(20)),
+                );
+                wait_for_heading(master, "💻", &column);
+                send(master, "\x1b[D\x1b[200~\u{200d}\x1b[201~");
+                wait_for_heading(master, "👩‍💻", &column);
+
+                // A displayed cursor after the joined glyph still edits inside it.
+                send(master, "X");
+                resize_widget_terminal(master, &process, 30, 38);
+                wait_for_widget_frame(master, |frame| frame.contains("👩‍X💻"));
+                resize_widget_terminal(master, &process, 30, width);
+                send(master, "\x1b[45;5u");
+                wait_for_heading(master, "👩‍💻", &column);
+
+                send(master, "\x1b[3~");
+                wait_for_widget_frame(master, |frame| {
+                    frame.contains("👩‍")
+                        && !frame.contains('💻')
+                        && set_column
+                            .captures_iter(frame)
+                            .last()
+                            .is_some_and(|cursor| cursor[1] == column)
+                });
+                send(master, "\x1b[45;5u");
+                wait_for_heading(master, "👩‍💻", &column);
+
+                send(master, "\x1b[45;5u");
+                resize_widget_terminal(master, &process, 30, 38);
+                wait_for_widget_frame(master, |frame| frame.contains("👩💻"));
+            }
+        };
+
         send(&mut master, &format!("\x1b[200~/model {long}\x1b[201~\r"));
         // A left edge that lands inside a wide glyph omits that glyph. The
         // displayed suffix ends at column 36, so the end cursor is at 37.
@@ -1122,6 +1160,7 @@ fn dialog_prefill_scrolls_to_unicode_tail_and_keeps_empty_rename_open() {
         wait_for_heading(&mut master, &"界".repeat(6), "1");
         send(&mut master, "x");
         wait_for_heading(&mut master, &format!("x{}", "界".repeat(5)), "2");
+        exercise_joined_grapheme(&mut master, [17, 18]);
         send(&mut master, "\x1b");
         wait_for_widget_frame(&mut master, |frame| {
             !frame.contains("Select model") && frame.contains("\x1b[?25h")
@@ -1168,6 +1207,13 @@ fn dialog_prefill_scrolls_to_unicode_tail_and_keeps_empty_rename_open() {
         send(&mut master, "\x1b");
         wait_for_widget_frame(&mut master, |frame| {
             frame.contains("Resume sessio") && !frame.contains("Rename sessio")
+        });
+        send(&mut master, "\x12");
+        wait_for_heading(&mut master, "-TAIL終", "12");
+        exercise_joined_grapheme(&mut master, [19, 20]);
+        send(&mut master, "\x1b");
+        wait_for_widget_frame(&mut master, |frame| {
+            frame.contains("Resume session") && !frame.contains("Rename session")
         });
         send(&mut master, "\x1b");
         wait_for_widget_frame(&mut master, |frame| {

@@ -1940,6 +1940,7 @@ struct InputText {
     text: String,
     cursor: usize,
     grapheme_width: usize,
+    joined_width: usize,
     at_end: bool,
 }
 
@@ -1947,14 +1948,18 @@ impl InputText {
     fn new(editor: &Editor) -> Self {
         let text = super::render::clean(&editor.text);
         let offset = super::render::clean(&editor.text[..editor.cursor]).len();
-        let at_cursor = if offset == text.len() {
-            None
-        } else {
-            text.grapheme_indices(true)
-                .skip_while(|(start, grapheme)| start + grapheme.len() <= offset)
-                .map(|(start, grapheme)| (start, grapheme.width()))
-                .find(|&(_, width)| width > 0)
-        };
+        let mut graphemes = text
+            .grapheme_indices(true)
+            .skip_while(|(start, grapheme)| start + grapheme.len() <= offset)
+            .peekable();
+        // Inserting a joiner can leave the editing offset inside a grapheme.
+        // Draw the cursor after the whole grapheme without changing that offset.
+        let joined_width = graphemes
+            .next_if(|(start, _)| *start < offset)
+            .map_or(0, |(_, grapheme)| grapheme.width());
+        let at_cursor = graphemes
+            .map(|(start, grapheme)| (start, grapheme.width()))
+            .find(|&(_, width)| width > 0);
         let at_end = at_cursor.is_none();
         let (start, grapheme_width) = at_cursor.unwrap_or_else(|| {
             let last_visible = text
@@ -1970,12 +1975,17 @@ impl InputText {
             text,
             cursor,
             grapheme_width,
+            joined_width,
             at_end,
         }
     }
 
     fn minimum_width(&self) -> usize {
-        self.grapheme_width + usize::from(self.at_end)
+        if self.at_end {
+            self.grapheme_width + 1
+        } else {
+            self.joined_width + self.grapheme_width
+        }
     }
 
     fn window(&self, prefix: &str, width: usize) -> (String, Option<usize>) {
@@ -1994,6 +2004,11 @@ impl InputText {
             // A centered window can clip the grapheme under the cursor.
             .max(cursor_end.saturating_sub(scroll_width))
             .min(self.cursor);
+        let first_column = if self.minimum_width() <= available {
+            first_column.min(self.cursor.saturating_sub(self.joined_width))
+        } else {
+            first_column
+        };
         let mut first_byte = 0;
         let mut start_column = 0;
         for grapheme in self.text.graphemes(true) {
