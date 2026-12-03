@@ -3232,6 +3232,7 @@ fn task_input_on_reset_fork_fences_original_proof() {
                     crate::document::TaskSubmissionDraft::Input {
                         content: "input".into(),
                         options: Default::default(),
+                        entry: None,
                     }
                 },
                 notify: None,

@@ -5758,6 +5758,7 @@ impl Handler for StageInputEntry {
             },
         )
         .map_err(|e| e.to_string())?;
+        docs.get(&address()).map_err(|e| e.to_string())?;
         docs.put(
             &address(),
             json!({"committed":true}).as_object().unwrap().clone(),
