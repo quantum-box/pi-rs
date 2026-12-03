@@ -80,6 +80,8 @@ pub(super) fn run(
     let mut pending_queries: Vec<Value> = Vec::new();
     let mut pending_inputs: Vec<Value> = Vec::new();
     let mut pending_modes: Vec<PendingMode> = Vec::new();
+    let mut pending_thinking: Option<PendingThinking> = None;
+    let mut live_prompt = false;
     let mut shutdown_waiting = false;
     let mut mode_worker_pid = None;
     let mut model_queries: Vec<(Value, mpsc::Receiver<Result<Value>>)> = Vec::new();
@@ -182,14 +184,21 @@ pub(super) fn run(
                 mode_worker_pid = Some(active.child.id());
             }
             for mut event in active.drain_events() {
-                if mode_event(&mut pending_modes, active, &mut event) {
+                if live_thinking_event(&mut pending_thinking, &mut args, &event)?
+                    || mode_event(&mut pending_modes, active, &mut event)
+                {
                     continue;
                 }
                 acknowledge(&mut pending_queries, &event);
                 acknowledge(&mut pending_inputs, &event);
                 match event["type"].as_str() {
+                    Some("agent_preparing") => live_prompt = true,
+                    Some("agent_settled") => {
+                        live_prompt = false;
+                        active.retrying = false;
+                    }
                     Some("auto_retry_start") => active.retrying = true,
-                    Some("auto_retry_end" | "agent_settled" | "request") => active.retrying = false,
+                    Some("auto_retry_end" | "request") => active.retrying = false,
                     Some("compaction_start") => active.compacting = true,
                     Some("compaction_end") => active.compacting = false,
                     Some("bash_execution_end") => active.bashing = false,
@@ -206,12 +215,15 @@ pub(super) fn run(
                 )?;
             }
             if let Some(status) = active.child.try_wait()? {
+                live_prompt = false;
                 let mut finished = worker.take().expect("active worker");
                 for reader in finished.readers.drain(..) {
                     let _ = reader.join();
                 }
                 for mut event in finished.drain_events() {
-                    if mode_event(&mut pending_modes, &mut finished, &mut event) {
+                    if live_thinking_event(&mut pending_thinking, &mut args, &event)?
+                        || mode_event(&mut pending_modes, &mut finished, &mut event)
+                    {
                         continue;
                     }
                     acknowledge(&mut pending_queries, &event);
@@ -224,6 +236,19 @@ pub(super) fn run(
                         &mut pending_compact,
                         &mut stream,
                         &args,
+                    )?;
+                }
+                if pending_thinking
+                    .as_ref()
+                    .is_some_and(|pending| matches!(pending.stage, ThinkingStage::Sent(_)))
+                {
+                    let pending = pending_thinking.take().expect("pending thinking");
+                    response(
+                        &pending.request,
+                        Err(Error::Config(
+                            "thinking selection worker exited before acknowledging the request"
+                                .into(),
+                        )),
                     )?;
                 }
                 for pending in pending_modes.drain(..) {
@@ -286,7 +311,18 @@ pub(super) fn run(
             std::thread::sleep(Duration::from_millis(20));
             continue;
         }
+        if pending_thinking
+            .as_ref()
+            .is_some_and(|pending| match pending.stage {
+                ThinkingStage::Starting => live_prompt || !busy(&worker),
+                ThinkingStage::Settling => !busy(&worker),
+                ThinkingStage::Sent(_) => false,
+            })
+        {
+            deferred.push_front(pending_thinking.take().expect("pending thinking").request);
+        }
         let from_deferred = transition.is_none()
+            && pending_thinking.is_none()
             && !pending_modes.iter().any(|pending| !pending.applied)
             && (pending_modes.is_empty()
                 || !deferred
@@ -303,7 +339,8 @@ pub(super) fn run(
                     if model_queries.is_empty()
                         && transition.is_none()
                         && deferred.is_empty()
-                        && pending_modes.is_empty() =>
+                        && pending_modes.is_empty()
+                        && pending_thinking.is_none() =>
                 {
                     break;
                 }
@@ -336,7 +373,8 @@ pub(super) fn run(
             continue;
         }
         if transition.is_none()
-            && (pending_modes.iter().any(|pending| !pending.applied)
+            && (pending_thinking.is_some()
+                || pending_modes.iter().any(|pending| !pending.applied)
                 || (mode_waits_for_settings(&request, &worker) && !pending_modes.is_empty())
                 || (!from_deferred && !deferred.is_empty()))
             && !matches!(
@@ -354,6 +392,13 @@ pub(super) fn run(
             } else {
                 if request["type"] == "shutdown" {
                     shutdown_waiting = true;
+                    // Cancel the operation while retaining FIFO acknowledgement:
+                    // the worker drains any accepted selection at settlement.
+                    if pending_thinking.is_some()
+                        && let Some(active) = &mut worker
+                    {
+                        let _ = active.send(json!({"type":"cancel"}));
+                    }
                 }
                 deferred.push_back(request);
             }
@@ -490,8 +535,10 @@ pub(super) fn run(
             }
             continue;
         }
+        let live_thinking = request["type"] == "set_thinking_level" && busy(&worker);
         if (!pending_inputs.is_empty() || !pending_modes.is_empty())
             && requires_idle(request["type"].as_str().unwrap_or_default())
+            && !live_thinking
         {
             response(
                 &request,
@@ -671,6 +718,17 @@ pub(super) fn run(
             }
             continue;
         }
+        if request["type"] == "set_thinking_level"
+            && let Some(active) = worker
+                .as_mut()
+                .filter(|active| active.busy && pending_compact.is_none())
+        {
+            match begin_live_thinking(&request, active, &mut args, live_prompt) {
+                Ok(pending) => pending_thinking = pending,
+                Err(error) => response(&request, Err(error))?,
+            }
+            continue;
+        }
         let previous_thinking = args.thinking.clone();
         let previous_records = if !busy(&worker)
             && matches!(
@@ -731,6 +789,89 @@ pub(super) fn run(
     }
     drop(worker);
     Ok(())
+}
+
+struct PendingThinking {
+    stage: ThinkingStage,
+    request: Value,
+    level: String,
+}
+
+enum ThinkingStage {
+    Starting,
+    Sent(uuid::Uuid),
+    Settling,
+}
+
+fn begin_live_thinking(
+    request: &Value,
+    worker: &mut Worker,
+    args: &mut Cli,
+    live_prompt: bool,
+) -> Result<Option<PendingThinking>> {
+    let requested = request["level"]
+        .as_str()
+        .ok_or_else(|| Error::Config("invalid thinking level".into()))?;
+    let level = super::thinking::resolve(args, requested)?;
+    if level == args.thinking.as_deref().unwrap_or("off") {
+        response(request, Ok(None))?;
+        return Ok(None);
+    }
+    if !live_prompt {
+        return Ok(Some(PendingThinking {
+            stage: ThinkingStage::Starting,
+            request: request.clone(),
+            level,
+        }));
+    }
+    let token = uuid::Uuid::new_v4();
+    worker.send(json!({
+        "type":"select_live_model", "id":token, "provider":args.provider.id(),
+        "model":args.model, "thinking":level,
+        "reported_thinking":super::thinking::reported(args).is_some(),
+        "reported_reasoning":super::thinking::adopted_reasoning(args),
+    }))?;
+    Ok(Some(PendingThinking {
+        stage: ThinkingStage::Sent(token),
+        request: request.clone(),
+        level,
+    }))
+}
+
+fn live_thinking_event(
+    pending: &mut Option<PendingThinking>,
+    args: &mut Cli,
+    event: &Value,
+) -> Result<bool> {
+    if event["type"] != "response" || event["command"] != "select_live_model" {
+        return Ok(false);
+    }
+    let Some(selection) = pending.as_mut().filter(|selection| {
+        matches!(selection.stage, ThinkingStage::Sent(token) if event["id"] == json!(token))
+    }) else {
+        return Ok(true);
+    };
+    if event["retryWhenIdle"] == true {
+        // The worker settled before staging the change. Use the idle journal
+        // path once the run releases its session, with the same public ID.
+        selection.stage = ThinkingStage::Settling;
+        return Ok(true);
+    }
+    let selection = pending.take().expect("pending thinking");
+    if event["success"] == true {
+        args.thinking = Some(selection.level);
+        emit(json!({"type":"thinking_level_changed","level":args.thinking}))?;
+        response(&selection.request, Ok(None))?;
+    } else {
+        let mut event = event.clone();
+        event["command"] = selection.request["type"].clone();
+        event.as_object_mut().expect("worker response").remove("id");
+        if let Some(id) = selection.request.get("id") {
+            event["id"] = id.clone();
+        }
+        emit(event)?;
+    }
+    Ok(true)
 }
 
 struct PendingMode {
@@ -2670,9 +2811,10 @@ fn forward_event(
                 return emit(json!({"type":"compaction_start","reason":"manual"}));
             }
             emit(json!({"type":"agent_start"}))?;
-            for event in stream.start_rpc_agent(args) {
-                emit(event)?;
+            for notification in stream.start_rpc_agent(args) {
+                emit(notification)?;
             }
+            stream.set_request_thinking(event["thinking"].as_str().map(str::to_owned));
             Ok(())
         }
         Some("agent_settled") if pending_compact.is_some() => {
@@ -2724,6 +2866,7 @@ fn forward_event(
                         | "summary_request_start"
                         | "auto_retry_start"
                         | "auto_retry_end"
+                        | "internal_request_thinking"
                         | "internal_tool_result_metadata"
                         | "internal_tool_attempt"
                 )

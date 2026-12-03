@@ -253,10 +253,13 @@ struct ReaderControls {
     shell: ShellRunner,
 }
 
+type AdoptedModel = (Cli, super::image_policy::WorkbenchModel, bool);
+
 struct LiveModelRun {
     id: Uuid,
     args: Cli,
     control: pi_rs::LiveModelControl,
+    rpc_adopted: Option<Arc<Mutex<Option<AdoptedModel>>>>,
     latest: Option<(
         Arc<pi_rs::LiveModelSelection>,
         super::image_policy::WorkbenchModel,
@@ -265,11 +268,12 @@ struct LiveModelRun {
 }
 
 impl LiveModelRun {
-    fn new(args: &Cli) -> Self {
+    fn new(args: &Cli, rpc: bool) -> Self {
         Self {
             id: Uuid::new_v4(),
             args: args.clone(),
             control: pi_rs::LiveModelControl::default(),
+            rpc_adopted: rpc.then(|| Arc::new(Mutex::new(None))),
             latest: None,
         }
     }
@@ -1301,6 +1305,19 @@ async fn run_worker(
                 )
             {
                 let states = session.extension_states();
+                if args.mode == Some(super::OutputMode::Rpc)
+                    && matches!(event, LifecycleEvent::ThinkingLevelSelect { .. })
+                {
+                    spawn_rpc_thinking_hook(
+                        runtime.registry.clone(),
+                        event,
+                        states,
+                        args.tool_timeout(),
+                        args.trace,
+                    );
+                    output(json!({"type":"selection_notified","id":id}));
+                    continue;
+                }
                 let mut observer =
                     |notification: pi_rs::Notification<'_>| observe(notification, args.trace);
                 tokio::select! {
@@ -1458,9 +1475,9 @@ async fn run_worker(
         let live_model = {
             let mut state = active.lock().expect("worker control");
             state.token = Some(cancel.clone());
-            state.live_model = (args.terminal_managed_worker
-                && matches!(&request, Request::Prompt { .. }))
-            .then(|| LiveModelRun::new(&args));
+            state.live_model = (rpc_agent
+                || (args.terminal_managed_worker && matches!(&request, Request::Prompt { .. })))
+            .then(|| LiveModelRun::new(&args, rpc_agent));
             if scheduled {
                 state.queued = state.queued.saturating_sub(1);
             }
@@ -1472,7 +1489,9 @@ async fn run_worker(
         if rpc_agent {
             output(json!({"type":"agent_preparing"}));
         } else {
-            output(json!({"type":"agent_started"}));
+            output(
+                json!({"type":"agent_started","thinking":args.thinking.as_deref().unwrap_or("off")}),
+            );
         }
         let mut completed_shells = Vec::new();
         let mut run_session = None;
@@ -1482,20 +1501,15 @@ async fn run_worker(
             cache.clone(),
         );
         let mut operation = Box::pin(async {
-            if matches!(
-                &request,
-                Request::Prompt { .. }
-                    | Request::TriggerCustom { .. }
-                    | Request::McpStatus { inspect: false }
-            ) {
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => return Err(Error::Cancelled),
-                    result = async {
-                        runtime.authorize_pending_mcp(&args, ui.as_ref(), &cancel).await?;
-                        runtime.refresh_mcp(&args).await
-                    } => result?,
-                }
+            if !rpc_agent
+                && matches!(
+                    &request,
+                    Request::Prompt { .. }
+                        | Request::TriggerCustom { .. }
+                        | Request::McpStatus { inspect: false }
+                )
+            {
+                prepare_worker_mcp(&mut runtime, &args, ui.as_ref(), &cancel).await?;
             }
             let session = run_session.insert(args.open_session()?);
             session.set_auto_compaction_control(runtime.auto_compaction.clone());
@@ -1525,6 +1539,16 @@ async fn run_worker(
                 entries
             };
             emit_refreshed_entries(refreshed);
+            if rpc_agent {
+                session
+                    .wait_with_live_model(
+                        &mut |event| observe_snapshot(event, args.trace, &snapshot),
+                        prepare_worker_mcp(&mut runtime, &args, ui.as_ref(), &cancel),
+                    )
+                    .await?;
+                snapshot.lock().expect("session snapshot").share_base =
+                    Some(Arc::new(runtime.share_base()));
+            }
             cache_capture.initialize(session, &runtime.registry);
             let agent = runtime.agent(&args, session);
             let mut tool_model_context = live_model
@@ -1559,7 +1583,7 @@ async fn run_worker(
                         &mut |_| {
                             if rpc_agent && !started {
                                 started = true;
-                                output(json!({"type":"agent_started"}));
+                                output(json!({"type":"agent_started","thinking":args.thinking.as_deref().unwrap_or("off")}));
                             }
                         },
                         &mut |event| match event {
@@ -1713,7 +1737,7 @@ async fn run_worker(
                                     );
                                 }
                                 started = true;
-                                output(json!({"type":"agent_started"}));
+                                output(json!({"type":"agent_started","thinking":args.thinking.as_deref().unwrap_or("off")}));
                             }
                         },
                         &mut |event| match event {
@@ -1963,32 +1987,8 @@ async fn run_worker(
             state.token = None;
             state.live_model.take()
         };
-        let adopted = if let Some(mut live) = live
-            && let Some((selection, adapter, reported_thinking)) = live.latest.take()
-        {
-            let persist = |session: &mut Session| {
-                if session.host_binding().is_some() {
-                    return Err(Error::Session(
-                        "managed session model changes require their host".into(),
-                    ));
-                }
-                session.apply_live_model_selection(&selection, &mut |event| {
-                    observe_snapshot(event, args.trace, &snapshot)
-                })
-            };
-            match run_session.as_mut().map_or_else(
-                || {
-                    args.open_session()
-                        .and_then(|mut session| persist(&mut session))
-                },
-                persist,
-            ) {
-                Ok(()) => Some((live.args, adapter, reported_thinking)),
-                Err(error) => {
-                    output(json!({"type":"live_model_reverted","error":error.to_string()}));
-                    None
-                }
-            }
+        let adopted = if let Some(live) = live {
+            settle_live_model(live, &args, &snapshot, run_session.as_mut())
         } else {
             None
         };
@@ -2088,6 +2088,22 @@ async fn run_worker(
     )
     .await;
     runtime.close().await
+}
+
+async fn prepare_worker_mcp(
+    runtime: &mut runtime::Runtime,
+    args: &Cli,
+    ui: &dyn pi_rs::ExtensionUi,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(Error::Cancelled),
+        result = async {
+            runtime.authorize_pending_mcp(args, ui, cancel).await?;
+            runtime.refresh_mcp(args).await
+        } => result,
+    }
 }
 
 fn pending_worker_run(session: &Session) -> Option<Uuid> {
@@ -2729,7 +2745,7 @@ fn read_requests(
                     reported_reasoning,
                     reported_thinking,
                 } => {
-                    if let Err(error) = select_live_model(
+                    match select_live_model(
                         &active,
                         id,
                         &provider,
@@ -2737,8 +2753,17 @@ fn read_requests(
                         thinking,
                         reported_reasoning,
                         reported_thinking,
+                        &processor,
                     ) {
-                        control_response("select_live_model", Some(json!(id)), Err(error));
+                        Ok(true) => {}
+                        Ok(false) => output(json!({
+                            "type":"response", "command":"select_live_model", "id":id,
+                            "success":false, "retryWhenIdle":true,
+                            "error":"No active prompt can change models",
+                        })),
+                        Err(error) => {
+                            control_response("select_live_model", Some(json!(id)), Err(error))
+                        }
                     }
                 }
                 Request::ExtensionUiThemeClaim { id } => {
@@ -2814,6 +2839,55 @@ fn read_requests(
     });
 }
 
+fn settle_live_model(
+    live: LiveModelRun,
+    args: &Cli,
+    snapshot: &Mutex<SessionSnapshot>,
+    session: Option<&mut Session>,
+) -> Option<AdoptedModel> {
+    if let Some(adopted) = live.rpc_adopted {
+        let commit = |session: &mut Session| {
+            live.control.commit_pending(session, &mut |event| {
+                observe_snapshot(event, args.trace, snapshot);
+            });
+        };
+        if let Some(session) = session {
+            commit(session);
+        } else {
+            match args.open_session() {
+                Ok(mut session) => commit(&mut session),
+                Err(error) => live.control.reject_pending(error),
+            }
+        }
+        return adopted.lock().expect("adopted RPC model").take();
+    }
+    let (selection, adapter, reported_thinking) = live.latest?;
+    let persist = |session: &mut Session| {
+        if session.host_binding().is_some() {
+            return Err(Error::Session(
+                "managed session model changes require their host".into(),
+            ));
+        }
+        session.apply_live_model_selection(&selection, &mut |event| {
+            observe_snapshot(event, args.trace, snapshot)
+        })
+    };
+    match session.map_or_else(
+        || {
+            args.open_session()
+                .and_then(|mut session| persist(&mut session))
+        },
+        persist,
+    ) {
+        Ok(()) => Some((live.args, adapter, reported_thinking)),
+        Err(error) => {
+            output(json!({"type":"live_model_reverted","error":error.to_string()}));
+            None
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn select_live_model(
     active: &Mutex<ControlState>,
     request_id: Uuid,
@@ -2822,11 +2896,13 @@ fn select_live_model(
     thinking: Option<String>,
     reported_reasoning: Option<bool>,
     reported_thinking: bool,
-) -> Result<()> {
-    let unavailable = || Error::Config("No active prompt can change models".into());
+    processor: &queue::Processor,
+) -> Result<bool> {
     let (id, mut args) = {
         let state = active.lock().expect("worker control");
-        let live = state.live_model.as_ref().ok_or_else(unavailable)?;
+        let Some(live) = state.live_model.as_ref() else {
+            return Ok(false);
+        };
         (live.id, live.args.clone())
     };
     let provider = args
@@ -2854,11 +2930,49 @@ fn select_live_model(
         },
     });
     let mut state = active.lock().expect("worker control");
-    let live = state
-        .live_model
-        .as_mut()
-        .filter(|live| live.id == id)
-        .ok_or_else(unavailable)?;
+    let Some(live) = state.live_model.as_mut().filter(|live| live.id == id) else {
+        return Ok(false);
+    };
+    if let Some(adopted) = &live.rpc_adopted {
+        let previous_level = adopted
+            .lock()
+            .expect("adopted RPC model")
+            .as_ref()
+            .map_or(&live.args, |(args, _, _)| args)
+            .thinking
+            .as_deref()
+            .unwrap_or("off")
+            .to_owned();
+        let level = args.thinking.as_deref().unwrap_or("off").to_owned();
+        let adopted = adopted.clone();
+        let registry = processor.registry.clone();
+        let lifecycle_timeout = processor.lifecycle_timeout;
+        let trace = processor.trace;
+        live.control.submit_thinking(selection, move |result| {
+            control_response(
+                "select_live_model",
+                Some(json!(request_id)),
+                result.map(|states| {
+                    *adopted.lock().expect("adopted RPC model") =
+                        Some((args, adapter, reported_thinking));
+                    if registry.has_model_selection_hooks() {
+                        spawn_rpc_thinking_hook(
+                            registry,
+                            LifecycleEvent::ThinkingLevelSelect {
+                                level,
+                                previous_level,
+                            },
+                            states,
+                            lifecycle_timeout,
+                            trace,
+                        );
+                    }
+                    serde_json::Value::Null
+                }),
+            );
+        })?;
+        return Ok(true);
+    }
     live.control.select(selection.clone());
     live.latest = Some((selection, adapter, reported_thinking));
     live.args = args;
@@ -2868,7 +2982,22 @@ fn select_live_model(
         Some(json!(request_id)),
         Ok(serde_json::Value::Null),
     );
-    Ok(())
+    Ok(true)
+}
+
+fn spawn_rpc_thinking_hook(
+    registry: pi_rs::Registry,
+    event: LifecycleEvent,
+    states: pi_rs::ExtensionStates,
+    timeout: std::time::Duration,
+    trace: bool,
+) {
+    tokio::spawn(async move {
+        pi_rs::notify_extension_lifecycle(&registry, event, &states, timeout, &mut |event| {
+            observe(event, trace)
+        })
+        .await;
+    });
 }
 
 fn control_response(

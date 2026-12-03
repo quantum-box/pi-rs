@@ -22,6 +22,7 @@ pub(super) struct Stream {
     messages: Vec<Value>,
     assistant: Value,
     request_id: Option<Uuid>,
+    request_thinking: Option<String>,
     started: bool,
     ended: bool,
     turn: bool,
@@ -91,6 +92,10 @@ impl Stream {
         image.map_or_else(Vec::new, |event| self.observe(&event, args))
     }
 
+    pub fn set_request_thinking(&mut self, thinking: Option<String>) {
+        self.request_thinking = thinking;
+    }
+
     pub fn defer_rpc_initial_image(&mut self, event: &Value) -> bool {
         // The worker journals image prompts before preparing the run. Keep
         // their message events after agent_start, while forwarding the journal
@@ -127,6 +132,9 @@ impl Stream {
     pub fn observe(&mut self, event: &Value, args: &Cli) -> Vec<Value> {
         let mut events = Vec::new();
         match event["type"].as_str() {
+            Some("internal_request_thinking") => {
+                self.set_request_thinking(event["level"].as_str().map(str::to_owned));
+            }
             Some("internal_tool_result_metadata") => {
                 if let Some(id) = event["operationId"].as_str().and_then(|id| id.parse().ok()) {
                     self.result_metadata.insert(
@@ -397,7 +405,7 @@ impl Stream {
                     "role":"assistant", "content":[],
                     "api": args.model_profiles.model_adapter(&args.provider, &args.model).api(),
                     "provider":args.provider.id(), "model":model,
-                    "thinkingLevel":args.thinking.as_deref().unwrap_or("off"),
+                    "thinkingLevel":self.request_thinking.as_deref().or(args.thinking.as_deref()).unwrap_or("off"),
                     "timestamp":timestamp(), "stopReason":"stop",
                     "usage": usage_value(Usage::default(), &self.metadata),
                 });

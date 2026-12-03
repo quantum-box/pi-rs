@@ -311,6 +311,7 @@ pub(crate) async fn prepare<T: Into<AgentInput> + Send>(
             .catch_unwind();
             let callback = crate::runtime::time::timeout_at(deadline, callback);
             tokio::pin!(callback);
+            let live_model = session.live_model.clone();
             loop {
                 tokio::select! {
                     biased;
@@ -323,6 +324,9 @@ pub(crate) async fn prepare<T: Into<AgentInput> + Send>(
                             break 'handlers;
                         }
                     },
+                    control = crate::LiveModelControl::ready(live_model.as_ref()) => {
+                        control.commit_pending(session, observer);
+                    }
                     Some(input) = inputs.recv() => {
                         crate::agent::queue_input(session, input.into(), observer)?;
                     }

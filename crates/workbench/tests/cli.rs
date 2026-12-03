@@ -1025,9 +1025,18 @@ fn explicit_prompt_directory_loads_immediate_files_in_rpc() {
     );
 }
 
-// Some hosted runners open idle connections to local listeners. Read each
-// connection independently so one idle peer cannot block the real request.
 fn accept_proxy_request(listener: TcpListener) -> (TcpStream, BufReader<TcpStream>, String) {
+    handle_proxy_requests(listener, |socket, reader, first| {
+        Some((socket, reader, first))
+    })
+}
+
+// Read peers independently so an idle connection cannot block the request.
+// Keep the same receiver across all requests handled by the fixture.
+fn handle_proxy_requests<T>(
+    listener: TcpListener,
+    mut handle: impl FnMut(TcpStream, BufReader<TcpStream>, String) -> Option<T>,
+) -> T {
     // Windows duplicates may not retain the original listener’s nonblocking mode.
     // Without this, accept can block after a reader has received the request.
     listener.set_nonblocking(true).unwrap();
@@ -1038,8 +1047,11 @@ fn accept_proxy_request(listener: TcpListener) -> (TcpStream, BufReader<TcpStrea
             Instant::now() < deadline,
             "proxy request not received before deadline"
         );
-        if let Ok(request) = receiver.try_recv() {
-            return request;
+        if let Ok((socket, reader, first)) = receiver.try_recv() {
+            if let Some(result) = handle(socket, reader, first) {
+                return result;
+            }
+            continue;
         }
         match listener.accept() {
             Ok((socket, _)) => {
@@ -10489,8 +10501,7 @@ fn explicit_catalog_read_keeps_the_proxy_for_remote_routes_in_offline_mode() {
     .unwrap();
 
     let server = std::thread::spawn(move || {
-        loop {
-            let (mut socket, mut reader, first) = accept_proxy_request(proxy.try_clone().unwrap());
+        handle_proxy_requests(proxy, |mut socket, mut reader, first| {
             loop {
                 let mut line = String::new();
                 assert_ne!(reader.read_line(&mut line).unwrap(), 0);
@@ -10504,10 +10515,8 @@ fn explicit_catalog_read_keeps_the_proxy_for_remote_routes_in_offline_mode() {
                     b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 )
                 .unwrap();
-            if first.trim_end() == "CONNECT catalog.invalid:8443 HTTP/1.1" {
-                break;
-            }
-        }
+            (first.trim_end() == "CONNECT catalog.invalid:8443 HTTP/1.1").then_some(())
+        });
     });
 
     let mut child = together_fixture_cli(root.path(), false)

@@ -2420,6 +2420,7 @@ impl Agent<'_> {
             sender: lifecycle_sender.clone(),
             idle: false,
         });
+        let live_model = session.live_model.clone();
         let mut futures = FuturesUnordered::<TurnFuture>::new();
         let mut calls = Vec::<TurnCall>::new();
         let mut positions = HashMap::<Uuid, usize>::new();
@@ -3165,6 +3166,9 @@ impl Agent<'_> {
                     let result = queue_custom_message(session, message, observer).map_err(|error| error.to_string());
                     let _ = reply.send(result);
                 },
+                control = crate::LiveModelControl::ready(live_model.as_ref()) => {
+                    control.commit_pending(session, observer);
+                }
                 Some(input) = receive_input(&mut inputs) => queue_input(session,input.into(),observer)?,
                 else => return Err(Error::Config("turn scheduler lost its active work".into())),
             }

@@ -694,6 +694,7 @@ async fn notify_session_callback(
             }
         };
         tokio::pin!(future);
+        let live_model = session.live_model.clone();
         loop {
             tokio::select! {
                 biased;
@@ -710,6 +711,9 @@ async fn notify_session_callback(
                             if host_error.is_none() { host_error = Some(error); }
                         }
                     }
+                }
+                control = crate::LiveModelControl::ready(live_model.as_ref()) => {
+                    control.commit_pending(session, observer);
                 }
                 _ = &mut future => break,
             }
