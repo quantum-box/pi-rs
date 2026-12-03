@@ -565,7 +565,11 @@ impl Catalogue {
             // Bind configured credentials only to an unambiguous user-declared base.
             let configured_binding = if matches!(
                 name.as_str(),
-                "vercel-ai-gateway" | "cloudflare-workers-ai" | "github-copilot" | "opencode-go"
+                "baseten"
+                    | "vercel-ai-gateway"
+                    | "cloudflare-workers-ai"
+                    | "github-copilot"
+                    | "opencode-go"
             ) && provider["baseUrl"].as_str().is_none()
             {
                 providers
@@ -578,14 +582,7 @@ impl Catalogue {
                                 .as_array()
                                 .and_then(|models| cloudflare_model_binding(models))
                         } else {
-                            configured["models"]
-                                .as_array()
-                                .filter(|models| {
-                                    models
-                                        .iter()
-                                        .any(|model| model["baseUrl"].as_str().is_some())
-                                })
-                                .map(|_| unambiguous_model_base(configured))
+                            model_level_binding(configured)
                         }
                     })
             } else {
@@ -827,6 +824,36 @@ pub(super) fn cloudflare_model_binding(models: &[Value]) -> Option<Option<String
         Some(first.to_owned())
     })();
     Some(binding)
+}
+
+fn model_level_binding(provider: &Value) -> Option<Option<String>> {
+    provider["models"]
+        .as_array()
+        .filter(|models| {
+            models
+                .iter()
+                .any(|model| model["baseUrl"].as_str().is_some())
+        })
+        .map(|_| unambiguous_model_base(provider))
+}
+
+pub(super) fn baseten_classifier_only_binding(provider: &Value) -> bool {
+    if !provider["baseUrl"].is_null()
+        || !provider["models"]
+            .as_array()
+            .is_some_and(|models| models.iter().all(|model| model["type"] == "classifier"))
+    {
+        return false;
+    }
+    let system_one_endpoint = |base: &str| {
+        endpoints(base, Api::SystemOne.route())
+            .ok()
+            .map(|(_, endpoint)| endpoint)
+    };
+    model_level_binding(provider).is_some_and(|binding| {
+        binding.as_deref().and_then(system_one_endpoint)
+            != official_base("baseten").and_then(system_one_endpoint)
+    })
 }
 
 fn unambiguous_model_base(provider: &Value) -> Option<String> {
@@ -3367,11 +3394,30 @@ mod tests {
 
     #[tokio::test]
     async fn opencode_go_custom_model_keeps_provider_credentials_on_its_endpoint() {
+        custom_model_keeps_provider_credentials_on_its_endpoint(
+            "opencode-go",
+            "OPENCODE_API_KEY",
+            3,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn baseten_custom_model_keeps_provider_credentials_on_its_endpoint() {
+        custom_model_keeps_provider_credentials_on_its_endpoint("baseten", "BASETEN_API_KEY", 5)
+            .await;
+    }
+
+    async fn custom_model_keeps_provider_credentials_on_its_endpoint(
+        provider: &str,
+        env_key: &str,
+        expected_official_count: usize,
+    ) {
         use clap::Parser;
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}/custom/v1", listener.local_addr().unwrap());
-        let config = json!({"opencode-go":{
+        let config = json!({provider:{
             "apiKey": "custom-key",
             "headers": {"X-Fixture-Secret": "custom-header"},
             "models": [{"id":"custom-decision", "type":"classifier",
@@ -3379,12 +3425,12 @@ mod tests {
         }});
         let catalogue = Catalogue::parse(config.as_object().unwrap()).unwrap();
         let keys = Keys::parse(&json!({}));
-        let env = |name: &str| (name == "OPENCODE_API_KEY").then(|| "official-env-key".into());
+        let env = |name: &str| (name == env_key).then(|| "official-env-key".into());
         let mut official_count = 0;
         for entry in catalogue
             .0
             .iter()
-            .filter(|entry| entry.provider == "opencode-go" && entry.is_official())
+            .filter(|entry| entry.provider == provider && entry.is_official())
         {
             official_count += 1;
             assert!(entry.api_key.is_none());
@@ -3395,19 +3441,19 @@ mod tests {
                 Some("official-env-key")
             );
         }
-        assert_eq!(official_count, 3);
+        assert_eq!(official_count, expected_official_count);
 
         let custom = catalogue
             .0
             .iter()
-            .find(|entry| entry.provider == "opencode-go" && entry.model.id == "custom-decision")
+            .find(|entry| entry.provider == provider && entry.model.id == "custom-decision")
             .unwrap();
-        let config_without_key = json!({"opencode-go":{"models": config["opencode-go"]["models"]}});
+        let config_without_key = json!({provider:{"models": config[provider]["models"]}});
         let without_key = Catalogue::parse(config_without_key.as_object().unwrap()).unwrap();
         let custom_without_key = without_key
             .0
             .iter()
-            .find(|entry| entry.provider == "opencode-go" && entry.model.id == "custom-decision")
+            .find(|entry| entry.provider == provider && entry.model.id == "custom-decision")
             .unwrap();
         assert!(custom_without_key.credential_with_env(&keys, env).is_none());
 

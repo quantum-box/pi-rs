@@ -994,6 +994,17 @@ impl Profiles {
                 providers.insert(name.clone(), serde_json::json!({"models": models}));
             }
         }
+        if let Some((_, entry)) = providers
+            .iter_mut()
+            .find(|(name, _)| name.eq_ignore_ascii_case("baseten"))
+            && super::operation_models::baseten_classifier_only_binding(entry)
+            && let Some(profile) = entry.as_object_mut()
+        {
+            // Model-only classifier credentials were bound by the operation catalogue.
+            for field in ["apiKey", "authHeader", "headers"] {
+                profile.remove(field);
+            }
+        }
         configure_azure(&mut providers, env)?;
         configure_cloudflare_workers(&mut providers, account)?;
         if let Some(route) = &cloudflare_gateway_route {
@@ -2710,6 +2721,26 @@ mod tests {
                 .model_ids(&provider)
                 .contains(&"custom-chat".to_owned())
         );
+    }
+
+    #[test]
+    fn baseten_inferred_classifier_credentials_do_not_apply_to_official_chat() {
+        let profiles = Profiles::parse(&json!({"providers":{"baseten":{
+            "apiKey":"classified","headers":{"x-provider-secret":"value"},
+            "models":[{"id":"custom","type":"classifier","api":"typesafe-system-one",
+                       "baseUrl":"https://classifiers.example/v1"}]
+        }}}))
+        .unwrap();
+        let provider = profiles.provider("baseten").unwrap();
+        let endpoint = profiles.endpoint(&provider);
+        assert_eq!(endpoint, "https://inference.baseten.co/v1/chat/completions");
+        assert!(profiles.credential(&provider, endpoint).is_none());
+        let headers = profiles
+            .header_settings(&provider, endpoint, None)
+            .static_headers(&provider, None)
+            .unwrap();
+        assert!(!headers.contains_key("x-provider-secret"));
+        assert!(profiles.model(&provider, "zai-org/GLM-5.2").is_some());
     }
 
     #[test]
