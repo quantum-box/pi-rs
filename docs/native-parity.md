@@ -2772,6 +2772,27 @@ session ID validation remain in force, and arguments after `--` remain prompt
 text. Parser regressions cover these cases; a CLI fixture verifies that only
 the last named session is created.
 
+Session storage uses the first nonempty value from `--session-dir`,
+`PI_CODING_AGENT_SESSION_DIR`, and the `sessionDir` setting. The selected
+path expands `~` and `~/…` to the home directory, using the OS account
+home when the environment does not override it. On Unix, an explicitly
+empty `HOME` makes `~/sessions` relative to the invocation directory and
+a bare `~` selects default session storage. Dot components in an expanded
+`~/…` path are normalized before following filesystem links.
+Local `file://` URLs convert to filesystem paths. Other relative paths
+resolve from the invocation directory. Creation and `--continue` use
+the same directory, as in
+[Pi's session startup](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/coding-agent/src/main.ts#L741-L751).
+
+Older pi-rs versions could save `~/sessions` under a literal `~` directory
+inside the invocation directory. Existing journals stay where they were
+written. From that original directory, use
+`pi --session-dir './~/sessions' --continue` to resume the latest old
+session, or pass a specific journal's absolute path to `--session`.
+To consolidate storage, close the session, copy its JSONL journal into
+the expanded home directory without overwriting any existing file, and
+verify the copy opens before removing the original.
+
 Root CLI invocations report Pi-style argument diagnostics whether or not
 help or version was requested. A bare `-` reports `Unknown option: -` before
 startup or export. Options that consume it as a value and the `--` delimiter
