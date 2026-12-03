@@ -3310,21 +3310,69 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn opencode_gemini_preserves_bmp_and_png_in_state() {
+    async fn opencode_gemini_preserves_advertised_image_formats_in_state() {
+        use base64::Engine;
         use clap::Parser;
 
         let operation = Operations::with_client(
             Cli::parse_from(["pi"]),
             reqwest::Client::builder().no_proxy().build().unwrap(),
         );
+        let fixtures = [
+            (
+                "image/bmp",
+                &include_bytes!("../tests/fixtures/gemini-decision-images/sample.bmp")[..],
+            ),
+            (
+                "image/png",
+                &include_bytes!("../tests/fixtures/gemini-decision-images/sample.png")[..],
+            ),
+            (
+                "image/tiff",
+                &include_bytes!("../tests/fixtures/gemini-decision-images/sample.tiff")[..],
+            ),
+            (
+                "image/heic",
+                &include_bytes!("../tests/fixtures/gemini-decision-images/sample.heic")[..],
+            ),
+            (
+                "image/heif",
+                &include_bytes!("../tests/fixtures/gemini-decision-images/sample.heif")[..],
+            ),
+            (
+                "image/jpeg",
+                &include_bytes!("../tests/fixtures/gemini-decision-images/sample.jpeg")[..],
+            ),
+            (
+                "image/webp",
+                &include_bytes!("../tests/fixtures/gemini-decision-images/sample.webp")[..],
+            ),
+            (
+                "image/gif",
+                &include_bytes!("../tests/fixtures/gemini-decision-images/sample.gif")[..],
+            ),
+        ];
+        let images: Vec<_> = fixtures
+            .iter()
+            .map(|(mime, bytes)| {
+                let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+                json!({"type":"image","mimeType":mime,"data":data})
+            })
+            .collect();
         let context = json!({
             "state": {"text":"fixture", "nested":{"count":2}},
             "questions": {"ok":{"type":"bool","instructions":"classify","criteria":{"true":"yes","false":"no"}}},
-            "images": [
-                {"type":"image","mimeType":"image/bmp","data":"Qk0="},
-                {"type":"image","mimeType":"image/png","data":"iVBORw0KGgo="}
-            ]
+            "images": images
         });
+        let mut expected_state: Vec<_> = images
+            .iter()
+            .map(|image| {
+                let mime = image["mimeType"].as_str().unwrap();
+                let data = image["data"].as_str().unwrap();
+                json!({"type":"image_url","image_url":{"url":format!("data:{mime};base64,{data}")}})
+            })
+            .collect();
+        expected_state.push(context["state"].clone());
         let keys = Keys::parse(&json!({}));
         for provider in ["opencode", "opencode-go"] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3361,14 +3409,7 @@ mod tests {
             );
             let body: Value = serde_json::from_str(body).unwrap();
             assert_eq!(body["model"], "gemini-decision-1");
-            assert_eq!(
-                body["state"],
-                json!([
-                    {"type":"image_url","image_url":{"url":"data:image/bmp;base64,Qk0="}},
-                    {"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}},
-                    context["state"]
-                ])
-            );
+            assert_eq!(body["state"], json!(expected_state));
             assert!(body.get("images").is_none());
             assert!(body.get("assets").is_none());
             assert_eq!(result["answers"]["ok"]["probability"], 0.8);
@@ -3386,7 +3427,11 @@ mod tests {
                         entry.provider == provider && entry.model.id == "gemini-decision-1"
                     })
                     .unwrap();
-                assert!(classifier_payload(entry, &context).is_err());
+                for index in [0, 2, 3, 4] {
+                    let mut single_image = context.clone();
+                    single_image["images"] = json!([images[index]]);
+                    assert!(classifier_payload(entry, &single_image).is_err());
+                }
             }
         }
     }
