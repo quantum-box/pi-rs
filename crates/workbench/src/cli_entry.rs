@@ -1,5 +1,3 @@
-include!("main.rs");
-
 fn main() {
     let resume_token = std::env::var_os(program_resume::TOKEN_ENV);
     if resume_token.is_some() {
@@ -59,3 +57,5 @@ fn main() {
     let _ = std::io::stderr().flush();
     std::process::exit(code);
 }
+
+include!("main.rs");

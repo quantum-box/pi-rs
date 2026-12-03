@@ -5,9 +5,6 @@
 #![cfg_attr(unix, allow(dead_code, unused_imports))]
 
 #[cfg(unix)]
-include!("main.rs");
-
-#[cfg(unix)]
 #[path = "../tests/fixtures/autocomplete_process.rs"]
 mod autocomplete_process;
 #[cfg(unix)]
@@ -78,7 +75,24 @@ fn main() {
         }
     }
 
-    let mut args = libtest_mimic::Arguments::from_args();
+    use std::num::NonZeroUsize;
+
+    use clap::{ArgAction, CommandFactory, FromArgMatches};
+
+    let mut command = libtest_mimic::Arguments::command()
+        .mut_arg("filter", |arg| arg.action(ArgAction::Append).num_args(1..));
+    let mut matches = command.get_matches_mut();
+    let filters: Vec<String> = matches
+        .remove_many("filter")
+        .into_iter()
+        .flatten()
+        .collect();
+    let mut args = libtest_mimic::Arguments::from_arg_matches_mut(&mut matches)
+        .unwrap_or_else(|error| error.exit());
+    if args.test_threads == Some(0) {
+        eprintln!("error: argument for --test-threads must not be 0");
+        std::process::exit(101);
+    }
     // Match libtest's serial-run setting used by the acceptance workflow.
     if args.test_threads.is_none()
         && let Some(threads) = std::env::var_os("RUST_TEST_THREADS")
@@ -86,7 +100,7 @@ fn main() {
         args.test_threads = Some(
             threads
                 .to_str()
-                .and_then(|value| value.parse::<std::num::NonZeroUsize>().ok())
+                .and_then(|value| value.parse::<NonZeroUsize>().ok())
                 .expect("RUST_TEST_THREADS must be a positive integer")
                 .get(),
         );
@@ -97,8 +111,32 @@ fn main() {
         "terminal_autocomplete_process",
         terminal_autocomplete_process,
     ));
+    if filters.len() <= 1 {
+        args.filter = filters.into_iter().next();
+    } else {
+        // Libtest matches any positional filter. Encode the excluded trials
+        // as exact skips so libtest-mimic still reports the filtered count.
+        args.skip = tests
+            .iter()
+            .filter(|test| {
+                args.is_filtered_out(test)
+                    || !filters.iter().any(|filter| {
+                        if args.exact {
+                            test.name() == filter
+                        } else {
+                            test.name().contains(filter)
+                        }
+                    })
+            })
+            .map(|test| test.name().to_owned())
+            .collect();
+        args.exact = true;
+    }
     libtest_mimic::run(&args, tests).exit();
 }
 
 #[cfg(not(unix))]
 fn main() {}
+
+#[cfg(unix)]
+include!("main.rs");
