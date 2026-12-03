@@ -50,6 +50,8 @@ cargo run -p pi-rs-durable --features text-cli --bin pi-rs-durable -- \
 
 上流 pi の `2126569de` から `5b9dd6c95` までに、Durable の会話・タスクグラフ監視、画像処理、JSONL のディレクトリ同期、SQLite のインデックス文字列の移行が更新された。pi-rs の対応状況と保存済みデータへの影響は再確認が必要。今回比較した上流実装は [Durable の変更履歴](https://github.com/earendil-works/pi/compare/2126569de40d5595dd3f41f7af126001f04c1de0...5b9dd6c955b9b2d49e2884aa6cdebc44a42b16e2) を参照。
 
+- 上流の監視は後続リビジョンが届くと初回値を保持しない。pi-rs の `ViewWatch::initial` と `CommittedViewWatch::initial` は公開フィールドで、監視オブジェクトの生存中は初回値を保持する。既存利用者との互換性を保ちながら初回値を受け取る API と、長時間監視でのメモリ保持を検証する必要がある。
+- 上流の監視の mount 再利用時の更新と、存在しない会話に対するエラーも、pi-rs の監視・再接続テストと照合する。
 - #756 の macOS CI では `replacement_drains_pool_before_starting_more_handlers` がレジストリ置換前のハンドラーを観測して失敗した。現在の macOS 環境で同名テストを20回実行し成功したが、原因は未確定。失敗ジョブを再実行中。
 - #841 と #850 は最新 main を取り込んだ後、前景子会話の公開と CLI 復旧の公開 CI が進行中。
 - #777 は待機中の入力と画像の紐付けを維持した状態で、最新 main との競合を解消した。画像入力と CLI の回帰テスト24件が成功し、公開 CI は進行中。
