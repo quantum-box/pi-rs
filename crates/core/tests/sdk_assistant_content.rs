@@ -1304,28 +1304,38 @@ async fn fragmented_layout_keeps_every_tool_lifecycle_and_the_answer() {
 }
 
 #[tokio::test]
-async fn tool_subscription_changes_take_effect_at_attempt_boundaries() {
+async fn tool_subscriptions_receive_live_updates_with_sparse_positions() {
     use pi_rs_core::ModelToolCallUpdate;
 
-    for tracked_at_start in [false, true] {
+    for subscribed_at_start in [false, true] {
+        const SPARSE_BLOCKS: usize = 1024;
+        const COLLISION: u64 = 1000;
+        const TOOL_POSITION: u64 = COLLISION + SPARSE_BLOCKS as u64 * 10 + 2;
         let attempt = || {
-            vec![
-                delta(4, "before"),
-                Ok(DetailedModelEvent::assistant_content_start(1000)),
+            let mut events = vec![delta(4, "before")];
+            events.extend((1..=SPARSE_BLOCKS).map(|i| {
+                Ok(DetailedModelEvent::from(ModelEvent::Text(String::new()))
+                    .with_assistant_content_index(COLLISION + i as u64 * 10))
+            }));
+            events.extend([
+                Ok(DetailedModelEvent::assistant_content_start(COLLISION)),
                 delta(5, "gap"),
                 tool_fragment(7, "call", "{}")
-                    .map(|event| event.with_assistant_content_index(1000)),
+                    .map(|event| event.with_assistant_content_index(COLLISION)),
                 Ok(DetailedModelEvent::tool_call_end(
                     7,
                     tool_call("call", "{}"),
                 )),
                 complete(),
-            ]
+            ]);
+            events
         };
         let gap = Arc::new(Notify::new());
         let tool = Arc::new(Notify::new());
+        let completion = Arc::new(Notify::new());
         let mut model = ScriptedModel::new(vec![attempt(), attempt()]);
-        model.pause_before = vec![(1, gap.clone()), (3, tool.clone())];
+        model.pause_before = vec![(1, gap.clone()), (SPARSE_BLOCKS + 3, tool.clone())];
+        model.complete_after = Some(completion.clone());
         let session = SessionBuilder::new(Arc::new(model), "fixture")
             .extension(Arc::new(Trigger))
             .unwrap()
@@ -1333,7 +1343,19 @@ async fn tool_subscription_changes_take_effect_at_attempt_boundaries() {
             .unwrap();
         let control = session.controls().clone();
         let mut assistant = session.subscribe_assistant_content();
-        let initial = tracked_at_start.then(|| session.subscribe_model_tool_calls());
+        let initial = subscribed_at_start.then(|| session.subscribe_model_tool_calls());
+        let check_events = |[start, delta, end]: [Arc<pi_rs_core::ModelToolCallEvent>; 3]| {
+            for event in [&start, &delta, &end] {
+                assert_eq!((event.index, event.content_index), (7, TOOL_POSITION));
+                assert_eq!(event.request_id, start.request_id);
+            }
+            assert!(matches!(&start.update, ModelToolCallUpdate::Start { id, .. } if id == "call"));
+            assert!(
+                matches!(&delta.update, ModelToolCallUpdate::Delta { arguments, .. } if arguments == "{}")
+            );
+            assert!(matches!(&end.update, ModelToolCallUpdate::End { call } if call.id == "call"));
+            start.request_id
+        };
         let receive = async {
             let before = assistant.recv().await.unwrap();
             assert!(
@@ -1348,8 +1370,16 @@ async fn tool_subscription_changes_take_effect_at_attempt_boundaries() {
                 if delta == "gap")
             );
 
-            let receiver = session.subscribe_model_tool_calls();
+            let mut receiver = session.subscribe_model_tool_calls();
             tool.notify_one();
+            let events = [
+                receiver.recv().await.unwrap(),
+                receiver.recv().await.unwrap(),
+                receiver.recv().await.unwrap(),
+            ];
+            assert_eq!(check_events(events), before.request_id);
+            assert_eq!(receiver.try_recv().unwrap_err(), TryRecvError::Empty);
+            completion.notify_one();
             (receiver, before.request_id)
         };
         let (result, (mut receiver, request_id)) =
@@ -1360,36 +1390,15 @@ async fn tool_subscription_changes_take_effect_at_attempt_boundaries() {
             .unwrap();
         result.unwrap();
 
-        let check_events = |receiver: &mut tokio::sync::broadcast::Receiver<
-            Arc<pi_rs_core::ModelToolCallEvent>,
-        >| {
-            let start = receiver.try_recv().unwrap();
-            let delta = receiver.try_recv().unwrap();
-            let end = receiver.try_recv().unwrap();
-            for event in [&start, &delta, &end] {
-                assert_eq!((event.index, event.content_index), (7, 1002));
-                assert_eq!(event.request_id, start.request_id);
-            }
-            assert!(matches!(&start.update, ModelToolCallUpdate::Start { id, .. } if id == "call"));
-            assert!(
-                matches!(&delta.update, ModelToolCallUpdate::Delta { arguments, .. } if arguments == "{}")
-            );
-            assert!(matches!(&end.update, ModelToolCallUpdate::End { call } if call.id == "call"));
-            assert_eq!(receiver.try_recv().unwrap_err(), TryRecvError::Empty);
-            start.request_id
-        };
-        if tracked_at_start {
-            assert_eq!(check_events(&mut receiver), request_id);
-        } else {
-            assert_eq!(receiver.try_recv().unwrap_err(), TryRecvError::Empty);
-        }
-
         gap.notify_one();
         tool.notify_one();
+        completion.notify_one();
         tokio::time::timeout(Duration::from_secs(5), control.follow_up("trigger again"))
             .await
             .unwrap()
             .unwrap();
-        assert_ne!(check_events(&mut receiver), request_id);
+        let events = std::array::from_fn(|_| receiver.try_recv().unwrap());
+        assert_ne!(check_events(events), request_id);
+        assert_eq!(receiver.try_recv().unwrap_err(), TryRecvError::Empty);
     }
 }

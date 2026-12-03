@@ -1051,12 +1051,13 @@ same kind because they supply no block boundaries.
 
 The SDK publishes authoritative raw arguments at the provider block boundary
 for Anthropic Messages, OpenAI Responses, Gemini, Bedrock, and Pi Messages, or
-on successful model completion when only the terminal call list is available. The dedicated
-`subscribe_model_tool_calls()` stream has its own buffer and activates position
-tracking when an attempt starts with a subscriber. Model attempts without a
-subscriber at start process the ordinary response without tracking positions. Failed or aborted
-attempts can leave blocks open, and model block completion carries display data
-independently of subsequent execution.
+on successful model completion when only the terminal call list is available.
+The dedicated `subscribe_model_tool_calls()` stream has its own buffer. A receiver
+added during a model attempt receives future updates in that attempt. The SDK
+tracks the layout from the start of the attempt so positions include blocks
+that arrived before subscription. Direct `Agent` runs outside the SDK event scope
+omit that tracking. Failed or aborted attempts can leave blocks open, and model
+block completion carries display data independently of subsequent execution.
 [Pi event contract](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/ai/src/types.ts#L842-L866)
 [Pi Responses block indexing and finalization](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/ai/src/api/openai-responses-shared.ts#L595-L619)
 [Pi retry handling](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/coding-agent/src/core/agent-session.ts#L3985-L4023)

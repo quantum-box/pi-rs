@@ -459,14 +459,11 @@ wrapper continues to return completed prompt and resume results.
 
 ### Live model tool calls
 
-Subscribe with `AgentSession::subscribe_model_tool_calls()` before starting a
-prompt or a control-triggered run. Position tracking starts at each model
-request attempt only when a receiver is subscribed. A subscription added to
-an untracked attempt starts receiving updates on the next attempt, including
-a retry. Once tracking starts, it continues through that attempt even if all
-receivers disconnect. A new receiver on a tracked attempt receives future
-updates, with the same positions and no replay. The receiver yields serializable
-`Arc<ModelToolCallEvent>` values. Correlate them by `(request_id, index)`.
+Use `AgentSession::subscribe_model_tool_calls()` to receive serializable
+`Arc<ModelToolCallEvent>` values. Subscribe before the prompt or control-triggered
+run to see updates from the beginning. A receiver added during an attempt sees
+future updates immediately, including deltas and ends for blocks already open.
+Earlier events are not replayed. Correlate events by `(request_id, index)`.
 The request UUID changes on retry. `index` preserves the provider's tool-block
 index, which can be sparse or use a separate namespace from text and reasoning.
 `contentIndex` gives the tool's position in the assistant content array,
@@ -478,20 +475,27 @@ earlier blocks. Completion-only calls receive a position after
 the observed blocks. For custom models that only stream unindexed text and
 reasoning fragments, consecutive fragments of the same kind form one block
 because that stream does not carry boundaries. A hint arriving in the middle of an adjacent
-run identifies that block without allocating a second position. The tracker compresses adjacent positions and legacy hints into runs.
-It retains sparse positions for the duration of the request attempt, including
-old hints that can appear again in later fragments. Memory scales with the
-number of distinct runs. Sparse custom streams can require one entry per block
-in each map. The existing response, indexed-item, and tool limits still apply.
+run identifies that block without allocating a second position.
 
-A local macOS arm64 debug-build measurement (Rust 1.89, peak process RSS from
-`/usr/bin/time -l`) streamed empty text fragments with hints `i * 10` followed
-by a normal answer. The generator yielded fragments one at a time.
+An SDK session tracks positions from the beginning of each attempt, including
+periods with zero receivers, because a receiver can join at any time. A direct
+`Agent` run outside the SDK event scope omits this tracking. The tracker
+compresses adjacent positions and legacy hints into runs and retains them until
+the attempt ends. With arbitrary sparse hints, the number of runs can grow
+linearly with the number of blocks, even for empty fragments. A later tool can
+use any prior hint, and its exact position depends on whether that hint was
+already occupied. The 64-event delivery buffer and the existing response,
+indexed-item, and tool limits are independent of this layout history.
 
-| Empty sparse fragments | No tool-call subscriber | Tool-call subscriber |
+The following macOS arm64 measurements used a Rust 1.89 debug build and
+`/usr/bin/time -l` to record peak process RSS. A custom model yielded empty
+text fragments one at a time with position hints `i * 10`, then completed
+with a short answer. Both executions ran without a tool-call subscriber.
+
+| Empty sparse fragments | Direct `Agent` | SDK session |
 | ---: | ---: | ---: |
-| 1,000,000 | 14.3 MiB | 101.2 MiB |
-| 5,000,000 | 14.3 MiB | 445.5 MiB |
+| 1,000,000 | 13.6 MiB | 99.1 MiB |
+| 5,000,000 | 12.9 MiB | 445.0 MiB |
 
 - `Start { id, name }` reports the first fragment of the block. Its identity
   fields can be empty or partial.

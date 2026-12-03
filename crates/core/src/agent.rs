@@ -4046,9 +4046,9 @@ impl Agent<'_> {
         let mut display_candidate = display_layout::Candidate::default();
         let mut tool_delta_bytes = 0_usize;
         let mut tool_items = tool_items::ToolItems::default();
-        // Exact positions require the whole attempt, including blocks that
-        // arrive while an initially subscribed receiver is disconnected.
-        let track_tool_calls = retain_reply && crate::sdk::has_model_tool_call_subscribers();
+        // SDK receivers can subscribe at any point in the attempt. Keep its
+        // layout from the start whenever the session can publish updates.
+        let track_tool_calls = retain_reply && crate::sdk::can_publish_model_tool_calls();
         let mut content_order = track_tool_calls.then(content_order::ContentOrder::default);
         let mut reasoning_delta_bytes = 0_usize;
         let mut text_item_ids = std::collections::HashMap::<u64, usize>::new();
