@@ -1846,7 +1846,7 @@ impl View {
                     self.autocomplete_providers.push((key, provider));
                 }
                 self.close_extension_completion();
-                return Ok(Some((id, pi_rs::UiResponse::Confirmed(true))));
+                return Ok(Some((id, pi_rs::UiResponse::Cancelled)));
             }
             pi_rs::UiRequest::SetWidget {
                 key,
@@ -6962,6 +6962,7 @@ pub(super) async fn run(
     let mut theme_watcher = ThemeWatcher::new(&theme);
     let mut last_theme_check = Instant::now();
     let mut deferred_input = VecDeque::new();
+    let mut autocomplete_input = VecDeque::new();
     let mut thinking_level_input = VecDeque::new();
     let mut interrupted = false;
     let mut external_editor: Option<RunningExternalEditor> = None;
@@ -7394,6 +7395,10 @@ pub(super) async fn run(
                 }
                 if value["type"] == "transcript_extension_rendered" {
                     dirty |= view.receive_transcript_extension_render(value);
+                    continue;
+                }
+                if value["type"] == "autocomplete_fallback" {
+                    view.reply_autocomplete_fallback(&args, active, &value)?;
                     continue;
                 }
                 if value["type"] == "autocomplete_result" {
@@ -7886,6 +7891,10 @@ pub(super) async fn run(
             Some(crate::ui::input::InputEvent::Event(event))
         } else if let Some(event) = deferred_input.pop_front() {
             Some(event)
+        } else if !view.dynamic_autocomplete.is_applying()
+            && let Some(event) = autocomplete_input.pop_front()
+        {
+            Some(crate::ui::input::InputEvent::Event(event))
         } else {
             input.next(input_wait)?
         };
@@ -8067,6 +8076,12 @@ pub(super) async fn run(
                 Event::Key(_) | Event::Mouse(_) | Event::Paste(_) => continue,
                 _ => {}
             }
+        }
+        if view.dynamic_autocomplete.is_applying()
+            && matches!(event, Event::Key(_) | Event::Paste(_) | Event::Mouse(_))
+        {
+            autocomplete_input.push_back(event);
+            continue;
         }
         let mut mouse_activate = false;
         let event = match event {
@@ -12331,19 +12346,23 @@ fn external_editor_text(bytes: &[u8]) -> String {
 
 type EditorCandidates = (std::ops::Range<usize>, Vec<pi_rs::UiAutocompleteItem>);
 
-fn catalog_candidates(view: &View, explicit: bool) -> Option<EditorCandidates> {
-    if view.autocomplete_providers.is_empty() {
+fn catalog_candidates(
+    editor: &Editor,
+    providers: &[(String, pi_rs::UiAutocompleteProvider)],
+    explicit: bool,
+) -> Option<EditorCandidates> {
+    if providers.is_empty() {
         return None;
     }
-    let (boundary, prefix) = view.editor.completion_prefix()?;
+    let (boundary, prefix) = editor.completion_prefix()?;
     let token_offset = autocomplete::symbol_token_start(prefix);
     let token = &prefix[token_offset..];
     let trigger = token.chars().next()?;
     if trigger == '/' && !explicit && !autocomplete::slash_name(prefix) {
         return None;
     }
-    let range = boundary + token_offset..view.editor.cursor;
-    for (_, provider) in view.autocomplete_providers.iter().rev() {
+    let range = boundary + token_offset..editor.cursor;
+    for (_, provider) in providers.iter().rev() {
         if provider.trigger != trigger {
             continue;
         }
@@ -12361,15 +12380,20 @@ fn catalog_candidates(view: &View, explicit: bool) -> Option<EditorCandidates> {
     None
 }
 
-fn builtin_candidates(args: &Cli, view: &View) -> Option<EditorCandidates> {
+fn builtin_candidates(
+    args: &Cli,
+    editor: &Editor,
+    resources: &super::resources::Resources,
+    command_names: bool,
+) -> Option<EditorCandidates> {
     enum CompletionSource {
         Builtin,
         Skill,
         Prompt(Option<String>),
         Other,
     }
-    let (boundary, prefix) = view.editor.completion_prefix()?;
-    let command = boundary == 0 && autocomplete::slash_name(prefix);
+    let (boundary, prefix) = editor.completion_prefix()?;
+    let command = command_names && boundary == 0 && autocomplete::slash_name(prefix);
     let start_in_prefix = if command {
         prefix.len() - prefix.trim_start().len()
     } else {
@@ -12455,13 +12479,13 @@ fn builtin_candidates(args: &Cli, view: &View) -> Option<EditorCandidates> {
             .collect::<Vec<_>>()
     };
     if command {
-        for (name, prompt) in &view.resources.prompts {
+        for (name, prompt) in &resources.prompts {
             let text = format!("/{name}");
             if text.starts_with(word) && !candidates.iter().any(|(candidate, _)| candidate == &text)
             {
                 if name
                     .strip_prefix("skill:")
-                    .is_some_and(|skill| view.resources.skills.contains_key(skill))
+                    .is_some_and(|skill| resources.skills.contains_key(skill))
                 {
                     candidates.push((text, CompletionSource::Skill));
                     continue;
@@ -12478,7 +12502,7 @@ fn builtin_candidates(args: &Cli, view: &View) -> Option<EditorCandidates> {
             }
         }
         if args.settings.enable_skill_commands() {
-            for name in view.resources.skills.keys() {
+            for name in resources.skills.keys() {
                 let text = format!("/skill:{name}");
                 if text.starts_with(word)
                     && !candidates.iter().any(|(candidate, _)| candidate == &text)
@@ -12507,11 +12531,13 @@ fn builtin_candidates(args: &Cli, view: &View) -> Option<EditorCandidates> {
             }
         })
         .collect();
-    Some((start..view.editor.cursor, items))
+    Some((start..editor.cursor, items))
 }
 
 fn complete_extension_input(args: &Cli, view: &mut View, explicit: bool) -> bool {
-    let Some((range, items)) = catalog_candidates(view, explicit) else {
+    let Some((range, items)) =
+        catalog_candidates(&view.editor, &view.autocomplete_providers, explicit)
+    else {
         return false;
     };
     if explicit && items.len() == 1 {
@@ -12529,7 +12555,7 @@ fn complete_extension_input(args: &Cli, view: &mut View, explicit: bool) -> bool
 fn complete_natural_input(args: &Cli, view: &mut View) {
     if !complete_extension_input(args, view, false)
         && autocomplete::natural_builtin(view)
-        && let Some((range, items)) = builtin_candidates(args, view)
+        && let Some((range, items)) = builtin_candidates(args, &view.editor, &view.resources, true)
     {
         let prefix = &view.editor.text[range.clone()];
         let mut picker = Picker::completion(
@@ -12549,7 +12575,7 @@ fn complete_input(args: &Cli, view: &mut View) {
     if complete_extension_input(args, view, true) {
         return;
     }
-    if let Some((range, items)) = builtin_candidates(args, view) {
+    if let Some((range, items)) = builtin_candidates(args, &view.editor, &view.resources, true) {
         if items.len() == 1 {
             insert_completion(view, range, &items[0].value);
         } else {

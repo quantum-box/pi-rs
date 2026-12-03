@@ -13,7 +13,7 @@ use pi_rs::{
 use pi_rs_workbench::coding::{CodingTools, UserShellExecution};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 use super::{Cli, observe, output, rpc_messages::MetadataSource, runtime};
@@ -77,6 +77,11 @@ enum Request {
         providers: Vec<pi_rs::AutocompleteCallback>,
         call: pi_rs::AutocompleteCall,
         fallback: Option<pi_rs::AutocompleteReply>,
+    },
+    AutocompleteFallback {
+        id: Uuid,
+        query: Uuid,
+        reply: Option<pi_rs::AutocompleteReply>,
     },
     CancelAutocomplete {
         id: Uuid,
@@ -2362,6 +2367,20 @@ impl TranscriptRenderRecord {
     }
 }
 
+type AutocompleteFallback = (Uuid, oneshot::Sender<Option<pi_rs::AutocompleteReply>>);
+
+struct AutocompleteTask {
+    id: Uuid,
+    task: tokio::task::JoinHandle<()>,
+    pending: Arc<Mutex<Option<AutocompleteFallback>>>,
+}
+
+impl Drop for AutocompleteTask {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 fn read_requests(
     commands: mpsc::Sender<Request>,
     inputs: mpsc::Sender<AgentInput>,
@@ -2411,7 +2430,7 @@ fn read_requests(
     let (queue_requests, queue) = mpsc::channel(32);
     let queue = prepare_in_background.then(|| runtime.spawn(processor.clone().run(queue)));
     std::thread::spawn(move || {
-        let mut autocomplete: Option<(Uuid, tokio::task::JoinHandle<()>)> = None;
+        let mut autocomplete: Option<AutocompleteTask> = None;
         for line in std::io::stdin().lock().lines() {
             if stopping.load(Ordering::SeqCst) {
                 break;
@@ -2568,37 +2587,58 @@ fn read_requests(
                     call,
                     fallback,
                 } => {
-                    if let Some((_, old)) = autocomplete.take() {
-                        old.abort();
-                    }
-                    if !terminal_managed || providers.len() > 32 || !call.draft().valid() {
+                    drop(autocomplete.take());
+                    if !terminal_managed || providers.len() > 32 || !call.valid_input() {
                         output(json!({"type":"autocomplete_result","id":id,"reply":null}));
                         continue;
                     }
                     let processor = processor.clone();
-                    autocomplete = Some((
-                        id,
-                        runtime.spawn(async move {
-                            let reply = tokio::time::timeout(
-                                std::time::Duration::from_secs(1),
-                                processor
-                                    .registry
-                                    .autocomplete_chain(&providers, &call, fallback),
-                            )
-                            .await
-                            .ok()
-                            .flatten();
-                            output(json!({"type":"autocomplete_result","id":id,"reply":reply}));
-                        }),
-                    ));
+                    let pending = Arc::new(Mutex::new(None));
+                    let replies = pending.clone();
+                    let task = runtime.spawn(async move {
+                        let fallback_for = |delegated: pi_rs::AutocompleteCall| {
+                            let same = delegated == call;
+                            let fallback = same.then(|| fallback.clone()).flatten();
+                            let replies = &replies;
+                            async move {
+                                if same {
+                                    return fallback;
+                                }
+                                let query = Uuid::new_v4();
+                                let (send, receive) = oneshot::channel();
+                                *replies.lock().expect("autocomplete fallback") = Some((query, send));
+                                output(json!({"type":"autocomplete_fallback","id":id,"query":query,"call":delegated}));
+                                receive.await.ok().flatten()
+                            }
+                        };
+                        let reply = tokio::time::timeout(
+                            std::time::Duration::from_secs(1),
+                            processor.registry.autocomplete_chain_with(&providers, &call, fallback_for),
+                        ).await.ok().flatten();
+                        output(json!({"type":"autocomplete_result","id":id,"reply":reply}));
+                    });
+                    autocomplete = Some(AutocompleteTask { id, task, pending });
+                }
+                Request::AutocompleteFallback { id, query, reply } => {
+                    if let Some(task) = &autocomplete
+                        && task.id == id
+                    {
+                        let mut pending = task.pending.lock().expect("autocomplete fallback");
+                        if pending
+                            .as_ref()
+                            .is_some_and(|(current, _)| *current == query)
+                            && let Some((_, send)) = pending.take()
+                        {
+                            let _ = send.send(reply);
+                        }
+                    }
                 }
                 Request::CancelAutocomplete { id } => {
                     if autocomplete
                         .as_ref()
-                        .is_some_and(|(pending, _)| *pending == id)
-                        && let Some((_, task)) = autocomplete.take()
+                        .is_some_and(|request| request.id == id)
                     {
-                        task.abort();
+                        drop(autocomplete.take());
                     }
                 }
                 Request::TransformTranscriptMarkdown {
@@ -2884,9 +2924,7 @@ fn read_requests(
                 }
             }
         }
-        if let Some((_, task)) = autocomplete {
-            task.abort();
-        }
+        drop(autocomplete);
         if let Some(queue) = queue {
             queue.abort();
         }

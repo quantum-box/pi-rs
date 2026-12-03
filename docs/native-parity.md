@@ -3314,14 +3314,18 @@ catalog in both terminal modes. Callback registrations acknowledge acceptance
 and can be released by key. Typing a trigger token or requesting Tab completion
 runs asynchronous `GetSuggestions`; selection runs `ApplyCompletion` against
 the original draft. Older responses are discarded on edits and release.
-The last registered callback wraps earlier callbacks and the native fallback
-using `Next` and `AfterNext`. Catalogs remain below the callback chain in
-registration order. The executable protocol uses a new request for each
-callback stage. Native callbacks delegate the original input and return a
-single edit with an explicit UTF-8 byte cursor. Upstream JavaScript wrappers
-can call their continuation with modified input and retain closure state
-between stages. The native editor preserves its existing command and path
-insertion conventions outside the quoted-path cursor and closing-quote handling.
+The last registered callback wraps earlier callbacks and the native fallback.
+`Next` continues with the same input. `Delegate` can forward rewritten
+lines and cursor, force, item, or prefix, and `AfterDelegate` can repeat the
+lower call or replace its result. The terminal calculates built-in and catalog
+fallback for the forwarded snapshot and keeps a delegated null distinct from
+falling through on the original snapshot. Static and default `#` triggers
+enter the same callback chain. Confirmed application serializes later input
+behind the selected edit. Static catalog registration acknowledges rejection
+with false and retains null for success. The executable protocol carries
+serializable continuation state across fresh request processes. Native
+callbacks use UTF-8 byte offsets and can express a full editor replacement
+as one edit. The terminal keeps its native built-in insertion conventions.
 
 Replacement and restoration use the existing draft buffer and callbacks.
 Expanded paste text, cursor, undo history, autocomplete, and open dialog

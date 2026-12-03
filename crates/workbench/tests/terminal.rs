@@ -3375,12 +3375,12 @@ if event['type'] == 'session_start':
             {'value':'#123', 'label':'First issue', 'description':'First description'},
             {'value':'#456', 'label':'Second issue', 'description':'Second description'},
         ],
-    }) is True
+    }) is None
     for index in range(31):
-        assert ui('setAutocompleteProvider', key=f'slot-{index}', provider={'trigger':'~','items':[]}) is True
+        assert ui('setAutocompleteProvider', key=f'slot-{index}', provider={'trigger':'~','items':[]}) is None
     assert ui('setAutocompleteProvider', key='overflow', provider={'trigger':'~','items':[]}) is False
-    assert ui('setAutocompleteProvider', key='slot-0') is True
-    assert ui('setAutocompleteProvider', key='overflow', provider={'trigger':'~','items':[]}) is True
+    assert ui('setAutocompleteProvider', key='slot-0') is None
+    assert ui('setAutocompleteProvider', key='overflow', provider={'trigger':'~','items':[]}) is None
     notify('Autocomplete fixture ready')
 "#,
         );
@@ -3435,8 +3435,11 @@ fn native_dynamic_autocomplete_wraps_applies_and_cancels_in_both_terminal_modes(
             r#"
 if event['type'] == 'session_start':
     for key in ('inner', 'outer'):
-        assert ui('setAutocompleteCallback', key=key, extension='theme-extension', triggers=['#']) is True
+        assert ui('setAutocompleteCallback', key=key, extension='theme-extension', triggers=[]) is True
     assert ui('setAutocompleteCallback', key='unknown', extension='missing') is False
+    assert ui('setAutocompleteProvider', key='static', provider={
+        'trigger':'!', 'items':[{'value':'!go','label':'Static choice'}],
+    }) is None
     notify('Dynamic completion ready')
 elif event['type'] == 'thinking_level_select' and event['level'] == 'low':
     assert ui('setAutocompleteCallback', key='outer') is True
@@ -3450,6 +3453,12 @@ def autocomplete(request):
     call = request['call']
     method = call['method']
     if key == 'outer':
+        if method == 'getSuggestions' and call['draft']['text'] == '#s':
+            return {'type':'delegate', 'call':{
+                'method':'getSuggestions','draft':{'text':'#slow','cursor':5}, 'force':False,
+            }}
+        if method == 'afterDelegate':
+            return None
         if method != 'afterNext':
             return {'type':'next'}
         result = call['result']
@@ -3464,7 +3473,7 @@ def autocomplete(request):
     cursor = draft['cursor']
     left = draft['text'].encode()[:cursor].decode()
     if method == 'getSuggestions':
-        if left.endswith('#s'):
+        if left.endswith('#slow'):
             Path('autocomplete-slow-started').touch()
             time.sleep(0.25)
             Path('autocomplete-slow-finished').touch()
@@ -3474,7 +3483,9 @@ def autocomplete(request):
         if left.endswith('#r'):
             return {'type':'suggestions','prefix':'#r','items':[{'value':'#right','label':'Right result'}]}
         return None
-    if method == 'applyCompletion' and call['prefix'].startswith('#'):
+    if method == 'applyCompletion' and call['prefix'].startswith(('#', '!')):
+        if call['prefix'] == '#r':
+            time.sleep(0.14)
         text = '[' + call['item']['value'] + ']'
         start = cursor - len(call['prefix'].encode())
         return {'type':'edit','start':start,'end':cursor,'text':text,'cursor':start+len(text)-1}
@@ -3486,13 +3497,16 @@ def autocomplete(request):
         });
         master.write_all(b"tail\x01(#r").unwrap();
         output_until(&mut master, |text| text.contains("Wrapped Right result"));
-        master.write_all(b"\t").unwrap();
-        output_until(&mut master, |text| {
-            completion_terminal_text(text).contains("(<#right>tail")
-        });
-        master.write_all(b"X").unwrap();
+        master.write_all(b"\tX").unwrap();
         output_until(&mut master, |text| {
             completion_terminal_text(text).contains("(<#rightX>tail")
+        });
+
+        master.write_all(b"\x05\x15!g").unwrap();
+        output_until(&mut master, |text| text.contains("Wrapped Static choice"));
+        master.write_all(b"\t").unwrap();
+        output_until(&mut master, |text| {
+            completion_terminal_text(text).contains("<!go>")
         });
 
         master.write_all(b"\x05\x15#s").unwrap();
@@ -3528,6 +3542,75 @@ def autocomplete(request):
         master.write_all(b"\t").unwrap();
         output_until(&mut master, |text| {
             completion_terminal_text(text).contains("[#right]")
+        });
+    }
+}
+
+#[test]
+fn native_autocomplete_rewrites_repeated_delegation_through_the_builtin_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut master, _process) = start_ui_extension(
+            root.path(),
+            &["--tui-mode", mode],
+            r#"
+if event['type'] == 'session_start':
+    for key in ('lower','alias'):
+        assert ui('setAutocompleteCallback', key=key, extension='theme-extension') is True
+    notify('Rewrite fixture ready')
+"#,
+            r#"
+def autocomplete(request):
+    call = request['call']
+    method = call['method']
+    key = request['key']
+    if key == 'lower':
+        draft = call['draft']
+        if draft['text'].startswith('context'):
+            left, right = draft['text'].encode()[:draft['cursor']], draft['text'].encode()[draft['cursor']:]
+            assert left in (b'context\nno-match', b'context\n/hotk', b'context\n#replace')
+            assert right == b' RIGHT'
+            assert method != 'applyCompletion' or (
+                call['item']['value'] == '[done]' and call['prefix'] == '#replace'
+            )
+        return None
+    def forward(left, method, state, **fields):
+        return {'type':'delegate','state':state,'call':{
+            'method':method,'draft':{'text':left+' RIGHT','cursor':len(left.encode())},**fields,
+        }}
+    if method == 'getSuggestions' and call['draft']['text'] == '#m':
+        return forward('context\nno-match', method, ['get',1], force=False)
+    if method == 'applyCompletion' and call['draft']['text'] == '#m':
+        return forward('context\n#replace', method, ['apply'], prefix='#replace',
+            item={'value':'[done]','label':'Rewritten value'})
+    if method == 'afterDelegate':
+        assert call['call']['draft']['text'] == '#m'
+        if call['state'] == ['get',1]:
+            assert call['result'] is None
+            return forward('context\n/hotk', 'getSuggestions', ['get',2], force=False)
+        if call['state'] == ['get',2]:
+            assert call['delegatedCall']['draft']['text'] == 'context\n/hotk RIGHT'
+            assert call['result']['prefix'] == '/hotk'
+            assert call['result']['items'][0]['value'] == '/hotkeys'
+            call['result']['items'][0]['label'] = 'Rewritten built-in choice'
+            return call['result']
+        if call['state'] == ['apply']:
+            assert call['result']['text'] == '[done]'
+            assert call['result']['start'] == len('context\n')
+            assert call['result']['cursor'] == len('context\n[done]')
+            # Returning None forwards the nested edit and its rewritten draft.
+            return None
+    return None
+"#,
+        );
+        output_until(&mut master, |text| text.contains("Rewrite fixture ready"));
+        master.write_all(b"#m").unwrap();
+        output_until(&mut master, |text| {
+            text.contains("Rewritten built-in choice")
+        });
+        master.write_all(b"\tX").unwrap();
+        output_until(&mut master, |text| {
+            completion_terminal_text(text).contains("[done]X RIGHT")
         });
     }
 }
