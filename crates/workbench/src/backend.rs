@@ -219,6 +219,8 @@ enum Request {
     },
     Cancel,
     Shutdown {
+        #[serde(default)]
+        force: bool,
         reason: Option<SessionShutdownReason>,
         target_session_file: Option<PathBuf>,
     },
@@ -302,6 +304,7 @@ struct ControlState {
     pending_cancel: bool,
     shell: Option<CancellationToken>,
     shutdown: Option<(SessionShutdownReason, Option<PathBuf>)>,
+    force_shutdown: bool,
 }
 
 struct SessionSnapshot {
@@ -1040,6 +1043,7 @@ async fn run_worker(
     let (commands, mut requests) = mpsc::channel(32);
     let (shell_completed, mut shell_results) = mpsc::channel(1);
     let stop_notify = Arc::new(tokio::sync::Notify::new());
+    let selection_interrupt = CancellationToken::new();
     let (inputs, mut queued) = mpsc::channel(32);
     let discover_resources = runtime.registry.has_resource_discovery_hooks();
     let snapshot = Arc::new(Mutex::new(open_initial_snapshot(
@@ -1050,9 +1054,10 @@ async fn run_worker(
     let shared_resources = Arc::new(Mutex::new(runtime.resources.clone()));
     let (resources_ready, ready_receiver) = tokio::sync::watch::channel(!discover_resources);
     let (share_ready, share_receiver) = tokio::sync::watch::channel(false);
-    let rpc_selection_hooks = (args.mode == Some(super::OutputMode::Rpc)
+    let rpc_selection = (args.mode == Some(super::OutputMode::Rpc)
         && runtime.registry.has_model_selection_hooks())
     .then(|| RpcSelectionHooks::start(runtime.registry.clone(), args.tool_timeout(), args.trace));
+    let rpc_selection_hooks = rpc_selection.as_ref().map(|(hooks, _)| hooks);
     read_requests(
         commands,
         inputs.clone(),
@@ -1070,7 +1075,7 @@ async fn run_worker(
             share_ready: share_receiver,
             registry: runtime.registry.clone(),
             lifecycle_timeout: args.tool_timeout(),
-            rpc_selection_hooks: rpc_selection_hooks.clone(),
+            rpc_selection_hooks: rpc_selection_hooks.cloned(),
             trace: args.trace,
             terminal_managed: args.terminal_managed_worker,
             shell: ShellRunner {
@@ -1087,9 +1092,11 @@ async fn run_worker(
     let signal_active = active.clone();
     let signal_stopping = stopping.clone();
     let signal_notify = stop_notify.clone();
+    let signal_selection_interrupt = selection_interrupt.clone();
     if !args.terminal_managed_worker {
         super::install_ctrl_c(move || {
             signal_stopping.store(true, Ordering::SeqCst);
+            signal_selection_interrupt.cancel();
             signal_notify.notify_one();
             cancel_active(&signal_active);
         })
@@ -1328,20 +1335,28 @@ async fn run_worker(
                 )
             {
                 let states = session.extension_states();
-                if let Some(hooks) = &rpc_selection_hooks
-                    && matches!(event, LifecycleEvent::ThinkingLevelSelect { .. })
-                {
-                    drop(hooks.enqueue(event, states));
-                    output(json!({"type":"selection_notified","id":id}));
+                if let Some(hooks) = rpc_selection_hooks {
+                    let thinking = matches!(event, LifecycleEvent::ThinkingLevelSelect { .. });
+                    let result = match hooks.enqueue(event, states) {
+                        Ok(_) if thinking => Ok(()),
+                        Ok(completion) => tokio::select! {
+                            result = completion => result.unwrap_or(Err(Error::Cancelled)),
+                            _ = wait_for_stopping(&stopping) => Err(Error::Cancelled),
+                        },
+                        Err(error) => Err(error),
+                    };
+                    let mut notification = json!({"type":"selection_notified","id":id});
+                    if let Err(error) = result {
+                        notification["error"] = json!(error.to_string());
+                    }
+                    output(notification);
                     continue;
                 }
                 let mut observer =
                     |notification: pi_rs::Notification<'_>| observe(notification, args.trace);
                 tokio::select! {
                     _ = async {
-                        if let Some(hooks) = &rpc_selection_hooks {
-                            let _ = hooks.enqueue(event, states).await;
-                        } else if args.terminal_managed_worker {
+                        if args.terminal_managed_worker {
                             pi_rs::notify_extension_lifecycle_filtered_with_ui(
                                 &runtime.registry, event, &states, args.tool_timeout(),
                                 &mut observer, |_| true,
@@ -1352,11 +1367,7 @@ async fn run_worker(
                             ).await;
                         }
                     } => (),
-                    _ = async {
-                        while !stopping.load(Ordering::SeqCst) {
-                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                        }
-                    } => (),
+                    _ = wait_for_stopping(&stopping) => (),
                 }
             }
             output(json!({"type":"selection_notified","id":id}));
@@ -2090,6 +2101,10 @@ async fn run_worker(
     let shell_pending = active.lock().expect("worker control").shell.is_some();
     if shell_pending && let Some(shell) = shell_results.recv().await {
         save_shell(shell, &args, &snapshot, &active);
+    }
+    if let Some((hooks, task)) = rpc_selection {
+        let forced = active.lock().expect("worker control").force_shutdown;
+        hooks.finish(task, forced, &selection_interrupt).await;
     }
     let (reason, target_session_file) = active
         .lock()
@@ -2926,11 +2941,13 @@ fn read_requests(
                     }
                 }
                 Request::Shutdown {
+                    force,
                     reason,
                     target_session_file,
                 } => {
-                    active.lock().expect("worker control").shutdown =
-                        reason.map(|reason| (reason, target_session_file));
+                    let mut state = active.lock().expect("worker control");
+                    state.force_shutdown = force;
+                    state.shutdown = reason.map(|reason| (reason, target_session_file));
                     break;
                 }
                 request => {
@@ -3082,7 +3099,7 @@ fn select_live_model(
             control_response(
                 "select_live_model",
                 Some(json!(request_id)),
-                result.map(|states| {
+                result.and_then(|states| {
                     *adopted.lock().expect("adopted RPC model") =
                         Some((args, adapter, reported_thinking));
                     if let Some(hooks) = hooks {
@@ -3092,9 +3109,9 @@ fn select_live_model(
                                 previous_level,
                             },
                             states,
-                        ));
+                        )?);
                     }
-                    serde_json::Value::Null
+                    Ok(serde_json::Value::Null)
                 }),
             );
         })?;
@@ -3112,53 +3129,121 @@ fn select_live_model(
     Ok(true)
 }
 
+async fn wait_for_stopping(stopping: &AtomicBool) {
+    while !stopping.load(Ordering::SeqCst) {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+const RPC_SELECTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
 struct RpcSelectionNotification {
     event: LifecycleEvent,
     states: pi_rs::ExtensionStates,
-    done: oneshot::Sender<()>,
+    done: oneshot::Sender<Result<()>>,
 }
 
 #[derive(Clone)]
-struct RpcSelectionHooks(mpsc::UnboundedSender<RpcSelectionNotification>);
+struct RpcSelectionHooks(mpsc::UnboundedSender<Option<RpcSelectionNotification>>);
 
 impl RpcSelectionHooks {
-    fn start(registry: pi_rs::Registry, timeout: std::time::Duration, trace: bool) -> Self {
-        let (sender, mut receiver) = mpsc::unbounded_channel::<RpcSelectionNotification>();
-        tokio::spawn(async move {
-            while let Some(RpcSelectionNotification {
+    fn start(
+        registry: pi_rs::Registry,
+        timeout: std::time::Duration,
+        trace: bool,
+    ) -> (Self, tokio::task::JoinHandle<()>) {
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            while let Some(Some(RpcSelectionNotification {
                 event,
                 states,
                 done,
-            }) = receiver.recv().await
+            })) = receiver.recv().await
             {
-                pi_rs::notify_extension_lifecycle(
+                let model = matches!(event, LifecycleEvent::ModelSelect { .. });
+                // The lifecycle runner has its own (possibly shorter)
+                // budget and reports its expiry through the observer.
+                let mut hook_timed_out = false;
+                let mut observer = |event: pi_rs::Notification<'_>| {
+                    if let pi_rs::Notification::ExtensionLifecycleError { message, .. } = &event
+                        && *message == "lifecycle hook timed out"
+                    {
+                        hook_timed_out = true;
+                    }
+                    observe(event, trace);
+                };
+                let notify = pi_rs::notify_extension_lifecycle(
                     &registry,
                     event,
                     &states,
                     timeout,
-                    &mut |event| observe(event, trace),
-                )
-                .await;
-                let _ = done.send(());
+                    &mut observer,
+                );
+                let result = if model {
+                    if tokio::time::timeout(RPC_SELECTION_TIMEOUT, notify)
+                        .await
+                        .is_err()
+                        || hook_timed_out
+                    {
+                        Err(Error::Config(
+                            "model selection notification timed out".into(),
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                } else {
+                    notify.await;
+                    Ok(())
+                };
+                let _ = done.send(result);
             }
         });
-        Self(sender)
+        (Self(sender), task)
     }
 
-    // Both idle and live thinking changes enqueue before acknowledging the
-    // RPC. Model selection waits here behind earlier executable callbacks.
     fn enqueue(
         &self,
         event: LifecycleEvent,
         states: pi_rs::ExtensionStates,
-    ) -> oneshot::Receiver<()> {
+    ) -> Result<oneshot::Receiver<Result<()>>> {
         let (done, completion) = oneshot::channel();
-        let _ = self.0.send(RpcSelectionNotification {
-            event,
-            states,
-            done,
-        });
-        completion
+        self.0
+            .send(Some(RpcSelectionNotification {
+                event,
+                states,
+                done,
+            }))
+            .map_err(|_| Error::Cancelled)?;
+        Ok(completion)
+    }
+
+    async fn finish(
+        self,
+        mut task: tokio::task::JoinHandle<()>,
+        forced: bool,
+        interrupt: &CancellationToken,
+    ) {
+        let message = if forced {
+            "forced shutdown".to_owned()
+        } else {
+            // All acknowledged notifications precede this marker.
+            let _ = self.0.send(None);
+            tokio::select! {
+                result = tokio::time::timeout(RPC_SELECTION_TIMEOUT, &mut task) => {
+                    match result {
+                        Ok(Ok(())) => return,
+                        Ok(Err(error)) => format!("shutdown drain failed: {error}"),
+                        Err(_) => "shutdown drain timed out".to_owned(),
+                    }
+                }
+                _ = interrupt.cancelled() => "shutdown drain interrupted".to_owned(),
+            }
+        };
+        if !task.is_finished() {
+            task.abort();
+            let _ = task.await;
+        }
+        output(json!({"type":"selection_shutdown_warning","message":message}));
     }
 }
 

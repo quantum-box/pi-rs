@@ -748,7 +748,7 @@ pub(super) fn run(
         } else {
             None
         };
-        let result = command_cancellable(&request, &mut args, &mut worker, Some(&cancelled))
+        let mut result = command_cancellable(&request, &mut args, &mut worker, Some(&cancelled))
             .and_then(|data| {
                 if data.as_ref().is_some_and(|data| data["cancelled"] == true) {
                     return Ok(data);
@@ -782,7 +782,11 @@ pub(super) fn run(
             if let Err(error) =
                 Worker::notify_selection_cancellable(Some(&cancelled), &mut worker, &args, &event)
             {
-                eprintln!("Extension selection notification: {error}");
+                if matches!(event, pi_rs::LifecycleEvent::ModelSelect { .. }) && result.is_ok() {
+                    result = Err(error);
+                } else {
+                    eprintln!("Extension selection notification: {error}");
+                }
             }
         }
         response(&request, result)?;
