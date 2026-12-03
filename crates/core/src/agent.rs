@@ -7786,7 +7786,7 @@ fn tool_parent_call_id(session: &Session, operation_id: Uuid) -> Option<String> 
 }
 pub(crate) enum CallbackWrite {
     Message(crate::QueuedCustomMessage),
-    Usage(crate::UsageRecord),
+    Usage(Box<crate::UsageRecord>),
 }
 
 pub(crate) type CallbackWriteRequest = (CallbackWrite, oneshot::Sender<crate::ExtensionResult<()>>);
@@ -7801,7 +7801,7 @@ impl CallbackWrite {
     ) -> Result<()> {
         match self {
             Self::Usage(record) => session
-                .append_usage(record)
+                .append_usage(*record)
                 .map(|record| observer(Notification::Committed(record))),
             Self::Message(input)
                 if idle
@@ -8091,7 +8091,7 @@ impl ToolHost for ScopedCallbackHost {
         }
     }
     async fn append_usage(&self, record: crate::UsageRecord) -> crate::ExtensionResult<()> {
-        self.write(CallbackWrite::Usage(record)).await
+        self.write(CallbackWrite::Usage(Box::new(record))).await
     }
     fn tools(&self) -> Vec<ToolSpec> {
         Vec::new()
@@ -8149,7 +8149,7 @@ impl ToolHost for LifecycleMessageHost {
         !self.sender.is_closed()
     }
     async fn append_usage(&self, record: crate::UsageRecord) -> crate::ExtensionResult<()> {
-        self.write(CallbackWrite::Usage(record)).await
+        self.write(CallbackWrite::Usage(Box::new(record))).await
     }
     fn tools(&self) -> Vec<ToolSpec> {
         Vec::new()
@@ -8423,7 +8423,7 @@ impl ToolHost for NestedHost {
         self.progress.is_some() && !self.cancellation.is_cancelled()
     }
     async fn append_usage(&self, record: crate::UsageRecord) -> crate::ExtensionResult<()> {
-        self.write(CallbackWrite::Usage(record)).await
+        self.write(CallbackWrite::Usage(Box::new(record))).await
     }
     async fn call(&self, name: &str, arguments: serde_json::Value) -> Outcome {
         self.call_batch(vec![(name.into(), arguments)])
@@ -9164,7 +9164,7 @@ pub(crate) fn queue_input(
                 return Ok(());
             }
             return reply_to_control(
-                CallbackWrite::Usage(record).persist(session, observer, false),
+                CallbackWrite::Usage(Box::new(record)).persist(session, observer, false),
                 reply,
             );
         }

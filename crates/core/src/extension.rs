@@ -363,14 +363,14 @@ pub struct RecordedUsageCost {
 
 pub(crate) enum SessionAppend {
     Custom(CustomEntry),
-    Usage(UsageRecord),
+    Usage(Box<UsageRecord>),
 }
 
 impl SessionAppend {
     pub(crate) fn persist(self, session: &mut crate::Session) -> crate::Result<()> {
         match self {
             Self::Custom(entry) => session.append_custom_entry(entry),
-            Self::Usage(record) => session.append_usage(record).map(|_| ()),
+            Self::Usage(record) => session.append_usage(*record).map(|_| ()),
         }
     }
 
@@ -512,7 +512,7 @@ impl ToolHost for SessionEntryHost {
         !self.entries.is_closed()
     }
     async fn append_usage(&self, record: UsageRecord) -> ExtensionResult<()> {
-        self.append(SessionAppend::Usage(record)).await
+        self.append(SessionAppend::Usage(Box::new(record))).await
     }
     fn supports_custom_entry_read(&self) -> bool {
         true

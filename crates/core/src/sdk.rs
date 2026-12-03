@@ -1114,7 +1114,7 @@ impl crate::ToolHost for ScopedIdleHost {
         self.supports_custom_entries()
     }
     async fn append_usage(&self, record: crate::UsageRecord) -> crate::ExtensionResult<()> {
-        self.append(crate::extension::SessionAppend::Usage(record))
+        self.append(crate::extension::SessionAppend::Usage(Box::new(record)))
             .await
     }
     async fn custom_entries(
