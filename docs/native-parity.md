@@ -998,6 +998,30 @@ results stay on the existing record stream. The JavaScript browser wrapper
 continues to return completed prompt and resume results.
 [Pinned Pi event dispatch](https://github.com/earendil-works/pi/blob/bf3f6a2228710cf457604f74b0aceb7bcc8a6b9e/packages/coding-agent/src/core/agent-session.ts#L1209-L1213)
 
+
+### SDK compaction events
+
+The native SDK exposes live manual, threshold, and overflow compaction on
+`AgentSession::subscribe_compaction()`. Manual start precedes compaction
+preparation. Automatic start follows the native eligibility checks. A successful
+end follows the committed compaction and its lifecycle callbacks. Failed and
+cancelled model summaries publish their end before failure callbacks, with an
+error message for failures.
+Successful overflow recovery reports whether the turn proceeds to a new
+attempt. If that turn still overflows, the exhausted recovery reports a failed
+end without starting another compaction. These events follow
+[Pi's public session events](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/coding-agent/src/core/agent-session.ts#L210-L251).
+
+Summary retries use the session retry settings and host request and output
+budgets. Context overflow stays on the compaction recovery path. Scheduled,
+attempt start, and finished notifications are part of the compaction stream.
+Cancelling or dropping a running compaction future completes the retry and
+compaction notifications. Once the compaction is committed, the end carries its
+saved result even if a lifecycle callback has not finished. The Rust result carries the native journal entry and its
+retention boundary. Native recovered summaries are observable when they are
+committed after resume. The regular session stream continues to publish its
+existing journal records and run events.
+
 ### SDK assistant content streaming
 
 Native Rust hosts can opt in to ordered, indexed text and reasoning starts,
@@ -6230,13 +6254,14 @@ also stop it. Cancelling preflight or the native agent-start hook stops the run
 before RPC emits `agent_start`. RPC reports a started prompt after compaction
 and the startup hooks complete,
 following [Pi's pinned run startup](https://github.com/earendil-works/pi/blob/b882d08f34f8a245c8d3ea8b057759e1b8b2054c/packages/coding-agent/src/core/agent-session.ts#L1958-L1984).
-If a run is interrupted during pre-start compaction, recovery settles the
-recorded summary request first and checks measured output against the request's
-recorded allowance. A confirmed overrun fails the run. Otherwise, recovery
-skips the interrupted attempt and resumes preflight on the same run. A
-committed compaction is retained on resume. An
-explicit resume with the same run ID requires the branch that contains its
-preflight checkpoints, including any summary request and result.
+If a run is interrupted during pre-start compaction, recovery settles the latest
+dispatched summary attempt using its recorded usage and metadata. It compares
+measured output with that attempt's recorded allowance and fails the run on a
+confirmed overrun. Earlier attempts have already been settled before retrying.
+Otherwise, recovery skips the interrupted attempt and resumes preflight on the
+same run. A committed compaction is retained on resume. An explicit resume
+with the same run ID requires the branch that contains its preflight
+checkpoints, including summary requests and results.
 
 The native pre-start check covers configured threshold compaction. Explicit
 overflow and length-stop recovery use the existing turn recovery paths, and
