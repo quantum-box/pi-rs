@@ -13295,6 +13295,50 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn wait_for_editor_job_stop(
+        deadline: std::time::Instant,
+        mut read_jobs: impl FnMut(std::time::Instant) -> String,
+    ) -> std::result::Result<(), String> {
+        let mut last_jobs = String::new();
+        while std::time::Instant::now() < deadline {
+            let jobs = read_jobs(deadline);
+            if !jobs.contains("PI_TEST_PROMPT> ") {
+                break;
+            }
+            if jobs.lines().any(|line| {
+                line.trim_start().strip_prefix("[1]").is_some_and(|state| {
+                    state
+                        .trim_start_matches(['+', '-'])
+                        .split_whitespace()
+                        .next()
+                        == Some("Stopped")
+                })
+            }) {
+                return Ok(());
+            }
+            last_jobs = jobs;
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        Err(last_jobs)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inherited_editor_timeout_keeps_the_last_complete_jobs_response() {
+        use std::time::{Duration, Instant};
+
+        let running = "jobs %1\r\n[1]+  Running  editor\r\nPI_TEST_PROMPT> ";
+        for incomplete in ["", "jobs %1\r\n[1]+  Stopped  editor\r\n"] {
+            let mut responses = [running, incomplete].into_iter();
+            let result = wait_for_editor_job_stop(Instant::now() + Duration::from_secs(5), |_| {
+                responses.next().unwrap().to_owned()
+            });
+            assert_eq!(result, Err(running.to_owned()));
+            assert!(responses.next().is_none());
+        }
+    }
+
+    #[cfg(unix)]
     fn inherited_editor_shell_case(wrapped: bool) {
         use std::io::{Read, Write};
         use std::os::fd::{AsRawFd, FromRawFd};
@@ -13349,6 +13393,7 @@ mod tests {
             .args(["--noprofile", "--norc", "-i"])
             .env("PS1", "PI_TEST_PROMPT> ")
             .env("TERM", "dumb")
+            .env("LC_ALL", "C")
             .env("HISTFILE", "/dev/null")
             .env(CHILD, &program)
             .stdin(Stdio::from(slave.try_clone().unwrap()))
@@ -13366,10 +13411,9 @@ mod tests {
         unsafe {
             libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK);
         }
-        fn wait_for(master: &mut std::fs::File, expected: &str) -> String {
-            let deadline = Instant::now() + Duration::from_secs(10);
+        fn read_until(master: &mut std::fs::File, expected: &str, deadline: Instant) -> String {
             let mut output = Vec::new();
-            loop {
+            while Instant::now() < deadline {
                 let mut bytes = [0; 2048];
                 if let Ok(n) = master.read(&mut bytes) {
                     output.extend_from_slice(&bytes[..n]);
@@ -13378,15 +13422,19 @@ mod tests {
                     .windows(expected.len())
                     .any(|part| part == expected.as_bytes())
                 {
-                    return String::from_utf8_lossy(&output).into_owned();
+                    break;
                 }
-                assert!(
-                    Instant::now() < deadline,
-                    "waiting for {expected}: {}",
-                    String::from_utf8_lossy(&output)
-                );
                 std::thread::sleep(Duration::from_millis(5));
             }
+            String::from_utf8_lossy(&output).into_owned()
+        }
+        fn wait_for(master: &mut std::fs::File, expected: &str) -> String {
+            let output = read_until(master, expected, Instant::now() + Duration::from_secs(10));
+            assert!(
+                output.contains(expected),
+                "waiting for {expected}: {output}"
+            );
+            output
         }
         wait_for(&mut master, "PI_TEST_PROMPT> ");
         let invocation = format!(
@@ -13414,10 +13462,15 @@ mod tests {
                 );
                 std::thread::sleep(Duration::from_millis(5));
             }
-            std::thread::sleep(Duration::from_millis(150));
-            master.write_all(b"jobs\n").unwrap();
-            let jobs = wait_for(&mut master, "PI_TEST_PROMPT> ");
-            assert!(jobs.contains("Stopped"), "{jobs}");
+            // The SIGCONT trap runs before the editor's next background read can stop the job.
+            let stopped =
+                wait_for_editor_job_stop(Instant::now() + Duration::from_secs(5), |deadline| {
+                    master.write_all(b"jobs %1\n").unwrap();
+                    read_until(&mut master, "PI_TEST_PROMPT> ", deadline)
+                });
+            stopped.unwrap_or_else(|jobs| {
+                panic!("job %1 did not stop after bg {count}; last jobs output:\n{jobs}")
+            });
         }
         master.write_all(b"fg\n").unwrap();
         std::thread::sleep(Duration::from_millis(150));
