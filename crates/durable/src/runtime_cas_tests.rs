@@ -3127,6 +3127,17 @@ fn session_labels_follow_visible_entries_and_current_bookmarks_at_a_historical_f
     let historical = harness.set_session_name(id, "cut here").unwrap();
     let original_capture = harness.session_entries_start(id).unwrap();
     let outside = append_message(&mut harness, "after cut");
+    harness
+        .set_session_label(id, first_change, Some("label on label"))
+        .unwrap();
+    let parent_labels = harness
+        .session_labels(&harness.session_entries_start(id).unwrap())
+        .unwrap();
+    assert!(
+        parent_labels
+            .iter()
+            .any(|label| label.target_id == first_change)
+    );
     harness.set_session_label(id, deleted, Some("")).unwrap();
     harness
         .set_session_label(id, retained, Some("keep me"))
@@ -3140,6 +3151,17 @@ fn session_labels_follow_visible_entries_and_current_bookmarks_at_a_historical_f
             .is_err()
     );
 
+    // Pi accepts labels on label records but removes those records when forking,
+    // so their bookmarks are not carried into the new session.
+    let full_fork = harness.fork(id).unwrap();
+    let full_labels = harness
+        .session_labels(&harness.session_entries_start(full_fork).unwrap())
+        .unwrap();
+    assert!(
+        !full_labels
+            .iter()
+            .any(|label| label.target_id == first_change)
+    );
     let child = harness.fork_by_entry_id(id, historical).unwrap();
     let copied = harness
         .session_labels(&harness.session_entries_start(child).unwrap())
