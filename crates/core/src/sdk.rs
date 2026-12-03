@@ -318,12 +318,45 @@ impl ManualCompaction {
     }
 }
 
+/// A live model tool-call block update, scoped to one request attempt.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct ModelToolCallEvent {
+    pub request_id: Uuid,
+    /// The provider's tool index, or a generated index for completion-only calls.
+    pub index: u64,
+    /// The position in the assistant content array, including text and reasoning.
+    pub content_index: u64,
+    pub update: ModelToolCallUpdate,
+}
+
+/// Generation lifecycle for a tool call, before tool execution.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+#[non_exhaustive]
+pub enum ModelToolCallUpdate {
+    Start {
+        id: String,
+        name: String,
+    },
+    Delta {
+        id: String,
+        name: String,
+        arguments: String,
+    },
+    End {
+        call: crate::ToolCall,
+    },
+}
+
 struct SessionEvents {
     regular: broadcast::Sender<SessionEvent>,
     compaction: broadcast::WeakSender<Arc<CompactionEvent>>,
     // In-flight observers can outlive close. Only the session owns these senders.
     tool_progress: broadcast::WeakSender<Arc<ToolProgressUpdate>>,
     assistant_content: broadcast::WeakSender<Arc<AssistantContentEvent>>,
+    model_tool_calls: ModelToolCallSink,
 }
 
 impl SessionEvents {
@@ -339,6 +372,13 @@ impl SessionEvents {
                 future,
             )
             .await
+    }
+
+    async fn with_run_events<T>(&self, future: impl Future<Output = T>) -> T {
+        // Keep the nested run future off the browser's limited WASM stack.
+        #[cfg(target_arch = "wasm32")]
+        let future = Box::pin(future);
+        self.with_compaction_events(future).await
     }
 
     fn assistant_content_target(
@@ -1713,13 +1753,14 @@ impl SessionControl {
                 limits: config.limits,
             };
             let result = events
-                .with_compaction_events(agent.run_correlated_with_events(
+                .with_run_events(agent.run_correlated_with_tool_calls(
                     &mut journal,
                     trigger_id,
                     None,
                     &mut inputs,
                     &active.token,
                     &mut |event| emit_run_event(&events, self, &event),
+                    &events.model_tool_calls,
                 ))
                 .await;
             let final_inputs = active.finish_inputs(&mut journal, &mut inputs, &mut observe);
@@ -2425,11 +2466,13 @@ impl SessionBuilder {
         let (tool_progress, _) = broadcast::channel(32);
         let (assistant_content, _) = broadcast::channel(64);
         let (compaction_events, _) = broadcast::channel(32);
+        let (model_tool_calls, _) = broadcast::channel(64);
         let events = Arc::new(SessionEvents {
             compaction: compaction_events.downgrade(),
             regular: broadcast::channel(64).0,
             tool_progress: tool_progress.downgrade(),
             assistant_content: assistant_content.downgrade(),
+            model_tool_calls: model_tool_calls.downgrade(),
         });
         let weak_events = Arc::downgrade(&events);
         let tool_timeout = self.limits.tool_timeout;
@@ -2477,6 +2520,7 @@ impl SessionBuilder {
             tool_progress: Some(tool_progress),
             assistant_content: Some(assistant_content),
             compaction_events: Some(compaction_events),
+            model_tool_calls: Some(model_tool_calls),
             control: SessionControl {
                 scope: None,
                 owner,
@@ -2531,6 +2575,7 @@ pub struct AgentSession {
     tool_progress: Option<broadcast::Sender<Arc<ToolProgressUpdate>>>,
     assistant_content: Option<broadcast::Sender<Arc<AssistantContentEvent>>>,
     compaction_events: Option<broadcast::Sender<Arc<CompactionEvent>>>,
+    model_tool_calls: Option<broadcast::Sender<Arc<ModelToolCallEvent>>>,
     closed: bool,
     close_shutdown: Option<tokio::sync::oneshot::Receiver<Result<()>>>,
     reload_shutdown: Option<tokio::sync::oneshot::Receiver<ReloadShutdown>>,
@@ -2805,6 +2850,22 @@ impl AgentSession {
     /// The stream retains up to 32 events and closes with this session.
     pub fn subscribe_compaction(&self) -> broadcast::Receiver<Arc<CompactionEvent>> {
         match &self.compaction_events {
+            Some(events) => events.subscribe(),
+            None => broadcast::channel(1).1,
+        }
+    }
+
+    /// Observe model tool-call generation as it happens.
+    ///
+    /// Subscribe before the prompt to receive updates from the beginning. A
+    /// subscription during a prompt receives future updates, including later
+    /// deltas and ends for blocks that already opened, without replay.
+    ///
+    /// The stream retains 64 events and closes with the session. A retry has
+    /// a new request ID. Interrupted blocks can be left open. An end event
+    /// carries the final block arguments and does not authorize tool execution.
+    pub fn subscribe_model_tool_calls(&self) -> broadcast::Receiver<Arc<ModelToolCallEvent>> {
+        match &self.model_tool_calls {
             Some(events) => events.subscribe(),
             None => broadcast::channel(1).1,
         }
@@ -4617,13 +4678,14 @@ impl AgentSession {
             limits: self.limits.clone(),
         };
         let result = events
-            .with_compaction_events(agent.run_correlated_with_events(
+            .with_run_events(agent.run_correlated_with_tool_calls(
                 &mut journal,
                 trigger_id,
                 None,
                 &mut input_queue,
                 &active.token,
                 &mut |event| emit_run_event(&events, &self.control, &event),
+                &events.model_tool_calls,
             ))
             .await;
         let final_inputs = active.finish_inputs(&mut journal, &mut input_queue, &mut observe);
@@ -5348,7 +5410,7 @@ impl AgentSession {
                 let pending_trigger = journal.pending_custom_trigger();
                 if let Some(trigger_id) = pending_trigger {
                     agent
-                        .run_correlated_with_events(
+                        .run_correlated_with_tool_calls(
                             &mut journal,
                             trigger_id,
                             None,
@@ -5357,6 +5419,7 @@ impl AgentSession {
                             &mut |event: crate::AgentEvent<'_>| {
                                 (observe_event.lock().expect("agent event observer"))(event)
                             },
+                            &events.model_tool_calls,
                         )
                         .await?;
                 }
@@ -5385,7 +5448,7 @@ impl AgentSession {
                 ));
             }
             agent
-                .run_correlated_with_events(
+                .run_correlated_with_tool_calls(
                     &mut journal,
                     run_id,
                     input,
@@ -5394,10 +5457,11 @@ impl AgentSession {
                     &mut |event: crate::AgentEvent<'_>| {
                         (observe_event.lock().expect("agent event observer"))(event)
                     },
+                    &events.model_tool_calls,
                 )
                 .await
         };
-        let mut result = events.with_compaction_events(run).await;
+        let mut result = events.with_run_events(run).await;
         let final_inputs = active.finish_inputs(&mut journal, &mut input_queue, &mut observe);
         if result.is_ok()
             && let Err(error) = final_inputs
@@ -5633,6 +5697,7 @@ impl AgentSession {
             drop(self.tool_progress.take());
             drop(self.assistant_content.take());
             let compaction_events = self.compaction_events.take();
+            drop(self.model_tool_calls.take());
             self.control.owner.closed.cancel();
             self.control.request_shutdown();
 
@@ -6078,6 +6143,25 @@ fn send_assistant_content(
         index,
         update,
     }));
+}
+
+pub(crate) type ModelToolCallSink = broadcast::WeakSender<Arc<ModelToolCallEvent>>;
+
+pub(crate) fn emit_model_tool_call(
+    sink: &ModelToolCallSink,
+    request_id: Uuid,
+    index: u64,
+    content_index: u64,
+    update: impl FnOnce() -> ModelToolCallUpdate,
+) {
+    if let Some(sender) = sink.upgrade().filter(|sender| sender.receiver_count() != 0) {
+        let _ = sender.send(Arc::new(ModelToolCallEvent {
+            request_id,
+            index,
+            content_index,
+            update: update(),
+        }));
+    }
 }
 
 fn emit_run_event(events: &SessionEvents, control: &SessionControl, event: &crate::AgentEvent<'_>) {

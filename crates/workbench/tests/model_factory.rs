@@ -1683,7 +1683,11 @@ async fn pi_messages_streams_on_explicit_sdk_routes() {
             );
             let remaining_events = concat!(
                 "data: {\"type\":\"text_end\",\"contentIndex\":0,\"content\":\"hello\"}\n\n",
-                "data: {\"type\":\"done\",\"reason\":\"stop\",\"responseModel\":\"routed-model\",\"usage\":{\"input\":3,\"output\":2,\"cacheRead\":4}}\n\n",
+                "data: {\"type\":\"thinking_start\",\"contentIndex\":1}\n\n",
+                "data: {\"type\":\"thinking_end\",\"contentIndex\":1,\"content\":\"\"}\n\n",
+                "data: {\"type\":\"toolcall_start\",\"contentIndex\":2,\"id\":\"t\",\"toolName\":\"lookup\"}\n\n",
+                "data: {\"type\":\"toolcall_end\",\"contentIndex\":2,\"toolCall\":{\"id\":\"t\",\"name\":\"lookup\",\"arguments\":{}}}\n\n",
+                "data: {\"type\":\"done\",\"reason\":\"toolUse\",\"responseModel\":\"routed-model\",\"usage\":{\"input\":3,\"output\":2,\"cacheRead\":4}}\n\n",
             );
             socket.write_all(format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{first_events}",
@@ -1694,7 +1698,11 @@ async fn pi_messages_streams_on_explicit_sdk_routes() {
         };
         let (_, (first, remaining)) = tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(serve, async {
-                let mut stream = model.stream(request.clone()).await.unwrap();
+                let id = uuid::Uuid::new_v4();
+                let mut stream = model
+                    .stream_detailed_in_session_with_identity(id, id, "fixture", request.clone())
+                    .await
+                    .unwrap();
                 let first = stream.try_next().await.unwrap().unwrap();
                 received_delta.send(()).unwrap();
                 (first, stream.try_collect::<Vec<_>>().await.unwrap())
@@ -1702,9 +1710,24 @@ async fn pi_messages_streams_on_explicit_sdk_routes() {
         })
         .await
         .unwrap();
-        assert!(matches!(first, ModelEvent::Text(text) if text == "hel"));
+        assert!(
+            matches!(first.event, pi_rs::EnrichedModelEvent::Legacy(ModelEvent::Text(text)) if text == "hel")
+        );
+        let positions: Vec<_> = remaining
+            .iter()
+            .filter_map(|event| event.assistant_content_index())
+            .collect();
+        assert_eq!(positions, [2]);
+        let remaining: Vec<_> = remaining
+            .into_iter()
+            .map(|event| match event.event {
+                pi_rs::EnrichedModelEvent::Legacy(event) => event,
+                _ => panic!("unexpected enriched Pi Messages event"),
+            })
+            .collect();
         let [
             ModelEvent::Text(last),
+            ModelEvent::ToolCallDelta(delta),
             ModelEvent::Metadata(metadata),
             ModelEvent::Complete { calls, usage },
         ] = remaining.as_slice()
@@ -1719,10 +1742,77 @@ async fn pi_messages_streams_on_explicit_sdk_routes() {
             (provider, "routed-model")
         );
         assert_eq!(metadata.cached_input_tokens, Some(4));
-        assert!(calls.is_empty());
+        assert_eq!((delta.index, delta.id.as_str()), (2, "t"));
+        assert_eq!(calls[0].id, "t");
         let usage: Usage = usage.unwrap();
         assert_eq!((usage.input_tokens, usage.output_tokens), (7, 2));
     }
+}
+
+#[tokio::test]
+async fn pi_messages_sdk_delivers_a_closed_tool_block_before_abort() {
+    use pi_rs::{Error, ModelToolCallUpdate, SessionBuilder};
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/private/messages", listener.local_addr().unwrap());
+    let mut auth = HostAuthBuilder::new();
+    auth.register(
+        "radius",
+        &endpoint,
+        HostCredential::new(HostCredentialKind::Bearer, "fixture-access").unwrap(),
+    )
+    .unwrap();
+    let model = ModelClientFactory::new(auth.build())
+        .client(NativeModelApi::PiMessages, "radius", &endpoint)
+        .unwrap();
+    let mut session = SessionBuilder::new(model, "fixture-model")
+        .in_memory()
+        .unwrap();
+    let control = session.controls().clone();
+    let mut events = session.subscribe_model_tool_calls();
+    let (release, held) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_model_json_request(&mut socket).await;
+        let body = concat!(
+            "data: {\"type\":\"text_start\",\"contentIndex\":0}\n\n",
+            "data: {\"type\":\"text_end\",\"contentIndex\":0,\"content\":\"\"}\n\n",
+            "data: {\"type\":\"thinking_start\",\"contentIndex\":1}\n\n",
+            "data: {\"type\":\"thinking_end\",\"contentIndex\":1,\"content\":\"\"}\n\n",
+            "data: {\"type\":\"toolcall_start\",\"contentIndex\":2,\"id\":\"closed\",\"toolName\":\"lookup\"}\n\n",
+            "data: {\"type\":\"toolcall_delta\",\"contentIndex\":2,\"delta\":\"{\"}\n\n",
+            "data: {\"type\":\"toolcall_end\",\"contentIndex\":2,\"toolCall\":{\"id\":\"closed\",\"name\":\"lookup\",\"arguments\":{\"path\":\"fixture\"}}}\n\n",
+            "data: {\"type\":\"toolcall_start\",\"contentIndex\":3,\"id\":\"open\",\"toolName\":\"lookup\"}\n\n",
+        );
+        socket.write_all(format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len() + 1,
+        ).as_bytes()).await.unwrap();
+        held.await.unwrap();
+    });
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(session.prompt("lookup"), async {
+            let start = events.recv().await.unwrap();
+            let delta = events.recv().await.unwrap();
+            let end = events.recv().await.unwrap();
+            assert!(matches!(&start.update, ModelToolCallUpdate::Start { id, .. } if id == "closed"));
+            assert!(matches!(&delta.update, ModelToolCallUpdate::Delta { arguments, .. } if arguments == "{"));
+            assert_eq!((end.request_id, end.index, end.content_index), (start.request_id, 2, 2));
+            assert!(matches!(&end.update, ModelToolCallUpdate::End { call } if call.id == "closed" && call.arguments == r#"{"path":"fixture"}"#));
+            let next = events.recv().await.unwrap();
+            assert_eq!((next.request_id, next.index, next.content_index), (start.request_id, 3, 3));
+            assert!(matches!(&next.update, ModelToolCallUpdate::Start { id, .. } if id == "open"));
+            control.abort();
+        })
+    }).await.unwrap();
+    assert!(matches!(result, Err(Error::Cancelled)));
+    assert_eq!(
+        events.try_recv().unwrap_err(),
+        tokio::sync::broadcast::error::TryRecvError::Empty
+    );
+    release.send(()).unwrap();
+    server.await.unwrap();
 }
 
 async fn capture_thinking_request(

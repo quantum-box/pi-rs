@@ -1275,7 +1275,29 @@ impl Model for Google {
         }
     }
 
-    async fn stream(&self, mut request: ModelRequest) -> Result<ModelStream> {
+    async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
+        Ok(pi_rs_core::legacy_model_events(
+            self.stream_detailed(request).await?,
+        ))
+    }
+
+    async fn stream_detailed_in_session_with_identity(
+        &self,
+        _request_id: uuid::Uuid,
+        _session_id: uuid::Uuid,
+        _external_id: &str,
+        request: ModelRequest,
+    ) -> Result<pi_rs_core::DetailedModelStream> {
+        self.stream_detailed(request).await
+    }
+}
+
+impl Google {
+    async fn stream_detailed(
+        &self,
+        mut request: ModelRequest,
+    ) -> Result<pi_rs_core::DetailedModelStream> {
+        let tool_call_boundaries = pi_rs_core::model_tool_call_boundaries_requested();
         let model = model_id(&request.model).to_owned();
         if !valid_model_id(&model) {
             return Err(Error::Config("invalid Google Gemini model ID".into()));
@@ -1392,6 +1414,8 @@ impl Model for Google {
             };
             let mut calls = Vec::new();
             let mut call_ids = BTreeSet::new();
+            let mut next_content_index = 0;
+            let mut current_text_kind = None;
             let mut blocks = Vec::new();
             let mut reasoning = String::new();
             let mut total_bytes = 0usize;
@@ -1459,7 +1483,7 @@ impl Model for Google {
                     Err(Error::Model("unexpected Google Gemini candidate".into()))?;
                 }
                 if new_response_id {
-                    yield ModelEvent::Metadata(metadata.clone());
+                    yield (ModelEvent::Metadata(metadata.clone())).into();
                 }
                 let Some(candidates) = candidates else {
                     continue;
@@ -1473,16 +1497,32 @@ impl Model for Google {
                         if thought {
                             report_progress(&progress, &mut last_progress, Progress::Thinking);
                         }
-                        if let Some(text) = part["text"].as_str().filter(|text| !text.is_empty()) {
-                            if thought {
-                                reasoning.push_str(text);
-                                if let Some(observer) = &observe_reasoning {
-                                    observer(text);
+                        // Pi opens a block even for an empty text part.
+                        if let Some(text) = part["text"].as_str() {
+                            if tool_call_boundaries && current_text_kind != Some(thought) {
+                                let position = next_content_index;
+                                next_content_index += 1;
+                                current_text_kind = Some(thought);
+                                if text.is_empty() {
+                                    yield pi_rs_core::DetailedModelEvent::assistant_content_start(position);
                                 }
-                                yield ModelEvent::Reasoning(text.into());
-                            } else {
-                                report_progress(&progress, &mut last_progress, Progress::Generating);
-                                yield ModelEvent::Text(text.into());
+                            }
+                            if !text.is_empty() {
+                                let event = if thought {
+                                    reasoning.push_str(text);
+                                    if let Some(observer) = &observe_reasoning {
+                                        observer(text);
+                                    }
+                                    ModelEvent::Reasoning(text.into())
+                                } else {
+                                    report_progress(&progress, &mut last_progress, Progress::Generating);
+                                    ModelEvent::Text(text.into())
+                                };
+                                let mut event = pi_rs_core::DetailedModelEvent::from(event);
+                                if tool_call_boundaries {
+                                    event = event.with_assistant_content_index(next_content_index - 1);
+                                }
+                                yield event;
                             }
                         }
                         if let Some(call) = part.get("functionCall") {
@@ -1503,7 +1543,18 @@ impl Model for Google {
                             }
                             let index = calls.len() as u64;
                             calls.push(ToolCall { id: id.clone(), name: name.into(), arguments: arguments.clone() });
-                            yield ModelEvent::ToolCallDelta(pi_rs_core::ToolCallDelta { index, id, name: name.into(), arguments });
+                            let mut start = pi_rs_core::DetailedModelEvent::from(ModelEvent::ToolCallDelta(
+                                pi_rs_core::ToolCallDelta { index, id, name: name.into(), arguments },
+                            ));
+                            if tool_call_boundaries {
+                                start = start.with_assistant_content_index(next_content_index);
+                                next_content_index += 1;
+                                current_text_kind = None;
+                            }
+                            yield start;
+                            if tool_call_boundaries {
+                                yield pi_rs_core::DetailedModelEvent::tool_call_end(index, calls.last().expect("just appended tool call").clone());
+                            }
                         }
                         // Preserve every part exactly: signatures belong to their original part.
                         blocks.push(part.clone());
@@ -1528,8 +1579,8 @@ impl Model for Google {
                 metadata.replay = Some(Box::new(ProviderReplay { identity: identity(&replay_scope, &model), blocks }));
             }
             metadata.reasoning = (!reasoning.is_empty()).then_some(reasoning);
-            yield ModelEvent::Metadata(metadata);
-            yield ModelEvent::Complete { calls, usage };
+            yield (ModelEvent::Metadata(metadata)).into();
+            yield (ModelEvent::Complete { calls, usage }).into();
         }))
     }
 }
@@ -3244,6 +3295,11 @@ mod tests {
 
     #[tokio::test]
     async fn streamed_parts_replay_with_original_signature_boundaries() {
+        assert_streamed_parts(false).await;
+        assert_streamed_parts(true).await;
+    }
+
+    async fn assert_streamed_parts(opt_in: bool) {
         use std::io::{BufRead, BufReader, Write};
         use std::net::TcpListener;
 
@@ -3267,6 +3323,7 @@ mod tests {
                 json!({"text":" unsigned"}),
                 json!({"text":"","thoughtSignature":"empty-text"}),
                 json!({"thoughtSignature":"signature-only"}),
+                json!({"thought":true,"text":""}),
                 json!({"functionCall":{"name":"read","args":{}},"thoughtSignature":"call"}),
                 json!({"text":"after"}),
             ];
@@ -3295,30 +3352,94 @@ mod tests {
         let model = Google::new(&endpoint, "test")
             .unwrap()
             .with_context_probe(false);
-        let mut stream = model
-            .stream(ModelRequest {
+        let id = uuid::Uuid::new_v4();
+        let open = model.stream_detailed_in_session_with_identity(
+            id,
+            id,
+            "fixture",
+            ModelRequest {
                 model: "gemini-3.5-flash".into(),
                 messages: vec![],
                 tools: vec![],
                 max_output_tokens: 32,
-            })
-            .await
-            .unwrap();
+            },
+        );
+        let mut stream = if opt_in {
+            pi_rs_core::with_model_tool_call_boundaries(open).await
+        } else {
+            open.await
+        }
+        .unwrap();
         let mut events = Vec::new();
         let mut replay = None;
+        let mut closed = None;
+        let mut layout = Vec::new();
         while let Some(event) = stream.next().await {
-            match event.unwrap() {
-                ModelEvent::Reasoning(s) => events.push(format!("thinking:{s}")),
-                ModelEvent::Text(s) => events.push(format!("text:{s}")),
+            let event = event.unwrap();
+            if let Some((index, call)) = event.tool_call_end_ref() {
+                assert_eq!(index, 0);
+                assert_eq!(events.last().map(String::as_str), Some("text: unsigned"));
+                assert!(closed.replace(call.clone()).is_none());
+                continue;
+            }
+            let position = event.assistant_content_index();
+            if let Some(index) = event.assistant_content_start_index() {
+                layout.push(("empty", index));
+                assert!(event.into_enriched().is_none());
+                continue;
+            }
+            let pi_rs_core::EnrichedModelEvent::Legacy(event) = event.event else {
+                panic!("expected legacy event");
+            };
+            match event {
+                ModelEvent::Reasoning(s) => {
+                    if let Some(position) = position {
+                        layout.push(("thinking", position));
+                    }
+                    events.push(format!("thinking:{s}"));
+                }
+                ModelEvent::Text(s) => {
+                    if let Some(position) = position {
+                        layout.push(("text", position));
+                    }
+                    events.push(format!("text:{s}"));
+                }
                 ModelEvent::Metadata(metadata) => {
                     assert_eq!(metadata.reasoning_output_tokens, Some(4));
                     replay = metadata.replay;
                 }
-                ModelEvent::Complete { usage, .. } => assert_eq!(usage.unwrap().output_tokens, 9),
-                _ => {}
+                ModelEvent::ToolCallDelta(delta) => {
+                    assert_eq!(delta.index, 0);
+                    assert_eq!(position, opt_in.then_some(3));
+                    if let Some(position) = position {
+                        layout.push(("tool", position));
+                    }
+                }
+                ModelEvent::Complete { calls, usage } => {
+                    assert_eq!(calls.len(), 1);
+                    assert_eq!(closed.as_ref(), opt_in.then(|| &calls[0]));
+                    assert_eq!(usage.unwrap().output_tokens, 9);
+                }
             }
         }
         serve.join().unwrap();
+        if opt_in {
+            assert_eq!(
+                layout,
+                [
+                    ("thinking", 0),
+                    ("thinking", 0),
+                    ("text", 1),
+                    ("text", 1),
+                    ("text", 1),
+                    ("empty", 2),
+                    ("tool", 3),
+                    ("text", 4),
+                ]
+            );
+        } else {
+            assert!(layout.is_empty());
+        }
         assert_eq!(
             events,
             [
@@ -3341,6 +3462,7 @@ mod tests {
                 json!({"text":" unsigned"}),
                 json!({"text":"","thoughtSignature":"empty-text"}),
                 json!({"thoughtSignature":"signature-only"}),
+                json!({"thought":true,"text":""}),
                 json!({"functionCall":{"name":"read","args":{}},"thoughtSignature":"call"}),
                 json!({"text":"after"}),
             ]

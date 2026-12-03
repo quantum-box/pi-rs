@@ -43,3 +43,23 @@ fn downstream_exhaustive_agent_event_match_compiles() {
     }
     exhaustive(AgentEvent::Notification(Notification::SummaryRequest));
 }
+
+#[test]
+fn downstream_exhaustive_enriched_model_event_match_compiles() {
+    use pi_rs_core::{EnrichedModelEvent, ModelEvent};
+
+    fn exhaustive(event: EnrichedModelEvent) {
+        match event {
+            EnrichedModelEvent::Legacy(_)
+            | EnrichedModelEvent::TextStart { .. }
+            | EnrichedModelEvent::TextDelta { .. }
+            | EnrichedModelEvent::TextEnd { .. }
+            | EnrichedModelEvent::ReasoningStart { .. }
+            | EnrichedModelEvent::ReasoningDelta { .. }
+            | EnrichedModelEvent::ReasoningEnd { .. } => {}
+        }
+    }
+    exhaustive(EnrichedModelEvent::Legacy(ModelEvent::Text(
+        "fixture".into(),
+    )));
+}

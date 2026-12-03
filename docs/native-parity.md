@@ -1033,6 +1033,65 @@ committed assistant content. The JavaScript browser wrapper exposes completed
 prompt and resume results.
 [Pinned Pi assistant event forwarding](https://github.com/earendil-works/pi/blob/bf3f6a2228710cf457604f74b0aceb7bcc8a6b9e/packages/agent/src/agent-loop.ts#L424-L449)
 
+### SDK model tool-call streaming
+
+Pi forwards `toolcall_start`, `toolcall_delta`, and `toolcall_end` during
+assistant message updates. Pi uses positions in the partial message content
+array. The Rust SDK exposes the same position as `contentIndex` and retains
+the existing provider `index` and request UUID. For Anthropic Messages and
+OpenAI Responses, block starts establish positions. The Gemini adapter
+groups contiguous text or thinking parts, the Bedrock adapter counts wire
+blocks as they open, and Pi Messages supplies the position directly. Text, thinking, and
+tools share the same occupied positions, including provider blocks that open
+without a visible text fragment. The tracker compresses adjacent positions and
+legacy hints into runs. Sparse layouts retain their exact positions throughout
+the request attempt, with tracking memory proportional to the number of runs.
+Custom models with only unindexed fragments use contiguous runs of the
+same kind because they supply no block boundaries.
+
+The SDK publishes authoritative raw arguments at the provider block boundary
+for Anthropic Messages, OpenAI Responses, Gemini, Bedrock, and Pi Messages, or
+on successful model completion when only the terminal call list is available.
+The dedicated `subscribe_model_tool_calls()` stream has its own buffer. A receiver
+added during a model attempt receives future updates in that attempt. The SDK
+tracks the layout from the start of the attempt so positions include blocks
+that arrived before subscription. Direct `Agent` runs outside the SDK event scope
+omit that tracking, including when called from an SDK model. A nested SDK
+session publishes to its own stream. Failed or aborted attempts can leave
+blocks open, and model block completion carries display data independently of
+subsequent execution.
+
+For OpenAI Responses function calls, `function_call_arguments.done` sets the
+provisional arguments. Later deltas can still extend them until a valid
+`output_item.done` finalizes the call. Once finalized, the item snapshot
+is authoritative for SDK End, model completion, and provider replay, even
+if the terminal response repeats different arguments. A missing, null, or
+empty item argument field uses the accumulated bytes when they form complete
+JSON. Otherwise, the terminal fallback remains available. Other non-string
+item values are invalid. Corrections that replace earlier bytes have no
+append-only delta. Legacy stream consumers
+can read the final value from `ModelEvent::Complete`.
+
+For servers that omit a valid item snapshot, pi-rs also accepts arguments
+from a successful terminal response when they extend incomplete fragments
+or match an existing complete argument snapshot. This fallback compares
+JSON decimal values exactly and rejects contradictory complete snapshots.
+An output-token limit still marks the turn as truncated, so the agent
+declines to execute its tool calls.
+[Pi event contract](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/ai/src/types.ts#L842-L866)
+[Pi Responses block indexing and finalization](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/ai/src/api/openai-responses-shared.ts#L595-L619)
+[Pi retry handling](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/coding-agent/src/core/agent-session.ts#L3985-L4023)
+[Pi Gemini function-call events](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/ai/src/api/google-generative-ai.ts#L214-L229)
+[Pi Bedrock block closure](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/ai/src/api/bedrock-converse-stream.ts#L785-L803)
+[Pi Messages tool closure](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/ai/src/api/pi-messages.ts#L280-L289)
+
+The OpenAI adapter treats empty or malformed item arguments as provisional and
+uses the terminal response when it supplies the arguments. Anthropic validates malformed
+tool arguments before accepting a successful response, while a subsequent
+provider error retains its retry classification.
+[Pi Responses item closure](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/ai/src/api/openai-responses-shared.ts#L815-L828)
+[Pi Anthropic block closure](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/ai/src/api/anthropic-messages.ts#L964-L973)
+
 ### Executable cross-tool renderers
 
 Executable extensions advertise ordered exact and prefix matches for tool
