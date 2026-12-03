@@ -51,7 +51,7 @@ cargo run -p pi-rs-durable --features text-cli --bin pi-rs-durable -- \
 上流 pi の `2126569de` から `5b9dd6c95` までに、Durable の会話・タスクグラフ監視、画像処理、JSONL のディレクトリ同期、SQLite のインデックス文字列の移行が更新された。pi-rs の対応状況と保存済みデータへの影響は再確認が必要。今回比較した上流実装は [Durable の変更履歴](https://github.com/earendil-works/pi/compare/2126569de40d5595dd3f41f7af126001f04c1de0...5b9dd6c955b9b2d49e2884aa6cdebc44a42b16e2) を参照。
 
 - 上流の `1e0cc0cc0` は Durable の JSONL ストレージで、サイドカーファイルの名前をメインのコミットマーカーより先に永続化する変更。pi-rs の Durable ストアは SQLite とメモリのバックエンドを使い、この JSONL 経路は見当たらない。SQLite の電源断時の復旧はこの比較では検証していない。
-- 上流の監視は後続リビジョンが届くと初回値を保持しない。pi-rs の `ViewWatch::initial` と `CommittedViewWatch::initial` は公開フィールドで、監視オブジェクトの生存中は初回値を保持する。[#919](https://github.com/quantum-box/pi-rs/pull/919) は `into_parts` で初回値を利用者に移し、後続の監視から分離する。既存の公開フィールドは保持するため、分離しない利用者は初回値を持ち続ける。公開 CI・レビューと main への反映は確認待ち。
+- 上流の監視は後続リビジョンが届くと初回値を保持しない。pi-rs の `ViewWatch::initial` と `CommittedViewWatch::initial` は公開フィールドで、監視オブジェクトの生存中は初回値を保持する。[#919](https://github.com/quantum-box/pi-rs/pull/919) は `into_parts` で初回値を利用者に移し、後続の監視から分離する。既存の公開フィールドは保持するため、分離しない利用者は初回値を持ち続ける。公開 CI と独立レビューを確認し、`77110acf0` で main に反映した。
 - #919 では初回値の分離に加えて、存在しない会話のエラー、後続更新、監視の終了・キャンセル・再開を回帰テストで確認した。上流 `e52580266` の古い mount 再利用は、最終監視者の切断と新規監視者のウィンドウ読取が競合する問題。pi-rs の `watch_view` は監視ごとの読み手を持ち、次の更新を待つたびストアからビューを読み直すため、同じ mount の再利用経路はない。これは実装の比較であり、同じタイミングの競合を実機で再現した検証ではない。
 - #756 の macOS CI では `replacement_drains_pool_before_starting_more_handlers` がレジストリ置換前のハンドラーを観測して失敗した。同じヘッドの macOS ジョブの再実行と、現在の macOS 環境での同名テスト20回は成功したが、原因は未確定。置換中でもグラフの後処理が保留される場合に独立タスクを進める既存仕様と、テストの期待との関係を調査する。
 - #841 は公開 CI とレビューを確認し、`24e1a7940` で main に反映した。下流の #850 は squash マージ後の main へ独自差分を適用し直し、Durable のコードと文書が旧ヘッドと同一であることを確認した。新しいヘッドの公開 CI とレビューは確認待ち。
