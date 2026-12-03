@@ -912,12 +912,18 @@ fn coding_tool_calls_are_committed_and_reopened_through_rpc() {
 
 #[test]
 fn coding_tool_events_continue_after_context_overflow_compaction() {
+    for reused in [false, true] {
+        exercise_tool_events_across_compaction(reused);
+    }
+}
+
+fn exercise_tool_events_across_compaction(reused: bool) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let endpoint = format!("http://{}/v1/responses", listener.local_addr().unwrap());
     let provider = thread::spawn(move || {
         for step in 0..6 {
-            let deadline = Instant::now() + Duration::from_secs(60);
+            let deadline = Instant::now() + Duration::from_secs(25);
             let mut socket = loop {
                 match listener.accept() {
                     Ok((socket, _)) => break socket,
@@ -952,8 +958,15 @@ fn coding_tool_events_continue_after_context_overflow_compaction() {
             let (status, content_type, body) = if step == 2 {
                 ("400 Bad Request", "application/json", json!({"error":{"code":"context_length_exceeded","message":"context too long"}}).to_string())
             } else {
-                let events = if step == 1 || step == 4 {
-                    let call = json!({"type":"function_call", "call_id":"reused", "name":"read", "arguments":json!({"path":if step == 1 {"fixture.txt"} else {"missing.txt"}}).to_string()});
+                let events = if step == 4 || (reused && step == 0) || (!reused && step == 1) {
+                    let id = if reused {
+                        "reused"
+                    } else if step == 4 {
+                        "after"
+                    } else {
+                        "before"
+                    };
+                    let call = json!({"type":"function_call", "call_id":id, "name":"read", "arguments":json!({"path":if step == 4 {"missing.txt"} else {"fixture.txt"}}).to_string()});
                     vec![
                         json!({"type":"response.output_item.added","output_index":0,"item":call}),
                         json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":call["arguments"]}),
@@ -961,7 +974,7 @@ fn coding_tool_events_continue_after_context_overflow_compaction() {
                     ]
                 } else {
                     let answer = match step {
-                        0 => "first answer",
+                        0 | 1 => "first answer",
                         3 => "summary",
                         _ => "second answer",
                     };
@@ -1048,18 +1061,33 @@ fn coding_tool_events_continue_after_context_overflow_compaction() {
     drop(stdin);
     let status = child.wait().unwrap();
     reader.join().unwrap();
-    provider.join().unwrap();
-    assert!(status.success());
+    let provider_result = provider.join();
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        pipe.read_to_string(&mut stderr).unwrap();
+    }
+    assert!(
+        status.success() && provider_result.is_ok(),
+        "status: {status}, stderr: {stderr}, events: {events:#?}"
+    );
     let starts: Vec<_> = events
         .iter()
-        .filter(|event| event["type"] == "tool_execution_start" && event["toolCallId"] == "reused")
+        .filter(|event| event["type"] == "tool_execution_start")
         .collect();
     let ends: Vec<_> = events
         .iter()
-        .filter(|event| event["type"] == "tool_execution_end" && event["toolCallId"] == "reused")
+        .filter(|event| event["type"] == "tool_execution_end")
         .collect();
     assert_eq!(starts.len(), 2, "tool starts: {events:#?}");
     assert_eq!(ends.len(), 2, "tool ends: {events:#?}");
+    assert_eq!(
+        starts[0]["toolCallId"],
+        if reused { "reused" } else { "before" }
+    );
+    assert_eq!(
+        starts[1]["toolCallId"],
+        if reused { "reused" } else { "after" }
+    );
     assert_eq!(ends[0]["isError"], false);
     assert_eq!(ends[1]["isError"], true);
     assert_ne!(
