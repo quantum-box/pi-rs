@@ -362,6 +362,21 @@ fn viewport_action(keys: &Keys, key: KeyEvent, mode: Option<TuiMode>) -> Option<
         .flatten()
 }
 
+fn copy_selection_if_requested(
+    view: &mut View,
+    args: &Cli,
+    keys: &Keys,
+    key: KeyEvent,
+    copy: impl FnOnce(&mut View, &str),
+) -> bool {
+    if let Some(text) = view.keyboard_selection_text(args, keys, key) {
+        copy(view, &text);
+        true
+    } else {
+        false
+    }
+}
+
 fn prepare_view(args: &mut Cli) -> Result<View> {
     args.theme_paths = crate::resources::Resources::load(args)?.themes;
     Ok(View {
@@ -471,6 +486,12 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                         view.scrollbar_activity = Some(Instant::now());
                         continue;
                     }
+                    if copy_selection_if_requested(&mut view, &args, &keys, key, |view, text| {
+                        view.copy_selected_text(text)
+                    }) {
+                        continue;
+                    }
+                    view.mouse.clear();
                     let action = keys
                         .action(
                             key,
@@ -605,6 +626,49 @@ mod tests {
         view.regular.cursor_row = 0;
         finish_terminal(&mut view, Some(TuiMode::Regular)).unwrap();
         assert!(!view.regular.started);
+    }
+
+    #[test]
+    fn copy_shortcuts_keep_the_current_draft_and_images() {
+        let directory = tempfile::tempdir().unwrap();
+        let settings = directory.path().join("settings.json");
+        std::fs::write(&settings, r#"{"fullscreenCopyOnSelect":false}"#).unwrap();
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        args.tui_mode = Some(TuiMode::Fullscreen);
+        args.settings =
+            crate::config::Settings::load_from_paths(directory.path(), false, &settings).unwrap();
+        let keys = Keys::default();
+        let mut view = View::default();
+        view.editor.replace("draft".into());
+        view.draft_images.push(
+            serde_json::from_value(json!({
+                "type":"image", "mimeType":"image/png", "data":"aW1hZ2U="
+            }))
+            .unwrap(),
+        );
+        view.mouse.update(
+            &[Line::plain("selected text", crossterm::style::Color::Reset)],
+            0,
+            0..1,
+        );
+        view.mouse.press(0, 0, Instant::now());
+        assert!(view.mouse.release(7, 0));
+        for action in ["tui.input.copy", "app.message.copy"] {
+            let key = keys.first_binding(action).unwrap();
+            let mut copied = None;
+            assert!(copy_selection_if_requested(
+                &mut view,
+                &args,
+                &keys,
+                key,
+                |_, text| {
+                    copied = Some(text.to_owned());
+                }
+            ));
+            assert_eq!(copied.as_deref(), Some("selected"));
+            assert_eq!(view.editor.text, "draft");
+            assert_eq!(view.draft_images.len(), 1);
+        }
     }
 
     #[test]
