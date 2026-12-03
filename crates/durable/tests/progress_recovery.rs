@@ -381,6 +381,94 @@ async fn committed_view_frames_replay_each_commit_and_resume_after_reopen() {
 }
 
 #[tokio::test]
+async fn split_view_watches_deliver_updates_without_owning_initial_frames() {
+    use pi_rs_durable::runtime::ViewWatchEnd;
+    use std::{num::NonZeroUsize, time::Duration};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let model = Arc::new(PartialModel {
+        calls: AtomicUsize::new(0),
+        reached: Arc::new(tokio::sync::Notify::new()),
+    });
+    let mut h = Harness::open_paused(&path, opts(model.clone())).unwrap();
+    let id = h
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 100,
+        })
+        .unwrap();
+
+    assert!(
+        h.watch_view(
+            uuid::Uuid::new_v4(),
+            NonZeroUsize::MIN,
+            Duration::from_millis(1)
+        )
+        .is_err()
+    );
+    assert!(
+        h.watch_committed_view(uuid::Uuid::new_v4(), None, Duration::from_millis(1))
+            .is_err()
+    );
+
+    let (initial, mut live) = h
+        .watch_view(id, NonZeroUsize::MIN, Duration::from_millis(1))
+        .unwrap()
+        .into_parts();
+    assert!(initial.entries.is_empty());
+    drop(initial);
+    let (initial, mut committed) = h
+        .watch_committed_view(id, None, Duration::from_millis(1))
+        .unwrap()
+        .into_parts();
+    let initial_cursor = initial.cursor.clone();
+    drop(initial);
+
+    h.submit(id, None, "first".into()).unwrap();
+    let live_update = tokio::time::timeout(Duration::from_secs(2), live.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(live_update.state.submissions.len(), 1);
+    let frame = tokio::time::timeout(Duration::from_secs(2), committed.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(frame.value["submissions"].as_array().unwrap().len(), 1);
+    assert!(frame.cursor.position > initial_cursor.position);
+    assert_eq!(committed.cursor(), &frame.cursor);
+
+    live.close();
+    assert!(live.next().await.unwrap().is_none());
+    assert_eq!(live.end_reason(), Some(&ViewWatchEnd::Stopped));
+    let token = CancellationToken::new();
+    token.cancel();
+    assert!(committed.next_with_cancel(&token).await.unwrap().is_none());
+    assert_eq!(committed.end_reason(), Some(&ViewWatchEnd::Aborted));
+    let saved = committed.cursor().clone();
+    drop(committed);
+    drop(h);
+
+    let h = Harness::open_paused(&path, opts(model)).unwrap();
+    let (initial, mut resumed) = h
+        .watch_committed_view(id, Some(saved.clone()), Duration::from_millis(1))
+        .unwrap()
+        .into_parts();
+    assert_eq!(initial.cursor, saved);
+    drop(initial);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), resumed.next())
+            .await
+            .is_err()
+    );
+    assert_eq!(resumed.cursor(), &saved);
+}
+
+#[tokio::test]
 async fn committed_view_rejects_unproven_observer_records() {
     use pi_rs_durable::{observer::Observer, runtime::ViewWatchEnd};
     use std::time::Duration;
