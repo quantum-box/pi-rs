@@ -1,6 +1,7 @@
 //! Owned session API for embedding the agent in long-lived native applications.
 use crate::journal::CycledModelSelection;
 use crate::runtime::time as platform_time;
+use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -139,17 +140,63 @@ pub struct SdkCompactionResult {
 }
 
 tokio::task_local! {
-    static COMPACTION_EVENTS: broadcast::WeakSender<Arc<CompactionEvent>>;
+    static COMPACTION_EVENTS: RefCell<CompactionPublication>;
+}
+
+// One scope covers one SDK operation. Its drop also runs when the operation
+// is abandoned during a provider call, a retry wait, or an extension hook.
+struct CompactionPublication {
+    sender: broadcast::WeakSender<Arc<CompactionEvent>>,
+    active: Option<crate::CompactionTrigger>,
+    retrying: bool,
+}
+
+impl CompactionPublication {
+    fn publish(&mut self, event: impl FnOnce() -> CompactionEvent) {
+        let Some(sender) = self.sender.upgrade() else {
+            return;
+        };
+        if self.active.is_none() && sender.receiver_count() == 0 {
+            return;
+        }
+        let event = event();
+        match &event {
+            CompactionEvent::Started { reason } => self.active = Some(*reason),
+            CompactionEvent::RetryScheduled { reason, .. } => {
+                self.active.get_or_insert(*reason);
+                self.retrying = true;
+            }
+            CompactionEvent::RetryFinished { .. } => self.retrying = false,
+            CompactionEvent::Ended { .. } => {
+                self.active = None;
+                self.retrying = false;
+            }
+            CompactionEvent::RetryAttemptStarted { .. } => {}
+        }
+        let _ = sender.send(Arc::new(event));
+    }
+}
+
+impl Drop for CompactionPublication {
+    fn drop(&mut self) {
+        let Some(reason) = self.active else {
+            return;
+        };
+        if self.retrying {
+            self.publish(|| CompactionEvent::RetryFinished { reason });
+        }
+        self.publish(|| CompactionEvent::Ended {
+            reason,
+            result: None,
+            aborted: true,
+            will_retry: false,
+            error_message: None,
+        });
+    }
 }
 
 pub(crate) fn publish_compaction_event(event: impl FnOnce() -> CompactionEvent) {
-    let _ = COMPACTION_EVENTS.try_with(|events| {
-        if let Some(sender) = events.upgrade()
-            && sender.receiver_count() != 0
-        {
-            let _ = sender.send(Arc::new(event()));
-        }
-    });
+    let _ = COMPACTION_EVENTS.try_with(|state| state.borrow_mut().publish(event));
 }
 
 pub(crate) fn publish_compaction_update(
@@ -254,7 +301,14 @@ struct SessionEvents {
 impl SessionEvents {
     async fn with_compaction_events<T>(&self, future: impl Future<Output = T>) -> T {
         COMPACTION_EVENTS
-            .scope(self.compaction.clone(), future)
+            .scope(
+                RefCell::new(CompactionPublication {
+                    sender: self.compaction.clone(),
+                    active: None,
+                    retrying: false,
+                }),
+                future,
+            )
             .await
     }
 
@@ -5572,7 +5626,7 @@ impl AgentSession {
             self.closed = true;
             drop(self.tool_progress.take());
             drop(self.assistant_content.take());
-            drop(self.compaction_events.take());
+            let compaction_events = self.compaction_events.take();
             self.control.owner.closed.cancel();
             self.control.request_shutdown();
 
@@ -5595,6 +5649,9 @@ impl AgentSession {
                     input.close();
                     while input.try_recv().is_ok() {}
                 }
+                // Active cloned controls hold the input receiver until their
+                // compaction scope has delivered its terminal events.
+                drop(compaction_events);
                 let notification_result = {
                     // A rename can outlive its journal acknowledgement. Drain
                     // that callback lane before Quit or connection shutdown.

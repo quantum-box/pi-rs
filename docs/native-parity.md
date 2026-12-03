@@ -1013,8 +1013,10 @@ end without starting another compaction. These events follow
 [Pi's public session events](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/coding-agent/src/core/agent-session.ts#L210-L251).
 
 Summary retries use the session retry settings and host request and output
-budgets. Scheduled, attempt start, and finished notifications are part of the
-compaction stream. The Rust result carries the native journal entry and its
+budgets. Context overflow stays on the compaction recovery path. Scheduled,
+attempt start, and finished notifications are part of the compaction stream.
+Cancelling or dropping a running compaction future completes the retry and
+compaction notifications. The Rust result carries the native journal entry and its
 retention boundary. Native recovered summaries are observable when they are
 committed after resume. The regular session stream continues to publish its
 existing journal records and run events.

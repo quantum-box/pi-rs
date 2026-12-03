@@ -1,6 +1,6 @@
 use std::sync::{
     Arc,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use pi_rs_core::{
@@ -12,11 +12,20 @@ use tokio::sync::broadcast::{self, error::TryRecvError};
 #[derive(Default)]
 struct Fixture {
     summary_failure: Option<&'static str>,
-    overflow_from: Option<usize>,
+    retryable_overflow: Option<std::ops::Range<usize>>,
+    summary_settlement: Option<Arc<SummarySettlement>>,
+    wait_for_summary: Option<Arc<tokio::sync::Notify>>,
     high_usage_from: Option<usize>,
     wait_for_turn: Option<(usize, Arc<tokio::sync::Notify>)>,
     turn_attempts: AtomicUsize,
     summary_attempts: AtomicUsize,
+}
+
+#[derive(Default)]
+struct SummarySettlement {
+    seen: AtomicBool,
+    saved: tokio::sync::Notify,
+    release: tokio::sync::Notify,
 }
 
 #[async_trait::async_trait]
@@ -29,6 +38,10 @@ impl Model for Fixture {
         let mut input_tokens = 10;
         if summary {
             let attempt = self.summary_attempts.fetch_add(1, Ordering::SeqCst);
+            if let Some(gate) = &self.wait_for_summary {
+                gate.notified().await;
+            }
+            input_tokens = 11;
             if attempt == 0
                 && let Some(message) = self.summary_failure
             {
@@ -44,8 +57,14 @@ impl Model for Fixture {
             if self.high_usage_from.is_some_and(|first| attempt >= first) {
                 input_tokens = 16_385;
             }
-            if self.overflow_from.is_some_and(|first| attempt >= first) {
-                return Err(Error::Model("maximum context length exceeded".into()));
+            if self
+                .retryable_overflow
+                .as_ref()
+                .is_some_and(|range| range.contains(&attempt))
+            {
+                return Err(Error::RetryableModel(
+                    "maximum context length exceeded".into(),
+                ));
             }
         }
         let response = if summary { "summary" } else { "response" };
@@ -59,6 +78,21 @@ impl Model for Fixture {
                 }),
             }),
         ])))
+    }
+    async fn record_usage_with_metadata(
+        &self,
+        _: uuid::Uuid,
+        usage: &pi_rs_core::UsageReport,
+        _: &pi_rs_core::ModelMetadata,
+    ) -> pi_rs_core::Result<()> {
+        if let Some(settlement) = &self.summary_settlement
+            && matches!(usage, pi_rs_core::UsageReport::Measured { usage } if usage.input_tokens == 11)
+            && !settlement.seen.swap(true, Ordering::SeqCst)
+        {
+            settlement.saved.notify_one();
+            settlement.release.notified().await;
+        }
+        Ok(())
     }
 }
 
@@ -289,11 +323,13 @@ async fn cancelling_retry_backoff_ends_compaction_without_retrying() {
 #[tokio::test]
 async fn automatic_overflow_recovery_announces_turn_retry_and_exhaustion() {
     let model = Arc::new(Fixture {
-        overflow_from: Some(2),
+        retryable_overflow: Some(2..4),
         summary_failure: Some("temporary outage"),
         ..Fixture::default()
     });
-    let mut session = SessionBuilder::new(model, "fixture").in_memory().unwrap();
+    let mut session = SessionBuilder::new(model.clone(), "fixture")
+        .in_memory()
+        .unwrap();
     session
         .controls()
         .set_auto_compaction_enabled(true)
@@ -317,7 +353,16 @@ async fn automatic_overflow_recovery_announces_turn_retry_and_exhaustion() {
     session.prompt("old first").await.unwrap();
     session.prompt("old second").await.unwrap();
     let mut events = session.subscribe_compaction();
-    assert!(session.prompt("overflow").await.is_err());
+    let mut regular = session.subscribe();
+    assert!(matches!(
+        session.prompt("overflow").await,
+        Err(Error::RetryableModel(message)) if message.contains("maximum context length")
+    ));
+    assert_eq!(model.turn_attempts.load(Ordering::SeqCst), 4);
+    assert!(
+        std::iter::from_fn(|| regular.try_recv().ok())
+            .all(|event| !matches!(event, SessionEvent::Retry(_)))
+    );
     assert!(matches!(
         &*next(&mut events),
         CompactionEvent::Started {
@@ -461,4 +506,291 @@ async fn successful_overflow_compaction_does_not_retry_the_turn() {
     assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
     assert_eq!(model.turn_attempts.load(Ordering::SeqCst), 3);
     assert_eq!(model.summary_attempts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn saved_retried_overflow_summary_recovers_with_follow_up_queued_during_backoff() {
+    for queue_follow_up in [false, true] {
+        let settlement = Arc::new(SummarySettlement::default());
+        let model = Arc::new(Fixture {
+            retryable_overflow: Some(2..3),
+            summary_failure: Some("temporary outage"),
+            summary_settlement: Some(settlement.clone()),
+            ..Default::default()
+        });
+        let mut session = SessionBuilder::new(model.clone(), "fixture")
+            .in_memory()
+            .unwrap();
+        let control = session.controls();
+        control.set_auto_compaction_enabled(true).unwrap();
+        control
+            .set_compaction_tokens(CompactionTokens {
+                reserve_tokens: None,
+                keep_recent_tokens: Some(0),
+            })
+            .unwrap();
+        control
+            .set_retry_settings(RetrySettings {
+                enabled: true,
+                max_retries: 1,
+                base_delay_ms: 30,
+                max_agent_delay_ms: 30,
+            })
+            .unwrap();
+        session.prompt("first history").await.unwrap();
+        session.prompt("second history").await.unwrap();
+        let mut events = session.subscribe_compaction();
+
+        let (result, queued) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(session.prompt("overflow"), async {
+                assert!(matches!(
+                    &*events.recv().await.unwrap(),
+                    CompactionEvent::Started { .. }
+                ));
+                assert!(matches!(
+                    &*events.recv().await.unwrap(),
+                    CompactionEvent::RetryScheduled { .. }
+                ));
+                let queued = if queue_follow_up {
+                    Some(control.follow_up("after recovery").await.unwrap())
+                } else {
+                    None
+                };
+                settlement.saved.notified().await;
+                control.abort();
+                settlement.release.notify_one();
+                queued
+            })
+        })
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(Error::Cancelled)));
+        {
+            let journal = session.journal().unwrap();
+            let attempts: Vec<_> = journal
+                .records()
+                .iter()
+                .filter(|record| matches!(&record.event, Event::ModelFinished { reply: None, .. }))
+                .collect();
+            assert_eq!(attempts.len(), 3); // overflow and two summary attempts
+            let Event::ModelFinished {
+                request_id,
+                failure: None,
+                partial,
+                ..
+            } = &attempts[2].event
+            else {
+                panic!("the retried summary was not completed");
+            };
+            assert_eq!(partial, "summary");
+            if let Some(id) = queued {
+                let retried_request = journal.records().iter().find(|record|
+                    matches!(&record.event, Event::ModelRequested { request_id: Some(other), .. }
+                        if other == request_id)
+                ).unwrap();
+                assert!(journal.records().iter().any(|record| {
+                    record.id > attempts[1].id
+                        && record.id < retried_request.id
+                        && matches!(&record.event, Event::InputQueued { input } if input.id == id)
+                }));
+            }
+            assert!(
+                !journal
+                    .records()
+                    .iter()
+                    .any(|record| matches!(record.event, Event::Compacted { .. }))
+            );
+        }
+
+        assert_eq!(session.resume().await.unwrap(), "response");
+        assert_eq!(model.summary_attempts.load(Ordering::SeqCst), 2);
+        let journal = session.journal().unwrap();
+        let compacted = journal.records().iter().find(|record|
+            matches!(&record.event, Event::Compacted { summary, .. } if summary == "summary")
+        ).unwrap();
+        if let Some(id) = queued {
+            let mut delivered = journal.records().iter().filter(|record|
+                matches!(record.event, Event::User { input_id: Some(input_id), .. } if input_id == id));
+            assert!(delivered.next().unwrap().id > compacted.id);
+            assert!(delivered.next().is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn dropping_manual_summary_during_backoff_finishes_retry_then_compaction() {
+    let mut session = retry_fixture(60_000).await;
+    let mut events = session.subscribe_compaction();
+    {
+        let summary = session.summarize(0);
+        tokio::pin!(summary);
+        tokio::select! {
+            result = &mut summary => panic!("summary finished early: {result:?}"),
+            () = async {
+                assert!(matches!(&*events.recv().await.unwrap(), CompactionEvent::Started { .. }));
+                assert!(matches!(&*events.recv().await.unwrap(), CompactionEvent::RetryScheduled { .. }));
+            } => {}
+        }
+    }
+    assert!(matches!(
+        &*next(&mut events),
+        CompactionEvent::RetryFinished {
+            reason: CompactionTrigger::Manual,
+        }
+    ));
+    assert!(matches!(
+        &*next(&mut events),
+        CompactionEvent::Ended {
+            reason: CompactionTrigger::Manual,
+            result: None,
+            aborted: true,
+            will_retry: false,
+            error_message: None,
+        }
+    ));
+    assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
+    session.close().await.unwrap();
+    assert!(matches!(events.try_recv(), Err(TryRecvError::Closed)));
+}
+
+#[tokio::test]
+async fn timeout_during_manual_summary_ends_compaction_without_retry_events() {
+    let model = Arc::new(Fixture {
+        wait_for_summary: Some(Arc::new(tokio::sync::Notify::new())),
+        ..Default::default()
+    });
+    let mut session = SessionBuilder::new(model, "fixture").in_memory().unwrap();
+    session.prompt("older").await.unwrap();
+    let mut events = session.subscribe_compaction();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), session.summarize(0))
+            .await
+            .is_err()
+    );
+    assert!(matches!(
+        &*next(&mut events),
+        CompactionEvent::Started {
+            reason: CompactionTrigger::Manual
+        }
+    ));
+    assert!(matches!(
+        &*next(&mut events),
+        CompactionEvent::Ended {
+            reason: CompactionTrigger::Manual,
+            result: None,
+            aborted: true,
+            will_retry: false,
+            error_message: None,
+        }
+    ));
+    assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
+}
+
+struct CloseTrigger;
+
+#[async_trait::async_trait]
+impl pi_rs_core::Extension for CloseTrigger {
+    fn id(&self) -> &str {
+        "compaction-close-trigger"
+    }
+
+    fn handles_input(&self) -> bool {
+        true
+    }
+
+    async fn input_with_host(
+        &self,
+        event: &pi_rs_core::InputEvent,
+        _: Option<&pi_rs_core::ExtensionState>,
+        host: Arc<dyn pi_rs_core::ToolHost>,
+    ) -> pi_rs_core::ExtensionResult<pi_rs_core::InputAction> {
+        if event.text != "trigger compaction" {
+            return Ok(pi_rs_core::InputAction::Continue);
+        }
+        host.send_message(
+            pi_rs_core::CustomMessage {
+                custom_type: self.id().into(),
+                content: pi_rs_core::ContextContent::Text(event.text.clone()),
+                display: false,
+                details: None,
+            },
+            pi_rs_core::CustomMessageDelivery::TriggerTurn,
+        )
+        .await?;
+        Ok(pi_rs_core::InputAction::Handled)
+    }
+}
+
+#[tokio::test]
+async fn close_drains_compaction_terminal_events_from_a_cloned_control() {
+    let model = Arc::new(Fixture {
+        summary_failure: Some("temporary outage"),
+        ..Default::default()
+    });
+    let mut session = SessionBuilder::new(model, "fixture")
+        .extension(Arc::new(CloseTrigger))
+        .unwrap()
+        .limits(pi_rs_core::Limits {
+            context_window: Some(16_384),
+            ..Default::default()
+        })
+        .in_memory()
+        .unwrap();
+    session.prompt("first history").await.unwrap();
+    session.prompt("second history").await.unwrap();
+    let control = session.controls();
+    control
+        .set_retry_settings(RetrySettings {
+            enabled: true,
+            max_retries: 1,
+            base_delay_ms: 60_000,
+            max_agent_delay_ms: 60_000,
+        })
+        .unwrap();
+    control.set_auto_compaction_enabled(true).unwrap();
+    control
+        .set_compaction_tokens(CompactionTokens {
+            reserve_tokens: Some(16_384),
+            keep_recent_tokens: Some(0),
+        })
+        .unwrap();
+    let mut events = session.subscribe_compaction();
+    let running = tokio::spawn(async move { control.follow_up("trigger compaction").await });
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        assert!(matches!(
+            &*events.recv().await.unwrap(),
+            CompactionEvent::Started {
+                reason: CompactionTrigger::Threshold,
+            }
+        ));
+        assert!(matches!(
+            &*events.recv().await.unwrap(),
+            CompactionEvent::RetryScheduled {
+                reason: CompactionTrigger::Threshold,
+                ..
+            }
+        ));
+        session.close().await.unwrap();
+        assert!(matches!(
+            &*next(&mut events),
+            CompactionEvent::RetryFinished {
+                reason: CompactionTrigger::Threshold,
+            }
+        ));
+        assert!(matches!(
+            &*next(&mut events),
+            CompactionEvent::Ended {
+                reason: CompactionTrigger::Threshold,
+                result: None,
+                aborted: true,
+                will_retry: false,
+                error_message: None,
+            }
+        ));
+        assert!(matches!(events.try_recv(), Err(TryRecvError::Closed)));
+        assert!(matches!(running.await.unwrap(), Err(Error::Cancelled)));
+    })
+    .await
+    .unwrap();
 }

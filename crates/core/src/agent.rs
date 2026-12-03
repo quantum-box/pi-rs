@@ -2739,6 +2739,7 @@ impl Agent<'_> {
                 let control = session.retry_control();
                 let settings = control.settings();
                 if let Err(Error::RetryableModel(message)) = &result
+                    && !crate::retry::context_overflow_error(message)
                     && settings.enabled
                     && retry_attempt < settings.max_retries
                     && request_index + 1 < active.limits.model_requests
@@ -6436,6 +6437,7 @@ impl Agent<'_> {
                 };
                 remaining = remaining.saturating_sub(allowance);
                 if !settings.enabled
+                    || crate::retry::context_overflow_error(message)
                     || progress.retries >= settings.max_retries as usize
                     || progress.retries >= retry_budget.0
                     || remaining < minimum_output_tokens
@@ -6990,8 +6992,9 @@ fn completed_overflow_summary(
         else {
             return None;
         };
-        // Only a durably failed summary immediately followed by another
-        // summary of the same overflow can precede the selected attempt.
+        // Pending input can be journaled during backoff without changing the
+        // summary prefix. Require the same retention plan and reject any
+        // intervening records that could change the projected context.
         let previous_plan = branch[request_index - 1];
         let next_plan = branch[index - 1];
         if request.run_id != Some(run_id)
@@ -7006,9 +7009,18 @@ fn completed_overflow_summary(
                     request_id, failure: Some(ModelFailure::Retryable), reply: None, ..
                 } if request_id == id)
             })
-            || branch[request_index + 1..index - 1]
-                .iter()
-                .any(|record| !matches!(record.event, Event::ModelFinished { .. }))
+            || branch[request_index + 1..index - 1].iter().any(|record| {
+                !matches!(record.event,
+                    Event::ModelFinished { request_id, .. } if request_id == id
+                ) && !matches!(
+                    record.event,
+                    Event::InputQueued { .. }
+                        | Event::InputQueuedWithImages { .. }
+                        | Event::InputQueueCleared { .. }
+                        | Event::QueueModeSelected { .. }
+                        | Event::CustomMessageQueued { .. }
+                )
+            })
         {
             return None;
         }
