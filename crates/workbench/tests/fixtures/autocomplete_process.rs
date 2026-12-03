@@ -53,7 +53,7 @@ fn main() {
                 let keys: &[_] = match scenario {
                     "joint" => &["joint"],
                     "range" => &["alias"],
-                    "rewrite" => &["lower", "alias"],
+                    "rewrite" => &["alias"],
                     "gated" if !std::path::Path::new("gate-suggestions").exists() => &["inner"],
                     _ => &["inner", "outer"],
                 };
@@ -300,25 +300,7 @@ fn rewrite_autocomplete_fixture_reply(request: &serde_json::Value) -> serde_json
     use serde_json::{Value, json};
     let call = &request["call"];
     let method = call["method"].as_str().unwrap();
-    if request["key"] == "lower" {
-        let draft = &call["draft"];
-        if let Some(text) = draft["text"]
-            .as_str()
-            .filter(|text| text.starts_with("context"))
-        {
-            let cursor = draft["cursor"].as_u64().unwrap() as usize;
-            assert!(matches!(
-                &text[..cursor],
-                "context\nno-match" | "context\n/hotk" | "context\n#replace"
-            ));
-            assert_eq!(&text[cursor..], " RIGHT");
-            if method == "applyCompletion" {
-                assert_eq!(call["item"]["value"], "[done]");
-                assert_eq!(call["prefix"], "#replace");
-            }
-        }
-        return Value::Null;
-    }
+    assert_eq!(request["key"], "alias");
     let forward = |left: &str, method: &str, state: Value, fields: Value| {
         let mut delegated =
             json!({"method":method,"draft":{"text":format!("{left} RIGHT"),"cursor":left.len()}});
@@ -347,6 +329,10 @@ fn rewrite_autocomplete_fixture_reply(request: &serde_json::Value) -> serde_json
     if method == "afterDelegate" {
         assert_eq!(call["call"]["draft"]["text"], "#m");
         if call["state"] == json!(["get", 1]) {
+            assert_eq!(
+                call["delegatedCall"]["draft"],
+                json!({"text":"context\nno-match RIGHT","cursor":16})
+            );
             assert!(call["result"].is_null());
             return forward(
                 "context\n/hotk",
@@ -368,6 +354,13 @@ fn rewrite_autocomplete_fixture_reply(request: &serde_json::Value) -> serde_json
             return result;
         }
         if call["state"] == json!(["apply"]) {
+            let forwarded = &call["delegatedCall"];
+            assert_eq!(
+                forwarded["draft"],
+                json!({"text":"context\n#replace RIGHT","cursor":16})
+            );
+            assert_eq!(forwarded["item"]["value"], "[done]");
+            assert_eq!(forwarded["prefix"], "#replace");
             assert_eq!(call["result"]["text"], "[done]");
             assert_eq!(call["result"]["start"], 8);
             assert_eq!(call["result"]["cursor"], 14);

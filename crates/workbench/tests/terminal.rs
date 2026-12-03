@@ -4143,7 +4143,8 @@ fn native_autocomplete_rewrites_repeated_delegation_through_the_builtin_in_both_
         let root = tempfile::tempdir().unwrap();
         let (mut master, _process) = start_autocomplete_fixture(root.path(), mode, "rewrite");
         wait_for_fixture_frame(&mut master, root.path(), mode, "Rewrite fixture ready");
-        master.write_all(b"#m").unwrap();
+        // Seed the trigger with paste, then start one natural completion with m.
+        master.write_all(b"\x1b[200~#\x1b[201~m").unwrap();
         wait_for_fixture_frame(&mut master, root.path(), mode, "Rewritten built-in choice");
         master.write_all(b"\tX").unwrap();
         wait_for_fixture_frame(&mut master, root.path(), mode, "[done]X RIGHT");
