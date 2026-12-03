@@ -143,6 +143,10 @@ fn utf16_byte_offset(line: &str, mut units: usize) -> Option<usize> {
     (units == 0).then_some(line.len())
 }
 
+fn pi_whitespace(ch: char) -> bool {
+    ch == '\u{feff}' || (ch != '\u{0085}' && ch.is_whitespace())
+}
+
 /// Pi's CombinedAutocompleteProvider applies a prefix in UTF-16 coordinates.
 fn combined_edit(
     draft: &AutocompleteDraft,
@@ -169,12 +173,9 @@ fn combined_edit(
     let quoted = prefix.starts_with('"') || prefix.starts_with("@\"");
     let item_closes_quote = item.value.ends_with('"');
     let end = draft.cursor + usize::from(quoted && item_closes_quote && after.starts_with('"'));
-    let slash = prefix.strip_prefix('/').is_some_and(|name| {
-        before_prefix
-            .chars()
-            .all(|ch| ch == '\u{feff}' || (ch != '\u{0085}' && ch.is_whitespace()))
-            && !name.contains('/')
-    });
+    let slash = prefix
+        .strip_prefix('/')
+        .is_some_and(|name| before_prefix.chars().all(pi_whitespace) && !name.contains('/'));
     let directory = item.label.as_deref().unwrap_or(&item.value).ends_with('/');
     let attachment_space = prefix.starts_with('@') && !directory;
     let suffix = if slash || attachment_space { " " } else { "" };
@@ -206,15 +207,19 @@ pub(super) struct DynamicAutocomplete {
 struct Menu {
     draft: AutocompleteDraft,
     prefix: String,
-    replacement: Option<Range<usize>>,
+    application: DefaultApplication,
     command: bool,
+}
+
+enum DefaultApplication {
+    Native(Option<Range<usize>>),
+    Combined,
 }
 
 struct Pending {
     id: Uuid,
     call: AutocompleteCall,
     fallback: Option<AutocompleteReply>,
-    original_token: Option<Range<usize>>,
     command: bool,
     submit: Option<KeyEvent>,
 }
@@ -300,7 +305,6 @@ impl DynamicAutocomplete {
         worker: &mut Worker,
         call: AutocompleteCall,
         fallback: Option<AutocompleteReply>,
-        original_token: Option<Range<usize>>,
         command: bool,
     ) -> bool {
         self.invalidate();
@@ -318,7 +322,6 @@ impl DynamicAutocomplete {
             id,
             call,
             fallback,
-            original_token,
             command,
             submit: None,
         });
@@ -366,29 +369,27 @@ impl View {
         }
     }
 
-    fn original_completion_token(&self) -> Option<Range<usize>> {
-        let (boundary, prefix) = self.editor.completion_prefix()?;
-        let line = prefix.rsplit('\n').next()?;
-        let offset = if boundary == 0 && slash_name(prefix) {
-            line.len() - line.trim_start().len()
-        } else {
-            let start = symbol_token_start(line);
-            let trigger = line[start..].chars().next()?;
-            let registered = self
+    fn has_autocomplete_trigger(&self) -> bool {
+        let Some((boundary, prefix)) = self.editor.completion_prefix() else {
+            return false;
+        };
+        if boundary == 0 && slash_name(prefix) {
+            return true;
+        }
+        let line = prefix.rsplit('\n').next().unwrap_or_default();
+        let Some(trigger) = line[symbol_token_start(line)..].chars().next() else {
+            return false;
+        };
+        matches!(trigger, '#' | '@')
+            || self
                 .dynamic_autocomplete
                 .providers
                 .iter()
                 .any(|provider| provider.triggers.contains(&trigger))
-                || self
-                    .autocomplete_providers
-                    .iter()
-                    .any(|(_, provider)| provider.trigger == trigger);
-            if !matches!(trigger, '#' | '@') && !registered {
-                return None;
-            }
-            start
-        };
-        Some(self.editor.cursor - line.len() + offset..self.editor.cursor)
+            || self
+                .autocomplete_providers
+                .iter()
+                .any(|(_, provider)| provider.trigger == trigger)
     }
 
     pub(super) fn request_dynamic_suggestions(
@@ -406,8 +407,7 @@ impl View {
             .editor
             .completion_prefix()
             .is_some_and(|(boundary, prefix)| boundary == 0 && slash_name(prefix));
-        let original_token = self.original_completion_token();
-        if !explicit && !refresh && original_token.is_none() {
+        if !explicit && !refresh && !self.has_autocomplete_trigger() {
             return false;
         }
         let force = explicit && !slash;
@@ -434,7 +434,6 @@ impl View {
             worker,
             AutocompleteCall::GetSuggestions { draft, force },
             fallback,
-            original_token,
             command,
         )
     }
@@ -447,7 +446,7 @@ impl View {
         let Some(Menu {
             draft,
             prefix,
-            replacement,
+            application,
             ..
         }) = self.dynamic_autocomplete.menu.take()
         else {
@@ -456,17 +455,11 @@ impl View {
         if !self.autocomplete_current(&draft) {
             return true;
         }
-        let fallback = if let Some(range) = replacement {
-            Some(native_edit(&draft, range, &item.value))
-        } else {
-            let visible = self
-                .editor
-                .completion_prefix()
-                .map(|(boundary, _)| boundary);
-            combined_edit(&draft, &prefix, item).filter(|reply| {
-                matches!(reply, AutocompleteReply::Edit { start, .. }
-                    if visible.is_some_and(|boundary| *start >= boundary))
-            })
+        let fallback = match application {
+            DefaultApplication::Native(range) => {
+                range.map(|range| native_edit(&draft, range, &item.value))
+            }
+            DefaultApplication::Combined => combined_edit(&draft, &prefix, item),
         };
         if let Some(worker) = worker
             && self.dynamic_autocomplete.send(
@@ -477,7 +470,6 @@ impl View {
                     item: item.clone(),
                 },
                 fallback.clone(),
-                None,
                 false,
             )
         {
@@ -548,9 +540,7 @@ impl View {
                 draft,
                 prefix,
                 item,
-            } => literal_prefix_range(draft, prefix)
-                .map(|range| native_edit(draft, range, &item.value))
-                .or_else(|| combined_edit(draft, prefix, item)),
+            } => combined_edit(draft, prefix, item),
             _ => None,
         }
     }
@@ -582,37 +572,41 @@ impl View {
         let override_reply = serde_json::from_value::<AutocompleteReply>(event["reply"].clone())
             .ok()
             .filter(|reply| reply.valid_for(&pending.call));
-        let overridden = override_reply.is_some();
+        let native = override_reply.is_none() || event["native_fallback"] == true;
         let reply = override_reply.or(pending.fallback);
         match (pending.call, reply) {
             (
                 AutocompleteCall::GetSuggestions { force, .. },
                 Some(AutocompleteReply::Suggestions { prefix, items }),
             ) => {
-                // The wrapper's prefix belongs to its supplied snapshot. Keep it for
-                // ApplyCompletion. Prefer a literal or captured native range before
-                // falling back to Pi's default application on the original draft.
-                let replacement = literal_prefix_range(&draft, &prefix)
-                    .filter(|range| {
+                let native_range = if native {
+                    literal_prefix_range(&draft, &prefix).filter(|range| {
                         self.editor
                             .completion_prefix()
                             .is_some_and(|(boundary, _)| range.start >= boundary)
                     })
-                    .or(pending.original_token);
-                let command = if overridden {
-                    prefix.starts_with('/')
-                        && replacement.as_ref().is_some_and(|range| {
-                            draft.text[..range.start].trim().is_empty()
-                                && draft.text[range.clone()].starts_with('/')
-                        })
                 } else {
-                    pending.command
+                    None
                 };
-                let range = replacement.clone().unwrap_or(draft.cursor..draft.cursor);
+                let command = if native {
+                    pending.command
+                } else {
+                    let before = &draft.text[..draft.cursor];
+                    let command = before.trim_start_matches(pi_whitespace);
+                    prefix.starts_with('/')
+                        && !before.contains('\n')
+                        && command.starts_with('/')
+                        && !command.contains(' ')
+                };
+                let range = native_range.clone().unwrap_or(draft.cursor..draft.cursor);
                 self.dynamic_autocomplete.menu = Some(Menu {
                     draft,
                     prefix: prefix.clone(),
-                    replacement,
+                    application: if native {
+                        DefaultApplication::Native(native_range)
+                    } else {
+                        DefaultApplication::Combined
+                    },
                     command,
                 });
                 if force && items.len() == 1 {
@@ -655,6 +649,26 @@ mod tests {
         // These results came from CombinedAutocompleteProvider.applyCompletion
         // at upstream Pi 4fcd17e92, with the same lines, cursor, item, and prefix.
         let samples = [
+            (
+                "say #m",
+                " RIGHT",
+                "/hotk",
+                "/hotkeys",
+                "/hotkeys",
+                "s/hotkeys",
+                " RIGHT",
+            ),
+            (
+                "猫 café #m",
+                " RIGHT",
+                "/hotk",
+                "/hotkeys",
+                "/hotkeys",
+                "猫 ca/hotkeys",
+                " RIGHT",
+            ),
+            ("/hotk", "", "#alias", "/quit", "/quit", "/hot/quit", ""),
+            ("@le", "", "@le", "@legacy", "@legacy", "@legacy ", ""),
             (
                 "say plain",
                 " RIGHT",

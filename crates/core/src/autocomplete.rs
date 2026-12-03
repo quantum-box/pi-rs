@@ -255,6 +255,12 @@ fn project_reply(
     }
 }
 
+/// A resolved callback response and whether it is the frontend's unmodified fallback.
+pub struct AutocompleteResolution {
+    pub reply: AutocompleteReply,
+    pub used_original_fallback: bool,
+}
+
 struct Chain<'a, F> {
     registry: &'a Registry,
     fallback: F,
@@ -288,7 +294,7 @@ where
         mut providers: &'a [AutocompleteCallback],
         call: &'a AutocompleteCall,
         use_fallback: bool,
-    ) -> futures_util::future::BoxFuture<'a, Option<AutocompleteReply>> {
+    ) -> futures_util::future::BoxFuture<'a, Option<AutocompleteResolution>> {
         Box::pin(async move {
             while let Some((provider, lower)) = providers.split_last() {
                 let Some(mut reply) = self.invoke(provider, call).await else {
@@ -299,11 +305,17 @@ where
                     let (forwarded, state) = match reply {
                         AutocompleteReply::Next => (call.clone(), None),
                         AutocompleteReply::Delegate { call, state } => (*call, Some(state)),
-                        result => return Some(result),
+                        reply => {
+                            return Some(AutocompleteResolution {
+                                reply,
+                                used_original_fallback: false,
+                            });
+                        }
                     };
                     let downstream = self.run(lower, &forwarded, true).await;
                     let forwarded_result = downstream
                         .as_ref()
+                        .map(|resolution| &resolution.reply)
                         .filter(|result| !matches!(result, AutocompleteReply::Empty))
                         .cloned()
                         .map(Box::new);
@@ -325,8 +337,22 @@ where
                         None => {
                             return if matches!(continuation, AutocompleteCall::AfterDelegate { .. })
                             {
-                                project_reply(downstream, &forwarded, call)
-                                    .filter(|reply| final_reply(reply, call))
+                                let used_original_fallback = forwarded == *call
+                                    && downstream
+                                        .as_ref()
+                                        .is_some_and(|result| result.used_original_fallback);
+                                project_reply(
+                                    downstream.map(|resolution| resolution.reply),
+                                    &forwarded,
+                                    call,
+                                )
+                                .filter(|reply| final_reply(reply, call))
+                                .map(|reply| {
+                                    AutocompleteResolution {
+                                        reply,
+                                        used_original_fallback,
+                                    }
+                                })
                             } else {
                                 downstream
                             };
@@ -338,6 +364,10 @@ where
                 (self.fallback)(call.clone())
                     .await
                     .filter(|reply| final_reply(reply, call))
+                    .map(|reply| AutocompleteResolution {
+                        reply,
+                        used_original_fallback: true,
+                    })
             } else {
                 None
             }
@@ -396,6 +426,22 @@ impl Registry {
         call: &AutocompleteCall,
         fallback: F,
     ) -> Option<AutocompleteReply>
+    where
+        F: Fn(AutocompleteCall) -> Fut + Send + Sync,
+        Fut: std::future::Future<Output = Option<AutocompleteReply>> + Send,
+    {
+        self.autocomplete_resolution_with(providers, call, fallback)
+            .await
+            .map(|resolution| resolution.reply)
+    }
+
+    /// Like `autocomplete_chain_with`, with provenance for legacy presentation behavior.
+    pub async fn autocomplete_resolution_with<F, Fut>(
+        &self,
+        providers: &[AutocompleteCallback],
+        call: &AutocompleteCall,
+        fallback: F,
+    ) -> Option<AutocompleteResolution>
     where
         F: Fn(AutocompleteCall) -> Fut + Send + Sync,
         Fut: std::future::Future<Output = Option<AutocompleteReply>> + Send,
@@ -523,5 +569,74 @@ mod tests {
             )
             .await;
         assert_eq!(reply, Some(AutocompleteReply::Empty));
+    }
+
+    #[tokio::test]
+    async fn native_autocomplete_distinguishes_a_provider_reply_from_legacy_fallback() {
+        struct Wrapper;
+
+        #[async_trait::async_trait]
+        impl crate::Extension for Wrapper {
+            fn id(&self) -> &str {
+                "wrapper"
+            }
+            fn handles_autocomplete(&self) -> bool {
+                true
+            }
+
+            async fn autocomplete(
+                &self,
+                key: &str,
+                call: &AutocompleteCall,
+            ) -> ExtensionResult<Option<AutocompleteReply>> {
+                match call {
+                    AutocompleteCall::GetSuggestions { .. } if key == "delegate" => {
+                        Ok(Some(AutocompleteReply::Delegate {
+                            call: Box::new(call.clone()),
+                            state: Value::Null,
+                        }))
+                    }
+                    AutocompleteCall::GetSuggestions { .. } => Ok(Some(AutocompleteReply::Next)),
+                    AutocompleteCall::AfterNext { result, .. } if key == "return" => {
+                        Ok(result.clone().map(|reply| *reply))
+                    }
+                    _ => Ok(None),
+                }
+            }
+        }
+
+        let mut registry = Registry::default();
+        registry.register(std::sync::Arc::new(Wrapper)).unwrap();
+        let call = AutocompleteCall::GetSuggestions {
+            draft: AutocompleteDraft {
+                text: "@le".into(),
+                cursor: 3,
+            },
+            force: false,
+        };
+        let fallback = AutocompleteReply::Suggestions {
+            prefix: "@le".into(),
+            items: vec![UiAutocompleteItem {
+                value: "@legacy".into(),
+                label: None,
+                description: None,
+            }],
+        };
+        for (key, legacy) in [("pass", true), ("delegate", true), ("return", false)] {
+            let result = registry
+                .autocomplete_resolution_with(
+                    &[AutocompleteCallback {
+                        key: key.into(),
+                        extension: "wrapper".into(),
+                        triggers: vec![],
+                    }],
+                    &call,
+                    |_| std::future::ready(Some(fallback.clone())),
+                )
+                .await
+                .unwrap();
+            assert_eq!(result.reply, fallback);
+            assert_eq!(result.used_original_fallback, legacy);
+        }
     }
 }

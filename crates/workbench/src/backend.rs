@@ -2613,9 +2613,13 @@ fn read_requests(
                         };
                         let reply = tokio::time::timeout(
                             std::time::Duration::from_secs(1),
-                            processor.registry.autocomplete_chain_with(&providers, &call, fallback_for),
+                            processor.registry.autocomplete_resolution_with(&providers, &call, fallback_for),
                         ).await.ok().flatten();
-                        output(json!({"type":"autocomplete_result","id":id,"reply":reply}));
+                        output(json!({
+                            "type":"autocomplete_result", "id":id,
+                            "reply":reply.as_ref().map(|result| &result.reply),
+                            "native_fallback":reply.is_none_or(|result| result.used_original_fallback),
+                        }));
                     });
                     autocomplete = Some(AutocompleteTask { id, task, pending });
                 }

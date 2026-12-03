@@ -3319,14 +3319,13 @@ The last registered callback wraps earlier callbacks and the native fallback.
 lines and cursor, force, item, or prefix, and `AfterDelegate` can repeat the
 lower call or replace its result. The terminal calculates built-in and catalog
 fallback for the forwarded snapshot and keeps a delegated null distinct from
-falling through on the original snapshot. The application callback receives
-the virtual prefix. Default application uses the literal prefix or the recorded
-original trigger range when available. For an unrecognized original range,
-it follows Pi's combined provider on the original draft and cursor. Native
-UTF-8 drafts retain their text if the upstream operation would split a UTF-16
-surrogate pair or if the edit crosses a collapsed paste boundary. A virtual
-prefix must start with `/` for Enter to submit a command. Static and default
-`#` triggers enter the same callback chain. Confirmed application serializes later input
+falling through on the original snapshot. Application of a callback's
+suggestions uses Pi's combined provider semantics on the supplied draft and
+cursor, including virtual prefixes. Unmodified native built-in and catalog
+fallbacks retain native insertion behavior. Native UTF-8 drafts retain their
+text if the upstream operation would split a UTF-16 surrogate pair. Native
+fallback still protects collapsed paste ranges. A virtual prefix must start with
+`/` for Enter to submit a command. Static and default `#` triggers enter the same callback chain. Confirmed application serializes later input
 behind the selected edit. Static catalog registration acknowledges rejection
 with false and retains null for success. The executable protocol carries
 serializable continuation state across fresh request processes. Native

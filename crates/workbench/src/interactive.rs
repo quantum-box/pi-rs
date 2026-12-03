@@ -8553,13 +8553,14 @@ pub(super) async fn run(
                             view.tree_confirmation = None;
                             // A leading slash word opens the command-name menu.
                             // File completions elsewhere can also start with "/".
-                            if !mouse_activate
-                                && (!picker.is_extension_completion()
-                                    || view.dynamic_autocomplete.submits_command())
-                                && matches!(&selection, Selection::Completion { range, .. }
+                            let submits_command = if picker.is_extension_completion() {
+                                view.dynamic_autocomplete.submits_command()
+                            } else {
+                                matches!(&selection, Selection::Completion { range, .. }
                                     if view.editor.text[..range.start].trim().is_empty()
                                         && view.editor.text[range.start..].starts_with('/'))
-                            {
+                            };
+                            if !mouse_activate && submits_command {
                                 if keys.matches("app.message.followUp", key) {
                                     completion_submit_action = Some("app.message.followUp");
                                 } else if keys.matches("tui.select.confirm", key)

@@ -3616,7 +3616,7 @@ def autocomplete(request):
 }
 
 #[test]
-fn rewritten_autocomplete_default_edit_uses_the_original_token_in_both_modes() {
+fn rewritten_autocomplete_default_edit_matches_pi_in_both_modes() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
         let (mut master, _process) = start_ui_extension(
@@ -3625,6 +3625,9 @@ fn rewritten_autocomplete_default_edit_uses_the_original_token_in_both_modes() {
             r#"
 if event['type'] == 'session_start':
     assert ui('setAutocompleteCallback', key='alias', extension='theme-extension') is True
+    assert ui('setAutocompleteProvider', key='legacy', provider={
+        'trigger':'@', 'items':[{'value':'@legacy','label':'Legacy attachment'}],
+    }) is None
     notify('Range fixture ready')
 "#,
             r#"
@@ -3634,6 +3637,11 @@ def autocomplete(request):
     if method == 'getSuggestions':
         draft = call['draft']
         before = draft['text'].encode()[:draft['cursor']].decode()
+        if before == '@le':
+            return {'type':'next'}
+        if before == '@leg':
+            return {'type':'suggestions','prefix':'@leg',
+                    'items':[{'value':'@legacy','label':'Dynamic attachment'}]}
         if before.endswith(('#m',' plain')):
             return {'type':'delegate', 'call':{
                 'method':'getSuggestions','draft':{'text':'/hotk','cursor':5},'force':False,
@@ -3645,7 +3653,7 @@ def autocomplete(request):
         if call['state']:
             result['items'].append({'value':'/help','label':'Second choice'})
         return result
-    if method == 'applyCompletion':
+    if method == 'applyCompletion' and call['prefix'] == '/hotk':
         from pathlib import Path
         draft = call['draft']
         assert call['prefix'] == '/hotk'
@@ -3660,15 +3668,18 @@ def autocomplete(request):
 "#,
         );
         output_until(&mut master, |text| text.contains("Range fixture ready"));
-        for before in ["say #m", "猫 café #m"] {
+        // Pi prints these results for the original draft and the forwarded /hotk prefix.
+        for (before, expected) in [
+            ("say #m", "s/hotkeysX RIGHT"),
+            ("猫 café #m", "猫 ca/hotkeysX RIGHT"),
+        ] {
             master
                 .write_all(format!("\x05\x15 RIGHT\x01{before}").as_bytes())
                 .unwrap();
             output_until(&mut master, |text| text.contains("Virtual slash choice"));
             master.write_all(b"\tX").unwrap();
-            let expected = format!("{}/hotkeysX RIGHT", before.strip_suffix("#m").unwrap());
             output_until(&mut master, |text| {
-                completion_terminal_text(text).contains(&expected)
+                completion_terminal_text(text).contains(expected)
             });
         }
 
@@ -3682,6 +3693,20 @@ def autocomplete(request):
             std::fs::read_to_string(root.path().join("apply-contexts.txt")).unwrap(),
             "say #m RIGHT\n猫 café #m RIGHT\nsay plain RIGHT\n",
         );
+
+        for (before, label, expected) in [
+            ("@le", "Legacy attachment", "@legacyX RIGHT"),
+            ("@leg", "Dynamic attachment", "@legacy X RIGHT"),
+        ] {
+            master
+                .write_all(format!("\x05\x15 RIGHT\x01{before}").as_bytes())
+                .unwrap();
+            output_until(&mut master, |text| text.contains(label));
+            master.write_all(b"\tX").unwrap();
+            output_until(&mut master, |text| {
+                completion_terminal_text(text).contains(expected)
+            });
+        }
     }
 }
 
@@ -3711,7 +3736,7 @@ def autocomplete(request):
         output_until(&mut master, |text| text.contains("Virtual quit choice"));
         master.write_all(b"\rX").unwrap();
         output_until(&mut master, |text| {
-            completion_terminal_text(text).contains("/quitX")
+            completion_terminal_text(text).contains("/hot/quitX")
         });
         assert!(process.0.try_wait().unwrap().is_none(), "{mode}");
     }
