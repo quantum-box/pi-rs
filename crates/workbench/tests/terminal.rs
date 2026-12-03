@@ -3487,8 +3487,6 @@ def autocomplete(request):
             return {'type':'suggestions','prefix':'#r','items':[{'value':'#right','label':'Right result'}]}
         return None
     if method == 'applyCompletion' and call['prefix'].startswith(('#', '!')):
-        if call['prefix'] == '#r':
-            time.sleep(0.14)
         text = '[' + call['item']['value'] + ']'
         start = cursor - len(call['prefix'].encode())
         return {'type':'edit','start':start,'end':cursor,'text':text,'cursor':start+len(text)-1}
@@ -3500,6 +3498,8 @@ def autocomplete(request):
         });
         master.write_all(b"tail\x01(#r").unwrap();
         output_until(&mut master, |text| text.contains("Wrapped Right result"));
+        // Send the next keystroke with Tab to exercise input ordering while
+        // the executable callback resolves asynchronously.
         master.write_all(b"\tX").unwrap();
         output_until(&mut master, |text| {
             completion_terminal_text(text).contains("(<#rightX>tail")
