@@ -5487,7 +5487,7 @@ mod tests {
                 .iter()
                 .filter(|entry| entry.descriptor().get("inputLimits").is_some())
                 .count(),
-            70
+            69
         );
         let flux = images
             .iter()

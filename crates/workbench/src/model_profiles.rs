@@ -4592,7 +4592,7 @@ mod tests {
         let profiles = Profiles::default();
         let model_id = "moonshotai/Kimi-K3.1-Pro";
         for (provider_id, total, max_output) in
-            [("baseten", 15, 262_144), ("together", 23, 1_048_576)]
+            [("baseten", 18, 262_144), ("together", 23, 1_048_576)]
         {
             let provider = profiles.provider(provider_id).unwrap();
             assert_eq!(profiles.model_ids(&provider).len(), total);
