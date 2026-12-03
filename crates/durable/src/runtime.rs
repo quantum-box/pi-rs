@@ -1414,6 +1414,9 @@ pub struct Conversation {
     /// Reconstructed from the transcript; never serialized in the snapshot.
     #[serde(skip)]
     pub content_blocks: std::collections::BTreeMap<usize, crate::transcript::MessageContentBlocks>,
+    /// New input occurrences staged by this transition, keyed by message index.
+    #[serde(skip)]
+    pending_input_entry_ids: std::collections::BTreeMap<usize, Uuid>,
     /// In-memory proof of a reset placed in the current transaction; never persisted.
     #[serde(skip)]
     block_reset_proof: Option<BlockResetProof>,
@@ -2930,6 +2933,8 @@ pub struct SessionMessageEntry {
     pub message: Message,
     /// The original ordered blocks for a block-aware message.
     pub blocks: Option<Vec<serde_json::Value>>,
+    /// Optional application metadata on this model-visible input entry.
+    pub input_entry: Option<crate::input_entry::InputEntry>,
     /// Posted as part of a context replacement instead of an ordinary append.
     pub context_replacement: bool,
     /// The summary and first retained identity for a recorded compaction.
@@ -6843,9 +6848,10 @@ impl Harness {
                     || binding.message_id.is_nil()
                     || !input_entry_ids.insert(binding.message_id)
                     || binding.entry.validate().is_err()
-                    || submission.input_blocks.as_ref().is_some_and(|blocks| {
-                        blocks.message_id != binding.message_id
-                    }))
+                    || submission
+                        .input_blocks
+                        .as_ref()
+                        .is_some_and(|blocks| blocks.message_id != binding.message_id))
             {
                 return Err(Error::Invalid("invalid input entry metadata".into()));
             }
@@ -8271,6 +8277,53 @@ impl Harness {
                 return Err(crate::transcript::Error::Corrupt.into());
             }
         }
+        if !state.pending_input_entry_ids.is_empty() {
+            let previously_created = match old.and_then(|previous| previous.transcript.clone()) {
+                Some(cursor) => self.resolved_occurrences_with_ids(state.id, cursor)?.1,
+                None => Default::default(),
+            };
+            let (ids, offset) = match change.as_mut() {
+                Some(
+                    TranscriptChange::AppendV2 { ids, .. }
+                    | TranscriptChange::AppendV3 { ids, .. }
+                    | TranscriptChange::AppendV4 { ids, .. },
+                ) => (ids, old_len),
+                Some(TranscriptChange::ReplaceV2 { ids, .. }) if old_len == 0 || reset_proven => {
+                    (ids, 0)
+                }
+                _ => return Err(crate::transcript::Error::UnsupportedContentBlocks.into()),
+            };
+            for (&index, &message_id) in &state.pending_input_entry_ids {
+                let submission = state
+                    .submissions
+                    .iter()
+                    .find(|submission| {
+                        submission
+                            .input_entry
+                            .as_ref()
+                            .is_some_and(|binding| binding.message_id == message_id)
+                    })
+                    .ok_or(crate::transcript::Error::Corrupt)?;
+                if previously_created.contains(&message_id)
+                    || !matches!(state.messages.get(index), Some(Message::User { content }) if *content == submission.content)
+                    || state
+                        .content_blocks
+                        .get(&index)
+                        .is_some_and(|blocks| blocks.message_id != message_id)
+                {
+                    return Err(crate::transcript::Error::Corrupt.into());
+                }
+                let position = index
+                    .checked_sub(offset)
+                    .ok_or(crate::transcript::Error::Corrupt)?;
+                *ids.get_mut(position)
+                    .ok_or(crate::transcript::Error::Corrupt)? = message_id;
+            }
+            let mut unique = std::collections::HashSet::new();
+            if ids.iter().any(|id| !unique.insert(*id)) {
+                return Err(crate::transcript::Error::Corrupt.into());
+            }
+        }
         let mut atomic_evidence: Option<(u64, Vec<Check>, Vec<Mutation>)> = None;
         let prepared = if let Some(summary) = &branch_summary {
             let previous = old
@@ -9429,6 +9482,7 @@ impl Harness {
             pending_diagnostic_provenance: None,
             messages: vec![],
             content_blocks: Default::default(),
+            pending_input_entry_ids: Default::default(),
             block_reset_proof: None,
             block_fork_cut: None,
             context_generation: Some(Uuid::new_v4()),
@@ -10054,6 +10108,7 @@ impl Harness {
             pending_diagnostic_provenance: None,
             messages: point.messages,
             content_blocks: blocks,
+            pending_input_entry_ids: Default::default(),
             block_reset_proof: None,
             block_fork_cut,
             context_generation: Some(Uuid::new_v4()),
@@ -12129,6 +12184,27 @@ impl Harness {
         record: &crate::observer::Record,
     ) -> Result<Vec<SessionMessageBatch>, Error> {
         let observation = record.cursor.0;
+        let mut input_entries = HashMap::new();
+        if let Some(submissions) = record
+            .value
+            .get("submissions")
+            .and_then(serde_json::Value::as_array)
+        {
+            for submission in submissions {
+                if let Some(value) = submission.get("input_entry") {
+                    let binding: crate::input_entry::InputEntryBinding =
+                        serde_json::from_value(value.clone())?;
+                    if binding.message_id.is_nil()
+                        || binding.entry.validate().is_err()
+                        || input_entries
+                            .insert(binding.message_id, binding.entry)
+                            .is_some()
+                    {
+                        return Err(crate::fork::Error::InvalidSnapshot.into());
+                    }
+                }
+            }
+        }
         let summary: Option<SessionBranchSummary> = serde_json::from_value(
             record
                 .value
@@ -12184,6 +12260,7 @@ impl Harness {
                         .ok_or(crate::fork::Error::InvalidSnapshot)?,
                     message: messages[*system_end].clone(),
                     blocks: blocks_for(*summary_id),
+                    input_entry: None,
                     context_replacement: true,
                     compaction: Some(SessionCompaction {
                         summary: crate::compact::summary_text(content)
@@ -12223,6 +12300,7 @@ impl Harness {
                             },
                             message,
                             blocks: blocks_for(id),
+                            input_entry: input_entries.get(&id).cloned(),
                             context_replacement: base,
                             compaction: None,
                             branch_summary: branch_summary.cloned().map(Box::new),
@@ -17877,6 +17955,7 @@ impl Harness {
             &mut |_| Ok(()),
             None,
             None,
+            None,
         )
     }
     /// Admit an input whose eventual settlement signals a durable task.
@@ -17905,6 +17984,7 @@ impl Harness {
             &mut |_| Ok(()),
             None,
             Some(notify),
+            None,
         )
     }
     /// Atomically admit a new input with checked documents and registered tasks.
@@ -17937,6 +18017,7 @@ impl Harness {
             &mut change,
             None,
             None,
+            None,
         )
     }
     pub(crate) fn submit_reporter_input(
@@ -17959,6 +18040,7 @@ impl Harness {
             false,
             &mut |_| Ok(()),
             Some((parent, generation)),
+            None,
             None,
         )
     }
@@ -17991,6 +18073,39 @@ impl Harness {
             &mut change,
             None,
             Some(notify),
+            None,
+        )
+    }
+    /// Admit a user input carrying an application-defined entry kind and data.
+    pub fn submit_with_entry(
+        &mut self,
+        id: Uuid,
+        request_id: Option<String>,
+        content: String,
+        options: AdmissionOptions,
+        entry: crate::input_entry::InputEntry,
+    ) -> Result<Uuid, Error> {
+        entry
+            .validate()
+            .map_err(|error| Error::Invalid(error.to_string()))?;
+        if request_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with(crate::subagent::REPORT_REQUEST_PREFIX))
+        {
+            return Err(Error::Invalid(
+                "reserved subagent reporter request ID".into(),
+            ));
+        }
+        self.submit_internal_with_options(
+            id,
+            request_id,
+            content,
+            options,
+            false,
+            &mut |_| Ok(()),
+            None,
+            None,
+            Some(entry),
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -18006,6 +18121,7 @@ impl Harness {
         ) -> Result<(), crate::document::Error>,
         fence: Option<(Uuid, u64)>,
         notify: Option<SubmissionNotify>,
+        input_entry: Option<crate::input_entry::InputEntry>,
     ) -> Result<Uuid, Error> {
         loop {
             let fence_check = if let Some((parent, generation)) = fence {
@@ -18073,6 +18189,13 @@ impl Harness {
                 return Err(Error::Invalid("abort in progress".into()));
             }
             let sid = Uuid::new_v4();
+            let entry_binding =
+                input_entry
+                    .as_ref()
+                    .map(|entry| crate::input_entry::InputEntryBinding {
+                        message_id: Uuid::new_v4(),
+                        entry: entry.clone(),
+                    });
             let place_now = !hold_if_idle
                 && matches!(c.phase, Phase::Idle | Phase::FailedIdle)
                 && !c.abort_requested
@@ -18091,7 +18214,7 @@ impl Harness {
                 content: content.clone(),
                 image_notes: Vec::new(),
                 input_blocks: None,
-                input_entry: None,
+                input_entry: entry_binding.clone(),
                 on_abort: options.on_abort,
                 status: if place_now {
                     Status::Running
@@ -18109,9 +18232,14 @@ impl Harness {
                 c.run_failure = None;
                 c.failure_continuation_inputs.clear();
                 c.active = Some(sid);
+                let message_index = c.messages.len();
                 c.messages.push(Message::User {
                     content: content.clone(),
                 });
+                if let Some(binding) = &entry_binding {
+                    c.pending_input_entry_ids
+                        .insert(message_index, binding.message_id);
+                }
                 c.auto_compaction_attempted = false;
                 c.retry_state = RetryState::default();
                 c.overflow_compaction_attempted = false;
@@ -27141,6 +27269,7 @@ impl Scheduler {
             &mut |_| Ok(()),
             None,
             None,
+            None,
         )
     }
 
@@ -30217,6 +30346,9 @@ fn place_queued(c: &mut Conversation, final_boundary: bool) -> bool {
             };
             let index = c.messages.len();
             c.messages.push(message.clone());
+            if let Some(binding) = &submission.input_entry {
+                c.pending_input_entry_ids.insert(index, binding.message_id);
+            }
             if let Some(binding) = &submission.input_blocks {
                 c.content_blocks.insert(index, binding.clone());
             }
@@ -37654,6 +37786,7 @@ mod scheduler_tests {
             pending_diagnostic_provenance: None,
             messages: vec![],
             content_blocks: Default::default(),
+            pending_input_entry_ids: Default::default(),
             block_reset_proof: None,
             block_fork_cut: None,
             context_generation: Some(Uuid::new_v4()),
