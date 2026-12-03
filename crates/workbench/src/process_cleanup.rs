@@ -98,7 +98,7 @@ impl Process {
         Ok(status)
     }
 
-    async fn terminate(self) -> std::io::Result<()> {
+    pub(crate) async fn terminate(self) -> std::io::Result<()> {
         let Some(mut child) = self.child.lock().await.take() else {
             return Ok(());
         };

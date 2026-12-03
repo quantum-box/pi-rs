@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{
-    Arc, RwLock,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    Arc, Mutex, RwLock,
+    atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
 
@@ -15,11 +15,10 @@ use rmcp::{
         CallToolResponse, ErrorData, PaginatedRequestParams, ProtocolVersion, SubscriptionFilter,
     },
     service::{
-        ClientInitializeError, ClientLifecycleMode, ClientServiceExt, NotificationContext,
-        RunningService, ServiceError,
+        ClientInitializeError, ClientServiceExt, NotificationContext, RunningService, ServiceError,
     },
     transport::{
-        StreamableHttpClientTransport, TokioChildProcess,
+        StreamableHttpClientTransport, TokioChildProcess, Transport,
         streamable_http_client::{
             InsufficientScopeError, StreamableHttpClient, StreamableHttpClientTransportConfig,
             StreamableHttpError,
@@ -31,6 +30,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::mcp_lifecycle::{
+    InitializeObservation, InitializeTransport, Protocol, Rejection, STARTUP_LIMIT,
+};
 use crate::mcp_progress::{self, ProgressTransport, ToolProgress};
 use crate::mcp_provider_auth::ProviderClient;
 pub use crate::mcp_provider_auth::TokenResolver;
@@ -73,6 +75,8 @@ pub struct ServerConfig {
     #[serde(default, deserialize_with = "deserialize_server_timeout")]
     pub timeout: Option<Duration>,
     pub protocol_version: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_protocol_field")]
+    pub protocol: Option<Value>,
     pub description: Option<String>,
     pub enabled: Option<bool>,
     pub exposure: Option<String>,
@@ -114,7 +118,35 @@ pub struct ProviderAuth {
     pub provider: String,
 }
 
+fn deserialize_protocol_field<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Value>, D::Error> {
+    // A missing field selects implicit negotiation. Explicit null is invalid.
+    Value::deserialize(deserializer).map(Some)
+}
+
 impl ServerConfig {
+    fn protocol(&self, name: &str) -> Result<Protocol> {
+        if let Some(version) = self.protocol_version.as_deref() {
+            return match version {
+                "2026-07-28" => Ok(Protocol::Stateless),
+                _ => Err(Error::Config(format!(
+                    "MCP {name} has unsupported protocolVersion {version}"
+                ))),
+            };
+        }
+        match self.protocol.as_ref() {
+            None => Ok(Protocol::Implicit),
+            Some(value) => match value.as_str() {
+                Some("2026-07-28") => Ok(Protocol::Stateless),
+                Some("auto") => Ok(Protocol::Auto),
+                _ => Err(Error::Config(format!(
+                    "MCP {name} has unsupported protocol"
+                ))),
+            },
+        }
+    }
+
     pub fn oauth_client(&self) -> Option<&crate::mcp_auth::OAuthClientSettings> {
         match &self.oauth {
             Some(crate::mcp_auth::OAuthSetting::Client(client)) => Some(client),
@@ -687,17 +719,7 @@ impl McpExtension {
             Some(Duration::ZERO) => Duration::from_secs(1),
             Some(timeout) => timeout.clamp(MIN_MCP_TIMEOUT, MAX_MCP_TIMEOUT),
         };
-        let lifecycle = match config.protocol_version.as_deref() {
-            None => ClientLifecycleMode::Initialize,
-            Some("2026-07-28") => ClientLifecycleMode::Discover {
-                preferred_versions: vec![ProtocolVersion::V_2026_07_28],
-            },
-            Some(version) => {
-                return Err(Error::Config(format!(
-                    "MCP {name} has unsupported protocolVersion {version}"
-                )));
-            }
-        };
+        let protocol = config.protocol(name)?;
         let mut identity = connection_identity(name, config, workspace)?;
         let mut oauth_generation = None;
         let service = if let Some(command) = &config.command {
@@ -711,58 +733,50 @@ impl McpExtension {
                     "MCP command requires the stdio transport".into(),
                 ));
             }
-            let mut process = tokio::process::Command::new(expand_home(command));
-            for argument in &config.args {
-                process.arg(expand_home(argument));
-            }
+            let command = expand_home(command);
+            let arguments: Vec<_> = config.args.iter().map(|arg| expand_home(arg)).collect();
             for (key, value) in std::env::vars_os().collect::<BTreeMap<_, _>>() {
                 identity.update(key.as_encoded_bytes());
                 identity.update([0]);
                 identity.update(value.as_encoded_bytes());
                 identity.update([0]);
             }
+            let mut environment = BTreeMap::new();
             for (key, value) in &config.env {
                 let value = resolve_value_with_cleanup(value, owned_stdio).await?;
                 identity.update(json!([key, value]).to_string());
-                process.env(key, value);
+                environment.insert(key, value);
             }
-            process.current_dir(
-                config
-                    .cwd
-                    .as_ref()
-                    .map(|path| workspace.join(expand_home(&path.to_string_lossy())))
-                    .unwrap_or_else(|| workspace.into()),
-            );
-            process.kill_on_drop(true);
-            let wrapped = wrap_process(process);
-            let initialize = async {
-                let service = match owned_stdio {
-                    Some(owner) => {
-                        let native = NativeClient::for_server(name, workspace).await;
-                        let transport = crate::mcp_log::LoggingTransport::new(
-                            owned_stdio_transport(wrapped, owner)?,
-                            Some(Arc::from(name)),
-                        );
-                        let transport = native.progress_transport(ResourceCompatibility(transport));
-                        native.serve_with_lifecycle(transport, lifecycle).await
-                    }
-                    None => {
-                        let native = NativeClient::for_server(name, workspace).await;
-                        let transport = crate::mcp_log::LoggingTransport::new(
-                            TokioChildProcess::new(wrapped)?,
-                            Some(Arc::from(name)),
-                        );
-                        let transport = native.progress_transport(ResourceCompatibility(transport));
-                        native.serve_with_lifecycle(transport, lifecycle).await
-                    }
-                };
-                service.map_err(|error| {
-                    Error::Config(format!("MCP {name} initialization failed: {error}"))
-                })
+            let directory = config
+                .cwd
+                .as_ref()
+                .map(|path| workspace.join(expand_home(&path.to_string_lossy())))
+                .unwrap_or_else(|| workspace.into());
+            let spawn_command = || {
+                let mut process = tokio::process::Command::new(&command);
+                process
+                    .args(&arguments)
+                    .envs(&environment)
+                    .current_dir(&directory);
+                process.kill_on_drop(true);
+                wrap_process(process)
             };
-            tokio::time::timeout(timeout.min(Duration::from_secs(10)), initialize)
-                .await
-                .map_err(|_| Error::Config(format!("MCP {name} initialization timed out")))??
+            let native = NativeClient::for_server(name, workspace).await;
+            match owned_stdio {
+                Some(owner) => {
+                    start_stdio_service(native, protocol, timeout, || {
+                        let (transport, process) = owned_stdio_transport(spawn_command(), owner)?;
+                        Ok((transport, Some(process)))
+                    })
+                    .await?
+                }
+                None => {
+                    start_stdio_service(native, protocol, timeout, || {
+                        Ok((TokioChildProcess::new(spawn_command())?, None))
+                    })
+                    .await?
+                }
+            }
         } else if let Some(url) = &config.url {
             if config
                 .transport
@@ -788,7 +802,14 @@ impl McpExtension {
             let may_authorize = config.oauth_allowed() && !manual_auth && provider_token.is_none();
             let use_oauth = config.oauth_required()
                 || (may_authorize && crate::mcp_auth::has_credentials(name, url)?);
+            // rmcp can turn a non-success HTTP response into a JSON-RPC error.
+            // Keep the actual status so only HTTP 400 can select discovery.
+            let status = Arc::new(AtomicU16::new(0));
+            let observer = Arc::clone(&status);
             let client = reqwest_mcp::Client::builder()
+                .observe_post_status(move |status| {
+                    observer.store(status.as_u16(), Ordering::Relaxed)
+                })
                 .redirect(reqwest_mcp::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(10));
             let client = if let Some(options) = &http_options {
@@ -833,7 +854,7 @@ impl McpExtension {
                         dispatch_closed: client.dispatch_state.clone(),
                         ..NativeClient::for_server(name, workspace).await
                     };
-                    start_http_service(native, client, transport_config, lifecycle).await
+                    start_http_service(native, client, transport_config, protocol, &status).await
                 } else if let Some(resolver) = provider_token.clone() {
                     let client = ProviderClient {
                         client,
@@ -844,7 +865,8 @@ impl McpExtension {
                         NativeClient::for_server(name, workspace).await,
                         client,
                         transport_config,
-                        lifecycle,
+                        protocol,
+                        &status,
                     )
                     .await
                 } else {
@@ -852,7 +874,8 @@ impl McpExtension {
                         NativeClient::for_server(name, workspace).await,
                         client,
                         transport_config,
-                        lifecycle,
+                        protocol,
+                        &status,
                     )
                     .await
                 }
@@ -881,7 +904,7 @@ impl McpExtension {
                     }
                 })
             };
-            tokio::time::timeout(timeout.min(Duration::from_secs(10)), initialize)
+            tokio::time::timeout(timeout.min(STARTUP_LIMIT), initialize)
                 .await
                 .map_err(|_| Error::Config(format!("MCP {name} initialization timed out")))??
         } else {
@@ -1397,24 +1420,168 @@ fn transient_http_initialization(error: &ClientInitializeError) -> bool {
     false
 }
 
+type McpService = RunningService<RoleClient, NativeClient>;
+
+async fn start_stdio_service<T: Transport<RoleClient> + 'static>(
+    native: NativeClient,
+    protocol: Protocol,
+    timeout: Duration,
+    spawn: impl Fn() -> Result<(T, Option<crate::process_cleanup::Process>)>,
+) -> Result<McpService> {
+    let name = native.server_name.clone().unwrap_or_default();
+    let failure = |error| Error::Config(format!("MCP {name} initialization failed: {error}"));
+    let timed_out = || Error::Config(format!("MCP {name} initialization timed out"));
+    let timeout = timeout.min(STARTUP_LIMIT);
+    let transport = |transport| {
+        let logging = crate::mcp_log::LoggingTransport::new(transport, native.server_name.clone());
+        native.progress_transport(ResourceCompatibility(logging))
+    };
+    let (first, child) = spawn()?;
+    let first = transport(first);
+    if protocol == Protocol::Stateless {
+        return tokio::time::timeout(
+            timeout,
+            native.serve_with_lifecycle(first, protocol.lifecycle()),
+        )
+        .await
+        .map_err(|_| timed_out())?
+        .map_err(failure);
+    }
+    let returned = Arc::new(Mutex::new(None));
+    let observation = Arc::new(Mutex::new(InitializeObservation::default()));
+    let first = InitializeTransport::new(first, returned.clone(), observation.clone(), true);
+    let result = tokio::time::timeout(
+        timeout,
+        native
+            .clone()
+            .serve_with_lifecycle(first, protocol.lifecycle()),
+    )
+    .await
+    .map_err(|_| timed_out())?;
+    let initial_error = match result {
+        Ok(service) => return Ok(service),
+        Err(error) => error,
+    };
+    let rejection = Rejection::classify(
+        &initial_error,
+        &observation.lock().expect("MCP initialize response"),
+        None,
+    );
+    let Some(rejection) = rejection else {
+        return Err(failure(initial_error));
+    };
+    let mut first = returned
+        .lock()
+        .expect("MCP startup transport")
+        .take()
+        .expect("failed MCP startup returned transport");
+    let returned = Arc::new(Mutex::new(None));
+    // Keep the failed discovery transport available for cleanup before respawn.
+    let wrapped =
+        InitializeTransport::new(first, returned.clone(), Arc::new(Mutex::default()), false);
+    let discover = Protocol::Stateless.lifecycle();
+    let result = tokio::time::timeout(
+        timeout,
+        native
+            .clone()
+            .serve_with_lifecycle(wrapped, discover.clone()),
+    )
+    .await;
+    let error = match result {
+        Ok(Ok(service)) => return Ok(service),
+        Ok(Err(error)) => error,
+        Err(_) => {
+            return Err(match rejection {
+                Rejection::Unknown => failure(initial_error),
+                Rejection::Stateless => timed_out(),
+            });
+        }
+    };
+    if protocol == Protocol::Auto || !rejection.allows_stdio_restart(&error) {
+        return Err(failure(rejection.discovery_error(initial_error, error)));
+    }
+    first = returned
+        .lock()
+        .expect("MCP startup transport")
+        .take()
+        .expect("failed MCP discovery returned transport");
+    if let Some(child) = child {
+        child.terminate().await?;
+    } else {
+        // Dropping the child transport kills its process group before respawn.
+        let _ = tokio::time::timeout(timeout, first.close()).await;
+    }
+    drop(first);
+    let (next, _) = spawn()?;
+    match tokio::time::timeout(
+        timeout,
+        native
+            .clone()
+            .serve_with_lifecycle(transport(next), discover),
+    )
+    .await
+    {
+        Ok(Ok(service)) => Ok(service),
+        _ => Err(failure(initial_error)),
+    }
+}
+
 async fn start_http_service<C: StreamableHttpClient + Clone>(
     native: NativeClient,
     client: C,
     config: StreamableHttpClientTransportConfig,
-    lifecycle: ClientLifecycleMode,
-) -> std::result::Result<RunningService<RoleClient, NativeClient>, ClientInitializeError> {
-    for delay in [Some(250), Some(1000), None] {
+    protocol: Protocol,
+    status: &AtomicU16,
+) -> std::result::Result<McpService, ClientInitializeError> {
+    let transport = || {
         let transport = crate::mcp_log::LoggingTransport::new(
             StreamableHttpClientTransport::with_client(client.clone(), config.clone()),
             native.server_name.clone(),
         );
-        let result = native
-            .clone()
-            .serve_with_lifecycle(
-                native.progress_transport(ResourceCompatibility(transport)),
-                lifecycle.clone(),
-            )
-            .await;
+        native.progress_transport(ResourceCompatibility(transport))
+    };
+    for delay in [Some(250), Some(1000), None] {
+        status.store(0, Ordering::Relaxed);
+        let result = if protocol == Protocol::Stateless {
+            native
+                .clone()
+                .serve_with_lifecycle(transport(), protocol.lifecycle())
+                .await
+        } else {
+            let observation = Arc::new(Mutex::new(InitializeObservation::default()));
+            let first = InitializeTransport::new(
+                transport(),
+                Arc::new(Mutex::default()),
+                observation.clone(),
+                false,
+            );
+            match native
+                .clone()
+                .serve_with_lifecycle(first, protocol.lifecycle())
+                .await
+            {
+                Ok(service) => Ok(service),
+                Err(error) => {
+                    let status = status.load(Ordering::Relaxed);
+                    let rejection = Rejection::classify(
+                        &error,
+                        &observation.lock().expect("MCP initialize response"),
+                        (status != 0).then_some(status),
+                    );
+                    if let Some(rejection) = rejection {
+                        // The legacy HTTP worker waits for notifications/initialized.
+                        // Start a worker with no session, reusing the same HTTP client.
+                        native
+                            .clone()
+                            .serve_with_lifecycle(transport(), Protocol::Stateless.lifecycle())
+                            .await
+                            .map_err(|failure| rejection.discovery_error(error, failure))
+                    } else {
+                        Err(error)
+                    }
+                }
+            }
+        };
         match (result, delay) {
             (Err(error), Some(delay)) if transient_http_initialization(&error) => {
                 tokio::time::sleep(Duration::from_millis(delay)).await;
@@ -2029,6 +2196,8 @@ fn connection_identity(name: &str, config: &ServerConfig, workspace: &Path) -> R
     identity.update(json!({"name":name,"command":config.command,"args":config.args,"url":config.url,"cwd":config.cwd,"workspace":workspace}).to_string());
     if let Some(version) = &config.protocol_version {
         identity.update(version.as_bytes());
+    } else if let Some(protocol) = &config.protocol {
+        identity.update(json!(["protocol", protocol]).to_string());
     }
     if let Some(auth) = &config.auth {
         identity.update(json!(["provider", auth.provider]).to_string());
@@ -2154,26 +2323,28 @@ impl Tool for McpTool {
 fn owned_stdio_transport(
     mut command: process_wrap::tokio::CommandWrap,
     owner: &Children,
-) -> Result<
+) -> Result<(
     rmcp::transport::async_rw::AsyncRwTransport<
         RoleClient,
         tokio::process::ChildStdout,
         tokio::process::ChildStdin,
     >,
-> {
+    crate::process_cleanup::Process,
+)> {
     use std::process::Stdio;
     command
         .command_mut()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped());
-    let (_, (stdout, stdin)) = owner.spawn(command, |child| {
+    let (process, (stdout, stdin)) = owner.spawn(command, |child| {
         (
             child.stdout().take().expect("piped MCP stdout"),
             child.stdin().take().expect("piped MCP stdin"),
         )
     })?;
-    Ok(rmcp::transport::async_rw::AsyncRwTransport::new(
-        stdout, stdin,
+    Ok((
+        rmcp::transport::async_rw::AsyncRwTransport::new(stdout, stdin),
+        process,
     ))
 }
 
@@ -2326,6 +2497,7 @@ pub async fn resolve_value_with_cleanup(value: &str, cleanup: Option<&Children>)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rmcp::service::ClientLifecycleMode;
 
     #[derive(Default)]
     struct ProgressHost(std::sync::Mutex<Vec<Value>>);

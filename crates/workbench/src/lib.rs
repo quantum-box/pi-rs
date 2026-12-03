@@ -31,6 +31,7 @@ pub mod image_profile;
 mod locale;
 pub mod mcp;
 pub mod mcp_auth;
+mod mcp_lifecycle;
 mod mcp_log;
 mod mcp_login_config_lock;
 #[doc(hidden)]
