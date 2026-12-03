@@ -1187,6 +1187,68 @@ async fn transaction_fits_blocks_with_documents_entries_notification_and_reopen(
 }
 
 #[tokio::test]
+async fn transaction_fitted_prompt_keeps_staged_steering_after_its_image() {
+    use pi_rs_core::Message;
+    use pi_rs_durable::runtime::{AdmissionOptions, InputMode, Scheduler};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let adapter = Arc::new(Adapter::default());
+    let mut scheduler =
+        Scheduler::open_paused_with_provider_adapter(&path, options(), adapter.clone()).unwrap();
+    let id = scheduler.create_conversation(config("first")).unwrap();
+    scheduler.select_provider_adapter(id, true).unwrap();
+    scheduler
+        .stage_input(id, "staged steering".into(), InputMode::Steer)
+        .unwrap();
+
+    let fitted = scheduler
+        .session_transaction_async(id, |tx| {
+            Box::pin(async move {
+                tx.submit_fitted_user_blocks(
+                    None,
+                    vec![json!({"type":"text","text":"image prompt"}), image_block()],
+                    &UserImageAdmission::new(Arc::new(Processor::default())),
+                    AdmissionOptions::default(),
+                    None,
+                    &CancellationToken::new(),
+                )
+                .await
+            })
+        })
+        .await
+        .unwrap();
+    scheduler.wait(id).await.unwrap();
+    scheduler.shutdown().await.unwrap();
+
+    let harness = Harness::open_paused(&path, options()).unwrap();
+    let state = harness.conversation(id).unwrap();
+    assert_eq!(
+        state.messages[0],
+        Message::User {
+            content: String::new()
+        }
+    );
+    assert_eq!(
+        state.messages[1],
+        Message::User {
+            content: "staged steering".into()
+        }
+    );
+    assert_eq!(state.content_blocks.len(), 1);
+    let prompt = &state.content_blocks[&0];
+    assert_eq!(prompt.blocks[0]["text"], "image prompt");
+    assert_eq!(prompt.blocks[1]["data"], "bmV3");
+    let submission = state
+        .submissions
+        .iter()
+        .find(|item| item.id == fitted.submission_id)
+        .unwrap();
+    assert_eq!(submission.input_blocks.as_ref(), Some(prompt));
+    assert!(adapter.0.lock().unwrap()[0].to_string().contains("bmV3"));
+}
+
+#[tokio::test]
 async fn transaction_fitted_duplicate_preserves_notes_and_skips_processing() {
     use pi_rs_durable::{document::Error as DError, runtime::AdmissionOptions};
     let dir = tempfile::tempdir().unwrap();

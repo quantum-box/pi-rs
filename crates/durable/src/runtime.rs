@@ -4759,6 +4759,7 @@ impl crate::session_transaction::SessionTransaction<'_> {
                 "image admission produced invalid or empty content".into(),
             ));
         }
+        let prompt_index = self.state.messages.len();
         let id = self.submit_input(request_id, "blocks".into(), options, notify)?;
         let submission = self
             .state
@@ -4774,11 +4775,10 @@ impl crate::session_transaction::SessionTransaction<'_> {
         };
         submission.input_blocks = Some(binding.clone());
         if submission.status == Status::Running {
-            let index = self.state.messages.len() - 1;
-            self.state.messages[index] = Message::User {
+            self.state.messages[prompt_index] = Message::User {
                 content: String::new(),
             };
-            self.state.content_blocks.insert(index, binding);
+            self.state.content_blocks.insert(prompt_index, binding);
         }
         self.image_profile_guard = Some(profile);
         Ok(crate::images::ImageAdmissionResult {
