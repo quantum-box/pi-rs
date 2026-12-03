@@ -352,31 +352,57 @@ impl Transport {
                     "start" => {}
                     "text_start" => {
                         report(Progress::Generating);
-                        push_block(&mut blocks, index(&event)?, Block::start(Kind::Text, json!({"type":"text","text":""})))?;
+                        let index = index(&event)?;
+                        push_block(&mut blocks, index, Block::start(Kind::Text, json!({"type":"text","text":""})))?;
+                        if tool_call_boundaries {
+                            yield pi_rs::DetailedModelEvent::assistant_content_start(index as u64);
+                        }
                     }
                     "thinking_start" => {
                         report(Progress::Thinking);
-                        push_block(&mut blocks, index(&event)?, Block::start(Kind::Thinking, json!({"type":"thinking","thinking":""})))?;
+                        let index = index(&event)?;
+                        push_block(&mut blocks, index, Block::start(Kind::Thinking, json!({"type":"thinking","thinking":""})))?;
+                        if tool_call_boundaries {
+                            yield pi_rs::DetailedModelEvent::assistant_content_start(index as u64);
+                        }
                     }
                     kind @ ("text_delta" | "thinking_delta") => {
                         let text = kind == "text_delta";
                         let key = if text {"text"} else {"thinking"};
-                        let block = open(&mut blocks, index(&event)?, if text {Kind::Text} else {Kind::Thinking})?;
+                        let index = index(&event)?;
+                        let block = open(&mut blocks, index, if text {Kind::Text} else {Kind::Thinking})?;
+                        let fragment = |event| {
+                            let event = pi_rs::DetailedModelEvent::from(event);
+                            if tool_call_boundaries {
+                                event.with_assistant_content_index(index as u64)
+                            } else {
+                                event
+                            }
+                        };
                         let delta = field(&event, "delta")?;
                         if let Value::String(content) = &mut block.raw[key] {
                             content.push_str(delta);
                         }
                         if text {
-                            yield (ModelEvent::Text(delta.into())).into();
+                            yield fragment(ModelEvent::Text(delta.into()));
                         } else {
                             reasoning.push_str(delta);
-                            yield (ModelEvent::Reasoning(delta.into())).into();
+                            yield fragment(ModelEvent::Reasoning(delta.into()));
                         }
                     }
                     kind @ ("text_end" | "thinking_end") => {
                         let text = kind == "text_end";
                         let key = if text {"text"} else {"thinking"};
-                        let block = open(&mut blocks, index(&event)?, if text {Kind::Text} else {Kind::Thinking})?;
+                        let index = index(&event)?;
+                        let block = open(&mut blocks, index, if text {Kind::Text} else {Kind::Thinking})?;
+                        let fragment = |event| {
+                            let event = pi_rs::DetailedModelEvent::from(event);
+                            if tool_call_boundaries {
+                                event.with_assistant_content_index(index as u64)
+                            } else {
+                                event
+                            }
+                        };
                         let content = field(&event, "content")?;
                         let previous = field(&block.raw, key)?;
                         let suffix = content.strip_prefix(previous).ok_or_else(|| {
@@ -384,10 +410,10 @@ impl Transport {
                         })?;
                         if !suffix.is_empty() {
                             if text {
-                                yield (ModelEvent::Text(suffix.into())).into();
+                                yield fragment(ModelEvent::Text(suffix.into()));
                             } else if event["redacted"] != true {
                                 reasoning.push_str(suffix);
-                                yield (ModelEvent::Reasoning(suffix.into())).into();
+                                yield fragment(ModelEvent::Reasoning(suffix.into()));
                             }
                         }
                         block.raw[key] = json!(content);

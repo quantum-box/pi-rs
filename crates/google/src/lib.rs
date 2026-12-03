@@ -1497,22 +1497,32 @@ impl Google {
                         if thought {
                             report_progress(&progress, &mut last_progress, Progress::Thinking);
                         }
-                        // Pi opens a text or thinking block on a kind change,
-                        // including empty text parts that produce no legacy delta.
-                        if tool_call_boundaries && part["text"].is_string() && current_text_kind != Some(thought) {
-                            next_content_index += 1;
-                            current_text_kind = Some(thought);
-                        }
-                        if let Some(text) = part["text"].as_str().filter(|text| !text.is_empty()) {
-                            if thought {
-                                reasoning.push_str(text);
-                                if let Some(observer) = &observe_reasoning {
-                                    observer(text);
+                        // Pi opens a block even for an empty text part.
+                        if let Some(text) = part["text"].as_str() {
+                            if tool_call_boundaries && current_text_kind != Some(thought) {
+                                let position = next_content_index;
+                                next_content_index += 1;
+                                current_text_kind = Some(thought);
+                                if text.is_empty() {
+                                    yield pi_rs_core::DetailedModelEvent::assistant_content_start(position);
                                 }
-                                yield (ModelEvent::Reasoning(text.into())).into();
-                            } else {
-                                report_progress(&progress, &mut last_progress, Progress::Generating);
-                                yield (ModelEvent::Text(text.into())).into();
+                            }
+                            if !text.is_empty() {
+                                let event = if thought {
+                                    reasoning.push_str(text);
+                                    if let Some(observer) = &observe_reasoning {
+                                        observer(text);
+                                    }
+                                    ModelEvent::Reasoning(text.into())
+                                } else {
+                                    report_progress(&progress, &mut last_progress, Progress::Generating);
+                                    ModelEvent::Text(text.into())
+                                };
+                                let mut event = pi_rs_core::DetailedModelEvent::from(event);
+                                if tool_call_boundaries {
+                                    event = event.with_assistant_content_index(next_content_index - 1);
+                                }
+                                yield event;
                             }
                         }
                         if let Some(call) = part.get("functionCall") {
@@ -3363,6 +3373,7 @@ mod tests {
         let mut events = Vec::new();
         let mut replay = None;
         let mut closed = None;
+        let mut layout = Vec::new();
         while let Some(event) = stream.next().await {
             let event = event.unwrap();
             if let Some((index, call)) = event.tool_call_end_ref() {
@@ -3372,12 +3383,27 @@ mod tests {
                 continue;
             }
             let position = event.assistant_content_index();
+            if let Some(index) = event.assistant_content_start_index() {
+                layout.push(("empty", index));
+                assert!(event.into_enriched().is_none());
+                continue;
+            }
             let pi_rs_core::EnrichedModelEvent::Legacy(event) = event.event else {
                 panic!("expected legacy event");
             };
             match event {
-                ModelEvent::Reasoning(s) => events.push(format!("thinking:{s}")),
-                ModelEvent::Text(s) => events.push(format!("text:{s}")),
+                ModelEvent::Reasoning(s) => {
+                    if let Some(position) = position {
+                        layout.push(("thinking", position));
+                    }
+                    events.push(format!("thinking:{s}"));
+                }
+                ModelEvent::Text(s) => {
+                    if let Some(position) = position {
+                        layout.push(("text", position));
+                    }
+                    events.push(format!("text:{s}"));
+                }
                 ModelEvent::Metadata(metadata) => {
                     assert_eq!(metadata.reasoning_output_tokens, Some(4));
                     replay = metadata.replay;
@@ -3385,6 +3411,9 @@ mod tests {
                 ModelEvent::ToolCallDelta(delta) => {
                     assert_eq!(delta.index, 0);
                     assert_eq!(position, opt_in.then_some(3));
+                    if let Some(position) = position {
+                        layout.push(("tool", position));
+                    }
                 }
                 ModelEvent::Complete { calls, usage } => {
                     assert_eq!(calls.len(), 1);
@@ -3394,6 +3423,23 @@ mod tests {
             }
         }
         serve.join().unwrap();
+        if opt_in {
+            assert_eq!(
+                layout,
+                [
+                    ("thinking", 0),
+                    ("thinking", 0),
+                    ("text", 1),
+                    ("text", 1),
+                    ("text", 1),
+                    ("empty", 2),
+                    ("tool", 3),
+                    ("text", 4),
+                ]
+            );
+        } else {
+            assert!(layout.is_empty());
+        }
         assert_eq!(
             events,
             [

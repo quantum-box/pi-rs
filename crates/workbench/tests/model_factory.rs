@@ -1715,10 +1715,14 @@ async fn pi_messages_sdk_delivers_a_closed_tool_block_before_abort() {
         let (mut socket, _) = listener.accept().await.unwrap();
         read_model_json_request(&mut socket).await;
         let body = concat!(
-            "data: {\"type\":\"toolcall_start\",\"contentIndex\":0,\"id\":\"closed\",\"toolName\":\"lookup\"}\n\n",
-            "data: {\"type\":\"toolcall_delta\",\"contentIndex\":0,\"delta\":\"{\"}\n\n",
-            "data: {\"type\":\"toolcall_end\",\"contentIndex\":0,\"toolCall\":{\"id\":\"closed\",\"name\":\"lookup\",\"arguments\":{\"path\":\"fixture\"}}}\n\n",
-            "data: {\"type\":\"toolcall_start\",\"contentIndex\":1,\"id\":\"open\",\"toolName\":\"lookup\"}\n\n",
+            "data: {\"type\":\"text_start\",\"contentIndex\":0}\n\n",
+            "data: {\"type\":\"text_end\",\"contentIndex\":0,\"content\":\"\"}\n\n",
+            "data: {\"type\":\"thinking_start\",\"contentIndex\":1}\n\n",
+            "data: {\"type\":\"thinking_end\",\"contentIndex\":1,\"content\":\"\"}\n\n",
+            "data: {\"type\":\"toolcall_start\",\"contentIndex\":2,\"id\":\"closed\",\"toolName\":\"lookup\"}\n\n",
+            "data: {\"type\":\"toolcall_delta\",\"contentIndex\":2,\"delta\":\"{\"}\n\n",
+            "data: {\"type\":\"toolcall_end\",\"contentIndex\":2,\"toolCall\":{\"id\":\"closed\",\"name\":\"lookup\",\"arguments\":{\"path\":\"fixture\"}}}\n\n",
+            "data: {\"type\":\"toolcall_start\",\"contentIndex\":3,\"id\":\"open\",\"toolName\":\"lookup\"}\n\n",
         );
         socket.write_all(format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
@@ -1733,10 +1737,10 @@ async fn pi_messages_sdk_delivers_a_closed_tool_block_before_abort() {
             let end = events.recv().await.unwrap();
             assert!(matches!(&start.update, ModelToolCallUpdate::Start { id, .. } if id == "closed"));
             assert!(matches!(&delta.update, ModelToolCallUpdate::Delta { arguments, .. } if arguments == "{"));
-            assert_eq!((end.request_id, end.index, end.content_index), (start.request_id, 0, 0));
+            assert_eq!((end.request_id, end.index, end.content_index), (start.request_id, 2, 2));
             assert!(matches!(&end.update, ModelToolCallUpdate::End { call } if call.id == "closed" && call.arguments == r#"{"path":"fixture"}"#));
             let next = events.recv().await.unwrap();
-            assert_eq!((next.request_id, next.index, next.content_index), (start.request_id, 1, 1));
+            assert_eq!((next.request_id, next.index, next.content_index), (start.request_id, 3, 3));
             assert!(matches!(&next.update, ModelToolCallUpdate::Start { id, .. } if id == "open"));
             control.abort();
         })

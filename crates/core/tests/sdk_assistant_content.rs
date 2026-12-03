@@ -421,7 +421,7 @@ async fn model_tool_blocks_publish_early_ends_and_authoritative_completion_argum
             delta(0, "before"),
             end(0, "before"),
             event(EnrichedModelEvent::ReasoningStart { index: 9 }),
-            tool_fragment(9, "call_", ""),
+            tool_fragment(9, "call_", "").map(|event| event.with_assistant_content_index(1)),
             tool_fragment(3, "b", "{"),
             start(42),
             delta(42, "parallel text"),
@@ -430,7 +430,8 @@ async fn model_tool_blocks_publish_early_ends_and_authoritative_completion_argum
                 index: 9,
                 content: String::new(),
             }),
-            tool_fragment(9, "", r#"{ "a": 1 }"#),
+            tool_fragment(9, "", r#"{ "a": 1 }"#)
+                .map(|event| event.with_assistant_content_index(8)),
             event(EnrichedModelEvent::Legacy(ModelEvent::ToolCallDelta(
                 pi_rs_core::ToolCallDelta {
                     index: 3,

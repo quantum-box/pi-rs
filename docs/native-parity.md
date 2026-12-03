@@ -1017,7 +1017,9 @@ array. The Rust SDK exposes the same position as `contentIndex` and retains
 the existing provider `index` and request UUID. For Anthropic Messages and
 OpenAI Responses, block starts establish positions. The Gemini adapter
 groups contiguous text or thinking parts, the Bedrock adapter counts wire
-blocks as they open, and Pi Messages supplies the position directly.
+blocks as they open, and Pi Messages supplies the position directly. Text, thinking, and
+tools share the same occupied positions, including provider blocks that open
+without a visible text fragment.
 Custom models with only unindexed fragments use contiguous runs of the
 same kind because they supply no block boundaries.
 

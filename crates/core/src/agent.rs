@@ -4097,6 +4097,12 @@ impl Agent<'_> {
                         .wait_with_live_model(observer, hooks.start(false))
                         .await;
                 }
+                if let Some(index) = event.assistant_content_start_index() {
+                    if retain_reply {
+                        content_order.observe_legacy_start(index);
+                    }
+                    continue;
+                }
                 if let Some((index, call)) = event.tool_call_end_ref() {
                     if retain_reply && tool_items.close(index, call) {
                         let position = content_order.tool(index, event.assistant_content_index());
@@ -4109,7 +4115,7 @@ impl Agent<'_> {
                 let redacted_start = event.is_redacted_start();
                 let content_index_hint = event.assistant_content_index();
                 if retain_reply {
-                    content_order.observe(&event.event);
+                    content_order.observe(&event.event, content_index_hint);
                 }
                 display_candidate.observe(&event.event);
                 match event.event {

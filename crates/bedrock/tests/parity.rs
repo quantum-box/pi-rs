@@ -354,16 +354,15 @@ async fn assert_claude_error_tool_image(opt_in: bool) {
     let closed = if opt_in {
         Some(
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let mut layout = Vec::new();
                 while let Some(event) = stream.next().await {
                     let event = event.unwrap();
-                if let pi_rs_core::EnrichedModelEvent::Legacy(ModelEvent::ToolCallDelta(delta)) = &event.event
-                    && !delta.id.is_empty()
-                {
-                    assert_eq!(delta.index, 9);
-                    assert_eq!(event.assistant_content_index(), Some(3));
-                }
-                if let Some((index, call)) = event.tool_call_end_ref() {
+                    if let Some(position) = event.assistant_content_index() {
+                        layout.push(position);
+                    }
+                    if let Some((index, call)) = event.tool_call_end_ref() {
                         assert_eq!(index, 9);
+                        assert_eq!(layout, [0, 1, 2, 3]);
                         return call.clone();
                     }
                 }

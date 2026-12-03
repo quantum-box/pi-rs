@@ -442,8 +442,9 @@ index, which can be sparse or use a separate namespace from text and reasoning.
 `contentIndex` gives the tool's position in the assistant content array,
 including preceding text and reasoning blocks. Positions are assigned when a
 block first appears, so interleaved calls keep their positions even if they
-finish in a different order. A hint that collides with an already published tool
-position gets a fresh position without moving earlier blocks. Completion-only calls receive a position after
+finish in a different order. Text, reasoning, and tool blocks share one position space. A hint that
+collides with an occupied position gets a fresh position without moving
+earlier blocks. Completion-only calls receive a position after
 the observed blocks. For custom models that only stream unindexed text and
 reasoning fragments, consecutive fragments of the same kind form one block
 because that stream does not carry boundaries.

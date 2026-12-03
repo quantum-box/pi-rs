@@ -1964,6 +1964,7 @@ impl Bedrock {
             let mut text_blocks: BTreeMap<i32, String> = BTreeMap::new();
             let mut reasoning: BTreeMap<i32, ReasoningBlock> = BTreeMap::new();
             let mut stopped_blocks = BTreeSet::new();
+            let mut legacy_content_positions = BTreeMap::new();
             loop {
                 let receive = response.stream.recv();
                 let next = if let Some(dispatch) = &guarded_dispatch {
@@ -2005,15 +2006,49 @@ impl Bedrock {
                         calls.insert(index,call);
                     },
                     ConverseStreamOutput::ContentBlockDelta(event) => match event.delta {
-                        Some(ContentBlockDelta::Text(text)) => { let index=event.content_block_index; if index < 0 || stopped_blocks.contains(&index) || reasoning.contains_key(&index) || calls.contains_key(&index) { Err(Error::Model("invalid Bedrock text block".into()))?; } received=received.saturating_add(text.len()); if received > 4 * 1024 * 1024 { Err(Error::Model("Bedrock stream exceeds size limit".into()))?; } text_blocks.entry(index).or_default().push_str(&text); yield (ModelEvent::Text(text)).into(); },
+                        Some(ContentBlockDelta::Text(text)) => {
+                            let index=event.content_block_index;
+                            if index < 0 || stopped_blocks.contains(&index) || reasoning.contains_key(&index) || calls.contains_key(&index) { Err(Error::Model("invalid Bedrock text block".into()))?; }
+                            received=received.saturating_add(text.len());
+                            if received > 4 * 1024 * 1024 { Err(Error::Model("Bedrock stream exceeds size limit".into()))?; }
+                            let position = tool_call_boundaries.then(|| {
+                                let position = (calls.len() + text_blocks.len() + reasoning.len()) as u64;
+                                *legacy_content_positions.entry(index).or_insert(position)
+                            });
+                            text_blocks.entry(index).or_default().push_str(&text);
+                            let delta = pi_rs_core::DetailedModelEvent::from(ModelEvent::Text(text));
+                            yield if let Some(position) = position {
+                                delta.with_assistant_content_index(position)
+                            } else {
+                                delta
+                            };
+                        },
                         Some(ContentBlockDelta::ReasoningContent(delta)) => {
                             let index=event.content_block_index;
                             if index < 0 || stopped_blocks.contains(&index) || text_blocks.contains_key(&index) || calls.contains_key(&index) { Err(Error::Model("invalid Bedrock reasoning block".into()))?; }
+                            let position = if tool_call_boundaries {
+                                let next_position = (calls.len() + text_blocks.len() + reasoning.len()) as u64;
+                                let position = *legacy_content_positions.entry(index).or_insert(next_position);
+                                if !reasoning.contains_key(&index) {
+                                    yield pi_rs_core::DetailedModelEvent::assistant_content_start(position);
+                                }
+                                Some(position)
+                            } else {
+                                None
+                            };
                             let block=reasoning.entry(index).or_default();
+                            let reasoning_event = |text| {
+                                let event = pi_rs_core::DetailedModelEvent::from(ModelEvent::Reasoning(text));
+                                if let Some(position) = position {
+                                    event.with_assistant_content_index(position)
+                                } else {
+                                    event
+                                }
+                            };
                             match delta {
-                                types::ReasoningContentBlockDelta::Text(text) => { if !block.redacted.is_empty() { Err(Error::Model("mixed Bedrock reasoning block".into()))?; } received=received.saturating_add(text.len()); block.text.push_str(&text); yield (ModelEvent::Reasoning(text)).into(); },
+                                types::ReasoningContentBlockDelta::Text(text) => { if !block.redacted.is_empty() { Err(Error::Model("mixed Bedrock reasoning block".into()))?; } received=received.saturating_add(text.len()); block.text.push_str(&text); yield reasoning_event(text); },
                                 types::ReasoningContentBlockDelta::Signature(signature) => { if !block.redacted.is_empty() { Err(Error::Model("mixed Bedrock reasoning block".into()))?; } received=received.saturating_add(signature.len()); block.signature.push_str(&signature); },
-                                types::ReasoningContentBlockDelta::RedactedContent(blob) => { if !block.text.is_empty() || !block.signature.is_empty() { Err(Error::Model("mixed Bedrock reasoning block".into()))?; } received=received.saturating_add(blob.as_ref().len()); if block.redacted.is_empty() && !blob.as_ref().is_empty() { yield (ModelEvent::Reasoning(REDACTED_THINKING.into())).into(); } block.redacted.extend_from_slice(blob.as_ref()); },
+                                types::ReasoningContentBlockDelta::RedactedContent(blob) => { if !block.text.is_empty() || !block.signature.is_empty() { Err(Error::Model("mixed Bedrock reasoning block".into()))?; } received=received.saturating_add(blob.as_ref().len()); if block.redacted.is_empty() && !blob.as_ref().is_empty() { yield reasoning_event(REDACTED_THINKING.into()); } block.redacted.extend_from_slice(blob.as_ref()); },
                                 _ => Err(Error::Model("unsupported Bedrock reasoning delta".into()))?,
                             }
                             if received > 4 * 1024 * 1024 { Err(Error::Model("Bedrock stream exceeds size limit".into()))?; }

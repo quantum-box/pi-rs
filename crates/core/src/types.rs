@@ -1018,12 +1018,14 @@ pub type EnrichedModelStream = futures_util::stream::BoxStream<'static, Result<E
 /// An enriched event with optional detailed metadata.
 ///
 /// Detailed consumers that opt in to tool-call boundaries should check
-/// [Self::tool_call_end_ref] before reading [Self::event].
+/// [Self::tool_call_end_ref] and [Self::assistant_content_start_index] before
+/// reading [Self::event].
 #[derive(Clone)]
 pub struct DetailedModelEvent {
     pub event: EnrichedModelEvent,
     redacted: bool,
     assistant_content_index: Option<u64>,
+    assistant_content_start: bool,
     tool_call_end: Option<(u64, ToolCall)>,
 }
 impl DetailedModelEvent {
@@ -1032,6 +1034,7 @@ impl DetailedModelEvent {
             event: EnrichedModelEvent::ReasoningStart { index },
             redacted: true,
             assistant_content_index: None,
+            assistant_content_start: false,
             tool_call_end: None,
         }
     }
@@ -1041,15 +1044,33 @@ impl DetailedModelEvent {
             event: EnrichedModelEvent::Legacy(ModelEvent::Text(String::new())),
             redacted: false,
             assistant_content_index: None,
+            assistant_content_start: false,
             tool_call_end: Some((index, call)),
         }
     }
 
-    /// Supply the position of a tool block in the assistant content array when
-    /// the provider has boundaries that the public model events cannot express.
+    /// Supply a block position in the assistant content array. Legacy text
+    /// and reasoning fragments from the same block may reuse that position.
     pub fn with_assistant_content_index(mut self, index: u64) -> Self {
         self.assistant_content_index = Some(index);
         self
+    }
+
+    /// Mark a non-tool block that has opened without a visible fragment.
+    pub fn assistant_content_start(index: u64) -> Self {
+        Self {
+            event: EnrichedModelEvent::Legacy(ModelEvent::Text(String::new())),
+            redacted: false,
+            assistant_content_index: Some(index),
+            assistant_content_start: true,
+            tool_call_end: None,
+        }
+    }
+
+    /// The position carried by a detailed-only non-tool start marker.
+    pub fn assistant_content_start_index(&self) -> Option<u64> {
+        self.assistant_content_index
+            .filter(|_| self.assistant_content_start)
     }
 
     /// The provider-supplied assistant content position, if present.
@@ -1066,7 +1087,7 @@ impl DetailedModelEvent {
 
     /// Project to the established event stream, skipping detailed-only boundaries.
     pub fn into_enriched(self) -> Option<EnrichedModelEvent> {
-        self.tool_call_end.is_none().then_some(self.event)
+        (self.tool_call_end.is_none() && !self.assistant_content_start).then_some(self.event)
     }
 
     pub fn is_redacted_start(&self) -> bool {
@@ -1079,6 +1100,7 @@ impl From<EnrichedModelEvent> for DetailedModelEvent {
             event,
             redacted: false,
             assistant_content_index: None,
+            assistant_content_start: false,
             tool_call_end: None,
         }
     }
