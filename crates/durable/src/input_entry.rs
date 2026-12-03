@@ -23,6 +23,9 @@ pub struct InputEntry {
 pub struct InputEntryBinding {
     pub message_id: uuid::Uuid,
     pub entry: InputEntry,
+    /// True when this occurrence is staged for or committed to the transcript.
+    #[serde(default)]
+    pub placed: bool,
 }
 
 fn present_data<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {

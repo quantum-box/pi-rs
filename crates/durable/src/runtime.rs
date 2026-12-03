@@ -4990,9 +4990,10 @@ impl crate::session_transaction::SessionTransaction<'_> {
             return Err(AdmissionError::Idle.into());
         }
         let id = Uuid::new_v4();
-        let entry_binding = input_entry.map(|entry| crate::input_entry::InputEntryBinding {
+        let mut entry_binding = input_entry.map(|entry| crate::input_entry::InputEntryBinding {
             message_id: Uuid::new_v4(),
             entry,
+            placed: false,
         });
         let place_now = matches!(c.phase, Phase::Idle | Phase::FailedIdle)
             && c.active.is_none()
@@ -5003,6 +5004,9 @@ impl crate::session_transaction::SessionTransaction<'_> {
                 .any(|w| !w.placed && !w.withdrawn)
             && c.pending_resets.is_empty()
             && !c.has_unheld_queued_input();
+        if let Some(binding) = &mut entry_binding {
+            binding.placed = place_now;
+        }
         c.submissions.push(Submission {
             kind: SubmissionKind::Input,
             id,
@@ -6943,6 +6947,9 @@ impl Harness {
                 && (submission.kind != SubmissionKind::Input
                     || binding.message_id.is_nil()
                     || !input_entry_ids.insert(binding.message_id)
+                    || (binding.placed && submission.status == Status::Queued)
+                    || (!binding.placed
+                        && matches!(submission.status, Status::Running | Status::Done { .. }))
                     || binding.entry.validate().is_err()
                     || submission
                         .input_blocks
@@ -12281,18 +12288,27 @@ impl Harness {
     ) -> Result<Vec<SessionMessageBatch>, Error> {
         let observation = record.cursor.0;
         let mut input_entries = HashMap::new();
+        let mut input_entry_ids = HashSet::new();
         if let Some(value) = record.value.get("submissions") {
             let submissions: Vec<Submission> = serde_json::from_value(value.clone())?;
             for submission in submissions {
                 if let Some(binding) = submission.input_entry {
                     if submission.kind != SubmissionKind::Input
                         || binding.message_id.is_nil()
+                        || !input_entry_ids.insert(binding.message_id)
+                        || (binding.placed && submission.status == Status::Queued)
+                        || (!binding.placed
+                            && matches!(submission.status, Status::Running | Status::Done { .. }))
                         || binding.entry.validate().is_err()
                         || submission
                             .input_blocks
                             .as_ref()
                             .is_some_and(|blocks| blocks.message_id != binding.message_id)
-                        || input_entries
+                    {
+                        return Err(crate::fork::Error::InvalidSnapshot.into());
+                    }
+                    if binding.placed
+                        && input_entries
                             .insert(binding.message_id, binding.entry)
                             .is_some()
                     {
@@ -17755,6 +17771,7 @@ impl Harness {
                     .map(|entry| crate::input_entry::InputEntryBinding {
                         message_id: input.message_id,
                         entry: entry.clone(),
+                        placed: !hold_if_idle && place_now,
                     });
             state.submissions.push(Submission {
                 kind: SubmissionKind::Input,
@@ -18330,12 +18347,13 @@ impl Harness {
                 return Err(Error::Invalid("abort in progress".into()));
             }
             let sid = Uuid::new_v4();
-            let entry_binding =
+            let mut entry_binding =
                 input_entry
                     .as_ref()
                     .map(|entry| crate::input_entry::InputEntryBinding {
                         message_id: Uuid::new_v4(),
                         entry: entry.clone(),
+                        placed: false,
                     });
             let place_now = !hold_if_idle
                 && matches!(c.phase, Phase::Idle | Phase::FailedIdle)
@@ -18348,6 +18366,9 @@ impl Harness {
                     .any(|w| !w.placed && !w.withdrawn)
                 && c.pending_resets.is_empty()
                 && !c.has_unheld_queued_input();
+            if let Some(binding) = &mut entry_binding {
+                binding.placed = place_now;
+            }
             c.submissions.push(Submission {
                 kind: SubmissionKind::Input,
                 id: sid,
@@ -30524,7 +30545,8 @@ fn place_queued(c: &mut Conversation, final_boundary: bool) -> bool {
             };
             let index = c.messages.len();
             c.messages.push(message.clone());
-            if let Some(binding) = &submission.input_entry {
+            if let Some(binding) = &mut submission.input_entry {
+                binding.placed = true;
                 c.pending_input_entry_ids.insert(index, binding.message_id);
             }
             if let Some(binding) = &submission.input_blocks {
