@@ -1,6 +1,7 @@
 //! Companion implementation of the line-delimited Pi RPC protocol.
 use std::collections::HashSet;
 use std::io::{self, BufRead, Read};
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,8 +9,8 @@ use pi_rs_core::{CancellationToken, Message};
 use pi_rs_durable::images::{BuiltinImageProcessor, UserImageAdmission};
 use pi_rs_durable::progress;
 use pi_rs_durable::runtime::{
-    AdmissionError, AdmissionOptions, Conversation, Error, InputMode, OnAbort, QueueMode,
-    Scheduler, Status, Submission,
+    AdmissionError, AdmissionOptions, Conversation, ConversationStatusView, Error, InputMode,
+    OnAbort, QueueMode, Scheduler, Status, Submission,
 };
 use pi_rs_durable::worker_activity::WorkerKind;
 use serde_json::{Value, json};
@@ -26,6 +27,7 @@ struct Turn {
     attempt: Option<Uuid>,
     assistant_open: bool,
     emitted_failures: HashSet<Uuid>,
+    foreground_subagents: Vec<Uuid>,
 }
 
 impl Turn {
@@ -38,6 +40,7 @@ impl Turn {
             attempt: None,
             assistant_open: false,
             emitted_failures: HashSet::new(),
+            foreground_subagents: Vec::new(),
         };
         turn.emit_user(input)?;
         Ok(turn)
@@ -73,6 +76,17 @@ impl Turn {
             if same_run && seen.insert(input.id) {
                 self.emit_user(input)?;
             }
+        }
+        Ok(())
+    }
+
+    fn update_foreground_subagents(&mut self, conversations: Vec<Uuid>) -> io::Result<()> {
+        if self.foreground_subagents != conversations {
+            emit(&json!({
+                "type": "durable_foreground_subagents",
+                "conversationIds": conversations,
+            }))?;
+            self.foreground_subagents = conversations;
         }
         Ok(())
     }
@@ -173,6 +187,7 @@ impl Turn {
     }
 
     fn settle(&mut self, state: &Conversation, failure: Option<String>) -> io::Result<()> {
+        self.update_foreground_subagents(Vec::new())?;
         self.emit_retried_attempts(state)?;
         let status = state
             .submissions
@@ -367,6 +382,7 @@ async fn respond(
                 "pendingMessageCount": state.submissions.iter().filter(|s| matches!(s.status, Status::Queued)).count()
             }))
         }).map_err(|error| error.to_string()),
+        "get_foreground_subagent" => foreground_subagent_view(scheduler, id, &request).map(Some),
         "get_messages" => scheduler.conversation(id).map(|state| {
             let mut data = json!({"messages":messages(&state)});
             if request["includeNative"] == true {
@@ -489,6 +505,27 @@ fn set_queue_mode(
     Ok(None)
 }
 
+fn foreground_subagent_view(
+    scheduler: &Scheduler,
+    parent: Uuid,
+    request: &Value,
+) -> Result<Value, String> {
+    let child = request["conversationId"]
+        .as_str()
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .ok_or("conversationId must be a UUID")?;
+    let limit = NonZeroUsize::new(32).expect("nonzero transcript read limit");
+    let child_view = scheduler
+        .foreground_subagent_view(parent, child, limit)
+        .map_err(|error| error.to_string())?;
+    Ok(json!({
+        "conversationId": child,
+        "messages": child_view.entries.into_iter().rev().collect::<Vec<_>>(),
+        "live": child_view.live,
+        "toolProgress": child_view.tool_progress,
+    }))
+}
+
 fn reply(request: &Value, result: Result<Option<Value>, String>) -> io::Result<()> {
     let mut reply = json!({"type":"response","success":result.is_ok()});
     if let Some(command) = request.get("type") {
@@ -526,14 +563,7 @@ async fn advance(
             .map(|error| error.to_string())
     };
     let view = scheduler.view_status(id)?;
-    publish_turns(
-        &view.state,
-        active,
-        seen,
-        view.live.as_ref(),
-        running,
-        failure,
-    )?;
+    publish_turns(&view.state, active, seen, Some(&view), running, failure)?;
     Ok(running)
 }
 
@@ -541,7 +571,7 @@ fn publish_turns(
     state: &Conversation,
     active: &mut Option<Turn>,
     seen: &mut HashSet<Uuid>,
-    live: Option<&progress::State>,
+    view: Option<&ConversationStatusView>,
     running: bool,
     failure: Option<String>,
 ) -> io::Result<()> {
@@ -572,9 +602,13 @@ fn publish_turns(
             .status;
         turn.emit_joined_inputs(state, seen, status)?;
         if running && !matches!(status, Status::Done { .. } | Status::Unanswered { .. }) {
+            if let Some(view) = view {
+                turn.update_foreground_subagents(view.foreground_subagents.clone())?;
+            }
             turn.emit_retried_attempts(state)?;
             if let Some(request_id) = state.model_request_id(turn.submission)
-                && let Some(progress::State::Running(partial)) = live
+                && let Some(progress::State::Running(partial)) =
+                    view.and_then(|view| view.live.as_ref())
             {
                 turn.begin_attempt(Some(request_id))?;
                 turn.update(&partial.text)?;
