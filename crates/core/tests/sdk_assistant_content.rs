@@ -14,6 +14,7 @@ use uuid::Uuid;
 struct ScriptedModel {
     attempts: Mutex<std::vec::IntoIter<Vec<Result<DetailedModelEvent>>>>,
     complete_after: Option<Arc<Notify>>,
+    pause_before: Vec<(usize, Arc<Notify>)>,
 }
 
 impl ScriptedModel {
@@ -21,24 +22,37 @@ impl ScriptedModel {
         Self {
             attempts: Mutex::new(attempts.into_iter()),
             complete_after: None,
+            pause_before: Vec::new(),
         }
     }
 
     fn next_attempt(&self) -> DetailedModelStream {
         let events = self.attempts.lock().unwrap().next().expect("model attempt");
         let complete_after = self.complete_after.clone();
-        Box::pin(stream::iter(events).then(move |event| {
-            let complete_after = complete_after.clone();
-            async move {
-                if let Some(gate) = complete_after
-                    && matches!(&event, Ok(event) if matches!(&event.event,
+        let pause_before = self.pause_before.clone();
+        Box::pin(
+            stream::iter(events)
+                .enumerate()
+                .then(move |(index, event)| {
+                    let pause = pause_before
+                        .iter()
+                        .find(|(position, _)| *position == index)
+                        .map(|(_, gate)| gate.clone());
+                    let complete_after = complete_after.clone();
+                    async move {
+                        if let Some(gate) = pause {
+                            gate.notified().await;
+                        }
+                        if let Some(gate) = complete_after
+                            && matches!(&event, Ok(event) if matches!(&event.event,
                         EnrichedModelEvent::Legacy(ModelEvent::Complete { .. })))
-                {
-                    gate.notified().await;
-                }
-                event
-            }
-        }))
+                        {
+                            gate.notified().await;
+                        }
+                        event
+                    }
+                }),
+        )
     }
 }
 
@@ -1286,5 +1300,96 @@ async fn fragmented_layout_keeps_every_tool_lifecycle_and_the_answer() {
                 ModelToolCallUpdate::End { call }
             ] if id == &completion_only.id && call == &completion_only));
         }
+    }
+}
+
+#[tokio::test]
+async fn tool_subscription_changes_take_effect_at_attempt_boundaries() {
+    use pi_rs_core::ModelToolCallUpdate;
+
+    for tracked_at_start in [false, true] {
+        let attempt = || {
+            vec![
+                delta(4, "before"),
+                Ok(DetailedModelEvent::assistant_content_start(1000)),
+                delta(5, "gap"),
+                tool_fragment(7, "call", "{}")
+                    .map(|event| event.with_assistant_content_index(1000)),
+                Ok(DetailedModelEvent::tool_call_end(
+                    7,
+                    tool_call("call", "{}"),
+                )),
+                complete(),
+            ]
+        };
+        let gap = Arc::new(Notify::new());
+        let tool = Arc::new(Notify::new());
+        let mut model = ScriptedModel::new(vec![attempt(), attempt()]);
+        model.pause_before = vec![(1, gap.clone()), (3, tool.clone())];
+        let session = SessionBuilder::new(Arc::new(model), "fixture")
+            .extension(Arc::new(Trigger))
+            .unwrap()
+            .in_memory()
+            .unwrap();
+        let control = session.controls().clone();
+        let mut assistant = session.subscribe_assistant_content();
+        let initial = tracked_at_start.then(|| session.subscribe_model_tool_calls());
+        let receive = async {
+            let before = assistant.recv().await.unwrap();
+            assert!(
+                matches!(&before.update, AssistantContentUpdate::TextDelta { delta }
+                if delta == "before")
+            );
+            drop(initial);
+            gap.notify_one();
+            let during_gap = assistant.recv().await.unwrap();
+            assert!(
+                matches!(&during_gap.update, AssistantContentUpdate::TextDelta { delta }
+                if delta == "gap")
+            );
+
+            let receiver = session.subscribe_model_tool_calls();
+            tool.notify_one();
+            (receiver, before.request_id)
+        };
+        let (result, (mut receiver, request_id)) =
+            tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(control.follow_up("trigger a turn"), receive)
+            })
+            .await
+            .unwrap();
+        result.unwrap();
+
+        let check_events = |receiver: &mut tokio::sync::broadcast::Receiver<
+            Arc<pi_rs_core::ModelToolCallEvent>,
+        >| {
+            let start = receiver.try_recv().unwrap();
+            let delta = receiver.try_recv().unwrap();
+            let end = receiver.try_recv().unwrap();
+            for event in [&start, &delta, &end] {
+                assert_eq!((event.index, event.content_index), (7, 1002));
+                assert_eq!(event.request_id, start.request_id);
+            }
+            assert!(matches!(&start.update, ModelToolCallUpdate::Start { id, .. } if id == "call"));
+            assert!(
+                matches!(&delta.update, ModelToolCallUpdate::Delta { arguments, .. } if arguments == "{}")
+            );
+            assert!(matches!(&end.update, ModelToolCallUpdate::End { call } if call.id == "call"));
+            assert_eq!(receiver.try_recv().unwrap_err(), TryRecvError::Empty);
+            start.request_id
+        };
+        if tracked_at_start {
+            assert_eq!(check_events(&mut receiver), request_id);
+        } else {
+            assert_eq!(receiver.try_recv().unwrap_err(), TryRecvError::Empty);
+        }
+
+        gap.notify_one();
+        tool.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), control.follow_up("trigger again"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(check_events(&mut receiver), request_id);
     }
 }

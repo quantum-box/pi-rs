@@ -2857,6 +2857,11 @@ impl AgentSession {
 
     /// Subscribe before running a prompt to observe model tool-call generation.
     ///
+    /// A model request attempt tracks positions only if it starts with a
+    /// subscriber. A subscription added later receives subsequent attempts.
+    /// For an attempt already being tracked, a new receiver receives future
+    /// updates without replaying earlier events.
+    ///
     /// The stream retains 64 events and closes with the session. A retry has
     /// a new request ID. Interrupted blocks can be left open. An end event
     /// carries the final block arguments and does not authorize tool execution.
@@ -6164,6 +6169,15 @@ fn send_assistant_content(
 // Scope the SDK sink to the run without changing the public observer enums.
 tokio::task_local! {
     static MODEL_TOOL_CALLS: broadcast::WeakSender<Arc<ModelToolCallEvent>>;
+}
+
+pub(crate) fn has_model_tool_call_subscribers() -> bool {
+    MODEL_TOOL_CALLS
+        .try_with(|weak| {
+            weak.upgrade()
+                .is_some_and(|sender| sender.receiver_count() != 0)
+        })
+        .unwrap_or(false)
 }
 
 pub(crate) fn emit_model_tool_call(

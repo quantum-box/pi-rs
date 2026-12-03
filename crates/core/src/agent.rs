@@ -4046,7 +4046,10 @@ impl Agent<'_> {
         let mut display_candidate = display_layout::Candidate::default();
         let mut tool_delta_bytes = 0_usize;
         let mut tool_items = tool_items::ToolItems::default();
-        let mut content_order = content_order::ContentOrder::default();
+        // Exact positions require the whole attempt, including blocks that
+        // arrive while an initially subscribed receiver is disconnected.
+        let track_tool_calls = retain_reply && crate::sdk::has_model_tool_call_subscribers();
+        let mut content_order = track_tool_calls.then(content_order::ContentOrder::default);
         let mut reasoning_delta_bytes = 0_usize;
         let mut text_item_ids = std::collections::HashMap::<u64, usize>::new();
         let mut text_parts = Vec::<String>::new();
@@ -4119,7 +4122,7 @@ impl Agent<'_> {
             let opening =
                 crate::provider_hooks::ProviderHooks::scope(provider_hooks.clone(), opening);
             let opening = async {
-                if retain_reply {
+                if track_tool_calls {
                     crate::with_model_tool_call_boundaries(opening).await
                 } else {
                     opening.await
@@ -4159,13 +4162,15 @@ impl Agent<'_> {
                         .await;
                 }
                 if let Some(index) = event.assistant_content_start_index() {
-                    if retain_reply {
+                    if let Some(content_order) = &mut content_order {
                         content_order.observe_legacy_start(index);
                     }
                     continue;
                 }
                 if let Some((index, call)) = event.tool_call_end_ref() {
-                    if retain_reply && tool_items.close(index, call) {
+                    if let Some(content_order) = &mut content_order
+                        && tool_items.close(index, call)
+                    {
                         let position = content_order.tool(index, event.assistant_content_index());
                         crate::sdk::emit_model_tool_call(request_id, index, position, || {
                             crate::ModelToolCallUpdate::End { call: call.clone() }
@@ -4175,7 +4180,7 @@ impl Agent<'_> {
                 }
                 let redacted_start = event.is_redacted_start();
                 let content_index_hint = event.assistant_content_index();
-                if retain_reply {
+                if let Some(content_order) = &mut content_order {
                     content_order.observe(&event.event, content_index_hint);
                 }
                 display_candidate.observe(&event.event);
@@ -4378,7 +4383,9 @@ impl Agent<'_> {
                             message_update!(AssistantMessageUpdate::ToolCallDelta {
                                 tool_call: delta.clone()
                             });
-                            if let Some(first) = tool_items.observe(&delta) {
+                            if let Some(content_order) = &mut content_order
+                                && let Some(first) = tool_items.observe(&delta)
+                            {
                                 let position = content_order.tool(delta.index, content_index_hint);
                                 if first {
                                     crate::sdk::emit_model_tool_call(
@@ -4438,7 +4445,7 @@ impl Agent<'_> {
                                 call,
                             });
                         }
-                        if retain_reply {
+                        if let Some(content_order) = &mut content_order {
                             for (index, call, needs_start) in tool_items.finish(
                                 invocations.iter().map(|item| &item.call),
                                 |index| {

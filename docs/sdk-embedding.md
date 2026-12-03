@@ -460,7 +460,12 @@ wrapper continues to return completed prompt and resume results.
 ### Live model tool calls
 
 Subscribe with `AgentSession::subscribe_model_tool_calls()` before starting a
-prompt or a control-triggered run. The receiver yields serializable
+prompt or a control-triggered run. Position tracking starts at each model
+request attempt only when a receiver is subscribed. A subscription added to
+an untracked attempt starts receiving updates on the next attempt, including
+a retry. Once tracking starts, it continues through that attempt even if all
+receivers disconnect. A new receiver on a tracked attempt receives future
+updates, with the same positions and no replay. The receiver yields serializable
 `Arc<ModelToolCallEvent>` values. Correlate them by `(request_id, index)`.
 The request UUID changes on retry. `index` preserves the provider's tool-block
 index, which can be sparse or use a separate namespace from text and reasoning.
@@ -478,6 +483,15 @@ It retains sparse positions for the duration of the request attempt, including
 old hints that can appear again in later fragments. Memory scales with the
 number of distinct runs. Sparse custom streams can require one entry per block
 in each map. The existing response, indexed-item, and tool limits still apply.
+
+A local macOS arm64 debug-build measurement (Rust 1.89, peak process RSS from
+`/usr/bin/time -l`) streamed empty text fragments with hints `i * 10` followed
+by a normal answer. The generator yielded fragments one at a time.
+
+| Empty sparse fragments | No tool-call subscriber | Tool-call subscriber |
+| ---: | ---: | ---: |
+| 1,000,000 | 14.3 MiB | 101.2 MiB |
+| 5,000,000 | 14.3 MiB | 445.5 MiB |
 
 - `Start { id, name }` reports the first fragment of the block. Its identity
   fields can be empty or partial.
