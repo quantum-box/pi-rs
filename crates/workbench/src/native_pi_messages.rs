@@ -241,6 +241,7 @@ impl Transport {
         request: ModelRequest,
         options: RequestOptions,
     ) -> Result<pi_rs::DetailedModelStream> {
+        let tool_call_boundaries = pi_rs::model_tool_call_boundaries_requested();
         let error_secrets = pi_rs::provider_error_secrets(
             Some(token),
             options.headers.iter().filter_map(|(name, value)| {
@@ -443,7 +444,12 @@ impl Transport {
                             block.raw["argumentsError"] = json!(error);
                         }
                         block.complete = true;
-                        calls.insert(index, ToolCall { id: id.into(), name: name.into(), arguments });
+                        let call = ToolCall { id: id.into(), name: name.into(), arguments };
+                        let end = tool_call_boundaries.then(|| call.clone());
+                        calls.insert(index, call);
+                        if let Some(call) = end {
+                            yield pi_rs::DetailedModelEvent::tool_call_end(index as u64, call);
+                        }
                     }
                     "done" => {
                         let reason = field(&event, "reason")?;

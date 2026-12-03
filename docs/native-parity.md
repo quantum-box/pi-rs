@@ -1022,8 +1022,8 @@ Custom models with only unindexed fragments use contiguous runs of the
 same kind because they supply no block boundaries.
 
 The SDK publishes authoritative raw arguments at the provider block boundary
-for Anthropic Messages, OpenAI Responses, Gemini, and Bedrock, or on successful
-model completion when only the terminal call list is available. The dedicated
+for Anthropic Messages, OpenAI Responses, Gemini, Bedrock, and Pi Messages, or
+on successful model completion when only the terminal call list is available. The dedicated
 `subscribe_model_tool_calls()` stream has its own buffer. Failed or aborted
 attempts can leave blocks open, and model block completion carries display data
 independently of subsequent execution.
@@ -1032,6 +1032,7 @@ independently of subsequent execution.
 [Pi retry handling](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/coding-agent/src/core/agent-session.ts#L3985-L4023)
 [Pi Gemini function-call events](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/ai/src/api/google-generative-ai.ts#L214-L229)
 [Pi Bedrock block closure](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/ai/src/api/bedrock-converse-stream.ts#L785-L803)
+[Pi Messages tool closure](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/ai/src/api/pi-messages.ts#L280-L289)
 
 The OpenAI adapter treats empty or malformed item arguments as provisional and
 uses the terminal response when it supplies the arguments. Anthropic validates malformed

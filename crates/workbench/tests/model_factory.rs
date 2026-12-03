@@ -1688,6 +1688,68 @@ async fn pi_messages_streams_on_explicit_sdk_routes() {
     }
 }
 
+#[tokio::test]
+async fn pi_messages_sdk_delivers_a_closed_tool_block_before_abort() {
+    use pi_rs::{Error, ModelToolCallUpdate, SessionBuilder};
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/private/messages", listener.local_addr().unwrap());
+    let mut auth = HostAuthBuilder::new();
+    auth.register(
+        "radius",
+        &endpoint,
+        HostCredential::new(HostCredentialKind::Bearer, "fixture-access").unwrap(),
+    )
+    .unwrap();
+    let model = ModelClientFactory::new(auth.build())
+        .client(NativeModelApi::PiMessages, "radius", &endpoint)
+        .unwrap();
+    let mut session = SessionBuilder::new(model, "fixture-model")
+        .in_memory()
+        .unwrap();
+    let control = session.controls().clone();
+    let mut events = session.subscribe_model_tool_calls();
+    let (release, held) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_model_json_request(&mut socket).await;
+        let body = concat!(
+            "data: {\"type\":\"toolcall_start\",\"contentIndex\":0,\"id\":\"closed\",\"toolName\":\"lookup\"}\n\n",
+            "data: {\"type\":\"toolcall_delta\",\"contentIndex\":0,\"delta\":\"{\"}\n\n",
+            "data: {\"type\":\"toolcall_end\",\"contentIndex\":0,\"toolCall\":{\"id\":\"closed\",\"name\":\"lookup\",\"arguments\":{\"path\":\"fixture\"}}}\n\n",
+            "data: {\"type\":\"toolcall_start\",\"contentIndex\":1,\"id\":\"open\",\"toolName\":\"lookup\"}\n\n",
+        );
+        socket.write_all(format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len() + 1,
+        ).as_bytes()).await.unwrap();
+        held.await.unwrap();
+    });
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(session.prompt("lookup"), async {
+            let start = events.recv().await.unwrap();
+            let delta = events.recv().await.unwrap();
+            let end = events.recv().await.unwrap();
+            assert!(matches!(&start.update, ModelToolCallUpdate::Start { id, .. } if id == "closed"));
+            assert!(matches!(&delta.update, ModelToolCallUpdate::Delta { arguments, .. } if arguments == "{"));
+            assert_eq!((end.request_id, end.index, end.content_index), (start.request_id, 0, 0));
+            assert!(matches!(&end.update, ModelToolCallUpdate::End { call } if call.id == "closed" && call.arguments == r#"{"path":"fixture"}"#));
+            let next = events.recv().await.unwrap();
+            assert_eq!((next.request_id, next.index, next.content_index), (start.request_id, 1, 1));
+            assert!(matches!(&next.update, ModelToolCallUpdate::Start { id, .. } if id == "open"));
+            control.abort();
+        })
+    }).await.unwrap();
+    assert!(matches!(result, Err(Error::Cancelled)));
+    assert_eq!(
+        events.try_recv().unwrap_err(),
+        tokio::sync::broadcast::error::TryRecvError::Empty
+    );
+    release.send(()).unwrap();
+    server.await.unwrap();
+}
+
 async fn capture_thinking_request(
     listener: &tokio::net::TcpListener,
     client: std::sync::Arc<dyn pi_rs::Model>,
