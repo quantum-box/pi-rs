@@ -76,6 +76,90 @@ fn root_parse_errors_use_pi_messages_without_help_or_version() {
 }
 
 #[test]
+fn root_bare_hyphen_is_rejected_unless_owned_by_an_option_or_delimiter() {
+    for args in [
+        &["--version", "-"][..],
+        &["-", "--help"][..],
+        &["--print", "-"][..],
+        &["--list-models", "-"][..],
+        &["--export", "missing.jsonl", "-"][..],
+        &["-", "list"][..],
+    ] {
+        let output = run(args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
+        assert_eq!(output.stderr, b"Error: Unknown option: -\n", "{args:?}");
+    }
+
+    let output = run(&["--mode", "-"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        output.stderr,
+        b"Error: --mode requires text, json, or rpc\nError: Unknown option: -\n"
+    );
+
+    let version = run(&["--version"]);
+    for args in [
+        ["--version", "--", "-"],
+        ["--version", "--name", "-"],
+        ["--version", "--model", "-"],
+    ] {
+        let output = run(&args);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert_eq!(output.stdout, version.stdout, "{args:?}");
+        assert_eq!(output.stderr, version.stderr, "{args:?}");
+    }
+}
+
+#[test]
+fn workspace_consumes_a_separate_dash_before_help_or_version() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir(home.path().join("-")).unwrap();
+    for flag in ["--version", "--help"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(home.path())
+            .env("PI_RS_HOME", home.path())
+            .args([flag, "--workspace", "-"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{flag}: {output:?}");
+        if flag == "--version" {
+            assert_eq!(output.stdout, run(&[flag]).stdout);
+        } else {
+            assert!(output.stdout.starts_with(b"Usage: pi "));
+        }
+        assert!(output.stderr.is_empty(), "{flag}: {output:?}");
+    }
+    let input = home.path().join("session.jsonl");
+    write_export_session(&input, "workspace dash");
+    let output = Command::new(env!("CARGO_BIN_EXE_pi"))
+        .current_dir(home.path())
+        .env("PI_RS_HOME", home.path())
+        .args(["--workspace", "-", "--export"])
+        .arg(&input)
+        .args(["--help", "output.html"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        std::fs::read_to_string(home.path().join("output.html"))
+            .unwrap()
+            .contains("workspace dash")
+    );
+}
+
+#[test]
+fn unknown_dash_with_equals_retains_the_original_token() {
+    for args in [&["-=foo"][..], &["--version", "-=foo"][..]] {
+        let output = run(args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
+        assert_eq!(output.stderr, b"Error: Unknown option: -=foo\n", "{args:?}");
+    }
+}
+
+#[test]
 fn unknown_long_options_use_pi_wording_and_first_occurrence_order() {
     for (args, expected) in [
         (&["--export"][..], "Error: Unknown option: --export\n"),
@@ -654,22 +738,24 @@ fn export_validation_precedence_and_delimiter_preserve_files() {
     assert!(!dir.path().join("pi-session-b.html").exists());
     assert_eq!(std::fs::read(&a).unwrap(), before_a);
     assert_eq!(std::fs::read(&b).unwrap(), before);
-    let result = Command::new(env!("CARGO_BIN_EXE_pi"))
-        .current_dir(dir.path())
-        .env("PI_RS_HOME", dir.path())
-        .arg("--export")
-        .arg(&a)
-        .arg("--export")
-        .arg(&b)
-        .args(["--help", "@attachment", "--", "--output", "ignored"])
-        .output()
-        .unwrap();
-    assert!(result.status.success(), "{result:?}");
-    assert!(
-        std::fs::read_to_string(dir.path().join("--output"))
-            .unwrap()
-            .contains('B')
-    );
+    for destination in ["--output", "-"] {
+        let result = Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(dir.path())
+            .env("PI_RS_HOME", dir.path())
+            .arg("--export")
+            .arg(&a)
+            .arg("--export")
+            .arg(&b)
+            .args(["--help", "@attachment", "--", destination, "ignored"])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert!(
+            std::fs::read_to_string(dir.path().join(destination))
+                .unwrap()
+                .contains('B')
+        );
+    }
     assert!(!dir.path().join("ignored").exists());
     assert_eq!(std::fs::read(&b).unwrap(), before);
 }

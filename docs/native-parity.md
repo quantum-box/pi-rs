@@ -2773,7 +2773,9 @@ text. Parser regressions cover these cases; a CLI fixture verifies that only
 the last named session is created.
 
 Root CLI invocations report Pi-style argument diagnostics whether or not
-help or version was requested. A missing value for a Pi long option with no
+help or version was requested. A bare `-` reports `Unknown option: -` before
+startup or export. Options that consume it as a value and the `--` delimiter
+preserve it literally. A missing value for a Pi long option with no
 dedicated parse error is reported along with any unrecognized long options,
 in their first-occurrence order after checking registered extension flags.
 Model listing reports these diagnostics on stderr and still lists the models.
