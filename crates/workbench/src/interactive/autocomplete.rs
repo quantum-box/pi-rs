@@ -165,6 +165,15 @@ fn combined_edit(
     prefix: &str,
     item: &UiAutocompleteItem,
 ) -> Option<AutocompleteReply> {
+    combined_edit_within(draft, prefix, item, 0..draft.text.len())
+}
+
+fn combined_edit_within(
+    draft: &AutocompleteDraft,
+    prefix: &str,
+    item: &UiAutocompleteItem,
+    visible: Range<usize>,
+) -> Option<AutocompleteReply> {
     let before = &draft.text[..draft.cursor];
     let line_start = before.rfind('\n').map_or(0, |index| index + 1);
     let after = &draft.text[draft.cursor..];
@@ -180,11 +189,23 @@ fn combined_edit(
             .count()
             .saturating_sub(prefix_len - column)
     };
-    let kept = utf16_byte_offset(line, kept)?;
+    let editable_start = visible.start.max(line_start) - line_start;
+    let editable_end = visible.end.min(line_end) - line_start;
+    let kept = if editable_start == 0 && editable_end == line.len() {
+        utf16_byte_offset(line, kept)?
+    } else {
+        let editable = &line[editable_start..editable_end];
+        let before_editable = line[..editable_start].encode_utf16().count();
+        let clipped = kept
+            .saturating_sub(before_editable)
+            .min(editable.encode_utf16().count());
+        editable_start + utf16_byte_offset(editable, clipped)?
+    };
     let before_prefix = &line[..kept];
     let quoted = prefix.starts_with('"') || prefix.starts_with("@\"");
     let item_closes_quote = item.value.ends_with('"');
-    let end = draft.cursor + usize::from(quoted && item_closes_quote && after.starts_with('"'));
+    let end = (draft.cursor + usize::from(quoted && item_closes_quote && after.starts_with('"')))
+        .min(visible.end);
     let slash = prefix
         .strip_prefix('/')
         .is_some_and(|name| before_prefix.chars().all(pi_whitespace) && !name.contains('/'));
@@ -454,6 +475,42 @@ impl View {
         )
     }
 
+    fn combined_editor_edit(
+        &self,
+        draft: &AutocompleteDraft,
+        prefix: &str,
+        item: &UiAutocompleteItem,
+    ) -> Option<AutocompleteReply> {
+        if !self.autocomplete_current(draft) {
+            return combined_edit(draft, prefix, item);
+        }
+        let Some((text, visible_cursor, visible)) = self.editor.completion_display() else {
+            return combined_edit(draft, prefix, item);
+        };
+        let projected = AutocompleteDraft {
+            text: text.into_owned(),
+            cursor: visible_cursor,
+        };
+        let AutocompleteReply::Edit {
+            start,
+            end,
+            text,
+            cursor,
+        } = combined_edit_within(&projected, prefix, item, visible)?
+        else {
+            return None;
+        };
+        // Both endpoints are in the same visible span as the cursor, so its
+        // relative offsets map directly back to the expanded draft.
+        let original_start = draft.cursor - (visible_cursor - start);
+        Some(AutocompleteReply::Edit {
+            start: original_start,
+            end: draft.cursor + (end - visible_cursor),
+            text,
+            cursor: original_start + (cursor - start),
+        })
+    }
+
     pub(super) fn apply_dynamic_completion(
         &mut self,
         worker: Option<&mut Worker>,
@@ -479,7 +536,7 @@ impl View {
             DefaultApplication::Native(range) => {
                 range.map(|range| native_edit(&draft, range, &item.value))
             }
-            DefaultApplication::Combined => combined_edit(&draft, &prefix, item),
+            DefaultApplication::Combined => self.combined_editor_edit(&draft, &prefix, item),
         };
         if let Some(worker) = worker
             && self.dynamic_autocomplete.send(
@@ -567,7 +624,7 @@ impl View {
                 draft,
                 prefix,
                 item,
-            } => combined_edit(draft, prefix, item),
+            } => self.combined_editor_edit(draft, prefix, item),
             _ => None,
         }
     }
@@ -782,6 +839,32 @@ mod tests {
                 (expected_left, expected_right)
             );
         }
+    }
+
+    #[test]
+    fn completion_clips_before_converting_a_protected_prefix_to_bytes() {
+        let marker = "😀[paste #1 1010 chars]";
+        let left = format!("{marker}#m");
+        let draft = AutocompleteDraft {
+            text: format!("{left} RIGHT"),
+            cursor: left.len(),
+        };
+        let prefix = "x".repeat(left.encode_utf16().count() - 1);
+        let item = UiAutocompleteItem {
+            value: "hotkeys".into(),
+            label: None,
+            description: None,
+        };
+        let result = combined_edit_within(&draft, &prefix, &item, marker.len()..draft.text.len());
+        assert_eq!(
+            result,
+            Some(AutocompleteReply::Edit {
+                start: marker.len(),
+                end: draft.cursor,
+                text: "hotkeys".into(),
+                cursor: marker.len() + "hotkeys".len(),
+            })
+        );
     }
 
     #[test]

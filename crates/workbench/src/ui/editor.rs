@@ -294,6 +294,27 @@ impl Editor {
         }
     }
 
+    /// Project the editor's visible markers and bound completion edits to the
+    /// visible region containing the cursor.
+    pub(crate) fn completion_display(&self) -> Option<(Cow<'_, str>, usize, Range<usize>)> {
+        let display = self.display();
+        if display.ranges.is_empty() {
+            return None;
+        }
+        let cursor = display.display_offset(self.cursor);
+        let split = display
+            .ranges
+            .partition_point(|(_, range)| range.end <= cursor);
+        let start = split
+            .checked_sub(1)
+            .map_or(0, |index| display.ranges[index].1.end);
+        let end = display
+            .ranges
+            .get(split)
+            .map_or(display.text.len(), |(_, range)| range.start);
+        Some((display.text, cursor, start..end))
+    }
+
     pub fn completion_prefix(&self) -> Option<(usize, &str)> {
         let boundary = self
             .collapsed

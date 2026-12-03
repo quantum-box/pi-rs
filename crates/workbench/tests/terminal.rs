@@ -3760,6 +3760,77 @@ def autocomplete(request):
 }
 
 #[test]
+fn autocomplete_rewrite_preserves_collapsed_paste_bytes_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut master, _process) = start_ui_extension(
+            root.path(),
+            &["--tui-mode", mode],
+            r#"
+if event['type'] == 'session_start':
+    assert ui('setAutocompleteCallback', key='alias', extension='theme-extension') is True
+    notify('Paste fixture ready')
+"#,
+            r#"
+def autocomplete(request):
+    call = request['call']
+    method = call['method']
+    if method == 'getSuggestions':
+        draft = call['draft']
+        before = draft['text'].encode()[:draft['cursor']].decode()
+        if before.endswith('#m'):
+            assert before == 'A'*1010 + '#m'
+            return {'type':'delegate', 'call':{
+                'method':'getSuggestions','draft':{'text':'/hotk','cursor':5},'force':False,
+            }}
+        if before.endswith(' #w'):
+            from pathlib import Path
+            Path('paste-draft.txt').write_text(draft['text'])
+            assert before == 'A'*1010 + 'hotkeysX #w'
+            return {'type':'suggestions','prefix':'#w',
+                    'items':[{'value':'#w','label':'Expanded paste verified'}]}
+    if method == 'afterDelegate':
+        result = call['result']
+        assert result['items'][0]['value'] == 'hotkeys'
+        result['items'][0]['label'] = 'Paste rewrite choice'
+        return result
+    return None
+"#,
+        );
+        output_until(&mut master, |text| text.contains("Paste fixture ready"));
+        let mut input = b" RIGHT\x01\x1b[200~".to_vec();
+        input.extend([b'A'; 1010]);
+        input.extend(b"\x1b[201~#m");
+        let mut pending = input.as_slice();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !pending.is_empty() {
+            match master.write(pending) {
+                Ok(count) if count > 0 => pending = &pending[count..],
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted)
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                result => panic!("could not send bracketed paste in {mode}: {result:?}"),
+            }
+        }
+        output_until(&mut master, |text| text.contains("Paste rewrite choice"));
+        master.write_all(b"\tX").unwrap();
+        output_until(&mut master, |text| {
+            completion_terminal_text(text).contains("[paste #1 1010 chars]hotkeysX RIGHT")
+        });
+        master.write_all(b" #w").unwrap();
+        output_until(&mut master, |text| text.contains("Expanded paste verified"));
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("paste-draft.txt")).unwrap(),
+            format!("{}hotkeysX #w RIGHT", "A".repeat(1010)),
+            "{mode}",
+        );
+    }
+}
+
+#[test]
 fn enter_applies_a_virtual_non_slash_prefix_without_submitting_in_both_modes() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();

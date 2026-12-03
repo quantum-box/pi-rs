@@ -3324,8 +3324,10 @@ suggestions uses Pi's combined provider semantics on the supplied draft and
 cursor, including virtual prefixes. Built-in slash candidates passed to a callback carry bare command names,
 which the combined application prefixes with a slash. Unmodified native
 built-in and catalog results retain their native display and insertion behavior. Native UTF-8 drafts retain their
-text if the upstream operation would split a UTF-16 surrogate pair. Native
-fallback still protects collapsed paste ranges. A virtual prefix must start with
+text if the upstream operation would split a UTF-16 surrogate pair. The
+dynamic default computes against visible paste markers, then projects the
+edit back into the expanded draft. Bounds at markers preserve the pasted
+payload even when a virtual prefix reaches into a marker. A virtual prefix must start with
 `/` for Enter to submit a command. Static and default `#` triggers enter the same callback chain. Confirmed application serializes later input
 behind the selected edit. Static catalog registration acknowledges rejection
 with false and retains null for success. The executable protocol carries
