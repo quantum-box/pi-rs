@@ -32,7 +32,83 @@ pub(super) struct Entries {
     validation_error: Option<String>,
 }
 
+#[derive(serde::Serialize)]
+pub(super) struct ModelUsageTotal {
+    key: String,
+    cost: f64,
+    tokens: u64,
+}
+
+fn attributed_usage(entry: &Value) -> Option<(String, &Value)> {
+    let (key, usage) = match entry["type"].as_str() {
+        Some("usage") => (
+            format!(
+                "{}/{}",
+                entry["provider"].as_str().unwrap_or_default(),
+                entry["model"].as_str().unwrap_or_default()
+            ),
+            &entry["usage"],
+        ),
+        Some("message") if entry["message"]["role"] == "assistant" => {
+            let message = &entry["message"];
+            (
+                format!(
+                    "{}/{}",
+                    message["provider"].as_str().unwrap_or_default(),
+                    message["responseModel"]
+                        .as_str()
+                        .or_else(|| message["model"].as_str())
+                        .unwrap_or_default()
+                ),
+                &message["usage"],
+            )
+        }
+        Some("message") if entry["message"]["role"] == "toolResult" => {
+            ("Tools/summaries".into(), &entry["message"]["usage"])
+        }
+        Some("compaction" | "branch_summary") => ("Tools/summaries".into(), &entry["usage"]),
+        _ => return None,
+    };
+    usage.is_object().then_some((key, usage))
+}
+
+fn usage_entry_cost(entry: &Value) -> Option<f64> {
+    attributed_usage(entry)?.1["cost"]["total"].as_f64()
+}
+
 impl Entries {
+    pub(super) fn usage_cost(&self) -> f64 {
+        self.values.iter().filter_map(usage_entry_cost).sum()
+    }
+
+    pub(super) fn usage_breakdown(&self) -> Vec<ModelUsageTotal> {
+        let mut indices = HashMap::new();
+        let mut totals: Vec<ModelUsageTotal> = Vec::new();
+        for entry in &self.values {
+            let Some((key, usage)) = attributed_usage(entry) else {
+                continue;
+            };
+            let index = *indices.entry(key.clone()).or_insert_with(|| {
+                totals.push(ModelUsageTotal {
+                    key,
+                    tokens: 0,
+                    cost: 0.0,
+                });
+                totals.len() - 1
+            });
+            let total = &mut totals[index];
+            for field in ["input", "output", "cacheRead", "cacheWrite"] {
+                total.tokens = total
+                    .tokens
+                    .saturating_add(usage[field].as_u64().unwrap_or_default());
+            }
+            total.cost += usage["cost"]["total"].as_f64().unwrap_or_default();
+        }
+        totals.retain(|total| total.cost > 0.0 || total.tokens > 0);
+        totals.sort_by(|a, b| b.cost.total_cmp(&a.cost));
+        totals
+    }
+
     pub(super) fn apply_message_counts(&self, stats: &mut pi_rs::SessionStats) {
         stats.total_messages = 0;
         stats.user_messages = 0;
@@ -606,6 +682,11 @@ impl Cursor {
                 self.messages
                     .turn_partial(records, record)
                     .map(|message| json!({"type":"message", "message":message}))
+            }
+            Event::UsageRecorded { record } => {
+                let mut entry = serde_json::to_value(record).expect("serializable usage record");
+                entry["type"] = json!("usage");
+                Some(entry)
             }
             Event::CacheWarm {
                 metadata,
@@ -2185,6 +2266,47 @@ mod tests {
         assert_eq!(models.len(), 2);
         assert_eq!(models[0]["provider"], "old");
         assert_eq!(models[1]["provider"], "new");
+    }
+
+    #[test]
+    fn extension_usage_projects_and_groups_across_branches() {
+        let mut session = Session::with_store(pi_rs::MemoryStore::default()).unwrap();
+        session
+            .append_user_with_images("question".into(), vec![], None)
+            .unwrap();
+        let parent = session.head();
+        let payload = json!({
+            "kind":"subagent","provider":"fixture","model":"child","note":"",
+            "usage":{"input":10,"output":20,"cacheRead":30,"cacheWrite":40,"totalTokens":123,
+                     "cacheWrite1h":9,"imageOutput":4,"reasoning":3,
+                     "cost":{"input":0.1,"output":0.2,"cacheRead":0.3,"cacheWrite":0.4,"total":1,"totalFromProvider":true}}
+        });
+        let record: pi_rs::UsageRecord = serde_json::from_value(payload.clone()).unwrap();
+        let before = session.records().len();
+        session.append_usage(record.clone()).unwrap();
+        let changes = changes(&session, before).unwrap();
+        assert_eq!(changes.len(), 1);
+        let entry = &changes[0];
+        assert_eq!(entry["type"], "usage");
+        assert_eq!(entry["parentId"], parent.to_string());
+        assert_eq!(entry["usage"], payload["usage"]);
+        assert!(entry.get("note").is_none());
+        session.checkout(parent).unwrap();
+        session
+            .append_usage(pi_rs::UsageRecord {
+                kind: "other".into(),
+                ..record
+            })
+            .unwrap();
+        assert_eq!(session.current_messages().len(), 1);
+        assert_eq!(session.statistics().tokens.total, 200);
+        let breakdown = Entries::new(&session).usage_breakdown();
+        assert_eq!(
+            serde_json::to_value(breakdown).unwrap(),
+            json!([
+                {"key":"fixture/child","tokens":200,"cost":2.0}
+            ])
+        );
     }
 
     #[test]

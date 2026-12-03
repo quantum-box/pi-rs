@@ -273,6 +273,12 @@ pub fn summary(path: &Path, session: &Session) -> SessionSummary {
                 summary.input_tokens = summary.input_tokens.saturating_add(usage.input_tokens);
                 summary.output_tokens = summary.output_tokens.saturating_add(usage.output_tokens);
             }
+            Event::UsageRecorded { record } => {
+                summary.input_tokens = summary
+                    .input_tokens
+                    .saturating_add(record.usage.input_with_cache());
+                summary.output_tokens = summary.output_tokens.saturating_add(record.usage.output);
+            }
             _ => {}
         }
     }

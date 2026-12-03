@@ -1587,7 +1587,7 @@ impl Agent<'_> {
                         _ = &mut notify => break,
                     }
                 };
-                match queue_custom_message(session, message, observer) {
+                match message.persist(session, observer, false) {
                     Ok(()) => {
                         let _ = reply.send(Ok(()));
                     }
@@ -3782,7 +3782,7 @@ impl Agent<'_> {
                     tokio::select! {
                         biased;
                         Some((message, reply)) = incoming.recv() => {
-                            match queue_custom_message(session, message, observer) {
+                            match message.persist(session, observer, false) {
                                 Ok(()) => { let _ = reply.send(Ok(())); }
                                 Err(error) => { let _ = reply.send(Err(error.to_string())); return Err(error); }
                             }
@@ -3845,7 +3845,7 @@ impl Agent<'_> {
                     tokio::select! {
                         biased;
                         Some((message, reply)) = incoming.recv() => {
-                            match queue_custom_message(session, message, observer) {
+                            match message.persist(session, observer, false) {
                                 Ok(()) => { let _ = reply.send(Ok(())); }
                                 Err(error) => { let _ = reply.send(Err(error.to_string())); return Err(error); }
                             }
@@ -5061,7 +5061,7 @@ impl Agent<'_> {
                     tokio::select! {
                         biased;
                         Some((input, response)) = incoming.recv() => {
-                            match queue_custom_message(session, input, observer) {
+                            match input.persist(session, observer, false) {
                                 Ok(()) => { let _ = response.send(Ok(())); },
                                 Err(error) => { let _ = response.send(Err(error.to_string())); return Err(error); }
                             }
@@ -5395,6 +5395,7 @@ impl Agent<'_> {
         let mut trigger = false;
         for action in &result.actions {
             match action {
+                crate::ExtensionCommandAction::Usage { .. } => {}
                 crate::ExtensionCommandAction::Entry { entry } => {
                     crate::journal::validate_custom_entry(entry)?
                 }
@@ -5424,6 +5425,10 @@ impl Agent<'_> {
         }
         for action in result.actions {
             let event = match action {
+                crate::ExtensionCommandAction::Usage { record } => {
+                    observer(Notification::Committed(session.append_usage(record)?));
+                    continue;
+                }
                 crate::ExtensionCommandAction::Entry { entry } => Event::CustomEntry { entry },
                 crate::ExtensionCommandAction::Message { message }
                 | crate::ExtensionCommandAction::TriggerMessage { message } => {
@@ -5759,11 +5764,11 @@ impl Agent<'_> {
                             biased;
                             _ = cancel.cancelled() => return Err(Error::Cancelled),
                             Some((input, reply)) = incoming.recv() => {
-                                let result = if matches!(input.delivery, crate::CustomMessageDelivery::NextTurn | crate::CustomMessageDelivery::TriggerTurn) {
-                                    commit(session, Event::TreeMessageQueued { input }, observer)
-                                } else {
-                                    session.append_custom_message(input.message)
-                                        .map(|()| observer(Notification::Committed(session.records().last().expect("appended custom message"))))
+                                let result = match input {
+                                    CallbackWrite::Message(input) if matches!(input.delivery, crate::CustomMessageDelivery::NextTurn | crate::CustomMessageDelivery::TriggerTurn) => {
+                                        commit(session, Event::TreeMessageQueued { input }, observer)
+                                    }
+                                    input => input.persist(session, observer, true),
                                 };
                                 match result {
                                     Ok(()) => { let _ = reply.send(Ok(())); }
@@ -7779,18 +7784,48 @@ fn tool_parent_call_id(session: &Session, operation_id: Uuid) -> Option<String> 
             (invocation.operation_id == parent).then_some(invocation.call.id)
         })
 }
-type CallbackMessageSender = mpsc::Sender<(
-    crate::QueuedCustomMessage,
-    oneshot::Sender<std::result::Result<(), String>>,
-)>;
+pub(crate) enum CallbackWrite {
+    Message(crate::QueuedCustomMessage),
+    Usage(Box<crate::UsageRecord>),
+}
+
+pub(crate) type CallbackWriteRequest = (CallbackWrite, oneshot::Sender<crate::ExtensionResult<()>>);
+type CallbackMessageSender = mpsc::Sender<CallbackWriteRequest>;
+
+impl CallbackWrite {
+    pub(crate) fn persist(
+        self,
+        session: &mut Session,
+        observer: &mut Observer<'_>,
+        idle: bool,
+    ) -> Result<()> {
+        match self {
+            Self::Usage(record) => session
+                .append_usage(*record)
+                .map(|record| observer(Notification::Committed(record))),
+            Self::Message(input)
+                if idle
+                    && !matches!(
+                        input.delivery,
+                        crate::CustomMessageDelivery::NextTurn
+                            | crate::CustomMessageDelivery::TriggerTurn
+                    ) =>
+            {
+                session.append_custom_message(input.message).map(|()| {
+                    observer(Notification::Committed(
+                        session.records().last().expect("appended custom message"),
+                    ))
+                })
+            }
+            Self::Message(input) => queue_custom_message(session, input, observer),
+        }
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 async fn serve_compaction_hook<T, I: Into<AgentInput> + Send>(
     session: &mut Session,
-    mut incoming: mpsc::Receiver<(
-        crate::QueuedCustomMessage,
-        oneshot::Sender<std::result::Result<(), String>>,
-    )>,
+    mut incoming: mpsc::Receiver<CallbackWriteRequest>,
     future: impl std::future::Future<Output = crate::ExtensionResult<T>>,
     idle: bool,
     cancel: &CancellationToken,
@@ -7806,11 +7841,7 @@ async fn serve_compaction_hook<T, I: Into<AgentInput> + Send>(
             biased;
             _ = cancel.cancelled() => return Err(Error::Cancelled),
             Some((input, reply)) = incoming.recv() => {
-                let result = if !idle || matches!(input.delivery, crate::CustomMessageDelivery::NextTurn | crate::CustomMessageDelivery::TriggerTurn) {
-                    queue_custom_message(session, input, observer)
-                } else {
-                    session.append_custom_message(input.message).map(|()| observer(Notification::Committed(session.records().last().expect("appended custom message"))))
-                };
+                let result = input.persist(session, observer, idle);
                 match result { Ok(()) => { let _ = reply.send(Ok(())); }, Err(error) => { let _ = reply.send(Err(error.to_string())); return Err(error); } }
             }
             control = crate::LiveModelControl::ready(live_model.as_ref()) => {
@@ -7979,7 +8010,7 @@ impl AgentStartScope {
 }
 
 struct AgentStartMessage {
-    message: crate::QueuedCustomMessage,
+    message: CallbackWrite,
     reply: oneshot::Sender<crate::ExtensionResult<()>>,
     scope: AgentStartScope,
 }
@@ -8011,11 +8042,15 @@ impl ScopedCallbackHost {
         } else {
             delivery
         };
-        let message = crate::QueuedCustomMessage {
+        self.write(CallbackWrite::Message(crate::QueuedCustomMessage {
             id,
             delivery,
             message,
-        };
+        }))
+        .await
+    }
+
+    async fn write(&self, message: CallbackWrite) -> crate::ExtensionResult<()> {
         let (reply, response) = oneshot::channel();
         match &self.lane {
             CallbackMessageLane::Shared(sender) => sender
@@ -8047,6 +8082,17 @@ impl ScopedCallbackHost {
 }
 #[async_trait::async_trait]
 impl ToolHost for ScopedCallbackHost {
+    fn supports_usage_records(&self) -> bool {
+        match &self.lane {
+            CallbackMessageLane::Shared(sender) => !sender.is_closed(),
+            CallbackMessageLane::AgentStart { sender, scope } => {
+                !sender.is_closed() && scope.is_active()
+            }
+        }
+    }
+    async fn append_usage(&self, record: crate::UsageRecord) -> crate::ExtensionResult<()> {
+        self.write(CallbackWrite::Usage(Box::new(record))).await
+    }
     fn tools(&self) -> Vec<ToolSpec> {
         Vec::new()
     }
@@ -8095,13 +8141,16 @@ impl ToolHost for ScopedCallbackHost {
 
 pub(crate) struct LifecycleMessageHost {
     pub(crate) idle: bool,
-    pub(crate) sender: mpsc::Sender<(
-        crate::QueuedCustomMessage,
-        oneshot::Sender<std::result::Result<(), String>>,
-    )>,
+    pub(crate) sender: CallbackMessageSender,
 }
 #[async_trait::async_trait]
 impl ToolHost for LifecycleMessageHost {
+    fn supports_usage_records(&self) -> bool {
+        !self.sender.is_closed()
+    }
+    async fn append_usage(&self, record: crate::UsageRecord) -> crate::ExtensionResult<()> {
+        self.write(CallbackWrite::Usage(Box::new(record))).await
+    }
     fn tools(&self) -> Vec<ToolSpec> {
         Vec::new()
     }
@@ -8122,16 +8171,20 @@ impl ToolHost for LifecycleMessageHost {
         } else {
             delivery
         };
+        self.write(CallbackWrite::Message(crate::QueuedCustomMessage {
+            id: Uuid::new_v4(),
+            delivery,
+            message,
+        }))
+        .await
+    }
+}
+
+impl LifecycleMessageHost {
+    async fn write(&self, input: CallbackWrite) -> crate::ExtensionResult<()> {
         let (reply, result) = oneshot::channel();
         self.sender
-            .send((
-                crate::QueuedCustomMessage {
-                    id: Uuid::new_v4(),
-                    delivery,
-                    message,
-                },
-                reply,
-            ))
+            .send((input, reply))
             .await
             .map_err(|_| "lifecycle hook has finished".to_owned())?;
         result
@@ -8260,13 +8313,31 @@ enum ProgressSink {
     Turn(mpsc::Sender<TurnProgress>),
 }
 enum TurnProgress {
-    Custom(
-        crate::QueuedCustomMessage,
-        oneshot::Sender<std::result::Result<(), String>>,
-    ),
+    Write(CallbackWriteRequest),
     Event(Box<crate::LifecycleEvent>),
     Flush(oneshot::Sender<()>),
 }
+impl NestedHost {
+    async fn write(&self, input: CallbackWrite) -> crate::ExtensionResult<()> {
+        let Some(progress) = &self.progress else {
+            return Err("tool session writes are unavailable".into());
+        };
+        let (reply, response) = oneshot::channel();
+        match &progress.sender {
+            ProgressSink::Turn(sender) => tokio::select! {
+                biased;
+                _ = self.cancellation.cancelled() => return Err("tool session write cancelled".into()),
+                result = sender.send(TurnProgress::Write((input, reply))) => result.map_err(|_| "tool has finished".to_owned())?,
+            },
+        }
+        tokio::select! {
+            biased;
+            result = response => result.map_err(|_| "tool session write response lost".to_owned())?,
+            _ = self.cancellation.cancelled() => Err("tool session write cancelled".into()),
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl ToolHost for NestedHost {
     fn supports_prevalidated_call_accounting(&self) -> bool {
@@ -8341,27 +8412,18 @@ impl ToolHost for NestedHost {
         } else {
             delivery
         };
-        let Some(progress) = &self.progress else {
-            return Err("custom message delivery is unavailable".into());
-        };
-        let (reply, result) = oneshot::channel();
-        let input = crate::QueuedCustomMessage {
+        self.write(CallbackWrite::Message(crate::QueuedCustomMessage {
             id: Uuid::new_v4(),
             delivery,
             message,
-        };
-        match &progress.sender {
-            ProgressSink::Turn(sender) => tokio::select! {
-                biased;
-                _ = self.cancellation.cancelled() => return Err("custom message cancelled".into()),
-                result = sender.send(TurnProgress::Custom(input, reply)) => result.map_err(|_| "tool has finished".to_owned())?,
-            },
-        }
-        tokio::select! {
-            biased;
-            result = result => result.map_err(|_| "custom message response lost".to_owned())?,
-            _ = self.cancellation.cancelled() => Err("custom message cancelled".into()),
-        }
+        }))
+        .await
+    }
+    fn supports_usage_records(&self) -> bool {
+        self.progress.is_some() && !self.cancellation.is_cancelled()
+    }
+    async fn append_usage(&self, record: crate::UsageRecord) -> crate::ExtensionResult<()> {
+        self.write(CallbackWrite::Usage(Box::new(record))).await
     }
     async fn call(&self, name: &str, arguments: serde_json::Value) -> Outcome {
         self.call_batch(vec![(name.into(), arguments)])
@@ -9096,6 +9158,15 @@ pub(crate) fn queue_input(
         }
         AgentInput::Enqueue { message, reply } => {
             return reply_to_control(queue_message(session, message, observer), reply);
+        }
+        AgentInput::AppendUsage { record, reply } => {
+            if reply.is_closed() {
+                return Ok(());
+            }
+            return reply_to_control(
+                CallbackWrite::Usage(Box::new(record)).persist(session, observer, false),
+                reply,
+            );
         }
         AgentInput::EnqueueCustom { mut message, reply } => {
             if message.delivery == crate::CustomMessageDelivery::TriggerTurn {
@@ -14930,7 +15001,9 @@ mod queue_tests {
             assert!(futures_util::poll!(&mut send).is_pending());
             let request = incoming.try_recv().unwrap();
             assert!(request.scope.is_active());
-            let result = queue_custom_message(&mut session, request.message, &mut |_| {})
+            let result = request
+                .message
+                .persist(&mut session, &mut |_| {}, false)
                 .map_err(|error| error.to_string());
             assert_eq!(result.is_err(), reject_message);
 

@@ -116,6 +116,21 @@ impl Tracker {
             {
                 return self.imported_warm(entry, record.timestamp_millis());
             }
+            Event::UsageRecorded { record: usage } if usage.kind == "cache_warm" => {
+                return self.warmed(
+                    Previous {
+                        identity: Some(ResolvedModelIdentity {
+                            provider: usage.provider.clone(),
+                            model: usage.model.clone(),
+                        }),
+                        finished_at: record.timestamp_millis(),
+                        prompt_tokens: usage.usage.input_with_cache(),
+                        reported_cache: true,
+                    },
+                    usage.usage.cost.total.as_f64(),
+                    usage.note.as_deref(),
+                );
+            }
             Event::CacheWarm {
                 metadata,
                 usage,
@@ -290,20 +305,24 @@ impl Tracker {
         if previous.prompt_tokens > 0 {
             self.previous = Some(previous);
         }
-        let note = note
-            .filter(|text| !text.is_empty())
-            .map_or_else(String::new, |note| format!(" ({note})"));
-        Some(match cost.filter(|cost| cost.is_finite() && *cost >= 0.0) {
-            Some(cost) => {
-                let mut cost = format!("{cost:.6}");
-                let minimum = cost.find('.').expect("decimal cost") + 4;
-                while cost.len() > minimum && cost.ends_with('0') {
-                    cost.pop();
-                }
-                format!("Cache warmed{note}: ${cost}")
+        Some(format_warm_notice(cost, note))
+    }
+}
+
+pub(super) fn format_warm_notice(cost: Option<f64>, note: Option<&str>) -> String {
+    let note = note
+        .filter(|text| !text.is_empty())
+        .map_or_else(String::new, |note| format!(" ({note})"));
+    match cost.filter(|cost| cost.is_finite() && *cost >= 0.0) {
+        Some(cost) => {
+            let mut cost = format!("{cost:.6}");
+            let minimum = cost.find('.').expect("decimal cost") + 4;
+            while cost.len() > minimum && cost.ends_with('0') {
+                cost.pop();
             }
-            None => format!("Cache warmed{note}"),
-        })
+            format!("Cache warmed{note}: ${cost}")
+        }
+        None => format!("Cache warmed{note}"),
     }
 }
 

@@ -8641,3 +8641,17 @@ remain host responsibilities. Pi's default SDK loader resolves these sources
 through its package manager and loads extensions during reload.
 [Pi SDK](https://github.com/earendil-works/pi/blob/b882d08f34f8a245c8d3ea8b057759e1b8b2054c/packages/coding-agent/src/core/sdk.ts)
 · [Pi resource loader](https://github.com/earendil-works/pi/blob/b882d08f34f8a245c8d3ea8b057759e1b8b2054c/packages/coding-agent/src/core/resource-loader.ts)
+
+### Extension usage records
+
+Upstream Pi added [`pi.appendUsage()`](https://github.com/earendil-works/pi/commit/49e0b00656404b90b61583c89fd6df13b5fd84f0)
+for recording externally incurred model usage. The native API exposes the
+same record through [the extension host and command effects](native-extensions.md#recording-external-model-usage).
+A usage entry advances the branch, preserves provider, model, kind, usage and
+an optional note, and contributes to session statistics and the model
+breakdown across branches. It is excluded from model context and message
+counts. Pi-compatible entry streams expose its `usage` type and report the
+new entry through `entry_appended`. The footer includes its tokens and cost.
+The `cache_warm` kind uses the existing cache warming notice and theme.
+Native extensions use an acknowledged asynchronous host call and the
+terminal retains its native footer and session information layout.

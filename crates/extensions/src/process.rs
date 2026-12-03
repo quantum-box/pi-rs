@@ -2956,6 +2956,8 @@ struct DuplexRequest {
     has_custom_messages: bool,
     #[serde(default)]
     has_custom_entries: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    has_usage_records: bool,
     #[serde(default)]
     has_custom_entry_read: bool,
     #[serde(default)]
@@ -2981,6 +2983,9 @@ enum DuplexFrame {
     },
     AppendEntry {
         entry: pi_rs_core::CustomEntry,
+    },
+    AppendUsage {
+        record: pi_rs_core::UsageRecord,
     },
     SendMessage {
         message: pi_rs_core::CustomMessage,
@@ -3477,6 +3482,7 @@ fn call_duplex_inner<T: serde::de::DeserializeOwned>(
                     | DuplexFrame::CheckedCall { .. }
                     | DuplexFrame::SendMessage { .. }
                     | DuplexFrame::AppendEntry { .. }
+                    | DuplexFrame::AppendUsage { .. }
                     | DuplexFrame::ListCustomEntries { .. }
                     | DuplexFrame::Ui { .. }
                     | DuplexFrame::Progress { .. })
@@ -3500,6 +3506,7 @@ fn call_duplex_inner<T: serde::de::DeserializeOwned>(
             has_progress: host.supports_progress(),
             has_custom_messages: host.supports_custom_messages(),
             has_custom_entries: host.supports_custom_entries(),
+            has_usage_records: host.supports_usage_records(),
             has_custom_entry_read: host.supports_custom_entry_read(),
             has_keyed_messages: host.supports_keyed_messages(),
             has_prevalidated_calls: host.supports_prevalidated_call_accounting(),
@@ -3557,6 +3564,16 @@ fn call_duplex_inner<T: serde::de::DeserializeOwned>(
                         biased;
                         _ = cancellation.cancelled() => Err("native extension cancelled during entry persistence".to_owned()),
                         result = host.append_entry(entry) => result,
+                    }
+                });
+                send(serde_json::to_value(response).map_err(|error| error.to_string())?)?;
+            }
+            Ok(Ok(DuplexFrame::AppendUsage { record })) => {
+                let response = runtime.block_on(async {
+                    tokio::select! {
+                        biased;
+                        _ = cancellation.cancelled() => Err("native extension cancelled during usage recording".to_owned()),
+                        result = host.append_usage(record) => result,
                     }
                 });
                 send(serde_json::to_value(response).map_err(|error| error.to_string())?)?;
@@ -3669,6 +3686,7 @@ struct RemoteHost {
     has_progress: bool,
     has_custom_messages: bool,
     has_custom_entries: bool,
+    has_usage_records: bool,
     has_custom_entry_read: bool,
     entry_lifetime: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)]
@@ -3714,6 +3732,31 @@ fn wire_prevalidated_calls(
         .collect();
     (calls, rejected)
 }
+impl RemoteHost {
+    async fn append_record(&self, frame: DuplexFrame) -> ExtensionResult<()> {
+        let io = self.io.clone();
+        let lifetime = self.entry_lifetime.clone();
+        #[cfg(test)]
+        let waiting = self.entry_waiting.clone();
+        tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            if let Some(waiting) = waiting {
+                let _ = waiting.send(());
+            }
+            let mut io = io
+                .lock()
+                .map_err(|_| "native extension connection lock failed")?;
+            if !lifetime.load(std::sync::atomic::Ordering::Acquire) {
+                return Err("extension callback has finished".into());
+            }
+            duplex_write_line(&mut io.1, &frame)?;
+            duplex_read_line::<ExtensionResult<()>>(&mut io.0)?
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+}
+
 #[async_trait::async_trait]
 impl ToolHost for RemoteHost {
     fn supports_custom_entry_read(&self) -> bool {
@@ -3759,26 +3802,20 @@ impl ToolHost for RemoteHost {
         if !self.supports_custom_entries() {
             return Err("custom entry persistence is unavailable".into());
         }
-        let io = self.io.clone();
-        let lifetime = self.entry_lifetime.clone();
-        #[cfg(test)]
-        let waiting = self.entry_waiting.clone();
-        tokio::task::spawn_blocking(move || {
-            #[cfg(test)]
-            if let Some(waiting) = waiting {
-                let _ = waiting.send(());
-            }
-            let mut io = io
-                .lock()
-                .map_err(|_| "native extension connection lock failed")?;
-            if !lifetime.load(std::sync::atomic::Ordering::Acquire) {
-                return Err("extension callback has finished".into());
-            }
-            duplex_write_line(&mut io.1, &DuplexFrame::AppendEntry { entry })?;
-            duplex_read_line::<ExtensionResult<()>>(&mut io.0)?
-        })
-        .await
-        .map_err(|error| error.to_string())?
+        self.append_record(DuplexFrame::AppendEntry { entry }).await
+    }
+    fn supports_usage_records(&self) -> bool {
+        self.has_usage_records
+            && self
+                .entry_lifetime
+                .load(std::sync::atomic::Ordering::Acquire)
+    }
+    async fn append_usage(&self, record: pi_rs_core::UsageRecord) -> ExtensionResult<()> {
+        if !self.supports_usage_records() {
+            return Err("usage recording is unavailable".into());
+        }
+        self.append_record(DuplexFrame::AppendUsage { record })
+            .await
     }
     fn supports_prevalidated_call_accounting(&self) -> bool {
         self.has_prevalidated_calls
@@ -3975,6 +4012,7 @@ fn serve_duplex(extension: Arc<dyn Extension>) -> Result<()> {
         has_progress: request.has_progress,
         has_custom_messages: request.has_custom_messages,
         has_custom_entries: request.has_custom_entries,
+        has_usage_records: request.has_usage_records,
         has_custom_entry_read: request.has_custom_entry_read,
         entry_lifetime: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         #[cfg(test)]
@@ -7304,6 +7342,7 @@ print(json.dumps({"version": 1, "response": {"Ok": response}}))
             has_progress: false,
             has_custom_messages: false,
             has_custom_entries: false,
+            has_usage_records: false,
             has_custom_entry_read: false,
             entry_lifetime: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             entry_waiting: None,
@@ -8573,7 +8612,7 @@ else:
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn executable_discovery_persists_custom_entry_in_session() {
+    async fn executable_discovery_persists_custom_entry_and_records_usage() {
         use std::os::unix::fs::PermissionsExt;
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("entry-hook");
@@ -8592,6 +8631,12 @@ else:
     assert json.loads(sys.stdin.readline())=={'Ok':None}
     print(json.dumps({'type':'list_custom_entries','custom_type':'fixture'}),flush=True)
     assert [r['entry']['data']['count'] for r in json.loads(sys.stdin.readline())['Ok']]==[1,7]
+    assert frame['has_usage_records']
+    usage={'input':10,'output':20,'cacheRead':30,'cacheWrite':40,'totalTokens':100,
+           'cost':{'input':0.1,'output':0.2,'cacheRead':0.3,'cacheWrite':0.4,'total':1}}
+    record={'kind':'subagent','provider':'fixture','model':'delegated','usage':usage,'note':'child session'}
+    print(json.dumps({'type':'append_usage','record':record}),flush=True)
+    assert json.loads(sys.stdin.readline())=={'Ok':None}
     print(json.dumps({'type':'complete','response':{'Ok':{'skillPaths':[],'promptPaths':[],'themePaths':[]}}}),flush=True)
 "##).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -8620,6 +8665,21 @@ else:
             .await
             .unwrap();
         let restored = pi_rs_core::Session::from_records(session.records().to_vec()).unwrap();
+        let stats = restored.statistics();
+        assert_eq!(
+            (
+                stats.tokens.input,
+                stats.tokens.output,
+                stats.tokens.cache_read,
+                stats.tokens.cache_write
+            ),
+            (10, 20, 30, 40)
+        );
+        assert_eq!(stats.cost, Some(1.0));
+        assert!(restored.current_messages().is_empty());
+        assert!(restored.branch().iter().any(|record| matches!(&record.event,
+            pi_rs_core::Event::UsageRecorded { record } if record.kind == "subagent" && record.note.as_deref() == Some("child session")
+        )));
         assert!(restored.branch().iter().any(|record| matches!(&record.event,
             pi_rs_core::Event::CustomEntry { entry } if entry.custom_type == "fixture" && entry.data == Some(serde_json::json!({"count":7}))
         )));
@@ -9679,6 +9739,7 @@ else:
             has_progress: false,
             has_custom_messages: false,
             has_custom_entries: false,
+            has_usage_records: false,
             has_custom_entry_read: false,
             entry_lifetime: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             entry_waiting: None,
@@ -9726,6 +9787,7 @@ else:
             has_progress: false,
             has_custom_messages: false,
             has_custom_entries: true,
+            has_usage_records: false,
             has_custom_entry_read: true,
             entry_lifetime: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             entry_waiting: Some(waiting),
