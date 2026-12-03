@@ -455,8 +455,9 @@ Anthropic Messages, OpenAI Responses, Gemini, and Bedrock report finalized
 blocks as their arguments become available. For models that only report final
 calls with response completion, the SDK matches them by call ID and emits ends
 then. A completion-only call gets a start and end at the first available index.
-If completion resolves a single block with a missing or partial ID, its original
-index is retained. Failures and cancellation can leave blocks open, and an
+For missing or partial IDs, the SDK retains original indices only when the
+pairs are fixed across all maximum one-to-one matches. Ambiguous calls receive
+synthesized indices. Failures and cancellation can leave blocks open, and an
 already-ended block can belong to a failed attempt.
 Use committed records to confirm which response was accepted.
 

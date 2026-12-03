@@ -637,3 +637,63 @@ async fn model_tool_completion_resolves_a_single_provisional_index() {
         assert_eq!(calls.try_recv().unwrap_err(), TryRecvError::Empty);
     }
 }
+
+#[tokio::test]
+async fn model_tool_completion_matches_only_unambiguous_provisional_indices() {
+    use pi_rs_core::ModelToolCallUpdate::{End, Start};
+
+    for (prefixes, calls, expected) in [
+        (
+            ["left_", "right_"],
+            ["right_3", "left_9"],
+            [Some(3), Some(9)],
+        ),
+        (
+            ["left_", "right_"],
+            ["left_9", "right_3"],
+            [Some(9), Some(3)],
+        ),
+        (
+            ["call_", "call_right_"],
+            ["call_right_3", "call_left_9"],
+            [Some(3), Some(9)],
+        ),
+        (["call_", "call_"], ["call_3", "call_9"], [None, None]),
+        (["call_", "call_"], ["call_3", "other_9"], [None, None]),
+        (["call_", "call_"], ["call_", "other_9"], [None, None]),
+    ] {
+        let calls = calls.map(|id| tool_call(id, "{}"));
+        let model = ScriptedModel::new(vec![
+            vec![
+                tool_fragment(9, prefixes[0], ""),
+                tool_fragment(3, prefixes[1], ""),
+                event(EnrichedModelEvent::Legacy(ModelEvent::Complete {
+                    calls: calls.to_vec(),
+                    usage: None,
+                })),
+            ],
+            vec![delta(0, "done"), end(0, "done"), complete()],
+        ]);
+        let mut session = SessionBuilder::new(Arc::new(model), "fixture")
+            .in_memory()
+            .unwrap();
+        let mut events = session.subscribe_model_tool_calls();
+        assert_eq!(session.prompt("generate tools").await.unwrap(), "done");
+        for (index, prefix) in [9, 3].into_iter().zip(prefixes) {
+            let event = events.try_recv().unwrap();
+            assert_eq!(event.index, index);
+            assert!(matches!(&event.update, Start { id, .. } if id == prefix));
+        }
+        for (fallback, (call, expected)) in calls.into_iter().zip(expected).enumerate() {
+            let index = expected.unwrap_or(fallback as u64);
+            if expected.is_none() {
+                let event = events.try_recv().unwrap();
+                assert_eq!(event.index, index);
+                assert!(matches!(&event.update, Start { id, .. } if id == &call.id));
+            }
+            let event = events.try_recv().unwrap();
+            assert_eq!((event.index, &event.update), (index, &End { call }));
+        }
+        assert_eq!(events.try_recv().unwrap_err(), TryRecvError::Empty);
+    }
+}
