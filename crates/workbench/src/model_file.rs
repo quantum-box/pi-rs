@@ -1,13 +1,15 @@
 //! Read explicit Pi model declarations into a host-authorized native catalog.
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::num::NonZeroU32;
 use std::path::{Component, PathBuf};
 
+use indexmap::IndexMap;
 use pi_rs::{
     CatalogModelCost, CatalogModelInfo, Error, HostAuthBuilder, HostCredential, HostCredentialKind,
     ModelCatalog, ModelCatalogBuilder, Result,
 };
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::auth_factory::{MAX_API_KEY_BYTES, expand_config_value, valid_api_key};
 use crate::model_factory::{ModelClientFactory, NativeModelApi, NativeRouteClient};
@@ -43,6 +45,8 @@ impl ModelFileReadGrants {
     /// and base URL when that combination is also granted. The file does not
     /// supply credentials, request headers or provider compatibility options
     /// to clients. There is no built-in lookup or network discovery.
+    /// For a repeated model ID on the same granted route, the last declaration
+    /// wins. A repeated ID that mixes granted and other routes fails the load.
     /// An explicit thinking-level map supplies catalog choices only.
     pub fn load(&self, factory: &ModelClientFactory) -> Result<ModelCatalog> {
         self.load_with_api_keys(factory, &[], |_, _| None)
@@ -151,11 +155,15 @@ impl ModelFileReadGrants {
         else {
             return Ok(catalog.build());
         };
-        let config: ModelFile =
-            serde_json::from_slice(&crate::models_json::normalize(text.as_bytes()))
-                .map_err(|_| Error::Config("invalid models file JSON".into()))?;
+        let normalized = crate::models_json::normalize(text.as_bytes());
+        // Serde also accepts positional arrays for derived structs. This
+        // file format requires an object with a named providers property.
+        if normalized.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
+            return Err(Error::Config("invalid models file JSON".into()));
+        }
+        let config: ModelFile = serde_json::from_slice(&normalized)
+            .map_err(|_| Error::Config("invalid models file JSON".into()))?;
         for (provider, routes) in authorized {
-            let mut clients = BTreeMap::new();
             let Some(value) = config.providers.get(provider) else {
                 continue;
             };
@@ -171,6 +179,8 @@ impl ModelFileReadGrants {
                 .get("modelOverrides")
                 .map(|value| value.as_object().ok_or_else(|| invalid_provider(provider)))
                 .transpose()?;
+            let mut selected = IndexMap::<_, SelectedModel>::new();
+            let mut ungranted_ids = BTreeSet::new();
             for model_value in models {
                 let route = RouteDeclaration::deserialize(model_value)
                     .map_err(|_| invalid_provider(provider))?;
@@ -179,16 +189,51 @@ impl ModelFileReadGrants {
                 }
                 let api = route.api.or(declaration.api);
                 let base = route.base_url.or(declaration.base_url);
-                let Some(key) = api.zip(base) else {
-                    continue;
-                };
-                let Some(grant) = routes.get(&key) else {
+                let Some((key, grant)) = api
+                    .zip(base)
+                    .and_then(|key| routes.get(&key).map(|grant| (key, *grant)))
+                else {
+                    if let Some(id) = model_value.get("id").and_then(Value::as_str) {
+                        if selected.contains_key(id) {
+                            return Err(conflicting_model_routes(provider));
+                        }
+                        ungranted_ids.insert(id);
+                    }
                     continue;
                 };
                 let model = ModelMetadata::deserialize(model_value)
                     .map_err(|_| invalid_provider(provider))?;
                 let id = model.id;
-                let mut metadata = model.metadata;
+                if ungranted_ids.contains(id)
+                    || selected
+                        .get(id)
+                        .is_some_and(|previous| previous.grant != grant)
+                {
+                    return Err(conflicting_model_routes(provider));
+                }
+                // Replacing an entry keeps its first position and discards the
+                // previous declaration's metadata and binding settings.
+                selected.insert(
+                    id,
+                    SelectedModel {
+                        key,
+                        grant,
+                        model_value,
+                        metadata: model.metadata,
+                    },
+                );
+            }
+            let mut clients = BTreeMap::new();
+            for (
+                id,
+                SelectedModel {
+                    key,
+                    grant,
+                    model_value,
+                    mut metadata,
+                },
+            ) in selected
+            {
                 let model_override = overrides.and_then(|overrides| overrides.get(id));
                 if let Some(value) = model_override {
                     let overrides = DisplayMetadata::deserialize(value)
@@ -196,9 +241,6 @@ impl ModelFileReadGrants {
                     metadata.apply_overrides(overrides);
                 }
                 let levels = metadata.thinking_levels();
-                if metadata.context_window == Some(0) || metadata.max_tokens == Some(0) {
-                    return Err(invalid_provider(provider));
-                }
                 let client = match clients.entry(key) {
                     Entry::Occupied(entry) => entry.into_mut(),
                     Entry::Vacant(entry) => entry.insert(client_for_route(
@@ -231,6 +273,19 @@ impl ModelFileReadGrants {
         }
         Ok(catalog.build())
     }
+}
+
+struct SelectedModel<'a> {
+    key: (&'a str, &'a str),
+    grant: &'a ModelFileRoute,
+    model_value: &'a Value,
+    metadata: DisplayMetadata,
+}
+
+fn conflicting_model_routes(provider: &str) -> Error {
+    Error::Config(format!(
+        "duplicate model identity across routes for provider {provider}"
+    ))
 }
 
 fn client_for_route(
@@ -287,8 +342,7 @@ fn invalid_provider(provider: &str) -> Error {
 
 #[derive(Deserialize)]
 struct ModelFile {
-    #[serde(default)]
-    providers: serde_json::Map<String, Value>,
+    providers: Map<String, Value>,
 }
 
 #[derive(Deserialize)]
@@ -318,8 +372,8 @@ struct ModelMetadata<'a> {
 #[serde(rename_all = "camelCase")]
 struct DisplayMetadata {
     name: Option<String>,
-    context_window: Option<u32>,
-    max_tokens: Option<u32>,
+    context_window: Option<NonZeroU32>,
+    max_tokens: Option<NonZeroU32>,
     reasoning: Option<bool>,
     thinking_level_map: Option<BTreeMap<String, Option<String>>>,
     input: Option<Vec<String>>,
@@ -360,8 +414,8 @@ impl DisplayMetadata {
         CatalogModelInfo {
             display_name: Some(self.name.unwrap_or_else(|| id.into())),
             api: Some(api.into()),
-            context_window: Some(self.context_window.unwrap_or(128_000)),
-            max_output_tokens: Some(self.max_tokens.unwrap_or(16_384)),
+            context_window: Some(self.context_window.map_or(128_000, NonZeroU32::get)),
+            max_output_tokens: Some(self.max_tokens.map_or(16_384, NonZeroU32::get)),
             reasoning: Some(self.reasoning.unwrap_or(false)),
             images: Some(
                 self.input

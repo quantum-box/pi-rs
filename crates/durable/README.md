@@ -473,6 +473,16 @@ not upstream's fine-grained operations or windowed view. There is no background
 queue or automatic termination on harness close. Individual frames and retained
 history are not byte-bounded.
 
+A `document::SessionDocument<T>` describes a current-only document family
+shared by conversations enrolled in the same `SessionMembership`. Read, edit,
+retire and migrate it through `SessionTransaction`. Conflicting edits or
+membership changes reject the enclosing commit. Forks share the current value
+with the parent through the inherited membership. A migration keeps the
+incarnation ID, and recreating after retirement assigns a new ID. The store
+replaces the current payload and retains no historical document snapshots for
+these addresses.
+
+
 Nested tool calls are journaled by parent operation and call order. The standalone
 `NestedHost::call_keyed` API also accepts explicit caller-scoped keys and reuses
 completed results across reordered replay, rejecting a changed tool or arguments.
@@ -496,6 +506,15 @@ The host configures the child model and tool allowlist at registration. The
 calling task owns the child and reopening reuses the same conversation and
 submission. A successful result includes the answer and `conversationId`.
 The call uses the registered wait timeout and parent abort drains the child.
+
+`ConversationView::foreground_subagents` lists the active tool's 16 most
+recently admitted foreground conversations. `watch_view` reports changes to
+that list, including before a child answers. A host can attach a separate view
+watch to a listed ID. The Durable RPC stream sends
+`durable_foreground_subagents` with `conversationIds`. Its
+`get_foreground_subagent` request takes a tool-owned foreground `conversationId` of the parent, including
+a settled child, and returns
+up to 32 recent native messages with the child's live model and tool output.
 
 Ordinary nested calls support `ToolHost::call_with_cancellation`. Cancelling a
 new call during preparation records a skipped result at its original position.

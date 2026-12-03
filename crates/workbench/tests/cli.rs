@@ -4849,21 +4849,27 @@ else:
 fn rpc_notifies_native_extensions_of_actual_model_and_thinking_changes() {
     use std::os::unix::fs::PermissionsExt;
     let directory = tempfile::tempdir().unwrap();
+    let gate = TcpListener::bind("127.0.0.1:0").unwrap();
+    gate.set_nonblocking(true).unwrap();
     std::fs::write(
         directory.path().join("models.json"),
         json!({"providers":{"ollama":{"models":[
-            {"id":"alpha", "reasoning":true}, {"id":"beta", "reasoning":true}
+            {"id":"alpha", "reasoning":true}, {"id":"beta", "reasoning":true},
+            {"id":"gamma", "reasoning":false}
         ]}}})
         .to_string(),
     )
     .unwrap();
     let extension = directory.path().join("selection.py");
     std::fs::write(&extension, r##"#!/usr/bin/env python3
-import json, os, sys
+import json, os, socket, sys
 request = json.load(sys.stdin)
 if request['type'] == 'describe':
     result = {'id':'selection', 'dependencies':[], 'commands':[], 'tools':[], 'lifecycle_hook':True, 'model_selection_hook':True}
 elif request['type'] == 'lifecycle':
+    if request['event']['type'] == 'thinking_level_select' and request['event']['level'] == 'low':
+        with socket.create_connection(('127.0.0.1', int(os.environ['SELECTION_GATE_PORT'])), timeout=15) as gate:
+            assert gate.recv(1) == b'R'
     with open(os.path.join(os.environ['PI_RS_HOME'], 'events.jsonl'), 'a') as log:
         log.write(json.dumps(request['event']) + '\n')
     result = None
@@ -4875,6 +4881,10 @@ print(json.dumps({'version':1, 'response':{'Ok':result}}))
     let mut child = Command::new(env!("CARGO_BIN_EXE_pi"))
         .current_dir(directory.path())
         .env("PI_RS_HOME", directory.path())
+        .env(
+            "SELECTION_GATE_PORT",
+            gate.local_addr().unwrap().port().to_string(),
+        )
         .args([
             "--mode",
             "rpc",
@@ -4907,14 +4917,38 @@ print(json.dumps({'version':1, 'response':{'Ok':result}}))
             }
         }
     });
+    let mut thinking_hook: Option<TcpStream> = None;
     for request in [
         json!({"id":"think", "type":"set_thinking_level", "level":"low"}),
         json!({"id":"same-think", "type":"set_thinking_level", "level":"low"}),
         json!({"id":"model", "type":"set_model", "provider":"ollama", "modelId":"beta"}),
         json!({"id":"same-model", "type":"set_model", "provider":"ollama", "modelId":"beta"}),
+        json!({"id":"clamp", "type":"set_model", "provider":"ollama", "modelId":"gamma"}),
+        json!({"id":"same-clamp", "type":"set_model", "provider":"ollama", "modelId":"gamma"}),
     ] {
         writeln!(input, "{request}").unwrap();
         input.flush().unwrap();
+        if request["id"] == "model" {
+            // The earlier thinking RPC must acknowledge while its extension
+            // is still blocked. Give the subsequent model hook the chance to
+            // overtake it before releasing the gate, as it did on main.
+            let wait_until = Instant::now() + Duration::from_secs(2);
+            let early = loop {
+                match receive.recv_timeout(wait_until.saturating_duration_since(Instant::now())) {
+                    Ok(value) if value["type"] == "response" && value["id"] == "model" => {
+                        break Some(value);
+                    }
+                    Ok(_) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break None,
+                    Err(error) => panic!("RPC stopped with the thinking hook held: {error}"),
+                }
+            };
+            thinking_hook.take().unwrap().write_all(b"R").unwrap();
+            if let Some(response) = early {
+                assert_eq!(response["success"], true, "{response}");
+                continue;
+            }
+        }
         loop {
             let response = receive
                 .recv_timeout(Duration::from_secs(20))
@@ -4926,6 +4960,24 @@ print(json.dumps({'version':1, 'response':{'Ok':result}}))
                 assert_eq!(response["success"], true, "{response}");
                 break;
             }
+        }
+        if request["id"] == "think" {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            thinking_hook = Some(loop {
+                match gate.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => {
+                        let _ = child.kill();
+                        panic!("thinking hook did not connect: {error}");
+                    }
+                }
+            });
         }
     }
     writeln!(input, "{{\"type\":\"shutdown\"}}").unwrap();
@@ -4942,7 +4994,7 @@ print(json.dumps({'version':1, 'response':{'Ok':result}}))
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events.len(), 4, "{events:?}");
     assert_eq!(
         events[0],
         json!({"type":"thinking_level_select", "level":"low", "previousLevel":"off"})
@@ -4951,6 +5003,14 @@ print(json.dumps({'version':1, 'response':{'Ok':result}}))
     assert_eq!(events[1]["previousModel"]["id"], "alpha");
     assert_eq!(events[1]["model"]["id"], "beta");
     assert_eq!(events[1]["source"], "set");
+    assert_eq!(
+        events[2],
+        json!({"type":"thinking_level_select", "level":"off", "previousLevel":"low"})
+    );
+    assert_eq!(events[3]["type"], "model_select");
+    assert_eq!(events[3]["previousModel"]["id"], "beta");
+    assert_eq!(events[3]["model"]["id"], "gamma");
+    assert_eq!(events[3]["source"], "set");
 }
 
 #[cfg(unix)]
@@ -6219,6 +6279,255 @@ async fn headless_streams_delimit_retried_model_attempts() {
             assert_eq!(end["messages"], json!([events[9]["message"]]));
         }
     }
+}
+
+fn session_directory_probe(workspace: &std::path::Path, agent: &std::path::Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+    command
+        .current_dir(workspace)
+        .env("PI_RS_HOME", agent)
+        .env_remove("PI_CODING_AGENT_SESSION_DIR")
+        .args(["--mode", "rpc", "--offline", "--no-extensions", "--no-mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
+fn assert_session_directory_save_and_continue(
+    command: impl Fn() -> Command,
+    workspace: &std::path::Path,
+    expected: &std::path::Path,
+) {
+    let run = |continuing| {
+        let mut command = command();
+        if continuing {
+            command.arg("--continue");
+        }
+        let mut child = command.spawn().unwrap();
+        let mut input = child.stdin.take().unwrap();
+        if !continuing {
+            writeln!(
+                input,
+                "{}",
+                json!({"type": "set_session_name", "id": "name", "name": "Path parity"})
+            )
+            .unwrap();
+        }
+        writeln!(
+            input,
+            "{}",
+            json!({"type": "get_state", "id": "state", "includeNative": true})
+        )
+        .unwrap();
+        drop(input);
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{expected:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let state = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|reply| reply["id"] == "state")
+            .unwrap();
+        assert_eq!(state["success"], true, "{state}");
+        state["data"].clone()
+    };
+
+    let created = run(false);
+    let reported = workspace.join(created["sessionFile"].as_str().unwrap());
+    assert!(reported.is_file(), "{reported:?}");
+    let parent = reported.parent().unwrap().canonicalize().unwrap();
+    assert!(
+        expected.is_dir(),
+        "expected {expected:?}, actual {parent:?}"
+    );
+    assert_eq!(parent, expected.canonicalize().unwrap());
+    let resumed = run(true);
+    assert_eq!(resumed["sessionId"], created["sessionId"]);
+    assert_eq!(resumed["sessionName"], "Path parity");
+    let resumed_file = workspace.join(resumed["sessionFile"].as_str().unwrap());
+    assert_eq!(
+        resumed_file.canonicalize().unwrap(),
+        reported.canonicalize().unwrap()
+    );
+}
+
+#[test]
+fn session_directory_paths_save_and_continue_with_pi_precedence() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let workspace = root.path().join("project");
+    let agent = root.path().join("agent");
+    for directory in [&home, &workspace, &agent] {
+        std::fs::create_dir(directory).unwrap();
+    }
+    let absolute = root.path().join("absolute sessions");
+    let uri = reqwest::Url::from_file_path(root.path().join("URL sessions")).unwrap();
+
+    for (setting, environment, cli, expected) in [
+        (
+            "~/settings-sessions",
+            None,
+            None,
+            home.join("settings-sessions"),
+        ),
+        (
+            "unused-setting",
+            Some("~/env-sessions"),
+            None,
+            home.join("env-sessions"),
+        ),
+        (
+            "unused-setting",
+            Some("~/unused-env"),
+            Some("~/cli-sessions"),
+            home.join("cli-sessions"),
+        ),
+        (
+            "../outside-sessions",
+            None,
+            None,
+            root.path().join("outside-sessions"),
+        ),
+        (absolute.to_str().unwrap(), None, None, absolute.clone()),
+        (uri.as_str(), None, None, root.path().join("URL sessions")),
+        (
+            "~/empty-overrides",
+            Some(""),
+            Some(""),
+            home.join("empty-overrides"),
+        ),
+        ("~", None, None, home.clone()),
+        (
+            "~/legacy-sessions",
+            None,
+            Some("./~/legacy-sessions"),
+            workspace.join("~/legacy-sessions"),
+        ),
+    ] {
+        std::fs::write(
+            agent.join("settings.json"),
+            json!({"sessionDir": setting}).to_string(),
+        )
+        .unwrap();
+        assert_session_directory_save_and_continue(
+            || {
+                let mut command = session_directory_probe(&workspace, &agent);
+                command.env("HOME", &home).env("USERPROFILE", &home);
+                if let Some(value) = environment {
+                    command.env("PI_CODING_AGENT_SESSION_DIR", value);
+                }
+                if let Some(value) = cli {
+                    command.args(["--session-dir", value]);
+                }
+                command
+            },
+            &workspace,
+            &expected,
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn session_directory_home_join_removes_parent_components_before_following_links() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let workspace = root.path().join("project");
+    let agent = root.path().join("agent");
+    let target = root.path().join("other/nested");
+    for directory in [&home, &workspace, &agent, &target] {
+        std::fs::create_dir_all(directory).unwrap();
+    }
+    std::os::unix::fs::symlink(&target, home.join("alias")).unwrap();
+    std::fs::write(
+        agent.join("settings.json"),
+        json!({"sessionDir": "~/alias/../sessions"}).to_string(),
+    )
+    .unwrap();
+    assert_session_directory_save_and_continue(
+        || {
+            let mut command = session_directory_probe(&workspace, &agent);
+            command.env("HOME", &home).env("USERPROFILE", &home);
+            command
+        },
+        &workspace,
+        &home.join("sessions"),
+    );
+    assert!(!root.path().join("other/sessions").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn session_directory_uses_account_home_without_home_environment() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("project");
+    let agent = root.path().join("agent");
+    let expected = root.path().join("sessions");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::create_dir(&agent).unwrap();
+    // Anchor the expanded account home at the filesystem root before
+    // descending into the fixture, so the test writes only to its temp dir.
+    let relative = expected.strip_prefix("/").unwrap();
+    let setting = format!("~/{}/{}", "../".repeat(64), relative.display());
+    std::fs::write(
+        agent.join("settings.json"),
+        json!({"sessionDir": setting}).to_string(),
+    )
+    .unwrap();
+    assert_session_directory_save_and_continue(
+        || {
+            let mut command = session_directory_probe(&workspace, &agent);
+            command.env_remove("HOME").env_remove("USERPROFILE");
+            command
+        },
+        &workspace,
+        &expected,
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn session_directory_with_empty_home_resolves_relative_suffix_and_bare_tilde() {
+    use sha2::{Digest, Sha256};
+
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("project");
+    let agent = root.path().join("agent");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::create_dir(&agent).unwrap();
+    std::fs::write(
+        agent.join("settings.json"),
+        json!({"sessionDir": "~/nested/../sessions"}).to_string(),
+    )
+    .unwrap();
+    let command = || {
+        let mut command = session_directory_probe(&workspace, &agent);
+        command.env("HOME", "");
+        command
+    };
+    assert_session_directory_save_and_continue(command, &workspace, &workspace.join("sessions"));
+
+    let hash = Sha256::digest(
+        workspace
+            .canonicalize()
+            .unwrap()
+            .as_os_str()
+            .as_encoded_bytes(),
+    );
+    assert_session_directory_save_and_continue(
+        || {
+            let mut command = command();
+            command.args(["--session-dir", "~"]);
+            command
+        },
+        &workspace,
+        &agent.join("sessions").join(format!("{hash:x}")),
+    );
 }
 
 #[test]

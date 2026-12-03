@@ -566,11 +566,41 @@ models. The alternative level is `off`, and legacy custom
 `thinkingFormat: ant-ling` uses the same wire toggle. Live acceptance with an Ant
 Ling account remains open.
 
+### Baseten decision models
+
+Codemode exposes Baseten's bison-1, groundhog-1, elephant-1, mammoth-1,
+and joey-1 as classifiers through `models.classify()`. Their
+`decision-models/baseten-…-latest` IDs use
+`https://inference.baseten.co/v1/systemone` and `BASETEN_API_KEY` or the saved
+official Baseten provider key. Images go into the request state as data URLs
+without the TypeSafe opt-in header. Custom endpoints retain the wire format
+and require credentials scoped to their own route. Without a provider
+`baseUrl`, a single URL explicitly shared by all configured models binds the
+provider key and headers to the matching chat, classifier, and image routes.
+When model-level URLs are used, differing URLs or an omitted URL leave the
+shared credentials unbound. Official Baseten routes can still use
+`BASETEN_API_KEY`.
+
+The entries follow [Pi commit `1a6fcaeb09`](https://github.com/earendil-works/pi/commit/1a6fcaeb09e7f809daa6f35855515780cd24239f)
+and the [published Pi classifier catalog revision](https://pi.dev/api/models/revisions/sha256-3eedf0d8fcb16b2b3ef4ff8ac176e96daff98e9260638841025afbd5b020eb3a?types=classifier).
+Bison has a 135,168-token input window. The other four have 16,384-token
+input windows.
+
 ### OpenCode Zen and Go
 
 The pinned Pi CLI defaults to Kimi K2.6 for Zen and Kimi K3 for Go.
-OpenCode Zen's two pinned Jev classifiers are discoverable through Codemode,
-using its official System One endpoint and `OPENCODE_API_KEY`.
+Codemode exposes `jev-1.14`, `gemini-decision-1`, and
+`gpt-6-luna-decision` for both providers. Zen also exposes `jev-1.13` and
+`jev-1.13-free` with 64,000-token context windows. All eight entries accept
+text and images and use `OPENCODE_API_KEY` on their respective System One
+endpoints. Images travel as data URLs in the state without the TypeSafe image
+opt-in header. Gemini Decision 1 preserves MIME types in mixed requests with
+PNG, JPEG, WebP, HEIC, HEIF, GIF, BMP, and TIFF images. Go requests use the Go
+subscription endpoint. When model-level URLs identify a single custom Go
+endpoint, configured provider keys and headers
+stay bound to it. The environment key applies to the official endpoint.
+The bundled metadata follows [Pi commit `f6b8d974f`](https://github.com/earendil-works/pi/commit/f6b8d974f)
+and its [models.dev v2 catalog source](https://models.dev/experimental/v2.0/api.json).
 
 OpenCode Zen and Go expose the 84 and 33 chat models from Pi AI v1.6.0,
 respectively, using `OPENCODE_API_KEY`. The model selects the Messages, Gemini, Chat
@@ -998,6 +1028,30 @@ results stay on the existing record stream. The JavaScript browser wrapper
 continues to return completed prompt and resume results.
 [Pinned Pi event dispatch](https://github.com/earendil-works/pi/blob/bf3f6a2228710cf457604f74b0aceb7bcc8a6b9e/packages/coding-agent/src/core/agent-session.ts#L1209-L1213)
 
+
+### SDK compaction events
+
+The native SDK exposes live manual, threshold, and overflow compaction on
+`AgentSession::subscribe_compaction()`. Manual start precedes compaction
+preparation. Automatic start follows the native eligibility checks. A successful
+end follows the committed compaction and its lifecycle callbacks. Failed and
+cancelled model summaries publish their end before failure callbacks, with an
+error message for failures.
+Successful overflow recovery reports whether the turn proceeds to a new
+attempt. If that turn still overflows, the exhausted recovery reports a failed
+end without starting another compaction. These events follow
+[Pi's public session events](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/coding-agent/src/core/agent-session.ts#L210-L251).
+
+Summary retries use the session retry settings and host request and output
+budgets. Context overflow stays on the compaction recovery path. Scheduled,
+attempt start, and finished notifications are part of the compaction stream.
+Cancelling or dropping a running compaction future completes the retry and
+compaction notifications. Once the compaction is committed, the end carries its
+saved result even if a lifecycle callback has not finished. The Rust result carries the native journal entry and its
+retention boundary. Native recovered summaries are observable when they are
+committed after resume. The regular session stream continues to publish its
+existing journal records and run events.
+
 ### SDK assistant content streaming
 
 Native Rust hosts can opt in to ordered, indexed text and reasoning starts,
@@ -1008,6 +1062,65 @@ only item events supplied by the provider. The journal remains the source of
 committed assistant content. The JavaScript browser wrapper exposes completed
 prompt and resume results.
 [Pinned Pi assistant event forwarding](https://github.com/earendil-works/pi/blob/bf3f6a2228710cf457604f74b0aceb7bcc8a6b9e/packages/agent/src/agent-loop.ts#L424-L449)
+
+### SDK model tool-call streaming
+
+Pi forwards `toolcall_start`, `toolcall_delta`, and `toolcall_end` during
+assistant message updates. Pi uses positions in the partial message content
+array. The Rust SDK exposes the same position as `contentIndex` and retains
+the existing provider `index` and request UUID. For Anthropic Messages and
+OpenAI Responses, block starts establish positions. The Gemini adapter
+groups contiguous text or thinking parts, the Bedrock adapter counts wire
+blocks as they open, and Pi Messages supplies the position directly. Text, thinking, and
+tools share the same occupied positions, including provider blocks that open
+without a visible text fragment. The tracker compresses adjacent positions and
+legacy hints into runs. Sparse layouts retain their exact positions throughout
+the request attempt, with tracking memory proportional to the number of runs.
+Custom models with only unindexed fragments use contiguous runs of the
+same kind because they supply no block boundaries.
+
+The SDK publishes authoritative raw arguments at the provider block boundary
+for Anthropic Messages, OpenAI Responses, Gemini, Bedrock, and Pi Messages, or
+on successful model completion when only the terminal call list is available.
+The dedicated `subscribe_model_tool_calls()` stream has its own buffer. A receiver
+added during a model attempt receives future updates in that attempt. The SDK
+tracks the layout from the start of the attempt so positions include blocks
+that arrived before subscription. Direct `Agent` runs outside the SDK event scope
+omit that tracking, including when called from an SDK model. A nested SDK
+session publishes to its own stream. Failed or aborted attempts can leave
+blocks open, and model block completion carries display data independently of
+subsequent execution.
+
+For OpenAI Responses function calls, `function_call_arguments.done` sets the
+provisional arguments. Later deltas can still extend them until a valid
+`output_item.done` finalizes the call. Once finalized, the item snapshot
+is authoritative for SDK End, model completion, and provider replay, even
+if the terminal response repeats different arguments. A missing, null, or
+empty item argument field uses the accumulated bytes when they form complete
+JSON. Otherwise, the terminal fallback remains available. Other non-string
+item values are invalid. Corrections that replace earlier bytes have no
+append-only delta. Legacy stream consumers
+can read the final value from `ModelEvent::Complete`.
+
+For servers that omit a valid item snapshot, pi-rs also accepts arguments
+from a successful terminal response when they extend incomplete fragments
+or match an existing complete argument snapshot. This fallback compares
+JSON decimal values exactly and rejects contradictory complete snapshots.
+An output-token limit still marks the turn as truncated, so the agent
+declines to execute its tool calls.
+[Pi event contract](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/ai/src/types.ts#L842-L866)
+[Pi Responses block indexing and finalization](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/ai/src/api/openai-responses-shared.ts#L595-L619)
+[Pi retry handling](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/coding-agent/src/core/agent-session.ts#L3985-L4023)
+[Pi Gemini function-call events](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/ai/src/api/google-generative-ai.ts#L214-L229)
+[Pi Bedrock block closure](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/ai/src/api/bedrock-converse-stream.ts#L785-L803)
+[Pi Messages tool closure](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/ai/src/api/pi-messages.ts#L280-L289)
+
+The OpenAI adapter treats empty or malformed item arguments as provisional and
+uses the terminal response when it supplies the arguments. Anthropic validates malformed
+tool arguments before accepting a successful response, while a subsequent
+provider error retains its retry classification.
+[Pi Responses item closure](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/ai/src/api/openai-responses-shared.ts#L815-L828)
+[Pi Anthropic block closure](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/ai/src/api/anthropic-messages.ts#L964-L973)
 
 ### Executable cross-tool renderers
 
@@ -1497,9 +1610,50 @@ one new handshake and one retry. Loopback checks cover reusing the original
 arguments and native operation ID, stopping after a second 404, and sending
 only one tool request on HTTP 503.
 
-For servers implementing the 2026-07-28 protocol, set
-`"protocolVersion": "2026-07-28"` on the server entry in `mcp.json` to use
-`server/discover` and subscribe to tool catalog changes. Legacy stdio servers
+For MCP 2026-07-28, set `"protocol": "2026-07-28"` in the server entry
+to start with `server/discover`. The existing pi-rs spelling
+`"protocolVersion": "2026-07-28"` still works. When both fields are supplied,
+a non-null `protocolVersion` wins, including when its value is unsupported.
+With neither field set, or with `"protocol": "auto"`, native sends
+`initialize` first. It tries `server/discover` after a matching JSON-RPC
+rejection, an invalid result in a matching initialize response, a valid
+initialize result selecting the stateless revision, or HTTP 400 on the
+initialize POST. Other HTTP failures, broken connections before a rejection,
+unmatched replies, and request timeouts do not select discovery. HTTP
+discovery reuses the client and its proxy and authentication configuration
+with a fresh MCP transport and no legacy session ID. For stdio, discovery
+first uses the same process. If that attempt fails with a rejection or
+connection loss, an omitted protocol setting permits one fresh process.
+Explicit `"auto"` and a discovery timeout suppress this restart. Each
+discovery attempt sends one request for 2026-07-28, even if a -32022 rejection
+lists the same revision in `data.supported`. A JSON-RPC rejection can trigger
+the implicit stdio restart. A successful discovery response listing only
+other revisions does not trigger a restart after a definite stateless signal.
+The first native request keeps ID 0 for older stdio servers. Discovery on
+the same process continues with the next small ID. On HTTP, server requests
+on that request's SSE stream retain their association after ID translation.
+SEP-2260 still rejects restricted requests on unrelated streams. Stdio
+continues to use rmcp's pending-request check because it shares one stream.
+Cancellation preserves the sender's request ID space on both transports.
+Only canonical unsigned decimal strings such as "0" and "8" can match
+numeric client IDs. Server-originated request IDs retain their exact types
+and spelling, including leading zeroes or signs.
+In stateless discovery, native handles inbound cancellations as Pi does.
+It looks up server-originated requests by exact ID and subscriptions by
+normalized client ID. A matching cancellation can end both operations.
+Stdio client cancellations send the original outbound wire ID. Modern HTTP
+cancellations close the corresponding response stream.
+[Pinned Pi receive behavior](https://github.com/earendil-works/pi/blob/c4031cfac9e6cea7141c73dc2548c5c2eef301fd/packages/mcp/src/client.ts#L903-L907).
+Native accepts the upstream legacy revisions and retains 2025-01-01 for
+existing servers that advertise it. An initialize result selecting any
+other unrecognized revision fails before `notifications/initialized`.
+Native
+keeps its 10-second timeout cap per stdio startup attempt and across the
+HTTP startup sequence, along with its existing HTTP retry policy.
+[Pinned Pi negotiation](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/mcp/src/client.ts#L352-L389)
+and [stdio restart](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/coding-agent/src/extensions/mcp/runtime.ts#L357-L392).
+
+Legacy stdio servers
 can send tool-list notifications after the default initialize handshake.
 Unchanged notified catalogs are reused for up to 30 seconds. Legacy HTTP
 servers and connections without an acknowledged subscription keep polling at
@@ -1780,9 +1934,14 @@ The pi-rs `literal` flag preserves the key verbatim.
 
 Each load reads the file afresh and leaves existing clients and snapshots
 usable. The caller owns the lifetime of each client and should load the file
-off the UI thread. Unresolved variable or command references and OAuth entries
-leave the route unconfigured. The SDK host controls ambient environment access,
-OAuth, and any credential writes.
+off the UI thread. A saved empty API-key string leaves only its route
+unconfigured, including when `literal` is set. This matches upstream Pi's
+treatment of an empty stored key as unavailable for authentication. Unresolved
+variable or command references and OAuth entries also leave the route
+unconfigured. The SDK rejects the entire new snapshot if an applicable API key
+has the wrong JSON type or violates SDK key validation, including nonempty keys
+with whitespace or control characters. The SDK host controls ambient environment
+access, OAuth, and any credential writes.
 
 For SDK reloads, the host loads one immutable credential snapshot and builds a
 complete replacement with `ModelClientFactory::catalog` before publishing it.
@@ -1797,12 +1956,22 @@ refresh. See [the embedding guide](sdk-embedding.md#reload-saved-keys-and-model-
 Embedded hosts can build an immutable catalog with
 `pi_rs_workbench::model_file::ModelFileReadGrants`. An explicit file path and
 exact provider, API, and declared base URL grants select custom chat models
-from Pi-format JSON with line comments and trailing commas. Provider fields
+from a Pi-format JSON object with a required `providers` object. Line comments
+and trailing commas are accepted. Provider fields
 are inherited unless the model
 overrides them. The grant supplies the actual request endpoint and the model
-factory supplies its exact credential. The import applies descriptive
-`modelOverrides` to selected declarations, including partial prices and
-per-key `thinkingLevelMap` overrides. An explicit map exposes Pi's ordered
+factory supplies its exact credential. Repeated chat IDs on the same exact
+granted route use the last declaration, with no metadata or thinking settings
+carried over from the earlier declaration. `modelOverrides` apply to the
+selected declaration, including partial prices and per-key `thinkingLevelMap`
+overrides. A zero token limit on any granted declaration or its selected
+override fails the load before it can be hidden by a later value.
+[Pi model composition](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/coding-agent/src/core/provider-composer.ts#L305-L345).
+If a repeated chat ID has a granted declaration and another on a different
+or ungranted route, the entire load fails, regardless of order. Standalone
+ungranted declarations remain outside the catalog. This applies to both
+`load` and `snapshot`. Direct catalog registrations still reject duplicate
+identities. An explicit map exposes Pi's ordered
 selectable levels through `ModelCatalog::thinking_levels`. Null entries
 disable levels, extended levels require a mapping, and a non-reasoning model
 with a map exposes only `off`; binding rejects an explicit off string that cannot be sent. Declarations without a map retain `None`.
@@ -2066,9 +2235,9 @@ loading. Prompt templates accept Pi string `argument-hint` frontmatter; native m
 completion displays the hint before the description and inserts only the command
 name. Built-in and skill candidates take precedence over same-named templates. Completion
 descriptions use Pi's single-line normalization, selected and muted theme roles,
-and narrow-width visibility. Native completion still opens on explicit Tab and
-inserts a sole match directly, rather than reproducing Pi's continuously displayed
-autocomplete.
+and narrow-width visibility. The native editor opens command-name completion
+while typing a leading slash. Tab also opens completion. The editor handles
+cursor movement when a completion list is visible.
 Prompt template parsing strips one leading BOM and applies ECMAScript trim to
 the body after frontmatter. When no explicit description is present, the first
 nonblank line uses ECMAScript whitespace rules and the first 60 UTF-16 code
@@ -2748,8 +2917,31 @@ session ID validation remain in force, and arguments after `--` remain prompt
 text. Parser regressions cover these cases; a CLI fixture verifies that only
 the last named session is created.
 
+Session storage uses the first nonempty value from `--session-dir`,
+`PI_CODING_AGENT_SESSION_DIR`, and the `sessionDir` setting. The selected
+path expands `~` and `~/…` to the home directory, using the OS account
+home when the environment does not override it. On Unix, an explicitly
+empty `HOME` makes `~/sessions` relative to the invocation directory and
+a bare `~` selects default session storage. Dot components in an expanded
+`~/…` path are normalized before following filesystem links.
+Local `file://` URLs convert to filesystem paths. Other relative paths
+resolve from the invocation directory. Creation and `--continue` use
+the same directory, as in
+[Pi's session startup](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/coding-agent/src/main.ts#L741-L751).
+
+Older pi-rs versions could save `~/sessions` under a literal `~` directory
+inside the invocation directory. Existing journals stay where they were
+written. From that original directory, use
+`pi --session-dir './~/sessions' --continue` to resume the latest old
+session, or pass a specific journal's absolute path to `--session`.
+To consolidate storage, close the session, copy its JSONL journal into
+the expanded home directory without overwriting any existing file, and
+verify the copy opens before removing the original.
+
 Root CLI invocations report Pi-style argument diagnostics whether or not
-help or version was requested. A missing value for a Pi long option with no
+help or version was requested. A bare `-` reports `Unknown option: -` before
+startup or export. Options that consume it as a value and the `--` delimiter
+preserve it literally. A missing value for a Pi long option with no
 dedicated parse error is reported along with any unrecognized long options,
 in their first-occurrence order after checking registered extension flags.
 Model listing reports these diagnostics on stderr and still lists the models.
@@ -3325,6 +3517,36 @@ and application and completion bindings continue through the host. Reset by
 omitting `component` or sending `null`. A response-capable interactive callback
 can use `getEditorComponent` to read the descriptor or receive null for the
 default. Headless RPC treats both requests as local no-ops.
+
+Native extensions can register dynamic autocomplete callbacks or a bounded
+catalog in both terminal modes. Callback registrations acknowledge acceptance
+and can be released by key. Typing a trigger token or requesting Tab completion
+runs asynchronous `GetSuggestions`; selection runs `ApplyCompletion` against
+the original draft. Older responses are discarded on edits and release.
+The last registered callback wraps earlier callbacks and the native fallback.
+`Next` continues with the same input. `Delegate` can forward rewritten
+lines and cursor, force, item, or prefix, and `AfterDelegate` can repeat the
+lower call or replace its result. The terminal calculates built-in and catalog
+fallback for the forwarded snapshot and keeps a delegated null distinct from
+falling through on the original snapshot. Application of a callback's
+suggestions uses Pi's combined provider semantics on the supplied draft and
+cursor, including virtual prefixes. Built-in slash candidates passed to a callback carry bare command names,
+which the combined application prefixes with a slash. Quoted built-in directory
+candidates carry slash-terminated labels, so forwarded application leaves the
+cursor inside the closing quote for continued completion. Unmodified native
+built-in and catalog results retain their native display and insertion behavior. Native UTF-8 drafts retain their
+text if the upstream operation would split a UTF-16 surrogate pair. The
+dynamic default remaps intact paste payloads into forwarded drafts, computes
+against their visible markers, and projects the edit back into expanded text.
+Bounds at the markers protect the pasted payload even when a virtual prefix
+reaches into a marker. An ambiguous placement yields no delegated default
+edit. A virtual prefix must start with
+`/` for Enter to submit a command. Static and default `#` triggers enter the same callback chain. Confirmed application serializes later input
+behind the selected edit. Static catalog registration acknowledges rejection
+with false and retains null for success. The executable protocol carries
+serializable continuation state across fresh request processes. Native
+callbacks use UTF-8 byte offsets and can express a full editor replacement
+as one edit. The terminal keeps its native built-in insertion conventions.
 
 Replacement and restoration use the existing draft buffer and callbacks.
 Expanded paste text, cursor, undo history, autocomplete, and open dialog
@@ -4626,6 +4848,13 @@ session. It reflects committed journal state. Input still in the SDK control
 channel appears once committed, and a journal in use returns the same busy error
 as other synchronous snapshots.
 
+Clearing through idle `AgentSession::clear_queued_inputs` or active
+`SessionControl::clear_queued_inputs` publishes `SessionEvent::QueueUpdated`
+with empty steering and follow-up lists after the clear record, if one was
+needed. A successful clear publishes the snapshot even when the queue was
+already empty. A failed journal write publishes no clear update. This follows
+[Pi's clear-then-notify order](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/coding-agent/src/core/agent-session.ts#L2627-L2640).
+
 ### SDK statistics checkpoint
 
 `Session::statistics` and `AgentSession::statistics` expose the same typed,
@@ -5002,6 +5231,16 @@ binding and emits only the thinking selection hook. Native journals preserve a
 binding ID so hosts can restore distinct clients for repeated selections at the
 same level. The SDK leaves global defaults to the host. Native RPC retains its
 host-managed capability and provider resolution.
+Native RPC acknowledges a thinking change after queueing its extension
+notification, including during streaming. Native selection callbacks run in
+mutation order, so a subsequent model callback waits for earlier thinking
+callbacks. The model notification's 15-second completion guard starts on
+dispatch, and the lifecycle runner's shorter callback budget still applies.
+Expiry reports an RPC error even though the selection is already committed. Normal shutdown and session replacement allow up to 15 seconds for
+accepted notifications to drain before the shutdown hook. Interruption or
+drain expiry cancels the remaining notifications and reports why. Pi starts
+the thinking notification before the model notification and allows
+asynchronous extension handlers to overlap.
 [Pinned Pi thinking-level implementation](https://github.com/earendil-works/pi/blob/db79712854e5154f48f10564c3f235abadfcefdc/packages/coding-agent/src/core/agent-session.ts#L2782-L2857)
 
 Scope diagnostics warn about unmatched patterns and invalid thinking suffixes.
@@ -6202,13 +6441,14 @@ also stop it. Cancelling preflight or the native agent-start hook stops the run
 before RPC emits `agent_start`. RPC reports a started prompt after compaction
 and the startup hooks complete,
 following [Pi's pinned run startup](https://github.com/earendil-works/pi/blob/b882d08f34f8a245c8d3ea8b057759e1b8b2054c/packages/coding-agent/src/core/agent-session.ts#L1958-L1984).
-If a run is interrupted during pre-start compaction, recovery settles the
-recorded summary request first and checks measured output against the request's
-recorded allowance. A confirmed overrun fails the run. Otherwise, recovery
-skips the interrupted attempt and resumes preflight on the same run. A
-committed compaction is retained on resume. An
-explicit resume with the same run ID requires the branch that contains its
-preflight checkpoints, including any summary request and result.
+If a run is interrupted during pre-start compaction, recovery settles the latest
+dispatched summary attempt using its recorded usage and metadata. It compares
+measured output with that attempt's recorded allowance and fails the run on a
+confirmed overrun. Earlier attempts have already been settled before retrying.
+Otherwise, recovery skips the interrupted attempt and resumes preflight on the
+same run. A committed compaction is retained on resume. An explicit resume
+with the same run ID requires the branch that contains its preflight
+checkpoints, including summary requests and results.
 
 The native pre-start check covers configured threshold compaction. Explicit
 overflow and length-stop recovery use the existing turn recovery paths, and
@@ -8441,3 +8681,26 @@ remain host responsibilities. Pi's default SDK loader resolves these sources
 through its package manager and loads extensions during reload.
 [Pi SDK](https://github.com/earendil-works/pi/blob/b882d08f34f8a245c8d3ea8b057759e1b8b2054c/packages/coding-agent/src/core/sdk.ts)
 · [Pi resource loader](https://github.com/earendil-works/pi/blob/b882d08f34f8a245c8d3ea8b057759e1b8b2054c/packages/coding-agent/src/core/resource-loader.ts)
+
+### Programmatic single-line input changes
+
+Pi's [single-line input fix](https://github.com/earendil-works/pi/commit/1baa42441c016606d1d936d52ebe0c55233096dc)
+treats a changed value as one undo step, moves the cursor to the end, and
+ends consecutive typing, kill accumulation, and yank-pop eligibility.
+Setting the same value still ends the current edit without adding an undo
+step. The kill ring remains available for a subsequent yank.
+
+The native extension input, prefilled model search, scoped-model search
+clear, session rename, and tree label input use the same boundary. Session
+rename and label editing keep their own input, so cancelling preserves the
+picker search. These input fields scroll horizontally in display columns, so
+a long prefill keeps the cursor and its surrounding text visible. At narrow
+widths the input moves below its heading when the inline space cannot show
+the grapheme at the cursor or the last grapheme and the end cursor. If an edit
+joins graphemes across the editing offset, the cursor displays after the joined
+grapheme while insertion and deletion still use the editing offset. An empty
+or whitespace-only session rename keeps the field open. Tree labels are
+trimmed on submission, and a
+label that becomes empty is removed. The native login flow routes provider
+arguments directly and creates a fresh input for each credential or
+authorization prompt.

@@ -1890,16 +1890,18 @@ struct Call {
     name: String,
     raw: Value,
     fragments: String,
-    complete: bool,
+    completed: Option<Result<ToolCall>>,
 }
 
 impl Call {
-    fn finish(mut self) -> Result<(ToolCall, Value)> {
-        if !self.complete {
-            return Err(Error::Model(
-                "Anthropic tool block ended prematurely".into(),
-            ));
-        }
+    fn close(&mut self) -> Option<ToolCall> {
+        let result = self.parse_arguments();
+        let event = result.as_ref().ok().cloned();
+        self.completed = Some(result);
+        event
+    }
+
+    fn parse_arguments(&mut self) -> Result<ToolCall> {
         let input = if self.fragments.is_empty() {
             self.raw["input"].take()
         } else {
@@ -1912,12 +1914,19 @@ impl Call {
             ));
         }
         let call = ToolCall {
-            id: self.id,
-            name: self.name,
+            id: self.id.clone(),
+            name: self.name.clone(),
             arguments: input.to_string(),
         };
         self.raw["input"] = input;
-        Ok((call, self.raw))
+        self.fragments.clear();
+        Ok(call)
+    }
+
+    fn finish(self) -> Result<(ToolCall, Value)> {
+        self.completed
+            .ok_or_else(|| Error::Model("Anthropic tool block ended prematurely".into()))?
+            .map(|call| (call, self.raw))
     }
 }
 
@@ -2483,7 +2492,7 @@ impl Model for Anthropic {
         let stream = self
             .stream_detailed_with_tools(request, None, Some((session_id, external_id)))
             .await?;
-        Ok(Box::pin(stream.map(|event| event.map(|event| event.event))))
+        Ok(pi_rs_core::enriched_model_events(stream))
     }
     async fn stream_enriched_for_summary(
         &self,
@@ -2542,10 +2551,8 @@ impl Anthropic {
         &self,
         request: ModelRequest,
     ) -> Result<pi_rs_core::EnrichedModelStream> {
-        Ok(Box::pin(
-            self.stream_detailed(request)
-                .await?
-                .map(|event| event.map(|event| event.event)),
+        Ok(pi_rs_core::enriched_model_events(
+            self.stream_detailed(request).await?,
         ))
     }
 
@@ -2590,6 +2597,7 @@ impl Anthropic {
         wire_tools: Option<AnthropicWireTools>,
         session: Option<(uuid::Uuid, &str)>,
     ) -> Result<pi_rs_core::DetailedModelStream> {
+        let tool_call_boundaries = pi_rs_core::model_tool_call_boundaries_requested();
         let discovered = if self.thinking_level.is_some() {
             self.model(&request.model).await
         } else {
@@ -2964,7 +2972,7 @@ impl Anthropic {
                             raw["name"] = json!(name);
                             calls.insert(index, Call {
                                 id: id.into(), name: name.into(), raw,
-                                fragments: String::new(), complete: false,
+                                fragments: String::new(), completed: None,
                             });
                             report(Progress::PreparingTool);
                             yield pi_rs_core::DetailedModelEvent::from(pi_rs_core::EnrichedModelEvent::Legacy(ModelEvent::ToolCallDelta(pi_rs_core::ToolCallDelta {
@@ -3043,7 +3051,7 @@ impl Anthropic {
                                 }
                             }
                             Some("input_json_delta") => {
-                                let call = calls.get_mut(&index).filter(|call| !call.complete)
+                                let call = calls.get_mut(&index).filter(|call| call.completed.is_none())
                                     .ok_or_else(|| Error::Model("Anthropic tool input has no open block".into()))?;
                                 if let Some(arguments) = delta["partial_json"].as_str().filter(|text| !text.is_empty()) {
                                     call.fragments.push_str(arguments);
@@ -3057,8 +3065,12 @@ impl Anthropic {
                     }
                     Some("content_block_stop") if started => {
                         let index = block_index(&value)?;
-                        if let Some(call) = calls.get_mut(&index) {
-                            call.complete = true;
+                        if let Some(call) = calls.get_mut(&index).filter(|call| call.completed.is_none()) {
+                            // Keep parsing failures provisional until message_stop. A later
+                            // provider error still determines whether this attempt is retryable.
+                            if let Some(call) = call.close().filter(|_| tool_call_boundaries) {
+                                yield pi_rs_core::DetailedModelEvent::tool_call_end(index, call);
+                            }
                         }
                         if let Some(block) = blocks.get_mut(&index) {
                             if !block.complete {
@@ -3744,12 +3756,20 @@ mod tests {
             prepared.reservation_request().tools[0].parameters["required"],
             json!(["query"])
         );
-        let mut stream = prepared.dispatch().await.unwrap();
+        let mut stream = pi_rs_core::with_model_tool_call_boundaries(prepared.dispatch())
+            .await
+            .unwrap();
+        let mut closed = None;
         let mut found = false;
         while let Some(event) = stream.next().await {
-            if let EnrichedModelEvent::Legacy(ModelEvent::Complete { calls, .. }) =
-                event.unwrap().event
-            {
+            let event = event.unwrap();
+            if let Some((index, call)) = event.tool_call_end_ref() {
+                assert_eq!(index, 0);
+                assert!(closed.replace(call.clone()).is_none());
+                continue;
+            }
+            if let EnrichedModelEvent::Legacy(ModelEvent::Complete { calls, .. }) = event.event {
+                assert_eq!(closed.as_ref(), calls.first());
                 assert_eq!(calls[0].name, "lookup");
                 let raw: Value = serde_json::from_str(&calls[0].arguments).unwrap();
                 assert_eq!(raw, json!({"query":null}));
@@ -4994,13 +5014,14 @@ mod tests {
 
     #[test]
     fn streamed_tool_argument_decimals_are_rounded_before_replay_and_execution() {
-        let call = super::Call {
+        let mut call = super::Call {
             id: "id".into(),
             name: "capture".into(),
             raw: serde_json::json!({"type":"tool_use", "id":"id", "name":"capture", "input":{}}),
             fragments: r#"{"x":34450847700860466777e-23}"#.into(),
-            complete: true,
+            completed: None,
         };
+        call.close().unwrap();
         let (call, replay) = call.finish().unwrap();
         let execution = pi_rs_core::parse_tool_arguments(&call.arguments).unwrap();
         let expected = 0.00034450847700860464_f64.to_bits();
@@ -5113,7 +5134,18 @@ mod tests {
                 let mut request = [0; 8192];
                 let _ = socket.read(&mut request).unwrap();
                 let event = serde_json::json!({"type":"error","error":{"type":"overloaded_error", "code": if case == 2 {13080} else {0}, "message": if permanent {"quota exceeded"} else {"temporarily overloaded sk-ant-billing-secret"}, "request_id":"billing-sentinel-secret"}});
-                let body = format!("event: error\ndata: {event}\n\n");
+                let mut body = String::new();
+                if case == 0 {
+                    for value in [
+                        serde_json::json!({"type":"message_start","message":{"id":"fixture","usage":{}}}),
+                        serde_json::json!({"type":"content_block_start","index":9,"content_block":{"type":"tool_use","id":"call","name":"read","input":{}}}),
+                        serde_json::json!({"type":"content_block_delta","index":9,"delta":{"type":"input_json_delta","partial_json":"{"}}),
+                        serde_json::json!({"type":"content_block_stop","index":9}),
+                    ] {
+                        body.push_str(&format!("data: {value}\n\n"));
+                    }
+                }
+                body.push_str(&format!("event: error\ndata: {event}\n\n"));
                 write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
             });
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -6492,17 +6524,20 @@ mod tests {
 
     #[test]
     fn tool_blocks_must_close_with_an_object_before_dispatch() {
-        let call = |complete, fragments: &str| Call {
+        let call = |fragments: &str| Call {
             id: "toolu_fixture".into(),
             name: "read".into(),
             raw: json!({"type":"tool_use","id":"toolu_fixture","name":"read","input":{}}),
             fragments: fragments.into(),
-            complete,
+            completed: None,
         };
-        assert!(call(false, r#"{"path":"file.txt"}"#).finish().is_err());
-        assert!(call(true, r#"{"path":"file.txt""#).finish().is_err());
-        assert!(call(true, "[]").finish().is_err());
-        let (result, _) = call(true, r#"{"path":"file.txt"}"#).finish().unwrap();
+        assert!(call(r#"{"path":"file.txt"}"#).finish().is_err());
+        assert!(call(r#"{"path":"file.txt""#).close().is_none());
+        assert!(call("[]").close().is_none());
+        let mut valid = call(r#"{"path":"file.txt"}"#);
+        let closed = valid.close().unwrap();
+        let (result, _) = valid.finish().unwrap();
+        assert_eq!(closed, result);
         assert_eq!(result.arguments, r#"{"path":"file.txt"}"#);
     }
 }

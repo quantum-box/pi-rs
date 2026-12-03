@@ -488,6 +488,51 @@ pub enum UiEditorAction {
     Undo,
 }
 
+/// A native editor completion. The label defaults to the inserted value.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiAutocompleteItem {
+    pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+impl UiAutocompleteItem {
+    pub(crate) fn valid(&self) -> bool {
+        fn single_line(text: &str, limit: usize) -> bool {
+            !text.is_empty() && text.len() <= limit && !text.chars().any(char::is_control)
+        }
+        single_line(&self.value, 4096)
+            && self
+                .label
+                .as_ref()
+                .is_none_or(|text| single_line(text, 512))
+            && self
+                .description
+                .as_ref()
+                .is_none_or(|text| single_line(text, 2048))
+    }
+}
+
+/// A replaceable catalog for a single trigger character in the main editor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiAutocompleteProvider {
+    pub trigger: char,
+    pub items: Vec<UiAutocompleteItem>,
+}
+
+impl UiAutocompleteProvider {
+    fn valid(&self) -> bool {
+        !self.trigger.is_control()
+            && !self.trigger.is_whitespace()
+            && self.items.len() <= 256
+            && self.items.iter().all(UiAutocompleteItem::valid)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(
     tag = "method",
@@ -637,6 +682,20 @@ pub enum UiRequest {
     SetTheme {
         theme: UiThemeSelection,
     },
+    /// Append or update a native completion catalog. Clear it with `None`.
+    SetAutocompleteProvider {
+        key: String,
+        #[serde(default)]
+        provider: Option<UiAutocompleteProvider>,
+    },
+    /// Mount a dynamic provider or release the provider with this key.
+    SetAutocompleteCallback {
+        key: String,
+        #[serde(default)]
+        extension: Option<String>,
+        #[serde(default)]
+        triggers: Vec<char>,
+    },
     /// Read the terminal's current tool output expansion state.
     GetToolsExpanded,
     /// Change tool output expansion for the current terminal session.
@@ -740,6 +799,28 @@ impl UiRequest {
                 "extension editor component exceeds its rendering or keybinding limits".into(),
             );
         }
+        if let Self::SetAutocompleteCallback {
+            key,
+            extension,
+            triggers,
+        } = self
+            && !(crate::AutocompleteCallback {
+                key: key.clone(),
+                extension: extension.as_deref().unwrap_or("-").into(),
+                triggers: triggers.clone(),
+            })
+            .valid()
+        {
+            return Err("invalid native autocomplete callback".into());
+        }
+        if let Self::SetAutocompleteProvider { key, provider } = self
+            && (key.trim().is_empty()
+                || key.len() > 128
+                || key.chars().any(char::is_control)
+                || provider.as_ref().is_some_and(|provider| !provider.valid()))
+        {
+            return Err("invalid native autocomplete provider".into());
+        }
         if let Self::Custom { lines, actions, .. } = self {
             if !component_lines_within_limits(lines) {
                 return Err("extension component exceeds its rendering limits".into());
@@ -765,7 +846,13 @@ impl UiRequest {
         match (self, response) {
             (_, UiResponse::Cancelled) => true,
             (Self::Select { options, .. }, UiResponse::Text(value)) => options.contains(value),
-            (Self::Confirm { .. } | Self::GetToolsExpanded, UiResponse::Confirmed(_)) => true,
+            (
+                Self::Confirm { .. }
+                | Self::GetToolsExpanded
+                | Self::SetAutocompleteProvider { .. }
+                | Self::SetAutocompleteCallback { .. },
+                UiResponse::Confirmed(_),
+            ) => true,
             (Self::GetAllThemes, UiResponse::Themes(themes)) => {
                 serde_json::to_vec(themes).is_ok_and(|value| value.len() <= 1024 * 1024)
             }
@@ -812,6 +899,8 @@ impl UiRequest {
                 | Self::GetActiveTheme
                 | Self::SetTheme { .. }
                 | Self::GetToolsExpanded
+                | Self::SetAutocompleteProvider { .. }
+                | Self::SetAutocompleteCallback { .. }
         )
     }
 }
@@ -919,6 +1008,37 @@ pub fn ui_requester_cancellation() -> Option<CancellationToken> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_autocomplete_validates_catalogs_from_the_wire() {
+        let wire = serde_json::json!({
+            "method": "setAutocompleteProvider",
+            "key": "example:issues",
+            "provider": {
+                "trigger": "#",
+                "items": [{"value": "#123", "label": "Issue 123"}],
+            },
+        });
+        let request: UiRequest = serde_json::from_value(wire.clone()).unwrap();
+        request.validate().unwrap();
+        assert!(request.needs_response());
+        assert!(request.accepts_response(&UiResponse::Confirmed(false)));
+
+        let mut invalid = wire;
+        invalid["provider"]["items"][0]["value"] = serde_json::json!("#1\n#2");
+        let request: UiRequest = serde_json::from_value(invalid).unwrap();
+        assert!(request.validate().is_err());
+
+        let release: UiRequest = serde_json::from_value(serde_json::json!({
+            "method": "setAutocompleteProvider",
+            "key": "example:issues",
+        }))
+        .unwrap();
+        assert!(matches!(
+            release,
+            UiRequest::SetAutocompleteProvider { provider: None, .. }
+        ));
+    }
 
     #[test]
     fn editor_component_uses_bounded_native_descriptors() {

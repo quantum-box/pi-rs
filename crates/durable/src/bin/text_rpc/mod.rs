@@ -1,6 +1,7 @@
 //! Companion implementation of the line-delimited Pi RPC protocol.
 use std::collections::HashSet;
 use std::io::{self, BufRead, Read};
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,8 +9,8 @@ use pi_rs_core::{CancellationToken, Message};
 use pi_rs_durable::images::{BuiltinImageProcessor, UserImageAdmission};
 use pi_rs_durable::progress;
 use pi_rs_durable::runtime::{
-    AdmissionError, AdmissionOptions, Conversation, Error, InputMode, OnAbort, QueueMode,
-    Scheduler, Status, Submission,
+    AdmissionError, AdmissionOptions, Conversation, ConversationStatusView, Error, InputMode,
+    OnAbort, QueueMode, Scheduler, Status, Submission,
 };
 use pi_rs_durable::worker_activity::WorkerKind;
 use serde_json::{Value, json};
@@ -26,6 +27,7 @@ struct Turn {
     attempt: Option<Uuid>,
     assistant_open: bool,
     emitted_failures: HashSet<Uuid>,
+    foreground_subagents: Vec<Uuid>,
 }
 
 impl Turn {
@@ -38,6 +40,7 @@ impl Turn {
             attempt: None,
             assistant_open: false,
             emitted_failures: HashSet::new(),
+            foreground_subagents: Vec::new(),
         };
         turn.emit_user(input)?;
         Ok(turn)
@@ -73,6 +76,17 @@ impl Turn {
             if same_run && seen.insert(input.id) {
                 self.emit_user(input)?;
             }
+        }
+        Ok(())
+    }
+
+    fn update_foreground_subagents(&mut self, conversations: Vec<Uuid>) -> io::Result<()> {
+        if self.foreground_subagents != conversations {
+            emit(&json!({
+                "type": "durable_foreground_subagents",
+                "conversationIds": conversations,
+            }))?;
+            self.foreground_subagents = conversations;
         }
         Ok(())
     }
@@ -173,6 +187,7 @@ impl Turn {
     }
 
     fn settle(&mut self, state: &Conversation, failure: Option<String>) -> io::Result<()> {
+        self.update_foreground_subagents(Vec::new())?;
         self.emit_retried_attempts(state)?;
         let status = state
             .submissions
@@ -213,15 +228,18 @@ pub(super) async fn run(
         .iter()
         .filter(|input| !matches!(input.status, Status::Queued | Status::Running))
         .map(|input| input.id)
-        .collect();
-    let mut watching = state
-        .submissions
-        .iter()
-        .any(|input| matches!(input.status, Status::Queued | Status::Running));
+        .collect::<HashSet<_>>();
+    let mut active = state
+        .running_submission()
+        .map(|input| {
+            seen.insert(input.id);
+            Turn::start(input)
+        })
+        .transpose()?;
+    let mut watching = state.has_runnable_input();
     if watching {
         scheduler.schedule(id);
     }
-    let mut active = None;
     let mut input = input_reader();
     let mut input_open = true;
     let mut poll = tokio::time::interval(Duration::from_millis(50));
@@ -300,11 +318,13 @@ async fn respond(
     };
     let command = request["type"].as_str().unwrap_or_default();
     let mut admitted = false;
+    let mut staged_run_start = None;
     let result = match command {
         "prompt" | "steer" | "follow_up" => {
             let state = prepare_input_adapter(scheduler, id, has_image_adapter)
                 .map_err(io::Error::other)?;
             publish_turns(&state, active, seen, None, true, None)?;
+            let idle_queue = command != "prompt" && !state.input_run_active();
             let mut result = submit_input(scheduler, &state, command, &request, false).await;
             if matches!(result, Err(Error::Admission(AdmissionError::Idle)))
                 && state.input_run_active()
@@ -316,10 +336,16 @@ async fn respond(
                     .map_err(io::Error::other)?;
                 publish_turns(&settled, active, seen, None, true, None)?;
                 result = submit_input(scheduler, &settled, command, &request, true)
-                    .await.map(|_| false);
+                    .await.map(|(id, _)| (id, false));
             }
-            result.map_err(|error| error.to_string()).map(|started| {
-                admitted = true;
+            result.map_err(|error| error.to_string()).map(|(submission, started)| {
+                admitted = !idle_queue;
+                if started
+                    && !state.has_runnable_input()
+                    && state.submissions.iter().any(|input| input.status == Status::Queued)
+                {
+                    staged_run_start = Some(submission);
+                }
                 Some(json!({"disposition": if started { "started" } else { "queued" }}))
             })
         },
@@ -367,6 +393,7 @@ async fn respond(
                 "pendingMessageCount": state.submissions.iter().filter(|s| matches!(s.status, Status::Queued)).count()
             }))
         }).map_err(|error| error.to_string()),
+        "get_foreground_subagent" => foreground_subagent_view(scheduler, id, &request).map(Some),
         "get_messages" => scheduler.conversation(id).map(|state| {
             let mut data = json!({"messages":messages(&state)});
             if request["includeNative"] == true {
@@ -377,6 +404,20 @@ async fn respond(
         _ => Err("unsupported durable RPC command".into()),
     };
     reply(&request, result)?;
+    if let Some(submission) = staged_run_start {
+        // Idle staged inputs precede the new prompt in admission order, but the
+        // prompt plays first. Open its event stream before polling both results.
+        let state = scheduler.conversation(id).map_err(io::Error::other)?;
+        if active.is_none()
+            && let Some(input) = state
+                .submissions
+                .iter()
+                .find(|input| input.id == submission && input.status != Status::Queued)
+        {
+            seen.insert(submission);
+            *active = Some(Turn::start(input)?);
+        }
+    }
     Ok(admitted)
 }
 
@@ -399,7 +440,7 @@ async fn submit_input(
     command: &str,
     request: &Value,
     continue_after_settlement: bool,
-) -> Result<bool, Error> {
+) -> Result<(Uuid, bool), Error> {
     let attachments = match request.get("images") {
         Some(value) => value
             .as_array()
@@ -424,6 +465,7 @@ async fn submit_input(
     };
     let running = state.input_run_active();
     let queued = command != "prompt" || running;
+    let hold = command != "prompt" && !running && !continue_after_settlement;
     if queued && behavior.is_none() {
         return Err(Error::Invalid(
             "a running prompt needs streamingBehavior".into(),
@@ -436,7 +478,11 @@ async fn submit_input(
         on_abort: OnAbort::Keep,
     };
     let submission = if attachments.is_empty() {
-        scheduler.submit_with_options(state.id, None, message.to_owned(), options)
+        if hold {
+            scheduler.stage_input(state.id, message.to_owned(), options.mode)
+        } else {
+            scheduler.submit_with_options(state.id, None, message.to_owned(), options)
+        }
     } else {
         if attachments.iter().any(|image| {
             image["type"] != "image" || !image["data"].is_string() || !image["mimeType"].is_string()
@@ -448,19 +494,21 @@ async fn submit_input(
         let mut blocks = vec![json!({"type": "text", "text": message})];
         blocks.extend_from_slice(attachments);
         let admission = UserImageAdmission::new(Arc::new(BuiltinImageProcessor));
-        scheduler
-            .submit_fitted_user_blocks_with_options(
-                state.id,
-                None,
-                blocks,
-                &admission,
-                options,
-                &CancellationToken::default(),
-            )
-            .await
-            .map(|input| input.submission_id)
+        let cancel = CancellationToken::default();
+        let fitted = if hold {
+            scheduler
+                .stage_fitted_user_blocks(state.id, blocks, &admission, options.mode, &cancel)
+                .await
+        } else {
+            scheduler
+                .submit_fitted_user_blocks_with_options(
+                    state.id, None, blocks, &admission, options, &cancel,
+                )
+                .await
+        };
+        fitted.map(|input| input.submission_id)
     };
-    submission.map(|_| !queued)
+    submission.map(|id| (id, !queued))
 }
 
 fn set_queue_mode(
@@ -487,6 +535,27 @@ fn set_queue_mode(
         .set_queue_modes(id, modes)
         .map_err(|e| e.to_string())?;
     Ok(None)
+}
+
+fn foreground_subagent_view(
+    scheduler: &Scheduler,
+    parent: Uuid,
+    request: &Value,
+) -> Result<Value, String> {
+    let child = request["conversationId"]
+        .as_str()
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .ok_or("conversationId must be a UUID")?;
+    let limit = NonZeroUsize::new(32).expect("nonzero transcript read limit");
+    let child_view = scheduler
+        .foreground_subagent_view(parent, child, limit)
+        .map_err(|error| error.to_string())?;
+    Ok(json!({
+        "conversationId": child,
+        "messages": child_view.entries.into_iter().rev().collect::<Vec<_>>(),
+        "live": child_view.live,
+        "toolProgress": child_view.tool_progress,
+    }))
 }
 
 fn reply(request: &Value, result: Result<Option<Value>, String>) -> io::Result<()> {
@@ -526,14 +595,7 @@ async fn advance(
             .map(|error| error.to_string())
     };
     let view = scheduler.view_status(id)?;
-    publish_turns(
-        &view.state,
-        active,
-        seen,
-        view.live.as_ref(),
-        running,
-        failure,
-    )?;
+    publish_turns(&view.state, active, seen, Some(&view), running, failure)?;
     Ok(running)
 }
 
@@ -541,7 +603,7 @@ fn publish_turns(
     state: &Conversation,
     active: &mut Option<Turn>,
     seen: &mut HashSet<Uuid>,
-    live: Option<&progress::State>,
+    view: Option<&ConversationStatusView>,
     running: bool,
     failure: Option<String>,
 ) -> io::Result<()> {
@@ -560,6 +622,14 @@ fn publish_turns(
             }) else {
                 return Ok(());
             };
+            let input = if input.status == Status::Running {
+                state
+                    .running_submission()
+                    .filter(|primary| !seen.contains(&primary.id))
+                    .unwrap_or(input)
+            } else {
+                input
+            };
             seen.insert(input.id);
             *active = Some(Turn::start(input)?);
         }
@@ -572,9 +642,13 @@ fn publish_turns(
             .status;
         turn.emit_joined_inputs(state, seen, status)?;
         if running && !matches!(status, Status::Done { .. } | Status::Unanswered { .. }) {
+            if let Some(view) = view {
+                turn.update_foreground_subagents(view.foreground_subagents.clone())?;
+            }
             turn.emit_retried_attempts(state)?;
             if let Some(request_id) = state.model_request_id(turn.submission)
-                && let Some(progress::State::Running(partial)) = live
+                && let Some(progress::State::Running(partial)) =
+                    view.and_then(|view| view.live.as_ref())
             {
                 turn.begin_attempt(Some(request_id))?;
                 turn.update(&partial.text)?;

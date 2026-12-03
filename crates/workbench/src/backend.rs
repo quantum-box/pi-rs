@@ -13,7 +13,7 @@ use pi_rs::{
 use pi_rs_workbench::coding::{CodingTools, UserShellExecution};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 use super::{Cli, observe, output, rpc_messages::MetadataSource, runtime};
@@ -71,6 +71,20 @@ enum Request {
         id: Uuid,
         record_id: u64,
         options: pi_rs::CustomMessageRenderOptions,
+    },
+    Autocomplete {
+        id: Uuid,
+        providers: Vec<pi_rs::AutocompleteCallback>,
+        call: pi_rs::AutocompleteCall,
+        fallback: Option<pi_rs::AutocompleteReply>,
+    },
+    AutocompleteFallback {
+        id: Uuid,
+        query: Uuid,
+        reply: Option<pi_rs::AutocompleteReply>,
+    },
+    CancelAutocomplete {
+        id: Uuid,
     },
     TransformTranscriptMarkdown {
         id: Uuid,
@@ -205,6 +219,8 @@ enum Request {
     },
     Cancel,
     Shutdown {
+        #[serde(default)]
+        force: bool,
         reason: Option<SessionShutdownReason>,
         target_session_file: Option<PathBuf>,
     },
@@ -248,6 +264,7 @@ struct ReaderControls {
     share_ready: tokio::sync::watch::Receiver<bool>,
     registry: pi_rs::Registry,
     lifecycle_timeout: std::time::Duration,
+    rpc_selection_hooks: Option<RpcSelectionHooks>,
     trace: bool,
     terminal_managed: bool,
     shell: ShellRunner,
@@ -287,6 +304,7 @@ struct ControlState {
     pending_cancel: bool,
     shell: Option<CancellationToken>,
     shutdown: Option<(SessionShutdownReason, Option<PathBuf>)>,
+    force_shutdown: bool,
 }
 
 struct SessionSnapshot {
@@ -1010,9 +1028,13 @@ async fn run_worker(
             json!({"type":"worker_extension_sources", "sources":runtime.extension_sources}),
         );
     }
-    let ui = Arc::new(super::extension_ui::Broker::new(
-        args.terminal_managed_worker,
-    ));
+    let mut ui = super::extension_ui::Broker::new(args.terminal_managed_worker);
+    ui.autocomplete_extensions = runtime
+        .registry
+        .autocomplete_extension_ids()
+        .map(str::to_owned)
+        .collect();
+    let ui = Arc::new(ui);
     let base_theme_paths = runtime.resources.themes.clone();
     ui.refresh_themes(&base_theme_paths);
     runtime.registry.set_ui(ui.clone());
@@ -1021,6 +1043,7 @@ async fn run_worker(
     let (commands, mut requests) = mpsc::channel(32);
     let (shell_completed, mut shell_results) = mpsc::channel(1);
     let stop_notify = Arc::new(tokio::sync::Notify::new());
+    let selection_interrupt = CancellationToken::new();
     let (inputs, mut queued) = mpsc::channel(32);
     let discover_resources = runtime.registry.has_resource_discovery_hooks();
     let snapshot = Arc::new(Mutex::new(open_initial_snapshot(
@@ -1031,6 +1054,10 @@ async fn run_worker(
     let shared_resources = Arc::new(Mutex::new(runtime.resources.clone()));
     let (resources_ready, ready_receiver) = tokio::sync::watch::channel(!discover_resources);
     let (share_ready, share_receiver) = tokio::sync::watch::channel(false);
+    let rpc_selection = (args.mode == Some(super::OutputMode::Rpc)
+        && runtime.registry.has_model_selection_hooks())
+    .then(|| RpcSelectionHooks::start(runtime.registry.clone(), args.tool_timeout(), args.trace));
+    let rpc_selection_hooks = rpc_selection.as_ref().map(|(hooks, _)| hooks);
     read_requests(
         commands,
         inputs.clone(),
@@ -1048,6 +1075,7 @@ async fn run_worker(
             share_ready: share_receiver,
             registry: runtime.registry.clone(),
             lifecycle_timeout: args.tool_timeout(),
+            rpc_selection_hooks: rpc_selection_hooks.cloned(),
             trace: args.trace,
             terminal_managed: args.terminal_managed_worker,
             shell: ShellRunner {
@@ -1064,9 +1092,11 @@ async fn run_worker(
     let signal_active = active.clone();
     let signal_stopping = stopping.clone();
     let signal_notify = stop_notify.clone();
+    let signal_selection_interrupt = selection_interrupt.clone();
     if !args.terminal_managed_worker {
         super::install_ctrl_c(move || {
             signal_stopping.store(true, Ordering::SeqCst);
+            signal_selection_interrupt.cancel();
             signal_notify.notify_one();
             cancel_active(&signal_active);
         })
@@ -1305,17 +1335,21 @@ async fn run_worker(
                 )
             {
                 let states = session.extension_states();
-                if args.mode == Some(super::OutputMode::Rpc)
-                    && matches!(event, LifecycleEvent::ThinkingLevelSelect { .. })
-                {
-                    spawn_rpc_thinking_hook(
-                        runtime.registry.clone(),
-                        event,
-                        states,
-                        args.tool_timeout(),
-                        args.trace,
-                    );
-                    output(json!({"type":"selection_notified","id":id}));
+                if let Some(hooks) = rpc_selection_hooks {
+                    let thinking = matches!(event, LifecycleEvent::ThinkingLevelSelect { .. });
+                    let result = match hooks.enqueue(event, states) {
+                        Ok(_) if thinking => Ok(()),
+                        Ok(completion) => tokio::select! {
+                            result = completion => result.unwrap_or(Err(Error::Cancelled)),
+                            _ = wait_for_stopping(&stopping) => Err(Error::Cancelled),
+                        },
+                        Err(error) => Err(error),
+                    };
+                    let mut notification = json!({"type":"selection_notified","id":id});
+                    if let Err(error) = result {
+                        notification["error"] = json!(error.to_string());
+                    }
+                    output(notification);
                     continue;
                 }
                 let mut observer =
@@ -1333,11 +1367,7 @@ async fn run_worker(
                             ).await;
                         }
                     } => (),
-                    _ = async {
-                        while !stopping.load(Ordering::SeqCst) {
-                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                        }
-                    } => (),
+                    _ = wait_for_stopping(&stopping) => (),
                 }
             }
             output(json!({"type":"selection_notified","id":id}));
@@ -2072,6 +2102,10 @@ async fn run_worker(
     if shell_pending && let Some(shell) = shell_results.recv().await {
         save_shell(shell, &args, &snapshot, &active);
     }
+    if let Some((hooks, task)) = rpc_selection {
+        let forced = active.lock().expect("worker control").force_shutdown;
+        hooks.finish(task, forced, &selection_interrupt).await;
+    }
     let (reason, target_session_file) = active
         .lock()
         .expect("worker control")
@@ -2349,6 +2383,56 @@ impl TranscriptRenderRecord {
     }
 }
 
+type AutocompleteFallback = (Uuid, oneshot::Sender<Option<pi_rs::AutocompleteReply>>);
+
+struct AutocompleteTask {
+    id: Uuid,
+    task: tokio::task::JoinHandle<()>,
+    pending: Arc<Mutex<Option<AutocompleteFallback>>>,
+}
+
+impl AutocompleteTask {
+    fn cancel(current: &mut Option<Self>, id: Uuid) {
+        if current.as_ref().is_some_and(|request| request.id == id) {
+            drop(current.take());
+        }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn autocomplete_cancel_aborts_only_the_matching_worker_task() {
+    let (started, running) = oneshot::channel();
+    let (mut release, until_released) = oneshot::channel::<()>();
+    let id = Uuid::new_v4();
+    let mut current = Some(AutocompleteTask {
+        id,
+        pending: Arc::new(Mutex::new(None)),
+        task: tokio::spawn(async move {
+            started.send(()).unwrap();
+            let _ = until_released.await;
+        }),
+    });
+    running.await.unwrap();
+    let now = tokio::time::Instant::now();
+
+    AutocompleteTask::cancel(&mut current, Uuid::new_v4());
+    assert_eq!(current.as_ref().map(|task| task.id), Some(id));
+    assert!(!release.is_closed());
+    AutocompleteTask::cancel(&mut current, id);
+    assert!(current.is_none());
+    tokio::time::timeout(std::time::Duration::from_secs(1), release.closed())
+        .await
+        .expect("the worker callback was not aborted");
+    assert_eq!(tokio::time::Instant::now(), now);
+}
+
+impl Drop for AutocompleteTask {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 fn read_requests(
     commands: mpsc::Sender<Request>,
     inputs: mpsc::Sender<AgentInput>,
@@ -2366,6 +2450,7 @@ fn read_requests(
         share_ready,
         registry,
         lifecycle_timeout,
+        rpc_selection_hooks,
         trace,
         terminal_managed,
         snapshot,
@@ -2389,6 +2474,7 @@ fn read_requests(
         resources_ready: resources_ready.clone(),
         registry,
         lifecycle_timeout,
+        rpc_selection_hooks,
         trace,
     });
     let share_slots = Arc::new(tokio::sync::Semaphore::new(1));
@@ -2398,6 +2484,7 @@ fn read_requests(
     let (queue_requests, queue) = mpsc::channel(32);
     let queue = prepare_in_background.then(|| runtime.spawn(processor.clone().run(queue)));
     std::thread::spawn(move || {
+        let mut autocomplete: Option<AutocompleteTask> = None;
         for line in std::io::stdin().lock().lines() {
             if stopping.load(Ordering::SeqCst) {
                 break;
@@ -2547,6 +2634,65 @@ fn read_requests(
                             json!({"type":"transcript_extension_rendered","id":id,"rendered":null}),
                         ),
                     }
+                }
+                Request::Autocomplete {
+                    id,
+                    providers,
+                    call,
+                    fallback,
+                } => {
+                    drop(autocomplete.take());
+                    if !terminal_managed || providers.len() > 32 || !call.valid_input() {
+                        output(json!({"type":"autocomplete_result","id":id,"reply":null}));
+                        continue;
+                    }
+                    let processor = processor.clone();
+                    let pending = Arc::new(Mutex::new(None));
+                    let replies = pending.clone();
+                    let task = runtime.spawn(async move {
+                        let fallback_for = |delegated: pi_rs::AutocompleteCall| {
+                            let same = delegated == call;
+                            let fallback = same.then(|| fallback.clone()).flatten();
+                            let replies = &replies;
+                            async move {
+                                if same {
+                                    return fallback;
+                                }
+                                let query = Uuid::new_v4();
+                                let (send, receive) = oneshot::channel();
+                                *replies.lock().expect("autocomplete fallback") = Some((query, send));
+                                output(json!({"type":"autocomplete_fallback","id":id,"query":query,"call":delegated}));
+                                receive.await.ok().flatten()
+                            }
+                        };
+                        let reply = tokio::time::timeout(
+                            std::time::Duration::from_secs(1),
+                            processor.registry.autocomplete_resolution_with(&providers, &call, fallback_for),
+                        ).await.ok().flatten();
+                        output(json!({
+                            "type":"autocomplete_result", "id":id,
+                            "reply":reply.as_ref().map(|result| &result.reply),
+                            "native_fallback":reply.is_none_or(|result| result.used_original_fallback),
+                        }));
+                    });
+                    autocomplete = Some(AutocompleteTask { id, task, pending });
+                }
+                Request::AutocompleteFallback { id, query, reply } => {
+                    if let Some(task) = &autocomplete
+                        && task.id == id
+                    {
+                        let mut pending = task.pending.lock().expect("autocomplete fallback");
+                        if pending
+                            .as_ref()
+                            .is_some_and(|(current, _)| *current == query)
+                            && let Some((_, send)) = pending.take()
+                        {
+                            let _ = send.send(reply);
+                        }
+                    }
+                }
+                Request::CancelAutocomplete { id } => {
+                    AutocompleteTask::cancel(&mut autocomplete, id);
                 }
                 Request::TransformTranscriptMarkdown {
                     id,
@@ -2795,11 +2941,13 @@ fn read_requests(
                     }
                 }
                 Request::Shutdown {
+                    force,
                     reason,
                     target_session_file,
                 } => {
-                    active.lock().expect("worker control").shutdown =
-                        reason.map(|reason| (reason, target_session_file));
+                    let mut state = active.lock().expect("worker control");
+                    state.force_shutdown = force;
+                    state.shutdown = reason.map(|reason| (reason, target_session_file));
                     break;
                 }
                 request => {
@@ -2831,6 +2979,7 @@ fn read_requests(
                 }
             }
         }
+        drop(autocomplete);
         if let Some(queue) = queue {
             queue.abort();
         }
@@ -2945,29 +3094,24 @@ fn select_live_model(
             .to_owned();
         let level = args.thinking.as_deref().unwrap_or("off").to_owned();
         let adopted = adopted.clone();
-        let registry = processor.registry.clone();
-        let lifecycle_timeout = processor.lifecycle_timeout;
-        let trace = processor.trace;
+        let hooks = processor.rpc_selection_hooks.clone();
         live.control.submit_thinking(selection, move |result| {
             control_response(
                 "select_live_model",
                 Some(json!(request_id)),
-                result.map(|states| {
+                result.and_then(|states| {
                     *adopted.lock().expect("adopted RPC model") =
                         Some((args, adapter, reported_thinking));
-                    if registry.has_model_selection_hooks() {
-                        spawn_rpc_thinking_hook(
-                            registry,
+                    if let Some(hooks) = hooks {
+                        drop(hooks.enqueue(
                             LifecycleEvent::ThinkingLevelSelect {
                                 level,
                                 previous_level,
                             },
                             states,
-                            lifecycle_timeout,
-                            trace,
-                        );
+                        )?);
                     }
-                    serde_json::Value::Null
+                    Ok(serde_json::Value::Null)
                 }),
             );
         })?;
@@ -2985,19 +3129,111 @@ fn select_live_model(
     Ok(true)
 }
 
-fn spawn_rpc_thinking_hook(
-    registry: pi_rs::Registry,
+async fn wait_for_stopping(stopping: &AtomicBool) {
+    while !stopping.load(Ordering::SeqCst) {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+const RPC_SELECTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+struct RpcSelectionNotification {
     event: LifecycleEvent,
     states: pi_rs::ExtensionStates,
-    timeout: std::time::Duration,
-    trace: bool,
-) {
-    tokio::spawn(async move {
-        pi_rs::notify_extension_lifecycle(&registry, event, &states, timeout, &mut |event| {
-            observe(event, trace)
-        })
-        .await;
-    });
+    done: oneshot::Sender<Result<()>>,
+}
+
+#[derive(Clone)]
+struct RpcSelectionHooks(mpsc::UnboundedSender<Option<RpcSelectionNotification>>);
+
+impl RpcSelectionHooks {
+    fn start(
+        registry: pi_rs::Registry,
+        timeout: std::time::Duration,
+        trace: bool,
+    ) -> (Self, tokio::task::JoinHandle<()>) {
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            while let Some(Some(RpcSelectionNotification {
+                event,
+                states,
+                done,
+            })) = receiver.recv().await
+            {
+                let model = matches!(event, LifecycleEvent::ModelSelect { .. });
+                let mut observer = |event: pi_rs::Notification<'_>| observe(event, trace);
+                let notify = pi_rs::notify_extension_lifecycle_with_outcome(
+                    &registry,
+                    event,
+                    &states,
+                    timeout,
+                    &mut observer,
+                );
+                let result = if model {
+                    if !matches!(
+                        tokio::time::timeout(RPC_SELECTION_TIMEOUT, notify).await,
+                        Ok(pi_rs::LifecycleNotificationOutcome::Completed)
+                    ) {
+                        Err(Error::Config(
+                            "model selection notification timed out".into(),
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                } else {
+                    notify.await;
+                    Ok(())
+                };
+                let _ = done.send(result);
+            }
+        });
+        (Self(sender), task)
+    }
+
+    fn enqueue(
+        &self,
+        event: LifecycleEvent,
+        states: pi_rs::ExtensionStates,
+    ) -> Result<oneshot::Receiver<Result<()>>> {
+        let (done, completion) = oneshot::channel();
+        self.0
+            .send(Some(RpcSelectionNotification {
+                event,
+                states,
+                done,
+            }))
+            .map_err(|_| Error::Cancelled)?;
+        Ok(completion)
+    }
+
+    async fn finish(
+        self,
+        mut task: tokio::task::JoinHandle<()>,
+        forced: bool,
+        interrupt: &CancellationToken,
+    ) {
+        let message = if forced {
+            "forced shutdown".to_owned()
+        } else {
+            // All acknowledged notifications precede this marker.
+            let _ = self.0.send(None);
+            tokio::select! {
+                result = tokio::time::timeout(RPC_SELECTION_TIMEOUT, &mut task) => {
+                    match result {
+                        Ok(Ok(())) => return,
+                        Ok(Err(error)) => format!("shutdown drain failed: {error}"),
+                        Err(_) => "shutdown drain timed out".to_owned(),
+                    }
+                }
+                _ = interrupt.cancelled() => "shutdown drain interrupted".to_owned(),
+            }
+        };
+        if !task.is_finished() {
+            task.abort();
+            let _ = task.await;
+        }
+        output(json!({"type":"selection_shutdown_warning","message":message}));
+    }
 }
 
 fn control_response(

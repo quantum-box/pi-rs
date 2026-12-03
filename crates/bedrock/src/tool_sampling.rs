@@ -1,5 +1,4 @@
 use aws_sdk_bedrockruntime::types;
-use futures_util::StreamExt;
 use pi_rs_core::{
     DetailedModelStream, EffectiveToolDeclaration, EffectiveToolSampling, Error, ModelRequest,
     PreparedToolDispatch, Result, STRICT_TOOL_NORMALIZATION_VERSION, ToolConstraint,
@@ -94,14 +93,9 @@ impl PreparedToolDispatch for Prepared {
         &self.reservation
     }
     async fn dispatch(self: Box<Self>) -> Result<DetailedModelStream> {
-        Ok(Box::pin(
-            self.client
-                .stream_with_tools(self.request, Some(self.tools))
-                .await?
-                .map(|event| {
-                    event.map(|event| pi_rs_core::EnrichedModelEvent::Legacy(event).into())
-                }),
-        ))
+        self.client
+            .stream_with_tools(self.request, Some(self.tools))
+            .await
     }
 }
 
