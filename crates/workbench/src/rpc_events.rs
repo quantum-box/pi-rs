@@ -16,9 +16,13 @@ use super::Cli;
 
 #[derive(Default)]
 pub(super) struct Stream {
+    compact_message_updates: bool,
+    rpc_agent_active: bool,
+    rpc_initial_image: Option<Value>,
     messages: Vec<Value>,
     assistant: Value,
     request_id: Option<Uuid>,
+    request_thinking: Option<String>,
     started: bool,
     ended: bool,
     turn: bool,
@@ -63,8 +67,47 @@ struct PendingTool {
 }
 
 impl Stream {
+    pub(super) fn compact_json() -> Self {
+        Self {
+            compact_message_updates: true,
+            ..Self::default()
+        }
+    }
+
     pub fn reset(&mut self) {
-        *self = Self::default();
+        *self = Self {
+            compact_message_updates: self.compact_message_updates,
+            ..Self::default()
+        };
+    }
+
+    pub fn rpc_agent_active(&self) -> bool {
+        self.rpc_agent_active
+    }
+
+    pub fn start_rpc_agent(&mut self, args: &Cli) -> Vec<Value> {
+        let image = self.rpc_initial_image.take();
+        self.reset();
+        self.rpc_agent_active = true;
+        image.map_or_else(Vec::new, |event| self.observe(&event, args))
+    }
+
+    pub fn set_request_thinking(&mut self, thinking: Option<String>) {
+        self.request_thinking = thinking;
+    }
+
+    pub fn defer_rpc_initial_image(&mut self, event: &Value) -> bool {
+        // The worker journals image prompts before preparing the run. Keep
+        // their message events after agent_start, while forwarding the journal
+        // record immediately.
+        if !self.rpc_agent_active
+            && event["type"] == "record"
+            && event["record"]["event"]["type"] == "user_with_images"
+        {
+            self.rpc_initial_image = Some(event.clone());
+            return true;
+        }
+        false
     }
 
     pub fn aborted(&self) -> bool {
@@ -89,6 +132,9 @@ impl Stream {
     pub fn observe(&mut self, event: &Value, args: &Cli) -> Vec<Value> {
         let mut events = Vec::new();
         match event["type"].as_str() {
+            Some("internal_request_thinking") => {
+                self.set_request_thinking(event["level"].as_str().map(str::to_owned));
+            }
             Some("internal_tool_result_metadata") => {
                 if let Some(id) = event["operationId"].as_str().and_then(|id| id.parse().ok()) {
                     self.result_metadata.insert(
@@ -111,6 +157,7 @@ impl Stream {
                 self.summary = true;
                 self.retryable_failure = false;
             }
+            Some("compaction_end") => self.summary = false,
             Some("auto_retry_start" | "auto_retry_end") => {
                 self.retry(event.clone(), &mut events);
             }
@@ -358,7 +405,7 @@ impl Stream {
                     "role":"assistant", "content":[],
                     "api": args.model_profiles.model_adapter(&args.provider, &args.model).api(),
                     "provider":args.provider.id(), "model":model,
-                    "thinkingLevel":args.thinking.as_deref().unwrap_or("off"),
+                    "thinkingLevel":self.request_thinking.as_deref().or(args.thinking.as_deref()).unwrap_or("off"),
                     "timestamp":timestamp(), "stopReason":"stop",
                     "usage": usage_value(Usage::default(), &self.metadata),
                 });
@@ -533,6 +580,7 @@ impl Stream {
                         Some(&outcome),
                         Some(outcome.is_structured()),
                     );
+                    add_codemode_usage(&mut result, &invocation.call.name, Some(&outcome));
                     if let Some(content) = &metadata.structured_content {
                         result["structuredContent"] = content.clone();
                     }
@@ -666,13 +714,21 @@ impl Stream {
             update["id"] = call["id"].clone();
             update["toolName"] = call["name"].clone();
         }
-        update["partial"] = self.assistant.clone();
-        events.push(json!({
-            "type":"message_update",
-            "usage":self.assistant["usage"],
-            "message":self.assistant,
-            "assistantMessageEvent":update,
-        }));
+        if self.compact_message_updates {
+            events.push(json!({
+                "type":"message_update",
+                "usage":self.assistant["usage"],
+                "assistantMessageEvent":update,
+            }));
+        } else {
+            update["partial"] = self.assistant.clone();
+            events.push(json!({
+                "type":"message_update",
+                "usage":self.assistant["usage"],
+                "message":self.assistant,
+                "assistantMessageEvent":update,
+            }));
+        }
     }
 
     fn delta(&mut self, kind: &'static str, delta: &str, events: &mut Vec<Value>) {
@@ -957,6 +1013,14 @@ pub(super) fn tool_result_value(
         result["structuredContent"] = structured_content.clone();
     }
     result
+}
+
+pub(super) fn add_codemode_usage(result: &mut Value, name: &str, outcome: Option<&Outcome>) {
+    if name == "codemode"
+        && let Some(usage) = outcome.and_then(pi_rs_extensions::codemode::ModelUsage::from_outcome)
+    {
+        result["usage"] = json!(usage);
+    }
 }
 
 /// Project native content-block results as Pi events without changing the
@@ -1369,6 +1433,39 @@ mod streaming_tool_tests {
             }
             assert_eq!(stream.messages[0]["content"], expected);
         }
+    }
+
+    #[test]
+    fn rpc_initial_image_waits_for_agent_start() {
+        let record = Record {
+            version: 3,
+            id: 2,
+            parent: Some(1),
+            run_id: None,
+            timestamp: None,
+            event: Event::UserWithImages {
+                content: "image prompt".into(),
+                images: vec![pi_rs::ImageContent {
+                    data: "aW1hZ2U=".into(),
+                    mime_type: "image/png".into(),
+                }],
+                input_id: None,
+            },
+        };
+        let mut stream = Stream::default();
+        let event = json!({"type":"record","record":record});
+        assert!(stream.defer_rpc_initial_image(&event));
+        assert!(stream.messages.is_empty());
+        let events = stream.start_rpc_agent(&Cli::parse_from(["pi"]));
+        let start = events
+            .iter()
+            .find(|event| event["type"] == "message_start")
+            .unwrap();
+        assert_eq!(start["message"]["content"][1]["data"], "aW1hZ2U=");
+        assert_eq!(stream.messages.len(), 1);
+        assert!(!stream.defer_rpc_initial_image(&event));
+        stream.reset();
+        assert!(stream.start_rpc_agent(&Cli::parse_from(["pi"])).is_empty());
     }
 
     #[test]
@@ -2329,7 +2426,7 @@ mod streaming_tool_tests {
     fn toolcall_start_reports_identity_available_at_that_event() {
         let mut stream = Stream {
             assistant: json!({"role":"assistant","content":[]}),
-            ..Stream::default()
+            ..Stream::compact_json()
         };
         let mut events = Vec::new();
         stream.tool_delta(
@@ -2354,6 +2451,8 @@ mod streaming_tool_tests {
             .iter()
             .find(|event| event["assistantMessageEvent"]["type"] == "toolcall_start")
             .unwrap();
+        assert!(start.get("message").is_none());
+        assert!(start["assistantMessageEvent"].get("partial").is_none());
         assert_eq!(start["assistantMessageEvent"]["id"], "call-");
         assert_eq!(start["assistantMessageEvent"]["toolName"], "re");
         assert_eq!(stream.assistant["content"][0]["id"], "call-a");

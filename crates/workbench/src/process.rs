@@ -1,6 +1,6 @@
 //! Shared subprocess transport for terminal and RPC frontends.
 use super::Cli;
-use pi_rs::{Error, Result, SessionShutdownReason, SessionStartReason};
+use pi_rs::{Error, Result, Session, SessionShutdownReason, SessionStartReason};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -13,6 +13,7 @@ pub(super) const REFRESH_BARRIER_ENV: &str = "PI_RS_WORKER_REFRESH_BARRIER";
 pub(super) const LIVE_CONTROLS_ENV: &str = "PI_RS_WORKER_LIVE_CONTROLS";
 pub(super) const SESSION_TRANSITION_ENV: &str = "PI_RS_WORKER_SESSION_TRANSITION";
 pub(super) const SELECTION_PROVENANCE_ENV: &str = "PI_RS_WORKER_SELECTION_PROVENANCE";
+pub(super) const MODEL_PROFILE_REVISION_ENV: &str = "PI_RS_WORKER_MODEL_PROFILE_REVISION";
 const MAX_SETTINGS_BOOTSTRAP: usize = 16 * 1024 * 1024;
 
 pub(super) fn read_settings_bootstrap() -> Result<super::config::Settings> {
@@ -173,6 +174,9 @@ pub(super) struct Worker {
     refresh_barrier: tempfile::NamedTempFile,
     events: Receiver<Value>,
     pending_events: Vec<Value>,
+    pub(super) chrome_renderers: [Option<uuid::Uuid>; 2],
+    pub(super) pending_widget_renders: std::collections::BTreeMap<String, uuid::Uuid>,
+    pub(super) pending_chrome_renders: [Option<uuid::Uuid>; 2],
     pub(super) pending_theme_requests: std::collections::BTreeSet<Uuid>,
     extension_sources: std::collections::BTreeMap<String, Value>,
     pub(super) message_renderer_types: std::collections::BTreeSet<String>,
@@ -216,6 +220,11 @@ impl Worker {
         transition: Option<(SessionStartReason, Option<std::path::PathBuf>)>,
         fallback: Option<&super::config::Settings>,
     ) -> Result<Self> {
+        if args.trusted && super::program_resume::needs_fresh_approval(args) {
+            return Err(Error::Config(
+                "terminal resume requires fresh project approval".into(),
+            ));
+        }
         let history = args.settings.worker_fallback(&args.workspace, args.trusted);
         let settings = args.settings.reload_with_fallback(
             &args.workspace,
@@ -246,7 +255,14 @@ impl Worker {
                 }
             }
         }
+        if args.resume_requires_existing() {
+            command.arg("--terminal-resume-worker");
+            if args.terminal_resume_approved {
+                command.arg("--terminal-resume-approved");
+            }
+        }
         command.env(REFRESH_BARRIER_ENV, refresh_barrier.path());
+        command.env(MODEL_PROFILE_REVISION_ENV, args.model_profiles.revision());
         command.env_remove("PI_RS_MODEL_TOKEN");
         command.env_remove(SESSION_TRANSITION_ENV);
         command.env(
@@ -411,6 +427,11 @@ impl Worker {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if args.mode != Some(super::OutputMode::Rpc) && operation.first() == Some(&"serve") {
+            // Recover a torn tail from a previous worker synchronously, before
+            // either the replacement worker or the terminal can write again.
+            drop(Session::open(&args.session)?);
+        }
         let mut child = command.spawn()?;
         let mut stdin = child.stdin.take();
         if let Some(bytes) = bootstrap {
@@ -466,6 +487,9 @@ impl Worker {
             refresh_barrier,
             events,
             pending_events: startup_warnings,
+            chrome_renderers: [None; 2],
+            pending_widget_renders: Default::default(),
+            pending_chrome_renders: [None; 2],
             pending_theme_requests: Default::default(),
             extension_sources: Default::default(),
             message_renderer_types: Default::default(),
@@ -493,7 +517,7 @@ impl Worker {
             let previous = Self::settings_for(slot, args).cloned();
             let pending = slot
                 .take()
-                .map(|mut worker| std::mem::take(&mut worker.pending_events))
+                .map(|mut worker| worker.take_events_for_replacement())
                 .unwrap_or_default();
             let mut next = Self::start_with_transition(args, &["serve"], None, previous.as_ref())
                 .map_err(|error| retain_warning_on_start_error(error, &pending))?;
@@ -530,7 +554,7 @@ impl Worker {
             let previous = Self::settings_for(slot, args).cloned();
             let pending = slot
                 .take()
-                .map(|mut worker| std::mem::take(&mut worker.pending_events))
+                .map(|mut worker| worker.take_events_for_replacement())
                 .unwrap_or_default();
             let mut next = Self::start_with_transition(args, &["serve"], None, previous.as_ref())
                 .map_err(|error| retain_warning_on_start_error(error, &pending))?;
@@ -724,7 +748,7 @@ impl Worker {
         {
             previous = Self::settings_for(slot, args).cloned();
             if let Some(mut worker) = slot.take() {
-                pending = std::mem::take(&mut worker.pending_events);
+                pending = worker.take_events_for_replacement();
             }
         }
         if slot.is_none() {
@@ -857,7 +881,7 @@ impl Worker {
             shutdown_reason(reason),
             replacing_session.then(|| args.session.clone()),
         ));
-        let mut pending_events = std::mem::take(&mut active.pending_events);
+        let mut pending_events = active.take_events_for_replacement();
         let extension_sources = std::mem::take(&mut active.extension_sources);
         let fallback = Self::settings_for(slot, args).cloned();
         drop(slot.take());
@@ -873,6 +897,21 @@ impl Worker {
         next.extension_sources = extension_sources;
         *slot = Some(next);
         Ok(())
+    }
+
+    fn take_events_for_replacement(&mut self) -> Vec<Value> {
+        let mut events = std::mem::take(&mut self.pending_events);
+        events.retain(|event| {
+            !(matches!(
+                event["type"].as_str(),
+                Some("chrome_renderer_changed" | "chrome_renderer_invalidated" | "chrome_rendered")
+            ) || event["type"] == "extension_ui_request"
+                && matches!(
+                    event["method"].as_str(),
+                    Some("setHeader" | "setFooter" | "setStatus" | "setWidget")
+                ))
+        });
+        events
     }
 
     pub(super) fn request(&mut self, args: &Cli, mut request: Value) -> Result<()> {
@@ -953,8 +992,13 @@ fn configuration(args: &Cli) -> Value {
         .map(|path| path.as_os_str().as_encoded_bytes())
         .collect::<Vec<_>>();
     let theme_inputs = json!({"disabled":args.no_themes,"paths":theme_paths});
+    let workspace_scope = (
+        &args.workspace,
+        args.resume_requires_existing(),
+        args.resume_requires_existing() && args.terminal_resume_approved,
+    );
     json!({
-        "workspace":args.workspace,
+        "workspace":workspace_scope,
         "provider":args.provider.id(),"endpoint":args.model_endpoint_for(&args.provider, Some(&args.model)),"token_fingerprint":token_fingerprint,"extensions":args.extensions,"disabled":args.disable_extension,
         "extension_flags":extension_flags,
         "model_profiles":args.model_profiles.revision(),"model_keys":args.model_keys.revision(),
@@ -1105,6 +1149,9 @@ mod tests {
             stdin,
             events,
             pending_events: Vec::new(),
+            chrome_renderers: [None; 2],
+            pending_widget_renders: Default::default(),
+            pending_chrome_renders: [None; 2],
             pending_theme_requests: Default::default(),
             extension_sources: Default::default(),
             message_renderer_types: Default::default(),

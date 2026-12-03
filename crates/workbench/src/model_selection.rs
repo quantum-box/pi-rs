@@ -42,7 +42,7 @@ pub fn qualified_model<'a>(
 // The order is Pi's startup preference across authenticated providers.
 const PROVIDER_DEFAULTS: &[(&str, &str)] = &[
     ("amazon-bedrock", "us.anthropic.claude-opus-5-5"),
-    ("ant-ling", "Ring-2.6-1T"),
+    ("ant-ling", "Ling-3.1-flash"),
     ("anthropic", "claude-opus-5-5"),
     ("openai", "gpt-6.2-sol"),
     ("azure", "gpt-6.2-sol"),
@@ -73,11 +73,8 @@ const PROVIDER_DEFAULTS: &[(&str, &str)] = &[
     ("opencode-go", "kimi-k3.1-pro"),
     ("kimi-coding", "kimi-for-coding"),
     ("meta", "muse-spark-1.3"),
-    ("cloudflare-workers-ai", "@cf/moonshotai/kimi-k2.7-code"),
-    (
-        "cloudflare-ai-gateway",
-        "workers-ai/@cf/moonshotai/kimi-k2.7-code",
-    ),
+    ("cloudflare-workers-ai", "@cf/zai-org/glm-5.3"),
+    ("cloudflare-ai-gateway", "workers-ai/@cf/zai-org/glm-5.3"),
     ("qwen-token-plan", "qwen3.8-max"),
     ("qwen-token-plan-cn", "qwen3.8-max"),
     ("qwen-token-plan-individual", "qwen3.8-max"),
@@ -100,9 +97,52 @@ pub(super) fn default_for_provider<'a>(
         .or_else(|| models.first())
 }
 
+pub(super) fn is_unconfigured_retired_builtin_model(
+    profiles: &super::model_profiles::Profiles,
+    provider: &Provider,
+    id: &str,
+) -> bool {
+    retired_builtin_model_id(provider, id).is_some_and(|canonical| {
+        profiles.model(provider, id).is_none()
+            && (canonical == id || profiles.model(provider, canonical).is_none())
+    })
+}
+
+pub(super) fn configured_retired_model_id<'a>(
+    profiles: &'a super::model_profiles::Profiles,
+    provider: &Provider,
+    id: &str,
+) -> Option<&'a str> {
+    retired_builtin_model_id(provider, id)?;
+    profiles
+        .configured_model_ids(provider)
+        .filter(|configured| configured.eq_ignore_ascii_case(id))
+        .min_by_key(|configured| *configured != id)
+}
+
+fn retired_builtin_model_id(provider: &Provider, id: &str) -> Option<&'static str> {
+    let ids: &[_] = match provider.id() {
+        "ant-ling" => &["Ling-2.6-flash", "Ling-2.6-1T", "Ring-2.6-1T"],
+        "together" => &[
+            "deepseek-ai/DeepSeek-V4-Pro-0813",
+            "MiniMaxAI/MiniMax-M3",
+            "openai/gpt-oss-120b",
+            "Prism-ML/Ternary-Bonsai-27B",
+            "thinkingmachines/Inkling",
+        ],
+        _ => return None,
+    };
+    ids.iter()
+        .copied()
+        .find(|known| known.eq_ignore_ascii_case(id))
+}
+
 /// Choose from known catalog entries without resolving credential commands
 /// or refreshing OAuth on startup. Native Ollama remains the local fallback.
-pub(super) async fn automatic_startup_model(args: &Cli) -> Option<ScopedChoice> {
+pub(super) async fn automatic_startup_model(
+    args: &Cli,
+    current_provider_models: Option<&[String]>,
+) -> Option<ScopedChoice> {
     use super::{model_auth::Credential, providers::Client};
 
     let profiles = &args.model_profiles;
@@ -114,7 +154,7 @@ pub(super) async fn automatic_startup_model(args: &Cli) -> Option<ScopedChoice> 
         .providers()
         .filter(|provider| *provider != Provider::Ollama)
     {
-        let radius = if provider == Provider::Radius {
+        let radius = if provider == Provider::Radius && profiles.warning().is_none() {
             match args.connect_provider(&provider, None) {
                 // A model fallback must not fetch catalogs or refresh OAuth.
                 // Pi Messages can read its local Radius catalog without probing.
@@ -129,7 +169,13 @@ pub(super) async fn automatic_startup_model(args: &Cli) -> Option<ScopedChoice> 
             Vec::new()
         };
         let base_endpoint = profiles.endpoint(&provider);
-        let mut models = profiles.model_ids(&provider);
+        let mut models = if provider == args.provider
+            && let Some(models) = current_provider_models
+        {
+            models.to_vec()
+        } else {
+            profiles.model_ids(&provider)
+        };
         for id in &radius {
             if !models.contains(id) {
                 models.push(id.clone());
@@ -187,14 +233,50 @@ pub(super) async fn automatic_startup_model(args: &Cli) -> Option<ScopedChoice> 
 
 pub struct Catalog {
     pub provider: Provider,
-    pub client: super::providers::Client,
+    client: Option<super::providers::Client>,
     pub models: Vec<String>,
     aliases: Vec<(String, String)>,
     probe_details: bool,
-    pub complete: bool,
+    pub advertised_models: Option<Vec<String>>,
 }
 
 impl Catalog {
+    pub(super) fn static_models(args: &Cli, provider: Provider, models: Vec<String>) -> Self {
+        let aliases = aliases(&args.model_profiles, &provider, &models);
+        Self {
+            provider,
+            client: None,
+            models,
+            aliases,
+            probe_details: false,
+            advertised_models: None,
+        }
+    }
+
+    pub(super) async fn discovered_radius_catalog(
+        &self,
+    ) -> Option<std::sync::Arc<super::radius_catalog::Catalog>> {
+        self.client.as_ref()?.discovered_radius_catalog().await
+    }
+
+    pub(super) fn needs_scope_discovery(&self, patterns: &[String]) -> bool {
+        let catalog = std::slice::from_ref(self);
+        let exact = |reference| !exact_scope_matches(reference, Some(self), catalog).is_empty();
+        patterns
+            .iter()
+            .map(|pattern| pattern.trim())
+            .filter(|pattern| !pattern.is_empty())
+            .any(|pattern| {
+                let base = thinking_suffix(pattern).map(|(model, _)| model);
+                // Scope resolution checks literal IDs before expanding a glob.
+                if pattern.contains(['*', '?', '[']) {
+                    !exact(base.unwrap_or(pattern))
+                } else {
+                    !exact(pattern) && !base.is_some_and(exact)
+                }
+            })
+    }
+
     pub fn display_name<'a>(&'a self, model: &'a str) -> &'a str {
         self.aliases
             .iter()
@@ -207,8 +289,10 @@ impl Catalog {
         models: &[String],
         profiles: &super::model_profiles::Profiles,
     ) -> std::collections::BTreeMap<String, pi_rs::ollama::ModelDetails> {
-        let mut details = if self.probe_details {
-            self.client.model_details(models).await
+        let mut details = if self.probe_details
+            && let Some(client) = &self.client
+        {
+            client.model_details(models).await
         } else {
             Default::default()
         };
@@ -224,14 +308,88 @@ impl Catalog {
     }
 }
 
+fn catalog_client(
+    args: &Cli,
+    provider: &Provider,
+    models: &mut Vec<String>,
+) -> Result<Option<super::providers::Client>> {
+    if args.endpoint_for(provider).is_empty() {
+        let has_model_endpoint = |model: &String| {
+            args.model_profiles
+                .model_endpoint(provider, model)
+                .is_some_and(|endpoint| !endpoint.is_empty())
+        };
+        if models.iter().any(has_model_endpoint) {
+            // Bundled and cached model IDs may have no route in this profile.
+            models.retain(has_model_endpoint);
+            return Ok(None);
+        }
+    }
+    args.connect_provider(provider, None).map(Some)
+}
+
+pub(super) async fn anonymous_local_models(provider: &Provider, endpoint: &str) -> Vec<String> {
+    if provider.adapter() == super::providers::Adapter::ChatCompletions
+        && reqwest::Url::parse(endpoint)
+            .is_ok_and(|url| matches!(url.host_str(), Some("127.0.0.1" | "[::1]")))
+        && let Ok(client) = pi_rs::ollama::Ollama::new(endpoint, None)
+    {
+        return client.models().await.unwrap_or_default();
+    }
+    Vec::new()
+}
+
 pub async fn catalog(args: &Cli, provider: Provider, probe: bool) -> Result<Catalog> {
-    let client = args.connect_provider(&provider, None)?;
-    let client = if provider == Provider::Radius {
-        client.with_context_probes(probe)
-    } else {
-        client
-    };
+    if args.model_profiles.warning().is_some() {
+        if args.explicit_endpoint_for(&provider).is_some() {
+            if probe {
+                return connected_catalog(args, provider, true).await;
+            }
+            args.connect_provider(&provider, None)?;
+        }
+        let mut models = args.model_profiles.model_ids(&provider);
+        if probe {
+            for model in anonymous_local_models(&provider, args.endpoint_for(&provider)).await {
+                if !models.contains(&model) {
+                    models.push(model);
+                }
+            }
+        }
+        return Ok(Catalog::static_models(args, provider, models));
+    }
+    connected_catalog(args, provider, probe).await
+}
+
+pub(super) async fn connected_catalog(
+    args: &Cli,
+    provider: Provider,
+    probe: bool,
+) -> Result<Catalog> {
     let mut models = args.model_profiles.model_ids(&provider);
+    let client = catalog_client(args, &provider, &mut models)?;
+    catalog_with_client(args, provider, probe, models, client).await
+}
+
+pub(super) async fn workspace_relay_catalog(args: &Cli, provider: Provider) -> Result<Catalog> {
+    let models = args.model_profiles.model_ids(&provider);
+    let client = args.connect_workspace_relay_catalog(&provider)?;
+    catalog_with_client(args, provider, true, models, Some(client)).await
+}
+
+async fn catalog_with_client(
+    args: &Cli,
+    provider: Provider,
+    probe: bool,
+    mut models: Vec<String>,
+    client: Option<super::providers::Client>,
+) -> Result<Catalog> {
+    let client = client.map(|client| {
+        if provider == Provider::Radius {
+            client.with_context_probes(probe)
+        } else {
+            client
+        }
+    });
     let mut probe_details = false;
     let bundled = provider.id() == "azure"
         || (provider.id() == "cloudflare-ai-gateway"
@@ -243,14 +401,21 @@ pub async fn catalog(args: &Cli, provider: Provider, probe: bool) -> Result<Cata
             .is_some())
         || super::builtin_chat::find(provider.id())
             .is_some_and(|builtin| builtin.is_default_endpoint(args.endpoint_for(&provider)));
-    let mut complete = false;
-    if (probe && !bundled) || provider == Provider::Radius {
+    let mut advertised_models = None;
+    if let Some(client) = &client
+        && ((probe && !bundled) || provider == Provider::Radius)
+    {
         match client.models(args.model_profiles.azure_api_version()).await {
             Ok(discovered) => {
-                complete = true;
                 let mut seen: std::collections::BTreeSet<_> = models.iter().cloned().collect();
-                models.extend(discovered.into_iter().filter(|id| seen.insert(id.clone())));
-                probe_details = true;
+                models.extend(
+                    discovered
+                        .iter()
+                        .filter(|id| seen.insert((*id).clone()))
+                        .cloned(),
+                );
+                advertised_models = Some(discovered);
+                probe_details = args.model_profiles.warning().is_none();
             }
             Err(error) if models.is_empty() => return Err(error),
             Err(_) => {}
@@ -272,8 +437,8 @@ pub async fn catalog(args: &Cli, provider: Provider, probe: bool) -> Result<Cata
         aliases.iter().map(|(id, _)| id.clone()).collect();
     aliases.extend(
         client
-            .aliases()
-            .into_iter()
+            .iter()
+            .flat_map(super::providers::Client::aliases)
             .filter(|(id, _)| !configured.contains(id)),
     );
     Ok(Catalog {
@@ -282,7 +447,7 @@ pub async fn catalog(args: &Cli, provider: Provider, probe: bool) -> Result<Cata
         models,
         aliases,
         probe_details,
-        complete,
+        advertised_models,
     })
 }
 
@@ -319,8 +484,33 @@ pub async fn catalogs(args: &Cli, automatic: bool) -> Result<Vec<Catalog>> {
     Ok(catalogs)
 }
 
+pub(super) fn available_provider_count(catalogs: &[Catalog]) -> usize {
+    catalogs
+        .iter()
+        .filter(|catalog| !catalog.models.is_empty())
+        .map(|catalog| catalog.provider.id())
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
+}
+
 /// Rebuild a workspace scope from the catalog data already available locally.
 pub(super) fn cached_catalogs(args: &Cli) -> Vec<Catalog> {
+    local_catalogs(args, true)
+}
+
+pub(super) fn configured_model_references(args: &Cli) -> Vec<String> {
+    local_catalogs(args, false)
+        .into_iter()
+        .flat_map(|catalog| {
+            catalog
+                .models
+                .into_iter()
+                .map(move |model| format!("{}/{model}", catalog.provider.id()))
+        })
+        .collect()
+}
+
+fn local_catalogs(args: &Cli, include_workspace_models: bool) -> Vec<Catalog> {
     let providers = std::iter::once(args.provider.clone()).chain(
         args.model_profiles
             .providers()
@@ -328,24 +518,26 @@ pub(super) fn cached_catalogs(args: &Cli) -> Vec<Catalog> {
     );
     providers
         .filter_map(|provider| {
-            let client = args.connect_provider(&provider, None).ok()?;
             let mut models = args.model_profiles.model_ids(&provider);
-            for model in args
-                .discovered_models
-                .iter()
-                .filter(|(id, _)| id == provider.id())
-                .map(|(_, model)| model)
-                .chain(
-                    args.model_scope
-                        .iter()
-                        .filter(|choice| choice.provider == provider)
-                        .map(|choice| &choice.model),
-                )
-            {
-                if !models.contains(model) {
-                    models.push(model.clone());
+            if include_workspace_models {
+                for model in args
+                    .discovered_models
+                    .iter()
+                    .filter(|(id, _)| id == provider.id())
+                    .map(|(_, model)| model)
+                    .chain(
+                        args.model_scope
+                            .iter()
+                            .filter(|choice| choice.provider == provider)
+                            .map(|choice| &choice.model),
+                    )
+                {
+                    if !models.contains(model) {
+                        models.push(model.clone());
+                    }
                 }
             }
+            let client = catalog_client(args, &provider, &mut models).ok()?;
             let endpoint = args.endpoint_for(&provider);
             if matches!(
                 args.model_credential_for(&provider, endpoint),
@@ -364,7 +556,7 @@ pub(super) fn cached_catalogs(args: &Cli) -> Vec<Catalog> {
                 models,
                 aliases,
                 probe_details: false,
-                complete: false,
+                advertised_models: None,
             })
         })
         .collect()
@@ -692,17 +884,19 @@ fn resolve_cli_catalog_model(
         let mut matches = Vec::new();
         for (provider, models) in &catalogs {
             let explicit = named.as_ref().filter(|(named, _)| provider == named);
-            let known = models
-                .iter()
-                .find(|model| explicit.is_some_and(|(_, id)| model.eq_ignore_ascii_case(id)))
-                .or_else(|| {
-                    models
-                        .iter()
-                        .find(|model| model.eq_ignore_ascii_case(reference))
-                });
-            // Pi also treats the named provider's own full literal ID as a
-            // qualified match. A named partial match can compete with raw IDs.
-            let id = known.cloned().or_else(|| {
+            // Exact retired IDs still participate in explicit resolution and
+            // credential precedence without appearing in discovery or fuzzy matches.
+            let exact_id = |id: &str| {
+                models
+                    .iter()
+                    .find(|model| model.eq_ignore_ascii_case(id))
+                    .map(String::as_str)
+                    .or_else(|| retired_builtin_model_id(provider, id))
+            };
+            let known = explicit
+                .and_then(|(_, id)| exact_id(id))
+                .or_else(|| exact_id(reference));
+            let id = known.map(str::to_owned).or_else(|| {
                 let (_, id) = explicit?;
                 let names = aliases(profiles, provider, models);
                 let candidates = search_ids(models, &names);
@@ -818,6 +1012,14 @@ pub fn split_with_profiles(
             ids.push(id);
         }
     }
+    let named = unqualified(value, provider.id());
+    let id = thinking_suffix(named).map_or(named, |(id, _)| id);
+    if let Some(canonical) = retired_builtin_model_id(provider, id)
+        && !ids.iter().any(|model| model.eq_ignore_ascii_case(id))
+    {
+        // Keep an exact retired ID ahead of any successor's partial match.
+        ids.push(canonical.to_owned());
+    }
     let aliases = aliases(profiles, provider, &ids);
     let mut selected = split(value, &search_ids(&ids, &aliases), provider.id())?;
     selected.model = canonical(selected.model, &ids, &aliases);
@@ -855,6 +1057,17 @@ fn canonical(model: String, ids: &[String], aliases: &[(String, String)]) -> Str
 }
 
 pub fn next_model(args: &Cli, available: &[ScopedChoice], reverse: bool) -> Option<ScopedChoice> {
+    let eligible;
+    let available = if args.model_profiles.warning().is_some() {
+        eligible = available
+            .iter()
+            .filter(|choice| args.saved_model_route_available(&choice.provider, &choice.model))
+            .cloned()
+            .collect::<Vec<_>>();
+        eligible.as_slice()
+    } else {
+        available
+    };
     let count = available.len();
     if count <= 1 {
         return None;
@@ -870,7 +1083,7 @@ pub fn next_model(args: &Cli, available: &[ScopedChoice], reverse: bool) -> Opti
     };
     Some(available[next].clone())
 }
-fn unqualified<'a>(value: &'a str, provider: &str) -> &'a str {
+pub(super) fn unqualified<'a>(value: &'a str, provider: &str) -> &'a str {
     let value = value.trim();
     value
         .split_once('/')
@@ -982,9 +1195,20 @@ pub fn split(value: &str, available: &[String], provider: &str) -> Result<Choice
     if let Some((choice, _)) = catalog_choice(value, available, false, provider) {
         return Ok(choice);
     }
-    let (model, thinking) = thinking_suffix(named).map_or((named, None), |(model, level)| {
-        (model, Some(level.to_owned()))
-    });
+    literal_choice(named, true)
+}
+
+pub(super) fn literal_choice(value: &str, parse_thinking: bool) -> Result<Choice> {
+    let named = value.trim();
+    if named.is_empty() {
+        return Err(Error::Config("model ID is required".into()));
+    }
+    let (model, thinking) = parse_thinking
+        .then(|| thinking_suffix(named))
+        .flatten()
+        .map_or((named, None), |(model, level)| {
+            (model, Some(level.to_owned()))
+        });
     Ok(Choice {
         model: model.into(),
         thinking,
@@ -1072,6 +1296,23 @@ pub fn fuzzy(query: &str, value: &str) -> bool {
 mod tests {
     use super::{Choice, Scope};
 
+    #[test]
+    fn updated_provider_defaults_exist_in_the_builtin_catalog() {
+        for (id, expected) in [
+            ("ant-ling", "Ling-3.1-flash"),
+            ("cloudflare-workers-ai", "@cf/zai-org/glm-5.3"),
+            ("cloudflare-ai-gateway", "workers-ai/@cf/zai-org/glm-5.3"),
+        ] {
+            let profiles = crate::model_profiles::Profiles::default();
+            let provider = profiles.provider(id).unwrap();
+            let models = profiles.model_ids(&provider);
+            assert_eq!(
+                super::default_for_provider(&provider, &models).map(String::as_str),
+                Some(expected),
+            );
+        }
+    }
+
     #[tokio::test]
     async fn unqueried_dynamic_catalog_is_not_complete() {
         use clap::Parser;
@@ -1079,7 +1320,49 @@ mod tests {
         let catalog = super::catalog(&args, super::Provider::Ollama, false)
             .await
             .unwrap();
-        assert!(!catalog.complete);
+        assert!(catalog.advertised_models.is_none());
+    }
+
+    #[test]
+    fn cached_azure_catalog_omits_unrouted_bundled_and_cached_models() {
+        use clap::Parser;
+        use serde_json::json;
+
+        let mut args = super::Cli::parse_from(["pi", "--offline"]);
+        args.model_profiles = crate::model_profiles::Profiles::parse_with_azure_env(
+            &json!({"providers":{"azure":{
+                "models":[{"id":"routed","api":"azure-openai-responses","baseUrl":"http://127.0.0.1:2"}]
+            }}}),
+            |_| None,
+        ).unwrap();
+        args.discovered_models
+            .push(("azure".into(), "old-deployment".into()));
+        let catalog = super::cached_catalogs(&args)
+            .into_iter()
+            .find(|catalog| catalog.provider.id() == "azure")
+            .unwrap();
+        assert_eq!(catalog.models, ["routed"]);
+        assert!(catalog.client.is_none());
+    }
+
+    #[tokio::test]
+    async fn live_azure_catalog_keeps_model_specific_routes_without_provider_endpoint() {
+        use clap::Parser;
+        use serde_json::json;
+
+        let mut args = super::Cli::parse_from(["pi", "--offline"]);
+        args.model_profiles = crate::model_profiles::Profiles::parse_with_azure_env(
+            &json!({"providers":{"azure":{
+                "models":[{"id":"routed","api":"azure-openai-responses","baseUrl":"http://127.0.0.1:2"}]
+            }}}),
+            |_| None,
+        ).unwrap();
+        let catalog = super::catalog(&args, super::Provider::named("azure").unwrap(), true)
+            .await
+            .unwrap();
+        assert_eq!(catalog.models, ["routed"]);
+        assert!(catalog.client.is_none());
+        assert!(catalog.advertised_models.is_none());
     }
 
     #[test]
@@ -1111,14 +1394,7 @@ mod tests {
         let catalogs = [
             Catalog {
                 provider: Provider::Ollama,
-                client: Provider::Ollama
-                    .connect(
-                        Provider::Ollama.adapter(),
-                        Provider::Ollama.default_endpoint(),
-                        None,
-                        false,
-                    )
-                    .unwrap(),
+                client: None,
                 models: [
                     "same",
                     "exact-extra",
@@ -1136,18 +1412,11 @@ mod tests {
                 .to_vec(),
                 aliases: Vec::new(),
                 probe_details: false,
-                complete: false,
+                advertised_models: None,
             },
             Catalog {
                 provider: Provider::Anthropic,
-                client: Provider::Anthropic
-                    .connect(
-                        Provider::Anthropic.adapter(),
-                        Provider::Anthropic.default_endpoint(),
-                        Some("fixture".into()),
-                        false,
-                    )
-                    .unwrap(),
+                client: None,
                 models: [
                     "same",
                     "exact",
@@ -1160,7 +1429,7 @@ mod tests {
                 .to_vec(),
                 aliases: vec![("exact".into(), "alias".into())],
                 probe_details: false,
-                complete: false,
+                advertised_models: None,
             },
         ];
         let (choices, warnings) = scoped_choices(
@@ -1261,6 +1530,129 @@ mod tests {
         let (choices, warnings) = scoped_choices(["widget:bad:high"], &catalogs);
         assert_eq!(choices[0].pattern(), "anthropic/widget-z");
         assert!(warnings[0].contains("Invalid thinking level \"bad\""));
+    }
+
+    #[test]
+    fn together_relay_fallback_keeps_merged_models_on_the_relay_route() {
+        use clap::Parser;
+        use serde_json::json;
+
+        let mut args = super::Cli::parse_from(["pi", "--offline"]);
+        args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+            "providers":{"together":{
+                "baseUrl":"https://relay.example/v1",
+                "models":[
+                    {"id":"separate", "baseUrl":"https://other.example/v1"},
+                    {"id":"Qwen/Qwen4-Max", "baseUrl":"https://other.example/v1"},
+                    {"id":"MOONSHOTAI/KIMI-K3", "baseUrl":"https://other.example/v1"},
+                    {"id":"Relay-Configured"}
+                ]
+            }}
+        }))
+        .unwrap();
+        args.provider = args.model_profiles.provider("together").unwrap();
+        args.endpoint = args.model_profiles.endpoint(&args.provider).to_owned();
+        for advertised in [
+            vec![],
+            vec![
+                "relay-only".into(),
+                "separate".into(),
+                "Qwen/Qwen4-Max".into(),
+                "moonshotai/Kimi-K3".into(),
+                "relay-configured".into(),
+            ],
+        ] {
+            args.complete_catalogs =
+                vec![("together".into(), args.endpoint.clone(), advertised.clone())];
+            let models = args
+                .custom_together_fallback_models(&args.provider, true)
+                .unwrap();
+            assert!(
+                !models
+                    .iter()
+                    .any(|id| id.eq_ignore_ascii_case("moonshotai/Kimi-K3"))
+            );
+            assert!(models.iter().any(|id| id == "Relay-Configured"));
+            assert_eq!(
+                models
+                    .iter()
+                    .filter(|id| id.eq_ignore_ascii_case("Relay-Configured"))
+                    .count(),
+                1
+            );
+            assert!(models.iter().any(|id| id == "moonshotai/Kimi-K3.1-Pro"));
+            assert_eq!(
+                models.iter().any(|id| id == "relay-only"),
+                !advertised.is_empty()
+            );
+            assert!(
+                !models
+                    .iter()
+                    .any(|id| id == "separate" || id == "Qwen/Qwen4-Max")
+            );
+            let preferred = args
+                .custom_together_fallback_models(&args.provider, false)
+                .unwrap();
+            assert!(
+                !preferred
+                    .iter()
+                    .any(|id| id.eq_ignore_ascii_case("moonshotai/Kimi-K3"))
+            );
+        }
+        args.complete_catalogs.clear();
+        assert!(
+            args.custom_together_fallback_models(&args.provider, true)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn retired_together_resume_requires_catalog_authority_for_its_endpoint() {
+        use clap::Parser;
+        use serde_json::json;
+
+        let mut args = super::Cli::parse_from(["pi", "--offline"]);
+        args.model_profiles = super::super::model_profiles::Profiles::parse(&json!({
+            "providers":{"together":{"baseUrl":"https://fixture.example/v1","apiKey":"fixture"}}
+        }))
+        .unwrap();
+        args.provider = args.model_profiles.provider("together").unwrap();
+        args.endpoint = args.model_profiles.endpoint(&args.provider).to_owned();
+        let retired = "thinkingmachines/Inkling";
+        for (catalog_endpoint, listed, expected) in [
+            (None, false, retired),
+            (
+                Some("https://other.example/v1/chat/completions"),
+                false,
+                retired,
+            ),
+            (Some(args.endpoint.as_str()), false, "moonshotai/Kimi-K3"),
+            (Some(args.endpoint.as_str()), true, retired),
+        ] {
+            let mut args = args.clone();
+            args.model = "moonshotai/Kimi-K3".into();
+            args.remember_initial_selection();
+            if let Some(endpoint) = catalog_endpoint {
+                args.complete_catalogs.push((
+                    "together".into(),
+                    endpoint.into(),
+                    if listed {
+                        vec![retired.into()]
+                    } else {
+                        Vec::new()
+                    },
+                ));
+            }
+            if listed {
+                args.discovered_models
+                    .push(("together".into(), retired.into()));
+            }
+            args.restore_branch_selection(retired.into(), None, Some("together"));
+            assert_eq!(
+                args.model, expected,
+                "{catalog_endpoint:?}, listed={listed}"
+            );
+        }
     }
 
     #[test]

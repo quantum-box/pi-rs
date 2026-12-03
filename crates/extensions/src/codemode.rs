@@ -33,6 +33,7 @@ NEWLINE: /\r?\n/
 SOURCE: /[\s\S]+/
 "#;
 const MODEL_OPERATION: &str = "pi_model_operation";
+const GENERATE_IMAGES: &str = "models.generateImages";
 const MAX_OUTPUT: usize = 16 * 1024 * 1024;
 const MAX_ITEMS: usize = 100_000;
 const MAX_PREVIEW_UNITS: usize = 100 * 1024;
@@ -142,15 +143,29 @@ impl NestedProgress {
         }
         let call = &mut self.calls[index];
         call.duration_ms = Some(started.elapsed().as_millis().min(u64::MAX as u128) as u64);
-        call.status = if !outcome.is_error() {
-            CallStatus::Ok
-        } else if cancelled {
-            CallStatus::Cancelled
+        if call.name == GENERATE_IMAGES
+            && let Outcome::Structured { data, .. } | Outcome::StructuredWithDetails { data, .. } =
+                outcome
+        {
+            call.status = match data["stopReason"].as_str() {
+                Some("aborted") => CallStatus::Cancelled,
+                Some("error") => CallStatus::Error,
+                _ => CallStatus::Ok,
+            };
+            call.error = data["errorMessage"]
+                .as_str()
+                .map(|message| progress_preview(message, ERROR_PREVIEW_UNITS));
         } else {
-            CallStatus::Error
-        };
-        if outcome.is_error() {
-            call.error = Some(nested_error_preview(outcome));
+            call.status = if !outcome.is_error() {
+                CallStatus::Ok
+            } else if cancelled {
+                CallStatus::Cancelled
+            } else {
+                CallStatus::Error
+            };
+            if outcome.is_error() {
+                call.error = Some(nested_error_preview(outcome));
+            }
         }
         self.publish(host, false).await;
     }
@@ -451,7 +466,7 @@ impl Tool for ScriptTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: ID.into(),
-            description: "Run JavaScript in a QuickJS sandbox. Use await tools.<name>(args), models.getAvailableOfType(type), models.classify(model, context), models.generateImages(model, context), text(value), image(value), console.log, return, exit(), store(key,value), load(key), ALL_TOOLS, searchTools(query), describeTool(name), and describeNamespace(name). The sandbox has no filesystem, network, Node APIs or timers. Only emitted output reaches the model. A first-line // @options: JSON object may set max_output_tokens and timeout_ms. Store writes commit only after success.".into(),
+            description: "Run JavaScript in a QuickJS sandbox. Use await tools.<name>(args), models.getAvailableOfType(type), models.classify(model, context), models.generateImages(model, context, options?), text(value), image(value), console.log, return, exit(), store(key,value), load(key), ALL_TOOLS, searchTools(query), describeTool(name), and describeNamespace(name). The sandbox has no filesystem, network, Node APIs or timers. Only emitted output reaches the model. A first-line // @options: JSON object may set max_output_tokens and timeout_ms. Store writes commit only after success.".into(),
             parameters: json!({"type":"object","properties":{"code":{"type":"string","minLength":1}},"required":["code"],"additionalProperties":false}),
         }
     }
@@ -987,6 +1002,7 @@ fn install_globals(
     )?;
     globals.set("__initial_store", ctx.json_parse(store.to_string())?)?;
     let model_output = sink.clone();
+    let model_progress = progress.clone();
     let tool_output = sink.clone();
     let output_cancel = cancellation.clone();
     let model_cancel = cancellation.clone();
@@ -1013,6 +1029,7 @@ fn install_globals(
             let model_host = model_host.clone();
             let slots = model_slots.clone();
             let model_output = model_output.clone();
+            let progress = model_progress.clone();
             let cancellation = model_cancel.clone();
             async move {
                 let result = match serde_json::from_str::<Value>(&arguments) {
@@ -1021,6 +1038,22 @@ fn install_globals(
                         // Discovery and model resolution must remain available
                         // while slow classifier or image requests are in flight.
                         let generates_images = args["action"] == "generateImages";
+                        let index = if generates_images && let Some(progress) = &progress {
+                            let provider = args["provider"].as_str().unwrap_or_default();
+                            let model = args["id"].as_str().unwrap_or_default();
+                            progress
+                                .lock()
+                                .await
+                                .start(
+                                    model_host.as_ref(),
+                                    GENERATE_IMAGES,
+                                    &format!("{provider}/{model}"),
+                                )
+                                .await
+                        } else {
+                            None
+                        };
+                        let started = Instant::now();
                         let _permit = if matches!(
                             args["action"].as_str(),
                             Some("classify" | "generateImages")
@@ -1036,29 +1069,45 @@ fn install_globals(
                             );
                         }
                         let outcome = model_host
-                            .call_with_cancellation(MODEL_OPERATION, args, cancellation)
+                            .call_with_cancellation(MODEL_OPERATION, args, cancellation.clone())
                             .await;
                         let usage = ModelUsage::from_outcome(&outcome);
-                        let value = tool_value(outcome);
-                        let generated_images = if generates_images {
-                            value["value"]["output"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .filter(|block| block["type"] == "image")
-                                .count()
-                        } else {
-                            0
+                        let generated_images = match &outcome {
+                            Outcome::Structured { data, .. }
+                            | Outcome::StructuredWithDetails { data, .. }
+                                if generates_images && !outcome.is_error() =>
+                            {
+                                data["output"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .filter(|block| block["type"] == "image")
+                                    .count()
+                            }
+                            _ => 0,
                         };
                         if usage.is_some() || generated_images != 0 {
                             let mut output = model_output.lock().expect("codemode output");
                             output.generated_images =
                                 output.generated_images.saturating_add(generated_images);
                             if let Some(usage) = usage {
-                                output.model_usage.add(&usage);
+                                ModelUsage::accumulate(&mut output.model_usage, usage);
                             }
                         }
-                        value
+                        if let Some((progress, index)) = progress.as_ref().zip(index) {
+                            progress
+                                .lock()
+                                .await
+                                .complete(
+                                    model_host.as_ref(),
+                                    index,
+                                    started,
+                                    &outcome,
+                                    cancellation.is_cancelled(),
+                                )
+                                .await;
+                        }
+                        tool_value(outcome)
                     }
                     Ok(args) if args["action"] == "list" => json!({"ok":true,"value":[]}),
                     Ok(_) => json!({"ok":false,"error":"native model operations are unavailable"}),
@@ -1363,6 +1412,12 @@ pub struct ModelUsage {
     pub output: u64,
     pub cache_read: u64,
     pub cache_write: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_write_1h: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_output: Option<u64>,
     pub total_tokens: u64,
     pub cost: ModelCost,
 }
@@ -1375,17 +1430,38 @@ pub struct ModelCost {
     pub cache_read: f64,
     pub cache_write: f64,
     pub total: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_from_provider: Option<bool>,
 }
 
 impl ModelUsage {
     pub fn from_outcome(outcome: &Outcome) -> Option<Self> {
-        let Outcome::Structured { data, .. } = outcome else {
-            return None;
+        let data = match outcome {
+            Outcome::Structured { data, .. } | Outcome::StructuredWithDetails { data, .. } => data,
+            _ => return None,
         };
         serde_json::from_value(data.get("usage")?.clone()).ok()
     }
 
+    pub fn accumulate(total: &mut Option<Self>, usage: Self) {
+        let Some(total) = total else {
+            *total = Some(usage);
+            return;
+        };
+        total.add(&usage);
+    }
+
     pub fn add(&mut self, usage: &Self) {
+        let sum_optional = |first: Option<u64>, second: Option<u64>| {
+            first.or(second).map(|_| {
+                first
+                    .unwrap_or_default()
+                    .saturating_add(second.unwrap_or_default())
+            })
+        };
+        self.cache_write_1h = sum_optional(self.cache_write_1h, usage.cache_write_1h);
+        self.reasoning = sum_optional(self.reasoning, usage.reasoning);
+        self.image_output = sum_optional(self.image_output, usage.image_output);
         self.input = self.input.saturating_add(usage.input);
         self.output = self.output.saturating_add(usage.output);
         self.cache_read = self.cache_read.saturating_add(usage.cache_read);
@@ -1396,8 +1472,11 @@ impl ModelUsage {
         self.cost.cache_read += usage.cost.cache_read;
         self.cost.cache_write += usage.cost.cache_write;
         self.cost.total += usage.cost.total;
+        self.cost.total_from_provider = Some(
+            self.cost.total_from_provider == Some(true)
+                && usage.cost.total_from_provider == Some(true),
+        );
     }
-
     pub fn measured(&self) -> bool {
         self.total_tokens != 0 || self.cost.total != 0.0
     }
@@ -1410,7 +1489,7 @@ struct Output {
     utf16_units: usize,
     calls: usize,
     limit_exceeded: bool,
-    model_usage: ModelUsage,
+    model_usage: Option<ModelUsage>,
     generated_images: usize,
     saved_images: std::collections::BTreeMap<String, std::result::Result<String, String>>,
 }
@@ -1790,8 +1869,8 @@ impl Output {
         }
         Self::append_image_omissions(&mut content, omitted, omitted_locations);
         let mut result = json!({"content":content,"isError":!success,"full_output_path":path,"wall_time_seconds":elapsed.as_secs_f64()});
-        if self.model_usage.measured() {
-            result["usage"] = json!(self.model_usage);
+        if let Some(usage) = &self.model_usage {
+            result["usage"] = json!(usage);
         }
         Some(FormattedOutput {
             value: result,
@@ -1962,8 +2041,8 @@ impl Output {
             return None;
         }
         let mut result = json!({"content":content,"isError":!success,"full_output_path":path,"wall_time_seconds":elapsed.as_secs_f64()});
-        if self.model_usage.measured() {
-            result["usage"] = json!(self.model_usage);
+        if let Some(usage) = &self.model_usage {
+            result["usage"] = json!(usage);
         }
         Some(FormattedOutput {
             value: result,
@@ -2736,9 +2815,25 @@ mod tests {
                 try { await call(); throw new Error('missing model succeeded'); }
                 catch (error) { if (!String(error).includes('unknown model')) throw error; }
             }
+            const imageContext = {input:[{type:'text', text:'draw'}]};
+            const generate = options => models.generateImages(model, imageContext, options);
             for (const [call, message] of [
                 [() => models.classify(model, null), 'expects a context object'],
                 [() => models.generateImages(model, {input:[]}), 'context.input'],
+                [() => generate("16:9"), 'expects an options object as its third argument'],
+                [() => generate([]), 'got an empty array'],
+                [() => generate({aspectRatio:"   "}), 'options.aspectRatio must be a non-empty string'],
+                [() => generate({size:1024}), 'options.size must be a non-empty string'],
+                [() => generate({size:null}), 'options.size must be a non-empty string'],
+                [() => generate({sessionId:5}), 'options.sessionId must be a string'],
+                [() => generate({sessionId:null}), 'options.sessionId must be a string'],
+                [() => generate({metadata:[]}), 'options.metadata must be an object'],
+                [() => generate({metadata:null}), 'options.metadata must be an object'],
+                [() => generate({apiKey:"ignored", size:1024}), 'does not accept options.apiKey'],
+                [() => generate({aspect_ratio:"16:9"}), 'does not accept options.aspect_ratio'],
+                [() => models.generateImages(null, {input:[]}, []), 'expects a model'],
+                [() => models.generateImages({provider:'fixture', id:'missing'}, {input:[]}, []), 'unknown model'],
+                [() => models.generateImages(model, {input:[]}, []), 'context.input'],
             ]) {
                 try { await call(); throw new Error('invalid context succeeded'); }
                 catch (error) { if (!String(error).includes(message)) throw error; }

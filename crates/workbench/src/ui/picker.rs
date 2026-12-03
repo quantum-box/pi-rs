@@ -360,6 +360,12 @@ impl Picker {
         }
     }
 
+    pub fn limit_mouse_height(&self, height: usize) {
+        let (start, visible, rendered_height) = self.mouse_layout.get();
+        self.mouse_layout
+            .set((start, visible, rendered_height.min(height)));
+    }
+
     pub fn clear_mouse_press(&mut self) {
         self.mouse_pressed = None;
     }
@@ -842,7 +848,9 @@ impl Picker {
                 && self.query.text.is_empty()
                 && key.code == KeyCode::Char(' ')
                 && key.modifiers == KeyModifiers::NONE)
-            || (self.completion_limit.is_some() && keys.matches("tui.input.tab", key));
+            || (self.is_completion()
+                && (keys.matches("tui.input.tab", key)
+                    || keys.matches("app.message.followUp", key)));
         if let Some(action) = self.session_action.clone() {
             if cancel {
                 self.session_action = None;

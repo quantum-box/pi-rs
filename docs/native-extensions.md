@@ -180,9 +180,90 @@ regular and fullscreen terminals. The header uses the startup banner slot.
 The footer replaces the working directory and model/usage rows. An extension
 can supply updated rows from terminal session and selection callbacks. These
 callbacks can publish UI updates without waiting for input. Overrides reset
-when switching sessions or replacing the extension worker. Pi's arbitrary
-live components and footer data provider remain specific to its TypeScript UI
-API.
+when switching sessions or replacing the extension worker.
+
+For a dynamic header, implement `Extension::header_renderer` and send
+`UiRequest::SetHeaderRenderer { enabled: true }` from a terminal presentation
+lifecycle callback, such as `SessionStart`. The host mounts the returned
+`HeaderRenderer` and calls it with the current column count and effective
+theme palette. Send `UiRequest::InvalidateHeaderRenderer` from a presentation
+callback when the renderer's data changes. Only the owner can invalidate a
+mount. A repeated setter replaces the existing mount, and either disabling
+the renderer or clearing the static header restores the built-in banner.
+
+For a dynamic footer, implement `Extension::footer_renderer` and send
+`UiRequest::SetFooterRenderer { enabled: true }`. Its read-only context adds
+`gitBranch`, `extensionStatuses`, and `availableProviderCount` to the width
+and theme. The branch is null outside a Git repository and `detached` for a
+detached HEAD. Statuses come from `SetStatus` and each text is capped at
+1 KiB. The count is the number of distinct providers in the current model
+scope, or in the available model snapshot without a scope. Rendering
+does not trigger model discovery. Only the count is projected from that
+snapshot. Branch, status and count changes request a new render automatically.
+Use `InvalidateFooterRenderer` when the owning renderer's own data changes.
+
+Executable extensions use `setHeaderRenderer`, `invalidateHeaderRenderer`,
+`setFooterRenderer`, and `invalidateFooterRenderer`. The existing v1
+render protocol sends `render_header` or `render_footer` with the read-only
+`context`. Return styled rows, an empty list to hide the section, or null
+for built-in rows. Each section admits one render at a time with a 500 ms
+deadline from worker admission and a 16-row limit. The terminal uses built-in
+rows while it waits for a render for the current mount, width, theme, and
+footer data. Replacing or clearing a section cancels its pending render. The
+worker waits for a cancelled executable to exit before admitting another
+render for that section or shutting down the extension. Session changes and
+reload release both mounts. Pi's TypeScript factory also supports arbitrary
+interactive components and a branch-change subscription. Native footer
+renderers receive a fresh snapshot when the branch changes.
+
+## Customize editor widgets
+
+Use `UiRequest::SetWidget` for static text or implement
+`Extension::widget_renderer(key)` and send `UiRequest::SetWidgetRenderer`
+from a terminal presentation lifecycle callback such as `SessionStart`.
+Choose `WidgetPlacement::AboveEditor` (the default on the wire) or
+`WidgetPlacement::BelowEditor`.
+
+```rust
+host.ui(UiRequest::SetWidgetRenderer {
+    key: "progress".into(),
+    enabled: true,
+    placement: WidgetPlacement::BelowEditor,
+}).await?;
+```
+
+`WidgetRenderer` receives a read-only `WidgetRenderContext` with the current
+terminal column count and effective theme. Its styled rows use the same
+semantic theme roles as header and footer renderers. The terminal requests
+fresh rows when the width or theme changes. The owning extension can also
+send `UiRequest::InvalidateWidgetRenderer { key }` when its data changes.
+The terminal retains the current rows for the same width and theme during
+refresh. Invalidation during a render queues one follow-up, and the current
+render can still publish its result.
+Empty rows or `None` hide the widget. Renders have a 500 ms deadline and a
+16-row limit.
+
+Static and dynamic widgets share keys, registration order, and the 64-widget
+limit. Setting a key again replaces it and appends it at the selected
+position. Either `enabled: false` or `SetWidget { lines: None, .. }` removes
+the keyed widget from either position. Replacement, removal, session changes,
+and reload cancel outstanding renders and release the mounted renderer. An
+in-process renderer can use `Drop` to release resources owned by the mount.
+Replacement waits for render cleanup and releases the old mount before
+calling the new factory. If the factory returns no renderer, the request
+returns an error and the key stays empty. Cancellation before installation
+returns an error and drops any new renderer. A widget already retired for
+replacement stays removed. A static update for a new key beyond the limit is
+ignored with a terminal diagnostic, and the extension callback continues.
+
+Executable extensions use `setWidgetRenderer` with `widgetKey`, `enabled`,
+and optional `widgetPlacement`, or `invalidateWidgetRenderer` with
+`widgetKey`. The host sends `render_widget` over the existing v1 render
+protocol, with `key` and `context`. Each executable render runs in a fresh
+process, so render state must be available across process invocations. The
+host cancels and reaps active renders on unmount. As with the native header
+and footer, this API provides asynchronous styled rows and explicit
+invalidation. Pi's TypeScript components also have direct access to the TUI.
 
 ## Customize the working indicator
 
@@ -215,6 +296,27 @@ in the prompt draft as one undoable edit. Workbench handles it the same way
 as a terminal or text clipboard paste. It normalizes line endings and tabs
 and collapses long pastes to a visual marker. `GetEditorText`, draft
 submission, and the external editor receive the full text.
+
+## Customize the native editor
+
+Rust extensions send `SetEditorComponent` with a `UiEditorComponent`.
+Native executables use the following request.
+
+```json
+{
+  "method": "setEditorComponent",
+  "component": {
+    "placeholder": "Write a prompt",
+    "keybindings": [{"key": "f6", "action": "deleteCharBackward"}]
+  }
+}
+```
+
+The main editor keeps its draft and any open dialog keeps focus.
+Omit `component` to restore the default. In callbacks that support UI replies,
+`GetEditorComponent` returns the current descriptor or null. The native terminal
+keeps its keyboard, submission and autocomplete handlers. The descriptor uses
+the fixed actions in `UiEditorAction`.
 
 ## Share SDK extension events
 
@@ -335,18 +437,43 @@ Pi v1.5.0 declares a `restore` source but its session restoration path does not
 emit a model selection event.
 
 To run an extension callback for a submitted user prompt or an idle custom
-trigger, opt into `handles_before_agent_start` and implement
-`before_agent_start`. Executable extensions advertise `before_agent_start_hook`
-and receive the `before_agent_start` protocol request. The event identifies
-the starting message and carries the resolved system prompt. Each handler
-sees the latest prompt override in extension load order, and can return an
-exact prompt for the current run and a custom message. The final override is
-applied after request context hooks. An empty override clears the prompt text.
+trigger, automatic threshold compaction of prior conversation runs first. A summary failure or compaction veto still allows handlers to run; cancellation stops preflight.
+
+Opt into `handles_before_agent_start`. In Rust, implement
+`before_agent_start` for a custom message or an exact prompt replacement.
+Implement `before_agent_start_with_prompt_options` to also receive the ordered
+section bodies and return edits in `BeforeAgentStartPromptResult::system_prompt_options`.
+The default implementation calls `before_agent_start`. Each handler sees
+earlier handlers' edits in extension load order.
+
+Executable extensions advertise `before_agent_start_hook` and receive the
+`before_agent_start` protocol request. The event identifies the starting
+message and carries the resolved system prompt. For structured section editing,
+also advertise `"before_agent_start_prompt_options_v1": true` in the v1
+`describe` response. Rust executable extensions advertise it by returning
+`true` from `supports_before_agent_start_prompt_options` alongside the
+`handles_before_agent_start` opt-in. In-process Rust extensions only need the
+existing handler opt-in. A missing or false executable capability uses the
+original request and result fields. With the capability enabled, the host sends
+available section bodies in `event.systemPromptOptions.sections` and accepts
+edits in the response's `systemPromptOptions.sections`. When there are no
+editable sections, the request's `sections` is an empty object.
+The response `{"systemPromptOptions":{"sections":{"rules":"New guidance","skills":null}}}`
+replaces the rules text and removes the skills section. Names must begin with
+a lowercase ASCII letter and may contain lowercase ASCII letters, digits,
+underscores and hyphens. The preamble is reserved. Replacements keep their
+position, new sections appear in insertion order, and an empty body restores
+the base value for that section.
+An exact `system_prompt` override still takes precedence and applies after
+request context hooks. An empty exact override clears the prompt text.
+The native options expose section text. Tool loadout, context sources, skills
+discovery and other prompt-builder settings are configured separately.
+An opaque SDK prompt is retained as a preamble with room for added sections.
 Returned messages follow the starting input and the next-turn messages queued
 by the end of preflight. Cancellation interrupts delivery while a returned
 message's lifecycle hook is running. Handler failures are reported while
 subsequent handlers can still contribute within the shared deadline.
-Until the first model request is journaled, the SDK's `resume()` and native CLI
+Until the first turn request is journaled, the SDK's `resume()` and native CLI
 recovery reuse the saved plan and run ID on the selected branch. SDK hosts
 using `run` or `run_with_events` can also resume with the saved run ID and no
 new input, keeping their per-run observer.

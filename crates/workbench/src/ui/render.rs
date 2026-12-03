@@ -255,7 +255,7 @@ pub enum ToolPart {
     Text(String),
     Warning(String),
     TruncationNotice(String),
-    Image(std::sync::Arc<super::images::InlineImage>),
+    Image(std::sync::Arc<super::images::InlineAttachment>),
 }
 
 #[derive(Clone)]
@@ -341,6 +341,7 @@ pub enum Entry {
         id: u64,
         custom_type: String,
         text: String,
+        images: Vec<std::sync::Arc<super::images::InlineAttachment>>,
         rendered: Option<pi_rs::RenderedCustomMessage>,
     },
     CustomRecord {
@@ -355,7 +356,7 @@ pub enum Entry {
         text: String,
         expanded: Option<bool>,
     },
-    Image(std::sync::Arc<super::images::InlineImage>),
+    Image(std::sync::Arc<super::images::InlineAttachment>),
     Tool {
         id: String,
         call_id: Option<String>,
@@ -374,7 +375,7 @@ pub enum Entry {
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct TranscriptOptions<'a> {
     pub notices: crate::config::NoticeSettings,
-    pub image_width: Option<usize>,
+    pub inline_images: Option<(super::images::Protocol, usize)>,
     pub padding: usize,
     pub mermaid: super::mermaid::Mermaid,
     pub code_block_indent: Option<&'a str>,
@@ -384,6 +385,26 @@ pub struct TranscriptOptions<'a> {
 }
 
 impl Entry {
+    pub fn has_inline_images(&self, expand_tools: bool) -> bool {
+        match self {
+            Self::Image(image) => image.is_renderable(),
+            Self::CustomMessage { images, .. } => images.iter().any(|image| image.is_renderable()),
+            Self::Tool {
+                parts,
+                numbered_diff,
+                rendered,
+                ..
+            } if rendered.as_ref().is_some_and(|tool| tool.result.is_some())
+                || (expand_tools && !numbered_diff) =>
+            {
+                parts
+                    .iter()
+                    .any(|part| matches!(part, ToolPart::Image(image) if image.is_renderable()))
+            }
+            _ => false,
+        }
+    }
+
     pub fn user(text: String) -> Self {
         Self::user_markdown(text.into())
     }
@@ -565,11 +586,7 @@ impl Entry {
                 lines
             }
             Self::CustomRecord { rendered: None, .. } => return Vec::new(),
-            Self::CustomMessage {
-                rendered: Some(rendered),
-                ..
-            }
-            | Self::CustomRecord {
+            Self::CustomRecord {
                 rendered: Some(rendered),
                 ..
             } => {
@@ -578,22 +595,41 @@ impl Entry {
                 return lines;
             }
             Self::CustomMessage {
-                custom_type, text, ..
+                custom_type,
+                text,
+                images,
+                rendered,
+                ..
             } => {
-                let mut label =
-                    Span::themed(format!("[{custom_type}]"), theme, "customMessageLabel");
-                label.bold = true;
                 let mut lines = vec![Line::default()];
-                lines.extend(wrap(&[label], inner));
-                lines.push(Line::default());
-                let mut body = transcript_markdown(text, theme, inner, options, false);
-                custom_message_base_style(&mut body, theme);
-                lines.extend(body);
-                lines.push(Line::default());
-                for line in &mut lines {
-                    line.background = Some(theme.color("customMessageBg"));
+                if let Some(rendered) = rendered {
+                    lines.extend(extension_rows(rendered, theme, width));
+                } else {
+                    let mut label =
+                        Span::themed(format!("[{custom_type}]"), theme, "customMessageLabel");
+                    label.bold = true;
+                    lines.extend(wrap(&[label], inner));
+                    lines.push(Line::default());
+                    let mut body = transcript_markdown(text, theme, inner, options, false);
+                    custom_message_base_style(&mut body, theme);
+                    lines.extend(body);
+                    lines.push(Line::default());
+                    for line in &mut lines {
+                        line.background = Some(theme.color("customMessageBg"));
+                    }
+                    lines.push(Line::default());
                 }
-                lines.push(Line::default());
+                if let Some((protocol, limit)) = options.inline_images {
+                    lines.extend(
+                        images
+                            .iter()
+                            .filter_map(|image| image.lines(width, limit, padding, protocol))
+                            .flatten(),
+                    );
+                }
+                if rendered.is_some() {
+                    return lines;
+                }
                 lines
             }
             Self::Summary {
@@ -654,8 +690,9 @@ impl Entry {
             }
             Self::Image(image) => {
                 return options
-                    .image_width
-                    .map_or_else(Vec::new, |limit| image.lines(width, limit, padding));
+                    .inline_images
+                    .and_then(|(protocol, limit)| image.lines(width, limit, padding, protocol))
+                    .unwrap_or_default();
             }
             Self::Thinking { text, expanded } => {
                 if text
@@ -768,15 +805,17 @@ impl Entry {
                     }
                     None => wrap(&[title], inner),
                 };
-                if let Some(result) = rendered
+                let custom_result = rendered
                     .as_ref()
-                    .and_then(|rendered| rendered.result.as_ref())
-                {
+                    .and_then(|rendered| rendered.result.as_ref());
+                if let Some(result) = custom_result {
                     lines.extend(extension_rows(result, theme, inner));
-                    if let Some(limit) = options.image_width {
+                    if let Some((protocol, limit)) = options.inline_images {
                         for part in parts {
-                            if let ToolPart::Image(image) = part {
-                                lines.extend(image.lines(width, limit, padding));
+                            if let ToolPart::Image(image) = part
+                                && let Some(rows) = image.lines(width, limit, padding, protocol)
+                            {
+                                lines.extend(rows);
                             }
                         }
                     }
@@ -811,14 +850,19 @@ impl Entry {
                         && parts
                             .iter()
                             .any(|part| matches!(part, ToolPart::Text(_) | ToolPart::Image(_)))
-                        && let Some(limit) = options.image_width
+                        && let Some((protocol, limit)) = options.inline_images
                     {
                         for part in parts {
                             match part {
                                 ToolPart::Text(text) => render_text(text, &mut lines),
                                 ToolPart::Warning(_) | ToolPart::TruncationNotice(_) => {}
                                 ToolPart::Image(image) => {
-                                    lines.extend(image.lines(width, limit, padding))
+                                    if let Some(rows) = image.lines(width, limit, padding, protocol)
+                                    {
+                                        lines.extend(rows);
+                                    } else {
+                                        render_text("[image unavailable]", &mut lines);
+                                    }
                                 }
                             }
                         }
@@ -845,9 +889,16 @@ impl Entry {
                     }
                 }
                 for part in parts {
-                    if let ToolPart::Warning(warning) | ToolPart::TruncationNotice(warning) = part {
-                        lines.extend(wrap(&[Span::themed(warning, theme, "warning")], inner));
-                    }
+                    let warning = match part {
+                        ToolPart::Warning(warning) => warning,
+                        ToolPart::TruncationNotice(warning)
+                            if *finished || custom_result.is_none() =>
+                        {
+                            warning
+                        }
+                        _ => continue,
+                    };
+                    lines.extend(wrap(&[Span::themed(warning, theme, "warning")], inner));
                 }
                 if self_framed {
                     if lines.is_empty() {
@@ -880,11 +931,20 @@ fn extension_rows(
     theme: &Theme,
     width: usize,
 ) -> Vec<Line> {
+    extension_rows_bounded(rendered, theme, width, usize::MAX)
+}
+
+pub(crate) fn extension_rows_bounded(
+    rendered: &pi_rs::RenderedExtensionRows,
+    theme: &Theme,
+    width: usize,
+    limit: usize,
+) -> Vec<Line> {
     let pad = rendered.padding.min(width.saturating_sub(1) / 2);
     let inner = width.saturating_sub(2 * pad).max(1);
     let padding = " ".repeat(pad);
     let background = rendered.background.as_deref().map(|role| theme.color(role));
-    let mut rows = component_lines(&rendered.lines, theme, inner);
+    let mut rows = component_lines_bounded(&rendered.lines, theme, inner, limit);
     for row in &mut rows {
         if pad != 0 && !row.spans.is_empty() {
             row.spans.insert(0, Span::new(&padding, Color::Reset));
@@ -2006,6 +2066,7 @@ struct MarkdownOptions<'a> {
     hyperlinks: bool,
     preserve_source: bool,
     code_block_indent: &'a str,
+    terminal_block: bool,
 }
 
 fn transcript_markdown(
@@ -2027,6 +2088,7 @@ fn transcript_markdown(
             code_block_indent: options
                 .code_block_indent
                 .unwrap_or(crate::config::DEFAULT_CODE_BLOCK_INDENT),
+            terminal_block: true,
         },
     )
 }
@@ -2050,6 +2112,7 @@ fn markdown_at_depth(
             hyperlinks,
             preserve_source,
             code_block_indent: crate::config::DEFAULT_CODE_BLOCK_INDENT,
+            terminal_block: true,
         },
     )
 }
@@ -2412,6 +2475,26 @@ fn insert_list_math(
     output
 }
 
+// The parser treats a short closing fence as code until its final marker
+// arrives. Ignore that last display row only at the end of the document.
+fn trim_partial_closing_fence(source: &str, code: &mut String) {
+    let Some(marker @ (b'`' | b'~')) = source.bytes().next() else {
+        return;
+    };
+    let Some((_, tail)) = source.rsplit_once('\n') else {
+        return;
+    };
+    let pending = code.rsplit('\n').next().unwrap_or("");
+    let opening_len = source.bytes().take_while(|&byte| byte == marker).count();
+    if !pending.is_empty()
+        && pending.len() < opening_len
+        && pending == tail.trim_start_matches(' ')
+        && pending.bytes().all(|byte| byte == marker)
+    {
+        code.truncate(code.len() - pending.len());
+    }
+}
+
 fn markdown_plain_at_depth(
     (text, parsed, reference_source): (&str, &str, &str),
     theme: &Theme,
@@ -2424,6 +2507,7 @@ fn markdown_plain_at_depth(
         hyperlinks,
         preserve_source,
         code_block_indent,
+        terminal_block,
     } = markdown;
     let mut lines = Vec::new();
     let mut spans = Vec::new();
@@ -2432,7 +2516,7 @@ fn markdown_plain_at_depth(
     let mut strikethrough = 0usize;
     let mut heading = 0usize;
     let mut quote_skip = 0usize;
-    let mut code: Option<String> = None;
+    let mut code: Option<(String, bool)> = None;
     let mut code_text = String::new();
     let mut tilde_indent = None;
     let mut lists: Vec<(Option<u64>, bool, bool)> = Vec::new();
@@ -2736,19 +2820,23 @@ fn markdown_plain_at_depth(
                 })
                 .filter(|&(_, indent)| indent != 0);
                 code = Some(match kind {
-                    CodeBlockKind::Fenced(language) => {
-                        language.split_whitespace().next().unwrap_or("").to_owned()
-                    }
-                    CodeBlockKind::Indented => String::new(),
+                    CodeBlockKind::Fenced(language) => (
+                        language.split_whitespace().next().unwrap_or("").to_owned(),
+                        true,
+                    ),
+                    CodeBlockKind::Indented => (String::new(), false),
                 });
             }
             Event::End(TagEnd::CodeBlock) => {
-                if let Some(language) = code.take() {
+                if let Some((language, fenced)) = code.take() {
                     let block_width = width.saturating_sub(
                         item_prefixes
                             .last()
                             .map_or(0, |prefix| UnicodeWidthStr::width(prefix.text.as_str())),
                     );
+                    if fenced && terminal_block && range.end == text.len() {
+                        trim_partial_closing_fence(&text[range.clone()], &mut code_text);
+                    }
                     let (art, warning) = if depth == 0
                         && lists.is_empty()
                         && language.eq_ignore_ascii_case("mermaid")
@@ -2976,7 +3064,12 @@ fn markdown_plain_at_depth(
                         theme,
                         content_width,
                         depth + 1,
-                        markdown,
+                        MarkdownOptions {
+                            terminal_block: terminal_block
+                                && range.end == text.len()
+                                && !text.ends_with('\n'),
+                            ..markdown
+                        },
                     )
                 } else {
                     wrap(&[Span::themed(body, theme, "mdQuote")], content_width)
@@ -4735,6 +4828,103 @@ mod tests {
         );
     }
     #[test]
+    fn markdown_partial_closing_fences_keep_their_rows_when_completed() {
+        let theme = Theme::parse(include_str!("../../assets/themes/dark.json"), None).unwrap();
+        let rows = |source| {
+            markdown(source, &theme, 80)
+                .iter()
+                .map(|line| {
+                    line.spans
+                        .iter()
+                        .map(|span| span.text.as_str())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+        };
+        for (partial, complete) in [
+            ("```ts\nconst x = 1;\n``", "```ts\nconst x = 1;\n```"),
+            ("```ts\n``", "```ts\n```"),
+            ("````\n```", "````\n````"),
+            ("~~~~~\n~~~~", "~~~~~\n~~~~~"),
+            (
+                "> ```ts\n> const x = 1;\n> ``",
+                "> ```ts\n> const x = 1;\n> ```",
+            ),
+            (
+                "- item\n  ~~~\n  sample\n  ~~",
+                "- item\n  ~~~\n  sample\n  ~~~",
+            ),
+            (
+                "> - item\n>   ```\n>   sample\n>   ``",
+                "> - item\n>   ```\n>   sample\n>   ```",
+            ),
+        ] {
+            assert_eq!(rows(partial), rows(complete), "{partial:?}");
+        }
+        for (source, literal) in [
+            ("```ts\nconst x = 1;\n``\n```", "``"),
+            ("    ```\n    ``", "``"),
+            ("~~~~~\n~~~~\n~~~~~", "~~~~"),
+            ("```ts\n``\n", "``"),
+            ("> ```ts\n> ``\n\nafter", "``"),
+            ("- item\n  ```ts\n  ``\n- another item", "``"),
+        ] {
+            assert!(
+                rows(source)
+                    .iter()
+                    .any(|row| row.trim_start_matches(['│', ' ']) == literal),
+                "{source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mermaid_partial_closing_fences_render_like_complete_fences() {
+        use super::super::mermaid::Mermaid;
+
+        let theme = Theme::system();
+        for (open, partial) in [("```", "``"), ("~~~~~", "~~~~")] {
+            let body = format!("{open}mermaid\nflowchart LR\nA[Build] --> B[Ship]\n");
+            for (name, mode) in [("final", Mermaid::Final), ("streaming", Mermaid::Streaming)] {
+                let render = |source: String| {
+                    Entry::Assistant(source.into())
+                        .render(
+                            &theme,
+                            80,
+                            false,
+                            true,
+                            TranscriptOptions {
+                                mermaid: mode,
+                                ..TranscriptOptions::default()
+                            },
+                        )
+                        .iter()
+                        .map(|line| {
+                            line.spans
+                                .iter()
+                                .map(|span| span.text.as_str())
+                                .collect::<String>()
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let complete = render(format!("{body}{open}"));
+                assert!(
+                    complete
+                        .iter()
+                        .any(|row| row.contains("Build") && row.contains("Ship"))
+                );
+                assert!(!complete.iter().any(|row| row.contains("mermaid")));
+                assert_eq!(render(body.clone()), complete, "{name}, unclosed {open}");
+                assert_eq!(
+                    render(format!("{body}{partial}")),
+                    complete,
+                    "{name}, partial {open}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn transcript_code_block_indent_changes_only_code_rows() {
         let source =
             "intro `inline`\n\n```rust\nfn main() {}\n```\n\n> ```unknown\n> nested\n> ```";
@@ -5338,6 +5528,7 @@ mod tests {
             id: 1,
             custom_type: "card".into(),
             text: "fallback".into(),
+            images: vec![],
             rendered: Some(pi_rs::RenderedCustomMessage {
                 lines: vec![vec![pi_rs::UiComponentSpan {
                     text: "status\u{7}".into(),
@@ -5367,6 +5558,7 @@ mod tests {
             rendered: None,
             custom_type: "fixture\x1b]bad".into(),
             text: "**bold**\n\nplain \x1b]0;bad\x07text".into(),
+            images: vec![],
         };
         for width in [12, 80] {
             let lines = entry.render(
@@ -5423,6 +5615,7 @@ mod tests {
             rendered: None,
             custom_type: "x".into(),
             text: "plain `code`".into(),
+            images: vec![],
         };
         let lines = entry.render(&theme, 80, false, false, TranscriptOptions::default());
         let spans: Vec<_> = lines.iter().flat_map(|line| &line.spans).collect();
@@ -5754,11 +5947,10 @@ mod tests {
         image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 0, 0, 255]))
             .write_to(&mut bytes, image::ImageFormat::Png)
             .unwrap();
-        let image = super::super::images::InlineImage::decode(&pi_rs::ImageContent {
+        let image = super::super::images::InlineAttachment::new(pi_rs::ImageContent {
             data: base64::engine::general_purpose::STANDARD.encode(bytes.into_inner()),
             mime_type: "image/png".into(),
-        })
-        .unwrap();
+        });
         let entry = Entry::Tool {
             id: "test".into(),
             call_id: None,
@@ -5783,7 +5975,7 @@ mod tests {
             true,
             true,
             TranscriptOptions {
-                image_width: Some(60),
+                inline_images: Some((super::super::images::Protocol::Kitty, 60)),
                 padding: 1,
                 ..Default::default()
             },
@@ -5806,7 +5998,7 @@ mod tests {
                     false,
                     true,
                     TranscriptOptions {
-                        image_width: Some(60),
+                        inline_images: Some((super::super::images::Protocol::Kitty, 60)),
                         padding: 1,
                         ..Default::default()
                     }

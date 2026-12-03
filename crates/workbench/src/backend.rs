@@ -16,7 +16,7 @@ use serde_json::json;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use super::{Cli, observe, output, runtime};
+use super::{Cli, observe, output, rpc_messages::MetadataSource, runtime};
 
 mod queue;
 
@@ -46,6 +46,11 @@ enum Request {
     },
     CacheWarmingChanged,
     TransportChanged,
+    RenderChrome {
+        id: Uuid,
+        renderer: Uuid,
+        context: super::extension_ui::ChromeRenderContext,
+    },
     RenderTool {
         id: Uuid,
         operation: Uuid,
@@ -248,10 +253,13 @@ struct ReaderControls {
     shell: ShellRunner,
 }
 
+type AdoptedModel = (Cli, super::image_policy::WorkbenchModel, bool);
+
 struct LiveModelRun {
     id: Uuid,
     args: Cli,
     control: pi_rs::LiveModelControl,
+    rpc_adopted: Option<Arc<Mutex<Option<AdoptedModel>>>>,
     latest: Option<(
         Arc<pi_rs::LiveModelSelection>,
         super::image_policy::WorkbenchModel,
@@ -260,11 +268,12 @@ struct LiveModelRun {
 }
 
 impl LiveModelRun {
-    fn new(args: &Cli) -> Self {
+    fn new(args: &Cli, rpc: bool) -> Self {
         Self {
             id: Uuid::new_v4(),
             args: args.clone(),
             control: pi_rs::LiveModelControl::default(),
+            rpc_adopted: rpc.then(|| Arc::new(Mutex::new(None))),
             latest: None,
         }
     }
@@ -307,7 +316,7 @@ impl SessionSnapshot {
                 _ => cursor.invalidate(),
             }
             let _ = replay.take_new_counts();
-            cursor.advance(&records);
+            cursor.advance(&records, None);
         }
         let share_records = records.iter().cloned().map(Arc::new).collect();
         Self {
@@ -440,7 +449,10 @@ impl SessionSnapshot {
                 Err(_) => cursor.invalidate(),
             }
             let _ = snapshot.replay.take_new_counts();
-            cursor.advance(&snapshot.records);
+            cursor.advance(
+                &snapshot.records,
+                Some(MetadataSource::Snapshot(&snapshot.record_metadata)),
+            );
             snapshot.entries = Some(cursor);
         }
         snapshot
@@ -557,7 +569,10 @@ impl SessionSnapshot {
                 *cursor = super::rpc_entries::Cursor::default();
                 cursor.set_verified_counts(self.replay.counts());
                 let _ = self.replay.take_new_counts();
-                cursor.advance(&self.records[..start]);
+                cursor.advance(
+                    &self.records[..start],
+                    Some(MetadataSource::Snapshot(&self.record_metadata)),
+                );
             }
             if (self.records.len() as u64) < end {
                 if !prefix_metadata_same {
@@ -615,7 +630,10 @@ impl SessionSnapshot {
                 Err(_) => cursor.invalidate(),
             }
             let _ = self.replay.take_new_counts();
-            cursor.advance(&self.records);
+            cursor.advance(
+                &self.records,
+                Some(MetadataSource::Snapshot(&self.record_metadata)),
+            );
         }
         Vec::new()
     }
@@ -740,7 +758,10 @@ impl SessionSnapshot {
             }
         }
         if changed {
-            cursor.advance(&self.records[..start]);
+            cursor.advance(
+                &self.records[..start],
+                Some(MetadataSource::Snapshot(&self.record_metadata)),
+            );
             self.verified_metadata = self.record_metadata.clone();
         }
         let mut emitted = Vec::new();
@@ -769,12 +790,16 @@ fn refresh_snapshot(snapshot: &Mutex<SessionSnapshot>, session: &Session) {
     emit_refreshed_entries(entries);
 }
 
-fn open_initial_snapshot(path: &std::path::Path, emit_entries: bool) -> Result<SessionSnapshot> {
-    let session = match Session::snapshot(path) {
-        Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-            Session::open(path)?
+fn open_initial_snapshot(args: &Cli, emit_entries: bool) -> Result<SessionSnapshot> {
+    let session = if args.resume_requires_existing() {
+        super::program_resume::snapshot_bound_session(args)?
+    } else {
+        match Session::snapshot(&args.session) {
+            Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                args.open_session()?
+            }
+            result => result?,
         }
-        result => result?,
     };
     if emit_entries {
         session.validated_pi_conversion_counts()?;
@@ -997,14 +1022,14 @@ async fn run_worker(
     let (shell_completed, mut shell_results) = mpsc::channel(1);
     let stop_notify = Arc::new(tokio::sync::Notify::new());
     let (inputs, mut queued) = mpsc::channel(32);
+    let discover_resources = runtime.registry.has_resource_discovery_hooks();
     let snapshot = Arc::new(Mutex::new(open_initial_snapshot(
-        &args.session,
+        &args,
         args.mode == Some(super::OutputMode::Rpc),
     )?));
     let command_catalog = Arc::new(Mutex::new(runtime.command_catalog(&args)));
     let shared_resources = Arc::new(Mutex::new(runtime.resources.clone()));
-    let (resources_ready, ready_receiver) =
-        tokio::sync::watch::channel(!runtime.registry.has_resource_discovery_hooks());
+    let (resources_ready, ready_receiver) = tokio::sync::watch::channel(!discover_resources);
     let (share_ready, share_receiver) = tokio::sync::watch::channel(false);
     read_requests(
         commands,
@@ -1058,8 +1083,10 @@ async fn run_worker(
     )
     .await;
     let mut session = Session::snapshot(&args.session)?;
-    if session.host_binding().is_none() {
-        session = Session::open(&args.session)?;
+    // The terminal recovers its journal before spawning this worker. Only
+    // reopen for writing when a discovery hook may save state.
+    if (!args.terminal_managed_worker || discover_resources) && session.host_binding().is_none() {
+        session = args.open_session()?;
     }
     let discovered = runtime
         .discover_resources(
@@ -1134,7 +1161,7 @@ async fn run_worker(
                     Some(input) => {
                         cache.clear(&args.session, "conversation context changed");
                         let mut replies = Vec::new();
-                        let result = Session::open(&args.session).and_then(|mut session| {
+                        let result = args.open_session().and_then(|mut session| {
                             if session.host_binding().is_some() { return Err(Error::Session("managed session queue controls require its host".into())); }
                             refresh_snapshot(&snapshot, &session);
                             let mut observer = |event: pi_rs::Notification<'_>| observe_snapshot(event, args.trace, &snapshot);
@@ -1217,7 +1244,7 @@ async fn run_worker(
             let result = tokio::select! {
                 result = async {
                     if runtime.registry.has_session_transition_hooks() {
-                        match Session::open(&args.session) {
+                        match args.open_session() {
                             Ok(mut session) if session.host_binding().is_none() => {
                                 let result = runtime
                                     .registry
@@ -1278,6 +1305,19 @@ async fn run_worker(
                 )
             {
                 let states = session.extension_states();
+                if args.mode == Some(super::OutputMode::Rpc)
+                    && matches!(event, LifecycleEvent::ThinkingLevelSelect { .. })
+                {
+                    spawn_rpc_thinking_hook(
+                        runtime.registry.clone(),
+                        event,
+                        states,
+                        args.tool_timeout(),
+                        args.trace,
+                    );
+                    output(json!({"type":"selection_notified","id":id}));
+                    continue;
+                }
                 let mut observer =
                     |notification: pi_rs::Notification<'_>| observe(notification, args.trace);
                 tokio::select! {
@@ -1311,9 +1351,11 @@ async fn run_worker(
             session,
         } = request
         {
+            let session = args.canonical_resume_path(session);
             let previous_session = args.session.clone();
             let switched = previous_session != session;
             if switched {
+                ui.clear_chrome_renderers().await;
                 share_ready.send_replace(false);
                 if runtime.registry.has_resource_discovery_hooks() {
                     resources_ready.send_replace(false);
@@ -1335,7 +1377,7 @@ async fn run_worker(
             args.session = session;
             runtime.configure_model_options(&args, reported_thinking)?;
             model_reports_thinking = reported_thinking;
-            refresh_snapshot(&snapshot, &Session::open(&args.session)?);
+            refresh_snapshot(&snapshot, &args.open_session()?);
             if switched {
                 ui.refresh_themes(&base_theme_paths);
                 notify_session_lifecycle(
@@ -1349,7 +1391,7 @@ async fn run_worker(
                 .await;
                 let mut session = Session::snapshot(&args.session)?;
                 if session.host_binding().is_none() {
-                    session = Session::open(&args.session)?;
+                    session = args.open_session()?;
                 }
                 let discovered = runtime
                     .discover_resources(
@@ -1423,15 +1465,19 @@ async fn run_worker(
             Request::Prompt { rpc: true, id, .. } => Some(id.clone()),
             _ => None,
         };
-        let mut started = prompt_response.is_none();
+        let rpc_agent = prompt_response.is_some()
+            || (args.mode == Some(super::OutputMode::Rpc)
+                && matches!(&request, Request::TriggerCustom { .. }));
+        let mut started = !rpc_agent;
+        let mut agent_preflight = false;
         let mut compact_result = serde_json::Value::Null;
         let cancel = CancellationToken::new();
         let live_model = {
             let mut state = active.lock().expect("worker control");
             state.token = Some(cancel.clone());
-            state.live_model = (args.terminal_managed_worker
-                && matches!(&request, Request::Prompt { .. }))
-            .then(|| LiveModelRun::new(&args));
+            state.live_model = (rpc_agent
+                || (args.terminal_managed_worker && matches!(&request, Request::Prompt { .. })))
+            .then(|| LiveModelRun::new(&args, rpc_agent));
             if scheduled {
                 state.queued = state.queued.saturating_sub(1);
             }
@@ -1440,8 +1486,12 @@ async fn run_worker(
             }
             state.live_model.as_ref().map(|run| run.control.clone())
         };
-        if started {
-            output(json!({"type":"agent_started"}));
+        if rpc_agent {
+            output(json!({"type":"agent_preparing"}));
+        } else {
+            output(
+                json!({"type":"agent_started","thinking":args.thinking.as_deref().unwrap_or("off")}),
+            );
         }
         let mut completed_shells = Vec::new();
         let mut run_session = None;
@@ -1451,22 +1501,17 @@ async fn run_worker(
             cache.clone(),
         );
         let mut operation = Box::pin(async {
-            if matches!(
-                &request,
-                Request::Prompt { .. }
-                    | Request::TriggerCustom { .. }
-                    | Request::McpStatus { inspect: false }
-            ) {
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => return Err(Error::Cancelled),
-                    result = async {
-                        runtime.authorize_pending_mcp(&args, ui.as_ref(), &cancel).await?;
-                        runtime.refresh_mcp(&args).await
-                    } => result?,
-                }
+            if !rpc_agent
+                && matches!(
+                    &request,
+                    Request::Prompt { .. }
+                        | Request::TriggerCustom { .. }
+                        | Request::McpStatus { inspect: false }
+                )
+            {
+                prepare_worker_mcp(&mut runtime, &args, ui.as_ref(), &cancel).await?;
             }
-            let session = run_session.insert(Session::open(&args.session)?);
+            let session = run_session.insert(args.open_session()?);
             session.set_auto_compaction_control(runtime.auto_compaction.clone());
             session.set_retry_control(runtime.retry.clone());
             if let Some(control) = &live_model {
@@ -1494,6 +1539,16 @@ async fn run_worker(
                 entries
             };
             emit_refreshed_entries(refreshed);
+            if rpc_agent {
+                session
+                    .wait_with_live_model(
+                        &mut |event| observe_snapshot(event, args.trace, &snapshot),
+                        prepare_worker_mcp(&mut runtime, &args, ui.as_ref(), &cancel),
+                    )
+                    .await?;
+                snapshot.lock().expect("session snapshot").share_base =
+                    Some(Arc::new(runtime.share_base()));
+            }
             cache_capture.initialize(session, &runtime.registry);
             let agent = runtime.agent(&args, session);
             let mut tool_model_context = live_model
@@ -1518,12 +1573,19 @@ async fn run_worker(
                     if pending_worker_run(session) != Some(run_id) {
                         return Err(Error::Session("run is no longer pending".into()));
                     }
-                    let answer = Box::pin(agent.run_correlated_with_events(
+                    agent_preflight = rpc_agent;
+                    let answer = Box::pin(agent.run_correlated_with_start(
                         session,
                         run_id,
                         None,
                         &mut queued,
                         &cancel,
+                        &mut |_| {
+                            if rpc_agent && !started {
+                                started = true;
+                                output(json!({"type":"agent_started","thinking":args.thinking.as_deref().unwrap_or("off")}));
+                            }
+                        },
                         &mut |event| match event {
                             pi_rs::AgentEvent::Notification(event) => observer(event),
                             event if args.trace => {
@@ -1552,7 +1614,6 @@ async fn run_worker(
                             "resume the pending run preflight before submitting a prompt".into(),
                         ));
                     }
-                    let mut prompt_acknowledged = false;
                     if queued_only
                         && !agent
                             .apply_queued_inputs_with_lifecycle(session, &cancel, &mut observer)
@@ -1595,7 +1656,6 @@ async fn run_worker(
                         }
                         if let Some(id) = prompt_response.take() {
                             control_response("prompt", id, Ok(json!({"disposition":"handled"})));
-                            prompt_acknowledged = true;
                         }
                         content = None;
                         images.clear();
@@ -1644,14 +1704,7 @@ async fn run_worker(
                     if cancel.is_cancelled() {
                         return Err(Error::Cancelled);
                     }
-                    if let Some(id) = prompt_response.take() {
-                        control_response("prompt", id, Ok(json!({"disposition":"started"})));
-                        prompt_acknowledged = true;
-                    }
-                    if prompt_acknowledged {
-                        started = true;
-                        output(json!({"type":"agent_started"}));
-                    }
+                    agent_preflight = rpc_agent;
                     let run_id = Uuid::new_v4();
                     if !images.is_empty() {
                         agent
@@ -1668,12 +1721,25 @@ async fn run_worker(
                             session.records().last().expect("appended user input"),
                         ));
                     }
-                    let answer = Box::pin(agent.run_correlated_with_events(
+                    let answer = Box::pin(agent.run_correlated_with_start(
                         session,
                         run_id,
                         content,
                         &mut queued,
                         &cancel,
+                        &mut |_| {
+                            if rpc_agent && !started {
+                                if let Some(id) = prompt_response.take() {
+                                    control_response(
+                                        "prompt",
+                                        id,
+                                        Ok(json!({"disposition":"started"})),
+                                    );
+                                }
+                                started = true;
+                                output(json!({"type":"agent_started","thinking":args.thinking.as_deref().unwrap_or("off")}));
+                            }
+                        },
                         &mut |event| match event {
                             pi_rs::AgentEvent::Notification(event) => observer(event),
                             event if args.trace => {
@@ -1921,29 +1987,8 @@ async fn run_worker(
             state.token = None;
             state.live_model.take()
         };
-        let adopted = if let Some(mut live) = live
-            && let Some((selection, adapter, reported_thinking)) = live.latest.take()
-        {
-            let persist = |session: &mut Session| {
-                if session.host_binding().is_some() {
-                    return Err(Error::Session(
-                        "managed session model changes require their host".into(),
-                    ));
-                }
-                session.apply_live_model_selection(&selection, &mut |event| {
-                    observe_snapshot(event, args.trace, &snapshot)
-                })
-            };
-            match run_session.as_mut().map_or_else(
-                || Session::open(&args.session).and_then(|mut session| persist(&mut session)),
-                persist,
-            ) {
-                Ok(()) => Some((live.args, adapter, reported_thinking)),
-                Err(error) => {
-                    output(json!({"type":"live_model_reverted","error":error.to_string()}));
-                    None
-                }
-            }
+        let adopted = if let Some(live) = live {
+            settle_live_model(live, &args, &snapshot, run_session.as_mut())
         } else {
             None
         };
@@ -1972,7 +2017,7 @@ async fn run_worker(
         for execution in completed_shells {
             let recorded = match run_session.as_mut() {
                 Some(session) => record_shell(session, &execution, &args, &snapshot),
-                None => Session::open(&args.session).and_then(|mut session| {
+                None => args.open_session().and_then(|mut session| {
                     record_shell(&mut session, &execution, &args, &snapshot)
                 }),
             };
@@ -1988,7 +2033,8 @@ async fn run_worker(
         drop(run_session);
         if started && resume_queued && (result.is_ok() || matches!(&result, Err(Error::Cancelled)))
         {
-            continue_queue = Session::open(&args.session)
+            continue_queue = args
+                .open_session()
                 .is_ok_and(|session| !session.queued_inputs().is_empty());
         }
         if let Some(id) = prompt_response {
@@ -2006,7 +2052,7 @@ async fn run_worker(
             output(json!({"type":"error","message":error.to_string()}));
         }
         output(
-            json!({"type":"agent_settled","success":result.is_ok(),"aborted":matches!(result, Err(Error::Cancelled)),"started":started}),
+            json!({"type":"agent_settled","success":result.is_ok(),"aborted":matches!(result, Err(Error::Cancelled)),"started":started,"preflight":agent_preflight}),
         );
         if let Some(id) = compact_response {
             control_response("compact", id, result.map(|_| compact_result));
@@ -2020,6 +2066,7 @@ async fn run_worker(
                 .await;
         }
     }
+    ui.clear_chrome_renderers().await;
     cancel_active(&active);
     let shell_pending = active.lock().expect("worker control").shell.is_some();
     if shell_pending && let Some(shell) = shell_results.recv().await {
@@ -2041,6 +2088,22 @@ async fn run_worker(
     )
     .await;
     runtime.close().await
+}
+
+async fn prepare_worker_mcp(
+    runtime: &mut runtime::Runtime,
+    args: &Cli,
+    ui: &dyn pi_rs::ExtensionUi,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(Error::Cancelled),
+        result = async {
+            runtime.authorize_pending_mcp(args, ui, cancel).await?;
+            runtime.refresh_mcp(args).await
+        } => result,
+    }
 }
 
 fn pending_worker_run(session: &Session) -> Option<Uuid> {
@@ -2081,7 +2144,8 @@ fn save_shell(
     active: &Mutex<ControlState>,
 ) {
     if let Ok(execution) = &shell.result
-        && let Err(error) = Session::open(&args.session)
+        && let Err(error) = args
+            .open_session()
             .and_then(|mut session| record_shell(&mut session, execution, args, snapshot))
     {
         shell.result = Err(error);
@@ -2138,7 +2202,7 @@ fn apply_idle_queue(
     snapshot: &Mutex<SessionSnapshot>,
     input: AgentInput,
 ) -> Result<()> {
-    let mut session = Session::open(&args.session)?;
+    let mut session = args.open_session()?;
     if session.host_binding().is_some() {
         return Err(Error::Session(
             "managed session queue controls require its host".into(),
@@ -2349,6 +2413,26 @@ fn read_requests(
                 }
             };
             match request {
+                Request::RenderChrome {
+                    id,
+                    renderer,
+                    context,
+                } => {
+                    if !terminal_managed {
+                        continue;
+                    }
+                    let section = context.section();
+                    if let Some(render) = ui.admit_chrome_render(renderer, context) {
+                        runtime.spawn(async move {
+                            let rendered = render.await;
+                            output(json!({"type":"chrome_rendered","section":section,"id":id,"rendered":rendered}));
+                        });
+                    } else {
+                        output(
+                            json!({"type":"chrome_rendered","section":section,"id":id,"rendered":null}),
+                        );
+                    }
+                }
                 Request::RenderTool {
                     id,
                     operation,
@@ -2661,7 +2745,7 @@ fn read_requests(
                     reported_reasoning,
                     reported_thinking,
                 } => {
-                    if let Err(error) = select_live_model(
+                    match select_live_model(
                         &active,
                         id,
                         &provider,
@@ -2669,8 +2753,17 @@ fn read_requests(
                         thinking,
                         reported_reasoning,
                         reported_thinking,
+                        &processor,
                     ) {
-                        control_response("select_live_model", Some(json!(id)), Err(error));
+                        Ok(true) => {}
+                        Ok(false) => output(json!({
+                            "type":"response", "command":"select_live_model", "id":id,
+                            "success":false, "retryWhenIdle":true,
+                            "error":"No active prompt can change models",
+                        })),
+                        Err(error) => {
+                            control_response("select_live_model", Some(json!(id)), Err(error))
+                        }
                     }
                 }
                 Request::ExtensionUiThemeClaim { id } => {
@@ -2746,6 +2839,55 @@ fn read_requests(
     });
 }
 
+fn settle_live_model(
+    live: LiveModelRun,
+    args: &Cli,
+    snapshot: &Mutex<SessionSnapshot>,
+    session: Option<&mut Session>,
+) -> Option<AdoptedModel> {
+    if let Some(adopted) = live.rpc_adopted {
+        let commit = |session: &mut Session| {
+            live.control.commit_pending(session, &mut |event| {
+                observe_snapshot(event, args.trace, snapshot);
+            });
+        };
+        if let Some(session) = session {
+            commit(session);
+        } else {
+            match args.open_session() {
+                Ok(mut session) => commit(&mut session),
+                Err(error) => live.control.reject_pending(error),
+            }
+        }
+        return adopted.lock().expect("adopted RPC model").take();
+    }
+    let (selection, adapter, reported_thinking) = live.latest?;
+    let persist = |session: &mut Session| {
+        if session.host_binding().is_some() {
+            return Err(Error::Session(
+                "managed session model changes require their host".into(),
+            ));
+        }
+        session.apply_live_model_selection(&selection, &mut |event| {
+            observe_snapshot(event, args.trace, snapshot)
+        })
+    };
+    match session.map_or_else(
+        || {
+            args.open_session()
+                .and_then(|mut session| persist(&mut session))
+        },
+        persist,
+    ) {
+        Ok(()) => Some((live.args, adapter, reported_thinking)),
+        Err(error) => {
+            output(json!({"type":"live_model_reverted","error":error.to_string()}));
+            None
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn select_live_model(
     active: &Mutex<ControlState>,
     request_id: Uuid,
@@ -2754,11 +2896,13 @@ fn select_live_model(
     thinking: Option<String>,
     reported_reasoning: Option<bool>,
     reported_thinking: bool,
-) -> Result<()> {
-    let unavailable = || Error::Config("No active prompt can change models".into());
+    processor: &queue::Processor,
+) -> Result<bool> {
     let (id, mut args) = {
         let state = active.lock().expect("worker control");
-        let live = state.live_model.as_ref().ok_or_else(unavailable)?;
+        let Some(live) = state.live_model.as_ref() else {
+            return Ok(false);
+        };
         (live.id, live.args.clone())
     };
     let provider = args
@@ -2786,11 +2930,49 @@ fn select_live_model(
         },
     });
     let mut state = active.lock().expect("worker control");
-    let live = state
-        .live_model
-        .as_mut()
-        .filter(|live| live.id == id)
-        .ok_or_else(unavailable)?;
+    let Some(live) = state.live_model.as_mut().filter(|live| live.id == id) else {
+        return Ok(false);
+    };
+    if let Some(adopted) = &live.rpc_adopted {
+        let previous_level = adopted
+            .lock()
+            .expect("adopted RPC model")
+            .as_ref()
+            .map_or(&live.args, |(args, _, _)| args)
+            .thinking
+            .as_deref()
+            .unwrap_or("off")
+            .to_owned();
+        let level = args.thinking.as_deref().unwrap_or("off").to_owned();
+        let adopted = adopted.clone();
+        let registry = processor.registry.clone();
+        let lifecycle_timeout = processor.lifecycle_timeout;
+        let trace = processor.trace;
+        live.control.submit_thinking(selection, move |result| {
+            control_response(
+                "select_live_model",
+                Some(json!(request_id)),
+                result.map(|states| {
+                    *adopted.lock().expect("adopted RPC model") =
+                        Some((args, adapter, reported_thinking));
+                    if registry.has_model_selection_hooks() {
+                        spawn_rpc_thinking_hook(
+                            registry,
+                            LifecycleEvent::ThinkingLevelSelect {
+                                level,
+                                previous_level,
+                            },
+                            states,
+                            lifecycle_timeout,
+                            trace,
+                        );
+                    }
+                    serde_json::Value::Null
+                }),
+            );
+        })?;
+        return Ok(true);
+    }
     live.control.select(selection.clone());
     live.latest = Some((selection, adapter, reported_thinking));
     live.args = args;
@@ -2800,7 +2982,22 @@ fn select_live_model(
         Some(json!(request_id)),
         Ok(serde_json::Value::Null),
     );
-    Ok(())
+    Ok(true)
+}
+
+fn spawn_rpc_thinking_hook(
+    registry: pi_rs::Registry,
+    event: LifecycleEvent,
+    states: pi_rs::ExtensionStates,
+    timeout: std::time::Duration,
+    trace: bool,
+) {
+    tokio::spawn(async move {
+        pi_rs::notify_extension_lifecycle(&registry, event, &states, timeout, &mut |event| {
+            observe(event, trace)
+        })
+        .await;
+    });
 }
 
 fn control_response(
@@ -3406,9 +3603,30 @@ mod share_context_tests {
     fn initial_snapshot_releases_new_journal_lock_for_worker() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("new-session.jsonl");
-        let snapshot = open_initial_snapshot(&path, true).unwrap();
+        let mut args = <Cli as clap::Parser>::parse_from(["pi"]);
+        args.session = path.clone();
+        let snapshot = open_initial_snapshot(&args, true).unwrap();
         let worker_session = Session::open(&path).unwrap();
         assert_eq!(snapshot.records[0].id, worker_session.records()[0].id);
+    }
+
+    #[test]
+    fn program_resume_worker_cannot_recreate_its_deleted_journal() {
+        let root = tempfile::tempdir().unwrap();
+        let mut args = <Cli as clap::Parser>::parse_from(["pi"]);
+        args.session = root.path().join("restored.jsonl");
+        args.bind_existing_session();
+        drop(Session::open(&args.session).unwrap());
+        std::fs::remove_file(&args.session).unwrap();
+
+        assert!(open_initial_snapshot(&args, false).is_err());
+        assert!(args.open_session().is_err());
+        assert!(!args.session.exists());
+
+        // An explicit new session can still create its own journal.
+        args.session = root.path().join("ordinary.jsonl");
+        open_initial_snapshot(&args, false).unwrap();
+        assert!(args.session.is_file());
     }
 
     #[test]

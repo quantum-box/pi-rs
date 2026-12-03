@@ -370,7 +370,7 @@ pub async fn notify_filtered(
         event,
         states,
         timeout,
-        (observer, &mut include, None),
+        (observer, &mut include, None, None),
         None,
         None,
     )
@@ -392,7 +392,7 @@ pub async fn notify_filtered_with_ui(
         event,
         states,
         timeout,
-        (observer, &mut include, registry.ui.as_ref()),
+        (observer, &mut include, registry.ui.as_ref(), None),
         None,
         None,
     )
@@ -400,6 +400,7 @@ pub async fn notify_filtered_with_ui(
 }
 
 struct LifecycleUiHost {
+    extension: std::sync::Weak<dyn crate::Extension>,
     ui: std::sync::Arc<dyn crate::ExtensionUi>,
     cancellation: crate::CancellationToken,
 }
@@ -420,6 +421,79 @@ impl ToolHost for LifecycleUiHost {
 
     async fn ui(&self, request: crate::UiRequest) -> crate::ExtensionResult<crate::UiResponse> {
         request.validate()?;
+        if self.cancellation.is_cancelled() {
+            return Err("extension UI cancelled".into());
+        }
+        use crate::UiRequest::{
+            InvalidateFooterRenderer, InvalidateHeaderRenderer, InvalidateWidgetRenderer,
+            SetFooterRenderer, SetHeaderRenderer, SetWidgetRenderer,
+        };
+        if matches!(
+            request,
+            SetHeaderRenderer { .. }
+                | SetFooterRenderer { .. }
+                | InvalidateHeaderRenderer
+                | InvalidateFooterRenderer
+                | SetWidgetRenderer { .. }
+                | InvalidateWidgetRenderer { .. }
+        ) {
+            let extension = self
+                .extension
+                .upgrade()
+                .ok_or("extension callback has finished")?;
+            let owner = extension.id();
+            let cancellation = &self.cancellation;
+            match request {
+                SetHeaderRenderer { enabled } => {
+                    let renderer = enabled
+                        .then(|| {
+                            extension
+                                .header_renderer()
+                                .ok_or("extension has no header renderer")
+                        })
+                        .transpose()?;
+                    self.ui.set_header_renderer(owner, renderer, cancellation)?;
+                }
+                SetFooterRenderer { enabled } => {
+                    let renderer = enabled
+                        .then(|| {
+                            extension
+                                .footer_renderer()
+                                .ok_or("extension has no footer renderer")
+                        })
+                        .transpose()?;
+                    self.ui.set_footer_renderer(owner, renderer, cancellation)?;
+                }
+                InvalidateHeaderRenderer => {
+                    self.ui.invalidate_header_renderer(owner, cancellation)?
+                }
+                InvalidateFooterRenderer => {
+                    self.ui.invalidate_footer_renderer(owner, cancellation)?
+                }
+                SetWidgetRenderer {
+                    key,
+                    enabled,
+                    placement,
+                } => {
+                    let factory = || extension.widget_renderer(&key);
+                    self.ui
+                        .set_widget_renderer(
+                            owner,
+                            &key,
+                            placement,
+                            enabled.then_some(&factory as &crate::WidgetRendererFactory<'_>),
+                            cancellation,
+                        )
+                        .await?;
+                }
+                InvalidateWidgetRenderer { key } => {
+                    self.ui
+                        .invalidate_widget_renderer(owner, &key, cancellation)?;
+                }
+                _ => unreachable!("renderer lifecycle request"),
+            }
+            return Ok(crate::UiResponse::Cancelled);
+        }
         if request.needs_response()
             && !matches!(
                 request,
@@ -451,12 +525,42 @@ pub(crate) async fn notify_with_host(
     observer: &mut Observer<'_>,
     host: std::sync::Arc<dyn crate::ToolHost>,
 ) {
+    notify_with_active_host(
+        registry,
+        event,
+        states,
+        timeout,
+        observer,
+        ActiveHost::Shared(host),
+        None,
+    )
+    .await;
+}
+
+#[derive(Clone)]
+pub(crate) enum ActiveHost {
+    Shared(std::sync::Arc<dyn ToolHost>),
+    AgentStart {
+        scoped: crate::agent::AgentStartHost,
+        mcp: std::sync::Arc<dyn ToolHost>,
+    },
+}
+
+pub(crate) async fn notify_with_active_host(
+    registry: &Registry,
+    event: LifecycleEvent,
+    states: &ExtensionStates,
+    timeout: Duration,
+    observer: &mut Observer<'_>,
+    host: ActiveHost,
+    progress: Option<&std::sync::atomic::AtomicUsize>,
+) {
     notify_inner(
         registry,
         event,
         states,
         timeout,
-        (observer, &mut |_| true, None),
+        (observer, &mut |_| true, None, progress),
         Some(host),
         None,
     )
@@ -482,6 +586,32 @@ pub async fn notify_in_session(
     observer: &mut Observer<'_>,
 ) -> crate::Result<()> {
     notify_idle_with_host(registry, session, event, timeout, observer).await
+}
+
+/// Deliver a session-start event and expose each custom entry with its
+/// committed journal before acknowledging the append to the extension.
+pub async fn notify_session_start_with_entries(
+    registry: &Registry,
+    session: &mut Session,
+    reason: SessionStartReason,
+    previous_session_file: Option<std::path::PathBuf>,
+    timeout: Duration,
+    observer: &mut Observer<'_>,
+    mut on_entry: impl FnMut(&Session, &crate::Record) + Send,
+) -> crate::Result<()> {
+    notify_idle_session_entries(
+        registry,
+        session,
+        LifecycleEvent::SessionStart {
+            reason,
+            previous_session_file,
+        },
+        timeout,
+        observer,
+        None,
+        Some(&mut on_entry),
+    )
+    .await
 }
 
 pub(crate) async fn notify_session_with_host(
@@ -514,7 +644,10 @@ pub(crate) async fn notify_session_compaction_with_host(
                 | LifecycleEvent::SessionInfoChanged { .. }
         )
     {
-        return notify_idle_session_entries(registry, session, event, timeout, observer).await;
+        return notify_idle_session_entries(
+            registry, session, event, timeout, observer, None, None,
+        )
+        .await;
     }
     notify_session_callback(
         registry,
@@ -571,8 +704,8 @@ async fn notify_session_callback(
                         event,
                         &states,
                         timeout,
-                        (&mut collect, &mut include_all, None),
-                        Some(host),
+                        (&mut collect, &mut include_all, None, None),
+                        Some(ActiveHost::Shared(host)),
                         compaction,
                     )
                     .await
@@ -583,6 +716,7 @@ async fn notify_session_callback(
             }
         };
         tokio::pin!(future);
+        let live_model = session.live_model.clone();
         loop {
             tokio::select! {
                 biased;
@@ -599,6 +733,9 @@ async fn notify_session_callback(
                             if host_error.is_none() { host_error = Some(error); }
                         }
                     }
+                }
+                control = crate::LiveModelControl::ready(live_model.as_ref()) => {
+                    control.commit_pending(session, observer);
                 }
                 _ = &mut future => break,
             }
@@ -617,12 +754,16 @@ async fn notify_session_callback(
     }
 }
 
-async fn notify_idle_session_entries(
+type CommittedEntryObserver<'a> = dyn FnMut(&Session, &crate::Record) + Send + 'a;
+
+pub(crate) async fn notify_idle_session_entries(
     registry: &Registry,
     session: &mut Session,
     event: LifecycleEvent,
     timeout: Duration,
     observer: &mut Observer<'_>,
+    limit: Option<usize>,
+    mut on_entry: Option<&mut CommittedEntryObserver<'_>>,
 ) -> crate::Result<()> {
     use crate::extension::{SessionEntryHost, SessionEntryRequest, branch_custom_entries};
     let states = session.extension_states();
@@ -633,6 +774,7 @@ async fn notify_idle_session_entries(
         .extensions
         .iter()
         .filter(|extension| extension.handles_lifecycle() && extension.handles_session_lifecycle())
+        .take(limit.unwrap_or(usize::MAX))
     {
         let (sender, mut messages) = tokio::sync::mpsc::channel(32);
         let (entry_sender, mut entries) = tokio::sync::mpsc::channel(32);
@@ -686,7 +828,13 @@ async fn notify_idle_session_entries(
                         Request::Entry(SessionEntryRequest::Append(entry, reply)) => {
                             if reply.is_closed() { continue; }
                             if let Err(error) = session.ensure_settled() { let _ = reply.send(Err(error.to_string())); continue; }
-                            let result = session.append_custom_entry(entry).map(|()| observer(Notification::Committed(session.records().last().expect("appended custom entry"))));
+                            let result = session.append_custom_entry(entry).map(|()| {
+                                let record = session.records().last().expect("appended custom entry");
+                                if let Some(on_entry) = &mut on_entry {
+                                    on_entry(session, record);
+                                }
+                                observer(Notification::Committed(record));
+                            });
                             match result {
                                 Ok(()) => { let _ = reply.send(Ok(())); }
                                 Err(error) => { let _ = reply.send(Err(error.to_string())); if host_error.is_none() { host_error = Some(error); } }
@@ -741,6 +889,7 @@ type LifecycleObservers<'a, 'observer> = (
     &'a mut Observer<'observer>,
     &'a mut (dyn FnMut(&str) -> bool + Send + 'a),
     Option<&'a std::sync::Arc<dyn crate::ExtensionUi>>,
+    Option<&'a std::sync::atomic::AtomicUsize>,
 );
 
 async fn notify_inner(
@@ -748,8 +897,8 @@ async fn notify_inner(
     event: LifecycleEvent,
     states: &ExtensionStates,
     timeout: Duration,
-    (observer, include, ui): LifecycleObservers<'_, '_>,
-    host: Option<std::sync::Arc<dyn crate::ToolHost>>,
+    (observer, include, ui, progress): LifecycleObservers<'_, '_>,
+    host: Option<ActiveHost>,
     compaction: Option<(crate::CompactionTrigger, Option<serde_json::Value>)>,
 ) {
     notify_inner_once(
@@ -757,12 +906,16 @@ async fn notify_inner(
         event,
         states,
         timeout,
-        (observer, include, ui),
+        (observer, include, ui, progress),
         host.clone(),
         compaction,
     )
     .await;
-    deliver_mcp_changes(registry, states, timeout, observer, host).await;
+    let mcp_host = host.map(|host| match host {
+        ActiveHost::Shared(host) => host,
+        ActiveHost::AgentStart { mcp, .. } => mcp,
+    });
+    deliver_mcp_changes(registry, states, timeout, observer, mcp_host).await;
 }
 
 async fn deliver_mcp_changes(
@@ -770,7 +923,7 @@ async fn deliver_mcp_changes(
     states: &ExtensionStates,
     timeout: Duration,
     observer: &mut Observer<'_>,
-    host: Option<std::sync::Arc<dyn crate::ToolHost>>,
+    host: Option<std::sync::Arc<dyn ToolHost>>,
 ) {
     let runtime = &registry.mcp_servers;
     let Some(mut delivery) = runtime.begin_delivery() else {
@@ -785,19 +938,22 @@ async fn deliver_mcp_changes(
         if remaining.is_zero() {
             return;
         }
-        let Some(servers) = delivery.pop_change() else {
+        let Some(change) = delivery.next_change() else {
             return;
         };
         notify_inner_once(
             registry,
-            LifecycleEvent::McpServersChange { servers },
+            LifecycleEvent::McpServersChange {
+                servers: change.servers(),
+            },
             states,
             remaining,
-            (observer, &mut |_| true, None),
-            host.clone(),
+            (observer, &mut |_| true, None, Some(&change.completed_hooks)),
+            host.clone().map(ActiveHost::Shared),
             None,
         )
         .await;
+        delivery.complete_change();
         tokio::task::yield_now().await;
     }
 }
@@ -807,12 +963,17 @@ async fn notify_inner_once(
     event: LifecycleEvent,
     states: &ExtensionStates,
     timeout: Duration,
-    (observer, include, ui): LifecycleObservers<'_, '_>,
-    host: Option<std::sync::Arc<dyn crate::ToolHost>>,
+    (observer, include, ui, progress): LifecycleObservers<'_, '_>,
+    host: Option<ActiveHost>,
     compaction: Option<(crate::CompactionTrigger, Option<serde_json::Value>)>,
 ) {
-    let deadline = platform_time::Instant::now() + timeout.min(Duration::from_secs(10));
-    for extension in registry.extensions.iter().filter(|extension| match event {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let budget = timeout.min(Duration::from_secs(10));
+    let started = platform_time::Instant::now();
+    let deadline = started + budget;
+    let completed = progress.map_or(0, |progress| progress.load(Relaxed));
+    let extensions = registry.extensions.iter().filter(|extension| match event {
         LifecycleEvent::McpServersChange { .. } => extension.handles_mcp_servers_change(),
         _ if !extension.handles_lifecycle() => false,
         LifecycleEvent::ModelSelect { .. } | LifecycleEvent::ThinkingLevelSelect { .. } => {
@@ -835,21 +996,33 @@ async fn notify_inner_once(
                 && extension.handles_tool_execution_updates()
         }
         _ => true,
-    }) {
-        let error = match platform_time::timeout_at(
+    });
+    for (index, extension) in extensions.enumerate().skip(completed) {
+        let result = platform_time::timeout_at(
             deadline,
             crate::sdk::scope_extension_callback(
-                host.as_ref().and_then(|host| host.callback_scope_owner()),
+                match &host {
+                    Some(ActiveHost::Shared(host)) => host.callback_scope_owner(),
+                    _ => None,
+                },
                 async {
                     if !include(extension.id()) {
                         return Ok(());
                     }
                     match &host {
                         Some(host) => {
-                            let scoped = crate::sdk::scope_callback_host(
-                                host.for_extension(extension.id())
-                                    .unwrap_or_else(|| host.clone()),
-                            );
+                            let _lifetime;
+                            let scoped = match host {
+                                ActiveHost::Shared(host) => crate::sdk::scope_callback_host(
+                                    host.for_extension(extension.id())
+                                        .unwrap_or_else(|| host.clone()),
+                                ),
+                                ActiveHost::AgentStart { scoped: host, .. } => {
+                                    let lifetime = host.cancellation.child_token();
+                                    _lifetime = lifetime.clone().drop_guard();
+                                    host.for_extension(extension.id(), lifetime, started, budget)
+                                }
+                            };
                             if let Some((trigger, metadata)) = &compaction {
                                 extension
                                     .compaction_lifecycle_with_host(
@@ -882,6 +1055,7 @@ async fn notify_inner_once(
                             let _lifetime = cancellation.clone().drop_guard();
                             let ui_host = ui.map(|ui| {
                                 std::sync::Arc::new(LifecycleUiHost {
+                                    extension: std::sync::Arc::downgrade(extension),
                                     ui: ui.clone(),
                                     cancellation,
                                 })
@@ -914,8 +1088,11 @@ async fn notify_inner_once(
                 },
             ),
         )
-        .await
-        {
+        .await;
+        if let Some(progress) = progress {
+            progress.store(index + 1, Relaxed);
+        }
+        let error = match result {
             Ok(Ok(())) => continue,
             Ok(Err(error)) => error,
             Err(_) => "lifecycle hook timed out".into(),

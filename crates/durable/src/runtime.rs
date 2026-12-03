@@ -3361,7 +3361,7 @@ pub struct MergedProgressCursor {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     document_position: Option<u64>,
 }
-/// One conversation-scoped document's final state in a transaction.
+/// The final state of a conversation or owned task document in a transaction.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MergedDocumentChange {
     pub address: crate::document::Address,
@@ -3785,6 +3785,8 @@ pub struct UnifiedHistoryCursor {
     conversation: Uuid,
     after: u64,
     through: u64,
+    #[serde(default)]
+    include_task_documents: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -3795,7 +3797,7 @@ pub struct UnifiedHistoryCommit {
     pub applications: Option<Vec<crate::application_entry::ApplicationEntry>>,
     /// Generation and tool progress committed alongside any other records.
     pub progress: Vec<ProgressHistoryFrame>,
-    /// Document changes in the conversation's explicit address scope.
+    /// Changes to documents in the conversation's scope and its owned task documents.
     pub documents: Vec<(
         crate::document::Address,
         crate::document::DocumentOperationFrame,
@@ -13677,6 +13679,7 @@ impl Harness {
             conversation: id,
             after: 0,
             through: store.commit_sequence()?,
+            include_task_documents: true,
         })
     }
 
@@ -13689,6 +13692,7 @@ impl Harness {
             conversation: id,
             after: sequence,
             through: sequence,
+            include_task_documents: true,
         })
     }
 
@@ -13718,8 +13722,10 @@ impl Harness {
             limit.get() + 1,
         )?;
         let scope = crate::document::Address::conversation_scope_prefix(cursor.conversation);
-        let document_commits = store.scoped_document_commit_positions(
+        let task_documents = cursor.include_task_documents.then_some(cursor.conversation);
+        let document_commits = store.conversation_document_commit_positions(
             &scope,
+            task_documents,
             cursor.after,
             cursor.through,
             limit.get() + 1,
@@ -13781,14 +13787,13 @@ impl Harness {
                 }
             }
             let documents = if let Some(revision) = document_commit {
-                let changes =
-                    store.scoped_document_changes_at_commit(&scope, revision, sequence)?;
-                crate::document::scoped_document_operations(
-                    store,
-                    cursor.conversation,
+                let changes = store.conversation_document_changes_at_commit(
+                    &scope,
+                    task_documents,
                     revision,
-                    changes,
-                )?
+                    sequence,
+                )?;
+                crate::document::committed_document_operations(store, revision, changes)?
             } else {
                 Vec::new()
             };
@@ -13888,12 +13893,15 @@ impl Harness {
         &self,
         conversation: Uuid,
         after: u64,
+        include_task_documents: bool,
     ) -> Result<Option<(u64, u64, Vec<MergedDocumentChange>)>, Error> {
         let prefix = crate::document::Address::conversation_scope_prefix(conversation);
-        let Some((revision, sequence, changes)) = self
-            .owner
-            .store()
-            .next_scoped_document_commit(&prefix, after)?
+        let Some((revision, sequence, changes)) =
+            self.owner.store().next_conversation_document_commit(
+                &prefix,
+                include_task_documents.then_some(conversation),
+                after,
+            )?
         else {
             return Ok(None);
         };
@@ -13901,9 +13909,6 @@ impl Harness {
             .into_iter()
             .map(|(key, entry)| -> Result<_, Error> {
                 let address = crate::document::Address::from_storage_key(&key)?;
-                if address.scope != conversation.to_string() {
-                    return Err(Error::Invalid("document scope mismatch".into()));
-                }
                 Ok(MergedDocumentChange {
                     address,
                     document: crate::document::Documents::decode(entry)?,
@@ -13913,7 +13918,7 @@ impl Harness {
         Ok(Some((revision, sequence, changes)))
     }
     /// Attach a lifecycle-aware merged watch from now or after a consumed cursor.
-    /// Both v1 and v2 cursor semantics are preserved on resume.
+    /// Older cursors keep their original document selection on resume.
     pub fn watch_merged_progress_handle(
         &self,
         conversation: Uuid,
@@ -13975,7 +13980,7 @@ impl Harness {
                 continue;
             }
             let cursor = MergedProgressCursor {
-                version: 2,
+                version: 3,
                 conversation,
                 after_sequence: before,
                 observation_position: observation,
@@ -13990,9 +13995,9 @@ impl Harness {
         ))
     }
     fn validate_merged_progress_cursor(&self, cursor: &MergedProgressCursor) -> Result<(), Error> {
-        if !matches!(cursor.version, 1 | 2)
+        if !matches!(cursor.version, 1..=3)
             || (cursor.version == 1 && cursor.document_position.is_some())
-            || (cursor.version == 2 && cursor.document_position.is_none())
+            || (cursor.version >= 2 && cursor.document_position.is_none())
             || cursor.after_sequence > self.owner.store().commit_sequence()?
         {
             return Err(Error::Invalid("invalid merged progress cursor".into()));
@@ -14051,7 +14056,9 @@ impl Harness {
             self.merged_progress_record(cursor.conversation, cursor.progress_position)?;
         let documents = cursor
             .document_position
-            .map(|position| self.merged_document_record(cursor.conversation, position))
+            .map(|position| {
+                self.merged_document_record(cursor.conversation, position, cursor.version >= 3)
+            })
             .transpose()?
             .flatten();
         if observation
@@ -33182,6 +33189,105 @@ mod scheduler_tests {
                     .values()
                     .any(|b| b.message_id == kept_id && b.blocks == kept)
             );
+        }
+    }
+
+    #[cfg(feature = "openai-responses")]
+    #[tokio::test]
+    async fn responses_http_context_overflow_compacts_and_retries_durable_input() {
+        use serde_json::json;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1/responses", listener.local_addr().unwrap());
+        let provider = tokio::spawn(async move {
+            let mut payloads = Vec::new();
+            for attempt in 0..2 {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = tokio::io::BufReader::new(socket);
+                let mut length = None;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = Some(value.trim().parse().unwrap());
+                    }
+                }
+                let mut bytes = vec![0; length.unwrap()];
+                socket.read_exact(&mut bytes).await.unwrap();
+                payloads.push(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap());
+                let (status, content_type, body) = if attempt == 0 {
+                    (
+                        "400 Bad Request",
+                        "application/json",
+                        r#"{"error":{"code":"context_length_exceeded","message":"private-provider-detail"}}"#.to_owned(),
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        "text/event-stream",
+                        format!(
+                            "data: {}\n\ndata: {}\n\n",
+                            json!({"type":"response.output_text.delta","output_index":0,"delta":"recovered"}),
+                            json!({
+                                "type":"response.completed",
+                                "response":{
+                                    "status":"completed",
+                                    "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"recovered"}]}],
+                                    "usage":{"input_tokens":1,"output_tokens":1}
+                                }
+                            })
+                        ),
+                    )
+                };
+                socket.get_mut().write_all(
+                    format!("HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()
+                ).await.unwrap();
+            }
+            payloads
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let model = Arc::new(AutoBlockModel {
+            window: None,
+            summaries: std::sync::Mutex::new(vec![]),
+        });
+        let mut h =
+            Harness::open_paused(dir.path().join("db"), auto_options(model.clone())).unwrap();
+        h.install_provider_adapter(Arc::new(
+            crate::openai_responses::OpenAiResponsesAdapter::new(&endpoint, "test-key".into())
+                .unwrap(),
+        ))
+        .unwrap();
+        let id = h.create_conversation(config()).unwrap();
+        h.select_provider_adapter(id, true).unwrap();
+        h.append_user_blocks(id, vec![json!({"type":"text","text":"old context"})])
+            .unwrap();
+        let submission = h.submit(id, None, "latest request".into()).unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            h.resume_conversation(id, &CancellationToken::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let state = h.conversation(id).unwrap();
+        assert!(
+            state.submissions.iter().any(|item| item.id == submission
+                && matches!(&item.status, Status::Done { answer } if answer == "recovered")),
+            "{:?}",
+            state.submissions
+        );
+        assert_eq!(model.summaries.lock().unwrap().len(), 1);
+        let payloads = provider.await.unwrap();
+        let first = payloads[0]["input"].to_string();
+        let retry = payloads[1]["input"].to_string();
+        assert!(first.contains("old context"));
+        assert!(!retry.contains("old context"));
+        for expected in ["checkpoint", "latest request"] {
+            assert!(retry.contains(expected), "missing {expected}: {retry}");
         }
     }
 

@@ -1,6 +1,7 @@
 //! System One classification and OpenRouter image request/response conversion.
 use base64::Engine;
 use pi_rs::{Error, Result};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::{Api, Entry, ImageInput};
@@ -68,7 +69,7 @@ pub(super) fn parse_image(value: &Value) -> Result<pi_rs::ImageContent> {
     Ok(image)
 }
 
-fn image_url(image: &pi_rs::ImageContent) -> String {
+pub(super) fn image_url(image: &pi_rs::ImageContent) -> String {
     format!("data:{};base64,{}", image.mime_type, image.data)
 }
 
@@ -195,7 +196,7 @@ pub(super) fn classifier_answers(questions: &Value, answers: &Value) -> Result<V
     Ok(json!(result))
 }
 
-pub(super) fn image_payload(entry: &Entry, context: &Value) -> Result<Value> {
+pub(super) fn image_payload(entry: &Entry, context: &Value, options: &Value) -> Result<Value> {
     let input = context["input"]
         .as_array()
         .filter(|items| !items.is_empty() && items.len() <= 64)
@@ -222,10 +223,81 @@ pub(super) fn image_payload(entry: &Entry, context: &Value) -> Result<Value> {
         .output
         .as_ref()
         .is_some_and(|types| types.iter().any(|kind| kind == "text"));
-    Ok(
-        json!({"model":entry.model.id,"messages":[{"role":"user","content":content}],"stream":false,
-        "modalities":if outputs_text { vec!["image","text"] } else { vec!["image"] }}),
-    )
+    let mut payload = json!({
+        "model":entry.model.id,"messages":[{"role":"user","content":content}],"stream":false,
+        "modalities":if outputs_text { vec!["image","text"] } else { vec!["image"] }
+    });
+    let image_config: Map<_, _> = [("aspectRatio", "aspect_ratio"), ("size", "image_size")]
+        .into_iter()
+        .filter_map(|(option, field)| {
+            options[option]
+                .as_str()
+                .map(|value| (field.into(), json!(value)))
+        })
+        .collect();
+    if !image_config.is_empty() {
+        payload["image_config"] = Value::Object(image_config);
+    }
+    Ok(payload)
+}
+
+pub(super) fn pi_image_payload(entry: &Entry, context: &Value, options: &Value) -> Result<Value> {
+    let input = context["input"]
+        .as_array()
+        .filter(|blocks| !blocks.is_empty() && blocks.len() <= 64)
+        .ok_or_else(|| Error::Config("image generation requires 1–64 input blocks".into()))?;
+    let blocks = input
+        .iter()
+        .map(|block| match block["type"].as_str() {
+            Some("text") if block["text"].is_string() => {
+                Ok(json!({"type":"text","text":block["text"]}))
+            }
+            Some("image") if entry.accepts_images() => {
+                let image = parse_image(block)?;
+                Ok(json!({"type":"image","mimeType":image.mime_type,"data":image.data}))
+            }
+            Some("image") => Err(Error::Config(
+                "image model does not support image input".into(),
+            )),
+            _ => Err(Error::Config("invalid image generation input block".into())),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut payload = json!({"model":entry.model.id,"context":{"input":blocks}});
+    let selected: Map<_, _> = ["aspectRatio", "size", "sessionId", "metadata"]
+        .into_iter()
+        .filter_map(|key| {
+            options
+                .get(key)
+                .map(|value| (key.to_owned(), value.clone()))
+        })
+        .collect();
+    if !selected.is_empty() {
+        payload["options"] = Value::Object(selected);
+    }
+    Ok(payload)
+}
+
+pub(super) fn pi_image_output(output: &Value) -> Result<Value> {
+    let blocks = output
+        .as_array()
+        .ok_or_else(|| Error::Model("Pi Image response is missing its output".into()))?;
+    let blocks = blocks
+        .iter()
+        .map(|block| match block["type"].as_str() {
+            Some("text") if block["text"].is_string() => {
+                Ok(json!({"type":"text","text":block["text"]}))
+            }
+            Some("image") => {
+                let image = parse_image(block)
+                    .map_err(|_| Error::Model("Pi Image returned an invalid image block".into()))?;
+                Ok(json!({"type":"image","mimeType":image.mime_type,"data":image.data}))
+            }
+            _ => Err(Error::Model(
+                "Pi Image returned an invalid output block".into(),
+            )),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Value::Array(blocks))
 }
 
 pub(super) fn image_output(body: &Value, blocks: &mut Vec<Value>) -> Result<()> {
@@ -292,7 +364,9 @@ pub(super) fn usage(entry: &Entry, raw: &Value) -> Option<Value> {
     };
     let (input, output, cache_read, cache_write) = match entry.api {
         Api::LlamaCppClassifier => return None,
-        Api::PiClassifier => return super::pi_classifier::usage(&entry.model.cost, raw),
+        Api::PiClassifier | Api::PiDecision | Api::PiImage => {
+            return super::pi_classifier::usage(&entry.model.cost, raw);
+        }
         Api::SystemOne | Api::WorkersAiSystemOne | Api::OpenAiDecisions => {
             if !value.contains_key("input_tokens") && !value.contains_key("output_tokens") {
                 return None;
@@ -314,7 +388,7 @@ pub(super) fn usage(entry: &Entry, raw: &Value) -> Option<Value> {
                 cache_write,
             )
         }
-        Api::OpenRouterImages => {
+        Api::OpenRouterImages | Api::OpenRouterImageGeneration => {
             let prompt = count("prompt_tokens");
             let detail = value.get("prompt_tokens_details");
             let cached = detail
@@ -334,23 +408,71 @@ pub(super) fn usage(entry: &Entry, raw: &Value) -> Option<Value> {
             )
         }
     };
-    Some(json!({
+    let openrouter_image = matches!(
+        entry.api,
+        Api::OpenRouterImages | Api::OpenRouterImageGeneration
+    );
+    let details = &raw["completion_tokens_details"];
+    let image_output = details["image_tokens"].as_u64();
+    let priced_image_tokens = if openrouter_image && entry.model.cost.image_output.is_some() {
+        image_output.unwrap_or(output).min(output)
+    } else {
+        0
+    };
+    let measured_total = input + output + cache_read + cache_write;
+    let total_tokens = if openrouter_image {
+        measured_total.max(count("total_tokens"))
+    } else {
+        measured_total
+    };
+    let mut usage = json!({
         "input":input,"output":output,"cacheRead":cache_read,"cacheWrite":cache_write,
-        "totalTokens":input+output+cache_read+cache_write,
-        "cost": token_cost(&entry.model.cost, [input, output, cache_read, cache_write].map(|count| count as f64)),
-    }))
+        "totalTokens":total_tokens,
+        "cost": token_cost(&entry.model.cost, [input, output, cache_read, cache_write].map(|count| count as f64), priced_image_tokens as f64),
+    });
+    if openrouter_image {
+        usage["reasoning"] = json!(details["reasoning_tokens"].as_u64().unwrap_or_default());
+        if let Some(tokens) = image_output {
+            usage["imageOutput"] = json!(tokens);
+        }
+        let reported_total = if raw["is_byok"].is_boolean() {
+            pi_rs::ReportedUsageCost::deserialize(raw)
+                .ok()
+                .and_then(|reported| reported.total())
+        } else if matches!(entry.api, Api::OpenRouterImageGeneration) {
+            raw["cost"]
+                .as_number()
+                .filter(|cost| {
+                    cost.as_f64()
+                        .is_some_and(|value| value.is_finite() && value >= 0.0)
+                })
+                .cloned()
+        } else {
+            None
+        };
+        if let Some(total) = reported_total {
+            usage["cost"]["total"] = json!(total);
+            usage["cost"]["totalFromProvider"] = json!(true);
+        }
+    }
+    Some(usage)
 }
 
-pub(super) fn token_cost(cost: &super::Cost, counts: [f64; 4]) -> Value {
+pub(super) fn token_cost(cost: &super::Cost, counts: [f64; 4], image_tokens: f64) -> Value {
     let [input, output, cache_read, cache_write] = counts;
     let tier = cost
         .tiers
         .iter()
+        .rev() // max_by_key keeps the last match; Pi keeps the first configured tier.
         .filter(|tier| input + cache_read + cache_write > tier.input_tokens_above as f64)
         .max_by_key(|tier| tier.input_tokens_above);
-    let input_cost = tier.map_or(cost.input, |tier| tier.input) * input / 1_000_000.0;
-    let output_cost = tier.map_or(cost.output, |tier| tier.output) * output / 1_000_000.0;
-    let read_cost = tier.map_or(cost.cache_read, |tier| tier.cache_read) * cache_read / 1_000_000.0;
+    let input_cost = (tier.map_or(cost.input, |tier| tier.input) / 1_000_000.0) * input;
+    let output_rate = tier.map_or(cost.output, |tier| tier.output);
+    let output_cost = (output_rate * (output - image_tokens)
+        + cost.image_output.unwrap_or_default() * image_tokens)
+        / 1_000_000.0;
+    let read_cost =
+        (tier.map_or(cost.cache_read, |tier| tier.cache_read) / 1_000_000.0) * cache_read;
     let write_cost =
         tier.map_or(cost.cache_write, |tier| tier.cache_write) * cache_write / 1_000_000.0;
     json!({

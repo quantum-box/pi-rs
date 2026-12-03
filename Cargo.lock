@@ -2901,6 +2901,7 @@ dependencies = [
  "getrandom 0.3.4",
  "hmac",
  "http 1.5.0",
+ "indexmap",
  "js-sys",
  "jsonschema",
  "libc",
@@ -2916,6 +2917,7 @@ dependencies = [
  "tokio-util",
  "uuid",
  "wasm-bindgen",
+ "wasm-bindgen-futures",
  "windows-sys 0.61.2",
 ]
 
@@ -3193,6 +3195,7 @@ dependencies = [
  "winapi",
  "windows-sys 0.61.2",
  "zip",
+ "zstd",
 ]
 
 [[package]]

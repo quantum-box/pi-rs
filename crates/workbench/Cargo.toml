@@ -34,7 +34,7 @@ futures-util = "0.3"
 http = "1"
 fancy-regex = "0.16"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "string"] }
 crossterm = { version = "0.29", features = ["use-dev-tty"] }
 dunce = "1"
 encoding_rs = "0.8"
@@ -93,6 +93,7 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", 
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "test-util"] }
 tower = "0.5"
+zstd = { version = "0.13.3", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 signal-hook-registry = "1"
