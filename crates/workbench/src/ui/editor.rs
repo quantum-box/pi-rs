@@ -258,12 +258,27 @@ impl Editor {
         if self.undo.len() > 100 {
             self.undo.remove(0);
         }
+        self.end_edit();
+    }
+
+    fn end_edit(&mut self) {
         self.yank = None;
         self.last_kill = false;
         self.preferred_column = None;
         self.jump_forward = None;
         self.typing_word = false;
     }
+
+    /// Set a single-line input's value and end the current typing, kill or yank.
+    pub(super) fn set_value(&mut self, text: String) {
+        if text == self.text {
+            self.end_edit();
+            self.cursor = self.text.len();
+        } else {
+            self.replace(text);
+        }
+    }
+
     pub fn replace(&mut self, text: String) {
         self.remember();
         self.text = text;
@@ -913,6 +928,31 @@ mod tests {
             assert!(!editor.action(""));
             editor.type_character(character);
         }
+    }
+
+    #[test]
+    fn setting_input_value_breaks_kill_and_yank_without_losing_the_ring() {
+        let mut editor = Editor::default();
+        editor.set_value("one two".into());
+        editor.action("tui.editor.deleteWordBackward");
+        editor.set_value("first".into());
+        editor.action("tui.editor.deleteWordBackward");
+        editor.action("tui.editor.yank");
+        assert_eq!(editor.text, "first");
+
+        editor.set_value("first".into());
+        editor.action("tui.editor.yankPop");
+        assert_eq!(editor.text, "first");
+        editor.action("tui.editor.undo");
+        assert_eq!(editor.text, "");
+        editor.action("tui.editor.yank");
+        editor.action("tui.editor.yankPop");
+        assert_eq!(editor.text, "two");
+
+        editor.set_value("abcdef".into());
+        editor.action("tui.editor.yankPop");
+        assert_eq!(editor.text, "abcdef");
+        assert_eq!(editor.cursor, 6);
     }
 
     #[test]

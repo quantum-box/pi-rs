@@ -8681,3 +8681,26 @@ remain host responsibilities. Pi's default SDK loader resolves these sources
 through its package manager and loads extensions during reload.
 [Pi SDK](https://github.com/earendil-works/pi/blob/b882d08f34f8a245c8d3ea8b057759e1b8b2054c/packages/coding-agent/src/core/sdk.ts)
 · [Pi resource loader](https://github.com/earendil-works/pi/blob/b882d08f34f8a245c8d3ea8b057759e1b8b2054c/packages/coding-agent/src/core/resource-loader.ts)
+
+### Programmatic single-line input changes
+
+Pi's [single-line input fix](https://github.com/earendil-works/pi/commit/1baa42441c016606d1d936d52ebe0c55233096dc)
+treats a changed value as one undo step, moves the cursor to the end, and
+ends consecutive typing, kill accumulation, and yank-pop eligibility.
+Setting the same value still ends the current edit without adding an undo
+step. The kill ring remains available for a subsequent yank.
+
+The native extension input, prefilled model search, scoped-model search
+clear, session rename, and tree label input use the same boundary. Session
+rename and label editing keep their own input, so cancelling preserves the
+picker search. These input fields scroll horizontally in display columns, so
+a long prefill keeps the cursor and its surrounding text visible. At narrow
+widths the input moves below its heading when the inline space cannot show
+the grapheme at the cursor or the last grapheme and the end cursor. If an edit
+joins graphemes across the editing offset, the cursor displays after the joined
+grapheme while insertion and deletion still use the editing offset. An empty
+or whitespace-only session rename keeps the field open. Tree labels are
+trimmed on submission, and a
+label that becomes empty is removed. The native login flow routes provider
+arguments directly and creates a fresh input for each credential or
+authorization prompt.

@@ -2538,6 +2538,8 @@ pub struct ConversationView {
     pub live: Option<crate::progress::State>,
     /// Latest committed partial for the current tool attempt.
     pub tool_progress: Option<crate::tool_progress::State>,
+    /// Up to 16 recently admitted foreground conversations of the active tool.
+    pub foreground_subagents: Vec<Uuid>,
     pub entries: Vec<Message>,
     pub older: Option<ViewCursor>,
 }
@@ -2548,6 +2550,8 @@ pub struct ConversationStatusView {
     pub state: Conversation,
     pub live: Option<crate::progress::State>,
     pub tool_progress: Option<crate::tool_progress::State>,
+    /// Up to 16 recently admitted foreground conversations of the active tool.
+    pub foreground_subagents: Vec<Uuid>,
 }
 
 /// First terminal reason of a pull-based view watch.
@@ -2727,6 +2731,7 @@ fn view_fingerprint(view: &ConversationView) -> Result<serde_json::Value, Error>
         "state": serde_json::to_value(&view.state)?,
         "live": serde_json::to_value(&view.live)?,
         "tool_progress": serde_json::to_value(&view.tool_progress)?,
+        "foreground_subagents": view.foreground_subagents,
     }))
 }
 
@@ -10602,7 +10607,7 @@ impl Harness {
     pub fn view_status(&self, id: Uuid) -> Result<ConversationStatusView, Error> {
         self.subagent_store()?;
         let store = self.owner.store();
-        let (mut state, live, tool_progress) = loop {
+        let (mut state, live, tool_progress, foreground_subagents) = loop {
             let entry = store.get(&Self::key(id))?.ok_or(Error::NotFound)?;
             let state: Conversation = serde_json::from_slice(&entry.value)?;
             let request = match &state.phase {
@@ -10642,11 +10647,17 @@ impl Harness {
                     .transpose()?
                     .and_then(|snapshot| snapshot.is_persisted().then(|| snapshot.state().clone()))
             };
+            let foreground_subagents = match &state.phase {
+                Phase::TaskPending { task, .. } if !state.abort_requested => {
+                    crate::owned_subagent::foreground_view(store, *task)?
+                }
+                _ => Vec::new(),
+            };
             if store
                 .get(&Self::key(id))?
                 .is_some_and(|current| current.version == entry.version)
             {
-                break (state, live, tool_progress);
+                break (state, live, tool_progress, foreground_subagents);
             }
         };
         state.messages.clear();
@@ -10655,6 +10666,7 @@ impl Harness {
             state,
             live,
             tool_progress,
+            foreground_subagents,
         })
     }
 
@@ -10666,6 +10678,7 @@ impl Harness {
             state,
             live,
             tool_progress,
+            foreground_subagents,
         } = self.view_status(id)?;
         let cursor = state.transcript.clone().ok_or_else(|| {
             Error::Invalid(
@@ -10684,6 +10697,7 @@ impl Harness {
             state,
             live,
             tool_progress,
+            foreground_subagents,
             entries: page.entries,
             older: page.older,
         })
@@ -24202,6 +24216,16 @@ impl Scheduler {
     ) -> Result<Option<crate::document::Document>, Error> {
         self.harness.document(address)
     }
+    /// Read a direct foreground child of one of the parent's durable tools.
+    pub fn foreground_subagent_view(
+        &self,
+        parent: Uuid,
+        child: Uuid,
+        limit: std::num::NonZeroUsize,
+    ) -> Result<ConversationView, Error> {
+        self.harness.foreground_subagent_view(parent, child, limit)
+    }
+
     pub fn view(&self, id: Uuid, limit: std::num::NonZeroUsize) -> Result<ConversationView, Error> {
         self.harness.view(id, limit)
     }

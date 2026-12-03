@@ -47,10 +47,15 @@ impl Dialog {
 
     pub fn new(id: Uuid, request: UiRequest) -> Self {
         let mut editor = Editor::default();
-        if let UiRequest::Input { initial_value, .. } | UiRequest::Editor { initial_value, .. } =
-            &request
-        {
-            editor.replace(initial_value.clone().unwrap_or_default());
+        match &request {
+            UiRequest::Input {
+                initial_value: Some(value),
+                ..
+            } => editor.set_value(value.clone()),
+            UiRequest::Editor { initial_value, .. } => {
+                editor.replace(initial_value.clone().unwrap_or_default())
+            }
+            _ => {}
         }
         Self {
             id,
