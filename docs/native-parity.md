@@ -1541,7 +1541,10 @@ lists the same revision in `data.supported`. A JSON-RPC rejection can trigger
 the implicit stdio restart. A successful discovery response listing only
 other revisions does not trigger a restart after a definite stateless signal.
 The first native request keeps ID 0 for older stdio servers. Discovery on
-the same process continues with the next small ID.
+the same process continues with the next small ID. On HTTP, server requests
+on that request's SSE stream retain their association after ID translation.
+SEP-2260 still rejects restricted requests on unrelated streams. Stdio
+continues to use rmcp's pending-request check because it shares one stream.
 Native accepts the upstream legacy revisions and retains 2025-01-01 for
 existing servers that advertise it. An initialize result selecting any
 other unrecognized revision fails before `notifications/initialized`.

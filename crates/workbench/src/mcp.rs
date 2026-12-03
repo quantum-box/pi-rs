@@ -2765,6 +2765,73 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn stateless_stdio_roots_require_a_pending_client_request() {
+        use rmcp::transport::async_rw::AsyncRwTransport;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let directory = tempfile::tempdir().unwrap();
+        let native = NativeClient::for_server("fixture", directory.path()).await;
+        let (server, client) = tokio::io::duplex(4096);
+        let (reader, writer) = tokio::io::split(client);
+        let (idle_checked, ready) = tokio::sync::oneshot::channel();
+        let server = async move {
+            let (reader, mut writer) = tokio::io::split(server);
+            let mut lines = BufReader::new(reader).lines();
+            let discover: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(discover["method"], "server/discover");
+            assert_eq!(discover["id"], 1);
+            let result = json!({"jsonrpc":"2.0","id":discover["id"],"result":{
+                "resultType":"complete","ttlMs":0,"cacheScope":"private",
+                "supportedVersions":["2026-07-28"],"capabilities":{"tools":{}}
+            }});
+            writer
+                .write_all(format!("{result}\n").as_bytes())
+                .await
+                .unwrap();
+            writer
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":\"idle\",\"method\":\"roots/list\"}\n")
+                .await
+                .unwrap();
+            let reply: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(reply["id"], "idle");
+            assert_eq!(reply["error"]["code"], -32602);
+            idle_checked.send(()).unwrap();
+
+            let list: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(list["method"], "tools/list");
+            assert_eq!(list["id"], 2);
+            writer
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":\"pending\",\"method\":\"roots/list\"}\n")
+                .await
+                .unwrap();
+            let reply: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(reply["id"], "pending");
+            assert_eq!(reply["result"]["roots"].as_array().unwrap().len(), 1);
+            let result = json!({"jsonrpc":"2.0","id":list["id"],"result":{"tools":[]}});
+            writer
+                .write_all(format!("{result}\n").as_bytes())
+                .await
+                .unwrap();
+        };
+        let client = async {
+            let client = discover_once(native, AsyncRwTransport::new(reader, writer), true)
+                .await
+                .unwrap();
+            ready.await.unwrap();
+            assert!(client.list_tools(None).await.unwrap().tools.is_empty());
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(server, client);
+        })
+        .await
+        .expect("stateless stdio roots fixture timed out");
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn mcp_workspace_root_resolves_symlinks_before_parent_components() {

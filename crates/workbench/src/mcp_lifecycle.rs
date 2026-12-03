@@ -8,10 +8,11 @@ use std::{
 use rmcp::{
     RoleClient,
     model::{
-        ClientJsonRpcMessage, ClientNotification, ClientRequest, ErrorCode, ErrorData, GetMeta,
-        ProtocolVersion, RequestId, ServerJsonRpcMessage, ServerNotification, ServerResult,
+        ClientJsonRpcMessage, ClientNotification, ClientRequest, ErrorCode, ErrorData,
+        GetExtensions, GetMeta, ProtocolVersion, RequestId, ServerJsonRpcMessage,
+        ServerNotification, ServerResult,
     },
-    service::{ClientInitializeError, ClientLifecycleMode},
+    service::{ClientInitializeError, ClientLifecycleMode, InboundStreamOrigin},
     transport::Transport,
 };
 
@@ -383,7 +384,17 @@ impl<T: Transport<RoleClient>> Transport<RoleClient> for DiscoveryTransport<T> {
                         retreat(id);
                     }
                 }
-                ServerJsonRpcMessage::Request(_) => {}
+                ServerJsonRpcMessage::Request(request) => {
+                    // HTTP already established the association from its SSE stream.
+                    // Translate that local marker without changing the server's own ID.
+                    if let Some(InboundStreamOrigin::OutboundRequest(id)) = request
+                        .request
+                        .extensions_mut()
+                        .get_mut::<InboundStreamOrigin>()
+                    {
+                        retreat(id);
+                    }
+                }
             }
         }
         Some(message)

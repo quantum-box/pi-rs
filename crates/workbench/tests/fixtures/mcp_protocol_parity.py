@@ -202,6 +202,79 @@ def check_stdio(cli, root):
     assert_case(reports, "timeout", methods, discovery, True)
 
 
+def roots_request(request_id):
+    return {"jsonrpc": "2.0", "id": request_id, "method": "roots/list", "params": {}}
+
+
+def check_http_roots_association(cli, root):
+    callbacks = {}
+    rejected = threading.Event()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            assert self.headers["Authorization"] == "Bearer fixture"
+            method = request.get("method")
+            if method == "tools/list":
+                # This stream belongs to a still-pending outbound client request.
+                assert request["id"] == 2, request
+                self.begin_sse()
+                self.event(roots_request("associated"))
+                if rejected.wait(3):
+                    self.event(answer(request, "reject"))
+                else:
+                    self.event({"jsonrpc": "2.0", "id": request["id"], "result": {"tools": []}})
+            elif method is None:
+                callbacks[request["id"]] = request
+                if request["id"] == "associated":
+                    # A reply POST has no originating client request, even while
+                    # the tools/list POST remains pending on a different stream.
+                    self.begin_sse()
+                    self.event(roots_request("unassociated"))
+                else:
+                    self.send_response(202)
+                    self.end_headers()
+                    rejected.set()
+            else:
+                assert method in {"initialize", "server/discover"}, request
+                body = json.dumps(answer(request, "reject")).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        def begin_sse(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+
+        def event(self, message):
+            self.wfile.write(f"data: {json.dumps(message)}\n\n".encode())
+            self.wfile.flush()
+
+        def log_message(self, *_args):
+            pass
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            reports = run_cli(cli, root, {
+                "roots": {
+                    "url": f"http://127.0.0.1:{server.server_port}/mcp",
+                    "headers": {"Authorization": "Bearer fixture"},
+                    "timeout": 5,
+                },
+            })
+            assert callbacks.get("associated", {}).get("result", {}).get("roots"), callbacks
+            assert callbacks.get("unassociated", {}).get("error", {}).get("code") == -32602, callbacks
+            assert reports["roots"]["tools"] == ["hello"], reports
+        finally:
+            server.shutdown()
+            thread.join()
+
+
 def check_http(cli, root):
     trace = {}
     trace_lock = threading.Lock()
@@ -329,3 +402,4 @@ if __name__ == "__main__":
             root = Path(directory)
             check_stdio(sys.argv[1], root)
             check_http(sys.argv[1], root)
+            check_http_roots_association(sys.argv[1], root)
