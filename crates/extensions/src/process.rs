@@ -292,6 +292,10 @@ enum ProtocolRequest {
         context: ToolRenderContext,
         next: Option<RenderedExtensionRows>,
     },
+    RenderWidget {
+        key: String,
+        context: pi_rs_core::WidgetRenderContext,
+    },
     RenderHeader {
         context: pi_rs_core::HeaderRenderContext,
     },
@@ -1001,6 +1005,13 @@ impl ExecutableExtension {
 
 #[async_trait::async_trait]
 impl Extension for ExecutableExtension {
+    fn widget_renderer(&self, key: &str) -> Option<Arc<dyn pi_rs_core::WidgetRenderer>> {
+        Some(Arc::new(ExecutableWidgetRenderer {
+            endpoint: self.endpoint.clone(),
+            key: key.into(),
+        }))
+    }
+
     fn header_renderer(&self) -> Option<Arc<dyn pi_rs_core::HeaderRenderer>> {
         Some(Arc::new(ExecutableChromeRenderer(self.endpoint.clone())))
     }
@@ -2662,6 +2673,42 @@ impl pi_rs_core::HeaderRenderer for ExecutableChromeRenderer {
         self.0
             .request_with_cancellation(
                 ProtocolRequest::RenderHeader {
+                    context: context.clone(),
+                },
+                cancellation.child_token(),
+            )
+            .await
+    }
+}
+
+struct ExecutableWidgetRenderer {
+    endpoint: Endpoint,
+    key: String,
+}
+
+#[async_trait::async_trait]
+impl pi_rs_core::WidgetRenderer for ExecutableWidgetRenderer {
+    async fn render(
+        &self,
+        context: &pi_rs_core::WidgetRenderContext,
+    ) -> ExtensionResult<Option<RenderedExtensionRows>> {
+        self.endpoint
+            .request_async(ProtocolRequest::RenderWidget {
+                key: self.key.clone(),
+                context: context.clone(),
+            })
+            .await
+    }
+
+    async fn render_with_cancellation(
+        &self,
+        context: &pi_rs_core::WidgetRenderContext,
+        cancellation: &CancellationToken,
+    ) -> ExtensionResult<Option<RenderedExtensionRows>> {
+        self.endpoint
+            .request_with_cancellation(
+                ProtocolRequest::RenderWidget {
+                    key: self.key.clone(),
                     context: context.clone(),
                 },
                 cancellation.child_token(),
@@ -4675,6 +4722,13 @@ async fn dispatch_inner(
                 None => Ok(Value::Null),
             }
         }
+        ProtocolRequest::RenderWidget { key, context } => {
+            let rows = match extension.widget_renderer(&key) {
+                Some(renderer) => renderer.render(&context).await?,
+                None => None,
+            };
+            encode_chrome_rows(rows)
+        }
         ProtocolRequest::RenderHeader { context } => {
             let rows = match extension.header_renderer() {
                 Some(renderer) => renderer.render(&context).await?,
@@ -5873,6 +5927,60 @@ mod tests {
         assert_eq!(output["lines"][0][0]["text"], "dark:73");
         let error = dispatch(Arc::new(Fixture), request(1)).await.unwrap_err();
         assert!(error.contains("rendering limits"));
+    }
+
+    #[tokio::test]
+    async fn dynamic_widget_dispatch_projects_width_theme_and_bounded_rows() {
+        struct Widget;
+        #[async_trait::async_trait]
+        impl pi_rs_core::WidgetRenderer for Widget {
+            async fn render(
+                &self,
+                context: &pi_rs_core::WidgetRenderContext,
+            ) -> ExtensionResult<Option<RenderedExtensionRows>> {
+                let text = format!("{}:{}", context.theme.name, context.width);
+                Ok(Some(RenderedExtensionRows {
+                    lines: vec![
+                        vec![pi_rs_core::UiComponentSpan {
+                            text,
+                            ..Default::default()
+                        }];
+                        if context.width == 1 { 17 } else { 1 }
+                    ],
+                    ..Default::default()
+                }))
+            }
+        }
+
+        struct Fixture;
+        impl Extension for Fixture {
+            fn id(&self) -> &str {
+                "dynamic-widget"
+            }
+            fn widget_renderer(&self, key: &str) -> Option<Arc<dyn pi_rs_core::WidgetRenderer>> {
+                (key == "progress").then(|| Arc::new(Widget) as Arc<dyn pi_rs_core::WidgetRenderer>)
+            }
+        }
+
+        let request = |key, width| {
+            serde_json::from_value(serde_json::json!({
+            "type":"render_widget", "key":key, "context":{"width":width,"theme":{"name":"dark","colors":{},"dimmed":[]}}
+        })).unwrap()
+        };
+        let output = dispatch(Arc::new(Fixture), request("progress", 73))
+            .await
+            .unwrap();
+        assert_eq!(output["lines"][0][0]["text"], "dark:73");
+        let error = dispatch(Arc::new(Fixture), request("progress", 1))
+            .await
+            .unwrap_err();
+        assert!(error.contains("rendering limits"));
+        assert_eq!(
+            dispatch(Arc::new(Fixture), request("unknown", 73))
+                .await
+                .unwrap(),
+            Value::Null
+        );
     }
 
     #[tokio::test]

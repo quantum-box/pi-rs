@@ -1242,31 +1242,70 @@ struct ExtensionChrome {
     editor: Option<crate::ui::editor::ExtensionEditor>,
 }
 
+enum WidgetContent {
+    Static(Vec<String>),
+    Dynamic(Box<DynamicChrome>),
+}
+
 struct DynamicChrome {
     renderer: uuid::Uuid,
     rows: Option<pi_rs::RenderedExtensionRows>,
     attempted: Option<(u16, Theme, Option<pi_rs::FooterRenderData>)>,
     pending: Option<uuid::Uuid>,
+    widget_refresh: bool,
+    widget_rendered_for: Option<(u16, Theme)>,
 }
 
 impl DynamicChrome {
+    fn new(renderer: uuid::Uuid) -> Self {
+        Self {
+            renderer,
+            rows: None,
+            attempted: None,
+            pending: None,
+            widget_refresh: false,
+            widget_rendered_for: None,
+        }
+    }
+
     fn request(
         &mut self,
         width: u16,
         theme: &Theme,
         data: Option<&pi_rs::FooterRenderData>,
     ) -> Option<(uuid::Uuid, Value)> {
-        if self.pending.is_some() || self.was_requested(width, theme, data) {
+        self.request_for(width, theme, data, None)
+    }
+
+    fn request_for(
+        &mut self,
+        width: u16,
+        theme: &Theme,
+        data: Option<&pi_rs::FooterRenderData>,
+        widget: Option<&str>,
+    ) -> Option<(uuid::Uuid, Value)> {
+        if self.pending.is_some()
+            || (!self.widget_refresh && self.was_requested(width, theme, data))
+        {
             return None;
         }
         let id = uuid::Uuid::new_v4();
         self.pending = Some(id);
-        self.rows = None;
+        if widget.is_none() {
+            self.rows = None;
+        }
+        self.widget_refresh = false;
         self.attempted = Some((width, theme.clone(), data.cloned()));
         let theme = theme.extension_render_theme();
-        let context = match data {
-            None => ChromeRenderContext::Header(pi_rs::HeaderRenderContext { width, theme }),
-            Some(data) => ChromeRenderContext::Footer(pi_rs::FooterRenderContext {
+        let context = match (widget, data) {
+            (Some(key), _) => ChromeRenderContext::Widget {
+                key: key.into(),
+                context: pi_rs::WidgetRenderContext { width, theme },
+            },
+            (None, None) => {
+                ChromeRenderContext::Header(pi_rs::HeaderRenderContext { width, theme })
+            }
+            (None, Some(data)) => ChromeRenderContext::Footer(pi_rs::FooterRenderContext {
                 width,
                 theme,
                 data: data.clone(),
@@ -1296,6 +1335,18 @@ impl DynamicChrome {
         // generation can no longer accept its response or display its rows.
         self.attempted = None;
         self.rows.take().is_some()
+    }
+
+    fn receive_widget(&mut self, event: &Value, width: u16, theme: &Theme) -> bool {
+        let compatible = self.pending.is_some_and(|id| event["id"] == json!(id))
+            && self.was_requested(width, theme, None);
+        let changed = self.receive(event, width, theme, None);
+        if !compatible {
+            return changed;
+        }
+        let layout_changed = self.widget_rendered_for.as_ref() != Some(&(width, theme.clone()));
+        self.widget_rendered_for = Some((width, theme.clone()));
+        changed || (layout_changed && self.rows.is_some())
     }
 
     fn receive(
@@ -1459,7 +1510,7 @@ struct View {
     tree_handoff: Option<TreeNavigationHandoff>,
     branch_error: Option<String>,
     ui_status: std::collections::BTreeMap<String, String>,
-    widgets: Vec<(String, Vec<String>, pi_rs::WidgetPlacement)>,
+    widgets: Vec<(String, WidgetContent, pi_rs::WidgetPlacement)>,
     extension_chrome: ExtensionChrome,
     footer_data: footer::FooterData,
     lines: Vec<Entry>,
@@ -1826,11 +1877,12 @@ impl View {
                 }
                 self.widgets.retain(|(existing, _, _)| existing != &key);
                 if let Some(lines) = lines {
-                    self.widgets.push((key, lines, placement));
+                    self.widgets
+                        .push((key, WidgetContent::Static(lines), placement));
                 }
             }
             pi_rs::UiRequest::SetHeader { lines } => {
-                if self.extension_chrome.dynamic[ChromeSection::Header as usize]
+                if self.extension_chrome.dynamic[ChromeSection::Header.index()]
                     .take()
                     .is_some()
                     || self.extension_chrome.header != lines
@@ -1840,7 +1892,7 @@ impl View {
                 }
             }
             pi_rs::UiRequest::SetFooter { lines } => {
-                self.extension_chrome.dynamic[ChromeSection::Footer as usize].take();
+                self.extension_chrome.dynamic[ChromeSection::Footer.index()].take();
                 self.footer_data.stop_branch_probe();
                 self.extension_chrome.footer = lines;
             }
@@ -1917,7 +1969,7 @@ impl View {
         }
         Ok(None)
     }
-    fn mount_chrome_renderer(&mut self, section: ChromeSection, renderer: Option<uuid::Uuid>) {
+    fn mount_chrome_renderer(&mut self, section: &ChromeSection, renderer: Option<uuid::Uuid>) {
         match section {
             ChromeSection::Header => self.extension_chrome.header = None,
             ChromeSection::Footer => {
@@ -1926,23 +1978,23 @@ impl View {
                     self.footer_data.stop_branch_probe();
                 }
             }
+            ChromeSection::Widget(_) => unreachable!("widgets have keyed slots"),
         }
-        self.extension_chrome.dynamic[section as usize] = renderer.map(|renderer| DynamicChrome {
-            renderer,
-            rows: None,
-            attempted: None,
-            pending: None,
-        });
-        self.regular.redraw |= section == ChromeSection::Header;
+        self.extension_chrome.dynamic[section.index()] = renderer.map(DynamicChrome::new);
+        self.regular.redraw |= *section == ChromeSection::Header;
     }
 
     fn prepare_chrome_render(&mut self, worker: &mut Worker, args: &Cli, theme: &Theme) -> bool {
-        let footer_mounted =
-            self.extension_chrome.dynamic[ChromeSection::Footer as usize].is_some();
+        let footer_mounted = self.extension_chrome.dynamic[ChromeSection::Footer.index()].is_some();
         if footer_mounted {
             self.footer_data.refresh_branch(&args.workspace);
         }
-        if self.extension_chrome.dynamic.iter().all(Option::is_none) {
+        if self.extension_chrome.dynamic.iter().all(Option::is_none)
+            && !self
+                .widgets
+                .iter()
+                .any(|(_, content, _)| matches!(content, WidgetContent::Dynamic(_)))
+        {
             return false;
         }
         let Ok((width, _)) = terminal::size() else {
@@ -1951,7 +2003,7 @@ impl View {
         let data = footer_mounted.then(|| self.footer_data.snapshot(args));
         let mut changed = false;
         for section in ChromeSection::ALL {
-            let index = section as usize;
+            let index = section.index();
             // Keep the request slot across mounts until the old render has cancelled.
             if worker.pending_chrome_renders[index].is_some() {
                 continue;
@@ -1975,6 +2027,26 @@ impl View {
                 }
             }
         }
+        for (key, content, _) in &mut self.widgets {
+            // A removed key can still be waiting for its render to finish cancelling.
+            if worker.pending_widget_renders.len() >= 64 {
+                break;
+            }
+            let WidgetContent::Dynamic(widget) = content else {
+                continue;
+            };
+            if worker.pending_widget_renders.contains_key(key) {
+                continue;
+            }
+            if let Some((id, request)) = widget.request_for(width.max(1), theme, None, Some(key)) {
+                if worker.send(request).is_ok() {
+                    worker.pending_widget_renders.insert(key.clone(), id);
+                } else {
+                    widget.pending = None;
+                    widget.attempted = None;
+                }
+            }
+        }
         changed
     }
 
@@ -1988,12 +2060,22 @@ impl View {
         let Ok(section) = serde_json::from_value::<ChromeSection>(event["section"].clone()) else {
             return false;
         };
-        let index = section as usize;
+        if let ChromeSection::Widget(key) = section {
+            let width = terminal::size().map_or(0, |(width, _)| width.max(1));
+            return self.receive_widget_event(
+                &mut worker.pending_widget_renders,
+                key,
+                event,
+                width,
+                theme,
+            );
+        }
+        let index = section.index();
         let changed = match event["type"].as_str() {
             Some("chrome_renderer_changed") => {
                 worker.chrome_renderers[index] =
                     serde_json::from_value(event["renderer"].clone()).ok();
-                self.mount_chrome_renderer(section, worker.chrome_renderers[index]);
+                self.mount_chrome_renderer(&section, worker.chrome_renderers[index]);
                 true
             }
             Some("chrome_renderer_invalidated") => self.extension_chrome.dynamic[index]
@@ -2022,13 +2104,66 @@ impl View {
         changed
     }
 
+    fn receive_widget_event(
+        &mut self,
+        pending: &mut std::collections::BTreeMap<String, uuid::Uuid>,
+        key: String,
+        event: &Value,
+        width: u16,
+        theme: &Theme,
+    ) -> bool {
+        let kind = event["type"].as_str();
+        if kind == Some("chrome_renderer_changed") {
+            self.widgets.retain(|(existing, _, _)| existing != &key);
+            if let (Ok(renderer), Ok(placement)) = (
+                serde_json::from_value(event["renderer"].clone()),
+                serde_json::from_value(event["placement"].clone()),
+            ) {
+                self.widgets.push((
+                    key,
+                    WidgetContent::Dynamic(Box::new(DynamicChrome::new(renderer))),
+                    placement,
+                ));
+            }
+            return true;
+        }
+        if kind == Some("chrome_rendered") {
+            if pending.get(&key).is_none_or(|id| event["id"] != json!(id)) {
+                return false;
+            }
+            pending.remove(&key);
+        }
+        let Some((_, WidgetContent::Dynamic(widget), _)) = self
+            .widgets
+            .iter_mut()
+            .find(|(existing, _, _)| existing == &key)
+        else {
+            return false;
+        };
+        match kind {
+            Some("chrome_renderer_invalidated") => {
+                if event["renderer"] == json!(widget.renderer) {
+                    // Coalesce changes during a render into one follow-up request.
+                    widget.widget_refresh = true;
+                }
+                false
+            }
+            Some("chrome_rendered") => widget.receive_widget(event, width, theme),
+            _ => false,
+        }
+    }
+
     fn clear_extension_chrome(&mut self) -> bool {
+        let widget_count = self.widgets.len();
+        self.widgets
+            .retain(|(_, content, _)| matches!(content, WidgetContent::Static(_)));
+        let widgets_changed = self.widgets.len() != widget_count;
         let static_header = self.extension_chrome.header.take().is_some();
-        let header_changed = self.extension_chrome.dynamic[ChromeSection::Header as usize]
+        let header_changed = self.extension_chrome.dynamic[ChromeSection::Header.index()]
             .take()
             .is_some()
             || static_header;
-        let dynamic_footer = self.extension_chrome.dynamic[ChromeSection::Footer as usize]
+        let dynamic_footer = self.extension_chrome.dynamic[ChromeSection::Footer.index()]
             .take()
             .is_some();
         self.footer_data.stop_branch_probe();
@@ -2041,6 +2176,7 @@ impl View {
         let working = std::mem::take(&mut self.extension_chrome.working);
         self.extension_chrome.footer.take().is_some()
             || dynamic_footer
+            || widgets_changed
             || header_changed
             || label_changed
             || editor_changed
@@ -2060,7 +2196,7 @@ impl View {
         if let Some(lines) = &self.extension_chrome.header {
             return crate::ui::render::component_lines_bounded(lines, theme, width, max.min(16));
         }
-        if let Some(rows) = self.extension_chrome.dynamic[ChromeSection::Header as usize]
+        if let Some(rows) = self.extension_chrome.dynamic[ChromeSection::Header.index()]
             .as_ref()
             .filter(|header| {
                 u16::try_from(width).is_ok_and(|width| header.was_requested(width, theme, None))
@@ -2095,7 +2231,7 @@ impl View {
         if let Some(lines) = &self.extension_chrome.footer {
             return crate::ui::render::component_lines_bounded(lines, theme, width, max.min(16));
         }
-        if let Some(rows) = self.extension_chrome.dynamic[ChromeSection::Footer as usize]
+        if let Some(rows) = self.extension_chrome.dynamic[ChromeSection::Footer.index()]
             .as_ref()
             .filter(|footer| {
                 u16::try_from(width).is_ok_and(|width| {
@@ -2134,21 +2270,36 @@ impl View {
         self.widgets
             .iter()
             .filter(|(_, _, location)| *location == placement)
-            .flat_map(|(_, lines, _)| {
-                lines
+            .flat_map(|(_, content, _)| match content {
+                WidgetContent::Static(lines) => lines
                     .iter()
                     .take(10)
                     .map(String::as_str)
                     .chain((lines.len() > 10).then_some("... (widget truncated)"))
-            })
-            .flat_map(|text| {
-                Entry::Notice(text.to_owned()).render(
-                    theme,
-                    width,
-                    false,
-                    true,
-                    TranscriptOptions::default(),
-                )
+                    .flat_map(|text| {
+                        Entry::Notice(text.to_owned()).render(
+                            theme,
+                            width,
+                            false,
+                            true,
+                            TranscriptOptions::default(),
+                        )
+                    })
+                    .collect(),
+                WidgetContent::Dynamic(widget) => widget
+                    .rows
+                    .as_ref()
+                    .filter(|_| {
+                        widget
+                            .widget_rendered_for
+                            .as_ref()
+                            .is_some_and(|(columns, palette)| {
+                                usize::from(*columns) == width && palette == theme
+                            })
+                    })
+                    .map_or_else(Vec::new, |rows| {
+                        crate::ui::render::extension_rows_bounded(rows, theme, width, 16)
+                    }),
             })
             .collect()
     }
@@ -7262,12 +7413,12 @@ pub(super) async fn run(
         }
         if let Some(active) = &mut worker {
             for section in ChromeSection::ALL {
-                let index = section as usize;
+                let index = section.index();
                 if view.extension_chrome.dynamic[index]
                     .as_ref()
                     .is_some_and(|chrome| Some(chrome.renderer) != active.chrome_renderers[index])
                 {
-                    view.mount_chrome_renderer(section, None);
+                    view.mount_chrome_renderer(&section, None);
                     dirty = true;
                 }
             }
@@ -7343,10 +7494,10 @@ pub(super) async fn run(
                             .send(json!({"type":"extension_ui_response","id":id,"value":value}))?,
                         Ok(None) => match value["method"].as_str() {
                             Some("setHeader") => {
-                                active.chrome_renderers[ChromeSection::Header as usize] = None
+                                active.chrome_renderers[ChromeSection::Header.index()] = None
                             }
                             Some("setFooter") => {
-                                active.chrome_renderers[ChromeSection::Footer as usize] = None
+                                active.chrome_renderers[ChromeSection::Footer.index()] = None
                             }
                             _ => {}
                         },
@@ -16479,6 +16630,175 @@ exit {exit}
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn dynamic_widget_keeps_rendering_with_100ms_invalidations_and_260ms_renders() {
+        use pi_rs::WidgetPlacement::AboveEditor;
+
+        let theme = Theme::system();
+        let mut view = View::default();
+        let mut pending = std::collections::BTreeMap::new();
+        let key = "clock";
+        let renderer = uuid::Uuid::new_v4();
+        view.receive_widget_event(
+            &mut pending,
+            key.into(),
+            &json!({
+                "type": "chrome_renderer_changed", "renderer": renderer, "placement": AboveEditor,
+            }),
+            80,
+            &theme,
+        );
+        let invalidate = json!({"type": "chrome_renderer_invalidated", "renderer": renderer});
+        let request = |view: &mut View| {
+            let (_, WidgetContent::Dynamic(widget), _) = &mut view.widgets[0] else {
+                panic!("expected dynamic widget");
+            };
+            widget
+                .request_for(80, &theme, None, Some(key))
+                .map(|(id, _)| id)
+        };
+        let visible = |view: &View| {
+            view.widget_lines(&theme, 80, AboveEditor)
+                .first()
+                .map(|row| row.spans[0].text.clone())
+        };
+        let start = tokio::time::Instant::now();
+        for (second, sample) in ["first", "latest"].into_iter().enumerate() {
+            let id = request(&mut view).expect("request after mount or coalesced invalidations");
+            pending.insert(key.into(), id);
+            let render_end = 260 * (second as u64 + 1);
+            let invalidations = if second == 0 { 1..=2 } else { 3..=5 };
+            for tick in invalidations {
+                tokio::time::sleep_until(start + Duration::from_millis(100 * tick)).await;
+                view.receive_widget_event(&mut pending, key.into(), &invalidate, 80, &theme);
+                assert!(request(&mut view).is_none());
+                assert_eq!(visible(&view).as_deref(), (second == 1).then_some("first"));
+            }
+            tokio::time::sleep_until(start + Duration::from_millis(render_end)).await;
+            assert!(view.receive_widget_event(
+                &mut pending,
+                key.into(),
+                &json!({
+                    "type": "chrome_rendered", "id": id,
+                    "rendered": {"lines": [[{"text": sample}]]},
+                }),
+                80,
+                &theme
+            ));
+            assert_eq!(visible(&view).as_deref(), Some(sample));
+        }
+        let id = request(&mut view).expect("one final refresh for the latest update");
+        pending.insert(key.into(), id);
+        assert_eq!(visible(&view).as_deref(), Some("latest"));
+        assert!(view.receive_widget_event(
+            &mut pending,
+            key.into(),
+            &json!({
+                "type": "chrome_rendered", "id": id, "rendered": {"lines": [[{"text": "settled"}]]},
+            }),
+            80,
+            &theme
+        ));
+        assert_eq!(visible(&view).as_deref(), Some("settled"));
+        assert!(request(&mut view).is_none());
+    }
+
+    #[test]
+    fn dynamic_widget_movement_preserves_order_and_discards_old_results() {
+        use pi_rs::WidgetPlacement::{AboveEditor, BelowEditor};
+
+        let theme = Theme::system();
+        let mut view = View::default();
+        let mut pending = std::collections::BTreeMap::new();
+        let set = |renderer, placement| {
+            json!({
+                "type": "chrome_renderer_changed", "renderer": renderer, "placement": placement
+            })
+        };
+        let key = "progress";
+        let old = uuid::Uuid::new_v4();
+        view.receive_widget_event(
+            &mut pending,
+            key.into(),
+            &set(Some(old), AboveEditor),
+            80,
+            &theme,
+        );
+        view.ui_request(&json!({
+            "id": uuid::Uuid::new_v4(), "method": "setWidget", "widgetKey": "static",
+            "widgetLines": ["first"], "widgetPlacement": "belowEditor",
+        }))
+        .unwrap();
+        let request = |view: &mut View| {
+            let (_, WidgetContent::Dynamic(widget), _) = view
+                .widgets
+                .iter_mut()
+                .find(|(name, _, _)| name == key)
+                .unwrap()
+            else {
+                panic!("expected dynamic widget");
+            };
+            widget.request_for(80, &theme, None, Some(key)).unwrap().0
+        };
+        let stale_id = request(&mut view);
+        pending.insert(key.into(), stale_id);
+        let current = uuid::Uuid::new_v4();
+        view.receive_widget_event(
+            &mut pending,
+            key.into(),
+            &set(Some(current), BelowEditor),
+            80,
+            &theme,
+        );
+        let rendered = |id, text| {
+            json!({
+                "type": "chrome_rendered", "id": id,
+                "rendered": {"lines": [[{"text": text, "color": "accent"}]]}
+            })
+        };
+        assert!(!view.receive_widget_event(
+            &mut pending,
+            key.into(),
+            &rendered(stale_id, "stale"),
+            80,
+            &theme
+        ));
+        assert!(pending.is_empty());
+        let id = request(&mut view);
+        pending.insert(key.into(), id);
+        assert!(view.receive_widget_event(
+            &mut pending,
+            key.into(),
+            &rendered(id, "second"),
+            80,
+            &theme
+        ));
+        let rows = view.widget_lines(&theme, 80, BelowEditor);
+        assert_eq!(rows[0].spans[0].text, "first");
+        assert_eq!(rows[1].spans[0].text, "second");
+        assert_eq!(rows[1].spans[0].color, theme.color("accent"));
+        assert!(view.widget_lines(&theme, 80, AboveEditor).is_empty());
+        assert_eq!(view.widget_lines(&theme, 79, BelowEditor).len(), 1);
+        assert!(!view.receive_widget_event(
+            &mut pending,
+            key.into(),
+            &json!({
+                "type": "chrome_renderer_invalidated", "renderer": current,
+            }),
+            80,
+            &theme
+        ));
+        assert_eq!(view.widget_lines(&theme, 80, BelowEditor).len(), 2);
+        view.receive_widget_event(
+            &mut pending,
+            key.into(),
+            &set(None, AboveEditor),
+            80,
+            &theme,
+        );
+        assert_eq!(view.widgets.len(), 1);
+    }
+
     #[test]
     fn dynamic_header_renders_current_width_theme_and_data_in_the_shared_header_slot() {
         use clap::Parser;
@@ -16487,8 +16807,8 @@ exit {exit}
         let light = Theme::load("light", &[], &args.workspace, false, false).unwrap();
         let mut view = View::default();
         let renderer = uuid::Uuid::new_v4();
-        view.mount_chrome_renderer(ChromeSection::Header, Some(renderer));
-        let header = view.extension_chrome.dynamic[ChromeSection::Header as usize]
+        view.mount_chrome_renderer(&ChromeSection::Header, Some(renderer));
+        let header = view.extension_chrome.dynamic[ChromeSection::Header.index()]
             .as_mut()
             .unwrap();
         let (_, first) = header.request(80, &dark, None).unwrap();
@@ -16517,7 +16837,7 @@ exit {exit}
                 );
             }
         }
-        let header = view.extension_chrome.dynamic[ChromeSection::Header as usize]
+        let header = view.extension_chrome.dynamic[ChromeSection::Header.index()]
             .as_mut()
             .unwrap();
         let (_, themed) = header.request(66, &light, None).unwrap();
@@ -16533,7 +16853,7 @@ exit {exit}
             assert_eq!(rows[0].spans[0].text, "changed");
             assert_eq!(rows[0].spans[0].color, light.color("accent"));
         }
-        let header = view.extension_chrome.dynamic[ChromeSection::Header as usize]
+        let header = view.extension_chrome.dynamic[ChromeSection::Header.index()]
             .as_mut()
             .unwrap();
         assert!(header.invalidate());
@@ -16547,21 +16867,21 @@ exit {exit}
         }
         view.ui_request(&json!({"id":renderer,"method":"setHeader","lines":[[{"text":"static"}]]}))
             .unwrap();
-        assert!(view.extension_chrome.dynamic[ChromeSection::Header as usize].is_none());
+        assert!(view.extension_chrome.dynamic[ChromeSection::Header.index()].is_none());
         assert_eq!(
             view.header_lines(&args, &light, 66, 2, false)[0].spans[0].text,
             "static"
         );
-        view.mount_chrome_renderer(ChromeSection::Header, Some(uuid::Uuid::new_v4()));
+        view.mount_chrome_renderer(&ChromeSection::Header, Some(uuid::Uuid::new_v4()));
         assert!(view.extension_chrome.header.is_none());
-        let header = view.extension_chrome.dynamic[ChromeSection::Header as usize]
+        let header = view.extension_chrome.dynamic[ChromeSection::Header.index()]
             .as_mut()
             .unwrap();
         let (_, replacement) = header.request(66, &light, None).unwrap();
         assert!(!header.receive(&response(&invalidated, "previous mount"), 66, &light, None));
         assert!(header.receive(&response(&replacement, "replacement"), 66, &light, None));
         assert!(view.clear_extension_chrome());
-        assert!(view.extension_chrome.dynamic[ChromeSection::Header as usize].is_none());
+        assert!(view.extension_chrome.dynamic[ChromeSection::Header.index()].is_none());
     }
 
     #[test]
@@ -16571,11 +16891,11 @@ exit {exit}
         let theme = Theme::load("dark", &[], &args.workspace, false, false).unwrap();
         let mut view = View::default();
         let id = uuid::Uuid::new_v4();
-        view.mount_chrome_renderer(ChromeSection::Header, Some(uuid::Uuid::new_v4()));
-        view.mount_chrome_renderer(ChromeSection::Footer, Some(id));
+        view.mount_chrome_renderer(&ChromeSection::Header, Some(uuid::Uuid::new_v4()));
+        view.mount_chrome_renderer(&ChromeSection::Footer, Some(id));
         view.footer_data.catalog_provider_count = Some(3);
         let layout = view.footer_data.snapshot(&args).clone();
-        let footer = view.extension_chrome.dynamic[ChromeSection::Footer as usize]
+        let footer = view.extension_chrome.dynamic[ChromeSection::Footer.index()]
             .as_mut()
             .unwrap();
         let (_, first) = footer.request(80, &theme, Some(&layout)).unwrap();
@@ -16585,7 +16905,7 @@ exit {exit}
         view.ui_request(&json!({"id":id,"method":"setStatus","key":"indexer","text":"ready"}))
             .unwrap();
         let changed = view.footer_data.snapshot(&args).clone();
-        let footer = view.extension_chrome.dynamic[ChromeSection::Footer as usize]
+        let footer = view.extension_chrome.dynamic[ChromeSection::Footer.index()]
             .as_mut()
             .unwrap();
         let response = |request: &Value| json!({"id":request["id"],"rendered":{"lines":[[{"text":"footer","color":"accent"}]]}});
@@ -16622,8 +16942,8 @@ exit {exit}
 
         view.ui_request(&json!({"id":id,"method":"setFooter","lines":null}))
             .unwrap();
-        assert!(view.extension_chrome.dynamic[ChromeSection::Footer as usize].is_none());
-        assert!(view.extension_chrome.dynamic[ChromeSection::Header as usize].is_some());
+        assert!(view.extension_chrome.dynamic[ChromeSection::Footer.index()].is_none());
+        assert!(view.extension_chrome.dynamic[ChromeSection::Header.index()].is_some());
     }
 
     #[test]
