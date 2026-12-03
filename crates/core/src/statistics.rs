@@ -22,6 +22,10 @@ impl SessionStats {
             .and_then(|metadata| metadata.cost_usd.as_ref())
             .and_then(serde_json::Number::as_f64)
             .filter(|cost| cost.is_finite() && *cost >= 0.0);
+        self.add_cost(cost);
+    }
+
+    fn add_cost(&mut self, cost: Option<f64>) {
         self.cost = self
             .cost
             .zip(cost)
@@ -47,12 +51,19 @@ impl TokenTotals {
         let cache_write = metadata
             .and_then(|value| value.cache_creation_input_tokens)
             .unwrap_or(0);
-        self.input = self.input.saturating_add(
+        self.add_counts(
             usage
                 .input_tokens
                 .saturating_sub(cache_read.saturating_add(cache_write)),
+            usage.output_tokens,
+            cache_read,
+            cache_write,
         );
-        self.output = self.output.saturating_add(usage.output_tokens);
+    }
+
+    fn add_counts(&mut self, input: u64, output: u64, cache_read: u64, cache_write: u64) {
+        self.input = self.input.saturating_add(input);
+        self.output = self.output.saturating_add(output);
         self.cache_read = self.cache_read.saturating_add(cache_read);
         self.cache_write = self.cache_write.saturating_add(cache_write);
         self.total = self
@@ -138,6 +149,16 @@ fn statistics(session: &Session) -> SessionStats {
                 if !matches!(usage, crate::UsageReport::Measured { .. }) {
                     stats.cost = None;
                 }
+            }
+            Event::UsageRecorded { record } => {
+                let usage = &record.usage;
+                stats.tokens.add_counts(
+                    usage.input,
+                    usage.output,
+                    usage.cache_read,
+                    usage.cache_write,
+                );
+                stats.add_cost(usage.cost.total.as_f64());
             }
             Event::CacheWarm {
                 usage, metadata, ..

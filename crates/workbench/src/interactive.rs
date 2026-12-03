@@ -1586,6 +1586,7 @@ struct View {
     scrollbar_dragging: bool,
     flash: Option<(String, Instant)>,
     tokens: u64,
+    usage_cost: f64,
     cache_stats: super::cache_stats::Tracker,
     pending_reasoning_drop: Option<(uuid::Uuid, ReasoningDrop)>,
     pending_aborted_turn_partial: Option<(u64, uuid::Uuid)>,
@@ -2306,17 +2307,21 @@ impl View {
             return crate::ui::render::extension_rows_bounded(rows, theme, width, max.min(16));
         }
         let model = self.model_display(args);
+        let mut totals = format!("{} tokens", self.tokens);
+        if self.usage_cost > 0.0 {
+            totals.push_str(&format!(" · ${:.3}", self.usage_cost));
+        }
         let usage = if fullscreen {
             let model_width = UnicodeWidthStr::width(model.as_str());
             let usage = clip(
-                &format!("↑↓ 確定 {} tokens", self.tokens),
+                &format!("↑↓ 確定 {totals}"),
                 width.saturating_sub(model_width + 1),
             );
             let padding =
                 width.saturating_sub(UnicodeWidthStr::width(usage.as_str()) + model_width);
             format!("{usage}{}{model}", " ".repeat(padding))
         } else {
-            format!("↑↓ {} tokens · {model}", self.tokens)
+            format!("↑↓ {totals} · {model}")
         };
         vec![
             Line::themed(&args.workspace.display().to_string(), theme, "dim"),
@@ -3470,7 +3475,22 @@ impl View {
         let Some(text) = self.cache_stats.observe(record, &args.model_profiles) else {
             return;
         };
-        if matches!(
+        if let pi_rs::Event::UsageRecorded { record } = &record.event {
+            let cost = record.usage.cost.total.as_f64().unwrap_or_default();
+            let note = record.note.as_deref().map(plain_notice_text);
+            let index = self.lines.len().saturating_sub(1);
+            if let Some(Entry::ExtensionCacheWarm {
+                cost: previous_cost,
+                note: previous_note,
+            }) = self.lines.last_mut()
+                && *previous_note == note
+            {
+                *previous_cost += cost;
+                self.regular.redraw |= index < self.regular.committed;
+            } else {
+                self.append_entry(Entry::ExtensionCacheWarm { cost, note });
+            }
+        } else if matches!(
             record.event,
             pi_rs::Event::SourceEntry { .. } | pi_rs::Event::CacheWarm { .. }
         ) {
@@ -3883,6 +3903,7 @@ impl View {
                         | "model_requested"
                         | "model_finished"
                         | "cache_warm"
+                        | "usage_recorded"
                         | "assistant"
                         | "compacted"
                         | "branch_summary"
@@ -3893,6 +3914,28 @@ impl View {
             ) || value["record"]["event"]["format"] == "pi-rs:aborted-turn-partial")
             && let Ok(record) = serde_json::from_value::<pi_rs::Record>(value["record"].take())
         {
+            match &record.event {
+                pi_rs::Event::UsageRecorded { record } => {
+                    self.tokens = self
+                        .tokens
+                        .saturating_add(record.usage.input_with_cache())
+                        .saturating_add(record.usage.output);
+                    self.usage_cost += record.usage.cost.total.as_f64().unwrap_or_default();
+                }
+                pi_rs::Event::CacheWarm { metadata, .. }
+                | pi_rs::Event::ModelFinished {
+                    metadata,
+                    usage: pi_rs::UsageReport::Measured { .. },
+                    ..
+                } => {
+                    self.usage_cost += metadata
+                        .cost_usd
+                        .as_ref()
+                        .and_then(serde_json::Number::as_f64)
+                        .unwrap_or_default();
+                }
+                _ => {}
+            }
             if let pi_rs::Event::CustomMessage { message }
             | pi_rs::Event::CustomMessageDelivered { message, .. } = &record.event
             {
@@ -3987,6 +4030,7 @@ impl View {
         self.widgets.clear();
         self.history_index = None;
         self.tokens = 0;
+        self.usage_cost = super::rpc_entries::Entries::new(session).usage_cost();
         self.cache_stats = super::cache_stats::Tracker::default();
         self.pending_reasoning_drop = None;
         self.pending_aborted_turn_partial = None;
@@ -3994,6 +4038,15 @@ impl View {
         self.cache_warming_status = None;
         self.model_operations.clear();
         let records = session.records();
+        // Like Pi's footer, extension usage includes every recorded branch.
+        for record in records {
+            if let pi_rs::Event::UsageRecorded { record } = &record.event {
+                self.tokens = self
+                    .tokens
+                    .saturating_add(record.usage.input_with_cache())
+                    .saturating_add(record.usage.output);
+            }
+        }
         let summary_requests: std::collections::HashSet<_> = records
             .windows(2)
             .filter_map(|pair| {
@@ -5876,6 +5929,11 @@ fn slash(
                 &args.session,
                 &session,
             ))?);
+            let breakdown = super::rpc_entries::Entries::new(&session).usage_breakdown();
+            if !breakdown.is_empty() {
+                view.append("Usage by model");
+                view.append(&serde_json::to_string_pretty(&breakdown)?);
+            }
             view.append(&super::cache_warming::status::describe(
                 view.cache_warming_status.as_ref(),
                 args.settings.cache_warming_mode(),
@@ -13018,6 +13076,55 @@ mod tests {
             dialog.input(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &Keys::default()),
             Some(pi_rs::UiResponse::Text(value)) if value.is_empty()
         ));
+    }
+
+    #[test]
+    fn extension_usage_updates_live_and_restored_footer_without_chat_rows() {
+        use super::*;
+        use clap::Parser;
+
+        let mut args = Cli::parse_from(["pi", "--offline"]);
+        let mut view = View::default();
+        let mut session = Session::with_store(pi_rs::MemoryStore::default()).unwrap();
+        session
+            .append_user_with_images("question".into(), vec![], None)
+            .unwrap();
+        let parent = session.head();
+        let usage = json!({"input":10,"output":20,"cacheRead":30,"cacheWrite":40,"totalTokens":100,
+                           "cost":{"input":0.1,"output":0.2,"cacheRead":0.3,"cacheWrite":0.4,"total":1}});
+        for (index, kind) in ["subagent", "cache_warm", "cache_warm"]
+            .into_iter()
+            .enumerate()
+        {
+            let record = session
+                .append_usage(
+                    serde_json::from_value(json!({
+                        "kind":kind,"provider":"fixture","model":"child","usage":usage,
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+            view.receive_worker(json!({"type":"record","record":record}), &mut args);
+            assert_eq!(view.tokens, (index as u64 + 1) * 100);
+            assert_eq!(view.usage_cost, (index + 1) as f64);
+            if kind == "subagent" {
+                assert!(view.lines.is_empty());
+            } else {
+                assert!(matches!(view.lines.as_slice(),
+                    [Entry::ExtensionCacheWarm { cost, note: None }] if *cost == index as f64
+                ));
+            }
+        }
+        session.checkout(parent).unwrap();
+        view.restore_session(&args, &session).unwrap();
+        assert_eq!(view.tokens, 300);
+        assert_eq!(view.usage_cost, 3.0);
+        assert!(
+            !view
+                .lines
+                .iter()
+                .any(|entry| matches!(entry, Entry::ExtensionCacheWarm { .. }))
+        );
     }
 
     #[test]

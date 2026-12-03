@@ -344,6 +344,9 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
     },
+    UsageRecorded {
+        record: crate::UsageRecord,
+    },
     TurnFinished {
         assistant_record: u64,
     },
@@ -2890,6 +2893,12 @@ impl Session {
         validate_custom_entry(&entry)?;
         self.append(Event::CustomEntry { entry })?;
         Ok(())
+    }
+
+    /// Record external model usage without changing the model context.
+    pub fn append_usage(&mut self, mut record: crate::UsageRecord) -> Result<&Record> {
+        record.note = record.note.filter(|note| !note.is_empty());
+        self.append(Event::UsageRecorded { record })
     }
 
     /// Append a custom message without starting a model turn.
