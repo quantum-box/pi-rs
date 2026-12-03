@@ -45,3 +45,13 @@ cargo run -p pi-rs-durable --features text-cli --bin pi-rs-durable -- \
 - Unix では `cargo run -p durable-store --features experimental-graph-revision --bin durable-graph-rehearsal -- SOURCE.sqlite OUTPUT_DIRECTORY` で検証できる。標準ビルドのDBと実験版v3のDBを読み取り専用で開き、新規ディレクトリにバックアップ、移行先、復元先を作る。標準ビルドの復元先は `restored-default.sqlite`、v3の復元先は `restored-v3.sqlite`。標準出力の JSON にソースのプロトコル、件数、各段階の所要時間を記録する。履歴の内容やキーは出力しない。
 - 代表的なグラフ規模と更新頻度で、書き込み遅延、走査上限への到達率、手動照合が必要になった件数を測る。許容値を決め、超過時の運用手順を残す。
 - **完了条件**　移行・復元の手順と測定結果から、既定化するか、明示有効化を継続するかを判断し、根拠を設計書に記録する。
+
+### 2026-12-04 の上流更新
+
+上流 pi の `2126569de` から `5b9dd6c95` までに、Durable の会話・タスクグラフ監視、画像処理、JSONL のディレクトリ同期、SQLite のインデックス文字列の移行が更新された。pi-rs の対応状況と保存済みデータへの影響は再確認が必要。今回比較した上流実装は [Durable の変更履歴](https://github.com/earendil-works/pi/compare/2126569de40d5595dd3f41f7af126001f04c1de0...5b9dd6c955b9b2d49e2884aa6cdebc44a42b16e2) を参照。
+
+- #756 の macOS CI では `replacement_drains_pool_before_starting_more_handlers` がレジストリ置換前のハンドラーを観測して失敗した。現在の macOS 環境で同名テストを20回実行し成功したが、原因は未確定。失敗ジョブを再実行中。
+- #841 と #850 は最新 main を取り込んだ後、前景子会話の公開と CLI 復旧の公開 CI が進行中。
+- #777 は待機中の入力と画像の紐付けを維持した状態で、最新 main との競合を解消した。画像入力と CLI の回帰テスト24件が成功し、公開 CI は進行中。
+- #845 は #844 の squash merge 後に元の機能差分を適用し直し、差分が一致することとセッション文書テスト32件の成功を確認した。公開 CI は進行中。
+- 実運用を代表する DB での移行・復元と復旧時間の測定は未実施。Windows 実機での確認は後回し。
