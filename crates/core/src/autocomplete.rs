@@ -1,0 +1,642 @@
+//! Native main-editor autocomplete requests and results.
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+const MAX_DRAFT: usize = 128 * 1024;
+const MAX_STEPS: usize = 128;
+
+use crate::{ExtensionResult, Registry, UiAutocompleteItem};
+
+/// The editor snapshot for an autocomplete call, including text after the cursor.
+/// Offsets are UTF-8 bytes and must fall on a character boundary.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutocompleteDraft {
+    pub text: String,
+    pub cursor: usize,
+}
+
+impl AutocompleteDraft {
+    pub fn valid(&self) -> bool {
+        self.text.len() <= MAX_DRAFT && self.text.is_char_boundary(self.cursor)
+    }
+}
+
+/// Route a registered provider key to a loaded extension.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutocompleteCallback {
+    pub key: String,
+    pub extension: String,
+    pub triggers: Vec<char>,
+}
+
+impl AutocompleteCallback {
+    pub fn valid(&self) -> bool {
+        [&self.key, &self.extension].into_iter().all(|field| {
+            !field.trim().is_empty() && field.len() <= 128 && !field.chars().any(char::is_control)
+        }) && self.triggers.len() <= 32
+            && self
+                .triggers
+                .iter()
+                .all(|ch| !ch.is_control() && !ch.is_whitespace())
+    }
+}
+
+/// The two stages of completion. Returning `None` delegates to the next provider.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "method", rename_all = "camelCase")]
+pub enum AutocompleteCall {
+    GetSuggestions {
+        draft: AutocompleteDraft,
+        force: bool,
+    },
+    ApplyCompletion {
+        draft: AutocompleteDraft,
+        prefix: String,
+        item: UiAutocompleteItem,
+    },
+    /// Continue a callback that returned `Next`, after the lower provider has run.
+    AfterNext {
+        call: Box<AutocompleteCall>,
+        result: Option<Box<AutocompleteReply>>,
+    },
+    /// Continue a serialized delegation. The result is relative to `delegatedCall`.
+    #[serde(rename_all = "camelCase")]
+    AfterDelegate {
+        call: Box<AutocompleteCall>,
+        delegated_call: Box<AutocompleteCall>,
+        result: Option<Box<AutocompleteReply>>,
+        state: Value,
+    },
+}
+
+impl AutocompleteCall {
+    pub fn draft(&self) -> &AutocompleteDraft {
+        match self {
+            Self::GetSuggestions { draft, .. } | Self::ApplyCompletion { draft, .. } => draft,
+            Self::AfterNext { call, .. } | Self::AfterDelegate { call, .. } => call.draft(),
+        }
+    }
+
+    fn original(&self) -> &Self {
+        match self {
+            Self::AfterNext { call, .. } | Self::AfterDelegate { call, .. } => call.original(),
+            _ => self,
+        }
+    }
+
+    pub fn valid_input(&self) -> bool {
+        self.draft().valid()
+            && match self {
+                Self::GetSuggestions { .. } => true,
+                Self::ApplyCompletion { prefix, item, .. } => prefix.len() <= 4096 && item.valid(),
+                _ => false,
+            }
+    }
+
+    fn accepts_delegated(&self, call: &Self) -> bool {
+        call.valid_input()
+            && matches!(
+                (self.original(), call),
+                (Self::GetSuggestions { .. }, Self::GetSuggestions { .. })
+                    | (Self::ApplyCompletion { .. }, Self::ApplyCompletion { .. })
+            )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum AutocompleteReply {
+    /// Call the next provider and then resume this callback with its result.
+    Next,
+    /// Continue with a different input, then resume with the forwarded result and state.
+    Delegate {
+        call: Box<AutocompleteCall>,
+        #[serde(default)]
+        state: Value,
+    },
+    /// The wrapper returned no suggestions after delegating.
+    Empty,
+    /// The prefix describes the token being completed, including a virtual token
+    /// supplied to a lower provider.
+    Suggestions {
+        prefix: String,
+        items: Vec<UiAutocompleteItem>,
+    },
+    /// Replace one range in the original draft. The cursor refers to the resulting draft.
+    Edit {
+        start: usize,
+        end: usize,
+        text: String,
+        cursor: usize,
+    },
+}
+
+impl AutocompleteReply {
+    pub fn valid_for(&self, call: &AutocompleteCall) -> bool {
+        let draft = call.draft();
+        if !draft.valid() {
+            return false;
+        }
+        match (call, self) {
+            (
+                AutocompleteCall::AfterNext { call, .. }
+                | AutocompleteCall::AfterDelegate { call, .. },
+                _,
+            ) => self.valid_for(call),
+            (_, Self::Next) => true,
+            (
+                _,
+                Self::Delegate {
+                    call: delegated,
+                    state,
+                },
+            ) => {
+                call.accepts_delegated(delegated)
+                    && serde_json::to_vec(state).is_ok_and(|value| value.len() <= 16 * 1024)
+            }
+            (AutocompleteCall::GetSuggestions { .. }, Self::Empty) => true,
+            (AutocompleteCall::GetSuggestions { .. }, Self::Suggestions { prefix, items }) => {
+                prefix.len() <= 4096
+                    && !items.is_empty()
+                    && items.len() <= 256
+                    && items.iter().all(UiAutocompleteItem::valid)
+                    && items
+                        .iter()
+                        .map(|item| {
+                            item.value.len()
+                                + item.label.as_deref().map_or(0, str::len)
+                                + item.description.as_deref().map_or(0, str::len)
+                        })
+                        .sum::<usize>()
+                        <= 128 * 1024
+            }
+            (
+                AutocompleteCall::ApplyCompletion { .. },
+                Self::Edit {
+                    start,
+                    end,
+                    text,
+                    cursor,
+                },
+            ) => {
+                if start > end
+                    || !draft.text.is_char_boundary(*start)
+                    || !draft.text.is_char_boundary(*end)
+                    || draft.text.len() - (end - start) + text.len() > MAX_DRAFT
+                    || text
+                        .chars()
+                        .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\t'))
+                {
+                    return false;
+                }
+                if *cursor < *start {
+                    draft.text.is_char_boundary(*cursor)
+                } else if *cursor <= start + text.len() {
+                    text.is_char_boundary(cursor - start)
+                } else {
+                    (cursor - start - text.len())
+                        .checked_add(*end)
+                        .is_some_and(|offset| draft.text.is_char_boundary(offset))
+                }
+            }
+            _ => false,
+        }
+    }
+}
+
+fn final_reply(reply: &AutocompleteReply, call: &AutocompleteCall) -> bool {
+    !matches!(
+        reply,
+        AutocompleteReply::Next | AutocompleteReply::Delegate { .. }
+    ) && reply.valid_for(call)
+}
+
+fn project_reply(
+    reply: Option<AutocompleteReply>,
+    source: &AutocompleteCall,
+    target: &AutocompleteCall,
+) -> Option<AutocompleteReply> {
+    match (reply, target) {
+        (
+            Some(AutocompleteReply::Edit {
+                start,
+                end,
+                text,
+                cursor,
+            }),
+            _,
+        ) => {
+            let mut result = source.draft().text.clone();
+            result.replace_range(start..end, &text);
+            let original = &target.draft().text;
+            // Keep unchanged text outside the edit so the editor retains paste markers.
+            let left = original
+                .chars()
+                .zip(result.chars())
+                .take_while(|(old, new)| old == new)
+                .map(|(ch, _)| ch.len_utf8())
+                .sum::<usize>();
+            let right = original[left..]
+                .chars()
+                .rev()
+                .zip(result[left..].chars().rev())
+                .take_while(|(old, new)| old == new)
+                .map(|(ch, _)| ch.len_utf8())
+                .sum::<usize>();
+            Some(AutocompleteReply::Edit {
+                start: left,
+                end: original.len() - right,
+                text: result[left..result.len() - right].to_owned(),
+                cursor,
+            })
+        }
+        (None, AutocompleteCall::GetSuggestions { .. }) => Some(AutocompleteReply::Empty),
+        (reply, _) => reply,
+    }
+}
+
+/// A resolved callback response and whether it is the frontend's unmodified fallback.
+pub struct AutocompleteResolution {
+    pub reply: AutocompleteReply,
+    pub used_original_fallback: bool,
+}
+
+struct Chain<'a, F> {
+    registry: &'a Registry,
+    fallback: F,
+    remaining: usize,
+}
+
+impl<F, Fut> Chain<'_, F>
+where
+    F: Fn(AutocompleteCall) -> Fut + Send + Sync,
+    Fut: std::future::Future<Output = Option<AutocompleteReply>> + Send,
+{
+    async fn invoke(
+        &mut self,
+        provider: &AutocompleteCallback,
+        call: &AutocompleteCall,
+    ) -> Option<AutocompleteReply> {
+        use futures_util::FutureExt;
+        self.remaining = self.remaining.checked_sub(1)?;
+        let future =
+            std::panic::AssertUnwindSafe(self.registry.autocomplete_callback(provider, call))
+                .catch_unwind();
+        crate::runtime::time::timeout(std::time::Duration::from_millis(300), future)
+            .await
+            .ok()?
+            .ok()?
+            .ok()?
+    }
+
+    fn run<'a>(
+        &'a mut self,
+        mut providers: &'a [AutocompleteCallback],
+        call: &'a AutocompleteCall,
+        use_fallback: bool,
+    ) -> futures_util::future::BoxFuture<'a, Option<AutocompleteResolution>> {
+        Box::pin(async move {
+            while let Some((provider, lower)) = providers.split_last() {
+                let Some(mut reply) = self.invoke(provider, call).await else {
+                    providers = lower;
+                    continue;
+                };
+                loop {
+                    let (forwarded, state) = match reply {
+                        AutocompleteReply::Next => (call.clone(), None),
+                        AutocompleteReply::Delegate { call, state } => (*call, Some(state)),
+                        reply => {
+                            return Some(AutocompleteResolution {
+                                reply,
+                                used_original_fallback: false,
+                            });
+                        }
+                    };
+                    let downstream = self.run(lower, &forwarded, true).await;
+                    let forwarded_result = downstream
+                        .as_ref()
+                        .map(|resolution| &resolution.reply)
+                        .filter(|result| !matches!(result, AutocompleteReply::Empty))
+                        .cloned()
+                        .map(Box::new);
+                    let continuation = if let Some(state) = state {
+                        AutocompleteCall::AfterDelegate {
+                            call: Box::new(call.clone()),
+                            delegated_call: Box::new(forwarded.clone()),
+                            result: forwarded_result,
+                            state,
+                        }
+                    } else {
+                        AutocompleteCall::AfterNext {
+                            call: Box::new(call.clone()),
+                            result: forwarded_result,
+                        }
+                    };
+                    match self.invoke(provider, &continuation).await {
+                        Some(next) => reply = next,
+                        None => {
+                            return if matches!(continuation, AutocompleteCall::AfterDelegate { .. })
+                            {
+                                let used_original_fallback = forwarded == *call
+                                    && downstream
+                                        .as_ref()
+                                        .is_some_and(|result| result.used_original_fallback);
+                                project_reply(
+                                    downstream.map(|resolution| resolution.reply),
+                                    &forwarded,
+                                    call,
+                                )
+                                .filter(|reply| final_reply(reply, call))
+                                .map(|reply| {
+                                    AutocompleteResolution {
+                                        reply,
+                                        used_original_fallback,
+                                    }
+                                })
+                            } else {
+                                downstream
+                            };
+                        }
+                    }
+                }
+            }
+            if use_fallback {
+                (self.fallback)(call.clone())
+                    .await
+                    .filter(|reply| final_reply(reply, call))
+                    .map(|reply| AutocompleteResolution {
+                        reply,
+                        used_original_fallback: true,
+                    })
+            } else {
+                None
+            }
+        })
+    }
+}
+
+impl Registry {
+    pub fn autocomplete_extension_ids(&self) -> impl Iterator<Item = &str> {
+        self.extensions
+            .iter()
+            .filter(|extension| extension.handles_autocomplete())
+            .map(|extension| extension.id())
+    }
+
+    /// Invoke a single autocomplete callback. The frontend owns registration order,
+    /// the built-in continuation, and the lifetime of the draft snapshot.
+    pub async fn autocomplete_callback(
+        &self,
+        provider: &AutocompleteCallback,
+        call: &AutocompleteCall,
+    ) -> ExtensionResult<Option<AutocompleteReply>> {
+        if !provider.valid() || !call.draft().valid() {
+            return Err("invalid autocomplete request".into());
+        }
+        let Some(extension) = self.extensions.iter().find(|extension| {
+            extension.id() == provider.extension && extension.handles_autocomplete()
+        }) else {
+            return Ok(None);
+        };
+        let reply = extension.autocomplete(&provider.key, call).await?;
+        Ok(reply.filter(|reply| reply.valid_for(call)))
+    }
+
+    /// Run the chain in registration order, starting with the last registered wrapper.
+    /// Return an override if a callback supplies one. The host retains its default on `None`.
+    pub async fn autocomplete_chain(
+        &self,
+        providers: &[AutocompleteCallback],
+        call: &AutocompleteCall,
+        fallback: Option<AutocompleteReply>,
+    ) -> Option<AutocompleteReply> {
+        self.autocomplete_chain_with(providers, call, |delegated| {
+            let fallback = (call == &delegated).then(|| fallback.clone()).flatten();
+            std::future::ready(fallback)
+        })
+        .await
+    }
+
+    /// Drive the chain with a frontend that can recompute built-in completions
+    /// for each forwarded input. A delegated no-result is distinct from
+    /// falling through the outer chain.
+    pub async fn autocomplete_chain_with<F, Fut>(
+        &self,
+        providers: &[AutocompleteCallback],
+        call: &AutocompleteCall,
+        fallback: F,
+    ) -> Option<AutocompleteReply>
+    where
+        F: Fn(AutocompleteCall) -> Fut + Send + Sync,
+        Fut: std::future::Future<Output = Option<AutocompleteReply>> + Send,
+    {
+        self.autocomplete_resolution_with(providers, call, fallback)
+            .await
+            .map(|resolution| resolution.reply)
+    }
+
+    /// Like `autocomplete_chain_with`, with provenance for legacy presentation behavior.
+    pub async fn autocomplete_resolution_with<F, Fut>(
+        &self,
+        providers: &[AutocompleteCallback],
+        call: &AutocompleteCall,
+        fallback: F,
+    ) -> Option<AutocompleteResolution>
+    where
+        F: Fn(AutocompleteCall) -> Fut + Send + Sync,
+        Fut: std::future::Future<Output = Option<AutocompleteReply>> + Send,
+    {
+        if !call.valid_input() || providers.len() > 32 {
+            return None;
+        }
+        Chain {
+            registry: self,
+            fallback,
+            remaining: MAX_STEPS,
+        }
+        .run(providers, call, false)
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_autocomplete_edits_validate_utf8_cursor_and_right_side_offsets() {
+        let call = AutocompleteCall::ApplyCompletion {
+            draft: AutocompleteDraft {
+                text: "猫#1 tail".into(),
+                cursor: 5,
+            },
+            prefix: "#1".into(),
+            item: UiAutocompleteItem {
+                value: "#123".into(),
+                label: None,
+                description: None,
+            },
+        };
+        let valid = |start, end, cursor| {
+            AutocompleteReply::Edit {
+                start,
+                end,
+                text: "犬".into(),
+                cursor,
+            }
+            .valid_for(&call)
+        };
+        assert!(valid(3, 5, 6));
+        assert!(valid(3, 5, 11));
+        assert!(!valid(3, 5, 4));
+        assert!(!valid(2, 5, 6));
+        assert!(!valid(3, 5, usize::MAX));
+    }
+
+    #[tokio::test]
+    async fn native_autocomplete_continuation_keeps_null_from_rewritten_input() {
+        struct Rewriter;
+
+        #[async_trait::async_trait]
+        impl crate::Extension for Rewriter {
+            fn id(&self) -> &str {
+                "rewrite"
+            }
+            fn handles_autocomplete(&self) -> bool {
+                true
+            }
+
+            async fn autocomplete(
+                &self,
+                _: &str,
+                call: &AutocompleteCall,
+            ) -> ExtensionResult<Option<AutocompleteReply>> {
+                match call {
+                    AutocompleteCall::GetSuggestions { draft, .. } => {
+                        assert_eq!(draft.text, "#original");
+                        Ok(Some(AutocompleteReply::Delegate {
+                            call: Box::new(AutocompleteCall::GetSuggestions {
+                                draft: AutocompleteDraft {
+                                    text: "先\n#rewritten RIGHT".into(),
+                                    cursor: 14,
+                                },
+                                force: true,
+                            }),
+                            state: serde_json::json!({"step":1}),
+                        }))
+                    }
+                    AutocompleteCall::AfterDelegate {
+                        call,
+                        delegated_call,
+                        result,
+                        state,
+                    } => {
+                        assert_eq!(call.draft().text, "#original");
+                        assert_eq!(delegated_call.draft().text, "先\n#rewritten RIGHT");
+                        assert!(result.is_none());
+                        assert_eq!(state, &serde_json::json!({"step":1}));
+                        Ok(None)
+                    }
+                    _ => panic!("unexpected stage"),
+                }
+            }
+        }
+
+        let mut registry = Registry::default();
+        registry.register(std::sync::Arc::new(Rewriter)).unwrap();
+        let reply = registry
+            .autocomplete_chain_with(
+                &[AutocompleteCallback {
+                    key: "example".into(),
+                    extension: "rewrite".into(),
+                    triggers: vec![],
+                }],
+                &AutocompleteCall::GetSuggestions {
+                    draft: AutocompleteDraft {
+                        text: "#original".into(),
+                        cursor: 9,
+                    },
+                    force: false,
+                },
+                |call| {
+                    assert_eq!(&call.draft().text[..call.draft().cursor], "先\n#rewritten");
+                    assert!(matches!(
+                        call,
+                        AutocompleteCall::GetSuggestions { force: true, .. }
+                    ));
+                    std::future::ready(None)
+                },
+            )
+            .await;
+        assert_eq!(reply, Some(AutocompleteReply::Empty));
+    }
+
+    #[tokio::test]
+    async fn native_autocomplete_distinguishes_a_provider_reply_from_legacy_fallback() {
+        struct Wrapper;
+
+        #[async_trait::async_trait]
+        impl crate::Extension for Wrapper {
+            fn id(&self) -> &str {
+                "wrapper"
+            }
+            fn handles_autocomplete(&self) -> bool {
+                true
+            }
+
+            async fn autocomplete(
+                &self,
+                key: &str,
+                call: &AutocompleteCall,
+            ) -> ExtensionResult<Option<AutocompleteReply>> {
+                match call {
+                    AutocompleteCall::GetSuggestions { .. } if key == "delegate" => {
+                        Ok(Some(AutocompleteReply::Delegate {
+                            call: Box::new(call.clone()),
+                            state: Value::Null,
+                        }))
+                    }
+                    AutocompleteCall::GetSuggestions { .. } => Ok(Some(AutocompleteReply::Next)),
+                    AutocompleteCall::AfterNext { result, .. } if key == "return" => {
+                        Ok(result.clone().map(|reply| *reply))
+                    }
+                    _ => Ok(None),
+                }
+            }
+        }
+
+        let mut registry = Registry::default();
+        registry.register(std::sync::Arc::new(Wrapper)).unwrap();
+        let call = AutocompleteCall::GetSuggestions {
+            draft: AutocompleteDraft {
+                text: "@le".into(),
+                cursor: 3,
+            },
+            force: false,
+        };
+        let fallback = AutocompleteReply::Suggestions {
+            prefix: "@le".into(),
+            items: vec![UiAutocompleteItem {
+                value: "@legacy".into(),
+                label: None,
+                description: None,
+            }],
+        };
+        for (key, legacy) in [("pass", true), ("delegate", true), ("return", false)] {
+            let result = registry
+                .autocomplete_resolution_with(
+                    &[AutocompleteCallback {
+                        key: key.into(),
+                        extension: "wrapper".into(),
+                        triggers: vec![],
+                    }],
+                    &call,
+                    |_| std::future::ready(Some(fallback.clone())),
+                )
+                .await
+                .unwrap();
+            assert_eq!(result.reply, fallback);
+            assert_eq!(result.used_original_fallback, legacy);
+        }
+    }
+}

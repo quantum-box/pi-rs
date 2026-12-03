@@ -3249,22 +3249,23 @@ else:
 }
 
 fn start_theme_extension(root: &std::path::Path, args: &[&str], handler: &str) -> (File, Process) {
-    use std::os::unix::fs::PermissionsExt;
+    start_ui_extension(root, args, handler, "")
+}
 
-    let home = root.join("home");
-    std::fs::create_dir_all(&home).unwrap();
-    std::fs::write(home.join("settings.json"), br#"{"theme":"dark"}"#).unwrap();
-    std::fs::write(
-        home.join("models.json"),
-        br#"{"providers":{"ollama":{"models":[{"id":"fixture","reasoning":true},{"id":"alternate","reasoning":true}]}}}"#,
-    )
-    .unwrap();
-    let extension = root.join("theme-extension.py");
-    let fixture = r#"#!/usr/bin/env python3
-import json, sys
+fn start_ui_extension(
+    root: &std::path::Path,
+    args: &[&str],
+    handler: &str,
+    autocomplete: &str,
+) -> (File, Process) {
+    let fixture = r#"import json, sys
 if '--pi-rs-extension-v1' in sys.argv:
     request = json.load(sys.stdin)
     result = {'id':'theme-extension','dependencies':[],'commands':[],'tools':[],'lifecycle_hook':True,'lifecycle_host_calls':True,'session_lifecycle_hook':True,'model_selection_hook':True} if request['type'] == 'describe' else None
+    if request['type'] == 'autocomplete':
+        result = autocomplete(request)
+    if request['type'] == 'describe':
+        result['autocomplete_hook'] = 'autocomplete' in globals()
     if request['type'] in ('render_header', 'render_footer'):
         context = request['context']
         section = request['type'].split('_', 1)[1]
@@ -3285,11 +3286,29 @@ def active():
 def notify(message):
     assert ui('notify', message=message) is None
 "#;
+    let script = format!(
+        "#!/usr/bin/env python3\n{autocomplete}\n{fixture}{handler}\nprint(json.dumps({{'type':'complete','response':{{'Ok':None}}}}), flush=True)\n"
+    );
+    start_ui_extension_script(root, args, &script)
+}
+
+fn start_ui_extension_script(
+    root: &std::path::Path,
+    args: &[&str],
+    script: &str,
+) -> (File, Process) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = root.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("settings.json"), br#"{"theme":"dark"}"#).unwrap();
     std::fs::write(
-        &extension,
-        format!("{fixture}{handler}\nprint(json.dumps({{'type':'complete','response':{{'Ok':None}}}}), flush=True)\n"),
+        home.join("models.json"),
+        br#"{"providers":{"ollama":{"models":[{"id":"fixture","reasoning":true},{"id":"alternate","reasoning":true}]}}}"#,
     )
     .unwrap();
+    let extension = root.join("theme-extension.py");
+    std::fs::write(&extension, script).unwrap();
     std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let (mut master, mut slave) = (-1, -1);
@@ -3343,6 +3362,831 @@ def notify(message):
     );
     master.write_all(b"\x1b[?1;2c").unwrap();
     (master, process)
+}
+
+fn completion_terminal_text(text: &str) -> std::borrow::Cow<'_, str> {
+    static CSI: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    CSI.get_or_init(|| regex::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").unwrap())
+        .replace_all(text, "")
+}
+
+#[test]
+fn native_autocomplete_renders_and_applies_in_both_terminal_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("report draft.md"), "").unwrap();
+        let (mut master, _process) = start_theme_extension(
+            root.path(),
+            &["--tui-mode", mode],
+            r#"
+if event['type'] == 'session_start':
+    assert ui('setAutocompleteProvider', key='issues', provider={
+        'trigger':'#', 'items':[
+            {'value':'#123', 'label':'First issue', 'description':'First description'},
+            {'value':'#456', 'label':'Second issue', 'description':'Second description'},
+        ],
+    }) is None
+    for index in range(31):
+        assert ui('setAutocompleteProvider', key=f'slot-{index}', provider={'trigger':'~','items':[]}) is None
+    assert ui('setAutocompleteProvider', key='overflow', provider={'trigger':'~','items':[]}) is False
+    assert ui('setAutocompleteProvider', key='slot-0') is None
+    assert ui('setAutocompleteProvider', key='overflow', provider={'trigger':'~','items':[]}) is None
+    notify('Autocomplete fixture ready')
+"#,
+        );
+        output_until(&mut master, |text| {
+            text.contains("Autocomplete fixture ready")
+        });
+        master.write_all(b"#").unwrap();
+        output_until(&mut master, |text| {
+            text.contains("First issue") && text.contains("Second issue")
+        });
+        master.write_all(b"4").unwrap();
+        output_until(&mut master, |text| {
+            text.contains("#4") && text.contains("Second issue")
+        });
+        master.write_all(b"\t").unwrap();
+        output_until(&mut master, |text| text.contains("#456"));
+        master.write_all(b"\x15#1").unwrap();
+        output_until(&mut master, |text| text.contains("First issue"));
+        master.write_all(b"\x1b[D\x1b").unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        master.write_all(b"\x7fZ").unwrap();
+        output_until(&mut master, |text| {
+            completion_terminal_text(text).contains("Z1")
+        });
+
+        master.write_all(b"\x05\x15(#4").unwrap();
+        output_until(&mut master, |text| text.contains("Second issue"));
+        master.write_all(b"\t").unwrap();
+        output_until(&mut master, |text| {
+            completion_terminal_text(text).contains("(#456")
+        });
+
+        master.write_all(b"\x15/hotk").unwrap();
+        output_until(&mut master, |text| text.contains("/hotkeys"));
+
+        master.write_all(b"\x15(@\"report d").unwrap();
+        output_until(&mut master, |text| text.contains("report draft.md"));
+        master.write_all(b"\t").unwrap();
+        output_until(&mut master, |text| {
+            completion_terminal_text(text).contains("(@\"report draft.md\"")
+        });
+    }
+}
+
+#[test]
+fn native_dynamic_autocomplete_wraps_and_applies_in_both_terminal_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut master, _process) = start_autocomplete_fixture(root.path(), mode, "wrapped");
+        output_until(&mut master, |text| {
+            text.contains("Dynamic completion ready")
+        });
+        master.write_all(b"tail\x01(#r").unwrap();
+        output_until(&mut master, |text| text.contains("Wrapped Right result"));
+        master.write_all(b"\t").unwrap();
+        output_until(&mut master, |text| {
+            completion_terminal_text(text).contains("(<#right>tail")
+        });
+
+        master.write_all(b"\x05\x15!g").unwrap();
+        output_until(&mut master, |text| text.contains("Wrapped Static choice"));
+        master.write_all(b"\t").unwrap();
+        output_until(&mut master, |text| {
+            completion_terminal_text(text).contains("<!go>")
+        });
+
+        master.write_all(b"\x15/hotk").unwrap();
+        output_until(&mut master, |text| text.contains("Wrapped hotkeys"));
+        master.write_all(b"\t").unwrap();
+        output_until(&mut master, |text| text.contains("/hotkeys"));
+
+        master.write_all(b"\x1b[Z").unwrap();
+        output_until(&mut master, |text| text.contains("Thinking level: minimal"));
+        master.write_all(b"\x1b[Z").unwrap();
+        output_until(&mut master, |text| {
+            text.contains("Outer completion released")
+        });
+        master.write_all(b"#r").unwrap();
+        output_until(&mut master, |text| {
+            assert!(!text.contains("Wrapped Right result"));
+            text.contains("Right result")
+        });
+        master.write_all(b"\t").unwrap();
+        output_until(&mut master, |text| {
+            completion_terminal_text(text).contains("[#right]")
+        });
+    }
+}
+
+fn start_autocomplete_fixture(
+    root: &std::path::Path,
+    mode: &str,
+    scenario: &str,
+) -> (File, Process) {
+    // The runner's stdout is reserved for libtest. Send extension replies to
+    // the original stdout on fd 3, without starting a Python interpreter for
+    // every callback inside the host's deadline.
+    let executable = std::env::current_exe().unwrap();
+    let executable = shell_words::quote(executable.to_str().unwrap());
+    let script = format!(
+        "#!/bin/sh\nPI_RS_TEST_AUTOCOMPLETE={scenario} exec {executable} --exact autocomplete_fixture_process --nocapture 3>&1 >/dev/null\n"
+    );
+    start_ui_extension_script(root, &["--tui-mode", mode], &script)
+}
+
+#[test]
+fn autocomplete_fixture_process() {
+    use serde_json::{Value, json};
+
+    let Ok(scenario) = std::env::var("PI_RS_TEST_AUTOCOMPLETE") else {
+        return;
+    };
+    // The fixture launcher duplicates the protocol stdout onto fd 3.
+    let mut output = unsafe { File::from_raw_fd(3) };
+    let mut input = std::io::stdin().lock();
+    let mut line = String::new();
+    input.read_line(&mut line).unwrap();
+    let request: Value = serde_json::from_str(&line).unwrap();
+    let reply = match request["type"].as_str() {
+        Some("describe") => json!({
+            "id":"theme-extension", "dependencies":[], "commands":[], "tools":[],
+            "lifecycle_hook":true, "lifecycle_host_calls":true, "session_lifecycle_hook":true,
+            "model_selection_hook":true, "autocomplete_hook":true,
+        }),
+        Some("autocomplete") => autocomplete_fixture_reply(&request, scenario == "gated"),
+        _ => {
+            let mut ui = |request: Value| {
+                writeln!(output, "{}", json!({"type":"ui","request":request})).unwrap();
+                output.flush().unwrap();
+                line.clear();
+                input.read_line(&mut line).unwrap();
+                serde_json::from_str::<Value>(&line).unwrap()["Ok"].clone()
+            };
+            let event = &request["request"]["event"];
+            if event["type"] == "session_start" {
+                let keys: &[_] =
+                    if scenario == "gated" && !std::path::Path::new("gate-suggestions").exists() {
+                        &["inner"]
+                    } else {
+                        &["inner", "outer"]
+                    };
+                for key in keys {
+                    assert_eq!(
+                        ui(json!({"method":"setAutocompleteCallback","key":key,
+                        "extension":"theme-extension","triggers":[]})),
+                        true
+                    );
+                }
+                if scenario == "wrapped" {
+                    assert_eq!(
+                        ui(json!({"method":"setAutocompleteCallback","key":"unknown",
+                        "extension":"missing"})),
+                        false
+                    );
+                    ui(json!({"method":"setAutocompleteProvider","key":"static",
+                        "provider":{"trigger":"!","items":[{"value":"!go","label":"Static choice"}]}}));
+                }
+                ui(json!({"method":"notify","message":"Dynamic completion ready"}));
+            } else if event["type"] == "thinking_level_select" && event["level"] == "low" {
+                assert_eq!(
+                    ui(json!({"method":"setAutocompleteCallback","key":"outer"})),
+                    true
+                );
+                ui(json!({"method":"notify","message":"Outer completion released"}));
+            }
+            writeln!(
+                output,
+                "{}",
+                json!({"type":"complete","response":{"Ok":null}})
+            )
+            .unwrap();
+            return;
+        }
+    };
+    writeln!(output, "{}", json!({"version":1,"response":{"Ok":reply}})).unwrap();
+}
+
+fn autocomplete_fixture_reply(request: &serde_json::Value, gated: bool) -> serde_json::Value {
+    use serde_json::{Value, json};
+
+    fn wait_for_release() -> bool {
+        let port = std::fs::read_to_string("autocomplete-gate").unwrap();
+        let mut socket = std::net::TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+        socket.write_all(b"S").unwrap();
+        let mut release = [0];
+        socket.read_exact(&mut release).is_ok() && release == *b"R"
+    }
+
+    let call = &request["call"];
+    let method = call["method"].as_str().unwrap();
+    if request["key"] == "outer" {
+        if gated {
+            return if method == "getSuggestions" && call["draft"]["text"] == "#" {
+                json!({"type":"delegate","call":{
+                    "method":"getSuggestions","draft":{"text":"#slow","cursor":5},"force":false,
+                }})
+            } else {
+                Value::Null
+            };
+        }
+        if method != "afterNext" {
+            return json!({"type":"next"});
+        }
+        let mut result = call["result"].clone();
+        if let Some(items) = result.get_mut("items").and_then(Value::as_array_mut) {
+            for item in items {
+                let label = item["label"]
+                    .as_str()
+                    .or_else(|| item["value"].as_str())
+                    .unwrap();
+                item["label"] = json!(format!("Wrapped {label}"));
+            }
+        }
+        if let Some(text) = result["text"]
+            .as_str()
+            .and_then(|text| text.strip_prefix('['))
+        {
+            assert!(
+                call["call"]["item"]["label"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Wrapped ")
+            );
+            result["text"] = json!(format!("<{}>", text.strip_suffix(']').unwrap()));
+        }
+        return result;
+    }
+
+    let draft = &call["draft"];
+    let cursor = draft["cursor"].as_u64().unwrap() as usize;
+    let left = &draft["text"].as_str().unwrap()[..cursor];
+    if method == "getSuggestions" {
+        let (prefix, value, label) = if !gated && left.ends_with("#r") {
+            ("#r", "#right", "Right result")
+        } else if gated && left.ends_with("#f") {
+            ("#f", "#fresh", "Fresh result")
+        } else if gated && left == "#slow" {
+            if !wait_for_release() {
+                return Value::Null;
+            }
+            ("#", "#stale", "Stale result")
+        } else if gated && left.ends_with('#') {
+            ("#", "#right", "Right result")
+        } else {
+            return Value::Null;
+        };
+        return json!({"type":"suggestions","prefix":prefix,"items":[{"value":value,"label":label}]});
+    }
+    if method == "applyCompletion" {
+        let prefix = call["prefix"].as_str().unwrap();
+        if prefix.starts_with(['#', '!']) && (!gated || wait_for_release()) {
+            let value = call["item"]["value"].as_str().unwrap();
+            let text = if gated {
+                format!("<{value}>")
+            } else {
+                format!("[{value}]")
+            };
+            let start = cursor - prefix.len();
+            return json!({"type":"edit","start":start,"end":cursor,"text":text,
+                "cursor":start+text.len()-1});
+        }
+    }
+    Value::Null
+}
+
+fn start_gated_autocomplete(
+    root: &std::path::Path,
+    mode: &str,
+) -> (File, Process, std::net::TcpListener) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    std::fs::write(
+        root.join("autocomplete-gate"),
+        listener.local_addr().unwrap().port().to_string(),
+    )
+    .unwrap();
+    let (mut master, process) = start_autocomplete_fixture(root, mode, "gated");
+    output_until(&mut master, |text| {
+        text.contains("Dynamic completion ready")
+    });
+    (master, process, listener)
+}
+
+fn wait_for_autocomplete_callback(
+    listener: &std::net::TcpListener,
+    mode: &str,
+    master: &mut File,
+) -> std::net::TcpStream {
+    let socket = std::cell::Cell::new(None);
+    output_until_with_timeout(master, Duration::from_secs(5), |_| {
+        // Keep draining the PTY while the callback starts. In fullscreen
+        // mode the frame can span multiple reads before the next key is read.
+        match listener.accept() {
+            Ok((connection, _)) => {
+                socket.set(Some(connection));
+                true
+            }
+            Err(error)
+                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
+            {
+                false
+            }
+            Err(error) => panic!("waiting for autocomplete callback in {mode}: {error}"),
+        }
+    });
+    let mut socket = socket.into_inner().unwrap();
+    prepare_gate(&socket);
+    let mut started = [0];
+    socket.read_exact(&mut started).unwrap();
+    assert_eq!(started, *b"S");
+    socket
+}
+
+#[test]
+fn native_dynamic_autocomplete_accepts_input_around_apply_in_both_terminal_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut master, _process, gate) = start_gated_autocomplete(root.path(), mode);
+        master.write_all(b"tail\x01(#").unwrap();
+        output_until(&mut master, |text| {
+            completed_frame(text, |body| body.contains("Right result"))
+        });
+        master.write_all(b"\t").unwrap();
+        let mut apply = wait_for_autocomplete_callback(&gate, mode, &mut master);
+
+        // The fixture has entered ApplyCompletion and cannot reply until X
+        // has been written to the terminal.
+        master.write_all(b"X").unwrap();
+        apply.write_all(b"R").unwrap();
+        output_until(&mut master, |text| {
+            completion_terminal_text(text).contains("(<#rightX>tail")
+        });
+    }
+}
+
+#[test]
+fn native_dynamic_autocomplete_refreshes_suggestions_after_edit_in_both_terminal_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("gate-suggestions"), "").unwrap();
+        let (mut master, _process, gate) = start_gated_autocomplete(root.path(), mode);
+        master.write_all(b"#").unwrap();
+        // Keep the old callback's reply withheld while editing. Cancellation
+        // and late replies are checked separately without a real-time deadline.
+        let _stale = wait_for_autocomplete_callback(&gate, mode, &mut master);
+        master.write_all(b"f").unwrap();
+        output_until(&mut master, |text| {
+            assert!(!text.contains("Stale result"), "{mode}");
+            text.contains("Fresh result")
+        });
+    }
+}
+
+#[test]
+fn native_dynamic_autocomplete_falls_back_when_apply_times_out_in_both_terminal_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut master, _process, gate) = start_gated_autocomplete(root.path(), mode);
+        master.write_all(b"#").unwrap();
+        output_until(&mut master, |text| {
+            completed_frame(text, |body| body.contains("Right result"))
+        });
+        master.write_all(b"\t").unwrap();
+        let mut apply = wait_for_autocomplete_callback(&gate, mode, &mut master);
+
+        // Keep the gate closed. The host deadline must cancel the child and
+        // apply the selected item using the default edit.
+        assert_eq!(apply.read(&mut [0]).unwrap(), 0, "{mode}");
+        output_until(&mut master, |text| {
+            completion_terminal_text(text).contains("#right")
+        });
+    }
+}
+
+#[test]
+fn native_autocomplete_rewrites_repeated_delegation_through_the_builtin_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut master, _process) = start_ui_extension(
+            root.path(),
+            &["--tui-mode", mode],
+            r#"
+if event['type'] == 'session_start':
+    for key in ('lower','alias'):
+        assert ui('setAutocompleteCallback', key=key, extension='theme-extension') is True
+    notify('Rewrite fixture ready')
+"#,
+            r#"
+def autocomplete(request):
+    call = request['call']
+    method = call['method']
+    key = request['key']
+    if key == 'lower':
+        draft = call['draft']
+        if draft['text'].startswith('context'):
+            left, right = draft['text'].encode()[:draft['cursor']], draft['text'].encode()[draft['cursor']:]
+            assert left in (b'context\nno-match', b'context\n/hotk', b'context\n#replace')
+            assert right == b' RIGHT'
+            assert method != 'applyCompletion' or (
+                call['item']['value'] == '[done]' and call['prefix'] == '#replace'
+            )
+        return None
+    def forward(left, method, state, **fields):
+        return {'type':'delegate','state':state,'call':{
+            'method':method,'draft':{'text':left+' RIGHT','cursor':len(left.encode())},**fields,
+        }}
+    if method == 'getSuggestions' and call['draft']['text'] == '#m':
+        return forward('context\nno-match', method, ['get',1], force=False)
+    if method == 'applyCompletion' and call['draft']['text'] == '#m':
+        return forward('context\n#replace', method, ['apply'], prefix='#replace',
+            item={'value':'[done]','label':'Rewritten value'})
+    if method == 'afterDelegate':
+        assert call['call']['draft']['text'] == '#m'
+        if call['state'] == ['get',1]:
+            assert call['result'] is None
+            return forward('context\n/hotk', 'getSuggestions', ['get',2], force=False)
+        if call['state'] == ['get',2]:
+            assert call['delegatedCall']['draft']['text'] == 'context\n/hotk RIGHT'
+            assert call['result']['prefix'] == '/hotk'
+            assert call['result']['items'][0]['value'] == 'hotkeys'
+            assert call['result']['items'][0]['label'] == 'hotkeys'
+            call['result']['items'][0]['label'] = 'Rewritten built-in choice'
+            return call['result']
+        if call['state'] == ['apply']:
+            assert call['result']['text'] == '[done]'
+            assert call['result']['start'] == len('context\n')
+            assert call['result']['cursor'] == len('context\n[done]')
+            # Returning None forwards the nested edit and its rewritten draft.
+            return None
+    return None
+"#,
+        );
+        output_until(&mut master, |text| text.contains("Rewrite fixture ready"));
+        master.write_all(b"#m").unwrap();
+        output_until(&mut master, |text| {
+            text.contains("Rewritten built-in choice")
+        });
+        master.write_all(b"\tX").unwrap();
+        output_until(&mut master, |text| {
+            completion_terminal_text(text).contains("[done]X RIGHT")
+        });
+    }
+}
+
+#[test]
+fn rewritten_autocomplete_default_edit_matches_pi_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("path-fixture.txt"), "").unwrap();
+        let (mut master, _process) = start_ui_extension(
+            root.path(),
+            &["--tui-mode", mode],
+            r#"
+if event['type'] == 'session_start':
+    assert ui('setAutocompleteCallback', key='alias', extension='theme-extension') is True
+    assert ui('setAutocompleteProvider', key='legacy', provider={
+        'trigger':'@', 'items':[{'value':'@legacy','label':'Legacy attachment'}],
+    }) is None
+    notify('Range fixture ready')
+"#,
+            r#"
+def autocomplete(request):
+    call = request['call']
+    method = call['method']
+    if method == 'getSuggestions':
+        draft = call['draft']
+        before = draft['text'].encode()[:draft['cursor']].decode()
+        if before in ('@le','/hotk') or before.endswith('/path-fix'):
+            return {'type':'next'}
+        if before == '@leg':
+            return {'type':'suggestions','prefix':'@leg',
+                    'items':[{'value':'@legacy','label':'Dynamic attachment'}]}
+        if before.endswith(('#m','plain')):
+            return {'type':'delegate', 'call':{
+                'method':'getSuggestions','draft':{'text':'/hotk','cursor':5},'force':False,
+            }, 'state':before.endswith('plain')}
+    if method == 'afterNext' and call['call']['draft']['text'] == '/hotk':
+        assert call['result']['items'][0]['value'] == 'hotkeys'
+        return None
+    if method == 'afterDelegate':
+        result = call['result']
+        assert result['prefix'] == '/hotk'
+        result['items'][0]['label'] = 'Virtual slash choice'
+        if call['state']:
+            result['items'].append({'value':'/help','label':'Second choice'})
+        return result
+    if method == 'applyCompletion' and call['draft']['text'].endswith('/path-fix'):
+        from pathlib import Path
+        expected = call['draft']['text'] + 'ture.txt'
+        assert call['item']['value'] == expected
+        Path('native-path-item.txt').write_text(expected)
+        return None
+    if method == 'applyCompletion' and call['draft']['text'] == '/hotk':
+        from pathlib import Path
+        assert call['item']['value'] == 'hotkeys'
+        Path('native-command-item.txt').write_text(call['item']['value'])
+        return None
+    if method == 'applyCompletion' and call['prefix'] == '/hotk':
+        from pathlib import Path
+        draft = call['draft']
+        assert call['prefix'] == '/hotk'
+        remaining = draft['text'].encode()[draft['cursor']:]
+        assert remaining == b' RIGHT'
+        assert call['item']['value'] == 'hotkeys'
+        with Path('apply-contexts.txt').open('a', encoding='utf-8') as observed:
+            observed.write(draft['text'] + '\n')
+        # Exercise the terminal's default application, using the original range.
+        return None
+    return None
+"#,
+        );
+        output_until(&mut master, |text| text.contains("Range fixture ready"));
+        // Pi prints these results for the original draft and the forwarded /hotk prefix.
+        for (before, expected) in [
+            ("say #m", "shotkeysX RIGHT"),
+            ("猫 café #m", "猫 cahotkeysX RIGHT"),
+        ] {
+            master
+                .write_all(format!("\x05\x15 RIGHT\x01{before}").as_bytes())
+                .unwrap();
+            output_until(&mut master, |text| text.contains("Virtual slash choice"));
+            master.write_all(b"\tX").unwrap();
+            output_until(&mut master, |text| {
+                completion_terminal_text(text).contains(expected)
+            });
+        }
+
+        master.write_all(b"\x05\x15 RIGHT\x01say plain\t").unwrap();
+        output_until(&mut master, |text| text.contains("Virtual slash choice"));
+        master.write_all(b"\tX").unwrap();
+        output_until(&mut master, |text| {
+            completion_terminal_text(text).contains("say hotkeysX RIGHT")
+        });
+        master.write_all(b"\x05\x15 RIGHT\x01plain\t").unwrap();
+        output_until(&mut master, |text| text.contains("Virtual slash choice"));
+        master.write_all(b"\tX").unwrap();
+        output_until(&mut master, |text| {
+            let text = completion_terminal_text(text);
+            assert!(!text.contains("//hotkeys X RIGHT"));
+            text.contains("/hotkeys X RIGHT")
+        });
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("apply-contexts.txt")).unwrap(),
+            "say #m RIGHT\n猫 café #m RIGHT\nsay plain RIGHT\nplain RIGHT\n",
+        );
+
+        for (before, label, expected) in [
+            ("@le", "Legacy attachment", "@legacyX RIGHT"),
+            ("@leg", "Dynamic attachment", "@legacy X RIGHT"),
+        ] {
+            master
+                .write_all(format!("\x05\x15 RIGHT\x01{before}").as_bytes())
+                .unwrap();
+            output_until(&mut master, |text| text.contains(label));
+            master.write_all(b"\tX").unwrap();
+            output_until(&mut master, |text| {
+                completion_terminal_text(text).contains(expected)
+            });
+        }
+
+        master.write_all(b"\x05\x15/hotk").unwrap();
+        output_until(&mut master, |text| text.contains("/hotkeys"));
+        master.write_all(b"\tX").unwrap();
+        output_until(&mut master, |text| {
+            let text = completion_terminal_text(text);
+            assert!(!text.contains("//hotkeysX"));
+            text.contains("/hotkeysX")
+        });
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("native-command-item.txt")).unwrap(),
+            "hotkeys",
+        );
+        let path_prefix = root.path().join("path-fix").display().to_string();
+        let path = format!("{path_prefix}ture.txt");
+        master
+            .write_all(format!("\x15{path_prefix}\t").as_bytes())
+            .unwrap();
+        output_until(&mut master, |text| {
+            completion_terminal_text(text).contains(&path)
+        });
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("native-path-item.txt")).unwrap(),
+            path
+        );
+    }
+}
+
+fn paste_completion_payload(master: &mut File, mode: &str, token: &str) {
+    let mut input = b" RIGHT\x01\x1b[200~".to_vec();
+    input.extend([b'A'; 1010]);
+    input.extend(b"\x1b[201~");
+    input.extend(token.as_bytes());
+    let mut pending = input.as_slice();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !pending.is_empty() {
+        match master.write(pending) {
+            Ok(count) if count > 0 => pending = &pending[count..],
+            Err(error)
+                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted)
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            result => panic!("could not send bracketed paste in {mode}: {result:?}"),
+        }
+    }
+}
+
+#[test]
+fn autocomplete_and_dynamic_widget_preserve_collapsed_paste_during_resize_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut master, process) = start_ui_extension(
+            root.path(),
+            &["--tui-mode", mode],
+            r#"
+if event['type'] == 'session_start':
+    assert ui('setAutocompleteCallback', key='alias', extension='theme-extension') is True
+    assert ui('setWidgetRenderer', widgetKey='paste', enabled=True, widgetPlacement='belowEditor') is None
+    notify('Paste fixture ready')
+"#,
+            r#"
+def autocomplete(request):
+    call = request['call']
+    method = call['method']
+    if method == 'getSuggestions':
+        draft = call['draft']
+        before = draft['text'].encode()[:draft['cursor']].decode()
+        if before.endswith('#m'):
+            assert before == 'A'*1010 + '#m'
+            return {'type':'delegate', 'call':{
+                'method':'getSuggestions','draft':{'text':'/hotk','cursor':5},'force':False,
+            }}
+        if before.endswith(' #w'):
+            from pathlib import Path
+            Path('paste-draft.txt').write_text(draft['text'])
+            assert before == 'A'*1010 + 'hotkeysX #w'
+            return {'type':'suggestions','prefix':'#w',
+                    'items':[{'value':'#w','label':'Expanded paste verified'}]}
+    if method == 'afterDelegate':
+        result = call['result']
+        assert result['items'][0]['value'] == 'hotkeys'
+        result['items'][0]['label'] = 'Paste rewrite choice'
+        return result
+    return None
+"#,
+        );
+        output_until(&mut master, |text| {
+            text.contains("Paste fixture ready") && text.contains("Widget paste 110 dark")
+        });
+        paste_completion_payload(&mut master, mode, "#m");
+        output_until(&mut master, |text| text.contains("Paste rewrite choice"));
+        resize_widget_terminal(&master, &process, 32, 84);
+        output_until(&mut master, |text| text.contains("Widget paste 84 dark"));
+        master.write_all(b"\tX").unwrap();
+        output_until(&mut master, |text| {
+            completion_terminal_text(text).contains("[paste #1 1010 chars]hotkeysX RIGHT")
+        });
+        resize_widget_terminal(&master, &process, 32, 96);
+        output_until(&mut master, |text| text.contains("Widget paste 96 dark"));
+        master.write_all(b" #w").unwrap();
+        output_until(&mut master, |text| text.contains("Expanded paste verified"));
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("paste-draft.txt")).unwrap(),
+            format!("{}hotkeysX #w RIGHT", "A".repeat(1010)),
+            "{mode}",
+        );
+    }
+}
+
+#[test]
+fn autocomplete_delegated_apply_remaps_paste_while_dynamic_widget_resizes_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        for (token, added) in [("#m", ""), ("#s", "猫 ")] {
+            let root = tempfile::tempdir().unwrap();
+            let (mut master, process) = start_ui_extension(
+                root.path(),
+                &["--tui-mode", mode],
+                r#"
+if event['type'] == 'session_start':
+    for key in ('inner', 'alias'):
+        assert ui('setAutocompleteCallback', key=key, extension='theme-extension') is True
+    assert ui('setWidgetRenderer', widgetKey='delegated', enabled=True, widgetPlacement='belowEditor') is None
+    notify('Delegated paste ready')
+"#,
+                r#"
+def autocomplete(request):
+    from pathlib import Path
+    key = request['key']
+    call = request['call']
+    method = call['method']
+    if method == 'getSuggestions' and key == 'alias':
+        draft = call['draft']
+        before = draft['text'].encode()[:draft['cursor']].decode()
+        if before.endswith(('#m', '#s')):
+            assert before[:-2] == 'A'*1010
+            return {'type':'delegate','call':{
+                'method':'getSuggestions','draft':{'text':'/hotk','cursor':5},'force':False,
+            }}
+        if before.endswith(' #w'):
+            Path('delegated-draft.txt').write_text(draft['text'], encoding='utf-8')
+            return {'type':'suggestions','prefix':'#w',
+                    'items':[{'value':'#w','label':'Delegated source verified'}]}
+    if method == 'applyCompletion':
+        draft = call['draft']
+        if key == 'alias':
+            shifted = draft['text'].endswith('#s RIGHT')
+            added = '猫 ' if shifted else ''
+            left = added + 'A'*1010 + '#n'
+        elif draft['text'].startswith('猫 '):
+            left = '猫 ' + 'A'*1010 + '#o'
+        else:
+            return None
+        return {'type':'delegate','call':dict(call, draft={
+            'text':left+' RIGHT','cursor':len(left.encode()),
+        })}
+    if method == 'afterDelegate':
+        result = call['result']
+        if call['call']['method'] == 'getSuggestions':
+            result['items'][0]['label'] = 'Delegated paste choice'
+            return result
+        draft = call['delegatedCall']['draft']
+        start = draft['cursor'] - 2
+        assert result == {'type':'edit','start':start,'end':draft['cursor'],
+                          'text':'hotkeys','cursor':start+7}, result
+        Path(key + '-delegated.txt').write_text(str(result['start']))
+    return None
+"#,
+            );
+            output_until(&mut master, |text| {
+                text.contains("Delegated paste ready") && text.contains("Widget delegated 110 dark")
+            });
+            paste_completion_payload(&mut master, mode, token);
+            output_until(&mut master, |text| text.contains("Delegated paste choice"));
+            resize_widget_terminal(&master, &process, 32, 84);
+            output_until(&mut master, |text| {
+                text.contains("Widget delegated 84 dark")
+            });
+            master.write_all(b"\tX #w").unwrap();
+            output_until(&mut master, |text| {
+                text.contains("Delegated source verified")
+            });
+            assert_eq!(
+                std::fs::read_to_string(root.path().join("delegated-draft.txt")).unwrap(),
+                format!("{added}{}hotkeysX #w RIGHT", "A".repeat(1010)),
+                "{mode}, {token}",
+            );
+            let start = (added.len() + 1010).to_string();
+            assert_eq!(
+                std::fs::read_to_string(root.path().join("alias-delegated.txt")).unwrap(),
+                start
+            );
+            if !added.is_empty() {
+                assert_eq!(
+                    std::fs::read_to_string(root.path().join("inner-delegated.txt")).unwrap(),
+                    start
+                );
+            }
+            master.write_all(b"\x1b").unwrap();
+            output_until(&mut master, |text| {
+                completion_terminal_text(text).contains("[paste #1 1010 chars]hotkeysX #w RIGHT")
+            });
+        }
+    }
+}
+
+#[test]
+fn enter_applies_a_virtual_non_slash_prefix_without_submitting_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut master, mut process) = start_ui_extension(
+            root.path(),
+            &["--tui-mode", mode],
+            r#"
+if event['type'] == 'session_start':
+    assert ui('setAutocompleteCallback', key='alias', extension='theme-extension') is True
+    notify('Enter fixture ready')
+"#,
+            r#"
+def autocomplete(request):
+    call = request['call']
+    if call['method'] == 'getSuggestions' and call['draft']['text'] == '/hotk':
+        return {'type':'suggestions','prefix':'#alias',
+                'items':[{'value':'/quit','label':'Virtual quit choice'}]}
+    return None
+"#,
+        );
+        output_until(&mut master, |text| text.contains("Enter fixture ready"));
+        master.write_all(b"/hotk").unwrap();
+        output_until(&mut master, |text| text.contains("Virtual quit choice"));
+        master.write_all(b"\rX").unwrap();
+        output_until(&mut master, |text| {
+            completion_terminal_text(text).contains("/hot/quitX")
+        });
+        assert!(process.0.try_wait().unwrap().is_none(), "{mode}");
+    }
 }
 
 #[test]
@@ -3409,6 +4253,105 @@ elif event['type'] == 'thinking_level_select' and event['level'] == 'low':
         master.write_all(b"/thinking low\r").unwrap();
         output_until(&mut master, |text| {
             text.contains("Mounted header 110 light") && text.contains("Mounted footer 110 light")
+        });
+    }
+}
+
+#[test]
+fn quoted_attachment_directory_completion_continues_in_both_terminal_modes() {
+    for mode in ["regular", "fullscreen"] {
+        for wrapped in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::create_dir(root.path().join("reports")).unwrap();
+            std::fs::write(root.path().join("reports/annual note.txt"), "").unwrap();
+            let handler = if wrapped {
+                r#"
+if event['type'] == 'session_start':
+    assert ui('setAutocompleteCallback', key='paths', extension='theme-extension') is True
+    notify('Quoted completion ready')
+"#
+            } else {
+                r#"
+if event['type'] == 'session_start':
+    notify('Quoted completion ready')
+"#
+            };
+            let (mut master, _process) = start_ui_extension(
+                root.path(),
+                &["--tui-mode", mode],
+                handler,
+                r#"
+def autocomplete(request):
+    call = request['call']
+    if call['method'] == 'afterNext':
+        return call['result']
+    return {'type':'next'}
+"#,
+            );
+            output_until(&mut master, |text| text.contains("Quoted completion ready"));
+            master.write_all(b"@\"re\" END").unwrap();
+            for _ in 0..5 {
+                master.write_all(b"\x1b[D").unwrap();
+            }
+            master.write_all(b"p").unwrap();
+            output_until(&mut master, |text| text.contains("reports/"));
+            master.write_all(b"\tan").unwrap();
+            output_until(&mut master, |text| {
+                let text = completion_terminal_text(text);
+                text.contains(r#"@"reports/an" END"#) && text.contains("annual note.txt")
+            });
+            master.write_all(b"\tX").unwrap();
+            let expected = if wrapped {
+                r#"@"reports/annual note.txt" X END"#
+            } else {
+                r#"@"reports/annual note.txt"X END"#
+            };
+            output_until(&mut master, |text| {
+                completion_terminal_text(text).contains(expected)
+            });
+        }
+    }
+}
+
+#[test]
+fn native_dynamic_completion_and_widget_share_the_editor_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut master, process) = start_ui_extension(
+            root.path(),
+            &["--tui-mode", mode],
+            r#"
+if event['type'] == 'session_start':
+    assert ui('setAutocompleteCallback', key='joint', extension='theme-extension', triggers=[]) is True
+    assert ui('setWidgetRenderer', widgetKey='joint', enabled=True, widgetPlacement='belowEditor') is None
+"#,
+            r#"
+def autocomplete(request):
+    assert request['key'] == 'joint'
+    call = request['call']
+    draft = call['draft']
+    cursor = draft['cursor']
+    if call['method'] == 'getSuggestions' and draft['text'] == '#joint':
+        return {'type':'suggestions','prefix':'#joint','items':[
+            {'value':'first','label':'First dynamic choice'},
+            {'value':'second','label':'Second dynamic choice'},
+        ]}
+    if call['method'] == 'applyCompletion' and call['prefix'] == '#joint':
+        text = '[' + call['item']['value'] + ' via callback]'
+        return {'type':'edit','start':0,'end':cursor,'text':text,'cursor':len(text)}
+    return None
+"#,
+        );
+        output_until(&mut master, |text| text.contains("Widget joint 110 dark"));
+        master.write_all(b"#joint").unwrap();
+        output_until(&mut master, |text| text.contains("Second dynamic choice"));
+
+        // Rerender the widget while the completion picker owns editor navigation.
+        resize_widget_terminal(&master, &process, 32, 84);
+        output_until(&mut master, |text| text.contains("Widget joint 84 dark"));
+        master.write_all(b"\x1b[B\t").unwrap();
+        output_until(&mut master, |text| {
+            completion_terminal_text(text).contains("[second via callback]")
         });
     }
 }
@@ -4022,7 +4965,7 @@ fn follow_up_submits_the_selected_command_with_a_remapped_key() {
             ]),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
-    master.write_all(b"/re\t").unwrap();
+    master.write_all(b"/re").unwrap();
     output_until(&mut master, |text| {
         text.contains("/reload") && text.contains("/resume")
     });
@@ -4049,7 +4992,7 @@ fn follow_up_confirms_a_file_completion_and_leaves_the_draft_editable() {
             ]),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
-    master.write_all(b"check @follow-up-\t").unwrap();
+    master.write_all(b"check @follow-up-").unwrap();
     output_until(&mut master, |text| {
         text.contains("@follow-up-a.txt") && text.contains("@follow-up-b.txt")
     });
@@ -4373,14 +5316,14 @@ fn check_setting_cycle(
     master.write_all(b"\r-draft").unwrap();
     output_until(&mut master, |text| text.contains("sample-a-draft"));
 
-    master.write_all(b"\x15/se\t").unwrap();
+    master.write_all(b"\x15/se").unwrap();
     output_until(&mut master, |text| {
         text.contains("Autocomplete") && text.contains("/settings")
     });
     master.write_all(b"\x1b[B\t suffix").unwrap();
     output_until(&mut master, |text| text.contains("/settings suffix"));
 
-    master.write_all(b"\x15/se\t").unwrap();
+    master.write_all(b"\x15/se").unwrap();
     output_until(&mut master, |text| {
         text.contains("Autocomplete") && text.contains("/settings")
     });

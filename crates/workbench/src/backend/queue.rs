@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
-use super::{ControlState, Request, SessionSnapshot, control_response, output};
+use super::{ControlState, Request, RpcSelectionHooks, SessionSnapshot, control_response, output};
 
 pub(super) struct Processor {
     pub commands: mpsc::Sender<Request>,
@@ -23,6 +23,7 @@ pub(super) struct Processor {
     pub resources_ready: tokio::sync::watch::Receiver<bool>,
     pub registry: Registry,
     pub lifecycle_timeout: Duration,
+    pub(super) rpc_selection_hooks: Option<RpcSelectionHooks>,
     pub trace: bool,
 }
 

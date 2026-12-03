@@ -346,6 +346,15 @@ pub(crate) fn enabled(registry: &Registry) -> bool {
         .any(|extension| extension.handles_lifecycle())
 }
 
+/// Whether delivery completed within the lifecycle budget.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LifecycleNotificationOutcome {
+    /// Delivery finished. Individual extension errors are reported to the observer.
+    Completed,
+    /// The lifecycle runner's deadline expired while delivering the event.
+    TimedOut,
+}
+
 pub async fn notify(
     registry: &Registry,
     event: LifecycleEvent,
@@ -353,7 +362,27 @@ pub async fn notify(
     timeout: Duration,
     observer: &mut Observer<'_>,
 ) {
-    notify_filtered(registry, event, states, timeout, observer, |_| true).await;
+    notify_with_outcome(registry, event, states, timeout, observer).await;
+}
+
+/// Deliver the event and return the lifecycle runner's deadline outcome.
+pub async fn notify_with_outcome(
+    registry: &Registry,
+    event: LifecycleEvent,
+    states: &ExtensionStates,
+    timeout: Duration,
+    observer: &mut Observer<'_>,
+) -> LifecycleNotificationOutcome {
+    notify_inner(
+        registry,
+        event,
+        states,
+        timeout,
+        (observer, &mut |_| true, None, None),
+        None,
+        None,
+    )
+    .await
 }
 
 #[doc(hidden)]
@@ -501,6 +530,8 @@ impl ToolHost for LifecycleUiHost {
                     | crate::UiRequest::GetTheme { .. }
                     | crate::UiRequest::GetActiveTheme
                     | crate::UiRequest::SetTheme { .. }
+                    | crate::UiRequest::SetAutocompleteProvider { .. }
+                    | crate::UiRequest::SetAutocompleteCallback { .. }
             )
         {
             return Err("lifecycle presentation does not support prompts".into());
@@ -708,7 +739,7 @@ async fn notify_session_callback(
                         Some(ActiveHost::Shared(host)),
                         compaction,
                     )
-                    .await
+                    .await;
                 }
                 None => {
                     deliver_mcp_changes(registry, &states, timeout, &mut collect, Some(host)).await
@@ -900,8 +931,8 @@ async fn notify_inner(
     (observer, include, ui, progress): LifecycleObservers<'_, '_>,
     host: Option<ActiveHost>,
     compaction: Option<(crate::CompactionTrigger, Option<serde_json::Value>)>,
-) {
-    notify_inner_once(
+) -> LifecycleNotificationOutcome {
+    let outcome = notify_inner_once(
         registry,
         event,
         states,
@@ -916,6 +947,7 @@ async fn notify_inner(
         ActiveHost::AgentStart { mcp, .. } => mcp,
     });
     deliver_mcp_changes(registry, states, timeout, observer, mcp_host).await;
+    outcome
 }
 
 async fn deliver_mcp_changes(
@@ -966,7 +998,7 @@ async fn notify_inner_once(
     (observer, include, ui, progress): LifecycleObservers<'_, '_>,
     host: Option<ActiveHost>,
     compaction: Option<(crate::CompactionTrigger, Option<serde_json::Value>)>,
-) {
+) -> LifecycleNotificationOutcome {
     use std::sync::atomic::Ordering::Relaxed;
 
     let budget = timeout.min(Duration::from_secs(10));
@@ -997,6 +1029,7 @@ async fn notify_inner_once(
         }
         _ => true,
     });
+    let mut outcome = LifecycleNotificationOutcome::Completed;
     for (index, extension) in extensions.enumerate().skip(completed) {
         let result = platform_time::timeout_at(
             deadline,
@@ -1095,7 +1128,10 @@ async fn notify_inner_once(
         let error = match result {
             Ok(Ok(())) => continue,
             Ok(Err(error)) => error,
-            Err(_) => "lifecycle hook timed out".into(),
+            Err(_) => {
+                outcome = LifecycleNotificationOutcome::TimedOut;
+                "lifecycle hook timed out".into()
+            }
         };
         observer(Notification::ExtensionLifecycleError {
             extension: extension.id(),
@@ -1103,6 +1139,7 @@ async fn notify_inner_once(
             message: &error,
         });
     }
+    outcome
 }
 
 struct McpOnlyHost;

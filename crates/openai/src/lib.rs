@@ -1,6 +1,7 @@
 //! OpenAI Responses transport for ChatGPT plan OAuth credentials.
 //!
 //! Credential acquisition and renewal are the responsibility of the caller.
+mod argument_json;
 mod codex_ws;
 mod grammar;
 pub mod oauth;
@@ -195,9 +196,9 @@ impl PreparedResponsesRequest {
             .with_session_cache_key(external_id)
             .with_session_routing(external_id)?;
         let stream = client
-            .stream_enriched_with_tools(self.request, Some(self.wire_tools))
+            .stream_detailed_with_tools(self.request, Some(self.wire_tools))
             .await?;
-        Ok(Box::pin(stream.map(|event| event.map(Into::into))))
+        Ok(stream)
     }
 
     /// Dispatch as a summary without reusing the session cache.
@@ -205,9 +206,9 @@ impl PreparedResponsesRequest {
         let stream = self
             .client
             .without_cache()
-            .stream_enriched_with_tools(self.request, Some(self.wire_tools))
+            .stream_detailed_with_tools(self.request, Some(self.wire_tools))
             .await?;
-        Ok(Box::pin(stream.map(|event| event.map(Into::into))))
+        Ok(stream)
     }
 }
 
@@ -1545,6 +1546,20 @@ fn response_error(code: Option<&str>, status: Option<reqwest::StatusCode>) -> Er
     }
 }
 
+fn completion_argument_suffix<'a>(
+    current: &str,
+    incoming: &'a str,
+    has_snapshot: bool,
+) -> Result<&'a str> {
+    let suffix = incoming.strip_prefix(current);
+    if (!has_snapshot && suffix.is_some()) || argument_json::equivalent(current, incoming) {
+        return Ok(suffix.unwrap_or_default());
+    }
+    Err(Error::Model(
+        "OpenAI tool call changed during stream".into(),
+    ))
+}
+
 #[async_trait::async_trait]
 impl Model for OpenAiResponses {
     async fn prepare_context<'a>(
@@ -1846,20 +1861,23 @@ impl Model for OpenAiResponses {
     }
 
     async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
-        let stream = self.stream_enriched(request).await?;
-        Ok(Box::pin(stream.filter_map(|event| async move {
-            match event {
-                Ok(pi_rs_core::EnrichedModelEvent::Legacy(event)) => Some(Ok(event)),
-                Ok(pi_rs_core::EnrichedModelEvent::TextDelta { delta, .. }) => {
-                    Some(Ok(ModelEvent::Text(delta)))
-                }
-                Ok(pi_rs_core::EnrichedModelEvent::ReasoningDelta { delta, .. }) => {
-                    Some(Ok(ModelEvent::Reasoning(delta)))
-                }
-                Ok(_) => None,
-                Err(error) => Some(Err(error)),
-            }
-        })))
+        Ok(pi_rs_core::legacy_model_events(
+            self.stream_detailed_with_tools(request, None).await?,
+        ))
+    }
+
+    async fn stream_detailed_in_session_with_identity(
+        &self,
+        _request_id: uuid::Uuid,
+        _session_id: uuid::Uuid,
+        external_id: &str,
+        request: ModelRequest,
+    ) -> Result<pi_rs_core::DetailedModelStream> {
+        self.clone()
+            .with_session_cache_key(external_id)
+            .with_session_routing(external_id)?
+            .stream_detailed_with_tools(request, None)
+            .await
     }
 
     async fn stream_enriched_in_session_with_identity(
@@ -1899,9 +1917,9 @@ impl Model for OpenAiResponses {
             .clone()
             .with_session_cache_key(external_id)
             .with_session_routing(external_id)?
-            .stream_enriched_with_tools(request, Some(tools))
+            .stream_detailed_with_tools(request, Some(tools))
             .await?;
-        Ok(Box::pin(stream.map(|event| event.map(Into::into))))
+        Ok(stream)
     }
 
     async fn stream_detailed_summary_with_tool_declarations(
@@ -1916,16 +1934,16 @@ impl Model for OpenAiResponses {
         let stream = self
             .clone()
             .without_cache()
-            .stream_enriched_with_tools(request, Some(tools))
+            .stream_detailed_with_tools(request, Some(tools))
             .await?;
-        Ok(Box::pin(stream.map(|event| event.map(Into::into))))
+        Ok(stream)
     }
 }
 
 fn limit_visible_output(
-    mut stream: pi_rs_core::EnrichedModelStream,
+    mut stream: pi_rs_core::DetailedModelStream,
     allowance: u32,
-) -> pi_rs_core::EnrichedModelStream {
+) -> pi_rs_core::DetailedModelStream {
     use pi_rs_core::EnrichedModelEvent::{
         Legacy, ReasoningDelta, ReasoningEnd, TextDelta, TextEnd,
     };
@@ -1948,7 +1966,7 @@ fn limit_visible_output(
                 *previous = next;
                 added
             };
-            match &event {
+            match &event.event {
                 TextDelta { index, delta } => {
                     streamed_units = streamed_units.saturating_add(observe(&mut text, *index, delta, false));
                 }
@@ -2028,28 +2046,18 @@ impl OpenAiResponses {
     ) -> Result<ModelStream> {
         let tools = self.stream_only_constrained_tools(&request, declarations, supports_strict)?;
         let stream = self
-            .stream_enriched_with_tools(request, Some(tools))
+            .stream_detailed_with_tools(request, Some(tools))
             .await?;
-        Ok(Box::pin(stream.filter_map(|event| async move {
-            match event {
-                Ok(pi_rs_core::EnrichedModelEvent::Legacy(event)) => Some(Ok(event)),
-                Ok(pi_rs_core::EnrichedModelEvent::TextDelta { delta, .. }) => {
-                    Some(Ok(ModelEvent::Text(delta)))
-                }
-                Ok(pi_rs_core::EnrichedModelEvent::ReasoningDelta { delta, .. }) => {
-                    Some(Ok(ModelEvent::Reasoning(delta)))
-                }
-                Ok(_) => None,
-                Err(error) => Some(Err(error)),
-            }
-        })))
+        Ok(pi_rs_core::legacy_model_events(stream))
     }
 
     async fn stream_enriched(
         &self,
         request: ModelRequest,
     ) -> Result<pi_rs_core::EnrichedModelStream> {
-        self.stream_enriched_with_tools(request, None).await
+        Ok(pi_rs_core::enriched_model_events(
+            self.stream_detailed_with_tools(request, None).await?,
+        ))
     }
 
     async fn send_codex_sse<Attempt>(
@@ -2284,11 +2292,12 @@ impl OpenAiResponses {
         Ok((events, declared_sse))
     }
 
-    async fn stream_enriched_with_tools(
+    async fn stream_detailed_with_tools(
         &self,
         request: ModelRequest,
         tools: Option<ResponsesTools>,
-    ) -> Result<pi_rs_core::EnrichedModelStream> {
+    ) -> Result<pi_rs_core::DetailedModelStream> {
+        let tool_call_boundaries = pi_rs_core::model_tool_call_boundaries_requested();
         let max_output_tokens = request.max_output_tokens;
         let model = request.model.clone();
         let replay_provider = self.replay_provider(&model);
@@ -2437,9 +2446,12 @@ impl OpenAiResponses {
             Some(source) => (source, true),
             None => self.open_sse(&body, headers, &error_secrets).await?,
         };
-        let stream: pi_rs_core::EnrichedModelStream = Box::pin(async_stream::try_stream! {
+        let stream: pi_rs_core::DetailedModelStream = Box::pin(async_stream::try_stream! {
             let mut started = false;
             let mut calls: BTreeMap<u64, ToolCall> = BTreeMap::new();
+            let mut closed_grammar_calls = BTreeSet::new();
+            let mut closed_function_calls = BTreeSet::new();
+            let mut function_snapshots = BTreeSet::new();
             let mut grammar_inputs: BTreeMap<u64, grammar::Input> = BTreeMap::new();
             let mut reasoning: BTreeMap<u64, String> = BTreeMap::new();
             let mut text_items: BTreeMap<u64, String> = BTreeMap::new();
@@ -2463,20 +2475,20 @@ impl OpenAiResponses {
                 match kind {
                     "response.output_item.added" if event["item"]["type"] == "reasoning" => {
                         let index = event["output_index"].as_u64().ok_or_else(|| Error::Model("invalid OpenAI reasoning index".into()))?;
-                        yield pi_rs_core::EnrichedModelEvent::ReasoningStart { index };
+                        yield (pi_rs_core::EnrichedModelEvent::ReasoningStart { index }).into();
                     }
                     "response.output_item.added" if event["item"]["type"] == "message" => {
                         let index = event["output_index"].as_u64().ok_or_else(|| Error::Model("invalid OpenAI text index".into()))?;
                         text_items.entry(index).or_default();
-                        yield pi_rs_core::EnrichedModelEvent::TextStart { index };
+                        yield (pi_rs_core::EnrichedModelEvent::TextStart { index }).into();
                     }
                     "response.output_text.delta" | "response.refusal.delta" => {
                         let delta = field(&event,"delta")?;
                         if let Some(index) = event["output_index"].as_u64() {
                             text_items.entry(index).or_default().push_str(delta);
-                            yield pi_rs_core::EnrichedModelEvent::TextDelta { index, delta: delta.into() };
+                            yield (pi_rs_core::EnrichedModelEvent::TextDelta { index, delta: delta.into() }).into();
                         } else {
-                            yield pi_rs_core::EnrichedModelEvent::Legacy(ModelEvent::Text(delta.into()));
+                            yield (pi_rs_core::EnrichedModelEvent::Legacy(ModelEvent::Text(delta.into()))).into();
                         }
                     }
                     "response.output_item.done" if event["item"]["type"] == "message" => {
@@ -2486,14 +2498,14 @@ impl OpenAiResponses {
                             Some("refusal") => part["refusal"].as_str(),
                             _ => None,
                         }).collect::<String>()).unwrap_or_else(|| text_items.get(&index).cloned().unwrap_or_default());
-                        yield pi_rs_core::EnrichedModelEvent::TextEnd { index, content };
+                        yield (pi_rs_core::EnrichedModelEvent::TextEnd { index, content }).into();
                     }
-                    "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => { let text = field(&event,"delta")?; let index = event["output_index"].as_u64().ok_or_else(|| Error::Model("invalid OpenAI reasoning index".into()))?; reasoning.entry(index).or_default().push_str(text); yield pi_rs_core::EnrichedModelEvent::ReasoningDelta { index, delta:text.into() }; },
+                    "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => { let text = field(&event,"delta")?; let index = event["output_index"].as_u64().ok_or_else(|| Error::Model("invalid OpenAI reasoning index".into()))?; reasoning.entry(index).or_default().push_str(text); yield (pi_rs_core::EnrichedModelEvent::ReasoningDelta { index, delta:text.into() }).into(); },
                     "response.reasoning_summary_part.done" => {
                         let index = event["output_index"].as_u64().ok_or_else(|| Error::Model("invalid OpenAI reasoning index".into()))?;
                         if let Some(text) = reasoning.get_mut(&index) {
                             text.push_str("\n\n");
-                            yield pi_rs_core::EnrichedModelEvent::ReasoningDelta { index, delta:"\n\n".into() };
+                            yield (pi_rs_core::EnrichedModelEvent::ReasoningDelta { index, delta:"\n\n".into() }).into();
                         }
                     }
                     "response.output_item.done" if event["item"]["type"] == "reasoning" => {
@@ -2505,14 +2517,14 @@ impl OpenAiResponses {
                         let index = event["output_index"].as_u64().ok_or_else(|| Error::Model("invalid OpenAI reasoning index".into()))?;
                         let content = if finalized.is_empty() { reasoning.get(&index).cloned().unwrap_or_default() } else { finalized };
                         reasoning.insert(index, content.clone());
-                        yield pi_rs_core::EnrichedModelEvent::ReasoningEnd { index, content };
+                        yield (pi_rs_core::EnrichedModelEvent::ReasoningEnd { index, content }).into();
                     }
                     "response.output_item.added" if event["item"]["type"] == "custom_tool_call" => {
                         let index = event["output_index"].as_u64().ok_or_else(|| Error::Model("invalid OpenAI tool index".into()))?;
                         let (input, call) = grammar::Input::start(&event["item"], &tools.grammar_inputs)?;
                         if calls.insert(index, call.clone()).is_some() { Err(Error::Model("duplicate OpenAI tool index".into()))?; }
                         grammar_inputs.insert(index, input);
-                        yield pi_rs_core::EnrichedModelEvent::Legacy(ModelEvent::ToolCallDelta(ToolCallDelta { index, id:call.id, name:call.name, arguments:call.arguments }));
+                        yield (pi_rs_core::EnrichedModelEvent::Legacy(ModelEvent::ToolCallDelta(ToolCallDelta { index, id:call.id, name:call.name, arguments:call.arguments }))).into();
                     }
                     "response.custom_tool_call_input.delta" | "response.custom_tool_call_input.done" | "response.output_item.done"
                         if kind != "response.output_item.done" || event["item"]["type"] == "custom_tool_call" => {
@@ -2524,7 +2536,7 @@ impl OpenAiResponses {
                             let (input, call) = grammar::Input::start(item, &tools.grammar_inputs)?;
                             slot.insert(call.clone());
                             grammar_inputs.insert(index, input);
-                            yield pi_rs_core::EnrichedModelEvent::Legacy(ModelEvent::ToolCallDelta(ToolCallDelta { index, id:call.id, name:call.name, arguments:call.arguments }));
+                            yield (pi_rs_core::EnrichedModelEvent::Legacy(ModelEvent::ToolCallDelta(ToolCallDelta { index, id:call.id, name:call.name, arguments:call.arguments }))).into();
                         }
                         let input = grammar_inputs.get_mut(&index).ok_or_else(|| Error::Model("unknown OpenAI grammar tool call".into()))?;
                         let call = calls.get_mut(&index).expect("grammar tool call slot");
@@ -2534,7 +2546,11 @@ impl OpenAiResponses {
                         } else {
                             input.finish(call, item["input"].as_str().ok_or_else(|| Error::Model("invalid OpenAI tool input".into()))?)?
                         };
-                        if !delta.is_empty() { yield pi_rs_core::EnrichedModelEvent::Legacy(ModelEvent::ToolCallDelta(ToolCallDelta { index, id:String::new(), name:String::new(), arguments:delta })); }
+                        if closed_grammar_calls.contains(&index) && !delta.is_empty() { Err(Error::Model("OpenAI tool arguments changed after item closure".into()))?; }
+                        if !delta.is_empty() { yield (pi_rs_core::EnrichedModelEvent::Legacy(ModelEvent::ToolCallDelta(ToolCallDelta { index, id:String::new(), name:String::new(), arguments:delta }))).into(); }
+                        if kind == "response.output_item.done" && tool_call_boundaries && closed_grammar_calls.insert(index) {
+                            yield pi_rs_core::DetailedModelEvent::tool_call_end(index, call.clone());
+                        }
                     }
                     "response.output_item.added" if event["item"]["type"] == "function_call" => {
                         let index = event["output_index"].as_u64().ok_or_else(|| Error::Model("invalid OpenAI tool index".into()))?;
@@ -2544,14 +2560,15 @@ impl OpenAiResponses {
                         let call = ToolCall { id:field(item,"call_id")?.into(), name:field(item,"name")?.into(), arguments:initial.into() };
                         if tools.grammar_inputs.contains_key(&call.name) { Err(Error::Model("OpenAI grammar tool returned as a function".into()))?; }
                         if calls.insert(index, call.clone()).is_some() { Err(Error::Model("duplicate OpenAI tool index".into()))?; }
-                        yield pi_rs_core::EnrichedModelEvent::Legacy(ModelEvent::ToolCallDelta(ToolCallDelta { index, id:call.id, name:call.name, arguments:call.arguments }));
+                        yield (pi_rs_core::EnrichedModelEvent::Legacy(ModelEvent::ToolCallDelta(ToolCallDelta { index, id:call.id, name:call.name, arguments:call.arguments }))).into();
                     }
                     "response.function_call_arguments.delta" => {
                         let index = event["output_index"].as_u64().ok_or_else(|| Error::Model("invalid OpenAI tool index".into()))?;
                         if grammar_inputs.contains_key(&index) { Err(Error::Model("OpenAI grammar tool returned function arguments".into()))?; }
                         let delta = field(&event,"delta")?;
+                        if closed_function_calls.contains(&index) { continue; }
                         calls.get_mut(&index).ok_or_else(|| Error::Model("unknown OpenAI tool call".into()))?.arguments.push_str(delta);
-                        yield pi_rs_core::EnrichedModelEvent::Legacy(ModelEvent::ToolCallDelta(ToolCallDelta { index, id:String::new(), name:String::new(), arguments:delta.into() }));
+                        yield (pi_rs_core::EnrichedModelEvent::Legacy(ModelEvent::ToolCallDelta(ToolCallDelta { index, id:String::new(), name:String::new(), arguments:delta.into() }))).into();
                     }
                     "response.function_call_arguments.done" | "response.output_item.done" if event["type"] == "response.function_call_arguments.done" || event["item"]["type"] == "function_call" => {
                         let index = event["output_index"].as_u64().ok_or_else(|| Error::Model("invalid OpenAI tool index".into()))?;
@@ -2559,11 +2576,40 @@ impl OpenAiResponses {
                         if grammar_inputs.contains_key(&index) { Err(Error::Model("OpenAI grammar tool returned function arguments".into()))?; }
                         let call = calls.get_mut(&index).ok_or_else(|| Error::Model("unknown OpenAI tool call".into()))?;
                         if item.get("call_id").is_some_and(|id| id != &call.id) || item.get("name").is_some_and(|name| name != &call.name) { Err(Error::Model("OpenAI tool call changed during stream".into()))?; }
-                        if let Some(value) = item.get("arguments") {
-                            let final_arguments = value.as_str().ok_or_else(|| Error::Model("invalid OpenAI tool arguments".into()))?;
-                            let suffix = final_arguments.strip_prefix(&call.arguments).ok_or_else(|| Error::Model("OpenAI tool call changed during stream".into()))?.to_owned();
-                            call.arguments.push_str(&suffix);
-                            if !suffix.is_empty() { yield pi_rs_core::EnrichedModelEvent::Legacy(ModelEvent::ToolCallDelta(ToolCallDelta { index, id:String::new(), name:String::new(), arguments:suffix })); }
+                        if closed_function_calls.contains(&index) { continue; }
+                        let item_done = kind == "response.output_item.done";
+                        let replacement = match item.get("arguments") {
+                            None => None,
+                            Some(Value::Null) if item_done => None,
+                            Some(Value::String(arguments)) if item_done && arguments.is_empty() => None,
+                            Some(value) => Some(value.as_str().ok_or_else(|| Error::Model("invalid OpenAI tool arguments".into()))?),
+                        };
+                        let arguments = replacement.unwrap_or(&call.arguments);
+                        let complete = serde_json::from_str::<&serde_json::value::RawValue>(arguments).is_ok();
+                        // A closed item can omit its arguments. In that case, finalize the
+                        // accumulated bytes only when they form a complete JSON value.
+                        // Some compatible servers supply the rest at response.completed.
+                        if item_done && !complete { continue; }
+                        if let Some(arguments) = replacement.filter(|arguments| !arguments.is_empty()) {
+                            let suffix = arguments.strip_prefix(&call.arguments).unwrap_or_default();
+                            call.arguments.clear();
+                            call.arguments.push_str(arguments);
+                            if !item_done {
+                                if complete {
+                                    function_snapshots.insert(index);
+                                } else {
+                                    function_snapshots.remove(&index);
+                                }
+                            }
+                            // A replacement has no append-only delta. Complete and the
+                            // detailed End carry the provider's authoritative snapshot.
+                            if !suffix.is_empty() { yield (pi_rs_core::EnrichedModelEvent::Legacy(ModelEvent::ToolCallDelta(ToolCallDelta { index, id:String::new(), name:String::new(), arguments:suffix.to_owned() }))).into(); }
+                        }
+                        if item_done {
+                            closed_function_calls.insert(index);
+                            if tool_call_boundaries {
+                                yield pi_rs_core::DetailedModelEvent::tool_call_end(index, call.clone());
+                            }
                         }
                     }
                     "response.completed" | "response.incomplete" => {
@@ -2586,12 +2632,20 @@ impl OpenAiResponses {
                                 input.finish(call, item["input"].as_str().ok_or_else(|| Error::Model("invalid OpenAI tool input".into()))?)?
                             } else {
                                 if item["type"] != "function_call" { Err(Error::Model("OpenAI tool call changed during stream".into()))?; }
+                                if closed_function_calls.contains(index)
+                                    || (finish_reason == "length" && function_snapshots.contains(index))
+                                {
+                                    continue;
+                                }
                                 let final_arguments = field(item, "arguments")?;
-                                let suffix = final_arguments.strip_prefix(&call.arguments).ok_or_else(|| Error::Model("OpenAI tool call changed during stream".into()))?.to_owned();
-                                call.arguments.push_str(&suffix);
-                                suffix
+                                let suffix = completion_argument_suffix(
+                                    &call.arguments, final_arguments, function_snapshots.contains(index),
+                                )?;
+                                call.arguments.push_str(suffix);
+                                suffix.to_owned()
                             };
-                            if !suffix.is_empty() { yield pi_rs_core::EnrichedModelEvent::Legacy(ModelEvent::ToolCallDelta(ToolCallDelta { index:*index, id:String::new(), name:String::new(), arguments:suffix })); }
+                            if closed_grammar_calls.contains(index) && !suffix.is_empty() { Err(Error::Model("OpenAI tool arguments changed after item closure".into()))?; }
+                            if !suffix.is_empty() { yield (pi_rs_core::EnrichedModelEvent::Legacy(ModelEvent::ToolCallDelta(ToolCallDelta { index:*index, id:String::new(), name:String::new(), arguments:suffix }))).into(); }
                         }
                         let usage = response["usage"]["input_tokens"].as_u64().zip(response["usage"]["output_tokens"].as_u64()).map(|(input_tokens,output_tokens)| Usage { input_tokens, output_tokens });
                         let identity = ResolvedModelIdentity { provider:provider.clone(), model:model.clone() };
@@ -2601,15 +2655,28 @@ impl OpenAiResponses {
                                 identity: if api == pi_rs_core::ModelApi::OpenaiCodexResponses {
                                     ResolvedModelIdentity { provider: edited_scope.clone(), model: model.clone() }
                                 } else { ResolvedModelIdentity { provider: replay_provider.clone(), model: model.clone() } },
-                                blocks: if finish_reason == "length" { Vec::new() } else { output.clone() },
+                                blocks: if finish_reason == "length" {
+                                    Vec::new()
+                                } else {
+                                    let mut blocks = output.clone();
+                                    let tool_blocks = blocks.iter_mut().filter(|block| {
+                                        matches!(block["type"].as_str(), Some("function_call" | "custom_tool_call"))
+                                    });
+                                    for (block, (index, call)) in tool_blocks.zip(&calls) {
+                                        if closed_function_calls.contains(index) && block["arguments"] != call.arguments {
+                                            block["arguments"] = Value::String(call.arguments.clone());
+                                        }
+                                    }
+                                    blocks
+                                },
                             };
                             if let Some(effort) = active_effort.as_deref() {
                                 replay.record_openai_effort(effort);
                             }
                             Box::new(replay)
                         });
-                        yield pi_rs_core::EnrichedModelEvent::Legacy(ModelEvent::Metadata(ModelMetadata { provider_api:Some(api), replay_identity:Some(ResolvedModelIdentity { provider: edited_scope.clone(), model: model.clone() }), resolved_model:Some(identity.clone()), finish_reason:Some(finish_reason.into()), reasoning:(!reasoning.is_empty()).then_some(reasoning), replay, ..response_metadata(api, &model, requested_service_tier.as_deref(), response) }));
-                        yield pi_rs_core::EnrichedModelEvent::Legacy(ModelEvent::Complete { calls:calls.into_values().collect(), usage });
+                        yield (pi_rs_core::EnrichedModelEvent::Legacy(ModelEvent::Metadata(ModelMetadata { provider_api:Some(api), replay_identity:Some(ResolvedModelIdentity { provider: edited_scope.clone(), model: model.clone() }), resolved_model:Some(identity.clone()), finish_reason:Some(finish_reason.into()), reasoning:(!reasoning.is_empty()).then_some(reasoning), replay, ..response_metadata(api, &model, requested_service_tier.as_deref(), response) }))).into();
+                        yield (pi_rs_core::EnrichedModelEvent::Legacy(ModelEvent::Complete { calls:calls.into_values().collect(), usage })).into();
                         return;
                     }
                     "response.failed" | "error" => {
@@ -2653,6 +2720,16 @@ impl OpenAiResponses {
 
 #[cfg(test)]
 mod tests {
+    fn limit_enriched_output(
+        stream: pi_rs_core::EnrichedModelStream,
+        allowance: u32,
+    ) -> pi_rs_core::EnrichedModelStream {
+        pi_rs_core::enriched_model_events(super::limit_visible_output(
+            Box::pin(stream.map(|event| event.map(Into::into))),
+            allowance,
+        ))
+    }
+
     #[tokio::test]
     async fn codex_sse_retries_transient_errors_and_preserves_terminal_limits() {
         for (max_retries, status, retry_headers, body, attempts) in [
@@ -3124,7 +3201,7 @@ mod tests {
                 delta: "x".repeat(260),
             }),
         ];
-        let mut stream = limit_visible_output(Box::pin(futures_util::stream::iter(events)), 2);
+        let mut stream = limit_enriched_output(Box::pin(futures_util::stream::iter(events)), 2);
         assert!(matches!(stream.next().await, Some(Ok(TextDelta { .. }))));
         assert!(matches!(stream.next().await, Some(Ok(TextEnd { .. }))));
         assert!(matches!(stream.next().await, Some(Err(Error::Budget))));
@@ -3146,7 +3223,7 @@ mod tests {
             )),
         ];
         let mut stream =
-            limit_visible_output(Box::pin(futures_util::stream::iter(replaced_text)), 1);
+            limit_enriched_output(Box::pin(futures_util::stream::iter(replaced_text)), 1);
         assert!(stream.next().await.unwrap().is_ok());
         assert!(stream.next().await.unwrap().is_ok());
         assert!(stream.next().await.unwrap().is_ok());
@@ -3168,7 +3245,7 @@ mod tests {
             )),
         ];
         let mut stream =
-            limit_visible_output(Box::pin(futures_util::stream::iter(with_thought)), 1);
+            limit_enriched_output(Box::pin(futures_util::stream::iter(with_thought)), 1);
         assert!(stream.next().await.unwrap().is_ok());
         assert!(stream.next().await.unwrap().is_ok());
         assert!(stream.next().await.unwrap().is_ok());
@@ -3185,7 +3262,7 @@ mod tests {
                 },
             )),
         ];
-        let mut stream = limit_visible_output(Box::pin(futures_util::stream::iter(unreported)), 2);
+        let mut stream = limit_enriched_output(Box::pin(futures_util::stream::iter(unreported)), 2);
         assert!(matches!(stream.next().await, Some(Ok(TextDelta { .. }))));
         assert!(matches!(stream.next().await, Some(Err(Error::Budget))));
 
@@ -3210,7 +3287,7 @@ mod tests {
                 },
             )),
         ];
-        let mut stream = limit_visible_output(Box::pin(futures_util::stream::iter(formatted)), 1);
+        let mut stream = limit_enriched_output(Box::pin(futures_util::stream::iter(formatted)), 1);
         assert!(stream.next().await.unwrap().is_ok());
         assert!(stream.next().await.unwrap().is_ok());
 
@@ -3228,7 +3305,7 @@ mod tests {
             }),
             Ok(completion),
         ];
-        let mut stream = limit_visible_output(Box::pin(futures_util::stream::iter(reported)), 2);
+        let mut stream = limit_enriched_output(Box::pin(futures_util::stream::iter(reported)), 2);
         assert!(matches!(stream.next().await, Some(Ok(TextDelta { .. }))));
         assert!(matches!(
             stream.next().await,
@@ -4601,10 +4678,12 @@ mod tests {
                 input_property: "path".into(),
             }
         );
-        let mut stream = client
-            .stream_enriched_with_tools(req.clone(), Some(prepared.wire_tools))
-            .await
-            .unwrap();
+        let mut stream = pi_rs_core::enriched_model_events(
+            client
+                .stream_detailed_with_tools(req.clone(), Some(prepared.wire_tools))
+                .await
+                .unwrap(),
+        );
         let mut fragments = String::new();
         let mut calls = Vec::new();
         let mut replay = None;
@@ -4806,14 +4885,15 @@ mod tests {
         assert_eq!(fallback.wire_tools.declarations[0]["type"], "function");
     }
 
-    #[tokio::test]
-    async fn final_tool_arguments_can_arrive_on_item_or_completion() {
+    fn tool_argument_fixture(
+        replies: Vec<Vec<Value>>,
+    ) -> (OpenAiResponses, std::thread::JoinHandle<()>) {
         use std::io::{Read, Write};
-        for item_done in [false, true] {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let address = listener.local_addr().unwrap();
-            listener.set_nonblocking(true).unwrap();
-            let server = std::thread::spawn(move || {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            for events in replies {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
                 let mut socket = loop {
                     match listener.accept() {
@@ -4832,39 +4912,448 @@ mod tests {
                     .set_read_timeout(Some(std::time::Duration::from_secs(5)))
                     .unwrap();
                 let _ = socket.read(&mut [0; 8192]).unwrap();
-                let final_arguments = r#"{"path":"hello"}"#;
-                let item = json!({"type":"function_call","call_id":"c1","name":"read","arguments":final_arguments});
-                let mut events = vec![
-                    json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"c1","name":"read","arguments":"{\"path\":"}}),
-                ];
-                if item_done {
-                    events.push(
-                        json!({"type":"response.output_item.done","output_index":0,"item":item}),
-                    );
-                }
-                events.push(json!({"type":"response.completed","response":{"status":"completed","output":[item]}}));
-                let events = events
+                let body = events
                     .iter()
                     .map(|event| format!("data: {event}\n\n"))
                     .collect::<String>();
-                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}", events.len()).unwrap();
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let model =
+            OpenAiResponses::new_api(&format!("http://{address}/responses"), "fixture".into())
+                .unwrap();
+        (model, server)
+    }
+
+    #[derive(Default)]
+    struct ArgumentEvents<'a> {
+        initial: &'a str,
+        arguments_done: Option<&'a str>,
+        late_delta: Option<&'a str>,
+        item_done: Option<&'a str>,
+        terminal: &'a str,
+        limited: bool,
+    }
+
+    impl ArgumentEvents<'_> {
+        fn events(&self) -> Vec<Value> {
+            let item = |arguments| json!({"type":"function_call", "call_id":"c1", "name":"read", "arguments":arguments});
+            let mut events = vec![
+                json!({"type":"response.output_item.added","output_index":0,"item":item(self.initial)}),
+            ];
+            if let Some(arguments) = self.arguments_done {
+                events.push(json!({
+                    "type":"response.function_call_arguments.done","output_index":0,"arguments":arguments
+                }));
+            }
+            if let Some(delta) = self.late_delta {
+                events.push(json!({
+                    "type":"response.function_call_arguments.delta","output_index":0,"delta":delta
+                }));
+            }
+            if let Some(arguments) = self.item_done {
+                events.push(json!({
+                    "type":"response.output_item.done","output_index":0,"item":item(arguments)
+                }));
+            }
+            let output = [item(self.terminal)];
+            events.push(if self.limited {
+                json!({"type":"response.incomplete","response":{
+                    "status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":output
+                }})
+            } else {
+                json!({"type":"response.completed","response":{"status":"completed","output":output}})
             });
-            let model =
-                OpenAiResponses::new_api(&format!("http://{address}/responses"), "fixture".into())
-                    .unwrap();
-            let mut stream = model.stream(request()).await.unwrap();
-            let mut emitted = String::new();
-            let mut completed = None;
-            while let Some(event) = stream.next().await {
-                match event.unwrap() {
-                    ModelEvent::ToolCallDelta(delta) => emitted.push_str(&delta.arguments),
-                    ModelEvent::Complete { calls, .. } => completed = Some(calls),
-                    _ => {}
+            events
+        }
+    }
+
+    #[tokio::test]
+    async fn item_snapshots_override_provisional_arguments_and_terminal_output() {
+        const BEFORE: &str = r#"{"x":18446744073709551616,"y":-12.5}"#;
+        const CORRECTED: &str = r#"{"y":-125e-1,"x":18446744073709551617}"#;
+        const REFORMATTED: &str = r#"{ "y": -125e-1, "x": 184467440737095516160e-1 }"#;
+
+        for (wire, deltas, final_arguments, boundary) in [
+            (
+                ArgumentEvents {
+                    initial: r#"{"x":"#,
+                    terminal: BEFORE,
+                    ..Default::default()
+                },
+                BEFORE,
+                BEFORE,
+                None,
+            ),
+            (
+                ArgumentEvents {
+                    initial: r#"{"x":"#,
+                    item_done: Some(""),
+                    terminal: BEFORE,
+                    ..Default::default()
+                },
+                BEFORE,
+                BEFORE,
+                None,
+            ),
+            (
+                ArgumentEvents {
+                    item_done: Some(r#"{"x":"#),
+                    terminal: BEFORE,
+                    ..Default::default()
+                },
+                BEFORE,
+                BEFORE,
+                None,
+            ),
+            (
+                ArgumentEvents {
+                    initial: r#"{"x":"#,
+                    item_done: Some(BEFORE),
+                    terminal: BEFORE,
+                    ..Default::default()
+                },
+                BEFORE,
+                BEFORE,
+                Some(BEFORE),
+            ),
+            (
+                ArgumentEvents {
+                    arguments_done: Some(BEFORE),
+                    late_delta: Some(" "),
+                    item_done: Some(REFORMATTED),
+                    terminal: BEFORE,
+                    ..Default::default()
+                },
+                concat!(r#"{"x":18446744073709551616,"y":-12.5}"#, " "),
+                REFORMATTED,
+                Some(REFORMATTED),
+            ),
+            (
+                ArgumentEvents {
+                    arguments_done: Some(BEFORE),
+                    late_delta: Some("late"),
+                    item_done: Some(CORRECTED),
+                    terminal: BEFORE,
+                    ..Default::default()
+                },
+                concat!(r#"{"x":18446744073709551616,"y":-12.5}"#, "late"),
+                CORRECTED,
+                Some(CORRECTED),
+            ),
+            (
+                ArgumentEvents {
+                    initial: BEFORE,
+                    arguments_done: Some(CORRECTED),
+                    item_done: Some(CORRECTED),
+                    terminal: BEFORE,
+                    ..Default::default()
+                },
+                BEFORE,
+                CORRECTED,
+                Some(CORRECTED),
+            ),
+            (
+                ArgumentEvents {
+                    arguments_done: Some(BEFORE),
+                    item_done: Some(CORRECTED),
+                    terminal: BEFORE,
+                    limited: true,
+                    ..Default::default()
+                },
+                BEFORE,
+                CORRECTED,
+                Some(CORRECTED),
+            ),
+            (
+                ArgumentEvents {
+                    arguments_done: Some(BEFORE),
+                    late_delta: Some(" "),
+                    terminal: CORRECTED,
+                    limited: true,
+                    ..Default::default()
+                },
+                concat!(r#"{"x":18446744073709551616,"y":-12.5}"#, " "),
+                concat!(r#"{"x":18446744073709551616,"y":-12.5}"#, " "),
+                None,
+            ),
+        ] {
+            for detailed in [false, true] {
+                let (model, server) = tool_argument_fixture(vec![wire.events()]);
+                let mut stream = open_argument_fixture(&model, detailed).await;
+                let mut emitted = String::new();
+                let mut closed = None;
+                let mut completed = None;
+                let mut metadata = None;
+                while let Some(event) = stream.next().await {
+                    let event = event.unwrap();
+                    if let Some((index, call)) = event.tool_call_end_ref() {
+                        assert_eq!(index, 0);
+                        assert!(completed.is_none());
+                        assert!(closed.replace(call.clone()).is_none());
+                    }
+                    match event.event {
+                        pi_rs_core::EnrichedModelEvent::Legacy(ModelEvent::ToolCallDelta(
+                            delta,
+                        )) => emitted.push_str(&delta.arguments),
+                        pi_rs_core::EnrichedModelEvent::Legacy(ModelEvent::Complete {
+                            calls,
+                            ..
+                        }) => completed = Some(calls),
+                        pi_rs_core::EnrichedModelEvent::Legacy(ModelEvent::Metadata(value)) => {
+                            metadata = Some(value)
+                        }
+                        _ => {}
+                    }
+                }
+                server.join().unwrap();
+                assert_eq!(emitted, deltas);
+                assert_eq!(completed.unwrap()[0].arguments, final_arguments);
+                assert_eq!(
+                    closed.as_ref().map(|call| call.arguments.as_str()),
+                    if detailed { boundary } else { None }
+                );
+                let metadata = metadata.unwrap();
+                assert_eq!(
+                    metadata.finish_reason.as_deref(),
+                    Some(if wire.limited { "length" } else { "stop" })
+                );
+                if !wire.limited && boundary.is_some() {
+                    assert_eq!(
+                        metadata.replay.unwrap().blocks[0]["arguments"],
+                        final_arguments
+                    );
                 }
             }
-            assert_eq!(emitted, r#"{"path":"hello"}"#);
-            assert_eq!(completed.unwrap()[0].arguments, emitted);
-            server.join().unwrap();
+        }
+    }
+
+    async fn open_argument_fixture(
+        model: &OpenAiResponses,
+        detailed: bool,
+    ) -> pi_rs_core::DetailedModelStream {
+        if detailed {
+            pi_rs_core::with_model_tool_call_boundaries(
+                model.stream_detailed_with_tools(request(), None),
+            )
+            .await
+            .unwrap()
+        } else {
+            Box::pin(
+                model
+                    .stream(request())
+                    .await
+                    .unwrap()
+                    .map(|event| event.map(Into::into)),
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn completion_only_argument_fallback_still_compares_exactly() {
+        const BEFORE: &str = r#"{"n":18446744073709551616}"#;
+        const CHANGED: &str = r#"{"n":18446744073709551617}"#;
+        const EQUIVALENT: &str = r#"{ "n" : 184467440737095516160e-1 }"#;
+        for detailed in [false, true] {
+            for terminal in [CHANGED, EQUIVALENT] {
+                let wire = ArgumentEvents {
+                    arguments_done: Some(BEFORE),
+                    terminal,
+                    ..Default::default()
+                };
+                let (model, server) = tool_argument_fixture(vec![wire.events()]);
+                let events = open_argument_fixture(&model, detailed)
+                    .await
+                    .collect::<Vec<_>>()
+                    .await;
+                server.join().unwrap();
+                let last = events.last().unwrap();
+                if terminal == CHANGED {
+                    assert!(
+                        matches!(last, Err(error) if error.to_string().contains("changed during stream"))
+                    );
+                } else {
+                    assert!(matches!(&last.as_ref().unwrap().event,
+                        pi_rs_core::EnrichedModelEvent::Legacy(ModelEvent::Complete { calls, .. })
+                        if calls[0].arguments == BEFORE));
+                }
+            }
+        }
+    }
+
+    fn with_item_arguments(mut events: Vec<Value>, arguments: Option<Value>) -> Vec<Value> {
+        let item = events
+            .iter_mut()
+            .find(|event| event["type"] == "response.output_item.done")
+            .unwrap()["item"]
+            .as_object_mut()
+            .unwrap();
+        if let Some(arguments) = arguments {
+            item.insert("arguments".into(), arguments);
+        } else {
+            item.remove("arguments");
+        }
+        events
+    }
+
+    #[tokio::test]
+    async fn omitted_item_arguments_use_complete_streamed_json_or_terminal_fallback() {
+        use pi_rs_core::EnrichedModelEvent::Legacy;
+        const PRIOR: &str = r#"{"path":"prior"}"#;
+        const TERMINAL: &str = r#"{"path":"terminal"}"#;
+        for field in [None, Some(Value::Null), Some(json!(""))] {
+            for prior in [PRIOR, r#"{"path":"#, ""] {
+                for limited in [false, true] {
+                    for detailed in [false, true] {
+                        let wire = ArgumentEvents {
+                            initial: prior,
+                            item_done: Some(""),
+                            terminal: TERMINAL,
+                            limited,
+                            ..Default::default()
+                        };
+                        let events = with_item_arguments(wire.events(), field.clone());
+                        let (model, server) = tool_argument_fixture(vec![events]);
+                        let mut stream = open_argument_fixture(&model, detailed).await;
+                        let mut boundary = None;
+                        let mut completed = None;
+                        let mut metadata = None;
+                        while let Some(event) = stream.next().await {
+                            let event = event.unwrap();
+                            if let Some((index, call)) = event.tool_call_end_ref() {
+                                assert_eq!(index, 0);
+                                assert!(completed.is_none());
+                                assert!(boundary.replace(call.arguments.clone()).is_none());
+                            }
+                            match event.event {
+                                Legacy(ModelEvent::Complete { calls, .. }) => {
+                                    completed = Some(calls)
+                                }
+                                Legacy(ModelEvent::Metadata(value)) => metadata = Some(value),
+                                _ => {}
+                            }
+                        }
+                        server.join().unwrap();
+                        let expected = if prior == PRIOR { PRIOR } else { TERMINAL };
+                        assert_eq!(completed.unwrap()[0].arguments, expected);
+                        assert_eq!(
+                            boundary.as_deref(),
+                            (detailed && prior == PRIOR).then_some(PRIOR)
+                        );
+                        let metadata = metadata.unwrap();
+                        assert_eq!(
+                            metadata.finish_reason.as_deref(),
+                            Some(if limited { "length" } else { "stop" })
+                        );
+                        if limited {
+                            assert!(metadata.replay.is_none());
+                        } else {
+                            assert_eq!(metadata.replay.unwrap().blocks[0]["arguments"], expected);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn non_string_item_arguments_remain_invalid() {
+        for field in [json!(false), json!(0), json!({}), json!([])] {
+            for detailed in [false, true] {
+                let wire = ArgumentEvents {
+                    initial: r#"{"path":"prior"}"#,
+                    item_done: Some(""),
+                    terminal: "{}",
+                    ..Default::default()
+                };
+                let (model, server) = tool_argument_fixture(vec![with_item_arguments(
+                    wire.events(),
+                    Some(field.clone()),
+                )]);
+                let events = open_argument_fixture(&model, detailed)
+                    .await
+                    .collect::<Vec<_>>()
+                    .await;
+                assert!(
+                    matches!(events.last(), Some(Err(error)) if error.to_string().contains("invalid OpenAI tool arguments"))
+                );
+                server.join().unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sdk_reports_item_or_fallback_arguments_even_at_the_output_limit() {
+        use pi_rs_core::{Event, ModelToolCallUpdate, Outcome, SessionBuilder};
+        const BEFORE: &str = r#"{"n":18446744073709551616}"#;
+        const CORRECTED: &str = r#"{ "n": 18446744073709551617 }"#;
+        const TERMINAL: &str = r#"{"n": 0}"#;
+        for (arguments, early, terminal_delta, expected) in [
+            (json!(CORRECTED), BEFORE, None, CORRECTED),
+            (
+                Value::Null,
+                BEFORE,
+                None,
+                concat!(r#"{"n":18446744073709551616}"#, " "),
+            ),
+            (Value::Null, r#"{"n":"#, Some("0}"), TERMINAL),
+        ] {
+            for limited in [false, true] {
+                let wire = ArgumentEvents {
+                    arguments_done: Some(early),
+                    late_delta: Some(" "),
+                    item_done: Some(CORRECTED),
+                    terminal: TERMINAL,
+                    limited,
+                    ..Default::default()
+                };
+                let answer = vec![
+                    json!({"type":"response.output_text.delta","output_index":0,"delta":"done"}),
+                    json!({"type":"response.completed","response":{"status":"completed","output":[]}}),
+                ];
+                let (model, server) = tool_argument_fixture(vec![
+                    with_item_arguments(wire.events(), Some(arguments.clone())),
+                    answer,
+                ]);
+                let mut session = SessionBuilder::new(Arc::new(model), "fixture")
+                    .in_memory()
+                    .unwrap();
+                let mut updates = session.subscribe_model_tool_calls();
+                assert_eq!(session.prompt("fixture").await.unwrap(), "done");
+                let [start, delta, late] = std::array::from_fn(|_| updates.try_recv().unwrap());
+                assert!(
+                    matches!(&start.update, ModelToolCallUpdate::Start { id, .. } if id == "c1")
+                );
+                assert!(
+                    matches!(&delta.update, ModelToolCallUpdate::Delta { arguments, .. } if arguments == early)
+                );
+                assert!(
+                    matches!(&late.update, ModelToolCallUpdate::Delta { arguments, .. } if arguments == " ")
+                );
+                if let Some(suffix) = terminal_delta {
+                    let delta = updates.try_recv().unwrap();
+                    assert!(
+                        matches!(&delta.update, ModelToolCallUpdate::Delta { arguments, .. } if arguments == suffix)
+                    );
+                }
+                let end = updates.try_recv().unwrap();
+                assert_eq!(start.request_id, end.request_id);
+                assert!(
+                    matches!(&end.update, ModelToolCallUpdate::End { call } if call.arguments == expected)
+                );
+                assert!(matches!(
+                    updates.try_recv(),
+                    Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+                ));
+                assert_eq!(
+                session.journal().unwrap().records().iter().any(|record|
+                    matches!(&record.event, Event::ToolFinished { outcome: Outcome::Failed(message), .. }
+                        if message.contains("hit the output token limit"))
+                ),
+                limited
+            );
+                server.join().unwrap();
+            }
         }
     }
 

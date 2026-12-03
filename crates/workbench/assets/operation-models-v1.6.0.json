@@ -1,4 +1,113 @@
 {
+  "baseten": {
+    "models": [
+      {
+        "type": "classifier",
+        "id": "decision-models/baseten-bison-latest",
+        "name": "bison-1",
+        "api": "typesafe-system-one",
+        "input": [
+          "text",
+          "image"
+        ],
+        "contextWindow": 135168,
+        "cost": {
+          "input": 0.1,
+          "output": 0,
+          "cacheRead": 0,
+          "cacheWrite": 0
+        },
+        "compat": {
+          "imageInput": "state-image-urls",
+          "sendImageOptInHeader": false
+        }
+      },
+      {
+        "type": "classifier",
+        "id": "decision-models/baseten-elephant-9b-latest",
+        "name": "elephant-1",
+        "api": "typesafe-system-one",
+        "input": [
+          "text",
+          "image"
+        ],
+        "contextWindow": 16384,
+        "cost": {
+          "input": 0.035,
+          "output": 0,
+          "cacheRead": 0,
+          "cacheWrite": 0
+        },
+        "compat": {
+          "imageInput": "state-image-urls",
+          "sendImageOptInHeader": false
+        }
+      },
+      {
+        "type": "classifier",
+        "id": "decision-models/baseten-groundhog-latest",
+        "name": "groundhog-1",
+        "api": "typesafe-system-one",
+        "input": [
+          "text",
+          "image"
+        ],
+        "contextWindow": 16384,
+        "cost": {
+          "input": 0.035,
+          "output": 0,
+          "cacheRead": 0,
+          "cacheWrite": 0
+        },
+        "compat": {
+          "imageInput": "state-image-urls",
+          "sendImageOptInHeader": false
+        }
+      },
+      {
+        "type": "classifier",
+        "id": "decision-models/baseten-joey-2b-latest",
+        "name": "joey-1",
+        "api": "typesafe-system-one",
+        "input": [
+          "text",
+          "image"
+        ],
+        "contextWindow": 16384,
+        "cost": {
+          "input": 0.01,
+          "output": 0,
+          "cacheRead": 0,
+          "cacheWrite": 0
+        },
+        "compat": {
+          "imageInput": "state-image-urls",
+          "sendImageOptInHeader": false
+        }
+      },
+      {
+        "type": "classifier",
+        "id": "decision-models/baseten-mammoth-27b-latest",
+        "name": "mammoth-1",
+        "api": "typesafe-system-one",
+        "input": [
+          "text",
+          "image"
+        ],
+        "contextWindow": 16384,
+        "cost": {
+          "input": 0.1,
+          "output": 0,
+          "cacheRead": 0,
+          "cacheWrite": 0
+        },
+        "compat": {
+          "imageInput": "state-image-urls",
+          "sendImageOptInHeader": false
+        }
+      }
+    ]
+  },
   "openai": {
     "models": [
       {
@@ -3699,14 +3808,19 @@
         "name": "Jev 1.13",
         "api": "typesafe-system-one",
         "input": [
-          "text"
+          "text",
+          "image"
         ],
-        "contextWindow": 32000,
+        "contextWindow": 64000,
         "cost": {
           "input": 0.042,
           "output": 0,
           "cacheRead": 0,
           "cacheWrite": 0
+        },
+        "compat": {
+          "imageInput": "state-image-urls",
+          "sendImageOptInHeader": false
         }
       },
       {
@@ -3715,14 +3829,167 @@
         "name": "Jev 1.13 Free",
         "api": "typesafe-system-one",
         "input": [
-          "text"
+          "text",
+          "image"
         ],
-        "contextWindow": 32000,
+        "contextWindow": 64000,
         "cost": {
           "input": 0,
           "output": 0,
           "cacheRead": 0,
           "cacheWrite": 0
+        },
+        "compat": {
+          "imageInput": "state-image-urls",
+          "sendImageOptInHeader": false
+        }
+      },
+      {
+        "type": "classifier",
+        "id": "jev-1.14",
+        "name": "Jev 1.14",
+        "api": "typesafe-system-one",
+        "input": [
+          "text",
+          "image"
+        ],
+        "contextWindow": 64000,
+        "cost": {
+          "input": 0.042,
+          "output": 0,
+          "cacheRead": 0,
+          "cacheWrite": 0
+        },
+        "compat": {
+          "imageInput": "state-image-urls",
+          "sendImageOptInHeader": false
+        }
+      },
+      {
+        "type": "classifier",
+        "id": "gemini-decision-1",
+        "name": "Gemini Decision 1",
+        "api": "typesafe-system-one",
+        "input": [
+          "text",
+          "image"
+        ],
+        "contextWindow": 262144,
+        "cost": {
+          "input": 0.1,
+          "output": 0,
+          "cacheRead": 0,
+          "cacheWrite": 0
+        },
+        "compat": {
+          "imageInput": "state-image-urls",
+          "sendImageOptInHeader": false
+        }
+      },
+      {
+        "type": "classifier",
+        "id": "gpt-6-luna-decision",
+        "name": "GPT-6 Luna Decision",
+        "api": "typesafe-system-one",
+        "input": [
+          "text",
+          "image"
+        ],
+        "contextWindow": 922000,
+        "cost": {
+          "input": 0.1,
+          "output": 0,
+          "cacheRead": 0.01,
+          "cacheWrite": 0.125,
+          "tiers": [
+            {
+              "inputTokensAbove": 272000,
+              "input": 0.2,
+              "output": 0,
+              "cacheRead": 0.02,
+              "cacheWrite": 0.25
+            }
+          ]
+        },
+        "compat": {
+          "imageInput": "state-image-urls",
+          "sendImageOptInHeader": false
+        }
+      }
+    ]
+  },
+  "opencode-go": {
+    "models": [
+      {
+        "type": "classifier",
+        "id": "jev-1.14",
+        "name": "Jev 1.14",
+        "api": "typesafe-system-one",
+        "input": [
+          "text",
+          "image"
+        ],
+        "contextWindow": 64000,
+        "cost": {
+          "input": 0.042,
+          "output": 0,
+          "cacheRead": 0,
+          "cacheWrite": 0
+        },
+        "compat": {
+          "imageInput": "state-image-urls",
+          "sendImageOptInHeader": false
+        }
+      },
+      {
+        "type": "classifier",
+        "id": "gemini-decision-1",
+        "name": "Gemini Decision 1",
+        "api": "typesafe-system-one",
+        "input": [
+          "text",
+          "image"
+        ],
+        "contextWindow": 262144,
+        "cost": {
+          "input": 0.1,
+          "output": 0,
+          "cacheRead": 0,
+          "cacheWrite": 0
+        },
+        "compat": {
+          "imageInput": "state-image-urls",
+          "sendImageOptInHeader": false
+        }
+      },
+      {
+        "type": "classifier",
+        "id": "gpt-6-luna-decision",
+        "name": "GPT-6 Luna Decision",
+        "api": "typesafe-system-one",
+        "input": [
+          "text",
+          "image"
+        ],
+        "contextWindow": 922000,
+        "cost": {
+          "input": 0.1,
+          "output": 0,
+          "cacheRead": 0.01,
+          "cacheWrite": 0.125,
+          "tiers": [
+            {
+              "inputTokensAbove": 272000,
+              "input": 0.2,
+              "output": 0,
+              "cacheRead": 0.02,
+              "cacheWrite": 0.25
+            }
+          ]
+        },
+        "compat": {
+          "imageInput": "state-image-urls",
+          "sendImageOptInHeader": false
         }
       }
     ]

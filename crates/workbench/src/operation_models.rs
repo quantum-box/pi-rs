@@ -563,31 +563,11 @@ impl Catalogue {
         {
             let name = name.to_ascii_lowercase();
             // Bind configured credentials only to an unambiguous user-declared base.
-            let configured_binding = if matches!(
-                name.as_str(),
-                "vercel-ai-gateway" | "cloudflare-workers-ai" | "github-copilot"
-            ) && provider["baseUrl"].as_str().is_none()
-            {
+            let configured_binding = if provider["baseUrl"].as_str().is_none() {
                 providers
                     .iter()
                     .find(|(key, _)| key.eq_ignore_ascii_case(&name))
-                    .filter(|(_, configured)| !pi_operation_defaults(configured))
-                    .and_then(|(_, configured)| {
-                        if name == "cloudflare-workers-ai" {
-                            configured["models"]
-                                .as_array()
-                                .and_then(|models| cloudflare_model_binding(models))
-                        } else {
-                            configured["models"]
-                                .as_array()
-                                .filter(|models| {
-                                    models
-                                        .iter()
-                                        .any(|model| model["baseUrl"].as_str().is_some())
-                                })
-                                .map(|_| unambiguous_model_base(configured))
-                        }
-                    })
+                    .and_then(|(_, configured)| configured_model_binding(&name, configured))
             } else {
                 None
             };
@@ -829,6 +809,44 @@ pub(super) fn cloudflare_model_binding(models: &[Value]) -> Option<Option<String
     Some(binding)
 }
 
+fn model_level_binding(provider: &Value) -> Option<Option<String>> {
+    provider["models"]
+        .as_array()
+        .filter(|models| {
+            models
+                .iter()
+                .any(|model| model["baseUrl"].as_str().is_some())
+        })
+        .map(|_| unambiguous_model_base(provider))
+}
+
+pub(super) fn configured_model_binding(name: &str, provider: &Value) -> Option<Option<String>> {
+    if provider["baseUrl"].as_str().is_some() || pi_operation_defaults(provider) {
+        return None;
+    }
+    match name {
+        "cloudflare-workers-ai" => provider["models"]
+            .as_array()
+            .and_then(|models| cloudflare_model_binding(models)),
+        "baseten" => model_level_binding(provider).map(|binding| {
+            binding.map(|base| {
+                let official = official_base("baseten").expect("Baseten official base");
+                if ["systemone", "chat/completions"]
+                    .into_iter()
+                    .any(|route| base == format!("{official}/{route}"))
+                {
+                    official.to_owned()
+                } else {
+                    base
+                }
+            })
+        }),
+        "vercel-ai-gateway" | "github-copilot" | "opencode-go" => model_level_binding(provider),
+        _ if official_base(name).is_none() => model_level_binding(provider),
+        _ => None,
+    }
+}
+
 fn unambiguous_model_base(provider: &Value) -> Option<String> {
     let models = provider["models"].as_array()?;
     let mut bases = BTreeSet::new();
@@ -847,11 +865,13 @@ fn unambiguous_model_base(provider: &Value) -> Option<String> {
 pub(super) fn official_base(provider: &str) -> Option<&'static str> {
     match provider {
         "openai" => Some("https://api.openai.com/v1"),
+        "baseten" => Some("https://inference.baseten.co/v1"),
         "typesafe" => Some("https://api.typesafe.ai/v1"),
         "openrouter" => Some("https://openrouter.ai/api/v1"),
         "vercel-ai-gateway" => Some("https://ai-gateway.vercel.sh/typesafe/v1"),
         "cloudflare-workers-ai" => Some(CLOUDFLARE_TEMPLATE),
         "opencode" => Some("https://opencode.ai/inference/systemone/v1"),
+        "opencode-go" => Some("https://opencode.ai/inference/go/systemone/v1"),
         "github-copilot" => Some("https://api.individual.githubcopilot.com/v1"),
         _ => None,
     }
@@ -1072,12 +1092,13 @@ impl Entry {
         }
         {
             let key = match (self.provider.as_str(), official) {
+                ("baseten", true) => "BASETEN_API_KEY",
                 ("typesafe", true) => "TYPESAFE_API_KEY",
                 ("openai", true) => "OPENAI_API_KEY",
                 ("openrouter", true) => "OPENROUTER_API_KEY",
                 ("vercel-ai-gateway", true) => "AI_GATEWAY_API_KEY",
                 ("cloudflare-workers-ai", true) => "CLOUDFLARE_API_KEY",
-                ("opencode", true) => "OPENCODE_API_KEY",
+                ("opencode" | "opencode-go", true) => "OPENCODE_API_KEY",
                 ("github-copilot", true) => "COPILOT_GITHUB_TOKEN",
                 _ => return None,
             };
@@ -2777,49 +2798,213 @@ mod tests {
     #[test]
     fn opencode_classifier_catalogue_uses_endpoint_bound_credentials() {
         let catalog = Catalogue::parse(&Map::new()).unwrap();
+        let common = [
+            ("jev-1.14", 64000, 0.042),
+            ("gemini-decision-1", 262144, 0.1),
+            ("gpt-6-luna-decision", 922000, 0.1),
+        ];
+        let zen_only = [("jev-1.13", 64000, 0.042), ("jev-1.13-free", 64000, 0.0)];
+        let empty = Keys::parse(&json!({}));
+        let env = |name: &str| (name == "OPENCODE_API_KEY").then(|| "fixture-key".to_owned());
+
+        let context = json!({
+            "state": {"text": "fixture"},
+            "questions": {"ok": {"type": "bool", "instructions": "decide",
+                                 "criteria": {"true": "yes", "false": "no"}}},
+            "images": [{"type": "image", "mimeType": "image/png", "data": "aGVsbG8="}]
+        });
+
+        for (provider, route, extra) in [
+            ("opencode", "", zen_only.as_slice()),
+            ("opencode-go", "/go", &[]),
+        ] {
+            let models: Vec<_> = catalog
+                .0
+                .iter()
+                .filter(|entry| entry.provider == provider)
+                .collect();
+            assert_eq!(models.len(), common.len() + extra.len());
+
+            let saved = Keys::parse(&json!({provider:{"type":"api_key","key":"saved-key"}}));
+            let config = json!({provider:{"baseUrl":"http://127.0.0.1:1"}});
+            let custom = Catalogue::parse(config.as_object().unwrap()).unwrap();
+            for &(id, context_window, price) in common.iter().chain(extra) {
+                let entry = models.iter().find(|entry| entry.model.id == id).unwrap();
+                let descriptor = entry.descriptor();
+                assert_eq!(descriptor["type"], "classifier");
+                assert_eq!(descriptor["api"], "typesafe-system-one");
+                assert_eq!(descriptor["contextWindow"], context_window);
+                assert_eq!(descriptor["input"], json!(["text", "image"]));
+                assert_eq!(descriptor["cost"]["input"].as_f64(), Some(price));
+                assert_eq!(
+                    descriptor["compat"],
+                    json!({"imageInput":"state-image-urls","sendImageOptInHeader":false})
+                );
+                assert_eq!(
+                    entry.endpoint.as_str(),
+                    format!("https://opencode.ai/inference{route}/systemone/v1/systemone")
+                );
+                assert_eq!(
+                    entry.credential_with_env(&empty, env).unwrap().literal(),
+                    Some("fixture-key")
+                );
+                assert_eq!(
+                    entry
+                        .credential_with_env(&saved, |_| None)
+                        .unwrap()
+                        .literal(),
+                    Some("saved-key")
+                );
+                let (payload, image_opt_in) = classifier_payload(entry, &context).unwrap();
+                assert!(!image_opt_in);
+                assert_eq!(payload["model"], id);
+                assert_eq!(payload["questions"]["ok"]["type"], "noul");
+                assert_eq!(
+                    payload["state"],
+                    json!([
+                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGVsbG8="}},
+                        context["state"]
+                    ])
+                );
+
+                let overridden = custom
+                    .0
+                    .iter()
+                    .find(|entry| entry.provider == provider && entry.model.id == id)
+                    .unwrap();
+                assert!(overridden.credential_with_env(&saved, env).is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn baseten_classifiers_keep_catalogue_credentials_and_system_one_image_format() {
+        use clap::Parser;
+
+        let catalog = Catalogue::parse(&Map::new()).unwrap();
         let models: Vec<_> = catalog
             .0
             .iter()
-            .filter(|entry| entry.provider == "opencode")
+            .filter(|entry| entry.provider == "baseten")
             .collect();
-        assert_eq!(models.len(), 2);
-        let paid = models
-            .iter()
-            .find(|entry| entry.model.id == "jev-1.13")
-            .unwrap();
-        let free = models
-            .iter()
-            .find(|entry| entry.model.id == "jev-1.13-free")
-            .unwrap();
+        let expected = [
+            ("bison", "bison-1", 135168, 0.1),
+            ("elephant-9b", "elephant-1", 16384, 0.035),
+            ("groundhog", "groundhog-1", 16384, 0.035),
+            ("joey-2b", "joey-1", 16384, 0.01),
+            ("mammoth-27b", "mammoth-1", 16384, 0.1),
+        ];
+        assert_eq!(models.len(), expected.len());
+
+        let no_keys = Keys::parse(&json!({}));
+        let saved_chat_key = Keys::parse(&json!({"baseten":{
+            "type":"api_key","key":"saved-key",
+            "endpoint":"https://inference.baseten.co/v1/chat/completions",
+        }}));
         assert_eq!(
-            paid.endpoint.as_str(),
-            "https://opencode.ai/inference/systemone/v1/systemone"
+            catalog
+                .list(
+                    Kind::Classifier,
+                    Some("baseten"),
+                    None,
+                    true,
+                    &saved_chat_key
+                )
+                .await
+                .len(),
+            expected.len(),
         );
-        assert_eq!(paid.descriptor()["contextWindow"], 32000);
-        assert_eq!(paid.descriptor()["input"], json!(["text"]));
-        assert_eq!(paid.descriptor()["cost"]["input"], 0.042);
-        assert_eq!(free.descriptor()["cost"]["input"].as_f64(), Some(0.0));
-        let empty = Keys::parse(&json!({}));
-        let env = |name: &str| (name == "OPENCODE_API_KEY").then(|| "fixture-key".to_owned());
-        assert_eq!(
-            paid.credential_with_env(&empty, env).unwrap().literal(),
-            Some("fixture-key")
-        );
-        let saved = Keys::parse(&json!({"opencode":{"type":"api_key","key":"saved-key"}}));
-        assert_eq!(
-            paid.credential_with_env(&saved, |_| None)
-                .unwrap()
-                .literal(),
-            Some("saved-key")
-        );
-        let config = json!({"opencode":{"baseUrl":"http://127.0.0.1:1"}});
-        let custom = Catalogue::parse(config.as_object().unwrap()).unwrap();
-        let model = custom
+        let env = |name: &str| (name == "BASETEN_API_KEY").then(|| "environment-key".into());
+        for (id, name, context, price) in expected {
+            let id = format!("decision-models/baseten-{id}-latest");
+            let entry = models.iter().find(|entry| entry.model.id == id).unwrap();
+            assert_eq!(
+                entry.endpoint.as_str(),
+                "https://inference.baseten.co/v1/systemone"
+            );
+            let descriptor = entry.descriptor();
+            assert_eq!(descriptor["type"], "classifier");
+            assert_eq!(descriptor["api"], "typesafe-system-one");
+            assert_eq!(descriptor["name"], name);
+            assert_eq!(descriptor["contextWindow"], context);
+            assert_eq!(descriptor["cost"]["input"].as_f64(), Some(price));
+            assert_eq!(descriptor["input"], json!(["text", "image"]));
+            assert_eq!(
+                entry.credential_with_env(&no_keys, env).unwrap().literal(),
+                Some("environment-key"),
+            );
+            assert_eq!(
+                entry
+                    .credential_with_env(&saved_chat_key, |_| None)
+                    .unwrap()
+                    .literal(),
+                Some("saved-key"),
+            );
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let id = "decision-models/baseten-elephant-9b-latest";
+        let config = json!({"baseten":{"baseUrl":base}});
+        let overridden = Catalogue::parse(config.as_object().unwrap()).unwrap();
+        let entry = overridden
             .0
             .iter()
-            .find(|entry| entry.provider == "opencode")
+            .find(|entry| entry.model.id == id)
             .unwrap();
-        assert!(model.credential_with_env(&saved, env).is_none());
+        assert!(entry.credential_with_env(&saved_chat_key, env).is_none());
+
+        let config = json!({"baseten":{"baseUrl":base,"apiKey":"fixture-key"}});
+        let overridden = Catalogue::parse(config.as_object().unwrap()).unwrap();
+        let entry = overridden
+            .0
+            .iter()
+            .find(|entry| entry.model.id == id)
+            .unwrap();
+        let server = tokio::spawn(capture_system_one_request(listener));
+        let operations = Operations::with_client(
+            Cli::parse_from(["pi"]),
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+        );
+        let context = json!({
+            "state":{"text":"fixture"},
+            "questions":{"ok":{"type":"bool","instructions":"classify","criteria":{"true":"yes","false":"no"}}},
+            "images":[{"type":"image","mimeType":"image/webp","data":"aGVsbG8="}],
+        });
+        let mut result = json!({});
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            operations.perform(entry, &context, &no_keys, &mut result),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let request = tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .unwrap()
+            .unwrap();
+        let end = request
+            .windows(4)
+            .position(|bytes| bytes == b"\r\n\r\n")
+            .unwrap()
+            + 4;
+        let headers = std::str::from_utf8(&request[..end])
+            .unwrap()
+            .to_ascii_lowercase();
+        assert!(headers.starts_with("post /v1/systemone "));
+        assert!(headers.contains("authorization: bearer fixture-key"));
+        assert!(!headers.contains("typesafe-danger-zone-images:"));
+        let body: Value = serde_json::from_slice(&request[end..]).unwrap();
+        assert_eq!(body["model"], id);
+        assert_eq!(
+            body["state"],
+            json!([
+                {"type":"image_url","image_url":{"url":"data:image/webp;base64,aGVsbG8="}},
+                context["state"]
+            ]),
+        );
+        assert!(body.get("assets").is_none());
+        assert_eq!(result["answers"]["ok"]["probability"], 0.8);
     }
 
     #[tokio::test]
@@ -3102,44 +3287,53 @@ mod tests {
         }
     }
 
+    async fn capture_system_one_request(listener: tokio::net::TcpListener) -> Vec<u8> {
+        capture_operation_request(
+            &listener,
+            r#"{"answers":{"ok":{"type":"noul","noul":0.8}}}"#,
+        )
+        .await
+    }
+
+    async fn capture_operation_request(listener: &tokio::net::TcpListener, body: &str) -> Vec<u8> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let (end, length) = loop {
+            let mut bytes = [0; 2048];
+            let count = stream.read(&mut bytes).await.unwrap();
+            assert_ne!(count, 0);
+            request.extend_from_slice(&bytes[..count]);
+            if let Some(pos) = request.windows(4).position(|part| part == b"\r\n\r\n") {
+                let end = pos + 4;
+                let headers = std::str::from_utf8(&request[..end]).unwrap();
+                let length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap();
+                break (end, length);
+            }
+        };
+        while request.len() < end + length {
+            let mut bytes = [0; 2048];
+            let count = stream.read(&mut bytes).await.unwrap();
+            assert_ne!(count, 0);
+            request.extend_from_slice(&bytes[..count]);
+        }
+        stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+        request
+    }
+
     #[tokio::test]
     async fn vercel_classifier_uses_system_one_on_configured_endpoint() {
         use clap::Parser;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}/typesafe/v1", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            let (end, length) = loop {
-                let mut bytes = [0; 2048];
-                let count = stream.read(&mut bytes).await.unwrap();
-                assert_ne!(count, 0);
-                request.extend_from_slice(&bytes[..count]);
-                if let Some(pos) = request.windows(4).position(|part| part == b"\r\n\r\n") {
-                    let end = pos + 4;
-                    let headers = std::str::from_utf8(&request[..end]).unwrap();
-                    let length = headers
-                        .lines()
-                        .find_map(|line| {
-                            let (name, value) = line.split_once(':')?;
-                            name.eq_ignore_ascii_case("content-length")
-                                .then(|| value.trim().parse::<usize>().unwrap())
-                        })
-                        .unwrap();
-                    break (end, length);
-                }
-            };
-            while request.len() < end + length {
-                let mut bytes = [0; 2048];
-                let count = stream.read(&mut bytes).await.unwrap();
-                assert_ne!(count, 0);
-                request.extend_from_slice(&bytes[..count]);
-            }
-            let body = r#"{"answers":{"ok":{"type":"noul","noul":0.8}}}"#;
-            stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
-            request
-        });
+        let server = tokio::spawn(capture_system_one_request(listener));
         let config = json!({"vercel-ai-gateway":{"baseUrl":base,"apiKey":"fixture-key"}});
         let catalogue = Catalogue::parse(config.as_object().unwrap()).unwrap();
         let entry = catalogue
@@ -3194,6 +3388,592 @@ mod tests {
         assert_eq!(body["model"], "typesafe-ai/jev");
         assert_eq!(body["questions"]["ok"]["type"], "noul");
         assert_eq!(result["answers"]["ok"]["probability"], 0.8);
+    }
+
+    #[tokio::test]
+    async fn opencode_go_custom_model_keeps_provider_credentials_on_its_endpoint() {
+        custom_model_keeps_provider_credentials_on_its_endpoint(
+            "opencode-go",
+            "OPENCODE_API_KEY",
+            3,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn baseten_custom_model_keeps_provider_credentials_on_its_endpoint() {
+        custom_model_keeps_provider_credentials_on_its_endpoint("baseten", "BASETEN_API_KEY", 5)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn mixed_baseten_operations_keep_credentials_off_official_routes() {
+        use super::super::model_profiles::Profiles;
+        use clap::Parser;
+
+        const CHILD: &str = "PI_RS_BASETEN_MIXED_CREDENTIALS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "operation_models::tests::mixed_baseten_operations_keep_credentials_off_official_routes"])
+                .env(CHILD, "1")
+                .env("BASETEN_API_KEY", "official-env-key")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr),
+            );
+            return;
+        }
+
+        let mut args = Cli::parse_from(["pi"]);
+        let keys = Keys::parse(&json!({}));
+        args.model_keys = keys.clone();
+        let operation = Operations::with_client(
+            args.clone(),
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+        );
+        for name in ["baseten", "BaSeTeN", "baseten-relay"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}/custom/v1", listener.local_addr().unwrap());
+            let profile = json!({
+                "apiKey":"custom-key","headers":{"X-Fixture-Secret":"custom-header"},
+                "models":[
+                    {"id":"custom-decision","type":"classifier","api":"typesafe-system-one","baseUrl":base},
+                    {"id":"custom-image","type":"image","api":"openrouter-images","baseUrl":base}
+                ],
+            });
+            let profiles = Profiles::parse(&json!({"providers":{name:profile}})).unwrap();
+            let official_chat = profiles.provider("baseten").unwrap();
+            let chat_endpoint = profiles.endpoint(&official_chat);
+            assert_eq!(
+                chat_endpoint,
+                "https://inference.baseten.co/v1/chat/completions"
+            );
+            assert!(
+                !profiles
+                    .header_settings(&official_chat, chat_endpoint, None)
+                    .static_headers(&official_chat, None)
+                    .unwrap()
+                    .contains_key("x-fixture-secret"),
+                "{name}"
+            );
+            assert_eq!(
+                args.configured_model_credential_for_profiles(
+                    &profiles,
+                    &official_chat,
+                    chat_endpoint
+                )
+                .unwrap()
+                .literal(),
+                Some("official-env-key"),
+                "{name}",
+            );
+
+            let catalogue = profiles.operations();
+            let official: Vec<_> = catalogue
+                .0
+                .iter()
+                .filter(|entry| entry.provider == "baseten" && entry.is_official())
+                .collect();
+            assert_eq!(official.len(), 5);
+            for entry in official {
+                assert_eq!(
+                    entry.credential(&keys).unwrap().literal(),
+                    Some("official-env-key")
+                );
+                assert!(!entry.model.headers.contains_key("x-fixture-secret"));
+            }
+
+            let provider = name.to_ascii_lowercase();
+            let without_key = Catalogue::parse(
+                json!({name:{"models":profile["models"]}})
+                    .as_object()
+                    .unwrap(),
+            )
+            .unwrap();
+            let cases = [
+                (
+                    "custom-decision",
+                    "/custom/v1/systemone",
+                    json!({"state":{"text":"fixture"},"questions":{"ok":{"type":"bool","instructions":"decide","criteria":{"true":"yes","false":"no"}}}}),
+                    r#"{"answers":{"ok":{"type":"noul","noul":0.8}}}"#,
+                ),
+                (
+                    "custom-image",
+                    "/custom/v1/chat/completions",
+                    json!({"input":[{"type":"text","text":"fixture"}]}),
+                    r#"{"choices":[{"message":{"images":[{"image_url":{"url":"data:image/png;base64,aW1hZ2U="}}]}}]}"#,
+                ),
+            ];
+            for (id, path, context, body) in cases {
+                let entry = catalogue
+                    .0
+                    .iter()
+                    .find(|entry| entry.provider == provider && entry.model.id == id)
+                    .unwrap();
+                let unauthenticated = without_key
+                    .0
+                    .iter()
+                    .find(|entry| entry.provider == provider && entry.model.id == id)
+                    .unwrap();
+                assert!(unauthenticated.credential(&keys).is_none());
+
+                let mut result = operation_result(entry);
+                let (response, request) = tokio::time::timeout(Duration::from_secs(10), async {
+                    tokio::join!(
+                        operation.perform(entry, &context, &keys, &mut result),
+                        capture_operation_request(&listener, body),
+                    )
+                })
+                .await
+                .unwrap();
+                response.unwrap();
+                let headers = std::str::from_utf8(&request)
+                    .unwrap()
+                    .split("\r\n\r\n")
+                    .next()
+                    .unwrap()
+                    .to_ascii_lowercase();
+                assert!(headers.starts_with(&format!("post {path} ")));
+                assert!(headers.contains("\r\nauthorization: bearer custom-key"));
+                assert!(headers.contains("\r\nx-fixture-secret: custom-header"));
+            }
+        }
+        check_baseten_shared_credentials_across_model_routes(&args, &keys);
+    }
+
+    #[test]
+    fn explicit_baseten_official_classifier_endpoint_binds_official_chat() {
+        use super::super::model_profiles::Profiles;
+
+        let profiles = Profiles::parse(&json!({"providers":{"BaSeTeN":{
+            "apiKey":"explicit-official-key","headers":{"x-fixture-secret":"explicit-official"},
+            "models":[{"id":"official-classifier","type":"classifier","api":"typesafe-system-one",
+                "baseUrl":"https://inference.baseten.co/v1/systemone/"}],
+        }}}))
+        .unwrap();
+        let provider = profiles.provider("baseten").unwrap();
+        let endpoint = profiles.endpoint(&provider);
+        assert_eq!(
+            profiles.credential(&provider, endpoint).unwrap().literal(),
+            Some("explicit-official-key")
+        );
+        assert_eq!(
+            profiles
+                .header_settings(&provider, endpoint, None)
+                .static_headers(&provider, None)
+                .unwrap()["x-fixture-secret"],
+            "explicit-official"
+        );
+        let entry = profiles
+            .operations()
+            .0
+            .iter()
+            .find(|entry| entry.model.id == "official-classifier")
+            .unwrap();
+        assert!(entry.is_official());
+        assert_eq!(entry.api_key.as_deref(), Some("explicit-official-key"));
+        assert_eq!(entry.model.headers["x-fixture-secret"], "explicit-official");
+    }
+
+    fn check_baseten_shared_credentials_across_model_routes(args: &Cli, keys: &Keys) {
+        use super::super::model_profiles::Profiles;
+
+        const OFFICIAL: &str = "https://inference.baseten.co/v1";
+        const CUSTOM: &str = "http://127.0.0.1:1/relay/v1";
+        const OTHER: &str = "http://127.0.0.1:1/other/v1";
+        let model_specs = [
+            ("chat", "openai-completions", "chat/completions"),
+            ("classifier", "typesafe-system-one", "systemone"),
+            ("image", "openrouter-images", "chat/completions"),
+        ];
+        let mut saved = args.clone();
+        saved.model_keys = Keys::parse(&json!({"baseten":{
+            "type":"api_key","key":"saved-official-key","env":{"BASE_FIXTURE":"official"},
+        }}));
+        for name in ["baseten", "BaSeTeN", "baseten-relay"] {
+            let provider_id = name.to_ascii_lowercase();
+            let built_in = provider_id == "baseten";
+            for mask in [7_u8, 1, 2, 3, 4, 5, 6] {
+                for (scope, bases, provider_base) in [
+                    (Some(CUSTOM), [CUSTOM; 3], None),
+                    (Some(OFFICIAL), [OFFICIAL; 3], None),
+                    (None, [CUSTOM, OTHER, CUSTOM], None),
+                    (None, [CUSTOM, OFFICIAL, OFFICIAL], None),
+                    (Some(OFFICIAL), [CUSTOM; 3], Some(OFFICIAL)),
+                    (Some(CUSTOM), [CUSTOM, OTHER, CUSTOM], Some(CUSTOM)),
+                ] {
+                    if !built_in && provider_base.is_some() {
+                        continue;
+                    }
+                    let models: Vec<_> = model_specs
+                        .iter()
+                        .zip(bases)
+                        .enumerate()
+                        .filter(|(index, _)| mask & (1 << index) != 0)
+                        .map(|(_, ((kind, api, _), base))| {
+                            json!({
+                                "id": format!("fixture-{kind}"),
+                                "type": kind, "api": api, "baseUrl": base,
+                                "headers": {"x-model-fixture": kind},
+                            })
+                        })
+                        .collect();
+                    let binding = provider_base.or_else(|| {
+                        let first = models[0]["baseUrl"].as_str()?;
+                        models
+                            .iter()
+                            .all(|model| model["baseUrl"] == first)
+                            .then_some(first)
+                    });
+                    if let Some(scope) = scope {
+                        assert_eq!(binding, Some(scope));
+                    }
+                    let mut config = json!({"apiKey":"custom-key","authHeader":true,
+                        "headers":{"x-fixture-secret":"custom-header"},"models":models});
+                    if let Some(base) = provider_base {
+                        config["baseUrl"] = json!(base);
+                    }
+                    let profiles = Profiles::parse(&json!({"providers":{name:config}}))
+                        .unwrap_or_else(|error| panic!("{name} {mask} {bases:?}: {error}"));
+                    let official = profiles.provider("baseten").unwrap();
+                    let official_endpoint = profiles
+                        .model_endpoint(&official, "zai-org/GLM-5.2")
+                        .unwrap_or_else(|| profiles.endpoint(&official));
+                    let expected_official_base = if built_in {
+                        provider_base.unwrap_or(OFFICIAL)
+                    } else {
+                        OFFICIAL
+                    };
+                    assert_eq!(
+                        official_endpoint,
+                        format!("{expected_official_base}/chat/completions")
+                    );
+                    let shares_official = built_in && binding == Some(expected_official_base);
+                    let headers = profiles
+                        .header_settings(&official, official_endpoint, Some("zai-org/GLM-5.2"))
+                        .static_headers(&official, Some("test-token"))
+                        .unwrap();
+                    assert_eq!(
+                        headers.contains_key("x-fixture-secret"),
+                        shares_official,
+                        "{name} {mask} {bases:?}"
+                    );
+                    assert_eq!(headers.contains_key("authorization"), shares_official);
+                    assert_eq!(
+                        args.configured_model_credential_for_profiles(
+                            &profiles,
+                            &official,
+                            official_endpoint
+                        )
+                        .unwrap()
+                        .literal(),
+                        Some(if shares_official {
+                            "custom-key"
+                        } else {
+                            "official-env-key"
+                        }),
+                        "{name} {mask} {bases:?}",
+                    );
+                    for (index, ((kind, _, route), base)) in
+                        model_specs.iter().zip(bases).enumerate()
+                    {
+                        if mask & (1 << index) == 0 {
+                            continue;
+                        }
+                        let id = format!("fixture-{kind}");
+                        let shares = binding == Some(base);
+                        let expected_key = if shares {
+                            Some("custom-key")
+                        } else if built_in && base == OFFICIAL {
+                            Some("official-env-key")
+                        } else {
+                            None
+                        };
+                        let expected_endpoint = format!("{base}/{route}");
+                        if *kind == "chat" {
+                            let provider = profiles.provider(&provider_id).unwrap();
+                            let endpoint = profiles.model_endpoint(&provider, &id).unwrap();
+                            assert_eq!(endpoint, expected_endpoint);
+                            let headers = profiles
+                                .header_settings(&provider, endpoint, Some(&id))
+                                .static_headers(&provider, Some("test-token"))
+                                .unwrap();
+                            assert_eq!(
+                                headers.contains_key("x-fixture-secret"),
+                                shares,
+                                "{name} {mask} {bases:?}"
+                            );
+                            assert_eq!(headers["x-model-fixture"], *kind);
+                            if built_in && provider_base.is_none() && base != OFFICIAL {
+                                assert!(
+                                    saved
+                                        .model_keys
+                                        .environment(&provider, endpoint, &profiles)
+                                        .is_none()
+                                );
+                                assert_eq!(
+                                    saved
+                                        .configured_model_credential_for_profiles(
+                                            &profiles, &provider, endpoint
+                                        )
+                                        .as_ref()
+                                        .and_then(Credential::literal),
+                                    expected_key,
+                                );
+                            }
+                            assert_eq!(headers.contains_key("authorization"), shares);
+                            let endpoint_headers = profiles
+                                .header_settings(&provider, endpoint, None)
+                                .static_headers(&provider, Some("test-token"))
+                                .unwrap();
+                            assert_eq!(endpoint_headers.contains_key("x-fixture-secret"), shares);
+                            assert!(!endpoint_headers.contains_key("x-model-fixture"));
+                            assert_eq!(
+                                args.configured_model_credential_for_profiles(
+                                    &profiles, &provider, endpoint
+                                )
+                                .as_ref()
+                                .and_then(Credential::literal),
+                                expected_key,
+                                "{name} {mask} {bases:?}",
+                            );
+                        } else {
+                            let entry = profiles
+                                .operations()
+                                .0
+                                .iter()
+                                .find(|entry| entry.provider == provider_id && entry.model.id == id)
+                                .unwrap();
+                            assert_eq!(entry.endpoint.as_str(), expected_endpoint);
+                            assert_eq!(
+                                entry.model.headers.contains_key("x-fixture-secret"),
+                                shares,
+                                "{name} {mask} {bases:?}"
+                            );
+                            assert_eq!(entry.model.headers["x-model-fixture"], *kind);
+                            assert_eq!(
+                                entry
+                                    .credential(keys)
+                                    .as_ref()
+                                    .and_then(Credential::literal),
+                                expected_key,
+                                "{name} {mask} {bases:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn custom_model_keeps_provider_credentials_on_its_endpoint(
+        provider: &str,
+        env_key: &str,
+        expected_official_count: usize,
+    ) {
+        use clap::Parser;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/custom/v1", listener.local_addr().unwrap());
+        let config = json!({provider:{
+            "apiKey": "custom-key",
+            "headers": {"X-Fixture-Secret": "custom-header"},
+            "models": [{"id":"custom-decision", "type":"classifier",
+                        "api":"typesafe-system-one", "baseUrl":base}]
+        }});
+        let catalogue = Catalogue::parse(config.as_object().unwrap()).unwrap();
+        let keys = Keys::parse(&json!({}));
+        let env = |name: &str| (name == env_key).then(|| "official-env-key".into());
+        let mut official_count = 0;
+        for entry in catalogue
+            .0
+            .iter()
+            .filter(|entry| entry.provider == provider && entry.is_official())
+        {
+            official_count += 1;
+            assert!(entry.api_key.is_none());
+            assert!(!entry.model.headers.contains_key("x-fixture-secret"));
+            assert!(entry.credential_with_env(&keys, |_| None).is_none());
+            assert_eq!(
+                entry.credential_with_env(&keys, env).unwrap().literal(),
+                Some("official-env-key")
+            );
+        }
+        assert_eq!(official_count, expected_official_count);
+
+        let custom = catalogue
+            .0
+            .iter()
+            .find(|entry| entry.provider == provider && entry.model.id == "custom-decision")
+            .unwrap();
+        let config_without_key = json!({provider:{"models": config[provider]["models"]}});
+        let without_key = Catalogue::parse(config_without_key.as_object().unwrap()).unwrap();
+        let custom_without_key = without_key
+            .0
+            .iter()
+            .find(|entry| entry.provider == provider && entry.model.id == "custom-decision")
+            .unwrap();
+        assert!(custom_without_key.credential_with_env(&keys, env).is_none());
+
+        let context = json!({"state":{"text":"fixture"},"questions":{"ok":{"type":"bool","instructions":"classify","criteria":{"true":"yes","false":"no"}}}});
+        let operation = Operations::with_client(
+            Cli::parse_from(["pi"]),
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+        );
+        let server = tokio::spawn(capture_system_one_request(listener));
+        let mut result = json!({});
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            operation.perform(custom, &context, &keys, &mut result),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let request = tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .unwrap()
+            .unwrap();
+        let headers = std::str::from_utf8(&request)
+            .unwrap()
+            .split("\r\n\r\n")
+            .next()
+            .unwrap()
+            .to_ascii_lowercase();
+        assert!(headers.starts_with("post /custom/v1/systemone "));
+        assert!(headers.contains("\r\nauthorization: bearer custom-key"));
+        assert!(headers.contains("\r\nx-fixture-secret: custom-header"));
+        assert_eq!(result["answers"]["ok"]["probability"], 0.8);
+    }
+
+    #[tokio::test]
+    async fn opencode_gemini_preserves_advertised_image_formats_in_state() {
+        use base64::Engine;
+        use clap::Parser;
+
+        let operation = Operations::with_client(
+            Cli::parse_from(["pi"]),
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+        );
+        let fixtures = [
+            (
+                "image/bmp",
+                &include_bytes!("../tests/fixtures/gemini-decision-images/sample.bmp")[..],
+            ),
+            (
+                "image/png",
+                &include_bytes!("../tests/fixtures/gemini-decision-images/sample.png")[..],
+            ),
+            (
+                "image/tiff",
+                &include_bytes!("../tests/fixtures/gemini-decision-images/sample.tiff")[..],
+            ),
+            (
+                "image/heic",
+                &include_bytes!("../tests/fixtures/gemini-decision-images/sample.heic")[..],
+            ),
+            (
+                "image/heif",
+                &include_bytes!("../tests/fixtures/gemini-decision-images/sample.heif")[..],
+            ),
+            (
+                "image/jpeg",
+                &include_bytes!("../tests/fixtures/gemini-decision-images/sample.jpeg")[..],
+            ),
+            (
+                "image/webp",
+                &include_bytes!("../tests/fixtures/gemini-decision-images/sample.webp")[..],
+            ),
+            (
+                "image/gif",
+                &include_bytes!("../tests/fixtures/gemini-decision-images/sample.gif")[..],
+            ),
+        ];
+        let images: Vec<_> = fixtures
+            .iter()
+            .map(|(mime, bytes)| {
+                let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+                json!({"type":"image","mimeType":mime,"data":data})
+            })
+            .collect();
+        let context = json!({
+            "state": {"text":"fixture", "nested":{"count":2}},
+            "questions": {"ok":{"type":"bool","instructions":"classify","criteria":{"true":"yes","false":"no"}}},
+            "images": images
+        });
+        let mut expected_state: Vec<_> = images
+            .iter()
+            .map(|image| {
+                let mime = image["mimeType"].as_str().unwrap();
+                let data = image["data"].as_str().unwrap();
+                json!({"type":"image_url","image_url":{"url":format!("data:{mime};base64,{data}")}})
+            })
+            .collect();
+        expected_state.push(context["state"].clone());
+        let keys = Keys::parse(&json!({}));
+        for provider in ["opencode", "opencode-go"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}/v1", listener.local_addr().unwrap());
+            let config = json!({provider: {"baseUrl":base, "apiKey":"fixture-key"}});
+            let catalogue = Catalogue::parse(config.as_object().unwrap()).unwrap();
+            let entry = catalogue
+                .0
+                .iter()
+                .find(|entry| entry.provider == provider && entry.model.id == "gemini-decision-1")
+                .unwrap();
+            let server = tokio::spawn(capture_system_one_request(listener));
+            let mut result = json!({});
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                operation.perform(entry, &context, &keys, &mut result),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let request = tokio::time::timeout(Duration::from_secs(10), server)
+                .await
+                .unwrap()
+                .unwrap();
+            let (headers, body) = std::str::from_utf8(&request)
+                .unwrap()
+                .split_once("\r\n\r\n")
+                .unwrap();
+            assert!(headers.starts_with("POST /v1/systemone "));
+            assert!(
+                !headers
+                    .to_ascii_lowercase()
+                    .contains("typesafe-danger-zone-images:")
+            );
+            let body: Value = serde_json::from_str(body).unwrap();
+            assert_eq!(body["model"], "gemini-decision-1");
+            assert_eq!(body["state"], json!(expected_state));
+            assert!(body.get("images").is_none());
+            assert!(body.get("assets").is_none());
+            assert_eq!(result["answers"]["ok"]["probability"], 0.8);
+
+            for mode in ["assets", "images"] {
+                let config = json!({provider: {"models":[{
+                    "id":"gemini-decision-1", "type":"classifier", "api":"typesafe-system-one",
+                    "input":["text","image"], "compat":{"imageInput":mode}
+                }]}});
+                let catalogue = Catalogue::parse(config.as_object().unwrap()).unwrap();
+                let entry = catalogue
+                    .0
+                    .iter()
+                    .find(|entry| {
+                        entry.provider == provider && entry.model.id == "gemini-decision-1"
+                    })
+                    .unwrap();
+                for index in [0, 2, 3, 4] {
+                    let mut single_image = context.clone();
+                    single_image["images"] = json!([images[index]]);
+                    assert!(classifier_payload(entry, &single_image).is_err());
+                }
+            }
+        }
     }
 
     #[test]

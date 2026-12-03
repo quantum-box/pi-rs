@@ -230,6 +230,18 @@ impl Transport {
         request: ModelRequest,
         options: RequestOptions,
     ) -> Result<ModelStream> {
+        Ok(pi_rs::legacy_model_events(
+            self.stream_detailed(token, request, options).await?,
+        ))
+    }
+
+    async fn stream_detailed(
+        &self,
+        token: &str,
+        request: ModelRequest,
+        options: RequestOptions,
+    ) -> Result<pi_rs::DetailedModelStream> {
+        let tool_call_boundaries = pi_rs::model_tool_call_boundaries_requested();
         let error_secrets = pi_rs::provider_error_secrets(
             Some(token),
             options.headers.iter().filter_map(|(name, value)| {
@@ -340,31 +352,57 @@ impl Transport {
                     "start" => {}
                     "text_start" => {
                         report(Progress::Generating);
-                        push_block(&mut blocks, index(&event)?, Block::start(Kind::Text, json!({"type":"text","text":""})))?;
+                        let index = index(&event)?;
+                        push_block(&mut blocks, index, Block::start(Kind::Text, json!({"type":"text","text":""})))?;
+                        if tool_call_boundaries {
+                            yield pi_rs::DetailedModelEvent::assistant_content_start(index as u64);
+                        }
                     }
                     "thinking_start" => {
                         report(Progress::Thinking);
-                        push_block(&mut blocks, index(&event)?, Block::start(Kind::Thinking, json!({"type":"thinking","thinking":""})))?;
+                        let index = index(&event)?;
+                        push_block(&mut blocks, index, Block::start(Kind::Thinking, json!({"type":"thinking","thinking":""})))?;
+                        if tool_call_boundaries {
+                            yield pi_rs::DetailedModelEvent::assistant_content_start(index as u64);
+                        }
                     }
                     kind @ ("text_delta" | "thinking_delta") => {
                         let text = kind == "text_delta";
                         let key = if text {"text"} else {"thinking"};
-                        let block = open(&mut blocks, index(&event)?, if text {Kind::Text} else {Kind::Thinking})?;
+                        let index = index(&event)?;
+                        let block = open(&mut blocks, index, if text {Kind::Text} else {Kind::Thinking})?;
+                        let fragment = |event| {
+                            let event = pi_rs::DetailedModelEvent::from(event);
+                            if tool_call_boundaries {
+                                event.with_assistant_content_index(index as u64)
+                            } else {
+                                event
+                            }
+                        };
                         let delta = field(&event, "delta")?;
                         if let Value::String(content) = &mut block.raw[key] {
                             content.push_str(delta);
                         }
                         if text {
-                            yield ModelEvent::Text(delta.into());
+                            yield fragment(ModelEvent::Text(delta.into()));
                         } else {
                             reasoning.push_str(delta);
-                            yield ModelEvent::Reasoning(delta.into());
+                            yield fragment(ModelEvent::Reasoning(delta.into()));
                         }
                     }
                     kind @ ("text_end" | "thinking_end") => {
                         let text = kind == "text_end";
                         let key = if text {"text"} else {"thinking"};
-                        let block = open(&mut blocks, index(&event)?, if text {Kind::Text} else {Kind::Thinking})?;
+                        let index = index(&event)?;
+                        let block = open(&mut blocks, index, if text {Kind::Text} else {Kind::Thinking})?;
+                        let fragment = |event| {
+                            let event = pi_rs::DetailedModelEvent::from(event);
+                            if tool_call_boundaries {
+                                event.with_assistant_content_index(index as u64)
+                            } else {
+                                event
+                            }
+                        };
                         let content = field(&event, "content")?;
                         let previous = field(&block.raw, key)?;
                         let suffix = content.strip_prefix(previous).ok_or_else(|| {
@@ -372,10 +410,10 @@ impl Transport {
                         })?;
                         if !suffix.is_empty() {
                             if text {
-                                yield ModelEvent::Text(suffix.into());
+                                yield fragment(ModelEvent::Text(suffix.into()));
                             } else if event["redacted"] != true {
                                 reasoning.push_str(suffix);
-                                yield ModelEvent::Reasoning(suffix.into());
+                                yield fragment(ModelEvent::Reasoning(suffix.into()));
                             }
                         }
                         block.raw[key] = json!(content);
@@ -393,18 +431,18 @@ impl Transport {
                         let id = field(&event, "id")?;
                         let name = field(&event, "toolName")?;
                         push_block(&mut blocks, index, Block::start(Kind::Tool, json!({"type":"toolCall","id":id,"name":name,"arguments":{}})))?;
-                        yield ModelEvent::ToolCallDelta(ToolCallDelta {
+                        yield pi_rs::DetailedModelEvent::from(ModelEvent::ToolCallDelta(ToolCallDelta {
                             index: index as u64, id: id.into(), name: name.into(), arguments: String::new(),
-                        });
+                        })).with_assistant_content_index(index as u64);
                     }
                     "toolcall_delta" => {
                         let index = index(&event)?;
                         let block = open(&mut blocks, index, Kind::Tool)?;
                         let delta = field(&event, "delta")?;
                         block.arguments.push_str(delta);
-                        yield ModelEvent::ToolCallDelta(ToolCallDelta {
+                        yield (ModelEvent::ToolCallDelta(ToolCallDelta {
                             index: index as u64, id: String::new(), name: String::new(), arguments: delta.into(),
-                        });
+                        })).into();
                     }
                     "toolcall_end" => {
                         let index = index(&event)?;
@@ -432,7 +470,12 @@ impl Transport {
                             block.raw["argumentsError"] = json!(error);
                         }
                         block.complete = true;
-                        calls.insert(index, ToolCall { id: id.into(), name: name.into(), arguments });
+                        let call = ToolCall { id: id.into(), name: name.into(), arguments };
+                        let end = tool_call_boundaries.then(|| call.clone());
+                        calls.insert(index, call);
+                        if let Some(call) = end {
+                            yield pi_rs::DetailedModelEvent::tool_call_end(index as u64, call);
+                        }
                     }
                     "done" => {
                         let reason = field(&event, "reason")?;
@@ -453,8 +496,8 @@ impl Transport {
                             identity: ResolvedModelIdentity { provider: identity, model: requested_model },
                             blocks: replay,
                         }));
-                        yield ModelEvent::Metadata(metadata);
-                        yield ModelEvent::Complete { calls: calls.into_values().collect(), usage };
+                        yield (ModelEvent::Metadata(metadata)).into();
+                        yield (ModelEvent::Complete { calls: calls.into_values().collect(), usage }).into();
                         return;
                     }
                     "error" => {
@@ -538,6 +581,25 @@ impl Model for HostModel {
     async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
         self.transport
             .stream(
+                &self.token,
+                request,
+                RequestOptions {
+                    thinking: self.thinking.clone(),
+                    ..RequestOptions::default()
+                },
+            )
+            .await
+    }
+
+    async fn stream_detailed_in_session_with_identity(
+        &self,
+        _request_id: uuid::Uuid,
+        _session_id: uuid::Uuid,
+        _external_id: &str,
+        request: ModelRequest,
+    ) -> Result<pi_rs::DetailedModelStream> {
+        self.transport
+            .stream_detailed(
                 &self.token,
                 request,
                 RequestOptions {

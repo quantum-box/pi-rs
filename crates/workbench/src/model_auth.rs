@@ -693,6 +693,10 @@ impl Keys {
             && matches!(
                 (provider, entry.endpoint.as_deref(), endpoint),
                 (
+                    "baseten",
+                    Some("https://inference.baseten.co/v1/chat/completions"),
+                    "https://inference.baseten.co/v1/systemone",
+                ) | (
                     "vercel-ai-gateway",
                     Some("https://ai-gateway.vercel.sh/v1/messages"),
                     "https://ai-gateway.vercel.sh/typesafe/v1/systemone",

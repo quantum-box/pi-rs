@@ -327,7 +327,10 @@ impl Service<http::Request<Body>> for H3ProxyGuard {
     }
 }
 
+type StatusObserver = Arc<dyn Fn(http::StatusCode) + Send + Sync>;
+
 struct Config {
+    post_status_observer: Option<StatusObserver>,
     // NOTE: When adding a new field, update `fmt::Debug for ClientBuilder`
     accepts: Accepts,
     headers: HeaderMap,
@@ -447,6 +450,13 @@ impl Default for ClientBuilder {
 }
 
 impl ClientBuilder {
+    /// Observe the final HTTP status of POST requests without exposing response data.
+    #[doc(hidden)]
+    pub fn observe_post_status(mut self, observer: impl Fn(http::StatusCode) + Send + Sync + 'static) -> Self {
+        self.config.post_status_observer = Some(Arc::new(observer));
+        self
+    }
+
     /// Constructs a new `ClientBuilder`.
     ///
     /// This is the same as `Client::builder()`.
@@ -456,6 +466,7 @@ impl ClientBuilder {
 
         ClientBuilder {
             config: Config {
+                post_status_observer: None,
                 error: None,
                 accepts: Accepts::default(),
                 headers,
@@ -1239,6 +1250,7 @@ impl ClientBuilder {
 
         Ok(Client {
             inner: Arc::new(ClientRef {
+                post_status_observer: config.post_status_observer,
                 accepts: config.accepts,
                 #[cfg(feature = "cookies")]
                 cookie_store: config.cookie_store.clone(),
@@ -3154,6 +3166,7 @@ type LayeredService<T> = MaybeDecompression<
 type LayeredFuture<T> = <LayeredService<T> as Service<http::Request<Body>>>::Future;
 
 struct ClientRef {
+    post_status_observer: Option<StatusObserver>,
     accepts: Accepts,
     #[cfg(feature = "cookies")]
     cookie_store: Option<Arc<dyn cookie::CookieStore>>,
@@ -3331,6 +3344,11 @@ impl Future for PendingRequest {
             }
         };
 
+        if self.method == Method::POST {
+            if let Some(observer) = &self.client.post_status_observer {
+                observer(res.status());
+            }
+        }
         let res = Response::new(
             res,
             self.url.clone(),

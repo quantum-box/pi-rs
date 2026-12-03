@@ -563,6 +563,67 @@ fn auth_file_snapshot_binds_only_granted_routes() {
     assert!(grants.load().unwrap().get("compatible", endpoint).is_none());
 }
 
+#[test]
+fn auth_file_empty_saved_keys_leave_other_granted_routes_available() {
+    use pi_rs_workbench::auth_factory::{AuthFileReadGrants, AuthRoute};
+
+    let directory = tempfile::tempdir().unwrap();
+    let endpoint = "https://model.example.test/v1/chat/completions";
+    let grants = AuthFileReadGrants {
+        file: directory.path().join("auth.json"),
+        routes: ["valid", "empty", "literal-empty"]
+            .into_iter()
+            .map(|provider| AuthRoute {
+                provider: provider.into(),
+                endpoint: endpoint.into(),
+            })
+            .collect(),
+    };
+    let mut keys = serde_json::json!({
+        "valid": { "type": "api_key", "key": "Fixture-Valid" },
+        "empty": { "type": "api_key", "key": "" },
+        "literal-empty": { "type": "api_key", "key": "", "literal": true, "endpoint": endpoint },
+    });
+    let write = |keys: &serde_json::Value| {
+        std::fs::write(&grants.file, keys.to_string()).unwrap();
+    };
+    write(&keys);
+    let auth = grants.load().unwrap();
+    assert_eq!(
+        auth.get("valid", endpoint).unwrap().secret(),
+        "Fixture-Valid"
+    );
+    for provider in ["empty", "literal-empty"] {
+        assert!(auth.get(provider, endpoint).is_none());
+    }
+    let factory = ModelClientFactory::new(auth);
+    assert!(
+        factory
+            .client(NativeModelApi::OpenAiChat, "valid", endpoint)
+            .is_ok()
+    );
+    for provider in ["empty", "literal-empty"] {
+        assert!(
+            factory
+                .client(NativeModelApi::OpenAiChat, provider, endpoint)
+                .is_err()
+        );
+    }
+
+    for invalid in [
+        serde_json::json!(" "),
+        serde_json::json!("key\nvalue"),
+        serde_json::json!("é"),
+        serde_json::json!("x".repeat(4097)),
+        serde_json::json!(null),
+        serde_json::json!(42),
+    ] {
+        keys["literal-empty"]["key"] = invalid;
+        write(&keys);
+        assert!(grants.load().is_err());
+    }
+}
+
 #[tokio::test]
 async fn auth_reload_publishes_only_a_complete_catalog_and_keeps_clients_route_bound() {
     use pi_rs::{ModelCatalog, ModelRequest};
@@ -1145,7 +1206,7 @@ async fn granted_model_file_composes_saved_auth_with_exact_api_and_base_routes()
         .unwrap();
     models.push(models[0].clone());
     std::fs::write(&models_path, duplicate.to_string()).unwrap();
-    assert!(grants.load(&factory).is_err());
+    assert_eq!(grants.load(&factory).unwrap().identities().len(), 2);
     assert_eq!(catalog.identities().len(), 2);
     std::fs::remove_file(models_path).unwrap();
     assert_eq!(grants.load(&factory).unwrap().identities().len(), 0);
@@ -1622,7 +1683,11 @@ async fn pi_messages_streams_on_explicit_sdk_routes() {
             );
             let remaining_events = concat!(
                 "data: {\"type\":\"text_end\",\"contentIndex\":0,\"content\":\"hello\"}\n\n",
-                "data: {\"type\":\"done\",\"reason\":\"stop\",\"responseModel\":\"routed-model\",\"usage\":{\"input\":3,\"output\":2,\"cacheRead\":4}}\n\n",
+                "data: {\"type\":\"thinking_start\",\"contentIndex\":1}\n\n",
+                "data: {\"type\":\"thinking_end\",\"contentIndex\":1,\"content\":\"\"}\n\n",
+                "data: {\"type\":\"toolcall_start\",\"contentIndex\":2,\"id\":\"t\",\"toolName\":\"lookup\"}\n\n",
+                "data: {\"type\":\"toolcall_end\",\"contentIndex\":2,\"toolCall\":{\"id\":\"t\",\"name\":\"lookup\",\"arguments\":{}}}\n\n",
+                "data: {\"type\":\"done\",\"reason\":\"toolUse\",\"responseModel\":\"routed-model\",\"usage\":{\"input\":3,\"output\":2,\"cacheRead\":4}}\n\n",
             );
             socket.write_all(format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{first_events}",
@@ -1633,7 +1698,11 @@ async fn pi_messages_streams_on_explicit_sdk_routes() {
         };
         let (_, (first, remaining)) = tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(serve, async {
-                let mut stream = model.stream(request.clone()).await.unwrap();
+                let id = uuid::Uuid::new_v4();
+                let mut stream = model
+                    .stream_detailed_in_session_with_identity(id, id, "fixture", request.clone())
+                    .await
+                    .unwrap();
                 let first = stream.try_next().await.unwrap().unwrap();
                 received_delta.send(()).unwrap();
                 (first, stream.try_collect::<Vec<_>>().await.unwrap())
@@ -1641,9 +1710,24 @@ async fn pi_messages_streams_on_explicit_sdk_routes() {
         })
         .await
         .unwrap();
-        assert!(matches!(first, ModelEvent::Text(text) if text == "hel"));
+        assert!(
+            matches!(first.event, pi_rs::EnrichedModelEvent::Legacy(ModelEvent::Text(text)) if text == "hel")
+        );
+        let positions: Vec<_> = remaining
+            .iter()
+            .filter_map(|event| event.assistant_content_index())
+            .collect();
+        assert_eq!(positions, [2]);
+        let remaining: Vec<_> = remaining
+            .into_iter()
+            .map(|event| match event.event {
+                pi_rs::EnrichedModelEvent::Legacy(event) => event,
+                _ => panic!("unexpected enriched Pi Messages event"),
+            })
+            .collect();
         let [
             ModelEvent::Text(last),
+            ModelEvent::ToolCallDelta(delta),
             ModelEvent::Metadata(metadata),
             ModelEvent::Complete { calls, usage },
         ] = remaining.as_slice()
@@ -1658,10 +1742,77 @@ async fn pi_messages_streams_on_explicit_sdk_routes() {
             (provider, "routed-model")
         );
         assert_eq!(metadata.cached_input_tokens, Some(4));
-        assert!(calls.is_empty());
+        assert_eq!((delta.index, delta.id.as_str()), (2, "t"));
+        assert_eq!(calls[0].id, "t");
         let usage: Usage = usage.unwrap();
         assert_eq!((usage.input_tokens, usage.output_tokens), (7, 2));
     }
+}
+
+#[tokio::test]
+async fn pi_messages_sdk_delivers_a_closed_tool_block_before_abort() {
+    use pi_rs::{Error, ModelToolCallUpdate, SessionBuilder};
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/private/messages", listener.local_addr().unwrap());
+    let mut auth = HostAuthBuilder::new();
+    auth.register(
+        "radius",
+        &endpoint,
+        HostCredential::new(HostCredentialKind::Bearer, "fixture-access").unwrap(),
+    )
+    .unwrap();
+    let model = ModelClientFactory::new(auth.build())
+        .client(NativeModelApi::PiMessages, "radius", &endpoint)
+        .unwrap();
+    let mut session = SessionBuilder::new(model, "fixture-model")
+        .in_memory()
+        .unwrap();
+    let control = session.controls().clone();
+    let mut events = session.subscribe_model_tool_calls();
+    let (release, held) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_model_json_request(&mut socket).await;
+        let body = concat!(
+            "data: {\"type\":\"text_start\",\"contentIndex\":0}\n\n",
+            "data: {\"type\":\"text_end\",\"contentIndex\":0,\"content\":\"\"}\n\n",
+            "data: {\"type\":\"thinking_start\",\"contentIndex\":1}\n\n",
+            "data: {\"type\":\"thinking_end\",\"contentIndex\":1,\"content\":\"\"}\n\n",
+            "data: {\"type\":\"toolcall_start\",\"contentIndex\":2,\"id\":\"closed\",\"toolName\":\"lookup\"}\n\n",
+            "data: {\"type\":\"toolcall_delta\",\"contentIndex\":2,\"delta\":\"{\"}\n\n",
+            "data: {\"type\":\"toolcall_end\",\"contentIndex\":2,\"toolCall\":{\"id\":\"closed\",\"name\":\"lookup\",\"arguments\":{\"path\":\"fixture\"}}}\n\n",
+            "data: {\"type\":\"toolcall_start\",\"contentIndex\":3,\"id\":\"open\",\"toolName\":\"lookup\"}\n\n",
+        );
+        socket.write_all(format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len() + 1,
+        ).as_bytes()).await.unwrap();
+        held.await.unwrap();
+    });
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(session.prompt("lookup"), async {
+            let start = events.recv().await.unwrap();
+            let delta = events.recv().await.unwrap();
+            let end = events.recv().await.unwrap();
+            assert!(matches!(&start.update, ModelToolCallUpdate::Start { id, .. } if id == "closed"));
+            assert!(matches!(&delta.update, ModelToolCallUpdate::Delta { arguments, .. } if arguments == "{"));
+            assert_eq!((end.request_id, end.index, end.content_index), (start.request_id, 2, 2));
+            assert!(matches!(&end.update, ModelToolCallUpdate::End { call } if call.id == "closed" && call.arguments == r#"{"path":"fixture"}"#));
+            let next = events.recv().await.unwrap();
+            assert_eq!((next.request_id, next.index, next.content_index), (start.request_id, 3, 3));
+            assert!(matches!(&next.update, ModelToolCallUpdate::Start { id, .. } if id == "open"));
+            control.abort();
+        })
+    }).await.unwrap();
+    assert!(matches!(result, Err(Error::Cancelled)));
+    assert_eq!(
+        events.try_recv().unwrap_err(),
+        tokio::sync::broadcast::error::TryRecvError::Empty
+    );
+    release.send(()).unwrap();
+    server.await.unwrap();
 }
 
 async fn capture_thinking_request(
@@ -1727,9 +1878,13 @@ async fn file_thinking_snapshot_binds_models_and_keys_once() {
     std::fs::write(&file, json!({"providers":{"relay":{
         "api":"openai-completions", "baseUrl":base, "apiKey":"${KEY}",
         "models":[
-            {"id":"alpha","reasoning":true,"thinkingLevelMap":{"high":"old-a","low":null,"off":"off"}},
+            {"id":"alpha","reasoning":true,"name":"Original alpha","maxTokens":2048,
+             "thinkingLevelMap":{"low":"old-low","xhigh":"old-xhigh"},
+             "compat":{"supportsReasoningEffort":false}},
             {"id":"beta","reasoning":true,"thinkingLevelMap":{"high":"b-high","off":null}},
             {"id":"legacy","reasoning":true},
+            {"id":"alpha","api":"openai-completions","baseUrl":base,"name":"Replacement alpha",
+             "reasoning":true,"thinkingLevelMap":{"high":"new-a","low":null,"off":"off"}},
             {"id":"outside","reasoning":true,"baseUrl":"https://outside.example.test","thinkingLevelMap":false}
         ],
         "modelOverrides":{"alpha":{"thinkingLevelMap":{"high":"a-high"}}}
@@ -1770,11 +1925,35 @@ async fn file_thinking_snapshot_binds_models_and_keys_once() {
         HostCredential::new(HostCredentialKind::ApiKey, "host-key").unwrap(),
     )
     .unwrap();
+    let host_factory = ModelClientFactory::new(auth.build());
+    let catalog = grants.load(&host_factory).unwrap();
     let from_host = grants
-        .snapshot_with_api_keys(&ModelClientFactory::new(auth.build()), keys, |_, _| {
+        .snapshot_with_api_keys(&host_factory, keys, |_, _| {
             panic!("the exact host key takes precedence over the granted file key")
         })
         .unwrap();
+    let snapshot = grants.snapshot(&host_factory).unwrap();
+    for catalog in [
+        &catalog,
+        snapshot.catalog(),
+        from_file.catalog(),
+        from_host.catalog(),
+    ] {
+        assert_eq!(
+            catalog.identities().collect::<Vec<_>>(),
+            [("relay", "alpha"), ("relay", "beta"), ("relay", "legacy")]
+        );
+        let alpha = catalog.info("relay", "alpha").unwrap();
+        assert_eq!(alpha.display_name.as_deref(), Some("Replacement alpha"));
+        assert_eq!(alpha.max_output_tokens, Some(16_384));
+        let levels = catalog.thinking_levels("relay", "alpha").unwrap();
+        assert!(levels.iter().any(|level| level == "high"));
+        assert!(
+            !levels
+                .iter()
+                .any(|level| level == "low" || level == "xhigh")
+        );
+    }
     std::fs::remove_file(file).unwrap();
 
     for (model, level, rejection) in [
@@ -1813,7 +1992,7 @@ async fn file_thinking_snapshot_binds_models_and_keys_once() {
     for (snapshot, model, level, expected, key) in [
         (&from_file, "alpha", "high", "a-high", "file-key"),
         (&from_file, "beta", "high", "b-high", "file-key"),
-        (&from_host, "alpha", "off", "off", "host-key"),
+        (&snapshot, "alpha", "off", "off", "host-key"),
         (&from_host, "beta", "medium", "medium", "host-key"),
     ] {
         let client = snapshot.bind_thinking("relay", model, level).unwrap();
@@ -1829,6 +2008,187 @@ async fn file_thinking_snapshot_binds_models_and_keys_once() {
     let ordinary = from_file.catalog().get("relay", "alpha").unwrap();
     let (_, body) = capture_thinking_request(&listener, ordinary, "alpha").await;
     assert!(body.get("reasoning_effort").is_none());
+}
+
+#[test]
+fn model_file_rejects_invalid_roots_and_limits_without_replacing_a_snapshot() {
+    use pi_rs_workbench::model_file::{ModelFileReadGrants, ModelFileRoute};
+    use serde_json::json;
+
+    let temp = tempfile::tempdir().unwrap();
+    let base_url = "https://relay.example.test/v1";
+    let endpoint = "https://relay.example.test/v1/chat/completions";
+    let grants = ModelFileReadGrants {
+        file: temp.path().join("models.json"),
+        routes: vec![ModelFileRoute {
+            provider: "relay".into(),
+            api: NativeModelApi::OpenAiChat,
+            base_url: base_url.into(),
+            endpoint: endpoint.into(),
+        }],
+    };
+    let mut auth = HostAuthBuilder::new();
+    auth.register(
+        "relay",
+        endpoint,
+        HostCredential::new(HostCredentialKind::ApiKey, "fixture").unwrap(),
+    )
+    .unwrap();
+    let factory = ModelClientFactory::new(auth.build());
+    let valid = json!({"providers":{"relay":{
+        "api":"openai-completions", "baseUrl":base_url,
+        "models":[
+            {"id":"same","name":"first","maxTokens":128,"contextWindow":2048},
+            {"id":"independent"},
+            {"id":"same","name":"last","maxTokens":256,"contextWindow":4096},
+            {"id":"outside","baseUrl":"https://ungranted.example.test","maxTokens":0}
+        ],
+        "modelOverrides":{"same":{"maxTokens":512,"contextWindow":8192}}
+    }}});
+    std::fs::write(&grants.file, valid.to_string()).unwrap();
+    let catalog = grants.load(&factory).unwrap();
+    let snapshot = grants.snapshot(&factory).unwrap();
+
+    let mut invalid_files = ["[]", "[{}]", "{}", "null", r#"{"providers":[]}"#]
+        .map(str::to_owned)
+        .map(|text| (text, "invalid models file JSON"))
+        .to_vec();
+    for field in ["maxTokens", "contextWindow"] {
+        for index in [0, 2] {
+            let mut invalid = valid.clone();
+            invalid["providers"]["relay"]["models"][index][field] = json!(0);
+            invalid_files.push((
+                invalid.to_string(),
+                "invalid models file declaration for granted provider relay",
+            ));
+        }
+        let mut invalid = valid.clone();
+        invalid["providers"]["relay"]["modelOverrides"]["same"][field] = json!(0);
+        invalid_files.push((
+            invalid.to_string(),
+            "invalid models file declaration for granted provider relay",
+        ));
+    }
+    for (text, expected) in invalid_files {
+        std::fs::write(&grants.file, text).unwrap();
+        assert!(matches!(
+            grants.load(&factory),
+            Err(pi_rs::Error::Config(message)) if message == expected
+        ));
+        assert!(matches!(
+            grants.snapshot(&factory),
+            Err(pi_rs::Error::Config(message)) if message == expected
+        ));
+    }
+
+    std::fs::write(&grants.file, r#"{"providers":{}}"#).unwrap();
+    assert_eq!(grants.load(&factory).unwrap().identities().len(), 0);
+    assert_eq!(
+        grants
+            .snapshot(&factory)
+            .unwrap()
+            .catalog()
+            .identities()
+            .len(),
+        0
+    );
+    for retained in [&catalog, snapshot.catalog()] {
+        assert_eq!(
+            retained.identities().collect::<Vec<_>>(),
+            [("relay", "independent"), ("relay", "same")]
+        );
+        let info = retained.info("relay", "same").unwrap();
+        assert_eq!(info.display_name.as_deref(), Some("last"));
+        assert_eq!(info.max_output_tokens, Some(512));
+        assert_eq!(info.context_window, Some(8192));
+    }
+}
+
+#[test]
+fn model_file_rejects_duplicate_ids_across_routes_in_either_order() {
+    use pi_rs_workbench::model_file::{ModelFileReadGrants, ModelFileRoute};
+    use serde_json::json;
+
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("models.json");
+    let base = "https://relay.example.test/v1";
+    let endpoint = "https://relay.example.test/v1/chat/completions";
+    let other_base = "https://other.example.test/v1";
+    let route = ModelFileRoute {
+        provider: "relay".into(),
+        api: NativeModelApi::OpenAiChat,
+        base_url: base.into(),
+        endpoint: endpoint.into(),
+    };
+    let mut grants = ModelFileReadGrants {
+        file,
+        routes: vec![
+            route.clone(),
+            ModelFileRoute {
+                base_url: other_base.into(),
+                ..route
+            },
+        ],
+    };
+    let mut auth = HostAuthBuilder::new();
+    auth.register(
+        "relay",
+        endpoint,
+        HostCredential::new(HostCredentialKind::ApiKey, "host-key").unwrap(),
+    )
+    .unwrap();
+    let factory = ModelClientFactory::new(auth.build());
+    let write = |path: &std::path::Path, models| {
+        std::fs::write(
+            path,
+            json!({"providers":{"relay":{
+                "api":"openai-completions", "baseUrl":base, "models":models
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+    };
+    let first = json!({"id":"same"});
+    let other = json!({"id":"independent"});
+    write(&grants.file, vec![first.clone(), other.clone()]);
+    let previous = grants.snapshot(&factory).unwrap();
+
+    for conflicting in [
+        json!({"id":"same","baseUrl":other_base}),
+        json!({"id":"same","baseUrl":"https://ungranted.example.test/v1"}),
+        json!({"id":"same","api":"openai-responses"}),
+    ] {
+        for models in [
+            vec![first.clone(), other.clone(), conflicting.clone()],
+            vec![conflicting.clone(), other.clone(), first.clone()],
+        ] {
+            write(&grants.file, models);
+            for error in [
+                grants.load(&factory).err().unwrap(),
+                grants.snapshot(&factory).err().unwrap(),
+            ] {
+                assert!(
+                    error
+                        .to_string()
+                        .contains("duplicate model identity across routes")
+                );
+            }
+        }
+    }
+
+    // The same conflict fails after revoking the second route, while the
+    // already-published snapshot still has the original identities.
+    grants.routes.pop();
+    write(
+        &grants.file,
+        vec![first, json!({"id":"same","baseUrl":other_base})],
+    );
+    assert!(grants.load(&factory).is_err());
+    assert!(grants.snapshot(&factory).is_err());
+    assert_eq!(
+        previous.catalog().identities().collect::<Vec<_>>(),
+        [("relay", "independent"), ("relay", "same")]
+    );
 }
 
 #[tokio::test]
