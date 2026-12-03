@@ -1,0 +1,153 @@
+[
+  {
+    "id": "gemini-nano-banana-2.1",
+    "name": "Nano Banana 2.1",
+    "input": [
+      "text",
+      "image"
+    ],
+    "output": [
+      "image",
+      "text"
+    ],
+    "cost": {
+      "input": 1.5,
+      "output": 7.5,
+      "imageOutput": 30,
+      "cacheRead": 0,
+      "cacheWrite": 0
+    }
+  },
+  {
+    "id": "gemini-3-pro-image",
+    "name": "Nano Banana Pro",
+    "input": [
+      "text",
+      "image"
+    ],
+    "output": [
+      "image",
+      "text"
+    ],
+    "cost": {
+      "input": 2,
+      "output": 12,
+      "imageOutput": 120,
+      "cacheRead": 0.2,
+      "cacheWrite": 0.375
+    }
+  },
+  {
+    "id": "gemini-3.1-flash-image",
+    "name": "Nano Banana 2",
+    "input": [
+      "text",
+      "image"
+    ],
+    "output": [
+      "image",
+      "text"
+    ],
+    "cost": {
+      "input": 0.5,
+      "output": 3,
+      "imageOutput": 60,
+      "cacheRead": 0,
+      "cacheWrite": 0
+    }
+  },
+  {
+    "id": "gemini-3.1-flash-lite-image",
+    "name": "Nano Banana 2 Lite",
+    "input": [
+      "text",
+      "image"
+    ],
+    "output": [
+      "image",
+      "text"
+    ],
+    "cost": {
+      "input": 0.25,
+      "output": 1.5,
+      "imageOutput": 30,
+      "cacheRead": 0,
+      "cacheWrite": 0
+    }
+  },
+  {
+    "id": "gpt-5.4-image-2",
+    "name": "GPT-5.4 Image 2",
+    "input": [
+      "text",
+      "image"
+    ],
+    "output": [
+      "image",
+      "text"
+    ],
+    "cost": {
+      "input": 8,
+      "output": 15,
+      "imageOutput": 30,
+      "cacheRead": 2,
+      "cacheWrite": 0
+    }
+  },
+  {
+    "id": "flux-3-image",
+    "name": "FLUX 3 Image",
+    "input": [
+      "text",
+      "image"
+    ],
+    "output": [
+      "image"
+    ],
+    "cost": {
+      "input": 0,
+      "output": 0,
+      "imageOutput": 9.82,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "perImage": {
+        "default": 0.048,
+        "bySize": {
+          "768": 0.041,
+          "1k": 0.048,
+          "1.5k": 0.07,
+          "2k": 0.1,
+          "4k": 0.607
+        }
+      }
+    }
+  },
+  {
+    "id": "flux-3-image-klein",
+    "name": "FLUX 3 Image Klein",
+    "input": [
+      "text",
+      "image"
+    ],
+    "output": [
+      "image"
+    ],
+    "cost": {
+      "input": 0,
+      "output": 0,
+      "imageOutput": 1.92,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "perImage": {
+        "default": 0.009,
+        "bySize": {
+          "768": 0.008,
+          "1k": 0.009,
+          "1.5k": 0.011,
+          "2k": 0.014,
+          "4k": 0.036
+        }
+      }
+    }
+  }
+]

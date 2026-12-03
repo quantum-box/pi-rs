@@ -485,6 +485,17 @@ impl Cursor {
         self.append(records, record, metadata, live_metadata)
     }
 
+    pub(super) fn committed_in_session(
+        &mut self,
+        session: &Session,
+        record: &Record,
+    ) -> Vec<Value> {
+        let records = session.records();
+        let metadata = Some(MetadataSource::Session(session));
+        self.advance(&records[..record.id as usize - 1], metadata);
+        self.append(records, record, metadata, None)
+    }
+
     fn append(
         &mut self,
         records: &[Record],

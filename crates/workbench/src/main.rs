@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
+mod agent_dir_arg;
 mod anthropic_auth;
 mod anthropic_federation;
 mod attachments;
@@ -28,6 +29,8 @@ mod changelog;
 mod chatgpt_auth;
 mod cli_compat;
 mod clipboard;
+#[cfg(any(target_os = "linux", all(unix, test)))]
+mod clipboard_wsl;
 mod cloudflare_gateway;
 mod codex_auth;
 mod config;
@@ -46,17 +49,20 @@ mod model_listing;
 mod model_profiles;
 mod model_selection;
 mod model_thinking_levels;
+mod models_json;
 mod openrouter_auth;
 mod operation_models;
 mod packages;
 mod pi_messages;
 mod process;
+mod program_resume;
 mod providers;
 mod vertex_auth;
 #[cfg(windows)]
 mod windows_file_identity;
 mod xai_auth;
 use providers::Provider;
+mod platform;
 mod radius_auth;
 mod radius_catalog;
 mod resource_paths;
@@ -90,6 +96,11 @@ type RpcModelImages = std::sync::Arc<std::sync::Mutex<rpc::ModelImageCache>>;
     after_help = "Pi aliases: -v (--version), -nt (--no-tools), -nbt (--no-builtin-tools), -xt (--exclude-tools), -ne (--no-extensions), -ns (--no-skills), -np (--no-prompt-templates), -nc (--no-context-files), -na (--no-approve).\nUse pi-rs --durable --help for the experimental durable text CLI."
 )]
 struct Cli {
+    /// Config directory for settings, authentication, and resources.
+    #[arg(long, global = true, value_name = "DIR")]
+    agent_dir: Option<PathBuf>,
+    #[arg(skip = Ok(None))]
+    resume_agent_dir: std::result::Result<Option<PathBuf>, std::io::ErrorKind>,
     #[arg(skip)]
     initial_selection: Option<InitialSelection>,
     #[arg(skip)]
@@ -105,7 +116,9 @@ struct Cli {
     #[arg(skip)]
     rpc_model_images: RpcModelImages,
     #[arg(skip)]
-    complete_catalogs: Vec<(String, String)>,
+    complete_catalogs: Vec<(String, String, Vec<String>)>,
+    #[arg(skip)]
+    verified_local_catalog: Option<VerifiedLocalCatalog>,
     #[arg(skip)]
     session_transition: Option<pi_rs::SessionStartReason>,
     #[arg(skip)]
@@ -163,8 +176,25 @@ struct Cli {
     #[arg(long, visible_alias = "no-approve", global = true)]
     no_trust: bool,
     /// Path to the private append-only session journal.
-    #[arg(long, default_value_os_t = interactive::new_session_path())]
+    // The argument scanner can build a command before the profile is set.
+    // Compute this per command instead of using Clap's cached typed default.
+    #[arg(long, default_value = interactive::new_session_path().into_os_string())]
     session: PathBuf,
+    /// Internal OSC restore with an explicit journal and workspace binding.
+    #[arg(long, hide = true, requires_all = ["session", "workspace"])]
+    terminal_resume: bool,
+    #[arg(long, hide = true, requires = "terminal_resume")]
+    terminal_resume_confirm_project: bool,
+    #[arg(long, hide = true, requires_all = ["terminal_managed_worker", "session", "workspace"])]
+    terminal_resume_worker: bool,
+    #[arg(long, hide = true, requires = "terminal_resume_worker")]
+    terminal_resume_approved: bool,
+    #[arg(skip)]
+    resume_existing_session: Option<(PathBuf, PathBuf)>,
+    #[arg(skip)]
+    resume_limits: program_resume::ExplicitLimits,
+    #[arg(skip)]
+    resume_explicit_extensions: bool,
     /// Open or create a named session in this workspace's session directory.
     #[arg(long, conflicts_with_all = ["session", "continue_session", "resume_session", "no_session"], value_parser = sessions::validate_id)]
     session_id: Option<String>,
@@ -355,7 +385,89 @@ struct InitialSelection {
     model: String,
 }
 
+#[derive(Clone)]
+struct VerifiedLocalCatalog {
+    provider: Provider,
+    endpoint: String,
+    models: Vec<String>,
+}
+
 impl Cli {
+    fn resume_requires_existing(&self) -> bool {
+        self.bound_resume_paths(&self.session).is_some()
+    }
+
+    fn bound_resume_paths(
+        &self,
+        path: &std::path::Path,
+    ) -> Option<(&std::path::Path, &std::path::Path)> {
+        use std::path::Path;
+
+        let (journal, workspace) = self.resume_existing_session.as_ref()?;
+        fn parent(path: &Path) -> &Path {
+            path.parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+        }
+        let matches_entry = |path: &Path| {
+            path == journal
+                || path.file_name().is_some_and(|name| {
+                    parent(path)
+                        .canonicalize()
+                        .is_ok_and(|parent| parent.join(name) == *journal)
+                })
+        };
+        // Resolve the parent independently so a directory alias still matches
+        // when the protected journal has been removed. A direct file alias can
+        // still identify that entry even when the symlink is dangling.
+        (matches_entry(path)
+            || path.canonicalize().as_ref().ok() == Some(journal)
+            || std::fs::read_link(path)
+                .is_ok_and(|target| matches_entry(&parent(path).join(target))))
+        .then_some((journal, workspace))
+    }
+
+    fn canonical_resume_path(&self, path: PathBuf) -> PathBuf {
+        match self.bound_resume_paths(&path) {
+            Some((journal, _)) => journal.to_owned(),
+            None => path,
+        }
+    }
+
+    fn bind_existing_session(&mut self) {
+        self.resume_existing_session = Some((self.session.clone(), self.workspace.clone()));
+    }
+
+    fn project_trust(&self) -> Result<Option<bool>> {
+        let decision = config::project_trust(
+            &self.workspace,
+            if self.no_trust {
+                Some(false)
+            } else if self.trust || self.project.is_some() {
+                Some(true)
+            } else {
+                None
+            },
+        )?;
+        if decision == Some(true) && program_resume::needs_fresh_approval(self) {
+            if self.terminal_resume_worker {
+                return Err(Error::Config(
+                    "terminal resume requires fresh project approval".into(),
+                ));
+            }
+            return Ok(None);
+        }
+        Ok(decision)
+    }
+
+    fn open_session(&self) -> Result<Session> {
+        if self.resume_requires_existing() {
+            program_resume::open_bound_session(self)
+        } else {
+            Session::open(&self.session)
+        }
+    }
+
     fn theme_setting(&self) -> Option<&str> {
         self.extension_theme
             .as_deref()
@@ -415,14 +527,19 @@ impl Cli {
     }
 
     fn allow_model_probes(&self) -> bool {
-        self.allow_endpoint_probes(self.model_endpoint_for(&self.provider, Some(&self.model)))
+        self.model_profiles.warning().is_none()
+            && self
+                .allow_endpoint_probes(self.model_endpoint_for(&self.provider, Some(&self.model)))
     }
 
     fn allow_endpoint_probes(&self, endpoint: &str) -> bool {
-        !self.offline
-            || reqwest::Url::parse(endpoint).ok().is_some_and(|url| {
-                matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
-            })
+        !self.offline || Self::is_loopback_endpoint(endpoint)
+    }
+
+    fn is_loopback_endpoint(endpoint: &str) -> bool {
+        reqwest::Url::parse(endpoint)
+            .ok()
+            .is_some_and(|url| matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")))
     }
 
     fn tool_timeout(&self) -> Duration {
@@ -487,14 +604,23 @@ impl Cli {
         provider: &Provider,
         endpoint: &str,
     ) -> Option<model_auth::Credential> {
+        self.configured_model_credential_for_profiles(&self.model_profiles, provider, endpoint)
+    }
+
+    fn configured_model_credential_for_profiles(
+        &self,
+        profiles: &model_profiles::Profiles,
+        provider: &Provider,
+        endpoint: &str,
+    ) -> Option<model_auth::Credential> {
         self.model_keys
             .credential(provider, endpoint)
             .or_else(|| {
                 self.model_keys
-                    .custom_credential(provider, endpoint, &self.model_profiles)
+                    .custom_credential(provider, endpoint, profiles)
             })
             .cloned()
-            .or_else(|| self.model_profiles.credential(provider, endpoint))
+            .or_else(|| profiles.credential(provider, endpoint))
             .or_else(|| {
                 if provider == &Provider::Radius {
                     let gateway = radius_auth::Gateway::configured_origin().ok()?;
@@ -512,11 +638,9 @@ impl Cli {
                         .filter(|key| !key.trim().is_empty())
                         .map(model_auth::Credential::Literal)
                         .or_else(|| {
-                            vertex_auth::Adc::configured(self.model_keys.environment(
-                                provider,
-                                endpoint,
-                                &self.model_profiles,
-                            ))
+                            vertex_auth::Adc::configured(
+                                self.model_keys.environment(provider, endpoint, profiles),
+                            )
                             .map(model_auth::Credential::VertexAdc)
                         });
                 }
@@ -534,15 +658,11 @@ impl Cli {
                     let eligible = match provider.id() {
                         "azure" => {
                             !endpoint.is_empty()
-                                && self
-                                    .model_profiles
-                                    .has_provider_endpoint(provider, endpoint)
+                                && profiles.has_provider_endpoint(provider, endpoint)
                         }
                         "cloudflare-workers-ai" => {
                             model_profiles::cloudflare_workers_chat_account(endpoint).is_some()
-                                && self
-                                    .model_profiles
-                                    .has_provider_endpoint(provider, endpoint)
+                                && profiles.has_provider_endpoint(provider, endpoint)
                         }
                         _ => builtin.is_official_endpoint(endpoint),
                     };
@@ -578,29 +698,56 @@ impl Cli {
             })
     }
 
+    fn model_request_authorization(
+        &self,
+        profiles: &model_profiles::Profiles,
+        provider: &Provider,
+        endpoint: &str,
+        model: Option<&str>,
+    ) -> (
+        Option<model_auth::Credential>,
+        model_profiles::RequestHeaders,
+    ) {
+        let inline = self.model_override_token(provider, endpoint);
+        let env = inline
+            .is_none()
+            .then(|| self.model_keys.environment(provider, endpoint, profiles))
+            .flatten();
+        let headers = profiles
+            .header_settings(provider, endpoint, model)
+            .with_environment(env);
+        let credential = inline.map(model_auth::Credential::Literal).or_else(|| {
+            self.configured_model_credential_for_profiles(profiles, provider, endpoint)
+        });
+        (credential, headers)
+    }
+
     fn connect_provider(
         &self,
         provider: &Provider,
         model: Option<&str>,
+    ) -> Result<providers::Client> {
+        self.connect_provider_for_route(provider, model, false)
+    }
+
+    fn connect_workspace_relay_catalog(&self, provider: &Provider) -> Result<providers::Client> {
+        let direct = self.offline && Self::is_loopback_endpoint(self.endpoint_for(provider));
+        self.connect_provider_for_route(provider, None, direct)
+    }
+
+    fn connect_provider_for_route(
+        &self,
+        provider: &Provider,
+        model: Option<&str>,
+        direct: bool,
     ) -> Result<providers::Client> {
         let endpoint = self.model_endpoint_for(provider, model);
         let adapter = model.map_or_else(
             || provider.adapter(),
             |model| self.model_profiles.model_adapter(provider, model),
         );
-        let credential = self.model_credential_for(provider, endpoint);
-        let settings = self
-            .model_profiles
-            .header_settings(provider, endpoint, model)
-            .with_environment(
-                self.model_override_token(provider, endpoint)
-                    .is_none()
-                    .then(|| {
-                        self.model_keys
-                            .environment(provider, endpoint, &self.model_profiles)
-                    })
-                    .flatten(),
-            );
+        let (credential, settings) =
+            self.model_request_authorization(&self.model_profiles, provider, endpoint, model);
         if model.is_some_and(str::is_empty)
             || settings.has_command()
             || credential
@@ -614,7 +761,7 @@ impl Cli {
                 credential,
                 settings,
             )
-            .with_http_settings(&self.settings);
+            .with_http_settings_for_route(&self.settings, None, direct);
         }
         let token = credential
             .as_ref()
@@ -624,7 +771,7 @@ impl Cli {
         provider
             .connect_for_credential(adapter, endpoint, token, credential.as_ref())?
             .with_headers(headers)
-            .with_http_settings_and_env(&self.settings, settings.environment())
+            .with_http_settings_for_route(&self.settings, settings.environment(), direct)
     }
 
     fn activate_provider(&mut self, provider: Provider, model: Option<&str>) -> Result<()> {
@@ -656,6 +803,131 @@ impl Cli {
             .unwrap_or_else(|| self.endpoint_for(provider))
     }
 
+    fn verified_local_models(&self, provider: &Provider) -> Option<&[String]> {
+        let catalog = self.verified_local_catalog.as_ref()?;
+        (&catalog.provider == provider && catalog.endpoint == self.endpoint_for(provider))
+            .then_some(catalog.models.as_slice())
+    }
+
+    fn saved_model_route_available(&self, provider: &Provider, model: &str) -> bool {
+        self.model_profiles.warning().is_none()
+            || self.explicit_endpoint_for(provider).is_some()
+            || (!self.model_profiles.has_model_definition(provider, model)
+                && self.verified_local_models(provider).is_some_and(|models| {
+                    models.iter().any(|id| id == model)
+                        && self.model_endpoint_for(provider, Some(model))
+                            == self.endpoint_for(provider)
+                }))
+    }
+
+    async fn confirm_local_catalog(&mut self, provider: &Provider) {
+        if self.verified_local_models(provider).is_some() {
+            return;
+        }
+        let endpoint = self.endpoint_for(provider).to_owned();
+        let models = model_selection::anonymous_local_models(provider, &endpoint).await;
+        self.verified_local_catalog = Some(VerifiedLocalCatalog {
+            provider: provider.clone(),
+            endpoint,
+            models,
+        });
+    }
+
+    async fn verify_saved_model_route(&mut self) -> Result<()> {
+        let provider = self.provider.clone();
+        if !self.saved_model_route_available(&provider, &self.model)
+            && !self
+                .model_profiles
+                .has_model_definition(&provider, &self.model)
+        {
+            self.confirm_local_catalog(&provider).await;
+        }
+        if self.saved_model_route_available(&provider, &self.model) {
+            return Ok(());
+        }
+        Err(Error::Config(
+            "models.json error: saved model is unavailable on the selected route; select a built-in model with --model or confirm the custom route with --endpoint".into(),
+        ))
+    }
+
+    fn verify_default_provider_route(&self) -> Result<()> {
+        if self.model_profiles.warning().is_some()
+            && self.explicit_endpoint_for(&self.provider).is_none()
+            && self.saved_provider_is(&self.provider)
+        {
+            return Err(Error::Config(
+                "models.json error: the saved provider route is unavailable; pass --model or --endpoint".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn saved_provider_is(&self, provider: &Provider) -> bool {
+        self.settings
+            .string("defaultProvider")
+            .and_then(|name| self.model_profiles.provider(name))
+            .as_ref()
+            == Some(provider)
+    }
+
+    fn fallback_scope_catalog(
+        &self,
+        provider: &Provider,
+        confirmed_model: Option<&str>,
+    ) -> model_selection::Catalog {
+        // A saved scope can include a bundled ID whose route came from the discarded file.
+        let mut models = if self.explicit_endpoint_for(provider).is_some() {
+            self.model_profiles.model_ids(provider)
+        } else {
+            Vec::new()
+        };
+        for model in self
+            .verified_local_models(provider)
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+            .filter(|model| self.saved_model_route_available(provider, model))
+            .chain(confirmed_model)
+        {
+            if !models.iter().any(|id| id == model) {
+                models.push(model.to_owned());
+            }
+        }
+        model_selection::Catalog::static_models(self, provider.clone(), models)
+    }
+
+    async fn discover_fallback_scope(
+        &mut self,
+        provider: &Provider,
+        confirmed_model: Option<&str>,
+        patterns: &[String],
+    ) -> model_selection::Catalog {
+        let mut catalog = self.fallback_scope_catalog(provider, confirmed_model);
+        if !catalog.needs_scope_discovery(patterns) {
+            return catalog;
+        }
+        if let Some(endpoint) = self.explicit_endpoint_for(provider) {
+            if self.allow_endpoint_probes(endpoint)
+                && let Ok(discovered) =
+                    model_selection::connected_catalog(self, provider.clone(), true).await
+            {
+                for model in discovered.models {
+                    if !catalog.models.contains(&model) {
+                        catalog.models.push(model);
+                    }
+                }
+                return model_selection::Catalog::static_models(
+                    self,
+                    provider.clone(),
+                    catalog.models,
+                );
+            }
+            return catalog;
+        }
+        self.confirm_local_catalog(provider).await;
+        self.fallback_scope_catalog(provider, confirmed_model)
+    }
+
     fn endpoint_for(&self, provider: &Provider) -> &str {
         if provider == &self.provider {
             return &self.endpoint;
@@ -668,31 +940,84 @@ impl Cli {
         self.model_keys = keys;
         if self.model_profiles.cloudflare_gateway_route()
             != self.model_keys.cloudflare_gateway_route().as_ref()
+            || self.model_profiles.cloudflare_saved_account()
+                != self.model_keys.cloudflare_chat_account()
         {
-            self.reload_model_profiles()?;
-            return Ok(());
-        }
-        if self.model_profiles.cloudflare_saved_account()
-            != self.model_keys.cloudflare_chat_account()
-        {
-            self.reload_model_profiles()?;
+            self.apply_model_profiles(model_profiles::Profiles::load(&self.model_keys)?)?;
         }
         Ok(())
     }
 
     fn reload_model_profiles(&mut self) -> Result<()> {
-        let profiles = model_profiles::Profiles::load(&self.model_keys)?;
+        self.apply_model_profiles(model_profiles::Profiles::load_for_cli(&self.model_keys)?)
+    }
+
+    fn apply_model_profiles(&mut self, profiles: model_profiles::Profiles) -> Result<()> {
         let provider = profiles.provider(self.provider.id()).ok_or_else(|| {
-            Error::Config(format!(
+            let message = format!(
                 "model provider {} is no longer configured",
                 self.provider.id()
-            ))
+            );
+            Error::Config(if profiles.warning().is_some() {
+                format!("models.json error: {message}")
+            } else {
+                message
+            })
         })?;
         let explicit_current_endpoint = self.endpoint_explicit
             && self
                 .initial_connection
                 .as_ref()
                 .is_some_and(|(initial, _)| initial.id() == provider.id());
+        if profiles.warning().is_some() {
+            let active_and_scoped = std::iter::once((&self.provider, self.model.as_str())).chain(
+                self.model_scope
+                    .iter()
+                    .map(|choice| (&choice.provider, choice.model.as_str())),
+            );
+            let routes = active_and_scoped
+                .map(|(provider, model)| (provider, model, self.endpoint_for(provider)))
+                .chain(
+                    self.initial_selection
+                        .iter()
+                        .chain(&self.cli_selection)
+                        .map(|selection| {
+                            (
+                                &selection.provider,
+                                selection.model.as_str(),
+                                selection.endpoint.as_str(),
+                            )
+                        }),
+                );
+            for (provider, model, previous_base) in routes {
+                let explicit_endpoint = self.explicit_endpoint_for(provider);
+                let previous_endpoint = explicit_endpoint
+                    .or_else(|| self.model_profiles.model_endpoint(provider, model))
+                    .unwrap_or(previous_base);
+                let endpoint = explicit_endpoint.unwrap_or_else(|| {
+                    profiles
+                        .model_endpoint(provider, model)
+                        .unwrap_or_else(|| profiles.endpoint(provider))
+                });
+                if profiles.provider(provider.id()).as_ref() != Some(provider)
+                    || endpoint != previous_endpoint
+                    || profiles.model_adapter(provider, model)
+                        != self.model_profiles.model_adapter(provider, model)
+                    || self.model_request_authorization(&profiles, provider, endpoint, Some(model))
+                        != self.model_request_authorization(
+                            &self.model_profiles,
+                            provider,
+                            previous_endpoint,
+                            Some(model),
+                        )
+                {
+                    return Err(Error::Config(format!(
+                        "models.json error: cannot replace model route {}/{model}",
+                        provider.id()
+                    )));
+                }
+            }
+        }
         if !explicit_current_endpoint {
             self.endpoint = profiles.endpoint(&provider).to_owned();
         }
@@ -710,7 +1035,7 @@ impl Cli {
         source: pi_rs::ModelSelectSource,
     ) -> Result<()> {
         let selected = self.prepare_model_change(provider, model, thinking, source)?;
-        selected.record_model_selection(&mut Session::open(&selected.session)?)?;
+        selected.record_model_selection(&mut selected.open_session()?)?;
         *self = selected;
         Ok(())
     }
@@ -915,16 +1240,111 @@ impl Cli {
         thinking::ant_ling_default(self).unwrap_or_else(|| "medium".into())
     }
 
+    fn custom_together_endpoint(&self, provider: &Provider) -> bool {
+        provider.id() == "together" && self.endpoint_for(provider) != provider.default_endpoint()
+    }
+
+    fn advertised_models(&self, provider: &Provider) -> Option<&[String]> {
+        let endpoint = self.endpoint_for(provider);
+        self.complete_catalogs
+            .iter()
+            .find_map(|(id, address, models)| {
+                (id == provider.id() && address == endpoint).then_some(models.as_slice())
+            })
+    }
+
+    fn retired_model_is_missing(&self, provider: &Provider, model: &str) -> bool {
+        if !model_selection::is_unconfigured_retired_builtin_model(
+            &self.model_profiles,
+            provider,
+            model,
+        ) {
+            return false;
+        }
+        if self.custom_together_endpoint(provider) {
+            return self
+                .advertised_models(provider)
+                .is_some_and(|models| !models.iter().any(|id| id.eq_ignore_ascii_case(model)));
+        }
+        !self
+            .discovered_models
+            .iter()
+            .any(|(id, discovered)| id == provider.id() && model.eq_ignore_ascii_case(discovered))
+    }
+
+    fn custom_together_fallback_models(
+        &self,
+        provider: &Provider,
+        include_bundled: bool,
+    ) -> Option<Vec<String>> {
+        if !self.custom_together_endpoint(provider) {
+            return None;
+        }
+        let advertised = self.advertised_models(provider)?;
+        let endpoint = self.endpoint_for(provider);
+        let mut models: Vec<String> = Vec::new();
+        let bundled = if include_bundled {
+            self.model_profiles.model_ids(provider)
+        } else {
+            Vec::new()
+        };
+        for id in self
+            .model_profiles
+            .configured_model_ids(provider)
+            .chain(advertised.iter().map(String::as_str))
+            .chain(bundled.iter().map(String::as_str))
+        {
+            // A configured spelling owns every case variant for fallback.
+            // Resolve ownership before filtering so a rejected configured ID
+            // cannot reappear from discovery or the bundled catalog.
+            let mut owners = self
+                .model_profiles
+                .configured_model_ids(provider)
+                .filter(|configured| configured.eq_ignore_ascii_case(id));
+            let owner = owners.next();
+            if owner.is_some_and(|owner| self.model_endpoint_for(provider, Some(owner)) != endpoint)
+                || owners.any(|owner| self.model_endpoint_for(provider, Some(owner)) != endpoint)
+            {
+                continue;
+            }
+            let id = owner.unwrap_or(id);
+            if self.model_endpoint_for(provider, Some(id)) == endpoint
+                && !models.iter().any(|model| model.eq_ignore_ascii_case(id))
+            {
+                models.push(id.to_owned());
+            }
+        }
+        Some(models)
+    }
+
     fn restore_branch_selection(
         &mut self,
-        model: String,
+        mut model: String,
         thinking: Option<String>,
         provider: Option<&str>,
     ) {
-        let availability = self
+        let unavailable = self
             .model_profiles
             .provider(provider.unwrap_or("ollama"))
-            .map(|provider| {
+            .is_none_or(|provider| {
+                if let Some(id) = model_selection::configured_retired_model_id(
+                    &self.model_profiles,
+                    &provider,
+                    &model,
+                ) {
+                    model = id.to_owned();
+                }
+                if !self.model_explicit && !self.saved_model_route_available(&provider, &model) {
+                    return true;
+                }
+                let retired = model_selection::is_unconfigured_retired_builtin_model(
+                    &self.model_profiles,
+                    &provider,
+                    &model,
+                );
+                if retired && self.custom_together_endpoint(&provider) {
+                    return self.retired_model_is_missing(&provider, &model);
+                }
                 let endpoint = self.endpoint_for(&provider);
                 let known = self
                     .model_profiles
@@ -945,19 +1365,9 @@ impl Cli {
                 let official_catalog = !self.model_profiles.model_ids(&provider).is_empty()
                     && endpoint == provider.default_endpoint()
                     && matches!(provider, Provider::Anthropic | Provider::Google);
-                let complete = official_catalog
-                    || self
-                        .complete_catalogs
-                        .iter()
-                        .any(|(p, e)| p == provider.id() && e == endpoint);
-                let retired = model_selection::is_unconfigured_retired_ant_ling_model(
-                    &self.model_profiles,
-                    &provider,
-                    &model,
-                );
-                (known, complete || retired)
+                !known
+                    && (official_catalog || self.advertised_models(&provider).is_some() || retired)
             });
-        let unavailable = availability.is_none_or(|(known, complete)| !known && complete);
         if unavailable || !self.restore_model_selection(model, thinking.clone(), provider, true) {
             self.restore_initial_selection(thinking);
         }
@@ -990,6 +1400,25 @@ impl Cli {
         // Extension-registered Pi virtual models are absent from this catalog.
         // Pi treats absent catalog entries as nonvirtual.
         let selection = session_import::branch_selection(session, |_, _| None);
+        if self.model_profiles.warning().is_some()
+            && !self.connection_explicit
+            && !self.model_explicit
+        {
+            let provider = match &selection {
+                session_import::BranchSelection::Native => session.model_provider(),
+                session_import::BranchSelection::Selected { provider, .. } => {
+                    Some(provider.as_str())
+                }
+                session_import::BranchSelection::Unresolved { .. } => None,
+            };
+            if let Some(provider) = provider
+                && self.model_profiles.provider(provider).is_none()
+            {
+                return Err(Error::Config(format!(
+                    "unknown model provider {provider:?}"
+                )));
+            }
+        }
         let branch_thinking = match &selection {
             session_import::BranchSelection::Native => {
                 session.model_selection().and_then(|(_, thinking)| thinking)
@@ -1046,115 +1475,25 @@ impl Cli {
 
     /// Recreate the new-session defaults from the current workspace while
     /// retaining the original command-line overrides across session changes.
-    fn refresh_workspace_selection(&mut self) {
-        self.refresh_workspace_selection_with_timeout(Duration::from_secs(15));
+    fn refresh_workspace_selection(&mut self) -> Result<()> {
+        self.refresh_workspace_selection_with_timeout(Duration::from_secs(15))
     }
 
-    fn refresh_workspace_selection_with_timeout(&mut self, timeout: Duration) {
+    fn refresh_workspace_selection_with_timeout(&mut self, timeout: Duration) -> Result<()> {
         let patterns: Vec<String> = self
             .models
             .as_deref()
             .map(|value| value.split(',').map(str::to_owned).collect())
             .unwrap_or_else(|| self.settings.strings("enabledModels"));
-        let mut catalogs = model_selection::cached_catalogs(self);
-        if self.selection_discovery_pending
-            || self
-                .selection_workspace
-                .as_ref()
-                .is_some_and(|cwd| cwd != &self.workspace)
-        {
-            // A previous runtime's negative catalog is not authoritative for
-            // this workspace, especially when rediscovery is unavailable.
-            self.complete_catalogs.clear();
-            let args = self.clone();
-            let patterns = patterns.clone();
-            let discovered = std::thread::spawn(move || {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()?;
-                runtime.block_on(async {
-                    let providers = std::iter::once(args.provider.clone())
-                        .chain(args.model_profiles.providers());
-                    let mut selected = Vec::new();
-                    for provider in providers {
-                        let in_scope =
-                            patterns
-                                .iter()
-                                .any(|pattern| match pattern.split_once('/') {
-                                    Some((prefix, _))
-                                        if args.model_profiles.provider(prefix).is_some() =>
-                                    {
-                                        prefix.eq_ignore_ascii_case(provider.id())
-                                    }
-                                    _ => true,
-                                });
-                        let needs_default = args.settings.string("defaultModel").is_none()
-                            && args
-                                .settings
-                                .string("defaultProvider")
-                                .is_some_and(|id| id.eq_ignore_ascii_case(provider.id()));
-                        if (in_scope || needs_default)
-                            && !selected.contains(&provider)
-                            && args.allow_endpoint_probes(args.endpoint_for(&provider))
-                        {
-                            selected.push(provider);
-                        }
-                    }
-                    Ok::<_, Error>(
-                        futures_util::future::join_all(selected.into_iter().map(
-                            |provider| async {
-                                tokio::time::timeout(
-                                    timeout,
-                                    model_selection::catalog(&args, provider, true),
-                                )
-                                .await
-                            },
-                        ))
-                        .await,
-                    )
-                })
-            })
-            .join()
-            .unwrap_or_else(|_| Err(Error::Config("model discovery worker stopped".into())));
-            self.selection_discovery_pending = discovered.as_ref().map_or(true, |results| {
-                results
-                    .iter()
-                    .any(|result| !matches!(result, Ok(Ok(catalog)) if catalog.complete))
-            });
-            if let Ok(results) = discovered {
-                for catalog in results
-                    .into_iter()
-                    .filter_map(|result| result.ok().and_then(Result::ok))
-                {
-                    if catalog.complete {
-                        self.complete_catalogs.push((
-                            catalog.provider.id().to_owned(),
-                            self.endpoint_for(&catalog.provider).to_owned(),
-                        ));
-                        catalogs.retain(|cached| cached.provider != catalog.provider);
-                    } else if catalogs
-                        .iter()
-                        .any(|cached| cached.provider == catalog.provider)
-                    {
-                        continue;
-                    }
-                    catalogs.push(catalog);
-                }
-            }
-        }
-        self.selection_workspace = Some(self.workspace.clone());
-        self.discovered_models = catalogs
-            .iter()
-            .flat_map(|catalog| {
-                catalog
-                    .models
-                    .iter()
-                    .map(|model| (catalog.provider.id().to_owned(), model.clone()))
-            })
-            .collect();
-        self.model_scope =
-            model_selection::scoped_choices(patterns.iter().map(String::as_str), &catalogs).0;
-
+        let degraded = self.model_profiles.warning().is_some();
+        let explicit_scope = degraded
+            && self.models.is_some()
+            && patterns.iter().any(|pattern| !pattern.trim().is_empty());
+        let mut catalogs = if degraded {
+            Vec::new()
+        } else {
+            model_selection::cached_catalogs(self)
+        };
         let fallback = self
             .initial_selection
             .clone()
@@ -1198,7 +1537,7 @@ impl Cli {
                 .filter(|(candidate, _)| *candidate == provider)
                 .map_or(value, |(_, id)| *id);
             if id != value
-                && model_selection::is_unconfigured_retired_ant_ling_model(
+                && model_selection::is_unconfigured_retired_builtin_model(
                     &self.model_profiles,
                     &provider,
                     id,
@@ -1210,57 +1549,291 @@ impl Cli {
                 id
             }
         });
-        let missing_retired_default = configured_model.is_some_and(|model| {
-            model_selection::is_unconfigured_retired_ant_ling_model(
-                &self.model_profiles,
-                &provider,
-                model,
-            ) && !self
-                .discovered_models
-                .iter()
-                .any(|(id, discovered)| id == provider.id() && model == discovered)
+        let configured_model = configured_model.map(|id| {
+            model_selection::configured_retired_model_id(&self.model_profiles, &provider, id)
+                .unwrap_or(id)
         });
-        let provider = if missing_retired_default && !self.connection_explicit {
-            fallback.provider.clone()
-        } else {
-            provider
+        // The saved ID can only be retired on a relay once its catalog has
+        // been checked, even if no scoped models need discovery.
+        let retired_relay_default = self.cli_selection.is_none()
+            && self.custom_together_endpoint(&provider)
+            && configured_model.is_some_and(|model| {
+                model_selection::is_unconfigured_retired_builtin_model(
+                    &self.model_profiles,
+                    &provider,
+                    model,
+                )
+            });
+        let workspace_changed = self.selection_workspace.as_ref().is_some_and(|cwd| {
+            cwd != &self.workspace
+                && !matches!((cwd.canonicalize(), self.workspace.canonicalize()),
+                    (Ok(previous), Ok(current)) if previous == current)
+        });
+        if degraded || workspace_changed {
+            self.complete_catalogs.clear();
+        }
+        if !degraded && (self.selection_discovery_pending || workspace_changed) {
+            let args = self.clone();
+            let patterns = patterns.clone();
+            let retired_relay_provider = retired_relay_default.then(|| provider.clone());
+            let discovered = std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                runtime.block_on(async {
+                    let providers = std::iter::once(args.provider.clone())
+                        .chain(args.model_profiles.providers());
+                    let mut selected = Vec::new();
+                    for provider in providers {
+                        let in_scope =
+                            patterns
+                                .iter()
+                                .any(|pattern| match pattern.split_once('/') {
+                                    Some((prefix, _))
+                                        if args.model_profiles.provider(prefix).is_some() =>
+                                    {
+                                        prefix.eq_ignore_ascii_case(provider.id())
+                                    }
+                                    _ => true,
+                                });
+                        let needs_default = args.settings.string("defaultModel").is_none()
+                            && args
+                                .settings
+                                .string("defaultProvider")
+                                .is_some_and(|id| id.eq_ignore_ascii_case(provider.id()));
+                        if (in_scope
+                            || needs_default
+                            || retired_relay_provider.as_ref() == Some(&provider))
+                            && !selected.contains(&provider)
+                            && args.allow_endpoint_probes(args.endpoint_for(&provider))
+                        {
+                            selected.push(provider);
+                        }
+                    }
+                    Ok::<_, Error>(
+                        futures_util::future::join_all(selected.into_iter().map(|provider| {
+                            let args = &args;
+                            let refresh_relay = retired_relay_provider.as_ref() == Some(&provider);
+                            async move {
+                                tokio::time::timeout(timeout, async {
+                                    if refresh_relay {
+                                        model_selection::workspace_relay_catalog(args, provider)
+                                            .await
+                                    } else {
+                                        model_selection::catalog(args, provider, true).await
+                                    }
+                                })
+                                .await
+                            }
+                        }))
+                        .await,
+                    )
+                })
+            })
+            .join()
+            .unwrap_or_else(|_| Err(Error::Config("model discovery worker stopped".into())));
+            self.selection_discovery_pending = discovered.as_ref().map_or(true, |results| {
+                results
+                    .iter()
+                    .any(|result| !matches!(result, Ok(Ok(catalog)) if catalog.advertised_models.is_some()))
+            });
+            if let Ok(results) = discovered {
+                for catalog in results
+                    .into_iter()
+                    .filter_map(|result| result.ok().and_then(Result::ok))
+                {
+                    if let Some(advertised) = &catalog.advertised_models {
+                        let endpoint = self.endpoint_for(&catalog.provider).to_owned();
+                        self.complete_catalogs.retain(|(id, address, _)| {
+                            id != catalog.provider.id() || address != &endpoint
+                        });
+                        self.complete_catalogs.push((
+                            catalog.provider.id().to_owned(),
+                            endpoint,
+                            advertised.clone(),
+                        ));
+                        catalogs.retain(|cached| cached.provider != catalog.provider);
+                    } else if catalogs
+                        .iter()
+                        .any(|cached| cached.provider == catalog.provider)
+                    {
+                        continue;
+                    }
+                    catalogs.push(catalog);
+                }
+            }
+        }
+        let saved_provider_matches = configured_provider
+            .is_none_or(|name| self.model_profiles.provider(name).as_ref() == Some(&provider));
+        if degraded {
+            let confirmed = self
+                .cli_selection
+                .as_ref()
+                .filter(|selection| {
+                    selection.provider == provider
+                        && selection.endpoint == self.endpoint_for(&provider)
+                })
+                .map(|selection| selection.model.as_str())
+                .or_else(|| {
+                    configured_model.filter(|model| {
+                        (saved_provider_matches || self.explicit_endpoint_for(&provider).is_some())
+                            && self.saved_model_route_available(&provider, model)
+                    })
+                });
+            let needs_saved_confirmation = !explicit_scope
+                && saved_provider_matches
+                && configured_model.is_some_and(|model| {
+                    !self.saved_model_route_available(&provider, model)
+                        && !self.model_profiles.has_model_definition(&provider, model)
+                });
+            let mut args = self.clone();
+            let selected = provider.clone();
+            let literal = confirmed.map(str::to_owned);
+            let scope = patterns.clone();
+            let discovery = std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .ok()?
+                    .block_on(async {
+                        tokio::time::timeout(timeout, async {
+                            if needs_saved_confirmation {
+                                args.confirm_local_catalog(&selected).await;
+                            }
+                            let catalog = args
+                                .discover_fallback_scope(&selected, literal.as_deref(), &scope)
+                                .await;
+                            (catalog, args.verified_local_catalog)
+                        })
+                        .await
+                        .ok()
+                    })
+            })
+            .join()
+            .ok()
+            .flatten();
+            if let Some((catalog, verified)) = discovery {
+                self.verified_local_catalog = verified;
+                catalogs.push(catalog);
+            } else {
+                catalogs.push(self.fallback_scope_catalog(&provider, confirmed));
+            }
+        }
+        self.selection_workspace = Some(self.workspace.clone());
+        self.discovered_models = catalogs
+            .iter()
+            .flat_map(|catalog| {
+                catalog
+                    .models
+                    .iter()
+                    .map(|model| (catalog.provider.id().to_owned(), model.clone()))
+            })
+            .collect();
+        self.model_scope =
+            model_selection::scoped_choices(patterns.iter().map(String::as_str), &catalogs).0;
+
+        let missing_retired_default = !degraded
+            && configured_model
+                .is_some_and(|model| self.retired_model_is_missing(&provider, model));
+        let custom_fallback = missing_retired_default
+            .then(|| self.custom_together_fallback_models(&provider, true))
+            .flatten();
+        let preferred_fallback = custom_fallback.as_ref().and_then(|_| {
+            self.custom_together_fallback_models(&provider, false)
+                .filter(|models| !models.is_empty())
+        });
+        let requested_provider = &provider;
+        let eligible = |provider: &Provider, model: &str| {
+            provider != requested_provider
+                || custom_fallback
+                    .as_ref()
+                    .is_none_or(|ids| ids.iter().any(|id| id == model))
         };
+        // A fresh relay catalog can supply the new workspace's default even
+        // when the launch workspace used a different provider.
+        let workspace_relay_replacement =
+            workspace_changed && custom_fallback.as_ref().is_some_and(|ids| !ids.is_empty());
+        let provider =
+            if missing_retired_default && !self.connection_explicit && !workspace_relay_replacement
+            {
+                fallback.provider.clone()
+            } else {
+                provider.clone()
+            };
         let keep_fallback = provider == fallback.provider
+            && eligible(&provider, &fallback.model)
+            && (&provider != requested_provider
+                || preferred_fallback
+                    .as_ref()
+                    .is_none_or(|models| models.contains(&fallback.model)))
             && !(missing_retired_default
-                && model_selection::is_unconfigured_retired_ant_ling_model(
+                && model_selection::is_unconfigured_retired_builtin_model(
                     &self.model_profiles,
                     &provider,
                     &fallback.model,
                 ));
-        let model = configured_model
-            .filter(|_| !missing_retired_default)
-            .map(str::to_owned)
-            .or_else(|| keep_fallback.then(|| fallback.model.clone()))
-            .or_else(|| {
-                catalogs
-                    .iter()
-                    .find(|catalog| catalog.provider == provider)
-                    .and_then(|catalog| {
-                        model_selection::default_for_provider(&provider, &catalog.models)
-                    })
-                    .cloned()
-            });
+        let verified_model = configured_model.filter(|model| {
+            !missing_retired_default
+                && (!degraded
+                    || saved_provider_matches
+                    || self.explicit_endpoint_for(&provider).is_some())
+                && self.saved_model_route_available(&provider, model)
+        });
+        let unverified_default = degraded && configured_model.is_some() && verified_model.is_none();
+        let model = if unverified_default {
+            None
+        } else {
+            verified_model
+                .map(str::to_owned)
+                .or_else(|| keep_fallback.then(|| fallback.model.clone()))
+                .or_else(|| {
+                    let models = preferred_fallback
+                        .as_deref()
+                        .or(custom_fallback.as_deref())
+                        .filter(|_| &provider == requested_provider)
+                        .or_else(|| {
+                            catalogs
+                                .iter()
+                                .find(|catalog| catalog.provider == provider)
+                                .map(|catalog| catalog.models.as_slice())
+                        })?;
+                    model_selection::default_for_provider(&provider, models).cloned()
+                })
+        };
         let (provider, model) = model.map_or_else(
             || (fallback.provider.clone(), fallback.model.clone()),
             |model| (provider, model),
         );
-        let chosen = self
+        let mut choices = self
             .model_scope
             .iter()
-            .find(|choice| choice.provider == provider && choice.model == model)
-            .or_else(|| {
-                self.model_scope
-                    .iter()
-                    .find(|choice| !self.connection_explicit || choice.provider == provider)
-            });
+            .filter(|choice| eligible(&choice.provider, &choice.model));
+        let chosen = if explicit_scope {
+            choices
+                .clone()
+                .find(|choice| !self.connection_explicit || choice.provider == provider)
+        } else if unverified_default
+            || (degraded
+                && verified_model.is_some()
+                && self.explicit_endpoint_for(&provider).is_some())
+        {
+            None
+        } else {
+            choices
+                .clone()
+                .find(|choice| choice.provider == provider && choice.model == model)
+                .or_else(|| {
+                    choices.find(|choice| !self.connection_explicit || choice.provider == provider)
+                })
+        };
         let (provider, model) = chosen.map_or((provider, model), |choice| {
             (choice.provider.clone(), choice.model.clone())
         });
+        if self.cli_selection.is_none() && !eligible(&provider, &model) {
+            return Err(Error::Config(
+                "no model is available for the selected provider; pass --model".into(),
+            ));
+        }
         let endpoint = self
             .explicit_endpoint_for(&provider)
             .unwrap_or_else(|| self.model_profiles.endpoint(&provider))
@@ -1279,6 +1852,7 @@ impl Cli {
         if self.thinking_explicit {
             self.thinking = self.cli_thinking.clone();
         }
+        Ok(())
     }
 }
 
@@ -1454,9 +2028,11 @@ fn startup_ready(ready: &mut Option<tokio::sync::oneshot::Sender<()>>) {
     }
 }
 
-fn run_durable_cli() -> Option<i32> {
-    let mut arguments = std::env::args_os().skip(1);
-    if arguments.next().as_deref() != Some(std::ffi::OsStr::new("--durable")) {
+fn run_durable_cli(argv: &[std::ffi::OsString]) -> Option<i32> {
+    let mut arguments = argv.iter().skip(1);
+    if arguments.next().map(std::ffi::OsString::as_os_str)
+        != Some(std::ffi::OsStr::new("--durable"))
+    {
         return None;
     }
     let result = std::env::current_exe().and_then(|executable| {
@@ -1488,7 +2064,40 @@ fn run_durable_cli() -> Option<i32> {
 }
 
 fn main() {
-    if let Some(code) = run_durable_cli() {
+    let resume_token = std::env::var_os(program_resume::TOKEN_ENV);
+    if resume_token.is_some() {
+        // This is the binary entry point, before the runtime, other threads,
+        // or any child process starts. The token must never reach a child.
+        unsafe { std::env::remove_var(program_resume::TOKEN_ENV) };
+    }
+    let resume_token = resume_token.and_then(|token| token.into_string().ok());
+    let (argv, agent_dir) = match agent_dir_arg::take(std::env::args_os().collect()) {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("Error: {error}");
+            std::process::exit(1);
+        }
+    };
+    if let Some(path) = &agent_dir {
+        // Before the runtime or any worker threads start, make the explicit
+        // choice authoritative for native code and inherited child processes.
+        unsafe {
+            std::env::set_var("PI_RS_HOME", path);
+            std::env::set_var("PI_CODING_AGENT_DIR", path);
+        }
+    }
+    let resume_agent_dir = match agent_dir {
+        Some(path) => Ok(Some(path)),
+        None if std::env::var_os("PI_RS_HOME").is_some()
+            || std::env::var_os("PI_CODING_AGENT_DIR").is_some() =>
+        {
+            agent_dir_arg::resolve_existing_profile(&pi_rs_workbench::agent_dir())
+                .map(Some)
+                .map_err(|error| error.kind())
+        }
+        None => Ok(None),
+    };
+    if let Some(code) = run_durable_cli(&argv) {
         std::process::exit(code);
     }
     #[cfg(windows)]
@@ -1497,13 +2106,13 @@ fn main() {
         std::thread::Builder::new()
             .name("pi".into())
             .stack_size(4 * 1024 * 1024)
-            .spawn(run_cli)
+            .spawn(move || run_cli(resume_token, argv, resume_agent_dir))
             .expect("start Pi runtime thread")
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     };
     #[cfg(not(windows))]
-    let code = run_cli();
+    let code = run_cli(resume_token, argv, resume_agent_dir);
     // Detached discovery threads may still be finishing. Wait for any token
     // rotation and prevent another one from starting before process exit.
     let _refreshes = process::stop_new_refreshes();
@@ -1517,13 +2126,17 @@ fn main() {
 const RPC_FILE_ARGUMENT_ERROR: &str = "Error: @file arguments are not supported in RPC mode";
 
 #[tokio::main(flavor = "current_thread")]
-async fn run_cli() -> i32 {
+async fn run_cli(
+    resume_token: Option<String>,
+    mut argv: Vec<std::ffi::OsString>,
+    resume_agent_dir: std::result::Result<Option<PathBuf>, std::io::ErrorKind>,
+) -> i32 {
     // Terminal-owned workers receive the same foreground-group SIGINT as the
     // frontend and editor. Their parent handles terminal interrupts and sends
     // explicit cancel/shutdown commands; do not independently stop the worker.
     // Worker::start places its internal flag first, before user arguments.
-    let terminal_managed = std::env::args_os()
-        .nth(1)
+    let terminal_managed = argv
+        .get(1)
         .is_some_and(|arg| arg == "--terminal-managed-worker");
     let (signal_tx, mut signal_rx) = tokio::sync::oneshot::channel();
     let command_cancel = CancellationToken::new();
@@ -1541,7 +2154,6 @@ async fn run_cli() -> i32 {
         }
     });
     tokio::task::yield_now().await;
-    let mut argv: Vec<_> = std::env::args_os().collect();
     let export_plan = cli_compat::export_plan(&argv);
     if let Some(plan) = &export_plan {
         argv = plan.validation_args.clone();
@@ -1601,6 +2213,13 @@ async fn run_cli() -> i32 {
     let result = async {
         let mut args =
             Cli::from_arg_matches(&matches).map_err(|error| Error::Config(error.to_string()))?;
+        args.resume_agent_dir = resume_agent_dir;
+        program_resume::capture_cli_options(&mut args, &matches);
+        if args.terminal_resume {
+            program_resume::bind_startup(&mut args)?;
+        } else if args.terminal_resume_worker {
+            program_resume::bind_worker(&mut args)?;
+        }
         if let Some(plan) = export_plan {
             if plan.input.as_os_str().is_empty() {
                 return Err(Error::Config("export input is required".into()));
@@ -1672,16 +2291,7 @@ async fn run_cli() -> i32 {
                 _ = &mut signal_rx => Err(Error::Cancelled),
             };
         }
-        let decision = config::project_trust(
-            &args.workspace,
-            if args.no_trust {
-                Some(false)
-            } else if args.trust || args.project.is_some() {
-                Some(true)
-            } else {
-                None
-            },
-        )?;
+        let decision = args.project_trust()?;
         args.trusted = decision.unwrap_or(false);
         args.trust_pending = decision.is_none();
         args.settings = if matches!(args.command, Some(Command::Serve))
@@ -1735,41 +2345,98 @@ async fn run_cli() -> i32 {
             result = model_auth::Keys::load_async() => result?,
             _ = &mut signal_rx => return Err(Error::Cancelled),
         };
-        args.model_profiles = model_profiles::Profiles::load(&args.model_keys)?;
-        let configured_model = args.settings.string("defaultModel");
+        args.model_profiles = if matches!(
+            args.command,
+            Some(Command::Login { .. } | Command::Logout { .. })
+        ) {
+            model_profiles::Profiles::load(&args.model_keys)?
+        } else {
+            model_profiles::Profiles::load_for_cli(&args.model_keys)?
+        };
+        if args.worker_settings_stdin
+            && std::env::var_os(process::MODEL_PROFILE_REVISION_ENV)
+                .is_some_and(|expected| expected != std::ffi::OsStr::new(args.model_profiles.revision()))
+        {
+            return Err(Error::Config(
+                "models.json error: worker model configuration differs from its parent".into(),
+            ));
+        }
+        if !args.worker_settings_stdin
+            && let Some(warning) = args.model_profiles.warning()
+        {
+            eprintln!("{warning}");
+        }
+        let catalog_fallback = args.model_profiles.warning().is_some();
+        let explicit_endpoint =
+            matches.value_source("endpoint") == Some(clap::parser::ValueSource::CommandLine);
+        let unscoped_listing = args.list_models.is_some()
+            && args.provider_argument.is_none()
+            && !args.model_explicit
+            && !explicit_endpoint;
+        let (saved_provider, configured_model) = if catalog_fallback && unscoped_listing {
+            (None, None)
+        } else {
+            (
+                args.settings.string("defaultProvider"),
+                args.settings.string("defaultModel"),
+            )
+        };
         let provider_prefix = |model: &str| {
             model
                 .split_once('/')
                 .and_then(|(prefix, _)| args.model_profiles.provider(prefix))
         };
-        let explicit_default_provider = args
-            .settings
-            .string("defaultProvider")
-            .and_then(|name| args.model_profiles.provider(name));
+        let explicit_default_provider =
+            saved_provider.and_then(|name| args.model_profiles.provider(name));
         let configured_provider = explicit_default_provider
             .clone()
             .or_else(|| configured_model.and_then(provider_prefix))
             .unwrap_or_default();
-        let explicit_endpoint =
-            matches.value_source("endpoint") == Some(clap::parser::ValueSource::CommandLine);
+        let inline = args.api_key.is_some() || std::env::var_os("PI_RS_MODEL_TOKEN").is_some();
+        let managed_worker = matches!(args.command, Some(Command::Serve));
+        if catalog_fallback && !managed_worker {
+            if !explicit_endpoint && inline {
+                return Err(Error::Config(
+                    "models.json error: an inline model key requires an explicit endpoint".into(),
+                ));
+            }
+            if args.model_explicit && args.provider_argument.is_none() && !explicit_endpoint {
+                args.model_profiles.ensure_model_reference_available(&args.model)?;
+            }
+        }
         let resolved = if args.model_explicit
             && args.provider_argument.is_none()
             && !explicit_endpoint
-            && !matches!(args.command, Some(Command::Serve))
+            && !managed_worker
         {
-            let inline = args.api_key.is_some() || std::env::var_os("PI_RS_MODEL_TOKEN").is_some();
             model_selection::cli_catalog_model(&args, &args.model, inline)?
         } else {
             None
         };
+        let explicit_model_provider = if args.model_explicit {
+            provider_prefix(&args.model)
+        } else {
+            None
+        };
+        if catalog_fallback
+            && !managed_worker
+            && !explicit_endpoint
+            && args.provider_argument.is_none()
+            && resolved.is_none()
+            && explicit_model_provider.is_none()
+            && explicit_default_provider.is_none()
+            && let Some(name) = saved_provider
+        {
+            return Err(Error::Config(format!("unknown model provider {name:?}")));
+        }
         args.provider = if let Some(name) = args.provider_argument.as_deref() {
             args.model_profiles
                 .provider(name)
                 .ok_or_else(|| Error::Config(format!("unknown model provider {name:?}")))?
         } else if let Some(model) = &resolved {
             model.provider.clone()
-        } else if args.model_explicit {
-            provider_prefix(&args.model).unwrap_or_else(|| configured_provider.clone())
+        } else if let Some(provider) = explicit_model_provider {
+            provider
         } else {
             configured_provider.clone()
         };
@@ -1779,7 +2446,45 @@ async fn run_cli() -> i32 {
             args.endpoint = args.model_profiles.endpoint(&args.provider).into();
         }
         args.initial_connection = Some((args.provider.clone(), args.endpoint.clone()));
-        if let Some(model) = resolved {
+        let require_builtin =
+            catalog_fallback && args.model_explicit && !explicit_endpoint && !managed_worker;
+        let explicit_custom_endpoint = explicit_endpoint
+            && args.endpoint != args.provider.default_endpoint()
+            && !builtin_chat::find(args.provider.id())
+                .is_some_and(|builtin| builtin.is_official_endpoint(&args.endpoint));
+        let selected = match resolved {
+            Some(model) => Some(model_selection::Choice {
+                model: model.model,
+                thinking: model.thinking,
+            }),
+            None if require_builtin => Some(model_selection::split_with_profiles(
+                &args.model,
+                &[],
+                &args.provider,
+                &args.model_profiles,
+            )?),
+            None if catalog_fallback
+                && args.model_explicit
+                && explicit_endpoint
+                && (args.provider_argument.is_some() || explicit_custom_endpoint)
+                && !managed_worker => {
+                    let model = if args.provider_argument.is_some() {
+                        &args.model
+                    } else {
+                        model_selection::unqualified(&args.model, args.provider.id())
+                    };
+                    Some(model_selection::literal_choice(model, !args.thinking_explicit)?)
+                }
+            None => None,
+        };
+        if let Some(model) = selected {
+            if require_builtin
+                && !args.model_profiles.has_model_definition(&args.provider, &model.model)
+            {
+                return Err(Error::Config(
+                    "models.json error: explicit model is unavailable in the built-in catalog; pass --endpoint to use a custom model".into(),
+                ));
+            }
             args.model = model.model;
             args.model_is_literal = true;
             if !args.thinking_explicit && model.thinking.is_some() {
@@ -1788,9 +2493,37 @@ async fn run_cli() -> i32 {
             }
         } else if !args.model_explicit {
             if let Some(model) = configured_model.filter(|_| args.provider == configured_provider) {
-                args.model = model.into();
-                args.model_is_literal = explicit_default_provider.is_some();
-            } else if args.provider != Provider::Ollama {
+                if catalog_fallback && explicit_default_provider.is_none() && !managed_worker {
+                    let saved = model_selection::literal_choice(
+                        model_selection::unqualified(model, args.provider.id()),
+                        true,
+                    )?;
+                    args.model = saved.model;
+                    args.model_is_literal = true;
+                    if !args.thinking_explicit && saved.thinking.is_some() {
+                        args.thinking = saved.thinking;
+                        args.thinking_explicit = true;
+                    }
+                } else {
+                    args.model = model.into();
+                    args.model_is_literal = explicit_default_provider.is_some();
+                }
+                let id = if args.model_is_literal {
+                    args.model.as_str()
+                } else {
+                    model_selection::qualified_model(&args.model, &args.model_profiles)
+                        .filter(|(provider, _)| *provider == args.provider)
+                        .map_or(args.model.as_str(), |(_, id)| id)
+                };
+                if let Some(id) = model_selection::configured_retired_model_id(
+                    &args.model_profiles, &args.provider, id
+                ) {
+                    args.model = id.to_owned();
+                    args.model_is_literal = true;
+                }
+            } else if args.provider != Provider::Ollama
+                || (catalog_fallback && !explicit_endpoint && args.saved_provider_is(&args.provider) && !managed_worker)
+            {
                 args.model.clear();
             }
         }
@@ -1822,7 +2555,7 @@ async fn run_cli() -> i32 {
         let mcp_login = args.list_models.is_none() && matches!(&args.command, Some(Command::Mcp { command }) if matches!(command.as_ref(), mcp_config::McpCommand::Login { .. }));
         let standalone_share = args.list_models.is_none() && matches!(&args.command, Some(Command::Share));
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-        let mut execution = Box::pin(execute(args, &mut output_truncated, Some(ready_tx)));
+        let mut execution = Box::pin(execute(args, &mut output_truncated, Some(ready_tx), resume_token));
         if managed {
             tokio::select! {
                 biased;
@@ -1950,29 +2683,9 @@ async fn execute(
     mut args: Cli,
     output_truncated: &mut bool,
     mut ready: Option<tokio::sync::oneshot::Sender<()>>,
+    resume_token: Option<String>,
 ) -> Result<()> {
     let pi_style_invocation = args.command.is_none();
-    let patterns: Vec<_> = if let Some(patterns) = &args.models {
-        patterns.split(',').collect()
-    } else if matches!(
-        args.command,
-        None | Some(
-            Command::Run { .. }
-                | Command::Resume
-                | Command::Interactive
-                | Command::Compact { .. }
-                | Command::Review { .. }
-        )
-    ) {
-        args.settings.value()["enabledModels"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect()
-    } else {
-        Vec::new()
-    };
     if let Some(search) = &args.list_models {
         return model_listing::list(&args, search).await;
     }
@@ -1986,6 +2699,8 @@ async fn execute(
                 | Command::Review { .. }
         )
     );
+    let needs_default_model = starts_model_session && args.model.is_empty();
+    let degraded = args.model_profiles.warning().is_some();
     let can_select_automatically = starts_model_session
         && !args.connection_explicit
         && args.api_key.is_none()
@@ -1998,13 +2713,15 @@ async fn execute(
         model_selection::qualified_model(&args.model, &args.model_profiles)
             .filter(|(provider, _)| *provider == args.provider)
             .map_or(args.model.as_str(), |(_, id)| id)
-    };
+    }
+    .to_owned();
     let retired_default = starts_model_session
+        && !degraded
         && !args.model_explicit
-        && model_selection::is_unconfigured_retired_ant_ling_model(
+        && model_selection::is_unconfigured_retired_builtin_model(
             &args.model_profiles,
             &args.provider,
-            saved_model,
+            &saved_model,
         )
         && (saved_model == args.model
             || args
@@ -2012,8 +2729,38 @@ async fn execute(
                 .model(&args.provider, &args.model)
                 .is_none());
     let mut retired_catalog_error = None;
+    let patterns: Vec<String> = if let Some(patterns) = &args.models {
+        patterns.split(',').map(str::to_owned).collect()
+    } else if starts_model_session {
+        args.settings.strings("enabledModels")
+    } else {
+        Vec::new()
+    };
     let has_patterns = patterns.iter().any(|pattern| !pattern.trim().is_empty());
-    let catalogs = if has_patterns {
+    let explicit_scope = degraded && args.models.is_some() && has_patterns;
+    if starts_model_session
+        && !explicit_scope
+        && !args.model_explicit
+        && args.model_is_literal
+        && !args.model.is_empty()
+    {
+        args.verify_saved_model_route().await?;
+    }
+    let confirmed_saved = degraded
+        && !args.model_explicit
+        && args.model_is_literal
+        && args.explicit_endpoint_for(&args.provider).is_some();
+    let catalogs = if degraded && has_patterns {
+        let provider = args.provider.clone();
+        let confirmed = (args.model_is_literal
+            && !args.model.is_empty()
+            && (args.model_explicit || args.saved_model_route_available(&provider, &args.model)))
+        .then(|| args.model.clone());
+        vec![
+            args.discover_fallback_scope(&provider, confirmed.as_deref(), &patterns)
+                .await,
+        ]
+    } else if has_patterns {
         if matches!(&args.command, Some(Command::Mcp { command }) if matches!(command.as_ref(), mcp_config::McpCommand::Login { .. }))
         {
             tokio::select! {
@@ -2023,12 +2770,20 @@ async fn execute(
         } else {
             model_selection::catalogs(&args, true).await?
         }
-    } else if (starts_model_session && args.model.is_empty()) || retired_default {
-        match model_selection::catalog(&args, args.provider.clone(), args.allow_model_probes())
-            .await
-        {
+    } else if needs_default_model || retired_default {
+        args.verify_default_provider_route()?;
+        let probe = if degraded {
+            args.allow_endpoint_probes(args.endpoint_for(&args.provider))
+        } else {
+            args.allow_model_probes()
+        };
+        match model_selection::catalog(&args, args.provider.clone(), probe).await {
             Ok(catalog) => vec![catalog],
-            Err(error) if retired_default && can_select_automatically => {
+            Err(error)
+                if retired_default
+                    && can_select_automatically
+                    && !args.custom_together_endpoint(&args.provider) =>
+            {
                 retired_catalog_error = Some(error);
                 Vec::new()
             }
@@ -2041,13 +2796,6 @@ async fn execute(
         .iter()
         .find(|catalog| catalog.provider == args.provider)
         .map_or(&[][..], |catalog| catalog.models.as_slice());
-    let missing_retired_default = retired_default
-        && !available
-            .iter()
-            .any(|id| id == saved_model || id == &args.model);
-    if missing_retired_default {
-        args.model.clear();
-    }
     args.discovered_models = catalogs
         .iter()
         .flat_map(|catalog| {
@@ -2059,14 +2807,26 @@ async fn execute(
         .collect();
     args.complete_catalogs = catalogs
         .iter()
-        .filter(|catalog| catalog.complete)
-        .map(|catalog| {
-            (
+        .filter_map(|catalog| {
+            Some((
                 catalog.provider.id().to_owned(),
                 args.endpoint_for(&catalog.provider).to_owned(),
-            )
+                catalog.advertised_models.clone()?,
+            ))
         })
         .collect();
+    let missing_retired_default =
+        retired_default && args.retired_model_is_missing(&args.provider, &saved_model);
+    let custom_fallback = missing_retired_default
+        .then(|| args.custom_together_fallback_models(&args.provider, true))
+        .flatten();
+    let preferred_fallback = custom_fallback.as_ref().and_then(|_| {
+        args.custom_together_fallback_models(&args.provider, false)
+            .filter(|models| !models.is_empty())
+    });
+    if missing_retired_default {
+        args.model.clear();
+    }
     // The hidden worker command receives an already-resolved, literal model ID.
     if !args.model.is_empty()
         && !args.model_is_literal
@@ -2084,29 +2844,56 @@ async fn execute(
             args.thinking_explicit = true;
         }
     }
-    let (scope, warnings) = model_selection::scoped_choices(patterns, &catalogs);
+    let (scope, warnings) =
+        model_selection::scoped_choices(patterns.iter().map(String::as_str), &catalogs);
     for warning in warnings {
         eprintln!("Warning: {warning}");
     }
+    if has_patterns && scope.is_empty() && degraded {
+        let explicit_selection = args.model_explicit
+            && (args.endpoint_explicit
+                || args
+                    .model_profiles
+                    .has_model_definition(&args.provider, &args.model));
+        if args.models.is_some() || !(explicit_selection || confirmed_saved) {
+            return Err(Error::Config(
+                "models.json error: the requested model scope is unavailable on a confirmed route; pass --model or --endpoint".into(),
+            ));
+        }
+    }
     args.model_scope = scope;
     if !args.model_explicit {
-        let selected = args
-            .model_scope
-            .iter()
-            .find(|choice| choice.provider == args.provider && choice.model == args.model)
-            .or_else(|| {
-                args.model_scope
-                    .iter()
-                    .find(|choice| !args.connection_explicit || choice.provider == args.provider)
-            })
-            .cloned();
+        let choices = args.model_scope.iter().filter(|choice| {
+            choice.provider != args.provider
+                || custom_fallback
+                    .as_ref()
+                    .is_none_or(|ids| ids.contains(&choice.model))
+        });
+        let first_in_scope = || {
+            choices
+                .clone()
+                .find(|choice| !args.connection_explicit || choice.provider == args.provider)
+        };
+        let selected = if explicit_scope {
+            first_in_scope()
+        } else {
+            choices
+                .clone()
+                .find(|choice| choice.provider == args.provider && choice.model == args.model)
+                .or_else(|| first_in_scope().filter(|_| !confirmed_saved))
+        }
+        .cloned();
         let selected = if selected.is_none()
             && can_select_automatically
             && (missing_retired_default
                 || (args.settings.string("defaultProvider").is_none()
                     && args.settings.string("defaultModel").is_none()))
         {
-            model_selection::automatic_startup_model(&args).await
+            model_selection::automatic_startup_model(
+                &args,
+                preferred_fallback.as_deref().or(custom_fallback.as_deref()),
+            )
+            .await
         } else {
             selected
         };
@@ -2126,13 +2913,18 @@ async fn execute(
         if let Some(error) = retired_catalog_error {
             return Err(error);
         }
-        args.model = model_selection::default_for_provider(&args.provider, available)
-            .cloned()
-            .ok_or_else(|| {
-                Error::Config(
-                    "no model is available for the selected provider; pass --model".into(),
-                )
-            })?;
+        args.verify_default_provider_route()?;
+        args.model = model_selection::default_for_provider(
+            &args.provider,
+            preferred_fallback
+                .as_deref()
+                .or(custom_fallback.as_deref())
+                .unwrap_or(available),
+        )
+        .cloned()
+        .ok_or_else(|| {
+            Error::Config("no model is available for the selected provider; pass --model".into())
+        })?;
     }
 
     args.bind_initial_model_endpoint();
@@ -2246,7 +3038,7 @@ async fn execute(
         if !args.session.is_file() {
             return Err(Error::Config("session file not found".into()));
         }
-    } else if args.fork_session.is_none() {
+    } else if args.fork_session.is_none() && !args.terminal_resume {
         args.session = sessions::resolve_reference(&args.session, &directory)?;
     }
     if args
@@ -2347,7 +3139,7 @@ async fn execute(
     );
     let mut command = args.command.take().unwrap_or(Command::Interactive);
     if matches!(command, Command::Interactive) {
-        return interactive::run(args, follow_up_prompts, ready).await;
+        return interactive::run(args, follow_up_prompts, ready, resume_token).await;
     }
     if !matches!(&command, Command::Share)
         && let Some(parent) = args
@@ -2365,7 +3157,7 @@ async fn execute(
     let mut session = if matches!(&command, Command::Share) {
         Session::open_for_share(&args.session)?
     } else {
-        Session::open(&args.session)?
+        args.open_session()?
     };
     if session.host_binding().is_some() {
         return Err(Error::Session(
@@ -2575,12 +3367,12 @@ async fn execute(
         thinking::adjust(&mut args);
         args.record_automatic_model_selection(&mut session)?;
     }
-    if args.mode == Some(OutputMode::Json)
+    let json_session = args.mode == Some(OutputMode::Json)
         && matches!(
             command,
             Command::Run { .. } | Command::Resume | Command::Extension { .. }
-        )
-    {
+        );
+    if json_session {
         let mut header = rpc_entries::session_header(&session, &args.workspace);
         if let Some(parent) = session.parent_session() {
             header["parentSession"] = json!(parent);
@@ -2598,6 +3390,7 @@ async fn execute(
                 reason: pi_rs::SessionStartReason::Startup,
                 previous_session_file: None,
             },
+            json_session,
         )
         .await?;
     runtime
@@ -2615,8 +3408,12 @@ async fn execute(
                 &mut |event| observe(event, args.trace),
             )?;
             if !trigger { return Ok(()); }
+            if !args.model_explicit && args.model_is_literal && !args.model.is_empty() {
+                args.verify_saved_model_route().await?;
+            }
             if args.model.is_empty() {
-                let catalog = model_selection::catalog(&args, args.provider.clone(), args.allow_model_probes()).await?;
+                args.verify_default_provider_route()?;
+                let catalog = model_selection::catalog(&args, args.provider.clone(), args.allow_endpoint_probes(args.endpoint_for(&args.provider))).await?;
                 args.model = model_selection::default_for_provider(&args.provider, &catalog.models).cloned().ok_or_else(|| Error::Config("no model is available for the selected provider; pass --model".into()))?;
                 args.bind_initial_model_endpoint();
                 if !args.thinking_explicit { args.apply_model_thinking_defaults(); }
@@ -2729,8 +3526,13 @@ async fn execute(
     let inputs = std::iter::once(input).chain(follow_up_prompts.into_iter().map(Some));
     for (index, mut input) in inputs.enumerate() {
         let mut images = std::mem::take(&mut initial_images);
-        let mut stream = (args.mode == Some(OutputMode::Json))
-            .then(rpc_events::Stream::default);
+        let mut stream = (args.mode == Some(OutputMode::Json)).then(|| {
+            if pi_style_invocation && !args.trace {
+                rpc_events::Stream::compact_json()
+            } else {
+                rpc_events::Stream::default()
+            }
+        });
         let mut truncated = false;
         let mut event_observer = |event: pi_rs::AgentEvent<'_>| {
             match event {
@@ -2868,6 +3670,7 @@ async fn execute(
                 reason: pi_rs::SessionShutdownReason::Quit,
                 target_session_file: None,
             },
+            json_session,
         ),
         runtime.close(),
     )
@@ -2965,6 +3768,11 @@ fn observe_with_stream(event: Notification<'_>, trace: bool, json_stream: bool) 
             output(json!({"type":"queue_update","steering":steering,"followUp":follow_up}))
         }
         Notification::Committed(record) if trace => {
+            if matches!(record.event, pi_rs::Event::ModelRequested { .. })
+                && let Some(level) = pi_rs::observed_request_thinking()
+            {
+                output(json!({"type":"internal_request_thinking","level":level}));
+            }
             output(json!({"type": "record", "record": record}))
         }
         Notification::Committed(record) => output(metadata(record)),

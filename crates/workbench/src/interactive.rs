@@ -318,6 +318,8 @@ impl Terminal {
                 EnableMouseCapture,
                 EnableFocusChange
             )?;
+            view.live_fullscreen_wheel_lines = None;
+            view.wheel = Wheel::default();
         } else {
             execute!(
                 std::io::stdout(),
@@ -764,8 +766,13 @@ enum ModelListIntent {
     ThinkingSettings,
 }
 
+struct DiscoveredModelNames {
+    models: Vec<String>,
+    provider_count: Option<usize>,
+}
+
 struct ModelDiscovery {
-    receiver: std::sync::mpsc::Receiver<Result<Vec<String>>>,
+    receiver: std::sync::mpsc::Receiver<Result<DiscoveredModelNames>>,
     intent: ModelListIntent,
 }
 
@@ -1218,6 +1225,8 @@ struct LiveModelChoice {
     persist: Option<SelectionDefault>,
 }
 
+use super::extension_ui::{ChromeRenderContext, ChromeSection};
+
 enum SelectionDefault {
     Model,
     Thinking(String),
@@ -1226,43 +1235,60 @@ enum SelectionDefault {
 #[derive(Default)]
 struct ExtensionChrome {
     header: Option<Vec<Vec<pi_rs::UiComponentSpan>>>,
-    dynamic_header: Option<DynamicHeader>,
+    dynamic: [Option<DynamicChrome>; 2],
     footer: Option<Vec<Vec<pi_rs::UiComponentSpan>>>,
     working: ExtensionWorkingStatus,
     hidden_thinking_label: Option<String>,
     editor: Option<crate::ui::editor::ExtensionEditor>,
 }
 
-struct DynamicHeader {
+struct DynamicChrome {
     renderer: uuid::Uuid,
     rows: Option<pi_rs::RenderedExtensionRows>,
-    attempted: Option<(u16, Theme)>,
+    attempted: Option<(u16, Theme, Option<pi_rs::FooterRenderData>)>,
     pending: Option<uuid::Uuid>,
 }
 
-impl DynamicHeader {
-    fn request(&mut self, width: u16, theme: &Theme) -> Option<(uuid::Uuid, Value)> {
-        if self.pending.is_some() || self.was_requested(width, theme) {
+impl DynamicChrome {
+    fn request(
+        &mut self,
+        width: u16,
+        theme: &Theme,
+        data: Option<&pi_rs::FooterRenderData>,
+    ) -> Option<(uuid::Uuid, Value)> {
+        if self.pending.is_some() || self.was_requested(width, theme, data) {
             return None;
         }
         let id = uuid::Uuid::new_v4();
         self.pending = Some(id);
         self.rows = None;
-        self.attempted = Some((width, theme.clone()));
-        let context = pi_rs::HeaderRenderContext {
-            width,
-            theme: theme.extension_render_theme(),
+        self.attempted = Some((width, theme.clone(), data.cloned()));
+        let theme = theme.extension_render_theme();
+        let context = match data {
+            None => ChromeRenderContext::Header(pi_rs::HeaderRenderContext { width, theme }),
+            Some(data) => ChromeRenderContext::Footer(pi_rs::FooterRenderContext {
+                width,
+                theme,
+                data: data.clone(),
+            }),
         };
         Some((
             id,
-            json!({"type":"render_header","id":id,"renderer":self.renderer,"context":context}),
+            json!({"type":"render_chrome","id":id,"renderer":self.renderer,"context":context}),
         ))
     }
 
-    fn was_requested(&self, width: u16, theme: &Theme) -> bool {
+    fn was_requested(
+        &self,
+        width: u16,
+        theme: &Theme,
+        data: Option<&pi_rs::FooterRenderData>,
+    ) -> bool {
         self.attempted
             .as_ref()
-            .is_some_and(|(columns, palette)| *columns == width && palette == theme)
+            .is_some_and(|(columns, palette, snapshot)| {
+                *columns == width && palette == theme && snapshot.as_ref() == data
+            })
     }
 
     fn invalidate(&mut self) -> bool {
@@ -1272,19 +1298,25 @@ impl DynamicHeader {
         self.rows.take().is_some()
     }
 
-    fn receive(&mut self, event: &Value, width: u16, theme: &Theme) -> bool {
+    fn receive(
+        &mut self,
+        event: &Value,
+        width: u16,
+        theme: &Theme,
+        data: Option<&pi_rs::FooterRenderData>,
+    ) -> bool {
         if self.pending.is_none_or(|id| event["id"] != json!(id)) {
             return false;
         }
         self.pending = None;
-        if !self.was_requested(width, theme) {
+        if !self.was_requested(width, theme, data) {
             self.attempted = None;
             return false;
         }
         let rows =
             serde_json::from_value::<pi_rs::RenderedExtensionRows>(event["rendered"].clone())
                 .ok()
-                .filter(pi_rs::RenderedExtensionRows::within_header_limits);
+                .filter(pi_rs::RenderedExtensionRows::within_chrome_limits);
         if self.rows == rows {
             return false;
         }
@@ -1429,6 +1461,7 @@ struct View {
     ui_status: std::collections::BTreeMap<String, String>,
     widgets: Vec<(String, Vec<String>, pi_rs::WidgetPlacement)>,
     extension_chrome: ExtensionChrome,
+    footer_data: footer::FooterData,
     lines: Vec<Entry>,
     custom_entry_count: usize,
     custom_render_options: Option<pi_rs::CustomMessageRenderOptions>,
@@ -1452,6 +1485,11 @@ struct View {
     terminal_closed: bool,
     thinking_settings: Option<ThinkingSettings>,
     toggle_settings_parent: Option<Picker>,
+    settings_initial_wheel_lines: Option<u64>,
+    settings_wheel_selection: Option<Option<u64>>,
+    // An explicit live selection may temporarily override the project layer.
+    // The inner None is the automatic scrolling mode.
+    live_fullscreen_wheel_lines: Option<Option<u64>>,
     anthropic_subscription_warning_shown: bool,
     pending_thinking: Option<PendingThinking>,
     session_name: Option<String>,
@@ -1529,6 +1567,7 @@ fn append_indexed(
 impl View {
     fn invalidate_model_catalog(&mut self) {
         self.available_models.clear();
+        self.footer_data.catalog_provider_count = None;
         self.model_list = None;
         if self.thinking_settings.take().is_some()
             || self.picker.as_ref().is_some_and(|picker| {
@@ -1543,6 +1582,55 @@ impl View {
         {
             self.picker = None;
         }
+    }
+    fn reload_model_profiles(&mut self, args: &mut Cli) -> Result<()> {
+        let previous = args.clone();
+        args.reload_model_profiles()?;
+        if previous.model_profiles.revision() == args.model_profiles.revision() {
+            return Ok(());
+        }
+        let mut models = std::mem::take(&mut self.available_models);
+        self.invalidate_model_catalog();
+        if models.is_empty() {
+            return Ok(());
+        }
+        models.retain(|reference| {
+            let Some((provider, model)) =
+                super::model_selection::qualified_model(reference, &previous.model_profiles)
+            else {
+                return false;
+            };
+            args.model_profiles.provider(provider.id()).as_ref() == Some(&provider)
+                && !previous
+                    .model_profiles
+                    .has_model_definition(&provider, model)
+                && previous.model_profiles.model_adapter(&provider, model)
+                    == args.model_profiles.model_adapter(&provider, model)
+                && [None, Some(model)].into_iter().all(|model| {
+                    let endpoint = previous.model_endpoint_for(&provider, model);
+                    endpoint == args.model_endpoint_for(&provider, model)
+                        && previous.model_request_authorization(
+                            &previous.model_profiles,
+                            &provider,
+                            endpoint,
+                            model,
+                        ) == args.model_request_authorization(
+                            &args.model_profiles,
+                            &provider,
+                            endpoint,
+                            model,
+                        )
+                })
+        });
+        // Configured IDs come from the new profiles. Keep discovery-only IDs
+        // on their revalidated routes and include newly configured providers.
+        for reference in super::model_selection::configured_model_references(args) {
+            if !models.contains(&reference) {
+                models.push(reference);
+            }
+        }
+        self.available_models = models;
+        Ok(())
     }
     fn streaming_tool_entries(&self) -> impl Iterator<Item = Entry> + '_ {
         self.streaming_tools.values().filter_map(|tool| {
@@ -1723,6 +1811,7 @@ impl View {
                 } else {
                     self.ui_status.remove(&key);
                 }
+                self.footer_data.update_statuses(&self.ui_status);
             }
             pi_rs::UiRequest::SetWidget {
                 key,
@@ -1741,14 +1830,20 @@ impl View {
                 }
             }
             pi_rs::UiRequest::SetHeader { lines } => {
-                if self.extension_chrome.dynamic_header.take().is_some()
+                if self.extension_chrome.dynamic[ChromeSection::Header as usize]
+                    .take()
+                    .is_some()
                     || self.extension_chrome.header != lines
                 {
                     self.extension_chrome.header = lines;
                     self.regular.redraw = true;
                 }
             }
-            pi_rs::UiRequest::SetFooter { lines } => self.extension_chrome.footer = lines,
+            pi_rs::UiRequest::SetFooter { lines } => {
+                self.extension_chrome.dynamic[ChromeSection::Footer as usize].take();
+                self.footer_data.stop_branch_probe();
+                self.extension_chrome.footer = lines;
+            }
             pi_rs::UiRequest::SetWorkingMessage { message } => {
                 self.extension_chrome.working.message = message;
             }
@@ -1822,20 +1917,121 @@ impl View {
         }
         Ok(None)
     }
-    fn mount_header_renderer(&mut self, renderer: Option<uuid::Uuid>) {
-        self.extension_chrome.header = None;
-        self.extension_chrome.dynamic_header = renderer.map(|renderer| DynamicHeader {
+    fn mount_chrome_renderer(&mut self, section: ChromeSection, renderer: Option<uuid::Uuid>) {
+        match section {
+            ChromeSection::Header => self.extension_chrome.header = None,
+            ChromeSection::Footer => {
+                self.extension_chrome.footer = None;
+                if renderer.is_none() {
+                    self.footer_data.stop_branch_probe();
+                }
+            }
+        }
+        self.extension_chrome.dynamic[section as usize] = renderer.map(|renderer| DynamicChrome {
             renderer,
             rows: None,
             attempted: None,
             pending: None,
         });
-        self.regular.redraw = true;
+        self.regular.redraw |= section == ChromeSection::Header;
+    }
+
+    fn prepare_chrome_render(&mut self, worker: &mut Worker, args: &Cli, theme: &Theme) -> bool {
+        let footer_mounted =
+            self.extension_chrome.dynamic[ChromeSection::Footer as usize].is_some();
+        if footer_mounted {
+            self.footer_data.refresh_branch(&args.workspace);
+        }
+        if self.extension_chrome.dynamic.iter().all(Option::is_none) {
+            return false;
+        }
+        let Ok((width, _)) = terminal::size() else {
+            return false;
+        };
+        let data = footer_mounted.then(|| self.footer_data.snapshot(args));
+        let mut changed = false;
+        for section in ChromeSection::ALL {
+            let index = section as usize;
+            // Keep the request slot across mounts until the old render has cancelled.
+            if worker.pending_chrome_renders[index].is_some() {
+                continue;
+            }
+            let footer = if section == ChromeSection::Footer {
+                data
+            } else {
+                None
+            };
+            if let Some(chrome) = &mut self.extension_chrome.dynamic[index] {
+                let had_rows = chrome.rows.is_some();
+                if let Some((id, request)) = chrome.request(width.max(1), theme, footer) {
+                    changed |= had_rows;
+                    self.regular.redraw |= had_rows && section == ChromeSection::Header;
+                    if worker.send(request).is_ok() {
+                        worker.pending_chrome_renders[index] = Some(id);
+                    } else {
+                        chrome.pending = None;
+                        chrome.attempted = None;
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    fn receive_chrome_event(
+        &mut self,
+        worker: &mut Worker,
+        event: &Value,
+        args: &Cli,
+        theme: &Theme,
+    ) -> bool {
+        let Ok(section) = serde_json::from_value::<ChromeSection>(event["section"].clone()) else {
+            return false;
+        };
+        let index = section as usize;
+        let changed = match event["type"].as_str() {
+            Some("chrome_renderer_changed") => {
+                worker.chrome_renderers[index] =
+                    serde_json::from_value(event["renderer"].clone()).ok();
+                self.mount_chrome_renderer(section, worker.chrome_renderers[index]);
+                true
+            }
+            Some("chrome_renderer_invalidated") => self.extension_chrome.dynamic[index]
+                .as_mut()
+                .is_some_and(|chrome| {
+                    event["renderer"] == json!(chrome.renderer) && chrome.invalidate()
+                }),
+            Some("chrome_rendered") => {
+                if worker.pending_chrome_renders[index].is_none_or(|id| event["id"] != json!(id)) {
+                    return false;
+                }
+                worker.pending_chrome_renders[index] = None;
+                let Some(chrome) = &mut self.extension_chrome.dynamic[index] else {
+                    return false;
+                };
+                let data = (section == ChromeSection::Footer).then(|| {
+                    self.footer_data.refresh_branch(&args.workspace);
+                    self.footer_data.snapshot(args)
+                });
+                let width = terminal::size().map_or(0, |(width, _)| width.max(1));
+                chrome.receive(event, width, theme, data)
+            }
+            _ => false,
+        };
+        self.regular.redraw |= changed && section == ChromeSection::Header;
+        changed
     }
 
     fn clear_extension_chrome(&mut self) -> bool {
         let static_header = self.extension_chrome.header.take().is_some();
-        let header_changed = self.extension_chrome.dynamic_header.take().is_some() || static_header;
+        let header_changed = self.extension_chrome.dynamic[ChromeSection::Header as usize]
+            .take()
+            .is_some()
+            || static_header;
+        let dynamic_footer = self.extension_chrome.dynamic[ChromeSection::Footer as usize]
+            .take()
+            .is_some();
+        self.footer_data.stop_branch_probe();
         let label_changed = self.extension_chrome.hidden_thinking_label.take().is_some();
         let editor_changed = self.extension_chrome.editor.take().is_some();
         self.regular.redraw |= header_changed || label_changed;
@@ -1844,6 +2040,7 @@ impl View {
         }
         let working = std::mem::take(&mut self.extension_chrome.working);
         self.extension_chrome.footer.take().is_some()
+            || dynamic_footer
             || header_changed
             || label_changed
             || editor_changed
@@ -1863,12 +2060,10 @@ impl View {
         if let Some(lines) = &self.extension_chrome.header {
             return crate::ui::render::component_lines_bounded(lines, theme, width, max.min(16));
         }
-        if let Some(rows) = self
-            .extension_chrome
-            .dynamic_header
+        if let Some(rows) = self.extension_chrome.dynamic[ChromeSection::Header as usize]
             .as_ref()
             .filter(|header| {
-                u16::try_from(width).is_ok_and(|width| header.was_requested(width, theme))
+                u16::try_from(width).is_ok_and(|width| header.was_requested(width, theme, None))
             })
             .and_then(|header| header.rows.as_ref())
         {
@@ -1899,6 +2094,17 @@ impl View {
     ) -> Vec<Line> {
         if let Some(lines) = &self.extension_chrome.footer {
             return crate::ui::render::component_lines_bounded(lines, theme, width, max.min(16));
+        }
+        if let Some(rows) = self.extension_chrome.dynamic[ChromeSection::Footer as usize]
+            .as_ref()
+            .filter(|footer| {
+                u16::try_from(width).is_ok_and(|width| {
+                    footer.was_requested(width, theme, Some(self.footer_data.current()))
+                })
+            })
+            .and_then(|footer| footer.rows.as_ref())
+        {
+            return crate::ui::render::extension_rows_bounded(rows, theme, width, max.min(16));
         }
         let model = self.model_display(args);
         let usage = if fullscreen {
@@ -1991,7 +2197,14 @@ impl View {
         }
     }
 
-    fn working_status(&self, busy: bool, fullscreen: bool, now: Instant, width: usize) -> String {
+    fn working_status(
+        &self,
+        busy: bool,
+        fullscreen: bool,
+        now: Instant,
+        width: usize,
+        interrupt: Option<crossterm::event::KeyEvent>,
+    ) -> String {
         if !busy {
             return String::new();
         }
@@ -2019,7 +2232,12 @@ impl View {
         };
         let separator = if frame.is_empty() { "" } else { " " };
         let mut label = format!("{frame}{separator}{message}");
-        let suffix = format!("{:.1}s · Escで取消 ", elapsed.as_secs_f32());
+        let mut suffix = format!("{:.1}s ", elapsed.as_secs_f32());
+        if let Some(key) = interrupt {
+            use std::fmt::Write;
+            let label = crate::ui::keys::binding_hint(Some(key));
+            let _ = write!(suffix, "· {label}で取消 ");
+        }
         if agent && (working.message.is_some() || working.indicator.is_some()) {
             let suffix_width = UnicodeWidthStr::width(suffix.as_str());
             if suffix_width > width {
@@ -2046,7 +2264,52 @@ impl View {
         format!("{label} {suffix}")
     }
 
-    fn border_status(&self, busy: bool, fullscreen: bool, now: Instant, width: usize) -> String {
+    fn draft_key_action<'a>(
+        keys: &'a Keys,
+        editor: Option<&crate::ui::editor::ExtensionEditor>,
+        empty: bool,
+        key: KeyEvent,
+    ) -> &'a str {
+        let default = keys.action(key, empty).unwrap_or("");
+        editor.map_or(default, |editor| editor.action(key, default))
+    }
+
+    fn draft_receives_interrupt(&self, args: &Cli, keys: &Keys, key: KeyEvent) -> bool {
+        // These states handle input before draft dispatch.
+        if self.picker.is_some()
+            || self.dialog().is_some()
+            || self.share_blocks_input()
+            || self.remote_task.is_some()
+        {
+            return false;
+        }
+        if args.tui_mode != Some(TuiMode::Regular)
+            && (self.search.is_some()
+                || keys.matches("tui.altScreen.search", key)
+                || keys.viewport_action(key).is_some())
+        {
+            return false;
+        }
+        if self.keyboard_selection_text(args, keys, key).is_some() {
+            return false;
+        }
+        Self::draft_key_action(
+            keys,
+            self.extension_chrome.editor.as_ref(),
+            self.editor.text.is_empty() && self.draft_images.is_empty(),
+            key,
+        ) == "app.interrupt"
+    }
+
+    fn border_status(
+        &self,
+        args: &Cli,
+        busy: bool,
+        now: Instant,
+        width: usize,
+        keys: &Keys,
+    ) -> String {
+        let fullscreen = args.tui_mode != Some(TuiMode::Regular);
         let mut other = self.draft_status();
         other.push_str(&self.extension_status());
         if fullscreen && let Some((message, _)) = &self.flash {
@@ -2054,7 +2317,13 @@ impl View {
             other.push(' ');
         }
         let remaining = width.saturating_sub(UnicodeWidthStr::width(other.as_str()));
-        let working = self.working_status(busy, fullscreen, now, remaining);
+        let working = self.working_status(
+            busy,
+            fullscreen,
+            now,
+            remaining,
+            keys.interrupt_binding(|key| self.draft_receives_interrupt(args, keys, key)),
+        );
         format!("{working}{other}")
     }
 
@@ -2794,6 +3063,18 @@ impl View {
             .unwrap_or_else(|| text.clone().into())
     }
 
+    fn set_shell_progress_notice(tool_name: &str, update: &Value, parts: &mut Vec<ToolPart>) {
+        if !matches!(tool_name, "bash" | "powershell") {
+            return;
+        }
+        parts.retain(|part| !matches!(part, ToolPart::TruncationNotice(_)));
+        if let Some(notice) = pi_rs_workbench::shell_progress_notice(&update["details"]) {
+            parts.push(ToolPart::TruncationNotice(
+                crate::ui::render::strip_shell_ansi(&notice),
+            ));
+        }
+    }
+
     fn render_tool_progress(&mut self, event: &Value) -> bool {
         let (Some(call_id), Some(name)) =
             (event["toolCallId"].as_str(), event["toolName"].as_str())
@@ -2824,6 +3105,7 @@ impl View {
         };
         *output = crate::ui::render::strip_shell_ansi(&display_tool_blocks(blocks));
         *parts = tool_result_parts(&update["content"]);
+        Self::set_shell_progress_notice(name, update, parts);
         if name == "codemode"
             && let Some(text) = codemode_progress_text(&update["details"])
         {
@@ -3438,7 +3720,7 @@ impl View {
     }
 
     fn restore(&mut self, args: &Cli) -> Result<()> {
-        let session = Session::open(&args.session)?;
+        let session = args.open_session()?;
         self.restore_session(args, &session)
     }
     fn restore_session(&mut self, args: &Cli, session: &Session) -> Result<()> {
@@ -3487,6 +3769,7 @@ impl View {
         self.tree_confirmation = None;
         self.queue_restores.clear();
         self.ui_status.clear();
+        self.footer_data.update_statuses(&self.ui_status);
         self.widgets.clear();
         self.history_index = None;
         self.tokens = 0;
@@ -3856,7 +4139,7 @@ impl View {
         ) else {
             return;
         };
-        if let Some(Entry::Tool { output, .. }) = self.lines.iter_mut().rev().find(|entry| {
+        if let Some(Entry::Tool { output, parts, .. }) = self.lines.iter_mut().rev().find(|entry| {
             matches!(entry,
                 Entry::Tool { call_id: Some(id), name, finished: false, .. }
                 if id == call_id && name == tool_name
@@ -3869,6 +4152,7 @@ impl View {
                 .collect::<Vec<_>>()
                 .join("\n");
             *output = crate::ui::render::strip_shell_ansi(&text);
+            Self::set_shell_progress_notice(tool_name, &event["partialResult"], parts);
         }
     }
 
@@ -3975,6 +4259,7 @@ render_call_id: None,
                 self.text_items.clear();
                 self.streaming_tools.clear();
             }
+            Some("compaction_end") => self.summarizing = false,
             Some("tool_execution_update") => {
                 if !self.render_tool_progress(value) {
                     self.update_tool_progress(value);
@@ -4187,25 +4472,32 @@ render_call_id: None,
         self.request_started = None;
         self.phase = None;
     }
-    fn copy_selection(&mut self) -> bool {
-        let Some(text) = self.mouse.text() else {
-            return false;
-        };
-        let message = match sessions::copy_text(&text) {
+    fn copy_selected_text(&mut self, text: &str) {
+        let message = match sessions::copy_text(text) {
             Ok(()) => "Copied!".to_owned(),
             Err(error) => format!("Copy failed: {error}"),
         };
         self.flash = Some((message, Instant::now()));
-        true
     }
 
-    fn keyboard_copies_selection(
-        &self,
-        editor_copy: bool,
-        message_copy: bool,
-        copy_on_select: bool,
-    ) -> bool {
-        (editor_copy || (message_copy && !copy_on_select)) && self.mouse.text().is_some()
+    fn keyboard_selection_text(&self, args: &Cli, keys: &Keys, key: KeyEvent) -> Option<String> {
+        if args.tui_mode != Some(TuiMode::Regular)
+            && (keys.matches("tui.input.copy", key)
+                || (keys.matches("app.message.copy", key)
+                    && args.settings.boolean("fullscreenCopyOnSelect") == Some(false)))
+        {
+            // A highlighted range can trim to empty. A real copy attempt,
+            // including one that reports an error, consumes the shortcut.
+            self.mouse.text()
+        } else {
+            None
+        }
+    }
+
+    fn fullscreen_wheel_lines(&self, args: &Cli) -> Option<u64> {
+        self.live_fullscreen_wheel_lines.unwrap_or_else(|| {
+            settings_wheel_lines(&args.settings.value()["fullscreenWheelScrollLines"])
+        })
     }
 
     fn fullscreen_mouse(&mut self, event: MouseEvent, args: &Cli) -> bool {
@@ -4229,11 +4521,8 @@ render_call_id: None,
                 } else {
                     1
                 };
-                let lines = self.wheel.lines(
-                    direction,
-                    args.settings.value()["fullscreenWheelScrollLines"].as_f64(),
-                    now,
-                );
+                let fixed_lines = self.fullscreen_wheel_lines(args).map(|lines| lines as f64);
+                let lines = self.wheel.lines(direction, fixed_lines, now);
                 let multiplier = if event.modifiers.contains(KeyModifiers::ALT) {
                     5
                 } else {
@@ -4311,8 +4600,9 @@ render_call_id: None,
                     self.mouse.clear();
                 } else if self.mouse.release(event.column, event.row)
                     && args.settings.boolean("fullscreenCopyOnSelect") != Some(false)
+                    && let Some(text) = self.mouse.text()
                 {
-                    self.copy_selection();
+                    self.copy_selected_text(&text);
                 }
             }
             _ => return false,
@@ -4623,7 +4913,7 @@ render_call_id: None,
             !cfg!(windows),
             synchronized_updates_supported(),
         )?;
-        let status = self.border_status(busy, true, Instant::now(), width);
+        let status = self.border_status(args, busy, Instant::now(), width, keys);
         queue!(out, Hide)?;
         self.graphics.clear_fullscreen_frame(&mut out)?;
         for (row, line) in header.iter().enumerate() {
@@ -4764,13 +5054,17 @@ render_call_id: None,
     fn suspend_terminal(
         &mut self,
         terminal: &mut Option<Terminal>,
-        mode: Option<TuiMode>,
+        args: &Cli,
+        resume: Option<&mut super::program_resume::Reporter>,
     ) -> Result<()> {
-        if mode == Some(TuiMode::Regular) {
+        if args.tui_mode == Some(TuiMode::Regular) {
             self.finish_regular()?;
         }
-        if let Err(error) = Terminal::suspend(terminal, mode, self.graphics.cleanup()) {
+        if let Err(error) = Terminal::suspend(terminal, args.tui_mode, self.graphics.cleanup()) {
             self.append(&error.to_string());
+        }
+        if let Some(reporter) = resume {
+            reporter.report(args, true)?;
         }
         if self.graphics.enabled() {
             images::query_cell_size()?;
@@ -5200,7 +5494,7 @@ render_call_id: None,
             )?;
             queue!(out, Print("\r\n"))?;
         }
-        let status = self.border_status(busy, false, Instant::now(), width);
+        let status = self.border_status(args, busy, Instant::now(), width, keys);
         Line::themed(
             &format!(
                 "{}{}",
@@ -5392,7 +5686,7 @@ fn slash(
             }
         }
         "/name" => {
-            let mut session = Session::open(&args.session)?;
+            let mut session = args.open_session()?;
             if !rest.is_empty() {
                 let name = pi_rs::sanitize_session_name(rest);
                 if session.name().unwrap_or_default() != name {
@@ -5413,12 +5707,12 @@ fn slash(
             } else {
                 Some(pi_rs::ContextContent::Text(content.into()))
             };
-            Session::open(&args.session)?.edit_context(target, replacement)?;
+            args.open_session()?.edit_context(target, replacement)?;
             view.append("Updated future model context");
         }
         "/label" => {
             let (id, label) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
-            let mut session = Session::open(&args.session)?;
+            let mut session = args.open_session()?;
             let target = id
                 .parse()
                 .map_err(|_| Error::Config("use /label <record-id> [label]".into()))?;
@@ -5426,7 +5720,7 @@ fn slash(
             view.append("Label saved");
         }
         "/fork" if rest.is_empty() => {
-            let session = Session::open(&args.session)?;
+            let session = args.open_session()?;
             let items: Vec<_> = session
                 .branch()
                 .iter()
@@ -5452,7 +5746,7 @@ fn slash(
             }
         }
         "/clone" | "/fork" => {
-            let session = Session::open(&args.session)?;
+            let session = args.open_session()?;
             let (entry_id, position, target, input) = if name == "/fork" {
                 let target = rest
                     .parse::<u64>()
@@ -5499,7 +5793,7 @@ fn slash(
             )?;
             drop(session);
             args.session = destination;
-            args.restore_session_model(&Session::open(&args.session)?)?;
+            args.restore_session_model(&args.open_session()?)?;
             view.restore(args)?;
             view.clear_extension_chrome();
             args.session_transition = Some(pi_rs::SessionStartReason::Fork);
@@ -5519,7 +5813,7 @@ fn slash(
                     args.workspace.join(path)
                 }
             };
-            let session = Session::open(&args.session)?;
+            let session = args.open_session()?;
             sessions::export(&session, &destination)?;
             view.append(&format!("Exported {}", destination.display()));
         }
@@ -5565,7 +5859,7 @@ fn slash(
             switch_session(args, view, destination)?;
         }
         "/copy" => {
-            sessions::copy_last(&Session::open(&args.session)?)?;
+            sessions::copy_last(&args.open_session()?)?;
             view.append("Copied last response");
         }
         "/share" => {
@@ -5593,20 +5887,41 @@ fn slash(
                 .and_then(|slot| slot.as_mut())
                 .filter(|worker| worker.busy);
             if active.is_none() {
-                args.reload_model_profiles()?;
+                view.reload_model_profiles(args)?;
+                if let Some(warning) = args.model_profiles.warning() {
+                    view.append(warning);
+                }
             }
-            if super::model_selection::qualified_model(rest, &args.model_profiles).is_some()
-                || super::model_selection::thinking_suffix(rest).is_some()
-            {
+            if super::model_selection::qualified_model(rest, &args.model_profiles).is_some() {
                 select_model_input(args, view, active, rest, false)?;
-            } else if let Some(model) = exact_model_query(args, rest, &view.available_models) {
-                select_model_input(args, view, active, &model, false)?;
+            } else if let Some((provider, model)) =
+                exact_model_query(args, rest, &view.available_models)?
+            {
+                select_model(
+                    args,
+                    view,
+                    active,
+                    provider,
+                    super::model_selection::Choice {
+                        model,
+                        thinking: None,
+                    },
+                    false,
+                )?;
             } else {
-                start_model_picker(args, view, ModelListIntent::Select { query: rest.into() });
+                args.model_profiles.ensure_model_reference_available(rest)?;
+                if super::model_selection::thinking_suffix(rest).is_some() {
+                    select_model_input(args, view, active, rest, false)?;
+                } else {
+                    start_model_picker(args, view, ModelListIntent::Select { query: rest.into() });
+                }
             }
         }
         "/scoped-models" => {
-            args.reload_model_profiles()?;
+            view.reload_model_profiles(args)?;
+            if let Some(warning) = args.model_profiles.warning() {
+                view.append(warning);
+            }
             start_model_picker(args, view, ModelListIntent::Scope);
         }
         "/login" if rest.eq_ignore_ascii_case("anthropic") => show_anthropic_methods(view),
@@ -5908,19 +6223,19 @@ fn slash(
             if view.async_transitions {
                 let (sender, receiver) = std::sync::mpsc::channel();
                 std::thread::spawn(move || {
-                    let result = {
-                        next.refresh_workspace_selection();
+                    let result = (|| {
+                        next.refresh_workspace_selection()?;
                         next.session = session_path(&next.workspace, next.session_dir.as_deref());
                         next.session_transition = Some(pi_rs::SessionStartReason::New);
                         Ok(next)
-                    };
+                    })();
                     let _ = sender.send(result);
                 });
                 view.pending_transition = Some(receiver);
                 view.append("Preparing session (Esc to cancel)");
                 return Ok(None);
             }
-            next.refresh_workspace_selection();
+            next.refresh_workspace_selection()?;
             next.session = session_path(&args.workspace, args.session_dir.as_deref());
             if let Some(directory) = next.session.parent() {
                 std::fs::create_dir_all(directory)?;
@@ -5938,7 +6253,11 @@ fn slash(
             let workspace = args.workspace.canonicalize()?;
             if let Some(parent) = args.session.parent() {
                 for path in sessions::stored_paths(parent)? {
-                    if let Ok(session) = Session::open(&path) {
+                    let path = args.canonical_resume_path(path);
+                    if documents.contains_key(&path) {
+                        continue;
+                    }
+                    if let Ok(session) = open_picker_session(args, &path) {
                         if session.host_binding().is_some() {
                             continue;
                         }
@@ -6009,22 +6328,7 @@ fn slash(
             view.picker = Some(picker);
         }
         "/resume" => {
-            let path = PathBuf::from(rest);
-            if !path.is_file() {
-                return Err(Error::Config("session file not found".into()));
-            }
-            if Worker::check_session_transition(
-                worker,
-                args,
-                pi_rs::BeforeSessionTransition::Switch {
-                    reason: pi_rs::SessionSwitchReason::Resume,
-                    target_session_file: Some(path.clone()),
-                },
-            )? {
-                view.append("Session resume cancelled");
-                return Ok(None);
-            }
-            switch_session(args, view, path)?;
+            resume_session(args, view, worker, PathBuf::from(rest))?;
         }
         "/compact" => {
             view.pending_request = Some(
@@ -6084,7 +6388,7 @@ fn slash(
             } else {
                 "todo-list"
             };
-            let session = Session::open(&args.session)?;
+            let session = args.open_session()?;
             let states = session.extension_states();
             view.append(
                 &states
@@ -6131,7 +6435,7 @@ fn slash(
             let id = rest
                 .parse()
                 .map_err(|_| Error::Config("use /checkout <record-id>".into()))?;
-            let mut session = Session::open(&args.session)?;
+            let mut session = args.open_session()?;
             session.checkout(id)?;
             args.restore_session_model(&session)?;
             drop(session);
@@ -6459,6 +6763,7 @@ pub(super) async fn run(
     mut args: Cli,
     follow_up_prompts: Vec<String>,
     mut ready: Option<tokio::sync::oneshot::Sender<()>>,
+    resume_token: Option<String>,
 ) -> Result<()> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         return Err(Error::Config(
@@ -6480,6 +6785,12 @@ pub(super) async fn run(
     }
     let reported_settings = args.settings.diagnostics().to_vec();
     args = prepare_initial_session_async(args).await?;
+    if args.trusted && super::program_resume::needs_fresh_approval(&args) {
+        args.trusted = false;
+        args.trust_pending = true;
+        args.settings = super::config::Settings::load(&args.workspace, false)?;
+        args.refresh_workspace_selection()?;
+    }
     for warning in args.settings.diagnostics() {
         if !reported_settings.contains(warning) {
             eprintln!("{warning}");
@@ -6514,7 +6825,7 @@ pub(super) async fn run(
     };
     let changelog_path = super::config::agent_dir().join("pi-rs-changelog.json");
     let mut extension_changelog_session = {
-        let session = Session::open(&args.session)?;
+        let session = args.open_session()?;
         view.restore_session(&args, &session)?;
         let empty = session.current_messages().is_empty();
         if empty
@@ -6568,6 +6879,7 @@ pub(super) async fn run(
                 .map(|prompt| (prompt, Vec::new())),
         )
         .collect();
+    let mut resume = resume_token.and_then(super::program_resume::Reporter::new);
     let mut dirty = true;
     let frame_interval = Duration::from_millis(16);
     let mut last_frame = Instant::now() - frame_interval;
@@ -6590,7 +6902,7 @@ pub(super) async fn run(
         if SUSPEND_REQUESTED.swap(false, std::sync::atomic::Ordering::Relaxed)
             && _terminal.is_some()
         {
-            view.suspend_terminal(&mut _terminal, args.tui_mode)?;
+            view.suspend_terminal(&mut _terminal, &args, resume.as_mut())?;
             dirty = true;
         }
         #[cfg(any(unix, windows))]
@@ -6610,8 +6922,13 @@ pub(super) async fn run(
             match task.receiver.try_recv() {
                 Ok(Ok(keys)) => {
                     if args.model_keys.revision() == task.revision {
+                        let credentials_changed = keys.revision() != task.revision;
+                        let profile_revision = args.model_profiles.revision().to_owned();
                         let result = args.replace_model_keys(keys);
-                        view.invalidate_model_catalog();
+                        if credentials_changed || args.model_profiles.revision() != profile_revision
+                        {
+                            view.invalidate_model_catalog();
+                        }
                         match result {
                             Ok(()) => view.append("Provider credentials reloaded"),
                             Err(error) => view.append(&format!("Model profile reload: {error}")),
@@ -6701,6 +7018,7 @@ pub(super) async fn run(
                     | pi_rs::SessionStartReason::Resume
                     | pi_rs::SessionStartReason::Fork
             ) {
+                view.live_fullscreen_wheel_lines = None;
                 reset_extension_theme_for_rebind(&args, &mut view, &mut theme);
             }
             if let Err(error) = Worker::transition(&mut worker, &args, reason) {
@@ -6741,7 +7059,7 @@ pub(super) async fn run(
         }
         if !is_busy(&worker)
             && let Some(pending) = &view.pending_thinking
-            && persist_pending_thinking(pending).is_ok()
+            && persist_pending_thinking(pending, &args).is_ok()
         {
             if pending.session == args.session && pending.previous_level != pending.level {
                 args.selection_events
@@ -6779,8 +7097,14 @@ pub(super) async fn run(
         {
             let intent = discovery.intent.clone();
             match discovery.receiver.try_recv() {
-                Ok(Ok(models)) => {
+                Ok(Ok(DiscoveredModelNames {
+                    models,
+                    provider_count,
+                })) => {
                     view.model_list = None;
+                    if provider_count.is_some() {
+                        view.footer_data.catalog_provider_count = provider_count;
+                    }
                     if models.is_empty() {
                         if let Some(mut state) = view.thinking_settings.take() {
                             state
@@ -6832,19 +7156,30 @@ pub(super) async fn run(
                             }
                             ModelListIntent::Select { query } => {
                                 view.available_models = models.clone();
-                                let selection = exact_model_query(&args, &query, &models);
-                                if let Some(model) = selection {
-                                    if let Err(error) = select_model_input(
-                                        &mut args,
-                                        &mut view,
-                                        worker.as_mut(),
-                                        &model,
-                                        false,
-                                    ) {
-                                        view.append(&error.to_string());
+                                match exact_model_query(&args, &query, &models) {
+                                    Ok(Some((provider, model))) => {
+                                        if let Err(error) = select_model(
+                                            &mut args,
+                                            &mut view,
+                                            worker.as_mut(),
+                                            provider,
+                                            super::model_selection::Choice {
+                                                model,
+                                                thinking: None,
+                                            },
+                                            false,
+                                        ) {
+                                            view.append(&error.to_string());
+                                        }
+                                        dirty = true;
+                                        continue;
                                     }
-                                    dirty = true;
-                                    continue;
+                                    Err(error) => {
+                                        view.append(&error.to_string());
+                                        dirty = true;
+                                        continue;
+                                    }
+                                    Ok(None) => {}
                                 }
                                 let mut picker = Picker::new(
                                     "Select model",
@@ -6926,14 +7261,15 @@ pub(super) async fn run(
             }
         }
         if let Some(active) = &mut worker {
-            if view
-                .extension_chrome
-                .dynamic_header
-                .as_ref()
-                .is_some_and(|header| Some(header.renderer) != active.header_renderer)
-            {
-                view.mount_header_renderer(None);
-                dirty = true;
+            for section in ChromeSection::ALL {
+                let index = section as usize;
+                if view.extension_chrome.dynamic[index]
+                    .as_ref()
+                    .is_some_and(|chrome| Some(chrome.renderer) != active.chrome_renderers[index])
+                {
+                    view.mount_chrome_renderer(section, None);
+                    dirty = true;
+                }
             }
             if (active.busy || active.bashing) && view.request_started.is_none() {
                 view.request_started = Some(Instant::now());
@@ -6966,40 +7302,15 @@ pub(super) async fn run(
                     view.tool_preview_pending = None;
                     dirty |= view.invalidate_tool_renderings();
                 }
-                if value["type"] == "header_renderer_changed" {
-                    active.header_renderer = serde_json::from_value(value["renderer"].clone()).ok();
-                    view.mount_header_renderer(active.header_renderer);
-                    dirty = true;
-                    continue;
-                }
-                if value["type"] == "header_renderer_invalidated" {
-                    if let Some(header) = &mut view.extension_chrome.dynamic_header
-                        && value["renderer"] == json!(header.renderer)
-                        && header.invalidate()
-                    {
-                        view.regular.redraw = true;
-                        dirty = true;
-                    }
-                    continue;
-                }
-                if value["type"] == "header_rendered" {
-                    if active
-                        .pending_header_render
-                        .is_none_or(|id| value["id"] != json!(id))
-                    {
-                        continue;
-                    }
-                    active.pending_header_render = None;
-                    if let Some(header) = &mut view.extension_chrome.dynamic_header
-                        && header.receive(
-                            &value,
-                            terminal::size().map_or(0, |(width, _)| width.max(1)),
-                            &theme,
-                        )
-                    {
-                        view.regular.redraw = true;
-                        dirty = true;
-                    }
+                if matches!(
+                    value["type"].as_str(),
+                    Some(
+                        "chrome_renderer_changed"
+                            | "chrome_renderer_invalidated"
+                            | "chrome_rendered"
+                    )
+                ) {
+                    dirty |= view.receive_chrome_event(active, &value, &args, &theme);
                     continue;
                 }
                 if value["type"] == "tool_rendered" {
@@ -7030,11 +7341,15 @@ pub(super) async fn run(
                     match view.ui_request(&value) {
                         Ok(Some((id, value))) => active
                             .send(json!({"type":"extension_ui_response","id":id,"value":value}))?,
-                        Ok(None) => {
-                            if value["method"] == "setHeader" {
-                                active.header_renderer = None;
+                        Ok(None) => match value["method"].as_str() {
+                            Some("setHeader") => {
+                                active.chrome_renderers[ChromeSection::Header as usize] = None
                             }
-                        }
+                            Some("setFooter") => {
+                                active.chrome_renderers[ChromeSection::Footer as usize] = None
+                            }
+                            _ => {}
+                        },
                         Err(error) => {
                             view.append(&error.to_string());
                             active.send(json!({"type":"extension_ui_response","id":value["id"],"value":null}))?;
@@ -7170,19 +7485,7 @@ pub(super) async fn run(
                 }
                 dirty = true;
             }
-            // The worker slot remains occupied across replacement mounts
-            // until the old renderer has finished cancelling.
-            if active.pending_header_render.is_none()
-                && let Some(header) = &mut view.extension_chrome.dynamic_header
-                && let Ok((width, _)) = terminal::size()
-                && let Some((id, request)) = header.request(width.max(1), &theme)
-            {
-                if active.send(request).is_ok() {
-                    active.pending_header_render = Some(id);
-                } else {
-                    header.pending = None;
-                }
-            }
+            dirty |= view.prepare_chrome_render(active, &args, &theme);
             dirty |= view.prepare_transcript_extension_render(active, &args);
             dirty |= view.prepare_tool_render(active, &args);
             view.prepare_markdown_transform(active, &args);
@@ -7436,6 +7739,9 @@ pub(super) async fn run(
                     dirty = true;
                 }
             }
+        }
+        if let Some(reporter) = &mut resume {
+            reporter.report(&args, false)?;
         }
         if let Some(title) = view.pending_terminal_title.take() {
             execute!(std::io::stdout(), crossterm::terminal::SetTitle(title))?;
@@ -7947,7 +8253,7 @@ pub(super) async fn run(
                     }
                     continue;
                 }
-                let mut submit_completion = false;
+                let mut completion_submit_action = None;
                 if let Some(mut picker) = view.picker.take() {
                     let input = if mouse_activate {
                         picker.activate_mouse_selection(&keys)
@@ -8056,7 +8362,7 @@ pub(super) async fn run(
                                     "type":"set_session_label","target":id,"label":label,"id":request,
                                 })).map(|()| picker.track_tree_label(request, id))
                             } else {
-                                Session::open(&args.session).and_then(|mut session| {
+                                args.open_session().and_then(|mut session| {
                                     session.set_label(id, label)?;
                                     picker.refresh_tree(
                                         session_tree::picker(&session, TreeFilter::Default),
@@ -8112,11 +8418,18 @@ pub(super) async fn run(
                             view.tree_confirmation = None;
                             // A leading slash word opens the command-name menu.
                             // File completions elsewhere can also start with "/".
-                            submit_completion = !mouse_activate
-                                && keys.matches("tui.select.confirm", key)
-                                && !keys.matches("tui.input.tab", key)
+                            if !mouse_activate
                                 && matches!(&selection, Selection::Completion { range, .. }
-                                    if range.start == 0 && view.editor.text.starts_with('/'));
+                                    if range.start == 0 && view.editor.text.starts_with('/'))
+                            {
+                                if keys.matches("app.message.followUp", key) {
+                                    completion_submit_action = Some("app.message.followUp");
+                                } else if keys.matches("tui.select.confirm", key)
+                                    && !keys.matches("tui.input.tab", key)
+                                {
+                                    completion_submit_action = Some("tui.input.submit");
+                                }
+                            }
                             let settings = picker.title == "Settings";
                             if settings
                                 && let Selection::EditSetting(name) = &selection
@@ -8378,11 +8691,11 @@ pub(super) async fn run(
                             }
                         }
                     }
-                    if !submit_completion {
+                    if completion_submit_action.is_none() {
                         continue;
                     }
                 }
-                if !submit_completion && args.tui_mode != Some(TuiMode::Regular) {
+                if completion_submit_action.is_none() && args.tui_mode != Some(TuiMode::Regular) {
                     if keys.matches("tui.altScreen.search", key) {
                         last_idle_interrupt = None;
                         view.mouse.clear();
@@ -8413,35 +8726,25 @@ pub(super) async fn run(
                         continue;
                     }
                 }
-                if !submit_completion
-                    && view.keyboard_copies_selection(
-                        keys.matches("tui.input.copy", key),
-                        keys.matches("app.message.copy", key),
-                        args.settings.boolean("fullscreenCopyOnSelect") != Some(false),
-                    )
-                    && view.copy_selection()
+                if completion_submit_action.is_none()
+                    && let Some(text) = view.keyboard_selection_text(&args, &keys, key)
                 {
+                    view.copy_selected_text(&text);
                     continue;
                 }
                 view.mouse.clear();
-                let action = if submit_completion {
-                    "tui.input.submit"
-                } else {
-                    let default = keys
-                        .action(
-                            key,
-                            view.editor.text.is_empty() && view.draft_images.is_empty(),
-                        )
-                        .unwrap_or("");
-                    view.extension_chrome
-                        .editor
-                        .as_ref()
-                        .map_or(default, |editor| editor.action(key, default))
-                };
+                let action = completion_submit_action.unwrap_or_else(|| {
+                    View::draft_key_action(
+                        &keys,
+                        view.extension_chrome.editor.as_ref(),
+                        view.editor.text.is_empty() && view.draft_images.is_empty(),
+                        key,
+                    )
+                });
                 if action != "app.interrupt" || is_busy(&worker) {
                     last_idle_interrupt = None;
                 }
-                if !submit_completion
+                if completion_submit_action.is_none()
                     && (view.editor.jump_key(action, key) || view.editor.action(action))
                 {
                     continue;
@@ -8449,7 +8752,9 @@ pub(super) async fn run(
                 match action {
                     "app.suspend" => {
                         #[cfg(unix)]
-                        view.suspend_terminal(&mut _terminal, args.tui_mode)?;
+                        {
+                            view.suspend_terminal(&mut _terminal, &args, resume.as_mut())?;
+                        }
                         #[cfg(not(unix))]
                         view.append("Suspending the terminal is unavailable on this platform");
                     }
@@ -8680,6 +8985,10 @@ pub(super) async fn run(
                         } else if input.trim() == "/changelog" {
                             view.append_entry(Entry::Changelog(changelog::full()));
                         } else if input.trim() == "/settings" {
+                            view.settings_initial_wheel_lines = settings_wheel_lines(
+                                &args.settings.value()["fullscreenWheelScrollLines"],
+                            );
+                            view.settings_wheel_selection = None;
                             view.picker = Some(Picker::new(
                                 "Settings",
                                 settings_items(&args, &view, worker.as_ref()),
@@ -8736,10 +9045,12 @@ pub(super) async fn run(
                             view.cache_warming_status = None;
                             view.dialogs.clear();
                             view.ui_status.clear();
+                            view.footer_data.update_statuses(&view.ui_status);
                             view.widgets.clear();
                             view.clear_extension_chrome();
                             args.settings =
                                 args.settings.reload_latest(&args.workspace, args.trusted)?;
+                            view.live_fullscreen_wheel_lines = None;
                             args.extension_theme = None;
                             // Fullscreen exit replay uses the new protocol even
                             // if reload preparation is interrupted.
@@ -8750,7 +9061,11 @@ pub(super) async fn run(
                             auth_reload =
                                 Some(AuthReload::start(args.model_keys.revision().to_owned()));
                             view.append("Reloading provider credentials (Esc to cancel)");
-                            args.reload_model_profiles()?;
+                            view.reload_model_profiles(&mut args)?;
+                            view.footer_data.catalog_provider_count = None;
+                            if let Some(warning) = args.model_profiles.warning() {
+                                view.append(warning);
+                            }
                             {
                                 let preparation = super::packages::prepare(&args);
                                 tokio::pin!(preparation);
@@ -8764,7 +9079,7 @@ pub(super) async fn run(
                                             }
                                             #[cfg(unix)]
                                             if SUSPEND_REQUESTED.swap(false, std::sync::atomic::Ordering::Relaxed) {
-                                                view.suspend_terminal(&mut _terminal, args.tui_mode)?;
+                                                view.suspend_terminal(&mut _terminal, &args, resume.as_mut())?;
                                             }
                                         },
                                     }
@@ -8881,6 +9196,12 @@ pub(super) async fn run(
     #[cfg(all(unix, debug_assertions))]
     test_input_drain_barrier();
     let _ = input.drain(Duration::from_secs(1), Duration::from_millis(50));
+    if !interrupted
+        && !super::process::TERMINAL_INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst)
+        && let Some(reporter) = &mut resume
+    {
+        reporter.clear()?;
+    }
     let finish = if args.tui_mode == Some(TuiMode::Regular) {
         view.finish_regular()
     } else {
@@ -8893,7 +9214,7 @@ pub(super) async fn run(
         drop(worker.take());
     }
     if let Some(pending) = view.pending_thinking.take() {
-        persist_pending_thinking(&pending)?;
+        persist_pending_thinking(&pending, &args)?;
         if pending.session == args.session && pending.previous_level != pending.level {
             args.selection_events
                 .push(pi_rs::LifecycleEvent::ThinkingLevelSelect {
@@ -8915,14 +9236,31 @@ pub(super) async fn run(
     {
         view.replay_transcript(&args, &theme)?;
     }
-    if !args.no_session && args.session.is_file() {
+    if !args.no_session
+        && args.session.is_file()
+        && let Ok(profile) = &args.resume_agent_dir
+        && profile
+            .as_deref()
+            .is_none_or(|path| path.to_str().is_some())
+    {
         let path = args.session.to_string_lossy();
         let path = if cfg!(windows) {
             format!("'{}'", path.replace('\'', "''"))
         } else {
             shell_words::quote(&path).into_owned()
         };
-        println!("Resume this session with pi --session {path}");
+        let profile = profile
+            .as_deref()
+            .and_then(std::path::Path::to_str)
+            .map(|directory| {
+                if cfg!(windows) {
+                    format!(" --agent-dir '{}'", directory.replace('\'', "''"))
+                } else {
+                    format!(" --agent-dir {}", shell_words::quote(directory))
+                }
+            })
+            .unwrap_or_default();
+        println!("Resume this session with pi{profile} --session {path}");
     }
     if interrupted || super::process::TERMINAL_INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst)
     {
@@ -8967,12 +9305,13 @@ fn is_busy(worker: &Option<Worker>) -> bool {
         .is_some_and(|worker| worker.busy || worker.bashing)
 }
 
-fn persist_pending_thinking(pending: &PendingThinking) -> Result<()> {
-    Session::open(&pending.session)?.select_thinking_level(
-        pending.provider.as_deref(),
-        &pending.model,
-        &pending.level,
-    )
+fn persist_pending_thinking(pending: &PendingThinking, args: &Cli) -> Result<()> {
+    let mut session = if args.bound_resume_paths(&pending.session).is_some() {
+        super::program_resume::open_bound_session_at(args, &pending.session)?
+    } else {
+        Session::open(&pending.session)?
+    };
+    session.select_thinking_level(pending.provider.as_deref(), &pending.model, &pending.level)
 }
 
 fn start_prompt(
@@ -9208,29 +9547,45 @@ fn remove_provider_key(provider: super::Provider, args: &mut Cli, view: &mut Vie
     result
 }
 
-fn exact_model_query(args: &Cli, query: &str, catalog: &[String]) -> Option<String> {
+fn exact_model_query(
+    args: &Cli,
+    query: &str,
+    catalog: &[String],
+) -> Result<Option<(super::Provider, String)>> {
     if query.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let scoped;
-    let models = if args.model_scope.is_empty() {
-        catalog
-    } else {
-        scoped = args
+    let local;
+    let models = if !args.model_scope.is_empty() {
+        local = args
             .model_scope
             .iter()
             .map(super::model_selection::ScopedChoice::qualified)
             .collect::<Vec<_>>();
-        &scoped
+        &local
+    } else if catalog.is_empty() && super::model_selection::thinking_suffix(query).is_some() {
+        // A cold picker still knows configured literal IDs before suffix parsing.
+        local = super::model_selection::configured_model_references(args);
+        &local
+    } else {
+        catalog
     };
-    let mut matches = models.iter().filter(|reference| {
-        super::model_selection::qualified_model(reference, &args.model_profiles)
-            .is_some_and(|(_, id)| id.eq_ignore_ascii_case(query))
+    let mut matches = models.iter().filter_map(|reference| {
+        let (provider, model) =
+            super::model_selection::qualified_model(reference, &args.model_profiles)?;
+        model
+            .eq_ignore_ascii_case(query)
+            .then_some((provider, model))
     });
-    let first = matches.next()?;
-    matches
-        .all(|reference| reference == first)
-        .then(|| first.clone())
+    let Some(first) = matches.next() else {
+        return Ok(None);
+    };
+    if matches.any(|candidate| candidate != first) {
+        return Err(Error::Config(format!(
+            "Model {query:?} is ambiguous. Use provider/model to choose one."
+        )));
+    }
+    Ok(Some((first.0, first.1.to_owned())))
 }
 
 fn select_model_input(
@@ -9256,6 +9611,17 @@ fn select_model_input(
         &provider,
         &current.model_profiles,
     )?;
+    select_model(args, view, worker, provider, selection, save_default)
+}
+
+fn select_model(
+    args: &mut Cli,
+    view: &mut View,
+    worker: Option<&mut Worker>,
+    provider: super::Provider,
+    selection: super::model_selection::Choice,
+    save_default: bool,
+) -> Result<()> {
     let status = if save_default {
         format!("Default model: {}/{}", provider.id(), selection.model)
     } else {
@@ -9870,11 +10236,16 @@ fn start_model_picker(args: &Cli, view: &mut View, intent: ModelListIntent) {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
-            let catalogs = match runtime.block_on(super::model_selection::catalogs(&args, false)) {
-                Ok(catalogs) => catalogs,
-                Err(_) if thinking => Vec::new(),
-                Err(error) => return Err(error),
-            };
+            let (catalogs, provider_count) =
+                match runtime.block_on(super::model_selection::catalogs(&args, false)) {
+                    Ok(catalogs) => {
+                        let provider_count =
+                            super::model_selection::available_provider_count(&catalogs);
+                        (catalogs, Some(provider_count))
+                    }
+                    Err(_) if thinking => (Vec::new(), None),
+                    Err(error) => return Err(error),
+                };
             let mut models: Vec<_> = catalogs
                 .into_iter()
                 .flat_map(|catalog| {
@@ -9889,7 +10260,10 @@ fn start_model_picker(args: &Cli, view: &mut View, intent: ModelListIntent) {
                 models.retain(|model| model != &current);
                 models.insert(0, current);
             }
-            Ok(models)
+            Ok(DiscoveredModelNames {
+                models,
+                provider_count,
+            })
         })();
         let _ = sender.send(result);
     });
@@ -9973,15 +10347,15 @@ fn confirm_tree(view: &mut View, id: u64) {
 }
 
 fn restore_tree_position(args: &mut Cli, view: &mut View, id: u64) -> Result<()> {
-    let input = Session::open(&args.session)?
-        .records()
-        .get(id.saturating_sub(1) as usize)
-        .and_then(|record| match &record.event {
-            pi_rs::Event::User { content, .. } | pi_rs::Event::UserWithImages { content, .. } => {
-                Some(content.clone())
-            }
-            _ => None,
-        });
+    let input =
+        args.open_session()?
+            .records()
+            .get(id.saturating_sub(1) as usize)
+            .and_then(|record| match &record.event {
+                pi_rs::Event::User { content, .. }
+                | pi_rs::Event::UserWithImages { content, .. } => Some(content.clone()),
+                _ => None,
+            });
     restore_workspace(args)?;
     let images = std::mem::take(&mut view.draft_images);
     let restored = view.restore(args);
@@ -10239,6 +10613,12 @@ fn toggle_settings_items(args: &Cli, title: &str) -> Vec<Item> {
     .collect()
 }
 
+fn settings_wheel_lines(value: &Value) -> Option<u64> {
+    value
+        .as_f64()
+        .map(|value| value.clamp(1.0, 100.0).floor() as u64)
+}
+
 fn settings_items(args: &Cli, view: &View, worker: Option<&Worker>) -> Vec<Item> {
     let cache_mode = args.settings.cache_warming_mode();
     let next_cache_mode = match cache_mode {
@@ -10285,10 +10665,9 @@ fn settings_items(args: &Cli, view: &View, worker: Option<&Worker>) -> Vec<Item>
         .string("sessionShareDestination")
         .unwrap_or("auto");
     let trust = args.settings.string("defaultProjectTrust").unwrap_or("ask");
-    let wheel = &args.settings.value()["fullscreenWheelScrollLines"];
-    let wheel_lines = wheel
-        .as_f64()
-        .map(|value| value.clamp(1.0, 100.0).floor() as u64);
+    let wheel_lines = view.settings_wheel_selection.unwrap_or_else(|| {
+        settings_wheel_lines(&args.settings.value()["fullscreenWheelScrollLines"])
+    });
     let escape = args.settings.string("doubleEscapeAction").unwrap_or("tree");
     let next_escape = match escape {
         "tree" => "fork",
@@ -10600,7 +10979,9 @@ fn settings_items(args: &Cli, view: &View, worker: Option<&Worker>) -> Vec<Item>
                     None => json!(1),
                     Some(current) => [1, 2, 3, 5, 10]
                         .into_iter()
-                        .find(|value| *value > current)
+                        .chain(view.settings_initial_wheel_lines)
+                        .filter(|value| *value > current)
+                        .min()
                         .map_or_else(|| json!("auto"), |value| json!(value)),
                 },
             ),
@@ -10689,6 +11070,14 @@ fn settings_items(args: &Cli, view: &View, worker: Option<&Worker>) -> Vec<Item>
     items
 }
 
+fn open_picker_session(args: &Cli, path: &Path) -> Result<Session> {
+    if args.bound_resume_paths(path).is_some() {
+        super::program_resume::open_bound_session_at(args, path)
+    } else {
+        Session::open_existing(path)
+    }
+}
+
 fn select(
     selection: Selection,
     args: &mut Cli,
@@ -10717,7 +11106,8 @@ fn select(
         }
         Selection::CancelBugReport => view.append("Bug report cancelled"),
         Selection::RenameSession(path, name) => {
-            let mut session = Session::open(&path)?;
+            let path = args.canonical_resume_path(path);
+            let mut session = open_picker_session(args, &path)?;
             if session.host_binding().is_some() {
                 return Err(Error::Session(
                     "managed sessions must be renamed by their host".into(),
@@ -10738,10 +11128,11 @@ fn select(
             slash("/resume", args, view, None)?;
         }
         Selection::DeleteSession(path) => {
+            let path = args.canonical_resume_path(path);
             if path.canonicalize().ok() == args.session.canonicalize().ok() {
                 return Err(Error::Config("Cannot delete the active session".into()));
             }
-            let session = Session::open(&path)?;
+            let session = open_picker_session(args, &path)?;
             if session.host_binding().is_some() {
                 return Err(Error::Session(
                     "managed sessions must be deleted by their host".into(),
@@ -10752,12 +11143,7 @@ fn select(
             slash("/resume", args, view, None)?;
         }
         Selection::Resume(path) => {
-            slash(
-                &format!("/resume {}", path.display()),
-                args,
-                view,
-                Some(worker),
-            )?;
+            resume_session(args, view, Some(worker), path)?;
         }
         Selection::Checkout(id) => {
             if id == Session::snapshot(&args.session)?.head() {
@@ -11029,6 +11415,12 @@ fn select(
             match key.as_str() {
                 "expandTools" => view.set_expand_tools(value.as_bool().unwrap_or(false)),
                 "hideThinkingBlock" => view.set_hide_thinking(value.as_bool().unwrap_or(false)),
+                "fullscreenWheelScrollLines" => {
+                    let lines = settings_wheel_lines(&value);
+                    view.settings_wheel_selection = Some(lines);
+                    view.live_fullscreen_wheel_lines = Some(lines);
+                    view.wheel = Wheel::default();
+                }
                 "tuiMode" => {
                     args.tui_mode = Some(if value == "regular" {
                         TuiMode::Regular
@@ -11042,8 +11434,10 @@ fn select(
         Selection::Trust(decision) => {
             crate::config::save_trust(&args.workspace, decision)?;
             args.trusted = decision;
+            args.terminal_resume_approved = decision && args.resume_requires_existing();
             args.trust_pending = false;
             args.settings = args.settings.reload_latest(&args.workspace, decision)?;
+            view.live_fullscreen_wheel_lines = None;
             for warning in args.settings.diagnostics() {
                 view.append(warning);
             }
@@ -11135,10 +11529,34 @@ fn queued_transition_cancel(
     Ok(false)
 }
 
+fn resume_session(
+    args: &mut Cli,
+    view: &mut View,
+    worker: Option<&mut Option<Worker>>,
+    path: PathBuf,
+) -> Result<()> {
+    let path = args.canonical_resume_path(path);
+    if !path.is_file() {
+        return Err(Error::Config("session file not found".into()));
+    }
+    if Worker::check_session_transition(
+        worker,
+        args,
+        pi_rs::BeforeSessionTransition::Switch {
+            reason: pi_rs::SessionSwitchReason::Resume,
+            target_session_file: Some(path.clone()),
+        },
+    )? {
+        view.append("Session resume cancelled");
+        return Ok(());
+    }
+    switch_session(args, view, path)
+}
+
 fn switch_session(args: &mut Cli, view: &mut View, path: PathBuf) -> Result<()> {
     let mut next = args.clone();
     next.settings.fork_worker_history();
-    next.session = path;
+    next.session = args.canonical_resume_path(path);
     next.session_transition = Some(pi_rs::SessionStartReason::Resume);
     if view.async_transitions {
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -11168,6 +11586,9 @@ fn apply_session(args: &mut Cli, view: &mut View, mut next: Cli) -> Result<()> {
     }
     view.restore(&next)?;
     view.clear_extension_chrome();
+    if args.workspace != next.workspace {
+        view.invalidate_model_catalog();
+    }
     for warning in next.settings.diagnostics() {
         view.append(warning);
     }
@@ -11179,7 +11600,12 @@ fn apply_session(args: &mut Cli, view: &mut View, mut next: Cli) -> Result<()> {
     Ok(())
 }
 
-async fn prepare_initial_session_async(args: Cli) -> Result<Cli> {
+async fn prepare_initial_session_async(mut args: Cli) -> Result<Cli> {
+    if std::mem::take(&mut args.terminal_resume) {
+        let mut session = args.open_session()?;
+        initialize_open_session(&mut args, &mut session)?;
+        return Ok(args);
+    }
     let (sender, receiver) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
         let mut args = args;
@@ -11228,7 +11654,11 @@ fn prepare_initial_session(args: &mut Cli) -> Result<()> {
 }
 
 fn initialize_session(args: &mut Cli) -> Result<()> {
-    let mut session = Session::open(&args.session)?;
+    let mut session = args.open_session()?;
+    initialize_open_session(args, &mut session)
+}
+
+fn initialize_open_session(args: &mut Cli, session: &mut Session) -> Result<()> {
     if session.host_binding().is_some() {
         return Err(Error::Session(
             "a managed session must be opened by its host".into(),
@@ -11240,14 +11670,16 @@ fn initialize_session(args: &mut Cli) -> Result<()> {
     if let Some(name) = &args.name {
         session.set_name(name)?;
     }
-    args.restore_session_model(&session)?;
+    args.restore_session_model(session)?;
     super::thinking::adjust(args);
-    args.record_automatic_model_selection(&mut session)?;
+    args.record_automatic_model_selection(session)?;
     Ok(())
 }
 pub(super) fn restore_workspace(args: &mut Cli) -> Result<()> {
-    let session = Session::open(&args.session)?;
-    if let Some(cwd) = session.working_directory() {
+    let session = args.open_session()?;
+    if let Some((_, workspace)) = args.bound_resume_paths(&args.session) {
+        args.workspace = workspace.to_owned();
+    } else if let Some(cwd) = session.working_directory() {
         let path = PathBuf::from(cwd);
         if !path.is_dir() {
             return Err(Error::Config(
@@ -11256,20 +11688,11 @@ pub(super) fn restore_workspace(args: &mut Cli) -> Result<()> {
         }
         args.workspace = path;
     }
-    let decision = crate::config::project_trust(
-        &args.workspace,
-        if args.no_trust {
-            Some(false)
-        } else if args.trust || args.project.is_some() {
-            Some(true)
-        } else {
-            None
-        },
-    )?;
+    let decision = args.project_trust()?;
     args.trusted = decision.unwrap_or(false);
     args.trust_pending = decision.is_none();
     args.settings = args.settings.reload_latest(&args.workspace, args.trusted)?;
-    args.refresh_workspace_selection();
+    args.refresh_workspace_selection()?;
     args.restore_session_model(&session)?;
     drop(session);
     super::thinking::adjust(args);
@@ -11278,6 +11701,7 @@ pub(super) fn restore_workspace(args: &mut Cli) -> Result<()> {
 
 #[cfg(unix)]
 mod editor_pty;
+mod footer;
 mod session_tree;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -12064,14 +12488,23 @@ mod tests {
             "ollama/chat-model",
             "openai/chat-model",
             "openai/other-model",
+            "ollama/company/literal:high",
+            "openai/company/literal:high",
         ]
         .map(str::to_owned);
-        assert_eq!(super::exact_model_query(&args, "chat", &models), None);
-        assert_eq!(super::exact_model_query(&args, "chat-model", &models), None);
         assert_eq!(
-            super::exact_model_query(&args, "OTHER-MODEL", &models).as_deref(),
-            Some("openai/other-model")
+            super::exact_model_query(&args, "chat", &models).unwrap(),
+            None
         );
+        assert!(super::exact_model_query(&args, "chat-model", &models).is_err());
+        assert_eq!(
+            super::exact_model_query(&args, "OTHER-MODEL", &models).unwrap(),
+            Some((
+                super::super::Provider::named("openai").unwrap(),
+                "other-model".into()
+            ))
+        );
+        assert!(super::exact_model_query(&args, "company/literal:high", &models).is_err());
         args.model_scope
             .push(super::super::model_selection::ScopedChoice {
                 provider: super::super::Provider::Ollama,
@@ -12079,8 +12512,8 @@ mod tests {
                 thinking: Some("low".into()),
             });
         assert_eq!(
-            super::exact_model_query(&args, "chat-model", &models).as_deref(),
-            Some("ollama/chat-model")
+            super::exact_model_query(&args, "chat-model", &models).unwrap(),
+            Some((super::super::Provider::Ollama, "chat-model".into()))
         );
     }
 
@@ -14971,6 +15404,91 @@ exit {exit}
     }
 
     #[test]
+    fn shell_progress_warns_without_hiding_output_and_replaces_stale_paths() {
+        use super::*;
+
+        for (tool_name, tracked) in [("bash", true), ("powershell", false)] {
+            let mut view = View::default();
+            let operation_id = uuid::Uuid::new_v4();
+            let operation = operation_id.to_string();
+            view.add_tool(
+                &pi_rs::Invocation {
+                    operation_id,
+                    call: pi_rs::ToolCall {
+                        id: "shell-call".into(),
+                        name: tool_name.into(),
+                        arguments: "{}".into(),
+                    },
+                },
+                tracked.then_some(1),
+            );
+            if tracked {
+                view.track_tool_render(&operation, 2, true);
+            }
+            let update = |details| {
+                json!({
+                    "type":"tool_execution_update",
+                    "toolCallId":"shell-call",
+                    "toolName":tool_name,
+                    "partialResult":{"content":[{"type":"text","text":"working"}],"details":details}
+                })
+            };
+            let text = |view: &View, expanded| {
+                view.lines[0]
+                    .render(&Theme::system(), 120, expanded, true, Default::default())
+                    .into_iter()
+                    .flat_map(|line| line.spans)
+                    .map(|span| span.text)
+                    .collect::<String>()
+            };
+            view.receive(&update(json!({
+                "fullOutputPath":"/tmp/spill",
+                "truncation":{"truncated":true,"truncatedBy":"lines","outputLines":10,"totalLines":14}
+            })));
+            for expanded in [false, true] {
+                let rendered = text(&view, expanded);
+                assert!(rendered.contains("working"), "{rendered}");
+                assert!(
+                    rendered
+                        .contains("[Full output: /tmp/spill. Truncated: showing 10 of 14 lines]"),
+                    "{rendered}"
+                );
+            }
+            view.receive(&update(json!({
+                "fullOutputError":"missing file",
+                "truncation":{"truncated":true,"truncatedBy":"bytes","outputLines":10,"maxBytes":51200}
+            })));
+            let rendered = text(&view, false);
+            assert!(rendered.contains("[Could not save the full output: missing file. Truncated: 10 lines shown (50.0KB limit)]"), "{rendered}");
+            assert!(!rendered.contains("/tmp/spill"), "{rendered}");
+
+            let Entry::Tool { rendered, .. } = &mut view.lines[0] else {
+                unreachable!("the progress update belongs to the shell row");
+            };
+            *rendered = Some(std::sync::Arc::new(pi_rs::RenderedTool {
+                result: Some(pi_rs::RenderedExtensionRows {
+                    lines: vec![vec![pi_rs::UiComponentSpan {
+                        text: "missing file (custom renderer)".into(),
+                        ..Default::default()
+                    }]],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }));
+            assert_eq!(text(&view, false).matches("missing file").count(), 1);
+
+            let Entry::Tool { rendered, .. } = &mut view.lines[0] else {
+                unreachable!("the custom result belongs to the shell row");
+            };
+            *rendered = None;
+            view.finish_tool(&operation, &pi_rs::Outcome::Succeeded("done".into()), None);
+            let finished = text(&view, false);
+            assert!(finished.contains("done"), "{finished}");
+            assert!(!finished.contains("missing file"), "{finished}");
+        }
+    }
+
+    #[test]
     fn mcp_tool_progress_renders_in_pending_row_until_final_result() {
         use super::*;
 
@@ -15391,19 +15909,60 @@ exit {exit}
 
     #[test]
     fn copy_shortcut_prefers_selected_text_when_auto_copy_is_disabled() {
-        let mut view = super::View::default();
-        assert!(!view.keyboard_copies_selection(false, true, false));
-        let lines = [super::Line::plain(
-            "selected text",
-            crossterm::style::Color::Reset,
-        )];
-        view.mouse.update(&lines, 0, 0..1);
-        view.mouse.press(0, 0, std::time::Instant::now());
+        use clap::Parser;
+        use crossterm::style::Color;
+
+        let directory = tempfile::tempdir().unwrap();
+        let settings = directory.path().join("settings.json");
+        let mut args = Cli::parse_from(["pi"]);
+        args.tui_mode = Some(TuiMode::Fullscreen);
+        std::fs::write(&settings, r#"{"fullscreenCopyOnSelect":false}"#).unwrap();
+        args.settings =
+            crate::config::Settings::load_from_paths(directory.path(), false, &settings).unwrap();
+        let mut keys = Keys::default();
+        let message_copy = keys.first_binding("app.message.copy").unwrap();
+        let editor_copy = keys.first_binding("tui.input.copy").unwrap();
+        // Rebind interrupt to also check the rendered result for message copy.
+        keys.set_test_binding("app.interrupt", "ctrl+x");
+        let mut view = View {
+            shell_running: true,
+            ..Default::default()
+        };
+        let now = Instant::now();
+        assert!(
+            view.keyboard_selection_text(&args, &keys, message_copy)
+                .is_none()
+        );
+        view.mouse
+            .update(&[Line::plain("selected text", Color::Reset)], 0, 0..1);
+        view.mouse.press(0, 0, now);
         assert!(view.mouse.release(7, 0));
-        assert_eq!(view.mouse.text().as_deref(), Some("selected"));
-        assert!(view.keyboard_copies_selection(false, true, false));
-        assert!(!view.keyboard_copies_selection(false, true, true));
-        assert!(view.keyboard_copies_selection(true, false, true));
+        assert_eq!(
+            view.keyboard_selection_text(&args, &keys, message_copy)
+                .as_deref(),
+            Some("selected")
+        );
+        assert!(
+            !view
+                .border_status(&args, true, now, 80, &keys)
+                .contains("取消")
+        );
+
+        std::fs::write(&settings, r#"{"fullscreenCopyOnSelect":true}"#).unwrap();
+        args.settings =
+            crate::config::Settings::load_from_paths(directory.path(), false, &settings).unwrap();
+        assert!(
+            view.keyboard_selection_text(&args, &keys, message_copy)
+                .is_none()
+        );
+        assert!(
+            view.border_status(&args, true, now, 80, &keys)
+                .contains("Ctrl+Xで取消")
+        );
+        assert!(
+            view.keyboard_selection_text(&args, &keys, editor_copy)
+                .is_some()
+        );
     }
 
     #[test]
@@ -15423,7 +15982,14 @@ exit {exit}
         assert!(view.available_models.is_empty());
         assert!(view.model_list.is_none());
         assert!(view.picker.is_none());
-        assert!(sender.send(Ok(vec!["stale".into()])).is_err());
+        assert!(
+            sender
+                .send(Ok(super::DiscoveredModelNames {
+                    models: vec!["stale".into()],
+                    provider_count: Some(1),
+                }))
+                .is_err()
+        );
     }
 
     #[test]
@@ -15471,6 +16037,79 @@ exit {exit}
                 .collect();
             assert_eq!(row, expected);
         }
+    }
+
+    #[test]
+    fn transformed_partial_closing_fence_changes_display_only() {
+        use super::*;
+        use clap::Parser;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut args = Cli::parse_from(["pi"]);
+        args.workspace = directory.path().to_owned();
+        args.session = directory.path().join("session.jsonl");
+        let source = "```text\noriginal journal text\n``";
+        {
+            let mut session = Session::open(&args.session).unwrap();
+            session
+                .append_user_with_images(source.into(), Vec::new(), None)
+                .unwrap();
+        }
+        let journal = std::fs::read(&args.session).unwrap();
+        let mut view = View::default();
+        view.restore(&args).unwrap();
+        let (target, context, original) = view.markdown_candidate(80).unwrap();
+        assert_eq!(original, source);
+        assert_eq!(
+            markdown_input(&original, context.message_type),
+            Some(source)
+        );
+        let request = uuid::Uuid::new_v4();
+        view.markdown_pending = Some(MarkdownPending {
+            request,
+            target,
+            context,
+            original,
+        });
+
+        let transformed = "```rust\nfn main() {}\n``";
+        assert!(view.receive_markdown_transform(&json!({"id":request,"transformed":transformed})));
+        let entry = view
+            .lines
+            .iter()
+            .find(|entry| entry.markdown(false).is_some())
+            .unwrap();
+        let (_, markdown) = entry.markdown(false).unwrap();
+        assert_eq!(markdown.original, source);
+        assert_eq!(markdown.rendering, Some((80, Some(transformed.into()))));
+        let theme = Theme::parse(include_str!("../assets/themes/dark.json"), None).unwrap();
+        let lines = entry.render(
+            &theme,
+            80,
+            false,
+            true,
+            TranscriptOptions {
+                code_block_indent: Some("· "),
+                ..TranscriptOptions::default()
+            },
+        );
+        let rows: Vec<String> = lines
+            .iter()
+            .map(|line| line.spans.iter().map(|span| span.text.as_str()).collect())
+            .collect();
+        assert!(
+            rows.iter().any(|row| row.trim_end() == "· fn main() {}"),
+            "{rows:?}"
+        );
+        assert!(!rows.iter().any(|row| row.contains("· ``")), "{rows:?}");
+        assert!(
+            lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .any(|span| { span.text == "fn" && span.color == theme.color("syntaxKeyword") })
+        );
+        assert_eq!(view.markdown_candidate(79).unwrap().2, source);
+        assert_eq!(std::fs::read(&args.session).unwrap(), journal);
     }
 
     #[test]
@@ -15603,7 +16242,149 @@ exit {exit}
     }
 
     #[test]
+    fn fullscreen_search_hides_the_draft_interrupt_hint() {
+        use clap::Parser;
+
+        let mut args = Cli::parse_from(["pi"]);
+        let view = View {
+            search: Some(Search::default()),
+            ..Default::default()
+        };
+        let keys = Keys::default();
+        let key = keys.first_binding("app.interrupt").unwrap();
+        args.tui_mode = Some(TuiMode::Regular);
+        assert!(view.draft_receives_interrupt(&args, &keys, key));
+        args.tui_mode = Some(TuiMode::Fullscreen);
+        assert!(!view.draft_receives_interrupt(&args, &keys, key));
+    }
+
+    #[tokio::test]
+    async fn share_preparation_and_upload_hide_the_shell_interrupt_hint() {
+        use clap::Parser;
+
+        let args = Cli::parse_from(["pi"]);
+        let keys = Keys::default();
+        let key = keys.first_binding("app.interrupt").unwrap();
+        let mut view = View {
+            shell_running: true,
+            ..Default::default()
+        };
+        assert!(view.draft_receives_interrupt(&args, &keys, key));
+
+        view.pending_share = Some(PendingShare {
+            id: uuid::Uuid::new_v4(),
+            destination: sessions::ShareDestination::Gist,
+            path: Default::default(),
+            workspace: Default::default(),
+            started: Instant::now(),
+        });
+        assert!(!view.draft_receives_interrupt(&args, &keys, key));
+
+        view.pending_share = None;
+        view.remote_task = Some(RemoteTask::start(
+            "Uploading share",
+            "Share cancelled",
+            |_| async { std::future::pending::<pi_rs::Result<Vec<String>>>().await },
+        ));
+        assert!(!view.draft_receives_interrupt(&args, &keys, key));
+    }
+
+    #[test]
+    fn fullscreen_selection_hides_ctrl_c_hint_only_when_copy_consumes_it() {
+        use clap::Parser;
+        use crossterm::style::Color;
+
+        let mut args = Cli::parse_from(["pi"]);
+        args.tui_mode = Some(TuiMode::Fullscreen);
+        let mut keys = Keys::default();
+        keys.set_test_binding("app.clear", "f7");
+        keys.set_test_binding("app.interrupt", "ctrl+c");
+        let key = keys.first_binding("app.interrupt").unwrap();
+        assert_eq!(keys.action(key, true), Some("app.interrupt"));
+        let now = Instant::now();
+        let mut view = View {
+            shell_running: true,
+            ..Default::default()
+        };
+        let status = |view: &View, args: &Cli| view.border_status(args, true, now, 80, &keys);
+        assert!(status(&view, &args).contains("Ctrl+Cで取消"));
+
+        view.mouse
+            .update(&[Line::plain("selected text", Color::Reset)], 0, 0..1);
+        view.mouse.press(0, 0, now);
+        assert!(view.mouse.release(7, 0));
+        let fullscreen_status = status(&view, &args);
+        assert!(fullscreen_status.contains("コマンド実行中"));
+        assert!(!fullscreen_status.contains("取消"));
+        args.tui_mode = Some(TuiMode::Regular);
+        assert!(status(&view, &args).contains("Ctrl+Cで取消"));
+
+        args.tui_mode = Some(TuiMode::Fullscreen);
+        view.mouse
+            .update(&[Line::plain("        ", Color::Reset)], 0, 0..1);
+        view.mouse.press(0, 0, now);
+        assert!(view.mouse.release(7, 0));
+        assert!(view.mouse.text().is_none());
+        assert!(status(&view, &args).contains("Ctrl+Cで取消"));
+    }
+
+    #[test]
+    fn picker_and_dialog_hide_the_draft_interrupt_hint() {
+        use clap::Parser;
+
+        let mut args = Cli::parse_from(["pi"]);
+        let mut view = View {
+            shell_running: true,
+            ..Default::default()
+        };
+        let keys = Keys::default();
+        let now = Instant::now();
+        for mode in [TuiMode::Regular, TuiMode::Fullscreen] {
+            args.tui_mode = Some(mode);
+            let status = |view: &View| view.border_status(&args, true, now, 80, &keys);
+            assert!(status(&view).contains("Escで取消"));
+            for picker in [
+                Picker::new("Select model", Vec::new()),
+                Picker::completion(vec![("/clear".into(), None)], 0..0, 6),
+            ] {
+                view.picker = Some(picker);
+                assert!(!status(&view).contains("取消"));
+            }
+            view.picker = None;
+            view.dialogs
+                .push_back(crate::ui::dialog::Dialog::secret("Code".into()));
+            assert!(!status(&view).contains("取消"));
+            view.dialogs.clear();
+            assert!(status(&view).contains("Escで取消"));
+        }
+    }
+
+    #[test]
+    fn shell_working_status_advertises_the_bound_interrupt_key() {
+        let view = View {
+            shell_running: true,
+            ..Default::default()
+        };
+        let now = Instant::now();
+        let interrupt = Some(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE));
+        for fullscreen in [false, true] {
+            let status = view.working_status(true, fullscreen, now, 80, interrupt);
+            assert!(status.contains("F(8)で取消"), "{status}");
+            assert!(!status.contains("Esc"), "{status}");
+
+            let status = view.working_status(true, fullscreen, now, 80, None);
+            assert!(status.contains("コマンド実行中"), "{status}");
+            assert!(!status.contains("取消"), "{status}");
+        }
+    }
+
+    #[test]
     fn extension_working_indicator_animates_hides_and_restores_in_both_modes() {
+        use clap::Parser;
+
+        let mut args = Cli::parse_from(["pi"]);
+        let keys = Keys::default();
+        let interrupt = keys.first_binding("app.interrupt");
         let id = uuid::Uuid::new_v4();
         let mut view = View::default();
         view.ui_request(&json!({"id":id, "method":"setWorkingMessage", "message":"Reading files"}))
@@ -15624,13 +16405,14 @@ exit {exit}
                     fullscreen,
                     started + Duration::from_millis(millis),
                     80,
+                    interrupt,
                 )
             };
             assert!(status(0).starts_with("one Reading files "));
             assert!(status(150).starts_with("two Reading files "));
             assert!(status(300).starts_with("one Reading files "));
             assert!(
-                view.working_status(false, fullscreen, started, 80)
+                view.working_status(false, fullscreen, started, 80, interrupt)
                     .is_empty()
             );
         }
@@ -15639,7 +16421,7 @@ exit {exit}
         view.request_started = Some(later);
         view.sync_working_animation(true, later);
         assert!(
-            view.working_status(true, true, later, 80)
+            view.working_status(true, true, later, 80, interrupt)
                 .starts_with("two ")
         );
         assert_eq!(
@@ -15652,21 +16434,24 @@ exit {exit}
         view.ui_request(&json!({"id":id,"method":"setWorkingIndicator","options":{"frames":[]}}))
             .unwrap();
         assert!(
-            view.working_status(true, true, started, 80)
+            view.working_status(true, true, started, 80, interrupt)
                 .starts_with("Reading files ")
         );
         view.ui_request(&json!({"id":id,"method":"setWorkingVisible","visible":false}))
             .unwrap();
-        assert!(view.working_status(true, true, started, 80).is_empty());
+        assert!(
+            view.working_status(true, true, started, 80, interrupt)
+                .is_empty()
+        );
         view.phase = Some("再試行待ち");
         assert!(
-            view.working_status(true, false, started, 80)
+            view.working_status(true, false, started, 80, interrupt)
                 .starts_with("再試行待ち ")
         );
         view.phase = None;
         view.shell_running = true;
         assert!(
-            view.working_status(true, false, started, 80)
+            view.working_status(true, false, started, 80, interrupt)
                 .starts_with("コマンド実行中 ")
         );
         view.shell_running = false;
@@ -15676,19 +16461,20 @@ exit {exit}
             .unwrap();
         view.ui_status
             .insert("fixture".into(), "independent status".into());
-        for fullscreen in [false, true] {
-            let status = view.border_status(true, fullscreen, later, 48);
+        for mode in [TuiMode::Regular, TuiMode::Fullscreen] {
+            args.tui_mode = Some(mode);
+            let status = view.border_status(&args, true, later, 48, &keys);
             assert!(status.contains("Escで取消"));
             assert!(status.contains("independent status"));
             assert!(UnicodeWidthStr::width(status.as_str()) <= 48);
         }
         assert!(view.clear_extension_chrome());
         assert!(
-            view.working_status(true, false, started, 80)
+            view.working_status(true, false, started, 80, interrupt)
                 .starts_with("処理中 ")
         );
         assert!(
-            view.working_status(true, true, started, 80)
+            view.working_status(true, true, started, 80, interrupt)
                 .starts_with("⠋ 処理中 ")
         );
     }
@@ -15701,23 +16487,25 @@ exit {exit}
         let light = Theme::load("light", &[], &args.workspace, false, false).unwrap();
         let mut view = View::default();
         let renderer = uuid::Uuid::new_v4();
-        view.mount_header_renderer(Some(renderer));
-        let header = view.extension_chrome.dynamic_header.as_mut().unwrap();
-        let (_, first) = header.request(80, &dark).unwrap();
-        assert_eq!(first["context"]["width"], 80);
-        assert_eq!(first["context"]["theme"]["name"], "dark");
-        assert!(first["context"]["theme"]["colors"]["accent"].is_string());
-        assert!(header.request(80, &dark).is_none());
+        view.mount_chrome_renderer(ChromeSection::Header, Some(renderer));
+        let header = view.extension_chrome.dynamic[ChromeSection::Header as usize]
+            .as_mut()
+            .unwrap();
+        let (_, first) = header.request(80, &dark, None).unwrap();
+        assert_eq!(first["context"]["layout"]["width"], 80);
+        assert_eq!(first["context"]["layout"]["theme"]["name"], "dark");
+        assert!(first["context"]["layout"]["theme"]["colors"]["accent"].is_string());
+        assert!(header.request(80, &dark, None).is_none());
 
         let response = |request: &Value, text| {
             json!({
                 "id": request["id"], "rendered":{"lines":[[{"text":text,"color":"accent"}]]}
             })
         };
-        assert!(!header.receive(&response(&first, "stale"), 66, &dark));
-        let (_, resized) = header.request(66, &dark).unwrap();
-        assert_eq!(resized["context"]["width"], 66);
-        assert!(header.receive(&response(&resized, "resized"), 66, &dark));
+        assert!(!header.receive(&response(&first, "stale"), 66, &dark, None));
+        let (_, resized) = header.request(66, &dark, None).unwrap();
+        assert_eq!(resized["context"]["layout"]["width"], 66);
+        assert!(header.receive(&response(&resized, "resized"), 66, &dark, None));
 
         for fullscreen in [false, true] {
             for (width, theme) in [(80, &dark), (66, &light)] {
@@ -15729,21 +16517,25 @@ exit {exit}
                 );
             }
         }
-        let header = view.extension_chrome.dynamic_header.as_mut().unwrap();
-        let (_, themed) = header.request(66, &light).unwrap();
-        assert_eq!(themed["context"]["theme"]["name"], "light");
+        let header = view.extension_chrome.dynamic[ChromeSection::Header as usize]
+            .as_mut()
+            .unwrap();
+        let (_, themed) = header.request(66, &light, None).unwrap();
+        assert_eq!(themed["context"]["layout"]["theme"]["name"], "light");
         assert!(!header.invalidate());
-        assert!(!header.receive(&response(&themed, "old data"), 66, &light));
-        let (_, invalidated) = header.request(66, &light).unwrap();
-        assert!(header.receive(&response(&invalidated, "changed"), 66, &light));
-        assert!(header.request(66, &light).is_none());
+        assert!(!header.receive(&response(&themed, "old data"), 66, &light, None));
+        let (_, invalidated) = header.request(66, &light, None).unwrap();
+        assert!(header.receive(&response(&invalidated, "changed"), 66, &light, None));
+        assert!(header.request(66, &light, None).is_none());
 
         for fullscreen in [false, true] {
             let rows = view.header_lines(&args, &light, 66, 2, fullscreen);
             assert_eq!(rows[0].spans[0].text, "changed");
             assert_eq!(rows[0].spans[0].color, light.color("accent"));
         }
-        let header = view.extension_chrome.dynamic_header.as_mut().unwrap();
+        let header = view.extension_chrome.dynamic[ChromeSection::Header as usize]
+            .as_mut()
+            .unwrap();
         assert!(header.invalidate());
         for fullscreen in [false, true] {
             assert!(
@@ -15755,19 +16547,83 @@ exit {exit}
         }
         view.ui_request(&json!({"id":renderer,"method":"setHeader","lines":[[{"text":"static"}]]}))
             .unwrap();
-        assert!(view.extension_chrome.dynamic_header.is_none());
+        assert!(view.extension_chrome.dynamic[ChromeSection::Header as usize].is_none());
         assert_eq!(
             view.header_lines(&args, &light, 66, 2, false)[0].spans[0].text,
             "static"
         );
-        view.mount_header_renderer(Some(uuid::Uuid::new_v4()));
+        view.mount_chrome_renderer(ChromeSection::Header, Some(uuid::Uuid::new_v4()));
         assert!(view.extension_chrome.header.is_none());
-        let header = view.extension_chrome.dynamic_header.as_mut().unwrap();
-        let (_, replacement) = header.request(66, &light).unwrap();
-        assert!(!header.receive(&response(&invalidated, "previous mount"), 66, &light));
-        assert!(header.receive(&response(&replacement, "replacement"), 66, &light));
+        let header = view.extension_chrome.dynamic[ChromeSection::Header as usize]
+            .as_mut()
+            .unwrap();
+        let (_, replacement) = header.request(66, &light, None).unwrap();
+        assert!(!header.receive(&response(&invalidated, "previous mount"), 66, &light, None));
+        assert!(header.receive(&response(&replacement, "replacement"), 66, &light, None));
         assert!(view.clear_extension_chrome());
-        assert!(view.extension_chrome.dynamic_header.is_none());
+        assert!(view.extension_chrome.dynamic[ChromeSection::Header as usize].is_none());
+    }
+
+    #[test]
+    fn dynamic_footer_renders_data_changes_and_preserves_the_header_slot() {
+        use clap::Parser;
+        let args = super::Cli::parse_from(["pi"]);
+        let theme = Theme::load("dark", &[], &args.workspace, false, false).unwrap();
+        let mut view = View::default();
+        let id = uuid::Uuid::new_v4();
+        view.mount_chrome_renderer(ChromeSection::Header, Some(uuid::Uuid::new_v4()));
+        view.mount_chrome_renderer(ChromeSection::Footer, Some(id));
+        view.footer_data.catalog_provider_count = Some(3);
+        let layout = view.footer_data.snapshot(&args).clone();
+        let footer = view.extension_chrome.dynamic[ChromeSection::Footer as usize]
+            .as_mut()
+            .unwrap();
+        let (_, first) = footer.request(80, &theme, Some(&layout)).unwrap();
+        assert_eq!(first["context"]["section"], "footer");
+        assert_eq!(first["context"]["layout"]["availableProviderCount"], 3);
+
+        view.ui_request(&json!({"id":id,"method":"setStatus","key":"indexer","text":"ready"}))
+            .unwrap();
+        let changed = view.footer_data.snapshot(&args).clone();
+        let footer = view.extension_chrome.dynamic[ChromeSection::Footer as usize]
+            .as_mut()
+            .unwrap();
+        let response = |request: &Value| json!({"id":request["id"],"rendered":{"lines":[[{"text":"footer","color":"accent"}]]}});
+        assert!(!footer.receive(&response(&first), 80, &theme, Some(&changed)));
+        let (_, next) = footer.request(80, &theme, Some(&changed)).unwrap();
+        assert_eq!(
+            next["context"]["layout"]["extensionStatuses"]["indexer"],
+            "ready"
+        );
+        assert!(footer.receive(&response(&next), 80, &theme, Some(&changed)));
+        assert!(footer.request(80, &theme, Some(&changed)).is_none());
+        for fullscreen in [false, true] {
+            let rows = view.footer_lines(&args, &theme, 80, 1, fullscreen);
+            assert_eq!(rows[0].spans[0].text, "footer");
+            assert_eq!(rows[0].spans[0].color, theme.color("accent"));
+        }
+        let light = Theme::load("light", &[], &args.workspace, false, false).unwrap();
+        for fullscreen in [false, true] {
+            for (width, theme) in [(64, &theme), (80, &light)] {
+                assert_ne!(
+                    view.footer_lines(&args, theme, width, 1, fullscreen)[0].spans[0].text,
+                    "footer"
+                );
+            }
+        }
+        view.ui_request(&json!({"id":id,"method":"setStatus","key":"indexer","text":"changed"}))
+            .unwrap();
+        for fullscreen in [false, true] {
+            assert_ne!(
+                view.footer_lines(&args, &theme, 80, 1, fullscreen)[0].spans[0].text,
+                "footer"
+            );
+        }
+
+        view.ui_request(&json!({"id":id,"method":"setFooter","lines":null}))
+            .unwrap();
+        assert!(view.extension_chrome.dynamic[ChromeSection::Footer as usize].is_none());
+        assert!(view.extension_chrome.dynamic[ChromeSection::Header as usize].is_some());
     }
 
     #[test]
@@ -16433,6 +17289,105 @@ exit {exit}
     }
 
     #[test]
+    fn program_resume_picker_cannot_recreate_a_removed_journal() {
+        use clap::Parser;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut args = super::Cli::parse_from(["pi"]);
+        args.workspace = directory.path().canonicalize().unwrap();
+        args.session = args.workspace.join("restored.jsonl");
+        args.bind_existing_session();
+        let path = args.session.clone();
+        drop(pi_rs::Session::open(&path).unwrap());
+        std::fs::remove_file(&path).unwrap();
+
+        assert!(super::open_picker_session(&args, &path).is_err());
+        let mut view = super::View::default();
+        let result = super::select(
+            super::Selection::RenameSession(path.clone(), "new label".into()),
+            &mut args,
+            &mut view,
+            &mut super::Theme::system(),
+            &mut None,
+        );
+        assert!(result.is_err());
+        assert!(!path.exists());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn program_resume_picker_carries_bound_identity_through_an_alias() {
+        use clap::Parser;
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let original = root.join("original");
+        let other = root.join("other");
+        fs::create_dir(&original).unwrap();
+        fs::create_dir(&other).unwrap();
+        let mut args = super::Cli::parse_from(["pi", "--offline", "--no-trust", "--no-extensions"]);
+        args.workspace = original.clone();
+        args.session = root.join("restored.jsonl");
+        let journal = args.session.clone();
+        pi_rs::Session::open(&journal)
+            .unwrap()
+            .set_working_directory(&original)
+            .unwrap();
+        let snapshot = super::super::program_resume::snapshot_bound_session(&args);
+        if cfg!(target_os = "linux") && snapshot.is_err() {
+            // Linux containers can place every temporary directory on overlayfs.
+            return;
+        }
+        snapshot.unwrap();
+        args.bind_existing_session();
+
+        let alias = root.join("directory alias");
+        symlink(&root, &alias).unwrap();
+        let aliased_journal = alias.join("restored.jsonl");
+        let file_alias = root.join("journal alias.jsonl");
+        symlink(&journal, &file_alias).unwrap();
+        assert_eq!(args.canonical_resume_path(file_alias.clone()), journal);
+
+        args.workspace = other.clone();
+        args.session = root.join("other.jsonl");
+        let mut view = super::View::default();
+        super::select(
+            super::Selection::Resume(aliased_journal.clone()),
+            &mut args,
+            &mut view,
+            &mut super::Theme::system(),
+            &mut None,
+        )
+        .unwrap();
+        assert_eq!(args.session, journal);
+        assert_eq!(args.workspace, original);
+
+        pi_rs::Session::open_existing(&journal)
+            .unwrap()
+            .set_working_directory(&other)
+            .unwrap();
+        let error = super::open_picker_session(&args, &aliased_journal)
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("differs from the registered workspace")
+        );
+
+        fs::remove_file(&journal).unwrap();
+        assert!(args.open_session().is_err());
+        assert_eq!(args.canonical_resume_path(aliased_journal.clone()), journal);
+        args.session = aliased_journal;
+        assert!(args.open_session().is_err());
+        args.session = file_alias;
+        assert!(args.open_session().is_err());
+        assert!(!journal.exists());
+    }
+
+    #[test]
     fn thinking_model_picker_keeps_current_model_when_discovery_fails() {
         use clap::Parser;
         let mut args = super::Cli::parse_from(["pi"]);
@@ -16448,7 +17403,8 @@ exit {exit}
             .receiver
             .recv_timeout(std::time::Duration::from_secs(15))
             .unwrap()
-            .unwrap();
+            .unwrap()
+            .models;
         assert_eq!(
             models.first().map(String::as_str),
             Some("ollama/offline-fixture")
