@@ -734,3 +734,81 @@ async fn keep_queued_input_is_placed_after_a_queued_write_on_abort() {
     ));
     s.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn retained_input_entry_metadata_survives_abort_and_reopen() {
+    use pi_rs_durable::{
+        input_entry::InputEntry,
+        runtime::{AdmissionOptions, OnAbort},
+    };
+    use serde_json::json;
+    use std::num::NonZeroUsize;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let model = Arc::new(ModelBarrier {
+        started: Semaphore::new(0),
+        release: Semaphore::new(0),
+    });
+    let mut s = Scheduler::open(&path, opts(model.clone(), vec![])).unwrap();
+    let id = s.create_conversation(config()).unwrap();
+    s.submit(id, None, "hold".into()).unwrap();
+    wait_permit(&model.started).await;
+    let metadata = InputEntry {
+        kind: "app.keep".into(),
+        data: Some(json!(null)),
+    };
+    let kept = s
+        .submit_with_entry(
+            id,
+            Some("kept-entry".into()),
+            "kept".into(),
+            AdmissionOptions {
+                on_abort: OnAbort::Keep,
+                ..Default::default()
+            },
+            metadata.clone(),
+        )
+        .unwrap();
+    s.abort_and_wait_withdrawn(id).await.unwrap();
+    assert_eq!(
+        s.conversation(id)
+            .unwrap()
+            .submissions
+            .iter()
+            .find(|item| item.id == kept)
+            .unwrap()
+            .status,
+        Status::Queued
+    );
+    s.shutdown().await.unwrap();
+
+    let mut s = Scheduler::open(&path, opts(model.clone(), vec![])).unwrap();
+    let retained = s
+        .conversation(id)
+        .unwrap()
+        .submissions
+        .into_iter()
+        .find(|item| item.id == kept)
+        .unwrap();
+    assert_eq!(retained.input_entry.unwrap().entry, metadata);
+    model.release.add_permits(10);
+    s.submit(id, None, "next".into()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), s.wait(id))
+        .await
+        .unwrap()
+        .unwrap();
+    let page = s
+        .session_messages(
+            &s.session_messages_start(id).unwrap(),
+            NonZeroUsize::new(32).unwrap(),
+        )
+        .unwrap();
+    let entry = page
+        .entries
+        .iter()
+        .find(|entry| matches!(&entry.message, Message::User { content } if content == "kept"))
+        .unwrap();
+    assert_eq!(entry.input_entry.as_ref(), Some(&metadata));
+    s.shutdown().await.unwrap();
+}
