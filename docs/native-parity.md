@@ -1061,16 +1061,20 @@ session publishes to its own stream. Failed or aborted attempts can leave
 blocks open, and model block completion carries display data independently of
 subsequent execution.
 
-Upstream Pi replaces provisional OpenAI Responses arguments on
-`function_call_arguments.done`, finalizes them at `output_item.done`, and
-keeps that result when the response completes. pi-rs accepts equivalent
-JSON snapshots at both boundaries and at response completion. It compares
-decimal values exactly, including integers beyond a machine word, and
-preserves the provider's `output_item.done` bytes in SDK End and completion
-events. The legacy model stream keeps its append-only argument bytes,
-including any terminal whitespace it can append. pi-rs rejects a conflicting
-value once a complete argument snapshot has arrived. Upstream can replace an
-earlier value before the item closes, and ignores later terminal arguments.
+For OpenAI Responses function calls, `function_call_arguments.done` sets the
+provisional arguments. Later deltas can still extend them until a valid
+`output_item.done` finalizes the call. Once finalized, the item snapshot
+is authoritative for SDK End, model completion, and provider replay, even
+if the terminal response repeats different arguments. Corrections that
+replace earlier bytes have no append-only delta. Legacy stream consumers
+can read the final value from `ModelEvent::Complete`.
+
+For servers that omit a valid item snapshot, pi-rs also accepts arguments
+from a successful terminal response when they extend incomplete fragments
+or match an existing complete argument snapshot. This fallback compares
+JSON decimal values exactly and rejects contradictory complete snapshots.
+An output-token limit still marks the turn as truncated, so the agent
+declines to execute its tool calls.
 [Pi event contract](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/ai/src/types.ts#L842-L866)
 [Pi Responses block indexing and finalization](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/ai/src/api/openai-responses-shared.ts#L595-L619)
 [Pi retry handling](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/coding-agent/src/core/agent-session.ts#L3985-L4023)
