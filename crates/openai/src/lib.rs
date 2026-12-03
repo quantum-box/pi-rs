@@ -2440,6 +2440,7 @@ impl OpenAiResponses {
         let stream: pi_rs_core::EnrichedModelStream = Box::pin(async_stream::try_stream! {
             let mut started = false;
             let mut calls: BTreeMap<u64, ToolCall> = BTreeMap::new();
+            let mut closed_calls = std::collections::BTreeSet::new();
             let mut grammar_inputs: BTreeMap<u64, grammar::Input> = BTreeMap::new();
             let mut reasoning: BTreeMap<u64, String> = BTreeMap::new();
             let mut text_items: BTreeMap<u64, String> = BTreeMap::new();
@@ -2534,7 +2535,11 @@ impl OpenAiResponses {
                         } else {
                             input.finish(call, item["input"].as_str().ok_or_else(|| Error::Model("invalid OpenAI tool input".into()))?)?
                         };
+                        if closed_calls.contains(&index) && !delta.is_empty() { Err(Error::Model("OpenAI tool arguments changed after item closure".into()))?; }
                         if !delta.is_empty() { yield pi_rs_core::EnrichedModelEvent::Legacy(ModelEvent::ToolCallDelta(ToolCallDelta { index, id:String::new(), name:String::new(), arguments:delta })); }
+                        if kind == "response.output_item.done" && closed_calls.insert(index) {
+                            yield pi_rs_core::EnrichedModelEvent::ToolCallEnd { index, call: call.clone() };
+                        }
                     }
                     "response.output_item.added" if event["item"]["type"] == "function_call" => {
                         let index = event["output_index"].as_u64().ok_or_else(|| Error::Model("invalid OpenAI tool index".into()))?;
@@ -2550,6 +2555,7 @@ impl OpenAiResponses {
                         let index = event["output_index"].as_u64().ok_or_else(|| Error::Model("invalid OpenAI tool index".into()))?;
                         if grammar_inputs.contains_key(&index) { Err(Error::Model("OpenAI grammar tool returned function arguments".into()))?; }
                         let delta = field(&event,"delta")?;
+                        if closed_calls.contains(&index) && !delta.is_empty() { Err(Error::Model("OpenAI tool arguments changed after item closure".into()))?; }
                         calls.get_mut(&index).ok_or_else(|| Error::Model("unknown OpenAI tool call".into()))?.arguments.push_str(delta);
                         yield pi_rs_core::EnrichedModelEvent::Legacy(ModelEvent::ToolCallDelta(ToolCallDelta { index, id:String::new(), name:String::new(), arguments:delta.into() }));
                     }
@@ -2562,8 +2568,12 @@ impl OpenAiResponses {
                         if let Some(value) = item.get("arguments") {
                             let final_arguments = value.as_str().ok_or_else(|| Error::Model("invalid OpenAI tool arguments".into()))?;
                             let suffix = final_arguments.strip_prefix(&call.arguments).ok_or_else(|| Error::Model("OpenAI tool call changed during stream".into()))?.to_owned();
+                            if closed_calls.contains(&index) && !suffix.is_empty() { Err(Error::Model("OpenAI tool arguments changed after item closure".into()))?; }
                             call.arguments.push_str(&suffix);
                             if !suffix.is_empty() { yield pi_rs_core::EnrichedModelEvent::Legacy(ModelEvent::ToolCallDelta(ToolCallDelta { index, id:String::new(), name:String::new(), arguments:suffix })); }
+                            if kind == "response.output_item.done" && closed_calls.insert(index) {
+                                yield pi_rs_core::EnrichedModelEvent::ToolCallEnd { index, call: call.clone() };
+                            }
                         }
                     }
                     "response.completed" | "response.incomplete" => {
@@ -2591,6 +2601,7 @@ impl OpenAiResponses {
                                 call.arguments.push_str(&suffix);
                                 suffix
                             };
+                            if closed_calls.contains(index) && !suffix.is_empty() { Err(Error::Model("OpenAI tool arguments changed after item closure".into()))?; }
                             if !suffix.is_empty() { yield pi_rs_core::EnrichedModelEvent::Legacy(ModelEvent::ToolCallDelta(ToolCallDelta { index:*index, id:String::new(), name:String::new(), arguments:suffix })); }
                         }
                         let usage = response["usage"]["input_tokens"].as_u64().zip(response["usage"]["output_tokens"].as_u64()).map(|(input_tokens,output_tokens)| Usage { input_tokens, output_tokens });
@@ -4852,18 +4863,27 @@ mod tests {
             let model =
                 OpenAiResponses::new_api(&format!("http://{address}/responses"), "fixture".into())
                     .unwrap();
-            let mut stream = model.stream(request()).await.unwrap();
+            use pi_rs_core::EnrichedModelEvent::{Legacy, ToolCallEnd};
+            let mut stream = model.stream_enriched(request()).await.unwrap();
             let mut emitted = String::new();
+            let mut closed = None;
             let mut completed = None;
             while let Some(event) = stream.next().await {
                 match event.unwrap() {
-                    ModelEvent::ToolCallDelta(delta) => emitted.push_str(&delta.arguments),
-                    ModelEvent::Complete { calls, .. } => completed = Some(calls),
+                    Legacy(ModelEvent::ToolCallDelta(delta)) => emitted.push_str(&delta.arguments),
+                    ToolCallEnd { index, call } => {
+                        assert_eq!(index, 0);
+                        assert!(completed.is_none());
+                        assert!(closed.replace(call).is_none());
+                    }
+                    Legacy(ModelEvent::Complete { calls, .. }) => completed = Some(calls),
                     _ => {}
                 }
             }
             assert_eq!(emitted, r#"{"path":"hello"}"#);
-            assert_eq!(completed.unwrap()[0].arguments, emitted);
+            let completed = completed.unwrap();
+            assert_eq!(completed[0].arguments, emitted);
+            assert_eq!(closed.as_ref(), item_done.then(|| &completed[0]));
             server.join().unwrap();
         }
     }

@@ -1,4 +1,5 @@
 mod display_layout;
+mod tool_items;
 use crate::runtime::time as platform_time;
 #[path = "turn_scheduler.rs"]
 mod turn_scheduler;
@@ -3982,6 +3983,7 @@ impl Agent<'_> {
         let mut metadata = ModelMetadata::default();
         let mut display_candidate = display_layout::Candidate::default();
         let mut tool_delta_bytes = 0_usize;
+        let mut tool_items = tool_items::ToolItems::default();
         let mut reasoning_delta_bytes = 0_usize;
         let mut text_item_ids = std::collections::HashMap::<u64, usize>::new();
         let mut text_parts = Vec::<String>::new();
@@ -4287,7 +4289,39 @@ impl Agent<'_> {
                             message_update!(AssistantMessageUpdate::ToolCallDelta {
                                 tool_call: delta.clone()
                             });
+                            if let Some(first) = tool_items.observe(&delta) {
+                                if first {
+                                    crate::sdk::emit_model_tool_call(
+                                        request_id,
+                                        delta.index,
+                                        || crate::ModelToolCallUpdate::Start {
+                                            id: delta.id.clone(),
+                                            name: delta.name.clone(),
+                                        },
+                                    );
+                                }
+                                if !delta.arguments.is_empty()
+                                    || (!first && (!delta.id.is_empty() || !delta.name.is_empty()))
+                                {
+                                    crate::sdk::emit_model_tool_call(
+                                        request_id,
+                                        delta.index,
+                                        || crate::ModelToolCallUpdate::Delta {
+                                            id: delta.id.clone(),
+                                            name: delta.name.clone(),
+                                            arguments: delta.arguments.clone(),
+                                        },
+                                    );
+                                }
+                            }
                             observer(Notification::ToolCallDelta(&delta));
+                        }
+                    }
+                    EnrichedModelEvent::ToolCallEnd { index, call } => {
+                        if retain_reply && tool_items.close(index, &call) {
+                            crate::sdk::emit_model_tool_call(request_id, index, || {
+                                crate::ModelToolCallUpdate::End { call }
+                            });
                         }
                     }
                     EnrichedModelEvent::Legacy(ModelEvent::Metadata(update)) => metadata = update,
@@ -4310,6 +4344,27 @@ impl Agent<'_> {
                                 operation_id: Uuid::new_v4(),
                                 call,
                             });
+                        }
+                        if retain_reply {
+                            for (index, call, needs_start) in tool_items.finish(
+                                invocations.iter().map(|item| &item.call),
+                                |index| {
+                                    text_item_ids.contains_key(&index)
+                                        || reasoning_item_ids.contains(&index)
+                                },
+                            ) {
+                                if needs_start {
+                                    crate::sdk::emit_model_tool_call(request_id, index, || {
+                                        crate::ModelToolCallUpdate::Start {
+                                            id: call.id.clone(),
+                                            name: call.name.clone(),
+                                        }
+                                    });
+                                }
+                                crate::sdk::emit_model_tool_call(request_id, index, || {
+                                    crate::ModelToolCallUpdate::End { call: call.clone() }
+                                });
+                            }
                         }
                         return Ok(Reply {
                             request_id,

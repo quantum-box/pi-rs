@@ -1890,16 +1890,11 @@ struct Call {
     name: String,
     raw: Value,
     fragments: String,
-    complete: bool,
+    completed: Option<ToolCall>,
 }
 
 impl Call {
-    fn finish(mut self) -> Result<(ToolCall, Value)> {
-        if !self.complete {
-            return Err(Error::Model(
-                "Anthropic tool block ended prematurely".into(),
-            ));
-        }
+    fn close(&mut self) -> Result<ToolCall> {
         let input = if self.fragments.is_empty() {
             self.raw["input"].take()
         } else {
@@ -1912,12 +1907,20 @@ impl Call {
             ));
         }
         let call = ToolCall {
-            id: self.id,
-            name: self.name,
+            id: self.id.clone(),
+            name: self.name.clone(),
             arguments: input.to_string(),
         };
         self.raw["input"] = input;
-        Ok((call, self.raw))
+        self.fragments.clear();
+        self.completed = Some(call.clone());
+        Ok(call)
+    }
+
+    fn finish(self) -> Result<(ToolCall, Value)> {
+        self.completed
+            .map(|call| (call, self.raw))
+            .ok_or_else(|| Error::Model("Anthropic tool block ended prematurely".into()))
     }
 }
 
@@ -2964,7 +2967,7 @@ impl Anthropic {
                             raw["name"] = json!(name);
                             calls.insert(index, Call {
                                 id: id.into(), name: name.into(), raw,
-                                fragments: String::new(), complete: false,
+                                fragments: String::new(), completed: None,
                             });
                             report(Progress::PreparingTool);
                             yield pi_rs_core::DetailedModelEvent::from(pi_rs_core::EnrichedModelEvent::Legacy(ModelEvent::ToolCallDelta(pi_rs_core::ToolCallDelta {
@@ -3043,7 +3046,7 @@ impl Anthropic {
                                 }
                             }
                             Some("input_json_delta") => {
-                                let call = calls.get_mut(&index).filter(|call| !call.complete)
+                                let call = calls.get_mut(&index).filter(|call| call.completed.is_none())
                                     .ok_or_else(|| Error::Model("Anthropic tool input has no open block".into()))?;
                                 if let Some(arguments) = delta["partial_json"].as_str().filter(|text| !text.is_empty()) {
                                     call.fragments.push_str(arguments);
@@ -3057,8 +3060,9 @@ impl Anthropic {
                     }
                     Some("content_block_stop") if started => {
                         let index = block_index(&value)?;
-                        if let Some(call) = calls.get_mut(&index) {
-                            call.complete = true;
+                        if let Some(call) = calls.get_mut(&index).filter(|call| call.completed.is_none()) {
+                            let call = call.close()?;
+                            yield pi_rs_core::DetailedModelEvent::from(pi_rs_core::EnrichedModelEvent::ToolCallEnd { index, call });
                         }
                         if let Some(block) = blocks.get_mut(&index) {
                             if !block.complete {
@@ -3745,20 +3749,30 @@ mod tests {
             json!(["query"])
         );
         let mut stream = prepared.dispatch().await.unwrap();
+        let mut closed = None;
         let mut found = false;
         while let Some(event) = stream.next().await {
-            if let EnrichedModelEvent::Legacy(ModelEvent::Complete { calls, .. }) =
-                event.unwrap().event
-            {
-                assert_eq!(calls[0].name, "lookup");
-                let raw: Value = serde_json::from_str(&calls[0].arguments).unwrap();
-                assert_eq!(raw, json!({"query":null}));
-                assert_eq!(
-                    pi_rs_core::normalize_strict_tool_arguments(&request.tools[0].parameters, &raw)
+            match event.unwrap().event {
+                EnrichedModelEvent::ToolCallEnd { index, call } => {
+                    assert_eq!(index, 0);
+                    assert!(closed.replace(call).is_none());
+                }
+                EnrichedModelEvent::Legacy(ModelEvent::Complete { calls, .. }) => {
+                    assert_eq!(closed.as_ref(), calls.first());
+                    assert_eq!(calls[0].name, "lookup");
+                    let raw: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+                    assert_eq!(raw, json!({"query":null}));
+                    assert_eq!(
+                        pi_rs_core::normalize_strict_tool_arguments(
+                            &request.tools[0].parameters,
+                            &raw
+                        )
                         .unwrap(),
-                    json!({})
-                );
-                found = true;
+                        json!({})
+                    );
+                    found = true;
+                }
+                _ => {}
             }
         }
         assert!(found);
@@ -4994,13 +5008,14 @@ mod tests {
 
     #[test]
     fn streamed_tool_argument_decimals_are_rounded_before_replay_and_execution() {
-        let call = super::Call {
+        let mut call = super::Call {
             id: "id".into(),
             name: "capture".into(),
             raw: serde_json::json!({"type":"tool_use", "id":"id", "name":"capture", "input":{}}),
             fragments: r#"{"x":34450847700860466777e-23}"#.into(),
-            complete: true,
+            completed: None,
         };
+        call.close().unwrap();
         let (call, replay) = call.finish().unwrap();
         let execution = pi_rs_core::parse_tool_arguments(&call.arguments).unwrap();
         let expected = 0.00034450847700860464_f64.to_bits();
@@ -6492,17 +6507,20 @@ mod tests {
 
     #[test]
     fn tool_blocks_must_close_with_an_object_before_dispatch() {
-        let call = |complete, fragments: &str| Call {
+        let call = |fragments: &str| Call {
             id: "toolu_fixture".into(),
             name: "read".into(),
             raw: json!({"type":"tool_use","id":"toolu_fixture","name":"read","input":{}}),
             fragments: fragments.into(),
-            complete,
+            completed: None,
         };
-        assert!(call(false, r#"{"path":"file.txt"}"#).finish().is_err());
-        assert!(call(true, r#"{"path":"file.txt""#).finish().is_err());
-        assert!(call(true, "[]").finish().is_err());
-        let (result, _) = call(true, r#"{"path":"file.txt"}"#).finish().unwrap();
+        assert!(call(r#"{"path":"file.txt"}"#).finish().is_err());
+        assert!(call(r#"{"path":"file.txt""#).close().is_err());
+        assert!(call("[]").close().is_err());
+        let mut valid = call(r#"{"path":"file.txt"}"#);
+        let closed = valid.close().unwrap();
+        let (result, _) = valid.finish().unwrap();
+        assert_eq!(closed, result);
         assert_eq!(result.arguments, r#"{"path":"file.txt"}"#);
     }
 }

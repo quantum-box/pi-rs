@@ -1005,12 +1005,33 @@ pub type ModelStream = futures_util::stream::BoxStream<'static, Result<ModelEven
 #[allow(clippy::large_enum_variant)]
 pub enum EnrichedModelEvent {
     Legacy(ModelEvent),
-    TextStart { index: u64 },
-    TextDelta { index: u64, delta: String },
-    TextEnd { index: u64, content: String },
-    ReasoningStart { index: u64 },
-    ReasoningDelta { index: u64, delta: String },
-    ReasoningEnd { index: u64, content: String },
+    TextStart {
+        index: u64,
+    },
+    TextDelta {
+        index: u64,
+        delta: String,
+    },
+    TextEnd {
+        index: u64,
+        content: String,
+    },
+    ReasoningStart {
+        index: u64,
+    },
+    ReasoningDelta {
+        index: u64,
+        delta: String,
+    },
+    ReasoningEnd {
+        index: u64,
+        content: String,
+    },
+    /// Authoritative arguments at a provider tool block boundary.
+    ToolCallEnd {
+        index: u64,
+        call: ToolCall,
+    },
 }
 
 pub type EnrichedModelStream = futures_util::stream::BoxStream<'static, Result<EnrichedModelEvent>>;

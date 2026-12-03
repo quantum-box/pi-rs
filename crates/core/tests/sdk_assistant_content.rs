@@ -344,7 +344,11 @@ async fn cloned_control_can_publish_items_and_does_not_own_the_stream() {
 #[tokio::test]
 async fn closing_session_ends_content_stream_during_cloned_control_run() {
     let release = Arc::new(Notify::new());
-    let mut model = ScriptedModel::new(vec![vec![delta(4, "partial"), complete()]]);
+    let mut model = ScriptedModel::new(vec![vec![
+        delta(4, "partial"),
+        tool_fragment(5, "call", ""),
+        complete(),
+    ]]);
     model.complete_after = Some(release);
     let mut session = SessionBuilder::new(Arc::new(model), "fixture")
         .extension(Arc::new(Trigger))
@@ -353,11 +357,21 @@ async fn closing_session_ends_content_stream_during_cloned_control_run() {
         .unwrap();
     let control = session.controls().clone();
     let mut content = session.subscribe_assistant_content();
+    let mut calls = session.subscribe_model_tool_calls();
     let run = tokio::spawn(async move { control.follow_up("trigger a turn").await });
     tokio::time::timeout(Duration::from_secs(5), content.recv())
         .await
         .unwrap()
         .unwrap();
+    let call = tokio::time::timeout(Duration::from_secs(5), calls.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(call.index, 5);
+    assert!(matches!(
+        call.update,
+        pi_rs_core::ModelToolCallUpdate::Start { .. }
+    ));
     tokio::time::timeout(Duration::from_secs(5), session.close())
         .await
         .unwrap()
@@ -366,9 +380,230 @@ async fn closing_session_ends_content_stream_during_cloned_control_run() {
         tokio::time::timeout(Duration::from_secs(5), content.recv()).await,
         Ok(Err(tokio::sync::broadcast::error::RecvError::Closed))
     ));
+    assert_eq!(calls.try_recv().unwrap_err(), TryRecvError::Closed);
     let run_result = tokio::time::timeout(Duration::from_secs(5), run)
         .await
         .unwrap()
         .unwrap();
     assert!(matches!(run_result, Err(Error::Cancelled)));
+}
+
+fn tool_fragment(index: u64, id: &str, arguments: &str) -> Result<DetailedModelEvent> {
+    event(EnrichedModelEvent::Legacy(ModelEvent::ToolCallDelta(
+        pi_rs_core::ToolCallDelta {
+            index,
+            id: id.into(),
+            name: if id.is_empty() { "" } else { "fixture_tool" }.into(),
+            arguments: arguments.into(),
+        },
+    )))
+}
+
+fn tool_call(id: &str, arguments: &str) -> pi_rs_core::ToolCall {
+    pi_rs_core::ToolCall {
+        id: id.into(),
+        name: "fixture_tool".into(),
+        arguments: arguments.into(),
+    }
+}
+
+#[tokio::test]
+async fn model_tool_blocks_publish_early_ends_and_authoritative_completion_arguments() {
+    use pi_rs_core::ModelToolCallUpdate::{Delta, End, Start};
+
+    let release = Arc::new(Notify::new());
+    let a = tool_call("a", r#"{"a":1}"#);
+    let b = tool_call("b2", r#"{"b":2}"#);
+    let c = tool_call("c", "{}");
+    let mut model = ScriptedModel::new(vec![
+        vec![
+            start(0),
+            delta(0, "before"),
+            end(0, "before"),
+            tool_fragment(9, "a", ""),
+            tool_fragment(3, "b", "{"),
+            tool_fragment(9, "", r#"{ "a": 1 }"#),
+            event(EnrichedModelEvent::Legacy(ModelEvent::ToolCallDelta(
+                pi_rs_core::ToolCallDelta {
+                    index: 3,
+                    id: "2".into(),
+                    name: String::new(),
+                    arguments: String::new(),
+                },
+            ))),
+            event(EnrichedModelEvent::ToolCallEnd {
+                index: 9,
+                call: a.clone(),
+            }),
+            event(EnrichedModelEvent::Legacy(ModelEvent::Complete {
+                calls: vec![b.clone(), c.clone(), a.clone()],
+                usage: None,
+            })),
+        ],
+        vec![delta(0, "done"), end(0, "done"), complete()],
+    ]);
+    model.complete_after = Some(release.clone());
+    let mut session = SessionBuilder::new(Arc::new(model), "fixture")
+        .in_memory()
+        .unwrap();
+    let mut tool_calls = session.subscribe_model_tool_calls();
+    let mut content = session.subscribe_assistant_content();
+    let mut regular = session.subscribe();
+    let mut progress = session.subscribe_tool_progress();
+    let receive = async {
+        let first = tool_calls.recv().await.unwrap();
+        assert_eq!(first.index, 9);
+        assert_eq!(
+            first.update,
+            Start {
+                id: "a".into(),
+                name: "fixture_tool".into()
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(&*first).unwrap(),
+            serde_json::json!({"requestId": first.request_id, "index":9, "update":{"type":"start","id":"a","name":"fixture_tool"}})
+        );
+        for (index, update) in [
+            (
+                3,
+                Start {
+                    id: "b".into(),
+                    name: "fixture_tool".into(),
+                },
+            ),
+            (
+                3,
+                Delta {
+                    id: "b".into(),
+                    name: "fixture_tool".into(),
+                    arguments: "{".into(),
+                },
+            ),
+            (
+                9,
+                Delta {
+                    id: "".into(),
+                    name: "".into(),
+                    arguments: r#"{ "a": 1 }"#.into(),
+                },
+            ),
+            (
+                3,
+                Delta {
+                    id: "2".into(),
+                    name: "".into(),
+                    arguments: "".into(),
+                },
+            ),
+            (9, End { call: a }),
+        ] {
+            let item = tool_calls.recv().await.unwrap();
+            assert_eq!(
+                (item.request_id, item.index, &item.update),
+                (first.request_id, index, &update)
+            );
+        }
+        assert_eq!(tool_calls.try_recv().unwrap_err(), TryRecvError::Empty);
+        release.notify_one();
+        for (index, update) in [
+            (3, End { call: b }),
+            (
+                1,
+                Start {
+                    id: "c".into(),
+                    name: "fixture_tool".into(),
+                },
+            ),
+            (1, End { call: c }),
+        ] {
+            let item = tool_calls.recv().await.unwrap();
+            assert_eq!(
+                (item.request_id, item.index, &item.update),
+                (first.request_id, index, &update)
+            );
+        }
+        release.notify_one();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(session.prompt("generate tools"), receive)
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.unwrap(), "done");
+    assert_eq!(tool_calls.try_recv().unwrap_err(), TryRecvError::Empty);
+    assert_eq!(progress.try_recv().unwrap_err(), TryRecvError::Empty);
+    assert_eq!(std::iter::from_fn(|| content.try_recv().ok()).count(), 5);
+    assert_eq!(
+        std::iter::from_fn(|| regular.try_recv().ok())
+            .filter(|event| matches!(event, SessionEvent::ToolCallDelta(_)))
+            .count(),
+        4
+    );
+    session.close().await.unwrap();
+    assert_eq!(tool_calls.try_recv().unwrap_err(), TryRecvError::Closed);
+}
+
+#[tokio::test]
+async fn model_tool_blocks_reuse_indices_across_retries_and_leave_cancelled_blocks_open() {
+    use pi_rs_core::ModelToolCallUpdate::{End, Start};
+
+    let release = Arc::new(Notify::new());
+    let call = tool_call("finished", "{}");
+    let mut model = ScriptedModel::new(vec![
+        vec![
+            tool_fragment(5, "failed", ""),
+            Err(Error::RetryableModel("fixture retry".into())),
+        ],
+        vec![
+            tool_fragment(5, "finished", ""),
+            event(EnrichedModelEvent::ToolCallEnd {
+                index: 5,
+                call: call.clone(),
+            }),
+            tool_fragment(6, "cancelled", ""),
+            complete(),
+        ],
+    ]);
+    model.complete_after = Some(release);
+    let mut session = SessionBuilder::new(Arc::new(model), "fixture")
+        .in_memory()
+        .unwrap();
+    session
+        .controls()
+        .set_retry_settings(RetrySettings {
+            enabled: true,
+            max_retries: 1,
+            base_delay_ms: 0,
+            max_agent_delay_ms: 0,
+        })
+        .unwrap();
+    let mut calls = session.subscribe_model_tool_calls();
+    let control = session.controls().clone();
+    let read = async {
+        let failed = calls.recv().await.unwrap();
+        let retry = calls.recv().await.unwrap();
+        let end = calls.recv().await.unwrap();
+        let interrupted = calls.recv().await.unwrap();
+        assert_eq!(failed.index, retry.index);
+        assert_ne!(failed.request_id, retry.request_id);
+        assert_eq!(retry.request_id, end.request_id);
+        assert_eq!(retry.request_id, interrupted.request_id);
+        assert_eq!(end.update, End { call });
+        assert_eq!(
+            interrupted.update,
+            Start {
+                id: "cancelled".into(),
+                name: "fixture_tool".into()
+            }
+        );
+        control.abort();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(session.prompt("retry then abort"), read)
+    })
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(Error::Cancelled)));
+    assert_eq!(calls.try_recv().unwrap_err(), TryRecvError::Empty);
 }

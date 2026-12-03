@@ -432,6 +432,39 @@ forward the serializable events through their own IPC after applying their
 disclosure policy. The Rust API compiles for wasm32. The JavaScript browser
 wrapper continues to return completed prompt and resume results.
 
+### Live model tool calls
+
+Subscribe with `AgentSession::subscribe_model_tool_calls()` before starting a
+prompt or a control-triggered run. The receiver yields serializable
+`Arc<ModelToolCallEvent>` values. Correlate them by `(request_id, index)`.
+The request UUID changes on retry. Indices preserve the provider's tool-block
+indices, which can be sparse or use a separate namespace from text and reasoning.
+Calls can be interleaved and end in a different order from their starts.
+
+- `Start { id, name }` reports the first fragment of the block. Its identity
+  fields can be empty or partial.
+- `Delta { id, name, arguments }` carries provider fragments. Empty fields
+  indicate that the fragment supplied no update for that field.
+- `End { call }` carries the model's final `ToolCall`, including its raw
+  arguments string. Use this string in place of concatenated fragments.
+  Tool execution can subsequently validate or normalize the arguments.
+
+Anthropic Messages and OpenAI Responses report explicit block ends as they
+arrive. For models that only report final calls with response completion, the
+SDK matches them by call ID and emits ends then. A completion-only call gets a
+start and end at the first available index. Failures and cancellation can leave
+blocks open, and an already-ended block can belong to a failed attempt.
+Use committed records to confirm which response was accepted.
+
+The subscription has its own 64-event buffer, reports `RecvError::Lagged` to
+slow receivers, and closes on session close or drop. For bounded delivery, the
+SDK limits observed blocks and the aggregate size of final tool-call payloads.
+The regular SDK stream still receives legacy tool-call fragments. The existing
+assistant-content and tool-progress subscriptions retain their event shapes and
+buffers. Tauri hosts can forward these values over their own IPC after applying
+their disclosure policy. The Rust API builds for wasm32. The JavaScript browser
+wrapper exposes completed prompt and resume results.
+
 ## Native HTML export
 
 Use `pi_rs_workbench::session_html::export_agent_session(&session, &path)`

@@ -1009,6 +1009,21 @@ committed assistant content. The JavaScript browser wrapper exposes completed
 prompt and resume results.
 [Pinned Pi assistant event forwarding](https://github.com/earendil-works/pi/blob/bf3f6a2228710cf457604f74b0aceb7bcc8a6b9e/packages/agent/src/agent-loop.ts#L424-L449)
 
+### SDK model tool-call streaming
+
+Pi forwards `toolcall_start`, `toolcall_delta`, and `toolcall_end` during
+assistant message updates. Pi uses positions in the partial message content
+array. The Rust SDK preserves provider indices and identifies the request
+attempt explicitly. It publishes authoritative raw arguments at the provider
+block boundary for Anthropic Messages and OpenAI Responses, or on successful
+model completion when only the terminal call list is available. The dedicated
+`subscribe_model_tool_calls()` stream has its own buffer. Failed or aborted
+attempts can leave blocks open, and model block completion carries display data
+independently of subsequent execution.
+[Pi event contract](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/ai/src/types.ts#L842-L866)
+[Pi Responses block indexing and finalization](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/ai/src/api/openai-responses-shared.ts#L595-L619)
+[Pi retry handling](https://github.com/earendil-works/pi/blob/4fcd17e92adaf1595e206768dbbd2904b1147595/packages/coding-agent/src/core/agent-session.ts#L3985-L4023)
+
 ### Executable cross-tool renderers
 
 Executable extensions advertise ordered exact and prefix matches for tool
