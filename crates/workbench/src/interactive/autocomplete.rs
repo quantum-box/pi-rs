@@ -481,12 +481,11 @@ impl View {
         prefix: &str,
         item: &UiAutocompleteItem,
     ) -> Option<AutocompleteReply> {
-        if !self.autocomplete_current(draft) {
+        let (text, visible_cursor, visible) =
+            self.editor.completion_display(&draft.text, draft.cursor)?;
+        if matches!(text, std::borrow::Cow::Borrowed(_)) {
             return combined_edit(draft, prefix, item);
         }
-        let Some((text, visible_cursor, visible)) = self.editor.completion_display() else {
-            return combined_edit(draft, prefix, item);
-        };
         let projected = AutocompleteDraft {
             text: text.into_owned(),
             cursor: visible_cursor,
@@ -559,8 +558,8 @@ impl View {
             cursor,
         }) = fallback
         {
-            self.editor.replace_range(start..end, &text);
-            self.editor.cursor = cursor;
+            self.editor
+                .replace_completion_range(start..end, &text, cursor);
         }
         true
     }
@@ -718,8 +717,8 @@ impl View {
                     cursor,
                 }),
             ) => {
-                self.editor.replace_range(start..end, &text);
-                self.editor.cursor = cursor;
+                self.editor
+                    .replace_completion_range(start..end, &text, cursor);
                 self.dynamic_autocomplete.submit = pending.submit;
             }
             _ => {}

@@ -3759,6 +3759,27 @@ def autocomplete(request):
     }
 }
 
+fn paste_completion_payload(master: &mut File, mode: &str, token: &str) {
+    let mut input = b" RIGHT\x01\x1b[200~".to_vec();
+    input.extend([b'A'; 1010]);
+    input.extend(b"\x1b[201~");
+    input.extend(token.as_bytes());
+    let mut pending = input.as_slice();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !pending.is_empty() {
+        match master.write(pending) {
+            Ok(count) if count > 0 => pending = &pending[count..],
+            Err(error)
+                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted)
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            result => panic!("could not send bracketed paste in {mode}: {result:?}"),
+        }
+    }
+}
+
 #[test]
 fn autocomplete_rewrite_preserves_collapsed_paste_bytes_in_both_modes() {
     for mode in ["regular", "fullscreen"] {
@@ -3798,23 +3819,7 @@ def autocomplete(request):
 "#,
         );
         output_until(&mut master, |text| text.contains("Paste fixture ready"));
-        let mut input = b" RIGHT\x01\x1b[200~".to_vec();
-        input.extend([b'A'; 1010]);
-        input.extend(b"\x1b[201~#m");
-        let mut pending = input.as_slice();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !pending.is_empty() {
-            match master.write(pending) {
-                Ok(count) if count > 0 => pending = &pending[count..],
-                Err(error)
-                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted)
-                        && Instant::now() < deadline =>
-                {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                result => panic!("could not send bracketed paste in {mode}: {result:?}"),
-            }
-        }
+        paste_completion_payload(&mut master, mode, "#m");
         output_until(&mut master, |text| text.contains("Paste rewrite choice"));
         master.write_all(b"\tX").unwrap();
         output_until(&mut master, |text| {
@@ -3827,6 +3832,95 @@ def autocomplete(request):
             format!("{}hotkeysX #w RIGHT", "A".repeat(1010)),
             "{mode}",
         );
+    }
+}
+
+#[test]
+fn autocomplete_delegated_apply_remaps_collapsed_paste_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        for (token, added) in [("#m", ""), ("#s", "猫 ")] {
+            let root = tempfile::tempdir().unwrap();
+            let (mut master, _process) = start_ui_extension(
+                root.path(),
+                &["--tui-mode", mode],
+                r#"
+if event['type'] == 'session_start':
+    for key in ('inner', 'alias'):
+        assert ui('setAutocompleteCallback', key=key, extension='theme-extension') is True
+    notify('Delegated paste ready')
+"#,
+                r#"
+def autocomplete(request):
+    from pathlib import Path
+    key = request['key']
+    call = request['call']
+    method = call['method']
+    if method == 'getSuggestions' and key == 'alias':
+        draft = call['draft']
+        before = draft['text'].encode()[:draft['cursor']].decode()
+        if before.endswith(('#m', '#s')):
+            assert before[:-2] == 'A'*1010
+            return {'type':'delegate','call':{
+                'method':'getSuggestions','draft':{'text':'/hotk','cursor':5},'force':False,
+            }}
+        if before.endswith(' #w'):
+            Path('delegated-draft.txt').write_text(draft['text'], encoding='utf-8')
+            return {'type':'suggestions','prefix':'#w',
+                    'items':[{'value':'#w','label':'Delegated source verified'}]}
+    if method == 'applyCompletion':
+        draft = call['draft']
+        if key == 'alias':
+            shifted = draft['text'].endswith('#s RIGHT')
+            added = '猫 ' if shifted else ''
+            left = added + 'A'*1010 + '#n'
+        elif draft['text'].startswith('猫 '):
+            left = '猫 ' + 'A'*1010 + '#o'
+        else:
+            return None
+        return {'type':'delegate','call':dict(call, draft={
+            'text':left+' RIGHT','cursor':len(left.encode()),
+        })}
+    if method == 'afterDelegate':
+        result = call['result']
+        if call['call']['method'] == 'getSuggestions':
+            result['items'][0]['label'] = 'Delegated paste choice'
+            return result
+        draft = call['delegatedCall']['draft']
+        start = draft['cursor'] - 2
+        assert result == {'type':'edit','start':start,'end':draft['cursor'],
+                          'text':'hotkeys','cursor':start+7}, result
+        Path(key + '-delegated.txt').write_text(str(result['start']))
+    return None
+"#,
+            );
+            output_until(&mut master, |text| text.contains("Delegated paste ready"));
+            paste_completion_payload(&mut master, mode, token);
+            output_until(&mut master, |text| text.contains("Delegated paste choice"));
+            master.write_all(b"\tX #w").unwrap();
+            output_until(&mut master, |text| {
+                text.contains("Delegated source verified")
+            });
+            assert_eq!(
+                std::fs::read_to_string(root.path().join("delegated-draft.txt")).unwrap(),
+                format!("{added}{}hotkeysX #w RIGHT", "A".repeat(1010)),
+                "{mode}, {token}",
+            );
+            let start = (added.len() + 1010).to_string();
+            assert_eq!(
+                std::fs::read_to_string(root.path().join("alias-delegated.txt")).unwrap(),
+                start
+            );
+            if !added.is_empty() {
+                assert_eq!(
+                    std::fs::read_to_string(root.path().join("inner-delegated.txt")).unwrap(),
+                    start
+                );
+            }
+            master.write_all(b"\x1b").unwrap();
+            output_until(&mut master, |text| {
+                completion_terminal_text(text).contains("[paste #1 1010 chars]hotkeysX #w RIGHT")
+            });
+        }
     }
 }
 

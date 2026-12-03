@@ -300,10 +300,13 @@ application uses the draft, cursor, item and prefix supplied to that call.
 Built-in command suggestions and selections passed to a callback use Pi's
 bare command names because Pi's application adds the slash. An unchanged native
 built-in or catalog result retains its native display and insertion behavior. The editor retains its text if the result would contain an unpaired
-UTF-16 surrogate. With collapsed pastes, default application calculates
-coordinates on the visible draft and projects edits back to the underlying
-text. A collapsed marker is atomic. A prefix that reaches into it clips at
-the visible span so the original pasted data stays intact.
+UTF-16 surrogate. With collapsed pastes, the default application remaps
+the original pasted payloads into a forwarded draft before calculating
+coordinates on its visible markers. A marker is atomic, so a prefix that
+reaches into it clips at the visible span. When the forwarded draft lacks
+an unambiguous ordered placement for the original payloads, the delegated
+default returns no edit. A callback can still return an explicit edit.
+
 Enter submits only if the returned prefix starts with `/` and the editor is
 in a slash command-name context.
 
