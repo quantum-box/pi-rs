@@ -997,10 +997,10 @@ impl Profiles {
         if let Some((_, entry)) = providers
             .iter_mut()
             .find(|(name, _)| name.eq_ignore_ascii_case("baseten"))
-            && super::operation_models::baseten_classifier_only_binding(entry)
+            && operations.baseten_operations_own_credentials(entry)
             && let Some(profile) = entry.as_object_mut()
         {
-            // Model-only classifier credentials were bound by the operation catalogue.
+            // Model-only credentials were bound by the operation catalogue.
             for field in ["apiKey", "authHeader", "headers"] {
                 profile.remove(field);
             }

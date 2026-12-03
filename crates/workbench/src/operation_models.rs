@@ -563,28 +563,11 @@ impl Catalogue {
         {
             let name = name.to_ascii_lowercase();
             // Bind configured credentials only to an unambiguous user-declared base.
-            let configured_binding = if matches!(
-                name.as_str(),
-                "baseten"
-                    | "vercel-ai-gateway"
-                    | "cloudflare-workers-ai"
-                    | "github-copilot"
-                    | "opencode-go"
-            ) && provider["baseUrl"].as_str().is_none()
-            {
+            let configured_binding = if provider["baseUrl"].as_str().is_none() {
                 providers
                     .iter()
                     .find(|(key, _)| key.eq_ignore_ascii_case(&name))
-                    .filter(|(_, configured)| !pi_operation_defaults(configured))
-                    .and_then(|(_, configured)| {
-                        if name == "cloudflare-workers-ai" {
-                            configured["models"]
-                                .as_array()
-                                .and_then(|models| cloudflare_model_binding(models))
-                        } else {
-                            model_level_binding(configured)
-                        }
-                    })
+                    .and_then(|(_, configured)| configured_model_binding(&name, configured))
             } else {
                 None
             };
@@ -837,23 +820,49 @@ fn model_level_binding(provider: &Value) -> Option<Option<String>> {
         .map(|_| unambiguous_model_base(provider))
 }
 
-pub(super) fn baseten_classifier_only_binding(provider: &Value) -> bool {
-    if !provider["baseUrl"].is_null()
-        || !provider["models"]
-            .as_array()
-            .is_some_and(|models| models.iter().all(|model| model["type"] == "classifier"))
-    {
-        return false;
+fn configured_model_binding(name: &str, provider: &Value) -> Option<Option<String>> {
+    if provider["baseUrl"].as_str().is_some() || pi_operation_defaults(provider) {
+        return None;
     }
-    let system_one_endpoint = |base: &str| {
-        endpoints(base, Api::SystemOne.route())
-            .ok()
-            .map(|(_, endpoint)| endpoint)
-    };
-    model_level_binding(provider).is_some_and(|binding| {
-        binding.as_deref().and_then(system_one_endpoint)
-            != official_base("baseten").and_then(system_one_endpoint)
-    })
+    match name {
+        "cloudflare-workers-ai" => provider["models"]
+            .as_array()
+            .and_then(|models| cloudflare_model_binding(models)),
+        "baseten" | "vercel-ai-gateway" | "github-copilot" | "opencode-go" => {
+            model_level_binding(provider)
+        }
+        _ => None,
+    }
+}
+
+impl Catalogue {
+    pub(super) fn baseten_operations_own_credentials(&self, provider: &Value) -> bool {
+        let Some(binding) = configured_model_binding("baseten", provider) else {
+            return false;
+        };
+        let Some(models) = provider["models"].as_array().filter(|models| {
+            models
+                .iter()
+                .all(|model| matches!(model["type"].as_str(), Some("classifier" | "image")))
+        }) else {
+            return false;
+        };
+        // An ambiguous model-only binding cannot authorize inherited chat
+        // credentials. For a single binding, use the resolved operation routes.
+        binding.is_none()
+            || !self.0.iter().any(|entry| {
+                entry.provider == "baseten"
+                    && entry.is_official()
+                    && models.iter().any(|model| {
+                        model["id"] == entry.model.id
+                            && matches!(
+                                (model["type"].as_str(), entry.api.kind()),
+                                (Some("classifier"), Kind::Classifier)
+                                    | (Some("image"), Kind::Image)
+                            )
+                    })
+            })
+    }
 }
 
 fn unambiguous_model_base(provider: &Value) -> Option<String> {
@@ -3297,6 +3306,14 @@ mod tests {
     }
 
     async fn capture_system_one_request(listener: tokio::net::TcpListener) -> Vec<u8> {
+        capture_operation_request(
+            &listener,
+            r#"{"answers":{"ok":{"type":"noul","noul":0.8}}}"#,
+        )
+        .await
+    }
+
+    async fn capture_operation_request(listener: &tokio::net::TcpListener, body: &str) -> Vec<u8> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut request = Vec::new();
@@ -3325,7 +3342,6 @@ mod tests {
             assert_ne!(count, 0);
             request.extend_from_slice(&bytes[..count]);
         }
-        let body = r#"{"answers":{"ok":{"type":"noul","noul":0.8}}}"#;
         stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
         request
     }
@@ -3406,6 +3422,144 @@ mod tests {
     async fn baseten_custom_model_keeps_provider_credentials_on_its_endpoint() {
         custom_model_keeps_provider_credentials_on_its_endpoint("baseten", "BASETEN_API_KEY", 5)
             .await;
+    }
+
+    #[tokio::test]
+    async fn mixed_baseten_operations_keep_credentials_off_official_routes() {
+        use super::super::model_profiles::Profiles;
+        use clap::Parser;
+
+        const CHILD: &str = "PI_RS_BASETEN_MIXED_CREDENTIALS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "operation_models::tests::mixed_baseten_operations_keep_credentials_off_official_routes"])
+                .env(CHILD, "1")
+                .env("BASETEN_API_KEY", "official-env-key")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr),
+            );
+            return;
+        }
+
+        let mut args = Cli::parse_from(["pi"]);
+        let keys = Keys::parse(&json!({}));
+        args.model_keys = keys.clone();
+        let operation = Operations::with_client(
+            args.clone(),
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+        );
+        for name in ["baseten", "BaSeTeN", "baseten-relay"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}/custom/v1", listener.local_addr().unwrap());
+            let profile = json!({
+                "apiKey":"custom-key","headers":{"X-Fixture-Secret":"custom-header"},
+                "models":[
+                    {"id":"custom-decision","type":"classifier","api":"typesafe-system-one","baseUrl":base},
+                    {"id":"custom-image","type":"image","api":"openrouter-images","baseUrl":base}
+                ],
+            });
+            let profiles = Profiles::parse(&json!({"providers":{name:profile}})).unwrap();
+            let official_chat = profiles.provider("baseten").unwrap();
+            let chat_endpoint = profiles.endpoint(&official_chat);
+            assert_eq!(
+                chat_endpoint,
+                "https://inference.baseten.co/v1/chat/completions"
+            );
+            assert!(
+                !profiles
+                    .header_settings(&official_chat, chat_endpoint, None)
+                    .static_headers(&official_chat, None)
+                    .unwrap()
+                    .contains_key("x-fixture-secret"),
+                "{name}"
+            );
+            assert_eq!(
+                args.configured_model_credential_for_profiles(
+                    &profiles,
+                    &official_chat,
+                    chat_endpoint
+                )
+                .unwrap()
+                .literal(),
+                Some("official-env-key"),
+                "{name}",
+            );
+
+            let catalogue = profiles.operations();
+            let official: Vec<_> = catalogue
+                .0
+                .iter()
+                .filter(|entry| entry.provider == "baseten" && entry.is_official())
+                .collect();
+            assert_eq!(official.len(), 5);
+            for entry in official {
+                assert_eq!(
+                    entry.credential(&keys).unwrap().literal(),
+                    Some("official-env-key")
+                );
+                assert!(!entry.model.headers.contains_key("x-fixture-secret"));
+            }
+
+            let provider = name.to_ascii_lowercase();
+            let without_key = Catalogue::parse(
+                json!({name:{"models":profile["models"]}})
+                    .as_object()
+                    .unwrap(),
+            )
+            .unwrap();
+            let cases = [
+                (
+                    "custom-decision",
+                    "/custom/v1/systemone",
+                    json!({"state":{"text":"fixture"},"questions":{"ok":{"type":"bool","instructions":"decide","criteria":{"true":"yes","false":"no"}}}}),
+                    r#"{"answers":{"ok":{"type":"noul","noul":0.8}}}"#,
+                ),
+                (
+                    "custom-image",
+                    "/custom/v1/chat/completions",
+                    json!({"input":[{"type":"text","text":"fixture"}]}),
+                    r#"{"choices":[{"message":{"images":[{"image_url":{"url":"data:image/png;base64,aW1hZ2U="}}]}}]}"#,
+                ),
+            ];
+            for (id, path, context, body) in cases {
+                let entry = catalogue
+                    .0
+                    .iter()
+                    .find(|entry| entry.provider == provider && entry.model.id == id)
+                    .unwrap();
+                let unauthenticated = without_key
+                    .0
+                    .iter()
+                    .find(|entry| entry.provider == provider && entry.model.id == id)
+                    .unwrap();
+                assert!(unauthenticated.credential(&keys).is_none());
+
+                let mut result = operation_result(entry);
+                let (response, request) = tokio::time::timeout(Duration::from_secs(10), async {
+                    tokio::join!(
+                        operation.perform(entry, &context, &keys, &mut result),
+                        capture_operation_request(&listener, body),
+                    )
+                })
+                .await
+                .unwrap();
+                response.unwrap();
+                let headers = std::str::from_utf8(&request)
+                    .unwrap()
+                    .split("\r\n\r\n")
+                    .next()
+                    .unwrap()
+                    .to_ascii_lowercase();
+                assert!(headers.starts_with(&format!("post {path} ")));
+                assert!(headers.contains("\r\nauthorization: bearer custom-key"));
+                assert!(headers.contains("\r\nx-fixture-secret: custom-header"));
+            }
+        }
     }
 
     async fn custom_model_keeps_provider_credentials_on_its_endpoint(
