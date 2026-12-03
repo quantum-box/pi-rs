@@ -1,7 +1,8 @@
 //! Correlate background autocomplete calls with the draft that requested them.
+use std::collections::VecDeque;
 use std::ops::Range;
 
-use crossterm::event::KeyEvent;
+use crossterm::event::{Event, KeyEvent};
 use pi_rs::{
     AutocompleteCall, AutocompleteCallback, AutocompleteDraft, AutocompleteReply,
     UiAutocompleteItem,
@@ -235,6 +236,7 @@ pub(super) struct DynamicAutocomplete {
     cancelled: Option<Uuid>,
     menu: Option<Menu>,
     submit: Option<KeyEvent>,
+    input: VecDeque<Event>,
 }
 
 struct Menu {
@@ -309,10 +311,28 @@ impl DynamicAutocomplete {
         )
     }
 
-    pub(super) fn is_applying(&self) -> bool {
+    fn is_applying(&self) -> bool {
         self.pending
             .as_ref()
             .is_some_and(|pending| matches!(pending.call, AutocompleteCall::ApplyCompletion { .. }))
+    }
+
+    pub(super) fn defer_input(&mut self, event: Event) -> Option<Event> {
+        if self.is_applying() && matches!(event, Event::Key(_) | Event::Paste(_) | Event::Mouse(_))
+        {
+            self.input.push_back(event);
+            None
+        } else {
+            Some(event)
+        }
+    }
+
+    pub(super) fn next_input(&mut self) -> Option<Event> {
+        if self.is_applying() {
+            None
+        } else {
+            self.input.pop_front()
+        }
     }
 
     pub(super) fn submits_command(&self) -> bool {
@@ -382,6 +402,14 @@ impl View {
     }
 
     pub(super) fn check_dynamic_autocomplete(&mut self, worker: Option<&mut Worker>) {
+        if let Some(cancellation) = self.take_autocomplete_cancellation()
+            && let Some(worker) = worker
+        {
+            let _ = worker.send(cancellation);
+        }
+    }
+
+    fn take_autocomplete_cancellation(&mut self) -> Option<Value> {
         let blocks = !self.dialogs.is_empty()
             || self.local_editor.is_some()
             || self.search.is_some()
@@ -402,11 +430,10 @@ impl View {
         if stale {
             self.close_extension_completion();
         }
-        if let Some(id) = self.dynamic_autocomplete.cancelled.take()
-            && let Some(worker) = worker
-        {
-            let _ = worker.send(json!({"type":"cancel_autocomplete", "id":id}));
-        }
+        self.dynamic_autocomplete
+            .cancelled
+            .take()
+            .map(|id| json!({"type":"cancel_autocomplete", "id":id}))
     }
 
     fn has_autocomplete_trigger(&self) -> bool {
@@ -631,7 +658,7 @@ impl View {
     pub(super) fn receive_dynamic_autocomplete(
         &mut self,
         args: &Cli,
-        worker: &mut Worker,
+        worker: Option<&mut Worker>,
         event: &Value,
     ) -> bool {
         let Ok(id) = serde_json::from_value::<Uuid>(event["id"].clone()) else {
@@ -697,7 +724,7 @@ impl View {
                     command,
                 });
                 if force && items.len() == 1 {
-                    self.apply_dynamic_completion(Some(worker), &items[0]);
+                    self.apply_dynamic_completion(worker, &items[0]);
                 } else {
                     let mut picker = Picker::extension_completion(
                         items,
@@ -730,6 +757,118 @@ impl View {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn set_pending(view: &mut View, call: AutocompleteCall) -> Uuid {
+        let id = Uuid::new_v4();
+        view.dynamic_autocomplete.pending = Some(Pending {
+            id,
+            call,
+            fallback: None,
+            command: false,
+            submit: None,
+        });
+        id
+    }
+
+    #[test]
+    fn autocomplete_input_is_queued_until_apply_reply_and_replayed_in_order() {
+        use clap::Parser;
+        use crossterm::event::{KeyCode, KeyModifiers};
+
+        let args = Cli::parse_from(["pi"]);
+        let mut view = View::default();
+        view.editor.replace("(#tail".into());
+        view.editor.cursor = 2;
+        let draft = view.autocomplete_draft();
+        let id = set_pending(
+            &mut view,
+            AutocompleteCall::ApplyCompletion {
+                draft,
+                prefix: "#".into(),
+                item: UiAutocompleteItem {
+                    value: "#right".into(),
+                    label: None,
+                    description: None,
+                },
+            },
+        );
+
+        let x = Event::Key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE));
+        let paste = Event::Paste("Y".into());
+        let resize = Event::Resize(100, 30);
+        assert_eq!(
+            view.dynamic_autocomplete.defer_input(resize.clone()),
+            Some(resize)
+        );
+        assert!(view.dynamic_autocomplete.defer_input(x.clone()).is_none());
+        assert!(
+            view.dynamic_autocomplete
+                .defer_input(paste.clone())
+                .is_none()
+        );
+        assert_eq!(view.dynamic_autocomplete.input, [x.clone(), paste.clone()]);
+        assert!(view.dynamic_autocomplete.next_input().is_none());
+        assert_eq!(view.editor.text, "(#tail");
+
+        let result = json!({"id":id,"reply":{
+            "type":"edit","start":1,"end":2,"text":"<#right>","cursor":8,
+        }});
+        assert!(view.receive_dynamic_autocomplete(&args, None, &result));
+        assert_eq!(view.editor.text, "(<#right>tail");
+        assert_eq!(view.dynamic_autocomplete.next_input(), Some(x.clone()));
+        assert_eq!(view.dynamic_autocomplete.next_input(), Some(paste));
+        assert!(view.dynamic_autocomplete.next_input().is_none());
+        // The same key arriving after the reply bypasses the pending queue.
+        assert_eq!(view.dynamic_autocomplete.defer_input(x.clone()), Some(x));
+        assert!(view.dynamic_autocomplete.next_input().is_none());
+    }
+
+    #[test]
+    fn autocomplete_edit_cancels_current_request_and_rejects_late_reply() {
+        use clap::Parser;
+
+        let args = Cli::parse_from(["pi"]);
+        let mut view = View::default();
+        view.editor.insert("#");
+        let draft = view.autocomplete_draft();
+        let suggestions = AutocompleteCall::GetSuggestions {
+            draft,
+            force: false,
+        };
+        let old_id = set_pending(&mut view, suggestions.clone());
+        assert!(view.take_autocomplete_cancellation().is_none());
+        assert!(view.dynamic_autocomplete.is_suggesting());
+
+        // Editing closes the completion menu before dispatching the next query.
+        view.close_completion_menu();
+        view.editor.insert("f");
+        let cancel = view.take_autocomplete_cancellation();
+        assert_eq!(
+            cancel,
+            Some(json!({"type":"cancel_autocomplete","id":old_id}))
+        );
+        assert!(!view.dynamic_autocomplete.is_suggesting());
+        assert!(view.take_autocomplete_cancellation().is_none());
+
+        // Restore the old text before either result arrives. The draft check
+        // alone cannot distinguish these requests.
+        view.editor.replace("#".into());
+        let new_id = set_pending(&mut view, suggestions);
+        let reply = |id, label| {
+            json!({"id":id,"reply":{
+                "type":"suggestions","prefix":"#","items":[{"value":"#right","label":label}],
+            }})
+        };
+        assert!(!view.receive_dynamic_autocomplete(&args, None, &reply(old_id, "Stale")));
+        assert!(view.picker.is_none());
+        assert!(view.dynamic_autocomplete.is_suggesting());
+        assert!(view.receive_dynamic_autocomplete(&args, None, &reply(new_id, "Fresh")));
+        assert!(
+            view.picker
+                .as_ref()
+                .is_some_and(Picker::is_extension_completion)
+        );
+    }
 
     #[test]
     fn autocomplete_virtual_prefix_matches_upstream_combined_application() {

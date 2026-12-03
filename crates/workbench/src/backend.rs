@@ -2375,6 +2375,42 @@ struct AutocompleteTask {
     pending: Arc<Mutex<Option<AutocompleteFallback>>>,
 }
 
+impl AutocompleteTask {
+    fn cancel(current: &mut Option<Self>, id: Uuid) {
+        if current.as_ref().is_some_and(|request| request.id == id) {
+            drop(current.take());
+        }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn autocomplete_cancel_aborts_only_the_matching_worker_task() {
+    let (started, running) = oneshot::channel();
+    let (mut release, until_released) = oneshot::channel::<()>();
+    let id = Uuid::new_v4();
+    let mut current = Some(AutocompleteTask {
+        id,
+        pending: Arc::new(Mutex::new(None)),
+        task: tokio::spawn(async move {
+            started.send(()).unwrap();
+            let _ = until_released.await;
+        }),
+    });
+    running.await.unwrap();
+    let now = tokio::time::Instant::now();
+
+    AutocompleteTask::cancel(&mut current, Uuid::new_v4());
+    assert_eq!(current.as_ref().map(|task| task.id), Some(id));
+    assert!(!release.is_closed());
+    AutocompleteTask::cancel(&mut current, id);
+    assert!(current.is_none());
+    tokio::time::timeout(std::time::Duration::from_secs(1), release.closed())
+        .await
+        .expect("the worker callback was not aborted");
+    assert_eq!(tokio::time::Instant::now(), now);
+}
+
 impl Drop for AutocompleteTask {
     fn drop(&mut self) {
         self.task.abort();
@@ -2638,12 +2674,7 @@ fn read_requests(
                     }
                 }
                 Request::CancelAutocomplete { id } => {
-                    if autocomplete
-                        .as_ref()
-                        .is_some_and(|request| request.id == id)
-                    {
-                        drop(autocomplete.take());
-                    }
+                    AutocompleteTask::cancel(&mut autocomplete, id);
                 }
                 Request::TransformTranscriptMarkdown {
                     id,

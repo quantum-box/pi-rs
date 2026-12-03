@@ -7113,7 +7113,6 @@ pub(super) async fn run(
     let mut theme_watcher = ThemeWatcher::new(&theme);
     let mut last_theme_check = Instant::now();
     let mut deferred_input = VecDeque::new();
-    let mut autocomplete_input = VecDeque::new();
     let mut thinking_level_input = VecDeque::new();
     let mut interrupted = false;
     let mut external_editor: Option<RunningExternalEditor> = None;
@@ -7553,7 +7552,7 @@ pub(super) async fn run(
                     continue;
                 }
                 if value["type"] == "autocomplete_result" {
-                    dirty |= view.receive_dynamic_autocomplete(&args, active, &value);
+                    dirty |= view.receive_dynamic_autocomplete(&args, Some(active), &value);
                     if let Some(key) = view.dynamic_autocomplete.take_submit() {
                         deferred_input
                             .push_front(crate::ui::input::InputEvent::Event(Event::Key(key)));
@@ -8042,9 +8041,7 @@ pub(super) async fn run(
             Some(crate::ui::input::InputEvent::Event(event))
         } else if let Some(event) = deferred_input.pop_front() {
             Some(event)
-        } else if !view.dynamic_autocomplete.is_applying()
-            && let Some(event) = autocomplete_input.pop_front()
-        {
+        } else if let Some(event) = view.dynamic_autocomplete.next_input() {
             Some(crate::ui::input::InputEvent::Event(event))
         } else {
             input.next(input_wait)?
@@ -8228,12 +8225,9 @@ pub(super) async fn run(
                 _ => {}
             }
         }
-        if view.dynamic_autocomplete.is_applying()
-            && matches!(event, Event::Key(_) | Event::Paste(_) | Event::Mouse(_))
-        {
-            autocomplete_input.push_back(event);
+        let Some(event) = view.dynamic_autocomplete.defer_input(event) else {
             continue;
-        }
+        };
         let mut mouse_activate = false;
         let event = match event {
             Event::Mouse(mouse)
