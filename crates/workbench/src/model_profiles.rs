@@ -3016,8 +3016,8 @@ mod tests {
         assert_eq!(model.mapped_effort("max"), Some(Some("max")));
         assert_eq!(model.mapped_effort("off"), Some(None));
         assert_eq!(
-            profiles.model_endpoint(&baseten, "zai-org/GLM-5.4"),
-            Some("https://inference.baseten.co/v1/chat/completions")
+            profiles.model_adapter(&baseten, "zai-org/GLM-5.4"),
+            Adapter::ChatCompletions
         );
     }
 
