@@ -608,6 +608,27 @@ fn spawn_child_pty(command: &mut Command) -> (File, File, Process) {
 }
 
 #[test]
+fn explicit_text_mode_opens_interactive_terminal() {
+    let root = tempfile::tempdir().unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+    command
+        .current_dir(root.path())
+        .env("PI_RS_HOME", root.path().join("home"))
+        .env("TERM", "xterm-256color")
+        .args([
+            "--offline",
+            "--no-trust",
+            "--no-mcp",
+            "--no-extensions",
+            "--no-session",
+            "--mode",
+            "text",
+        ]);
+    let (mut master, _process) = spawn_capability_test_terminal(&mut command);
+    output_until(&mut master, |text| text.contains("Enter to send"));
+}
+
+#[test]
 fn auth_login_uses_a_hidden_prompt_and_saves_the_selected_endpoint() {
     let root = tempfile::tempdir().unwrap();
     let models = serde_json::json!({"providers":{"relay":{

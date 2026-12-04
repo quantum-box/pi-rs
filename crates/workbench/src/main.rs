@@ -3109,7 +3109,7 @@ async fn execute(
     let mut skip_initial_prompt = false;
     if args.command.is_none() {
         let interactive = !args.print
-            && args.mode.is_none()
+            && matches!(args.mode, None | Some(OutputMode::Text))
             && std::io::stdin().is_terminal()
             && std::io::stdout().is_terminal();
         let mut arguments = std::mem::take(&mut args.prompt);
