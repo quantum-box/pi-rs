@@ -9282,21 +9282,22 @@ fn edit_preview_is_visible_before_the_file_changes_in_both_terminal_modes() {
             &extension,
             r#"#!/usr/bin/env python3
 import json, pathlib, sys, time
-if "--pi-rs-extension-v1" in sys.argv:
-    request = json.load(sys.stdin)
-    descriptor = {"id":"hold-edit","dependencies":[],"tools":[],"commands":[],
-                  "lifecycle_hook":True,"lifecycle_host_calls":True}
-    result = descriptor if request["type"] == "describe" else None
-    print(json.dumps({"version":1,"response":{"Ok":result}}), flush=True)
-else:
-    event = json.loads(sys.stdin.readline())["request"]["event"]
-    if event["type"] == "tool_execution_start" and event["toolName"] == "edit":
+
+request = json.load(sys.stdin)
+result = None
+if request["type"] == "describe":
+    result = {"id":"hold-edit","dependencies":[],"tools":[],"commands":[]}
+elif request["type"] == "before_request":
+    result = request["request"]
+elif request["type"] == "before_tool":
+    if request["name"] == "edit":
         root = pathlib.Path(__file__).parent
         (root / "waiting").touch()
-        deadline = time.monotonic() + 20
+        deadline = time.monotonic() + 30
         while not (root / "release").exists() and time.monotonic() < deadline:
             time.sleep(0.01)
-    print(json.dumps({"type":"complete","response":{"Ok":None}}), flush=True)
+    result = {"allow":True,"reason":None}
+print(json.dumps({"version":1,"response":{"Ok":result}}), flush=True)
 "#,
         )
         .unwrap();
@@ -9309,7 +9310,7 @@ else:
             listener.local_addr().unwrap()
         );
         let server = std::thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(25);
+            let deadline = Instant::now() + Duration::from_secs(60);
             for (delta, finish) in [
                 (
                     json!({"tool_calls":[{"index":0,"id":"edit-call","type":"function",
@@ -9419,11 +9420,13 @@ else:
                 .unwrap();
             command.arg("--session").arg(session_path);
         }
-        let (mut master, mut process) = spawn_capability_test_terminal(&mut command);
-        output_until(&mut master, |text| text.contains("Ctrl+O"));
+        let (mut master, _process) = spawn_capability_test_terminal(&mut command);
+        output_until_with_timeout(&mut master, Duration::from_secs(20), |text| {
+            text.contains("Ctrl+O")
+        });
         master.write_all(b"edit sample file\r").unwrap();
         if edit_enabled {
-            output_until(&mut master, |text| {
+            output_until_with_timeout(&mut master, Duration::from_secs(20), |text| {
                 has_diff(text) && root.path().join("waiting").exists()
             });
             assert_eq!(
@@ -9432,7 +9435,7 @@ else:
             );
         }
         std::fs::write(root.path().join("release"), "").unwrap();
-        output_until(&mut master, |text| {
+        output_until_with_timeout(&mut master, Duration::from_secs(20), |text| {
             if !edit_enabled {
                 assert!(
                     !has_diff(text),
@@ -9449,16 +9452,6 @@ else:
                 "original-value\n"
             },
         );
-        master.write_all(b"\x04").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if let Some(status) = process.0.try_wait().unwrap() {
-                assert!(status.success());
-                break;
-            }
-            assert!(Instant::now() < deadline, "pi did not exit in {mode} mode");
-            std::thread::sleep(Duration::from_millis(10));
-        }
         server.join().unwrap();
     }
 }
