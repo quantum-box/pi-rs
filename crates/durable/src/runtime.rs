@@ -8313,8 +8313,26 @@ impl Harness {
         }).map(|previous| previous.messages.len());
         // Inline legacy messages predate this commit; their original identities and
         // state cannot be reconstructed. Keep the migration batch unannotated.
+        let legacy_entry_migration =
+            create && old.is_some() && !state.pending_input_entry_ids.is_empty();
+        if legacy_entry_migration
+            && (checkout.is_some()
+                || !state.messages.starts_with(&old.unwrap().messages)
+                || state.resets != old.unwrap().resets)
+        {
+            return Err(crate::transcript::Error::UnsupportedContentBlocks.into());
+        }
         let change = change.map(|change| {
             if create && old.is_some() {
+                if legacy_entry_migration {
+                    let messages = state.messages[old_len..].to_vec();
+                    return TranscriptChange::AppendV2 {
+                        ids: messages.iter().map(|_| Uuid::new_v4()).collect(),
+                        messages,
+                        commit,
+                        origin: state.id,
+                    };
+                }
                 return change;
             }
             match change {
@@ -8595,6 +8613,13 @@ impl Harness {
                         binding.clone()
                     })
                     .collect();
+                for (&index, &message_id) in &state.pending_input_entry_ids {
+                    let position = index
+                        .checked_sub(last.messages.len())
+                        .ok_or(crate::transcript::Error::Corrupt)?;
+                    *ids.get_mut(position)
+                        .ok_or(crate::transcript::Error::Corrupt)? = message_id;
+                }
                 if ids.iter().any(|id| id.is_nil() || !seen.insert(*id)) {
                     return Err(crate::transcript::Error::Corrupt.into());
                 }
@@ -8847,6 +8872,24 @@ impl Harness {
                 crate::transcript::Transcript::new(self.owner.store(), source.transcript_id())
                     .prepare_fork_at(source, state.id)?;
             state.transcript = Some(cursor);
+            Some(batch)
+        } else if legacy_entry_migration {
+            let change = change.ok_or(crate::transcript::Error::Corrupt)?;
+            let records = [
+                (
+                    serde_json::to_value(TranscriptChange::Replace(old.unwrap().messages.clone()))?,
+                    None,
+                ),
+                (
+                    serde_json::to_value(change)?,
+                    (!new_blocks.is_empty())
+                        .then(|| new_blocks.into_iter().map(|(_, binding)| binding).collect()),
+                ),
+            ];
+            let (batch, mut cursors) =
+                crate::transcript::Transcript::new(self.owner.store(), state.id)
+                    .prepare_create_batch(&records)?;
+            state.transcript = cursors.pop();
             Some(batch)
         } else if let Some(change) = change {
             let (batch, cursor) = crate::transcript::Transcript::new(self.owner.store(), state.id)
@@ -40816,6 +40859,78 @@ mod scheduler_tests {
         let h = Harness::open_paused(&path, options(model)).unwrap();
         assert_eq!(h.conversation(id).unwrap().messages, state.messages);
     }
+    #[test]
+    fn input_entry_metadata_survives_legacy_transcript_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let model = Arc::new(GatedModel {
+            started: Arc::new(Semaphore::new(0)),
+            release: Arc::new(Semaphore::new(0)),
+            active: AtomicUsize::new(0),
+            maximum: AtomicUsize::new(0),
+        });
+        let mut h = Harness::open_paused(&path, options(model.clone())).unwrap();
+        let id = h.create_conversation(config()).unwrap();
+        let mut legacy = h.conversation(id).unwrap();
+        legacy.transcript = None;
+        legacy.messages.push(Message::User {
+            content: "legacy".into(),
+        });
+        let store = h.owner.store();
+        let head = store
+            .list(b"durable/transcript/head/")
+            .unwrap()
+            .pop()
+            .unwrap()
+            .0;
+        store
+            .commit(
+                &[],
+                &[
+                    Mutation::Delete { key: head },
+                    Mutation::Put {
+                        key: Harness::key(id),
+                        value: serde_json::to_vec(&legacy).unwrap(),
+                    },
+                ],
+            )
+            .unwrap();
+        let metadata = crate::input_entry::InputEntry {
+            kind: "app.migrated".into(),
+            data: Some(serde_json::Value::Null),
+        };
+        h.submit_with_entry(
+            id,
+            None,
+            "new".into(),
+            AdmissionOptions::default(),
+            metadata.clone(),
+        )
+        .unwrap();
+        drop(h);
+        let h = Harness::open_paused(&path, options(model)).unwrap();
+        let state = h.conversation(id).unwrap();
+        assert!(
+            state
+                .messages
+                .iter()
+                .any(|message| matches!(message, Message::User { content } if content == "legacy"))
+        );
+        assert!(
+            state
+                .messages
+                .iter()
+                .any(|message| matches!(message, Message::User { content } if content == "new"))
+        );
+        let cursor = h.session_entries_start(id).unwrap();
+        let tree = h.session_tree(&cursor).unwrap();
+        let entry = tree.entries.iter().find_map(|node| match &node.entry {
+            SessionEntry::Message(entry) if matches!(&entry.message, Message::User { content } if content == "new") => Some(entry),
+            _ => None,
+        }).unwrap();
+        assert_eq!(entry.input_entry.as_ref(), Some(&metadata));
+    }
+
     #[test]
     fn snapshots_and_forks_share_message_storage() {
         let dir = tempfile::tempdir().unwrap();

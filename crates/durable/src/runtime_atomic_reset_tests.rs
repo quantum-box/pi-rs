@@ -1335,7 +1335,19 @@ fn post_failure_candidate_places_resets_and_replacement_in_one_commit() {
     h.set_after_failed_run(id, AfterFailedRun::Continue)
         .unwrap();
     let failed = h.submit(id, None, "active".into()).unwrap();
-    let replacement = h.submit(id, None, "replacement".into()).unwrap();
+    let metadata = crate::input_entry::InputEntry {
+        kind: "app.replacement".into(),
+        data: Some(serde_json::Value::Null),
+    };
+    let replacement = h
+        .submit_with_entry(
+            id,
+            None,
+            "replacement".into(),
+            AdmissionOptions::default(),
+            metadata.clone(),
+        )
+        .unwrap();
     let (first, _) = h
         .reset_with_blocks(
             id,
@@ -1488,6 +1500,17 @@ fn post_failure_candidate_places_resets_and_replacement_in_one_commit() {
     assert!(
         matches!(actual.messages.last(), Some(Message::User { content }) if content == "replacement")
     );
+    let cursor = h.session_entries_start(id).unwrap();
+    let tree = h.session_tree(&cursor).unwrap();
+    let entry = tree.entries.iter().find_map(|node| match &node.entry {
+        SessionEntry::Message(entry)
+            if matches!(&entry.message, Message::User { content } if content == "replacement") =>
+        {
+            Some(entry)
+        }
+        _ => None,
+    });
+    assert_eq!(entry.unwrap().input_entry.as_ref(), Some(&metadata));
 }
 
 #[test]
