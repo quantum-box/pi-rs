@@ -48,6 +48,12 @@ pub(crate) fn ordered_success() {
     while !directory().join("release").exists() {
         std::thread::sleep(Duration::from_millis(2));
     }
+    if std::env::var_os("PI_RS_FAILURE_FIRST").is_some() {
+        while !directory().join("failure_complete").exists() {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
     std::fs::write(directory().join("success_complete"), b"").unwrap();
 }
 pub(crate) fn ordered_failure() {
@@ -60,10 +66,14 @@ pub(crate) fn ordered_failure() {
         std::thread::sleep(Duration::from_millis(2));
     }
     if std::env::var_os("PI_RS_ORDER_FAIL").is_some() {
-        while !directory().join("success_complete").exists() {
-            std::thread::sleep(Duration::from_millis(2));
+        if std::env::var_os("PI_RS_FAILURE_FIRST").is_some() {
+            std::fs::write(directory().join("failure_complete"), b"").unwrap();
+        } else {
+            while !directory().join("success_complete").exists() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
-        std::thread::sleep(Duration::from_millis(100));
         panic!("ordering failure");
     }
 }
@@ -80,7 +90,7 @@ pub(crate) fn signal_worker() {
     let mut child = std::process::Command::new("/bin/sh");
     child
         .args(["-c", "sleep 2; printf done > \"$1\"", "fixture"])
-        .arg(path.join("grandchild_marker"));
+        .arg(path.join(format!("grandchild_marker-{}", std::process::id())));
     unsafe {
         child.pre_exec(|| {
             if setsid() < 0 {
@@ -127,4 +137,14 @@ pub(crate) fn foreground_read() {
 #[test]
 fn foreground_reader() {
     foreground_read();
+}
+
+#[test]
+fn a_failure() {
+    ordered_failure();
+}
+
+#[test]
+fn b_success() {
+    ordered_success();
 }

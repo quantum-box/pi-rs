@@ -1,6 +1,8 @@
 use std::fs::File;
 use std::io::{IsTerminal, Read, Seek, Write};
 use std::num::NonZeroUsize;
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -45,19 +47,51 @@ struct RunningCase {
     child: Child,
     capture: Option<File>,
     status: Option<ExitStatus>,
+    foreground_signal: Option<UnixStream>,
+    pending_foreground_signal: Option<Instant>,
+    completion: File,
+    completed_at: Option<CompletionTime>,
 }
 
 impl RunningCase {
     fn spawn(name: &str, nocapture: bool) -> std::io::Result<Self> {
         let mut command = Command::new(std::env::current_exe()?);
         command.env(CASE_ENV, name);
-        // A foreground terminal reader must remain in the terminal's
-        // foreground process group, otherwise the kernel sends SIGTTIN.
-        if std::io::stdin().is_terminal() {
-            command.env("PI_RS_TERMINAL_FOREGROUND", "1");
+        // Foreground children share the terminal group. A signal notification
+        // lets the runner distinguish an individually signalled case from
+        // a signal received by the whole terminal group.
+        let (foreground_signal, signal_writer) = if std::io::stdin().is_terminal() {
+            let (reader, writer) = UnixStream::pair()?;
+            reader.set_nonblocking(true)?;
+            let fd = writer.as_raw_fd();
+            command.env("PI_RS_TERMINAL_FOREGROUND_FD", fd.to_string());
+            // SAFETY: fcntl is async-signal-safe in the forked child.
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            (Some(reader), Some(writer))
         } else {
-            command.env_remove("PI_RS_TERMINAL_FOREGROUND");
+            command.env_remove("PI_RS_TERMINAL_FOREGROUND_FD");
             command.process_group(0);
+            (None, None)
+        };
+
+        let completion = tempfile::tempfile()?;
+        let completion_fd = completion.as_raw_fd();
+        command.env("PI_RS_TERMINAL_COMPLETION_FD", completion_fd.to_string());
+        // SAFETY: fcntl is async-signal-safe in the forked child.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fcntl(completion_fd, libc::F_SETFD, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
         }
 
         // Share an offset to preserve stdout/stderr ordering without pipe backpressure.
@@ -70,10 +104,16 @@ impl RunningCase {
                 .stderr(Stdio::from(file.try_clone()?));
             Some(file)
         };
+        let child = command.spawn()?;
+        drop(signal_writer);
         Ok(Self {
-            child: command.spawn()?,
+            child,
             capture,
             status: None,
+            foreground_signal,
+            pending_foreground_signal: None,
+            completion,
+            completed_at: None,
         })
     }
 
@@ -93,6 +133,8 @@ impl RunningCase {
     }
 }
 
+type CompletionTime = (i64, i64);
+type CompletionCandidate = (usize, bool, Option<CompletionTime>);
 type FinishedCase = std::io::Result<(RunningCase, ExitStatus)>;
 type ActiveCase = (&'static str, std::io::Result<RunningCase>);
 
@@ -103,17 +145,61 @@ fn next_finished(active: &mut Vec<ActiveCase>) -> Option<(&'static str, Finished
         if INTERRUPTED.load(Ordering::Relaxed) != 0 {
             return None;
         }
-        let mut first_finished = None;
-        let mut first_failed = None;
+        let mut finished: Vec<CompletionCandidate> = Vec::new();
         for (index, (_, case)) in active.iter_mut().enumerate() {
             let failed = match case {
                 Ok(case) => {
+                    if let Some(reader) = &mut case.foreground_signal {
+                        let mut byte = [0];
+                        if reader.read(&mut byte).is_ok_and(|count| count == 1) {
+                            case.pending_foreground_signal = Some(Instant::now());
+                        }
+                    }
+                    // Give a simultaneous terminal-group signal time to
+                    // reach the runner before resuming a stopped case.
+                    if case
+                        .pending_foreground_signal
+                        .is_some_and(|at| at.elapsed() >= Duration::from_millis(10))
+                    {
+                        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                        // WSTOPPED consumes only the stop notification, so
+                        // Child still owns and reaps the eventual exit status.
+                        let result = unsafe {
+                            libc::waitid(
+                                libc::P_PID,
+                                case.child.id() as libc::id_t,
+                                &mut info,
+                                libc::WNOHANG | libc::WSTOPPED,
+                            )
+                        };
+                        if result == 0 && unsafe { info.si_pid() } != 0 {
+                            if INTERRUPTED.load(Ordering::Relaxed) != 0 {
+                                return None;
+                            }
+                            unsafe { libc::kill(case.child.id() as libc::pid_t, libc::SIGCONT) };
+                            case.pending_foreground_signal = None;
+                        }
+                    }
                     if case.status.is_none() {
                         match case.child.try_wait() {
-                            Ok(status) => case.status = status,
+                            Ok(status) => {
+                                case.status = status;
+                                if status.is_some() {
+                                    let mut bytes = [0u8; 16];
+                                    if case.completion.rewind().is_ok()
+                                        && case.completion.read_exact(&mut bytes).is_ok()
+                                    {
+                                        let seconds =
+                                            i64::from_ne_bytes(bytes[..8].try_into().unwrap());
+                                        let nanos =
+                                            i64::from_ne_bytes(bytes[8..].try_into().unwrap());
+                                        case.completed_at = Some((seconds, nanos));
+                                    }
+                                }
+                            }
                             Err(_) => {
-                                first_failed = Some(index);
-                                break;
+                                finished.push((index, true, None));
+                                continue;
                             }
                         }
                     }
@@ -124,13 +210,15 @@ fn next_finished(active: &mut Vec<ActiveCase>) -> Option<(&'static str, Finished
                 }
                 Err(_) => true,
             };
-            first_finished.get_or_insert(index);
-            if failed {
-                first_failed = Some(index);
-                break;
-            }
+            let completed_at = case.as_ref().ok().and_then(|case| case.completed_at);
+            finished.push((index, failed, completed_at));
         }
-        if let Some(index) = first_finished.or(first_failed) {
+        // A missing timestamp means the process died outside the case wrapper.
+        // Handle such failures before timed completions.
+        if let Some((index, _, _)) = finished
+            .into_iter()
+            .min_by_key(|(index, failed, time)| (time.is_some(), *time, !failed, *index))
+        {
             let (name, case) = active.remove(index);
             let result = case.and_then(|case| {
                 let status = case
@@ -222,33 +310,62 @@ pub(super) fn run(mut cases: Vec<Case>) {
     if let Ok(name) = std::env::var(CASE_ENV) {
         // This is the single-threaded entry point, before any case starts.
         unsafe { std::env::remove_var(CASE_ENV) };
-        if std::env::var_os("PI_RS_TERMINAL_FOREGROUND").is_some() {
-            unsafe { std::env::remove_var("PI_RS_TERMINAL_FOREGROUND") };
+        if let Some(fd) = std::env::var("PI_RS_TERMINAL_FOREGROUND_FD")
+            .ok()
+            .and_then(|fd| fd.parse::<libc::c_int>().ok())
+        {
+            unsafe {
+                std::env::remove_var("PI_RS_TERMINAL_FOREGROUND_FD");
+                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
             for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-                // Forward terminal-group signals to the runner and stay alive
-                // until it has collected this case's descendants.
+                // All operations in this handler are async-signal-safe.
                 unsafe {
                     signal_hook_registry::register(signal, move || {
-                        let parent = libc::getppid();
-                        if parent > 1 {
-                            libc::kill(parent, signal);
-                        }
+                        let byte = signal as u8;
+                        libc::write(fd, (&byte as *const u8).cast(), 1);
+                        libc::kill(libc::getpid(), libc::SIGSTOP);
+                        libc::signal(signal, libc::SIG_DFL);
+                        libc::kill(libc::getpid(), signal);
                     })
                 }
                 .expect("register foreground case signal handler");
+            }
+        }
+        let completion_fd = std::env::var("PI_RS_TERMINAL_COMPLETION_FD")
+            .ok()
+            .and_then(|fd| fd.parse::<libc::c_int>().ok());
+        unsafe {
+            std::env::remove_var("PI_RS_TERMINAL_COMPLETION_FD");
+            if let Some(fd) = completion_fd {
+                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
             }
         }
         let Some((name, test)) = cases.into_iter().find(|(case, _)| *case == name) else {
             fail("unknown terminal case");
         };
         // Use the case name in panic diagnostics as libtest does.
-        if std::thread::Builder::new()
+        let failed = std::thread::Builder::new()
             .name(name.to_owned())
             .spawn(test)
             .expect("start terminal test case")
             .join()
-            .is_err()
-        {
+            .is_err();
+        if let Some(fd) = completion_fd {
+            let mut time: libc::timespec = unsafe { std::mem::zeroed() };
+            if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) } == 0 {
+                let mut bytes = [0u8; 16];
+                // POSIX timespec fields can be narrower on 32-bit platforms.
+                #[allow(clippy::unnecessary_cast)]
+                let seconds = time.tv_sec as i64;
+                #[allow(clippy::unnecessary_cast)]
+                let nanos = time.tv_nsec as i64;
+                bytes[..8].copy_from_slice(&seconds.to_ne_bytes());
+                bytes[8..].copy_from_slice(&nanos.to_ne_bytes());
+                unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
+            }
+        }
+        if failed {
             std::process::exit(101);
         }
         return;
