@@ -11,7 +11,8 @@ use pi_rs_durable::images::{BuiltinImageProcessor, UserImageAdmission};
 use pi_rs_durable::progress;
 use pi_rs_durable::runtime::{
     AdmissionError, AdmissionOptions, CommittedViewCursor, Conversation, ConversationStatusView,
-    Error, InputMode, OnAbort, QueueMode, Scheduler, Status, Submission, ToolAttempt,
+    Error, InputMode, OnAbort, QueueMode, Scheduler, Status, Submission, SubmissionKind,
+    ToolAttempt,
 };
 use pi_rs_durable::tool_progress;
 use pi_rs_durable::worker_activity::WorkerKind;
@@ -54,8 +55,12 @@ impl Turn {
     fn emit_user(&mut self, input: &Submission) -> io::Result<()> {
         let user = submission_message(input);
         let sequence = USER_EVENT_SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1;
-        emit(&json!({"type":"message_start","message":user,"durableUserEventSequence":sequence}))?;
-        emit(&json!({"type":"message_end","message":user,"durableUserEventSequence":sequence}))?;
+        emit(
+            &json!({"type":"message_start","message":user,"durableUserEventSequence":sequence,"durableSubmissionId":input.id}),
+        )?;
+        emit(
+            &json!({"type":"message_end","message":user,"durableUserEventSequence":sequence,"durableSubmissionId":input.id}),
+        )?;
         self.users.push(user);
         Ok(())
     }
@@ -423,7 +428,10 @@ async fn respond(
         }).map_err(|error| error.to_string()),
         "get_foreground_subagent" => foreground_subagent_view(scheduler, id, &request).map(Some),
         "get_messages" => scheduler.conversation(id).map(|state| {
-            let mut data = json!({"messages":messages(&state), "durableUserEventWatermark": USER_EVENT_SEQUENCE.load(Ordering::Relaxed)});
+            let pending_visible_inputs: Vec<_> = state.submissions.iter()
+                .filter(|input| input.kind == SubmissionKind::Input && input.status != Status::Queued && !seen.contains(&input.id))
+                .map(|input| input.id).collect();
+            let mut data = json!({"messages":messages(&state), "durableUserEventWatermark": USER_EVENT_SEQUENCE.load(Ordering::Relaxed), "durablePendingVisibleInputIds":pending_visible_inputs});
             if request["includeNative"] == true {
                 data["nativeMessages"] = json!(state.messages);
             }

@@ -1,6 +1,6 @@
 //! The terminal view over the Durable companion's line-delimited RPC.
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     ffi::OsString,
     io::{BufRead, BufReader, Read},
     process::{Child, ChildStdin, Command, Stdio},
@@ -111,6 +111,7 @@ struct Conversation {
     keybindings_warning: Option<String>,
     awaiting_history: bool,
     pending_events: Vec<Value>,
+    history_pending_inputs: HashSet<Uuid>,
 }
 
 impl Conversation {
@@ -133,6 +134,15 @@ impl Conversation {
             )
         {
             self.pending_events.push(event);
+            return;
+        }
+        if event["type"] == "message_start"
+            && event["message"]["role"] == "user"
+            && let Some(id) = event["durableSubmissionId"]
+                .as_str()
+                .and_then(|value| Uuid::parse_str(value).ok())
+            && self.history_pending_inputs.remove(&id)
+        {
             return;
         }
         match event["type"].as_str() {
@@ -166,6 +176,15 @@ impl Conversation {
                     }
                     Some("get_messages") => {
                         if let Some(messages) = event["data"]["messages"].as_array() {
+                            self.history_pending_inputs =
+                                event["data"]["durablePendingVisibleInputIds"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(|id| {
+                                        id.as_str().and_then(|id| Uuid::parse_str(id).ok())
+                                    })
+                                    .collect();
                             // Already committed regular-screen lines are part of the
                             // terminal scrollback. Append the restored history after
                             // them instead of clearing and repainting that scrollback.
@@ -260,10 +279,13 @@ impl Conversation {
         let overlap = (0..=completed.len().min(history_messages.len()))
             .rev()
             .find(|&count| {
-                history_messages[history_messages.len() - count..]
-                    .iter()
-                    .zip(&completed[..count])
-                    .all(|(a, b)| *a == *b)
+                count == 0
+                    || history_messages.windows(count).any(|window| {
+                        window
+                            .iter()
+                            .zip(&completed[..count])
+                            .all(|(a, b)| *a == *b)
+                    })
             })
             .unwrap_or(0);
         let mut remaining = overlap;
@@ -772,6 +794,66 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_input_suppresses_later_event_by_submission_identity() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        args.tui_mode = Some(TuiMode::Regular);
+        let mut view = View::default();
+        let mut conversation = Conversation {
+            awaiting_history: true,
+            ..Default::default()
+        };
+        let message =
+            json!({"role":"user","content":[{"type":"text","text":"same"}],"timestamp":0});
+        let covered = Uuid::new_v4();
+        let distinct = Uuid::new_v4();
+        conversation.event(&mut view, &mut args, json!({"type":"response","command":"get_messages","success":true,"data":{"messages":[message],"durableUserEventWatermark":0,"durablePendingVisibleInputIds":[covered]}}));
+        conversation.event(&mut view, &mut args, json!({"type":"message_start","message":message,"durableUserEventSequence":1,"durableSubmissionId":covered}));
+        conversation.event(&mut view, &mut args, json!({"type":"message_start","message":message,"durableUserEventSequence":2,"durableSubmissionId":distinct}));
+        assert_eq!(
+            view.lines
+                .iter()
+                .filter(|row| matches!(row, Entry::User(_)))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn history_overlap_preserves_user_assistant_user_order() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        args.tui_mode = Some(TuiMode::Regular);
+        let mut view = View::default();
+        let mut conversation = Conversation {
+            awaiting_history: true,
+            ..Default::default()
+        };
+        let first = json!({"role":"user","content":[{"type":"text","text":"first"}],"timestamp":0});
+        let answer = json!({"role":"assistant","content":[{"type":"text","text":"answer"}],"timestamp":0,"stopReason":"stop"});
+        let last = json!({"role":"user","content":[{"type":"text","text":"last"}],"timestamp":0});
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"message_start","message":first,"durableUserEventSequence":1}),
+        );
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"message_end","message":answer}),
+        );
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"message_start","message":last,"durableUserEventSequence":2}),
+        );
+        let later = json!({"role":"user","content":[{"type":"text","text":"later"}],"timestamp":0});
+        conversation.event(&mut view, &mut args, json!({"type":"response","command":"get_messages","success":true,"data":{"messages":[first,answer,last,later],"durableUserEventWatermark":2}}));
+        assert_eq!(view.lines.len(), 4);
+        assert!(matches!(view.lines[0], Entry::User(_)));
+        assert!(matches!(view.lines[1], Entry::Assistant(_)));
+        assert!(matches!(view.lines[2], Entry::User(_)));
+    }
 
     #[test]
     fn history_overlap_includes_watermarked_user_after_assistant() {

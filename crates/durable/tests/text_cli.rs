@@ -193,6 +193,7 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
         r#"{{"type":"prompt","id":"run","message":"third request"}}"#
     )
     .unwrap();
+    writeln!(stdin, r#"{{"type":"get_messages","id":"history-race"}}"#).unwrap();
     let mut pending_stdin = Some(stdin);
     let stdout = BufReader::new(rpc.stdout.take().unwrap());
     let mut saw_rpc_progress = false;
@@ -244,6 +245,26 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
         .find(|frame| frame["id"] == "history-after-input")
         .unwrap();
     let sequence = user_start["durableUserEventSequence"].as_u64().unwrap();
+    let race_history = rpc_frames
+        .iter()
+        .find(|frame| frame["id"] == "history-race")
+        .unwrap();
+    if race_history["data"]["messages"]
+        .as_array()
+        .unwrap()
+        .contains(&user_start["message"])
+    {
+        assert!(
+            race_history["data"]["durableUserEventWatermark"]
+                .as_u64()
+                .unwrap()
+                >= sequence
+                || race_history["data"]["durablePendingVisibleInputIds"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&user_start["durableSubmissionId"])
+        );
+    }
     assert!(
         sequence
             > rpc_frames[1]["data"]["durableUserEventWatermark"]
