@@ -9148,6 +9148,103 @@ fn mcp_manager_handles_loopback_oauth_sign_in_and_sign_out() {
     );
 }
 
+fn terminal_runner_cli_compatibility() {
+    let exe = std::env::current_exe().unwrap();
+    let run = |arguments: &[&str]| Command::new(&exe).args(arguments).output().unwrap();
+    let name = "gate_waits_for_delayed_bytes_even_if_accepted_socket_was_nonblocking";
+    let output = run(&["--list", "--exact", name, "--format=json"]);
+    assert_eq!(output.status.code(), Some(101));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("only accepted on the nightly compiler")
+    );
+
+    if cfg!(libtest_unstable) {
+        let output = run(&[
+            "-Z",
+            "unstable-options",
+            "--format=json",
+            "--list",
+            "--exact",
+            name,
+        ]);
+        assert!(output.status.success());
+        let events: Vec<serde_json::Value> = output
+            .stdout
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_slice(line).unwrap())
+            .collect();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[1]["name"], name);
+        assert_eq!(events[2]["tests"], 1);
+
+        let output = run(&[
+            "-Z",
+            "unstable-options",
+            "--format=json",
+            "--show-output",
+            "--exact",
+            name,
+        ]);
+        assert!(output.status.success());
+        let events: Vec<serde_json::Value> = output
+            .stdout
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_slice(line).unwrap())
+            .collect();
+        assert_eq!(events.last().unwrap()["event"], "ok");
+
+        let output = Command::new(&exe)
+            .env("PATH", "/nonexistent-pi-terminal-test")
+            .args([
+                "-Z",
+                "unstable-options",
+                "--format=json",
+                "--show-output",
+                "--exact",
+                "mcp_manager_handles_loopback_oauth_sign_in_and_sign_out",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(101));
+        let events: Vec<serde_json::Value> = output
+            .stdout
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_slice(line).unwrap())
+            .collect();
+        assert_eq!(events[2]["event"], "failed");
+        assert!(events[2]["stdout"].as_str().unwrap().contains("panicked"));
+
+        let output = Command::new(&exe)
+            .env("PATH", "/nonexistent-pi-terminal-test")
+            .args([
+                "-Z",
+                "unstable-options",
+                "--fail-fast",
+                "--test-threads=1",
+                "--exact",
+                "mcp_manager_handles_loopback_oauth_sign_in_and_sign_out",
+                "terminal_host",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(101));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("1 failed"));
+        assert!(!stdout.contains("test terminal_host"));
+    } else {
+        let output = run(&["-Z", "unstable-options", "--list"]);
+        assert_eq!(output.status.code(), Some(101));
+    }
+
+    let output = run(&["--show-output", "--exact", name]);
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.find("successes:").unwrap() < stdout.find("test result:").unwrap());
+}
+
 pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
     macro_rules! terminal_trials {
         ($($(#[$attr:meta])* $test:ident,)*) => {
@@ -9156,6 +9253,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
     }
 
     terminal_trials! {
+        terminal_runner_cli_compatibility,
         gate_waits_for_delayed_bytes_even_if_accepted_socket_was_nonblocking,
         rpc_prestart_compaction_finishes_before_agent_start_and_can_abort,
         terminal_streams_live_output_after_rejecting_prestart_summary,

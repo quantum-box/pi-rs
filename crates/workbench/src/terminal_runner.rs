@@ -1,11 +1,12 @@
 use std::fs::File;
-use std::io::{Read, Seek, Write};
+use std::io::{IsTerminal, Read, Seek, Write};
 use std::num::NonZeroUsize;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc;
+use std::time::Instant;
 
 use clap::{ArgAction, CommandFactory, FromArgMatches};
-use libtest_mimic::{Arguments, Failed, FormatSetting, Trial};
+use libtest_mimic::{Arguments, ColorSetting, FormatSetting, Trial};
 
 pub(super) type Case = (&'static str, fn());
 
@@ -89,8 +90,14 @@ pub(super) fn run(mut cases: Vec<Case>) {
         .mut_arg("test", |arg| {
             arg.conflicts_with(clap::builder::Resettable::Reset)
         })
+        .arg(
+            clap::Arg::new("fail-fast")
+                .long("fail-fast")
+                .action(ArgAction::SetTrue),
+        )
         .try_get_matches()
         .unwrap_or_else(|error| argument_error(error));
+    let fail_fast = matches.remove_one::<bool>("fail-fast").unwrap_or(false);
     let filters: Vec<String> = matches
         .remove_many("filter")
         .into_iter()
@@ -98,6 +105,23 @@ pub(super) fn run(mut cases: Vec<Case>) {
         .collect();
     let mut args =
         Arguments::from_arg_matches_mut(&mut matches).unwrap_or_else(|error| argument_error(error));
+    if args.unstable_flags.is_some() && !cfg!(libtest_unstable) {
+        fail("the option `Z` is only accepted on the nightly compiler");
+    }
+    let unstable = cfg!(libtest_unstable) && args.unstable_flags.is_some();
+    if args.format == Some(FormatSetting::Json) && !unstable {
+        fail(
+            "The \"json\" format is only accepted on the nightly compiler with -Z unstable-options",
+        );
+    }
+    if fail_fast && !cfg!(libtest_unstable) {
+        fail("Unrecognized option: 'fail-fast'");
+    }
+    if fail_fast && !unstable {
+        fail(
+            "The \"fail-fast\" flag is only accepted on the nightly compiler with -Z unstable-options",
+        );
+    }
     if args.ignored && args.include_ignored {
         fail("the options --include-ignored and --ignored are mutually exclusive");
     }
@@ -124,91 +148,268 @@ pub(super) fn run(mut cases: Vec<Case>) {
     }
     let nocapture =
         args.nocapture || std::env::var_os("RUST_TEST_NOCAPTURE").is_some_and(|value| value != "0");
-    let show_output = args.show_output;
-    let log = args.logfile.take().map(|path| {
+    let mut log = args.logfile.take().map(|path| {
         eprint!("warning: `--logfile` is deprecated");
-        Arc::new(Mutex::new(
-            File::create(path).unwrap_or_else(|error| fail(error)),
-        ))
+        File::create(path).unwrap_or_else(|error| fail(error))
     });
-    let successes = Arc::new(Mutex::new(Vec::new()));
-    let tests: Vec<_> = cases
+    let total = cases.len();
+    let selected: Vec<_> = cases
         .into_iter()
-        .map(|(name, _)| {
-            let log = log.clone();
-            let successes = Arc::clone(&successes);
-            Trial::test(name, move || {
-                let output = run_case(name, nocapture);
-                let passed = matches!(output, Ok((true, _)));
-                record(log.as_deref(), if passed { "ok" } else { "failed" }, name);
-                let (_, output) = output?;
-                if passed {
-                    if show_output {
-                        successes.lock().unwrap().push((name, output));
-                    }
-                    Ok(())
-                } else {
-                    Err(Failed::from(output))
-                }
-            })
-        })
-        .collect();
-
-    // Libtest ORs positional filters and applies skips to the result.
-    let excluded: Vec<_> = tests
-        .iter()
-        .filter(|test| {
-            args.is_filtered_out(test)
-                || (!filters.is_empty()
-                    && !filters.iter().any(|filter| {
+        .filter(|(name, _)| {
+            let trial = Trial::test(*name, || Ok(()));
+            !args.is_filtered_out(&trial)
+                && (filters.is_empty()
+                    || filters.iter().any(|filter| {
                         if args.exact {
-                            test.name() == filter
+                            *name == filter
                         } else {
-                            test.name().contains(filter)
+                            name.contains(filter)
                         }
                     }))
         })
-        .map(|test| test.name().to_owned())
         .collect();
-    args.skip = excluded;
-    args.exact = true;
+    let filtered = total - selected.len();
+    let json = args.format == Some(FormatSetting::Json);
+    let terse = args.quiet || args.format == Some(FormatSetting::Terse);
+    let color = match args.color.unwrap_or_default() {
+        ColorSetting::Always => true,
+        ColorSetting::Never => false,
+        ColorSetting::Auto => std::io::stdout().is_terminal(),
+    };
 
-    let mut count = 0;
-    for test in tests.iter().filter(|test| !args.is_filtered_out(test)) {
-        if args.list {
-            count += 1;
-            record(log.as_deref(), "test", test.name());
-        } else if args.is_ignored(test) {
-            record(log.as_deref(), "ignored", test.name());
+    if args.list {
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({"type":"suite", "event":"discovery"})
+            );
         }
-    }
-    let conclusion = libtest_mimic::run(&args, tests);
-    if args.list && !args.quiet && args.format != Some(FormatSetting::Terse) {
-        let plural = if count == 1 { "" } else { "s" };
-        if count != 0 {
-            println!();
-        }
-        println!("{count} test{plural}, 0 benchmarks");
-    }
-    let mut successes = successes.lock().unwrap();
-    if !successes.is_empty() {
-        successes.sort_unstable_by_key(|&(name, _)| name);
-        println!("\nsuccesses:");
-        for (name, output) in successes.iter() {
-            if !output.is_empty() {
-                println!("\n---- {name} stdout ----\n{output}");
+        for (name, _) in &selected {
+            record(&mut log, "test", name);
+            if json {
+                let (source, line, col) = source_location(name);
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "type":"test", "event":"discovered", "name":name, "ignore":false,
+                        "ignore_message":"", "source_path":source,
+                        "start_line":line, "start_col":col, "end_line":line,
+                        "end_col":col + name.len()
+                    })
+                );
+            } else {
+                println!("{name}: test");
             }
         }
-        println!("\nsuccesses:");
-        for (name, _) in successes.iter() {
-            println!("    {name}");
+        let count = selected.len();
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "type":"suite", "event":"completed", "tests":count,
+                    "benchmarks":0, "total":count, "ignored":0
+                })
+            );
+        } else if !terse {
+            if count != 0 {
+                println!();
+            }
+            let plural = if count == 1 { "" } else { "s" };
+            println!("{count} test{plural}, 0 benchmarks");
         }
+        return;
     }
-    conclusion.exit_if_failed();
+
+    let start = Instant::now();
+    let count = selected.len();
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({"type":"suite", "event":"started", "test_count":count})
+        );
+    } else {
+        let plural = if count == 1 { "" } else { "s" };
+        println!("\nrunning {count} test{plural}");
+    }
+    let threads = args
+        .test_threads
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
+        .min(count.max(1));
+    let mut pending = selected.into_iter();
+    let (sender, receiver) = mpsc::channel();
+    let mut running = 0;
+    let mut stopped = false;
+    let mut passed = 0;
+    let mut failed = Vec::new();
+    let mut successes = Vec::new();
+    let mut ignored = 0;
+    std::thread::scope(|scope| {
+        loop {
+            while running < threads && !stopped {
+                let Some((name, _)) = pending.next() else {
+                    break;
+                };
+                if args.bench {
+                    ignored += 1;
+                    record(&mut log, "ignored", name);
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::json!({"type":"test", "event":"started", "name":name})
+                        );
+                        println!(
+                            "{}",
+                            serde_json::json!({"type":"test", "event":"ignored", "name":name})
+                        );
+                    } else if terse {
+                        print!("{}", styled("i", "33", color));
+                        std::io::stdout().flush().unwrap();
+                    } else {
+                        println!("test {name} ... {}", styled("ignored", "33", color));
+                    }
+                    continue;
+                }
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::json!({"type":"test", "event":"started", "name":name})
+                    );
+                } else if !terse && threads == 1 {
+                    print!("test {name} ... ");
+                    std::io::stdout().flush().unwrap();
+                }
+                let sender = sender.clone();
+                scope.spawn(move || {
+                    let result = run_case(name, nocapture);
+                    let _ = sender.send((name, result));
+                });
+                running += 1;
+            }
+            if running == 0 {
+                break;
+            }
+            let (name, result) = receiver.recv().expect("terminal case result");
+            running -= 1;
+            let (ok, output) = result.unwrap_or_else(|error| (false, error.to_string()));
+            record(&mut log, if ok { "ok" } else { "failed" }, name);
+            if json {
+                let mut event = serde_json::json!({"type":"test", "name":name, "event":if ok {"ok"} else {"failed"}});
+                if !output.is_empty() && (!ok || args.show_output) {
+                    event["stdout"] = output.clone().into();
+                }
+                println!("{event}");
+            } else if terse {
+                print!(
+                    "{}",
+                    styled(
+                        if ok { "." } else { "F" },
+                        if ok { "32" } else { "31" },
+                        color
+                    )
+                );
+                std::io::stdout().flush().unwrap();
+            } else {
+                if threads != 1 {
+                    print!("test {name} ... ");
+                }
+                println!(
+                    "{}",
+                    styled(
+                        if ok { "ok" } else { "FAILED" },
+                        if ok { "32" } else { "31" },
+                        color
+                    )
+                );
+            }
+            if ok {
+                passed += 1;
+                if args.show_output {
+                    successes.push((name, output));
+                }
+            } else {
+                stopped = fail_fast;
+                failed.push((name, output));
+            }
+        }
+    });
+
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "type":"suite", "event":if failed.is_empty() {"ok"} else {"failed"},
+                "passed":passed, "failed":failed.len(), "ignored":ignored,
+                "measured":0, "filtered_out":filtered, "exec_time":start.elapsed().as_secs_f64()
+            })
+        );
+    } else {
+        successes.sort_unstable_by_key(|(name, _)| *name);
+        failed.sort_unstable_by_key(|(name, _)| *name);
+        print_results("successes", &successes);
+        print_results("failures", &failed);
+        println!(
+            "\ntest result: {}. {passed} passed; {} failed; {ignored} ignored; 0 measured; {filtered} filtered out; finished in {:.2}s\n",
+            styled(
+                if failed.is_empty() { "ok" } else { "FAILED" },
+                if failed.is_empty() { "32" } else { "31" },
+                color
+            ),
+            failed.len(),
+            start.elapsed().as_secs_f64()
+        );
+    }
+    if !failed.is_empty() {
+        std::process::exit(101);
+    }
 }
 
-fn record(log: Option<&Mutex<File>>, status: &str, name: &str) {
+fn styled(value: &str, color_code: &str, enabled: bool) -> String {
+    if enabled {
+        format!("\x1b[{color_code}m{value}\x1b[0m")
+    } else {
+        value.to_owned()
+    }
+}
+
+fn print_results(label: &str, results: &[(&str, String)]) {
+    if results.is_empty() {
+        return;
+    }
+    println!("\n{label}:");
+    for (name, output) in results {
+        if !output.is_empty() {
+            println!("\n---- {name} stdout ----\n{output}");
+        }
+    }
+    println!("\n{label}:");
+    for (name, _) in results {
+        println!("    {name}");
+    }
+}
+
+fn source_location(name: &str) -> (&'static str, usize, usize) {
+    for (source, path) in [
+        (
+            include_str!("../tests/terminal.rs"),
+            "crates/workbench/tests/terminal.rs",
+        ),
+        (
+            include_str!("terminal_test.rs"),
+            "crates/workbench/src/terminal_test.rs",
+        ),
+    ] {
+        let needle = format!("fn {name}(");
+        for (line, text) in source.lines().enumerate() {
+            if let Some(index) = text.find(&needle) {
+                return (path, line + 1, index + 4);
+            }
+        }
+    }
+    ("", 0, 0)
+}
+
+fn record(log: &mut Option<File>, status: &str, name: &str) {
     if let Some(log) = log {
-        writeln!(log.lock().unwrap(), "{status} {name}").unwrap_or_else(|error| fail(error));
+        writeln!(log, "{status} {name}").unwrap_or_else(|error| fail(error));
     }
 }
