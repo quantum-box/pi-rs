@@ -563,7 +563,10 @@ impl pi_rs_durable::async_task_tool::DurableAsyncTool for ImageHostTool {
             admission: self.admission.clone(),
             options: Default::default(),
             notify: None,
-            entry: None,
+            entry: Some(pi_rs_durable::input_entry::InputEntry {
+                kind: "app.host-image".into(),
+                data: Some(json!(null)),
+            }),
         };
         tokio::try_join!(
             host.submit_fitted_user_blocks(request()),
@@ -692,8 +695,43 @@ async fn checkpointable_tool_stages_concurrent_duplicate_image_input_once() {
             .as_ref()
             .is_some_and(|value| value.blocks[0]["data"] == "bmV3")
     }));
+    let image_input = state
+        .submissions
+        .iter()
+        .find(|input| input.request_id.as_deref() == Some("image-from-tool"))
+        .unwrap();
+    let binding = image_input.input_entry.as_ref().unwrap();
+    assert_eq!(binding.entry.kind, "app.host-image");
+    assert_eq!(binding.entry.data, Some(json!(null)));
+    assert_eq!(
+        binding.message_id,
+        image_input.input_blocks.as_ref().unwrap().message_id
+    );
+    let message_id = binding.message_id;
     assert_eq!(processor.0.lock().unwrap().as_slice(), &[12]);
     driver.shutdown().unwrap();
+    scheduler.shutdown().await.unwrap();
+    let reopened = Scheduler::open_with_provider_adapter(
+        &path,
+        options(),
+        Default::default(),
+        Arc::new(Adapter::default()),
+    )
+    .unwrap();
+    let state = reopened.conversation(id).unwrap();
+    let input = state
+        .submissions
+        .iter()
+        .find(|input| input.request_id.as_deref() == Some("image-from-tool"))
+        .unwrap();
+    let binding = input.input_entry.as_ref().unwrap();
+    assert_eq!(binding.message_id, message_id);
+    assert_eq!(binding.entry.data, Some(json!(null)));
+    assert_eq!(
+        input.input_blocks.as_ref().unwrap().blocks[0]["data"],
+        "bmV3"
+    );
+    reopened.shutdown().await.unwrap();
 }
 
 #[tokio::test]
