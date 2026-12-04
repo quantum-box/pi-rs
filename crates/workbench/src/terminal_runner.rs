@@ -1,7 +1,7 @@
 use std::fs::File;
 use std::io::{IsTerminal, Read, Seek, Write};
 use std::num::NonZeroUsize;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -51,6 +51,7 @@ struct RunningCase {
     pending_foreground_signal: Option<Instant>,
     completion: File,
     completed_at: Option<CompletionTime>,
+    exit_token: Option<u64>,
 }
 
 impl RunningCase {
@@ -63,6 +64,14 @@ impl RunningCase {
         let (foreground_signal, signal_writer) = if std::io::stdin().is_terminal() {
             let (reader, writer) = UnixStream::pair()?;
             reader.set_nonblocking(true)?;
+            // Keep the control channel away from the descriptors commonly
+            // closed by test cases, when the process limit permits it.
+            let high_fd = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 256) };
+            let writer = if high_fd >= 0 {
+                unsafe { UnixStream::from_raw_fd(high_fd) }
+            } else {
+                writer
+            };
             let fd = writer.as_raw_fd();
             command.env("PI_RS_TERMINAL_FOREGROUND_FD", fd.to_string());
             // SAFETY: fcntl is async-signal-safe in the forked child.
@@ -114,6 +123,7 @@ impl RunningCase {
             pending_foreground_signal: None,
             completion,
             completed_at: None,
+            exit_token: None,
         })
     }
 
@@ -140,11 +150,15 @@ type ActiveCase = (&'static str, std::io::Result<RunningCase>);
 
 static INTERRUPTED: AtomicI32 = AtomicI32::new(0);
 
-fn next_finished(active: &mut Vec<ActiveCase>) -> Option<(&'static str, FinishedCase)> {
+fn next_finished(
+    active: &mut Vec<ActiveCase>,
+    exit_order: &mut super::terminal_exit_order::ExitOrder,
+) -> Option<(&'static str, FinishedCase)> {
     loop {
         if INTERRUPTED.load(Ordering::Relaxed) != 0 {
             return None;
         }
+        exit_order.collect();
         let mut finished: Vec<CompletionCandidate> = Vec::new();
         for (index, (_, case)) in active.iter_mut().enumerate() {
             let failed = match case {
@@ -176,7 +190,15 @@ fn next_finished(active: &mut Vec<ActiveCase>) -> Option<(&'static str, Finished
                             if INTERRUPTED.load(Ordering::Relaxed) != 0 {
                                 return None;
                             }
-                            unsafe { libc::kill(case.child.id() as libc::pid_t, libc::SIGCONT) };
+                            let root = case.child.id() as libc::pid_t;
+                            let processes = stop_process_tree(vec![root]);
+                            for pid in processes.into_iter().rev().filter(|pid| *pid != root) {
+                                unsafe { libc::kill(pid, libc::SIGKILL) };
+                            }
+                            if INTERRUPTED.load(Ordering::Relaxed) != 0 {
+                                return None;
+                            }
+                            unsafe { libc::kill(root, libc::SIGCONT) };
                             case.pending_foreground_signal = None;
                         }
                     }
@@ -213,13 +235,40 @@ fn next_finished(active: &mut Vec<ActiveCase>) -> Option<(&'static str, Finished
             let completed_at = case.as_ref().ok().and_then(|case| case.completed_at);
             finished.push((index, failed, completed_at));
         }
-        // A missing timestamp means the process died outside the case wrapper.
-        // Handle such failures before timed completions.
-        if let Some((index, _, _)) = finished
-            .into_iter()
-            .min_by_key(|(index, failed, time)| (time.is_some(), *time, !failed, *index))
-        {
+        exit_order.collect();
+        let watched = finished.iter().all(|(index, _, _)| {
+            active[*index]
+                .1
+                .as_ref()
+                .ok()
+                .and_then(|case| case.exit_token.and_then(|token| exit_order.order(token)))
+                .is_some()
+        });
+        let all_timed = finished.iter().all(|(_, _, time)| time.is_some());
+        let next = if all_timed {
+            finished
+                .into_iter()
+                .min_by_key(|(index, _, time)| (*time, *index))
+        } else if watched {
+            finished.into_iter().min_by_key(|(index, _, _)| {
+                exit_order
+                    .order(active[*index].1.as_ref().unwrap().exit_token.unwrap())
+                    .unwrap()
+            })
+        } else {
+            // Preserve the previous fallback where OS exit notifications are
+            // unavailable or a process could not be registered.
+            finished
+                .into_iter()
+                .min_by_key(|(index, failed, time)| (time.is_some(), *time, !failed, *index))
+        };
+        if let Some((index, _, _)) = next {
             let (name, case) = active.remove(index);
+            if let Ok(case) = &case
+                && let Some(token) = case.exit_token
+            {
+                exit_order.forget(token);
+            }
             let result = case.and_then(|case| {
                 let status = case
                     .status
@@ -232,18 +281,8 @@ fn next_finished(active: &mut Vec<ActiveCase>) -> Option<(&'static str, Finished
     }
 }
 
-fn cancel_cases(mut active: Vec<ActiveCase>) {
-    // Stop case leaders before inspecting descendants so they cannot create
-    // additional children while the process tree is being collected.
-    let mut processes: Vec<libc::pid_t> = active
-        .iter()
-        .filter_map(|(_, case)| {
-            case.as_ref()
-                .ok()
-                .filter(|case| case.status.is_none())
-                .map(|case| case.child.id() as libc::pid_t)
-        })
-        .collect();
+fn stop_process_tree(mut processes: Vec<libc::pid_t>) -> Vec<libc::pid_t> {
+    // Freeze each generation before discovering its children.
     for pid in &processes {
         unsafe { libc::kill(*pid, libc::SIGSTOP) };
     }
@@ -278,6 +317,20 @@ fn cancel_cases(mut active: Vec<ActiveCase>) {
             break;
         }
     }
+    processes
+}
+
+fn cancel_cases(mut active: Vec<ActiveCase>) {
+    let roots = active
+        .iter()
+        .filter_map(|(_, case)| {
+            case.as_ref()
+                .ok()
+                .filter(|case| case.status.is_none())
+                .map(|case| case.child.id() as libc::pid_t)
+        })
+        .collect();
+    let processes = stop_process_tree(roots);
     for pid in processes.iter().rev() {
         unsafe { libc::kill(*pid, libc::SIGKILL) };
     }
@@ -318,13 +371,22 @@ pub(super) fn run(mut cases: Vec<Case>) {
                 std::env::remove_var("PI_RS_TERMINAL_FOREGROUND_FD");
                 libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
             }
+            let mut identity: libc::stat = unsafe { std::mem::zeroed() };
+            let valid_identity = unsafe { libc::fstat(fd, &mut identity) } == 0;
             for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
                 // All operations in this handler are async-signal-safe.
                 unsafe {
                     signal_hook_registry::register(signal, move || {
+                        let mut current: libc::stat = std::mem::zeroed();
                         let byte = signal as u8;
-                        libc::write(fd, (&byte as *const u8).cast(), 1);
-                        libc::kill(libc::getpid(), libc::SIGSTOP);
+                        if valid_identity
+                            && libc::fstat(fd, &mut current) == 0
+                            && current.st_dev == identity.st_dev
+                            && current.st_ino == identity.st_ino
+                            && libc::write(fd, (&byte as *const u8).cast(), 1) == 1
+                        {
+                            libc::kill(libc::getpid(), libc::SIGSTOP);
+                        }
                         libc::signal(signal, libc::SIG_DFL);
                         libc::kill(libc::getpid(), signal);
                     })
@@ -587,6 +649,7 @@ pub(super) fn run(mut cases: Vec<Case>) {
         .min(count.max(1));
     let mut pending = selected.into_iter();
     let mut active: Vec<ActiveCase> = Vec::new();
+    let mut exit_order = super::terminal_exit_order::ExitOrder::new();
     let mut passed = 0;
     let mut failed = Vec::new();
     let mut successes = Vec::new();
@@ -632,7 +695,11 @@ pub(super) fn run(mut cases: Vec<Case>) {
                 print!("test {name} ... ");
                 std::io::stdout().flush().unwrap();
             }
-            active.push((name, RunningCase::spawn(name, nocapture)));
+            let mut case = RunningCase::spawn(name, nocapture);
+            if let Ok(case) = &mut case {
+                case.exit_token = exit_order.watch(case.child.id());
+            }
+            active.push((name, case));
         }
         if INTERRUPTED.load(Ordering::Relaxed) != 0 {
             cancel_cases(std::mem::take(&mut active));
@@ -649,7 +716,7 @@ pub(super) fn run(mut cases: Vec<Case>) {
         if active.is_empty() {
             break;
         }
-        let Some((name, result)) = next_finished(&mut active) else {
+        let Some((name, result)) = next_finished(&mut active, &mut exit_order) else {
             continue;
         };
         if fail_fast && !result.as_ref().is_ok_and(|(_, status)| status.success()) {

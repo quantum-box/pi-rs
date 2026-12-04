@@ -51,6 +51,8 @@ fn terminal_autocomplete_process() {
 mod native_libtest;
 
 #[cfg(unix)]
+mod terminal_exit_order;
+#[cfg(unix)]
 mod terminal_runner;
 
 #[cfg(unix)]

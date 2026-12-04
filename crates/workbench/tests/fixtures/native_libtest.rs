@@ -55,6 +55,9 @@ pub(crate) fn ordered_success() {
         std::thread::sleep(Duration::from_millis(100));
     }
     std::fs::write(directory().join("success_complete"), b"").unwrap();
+    if std::env::var_os("PI_RS_EXIT_SUCCESS").is_some() {
+        std::process::exit(0);
+    }
 }
 pub(crate) fn ordered_failure() {
     std::fs::write(
@@ -101,6 +104,30 @@ pub(crate) fn signal_worker() {
         });
     }
     let mut child = child.spawn().unwrap();
+    if let Some(limit) = std::env::var_os("PI_RS_TEST_CLOSE_FDS")
+        .and_then(|value| value.into_string().ok())
+        .and_then(|value| value.parse::<i32>().ok())
+    {
+        unsafe extern "C" {
+            fn close(fd: i32) -> i32;
+        }
+        for fd in 3..=limit {
+            unsafe {
+                close(fd);
+            }
+        }
+        if limit >= 256 {
+            use std::os::fd::AsRawFd;
+            unsafe extern "C" {
+                fn dup2(old: i32, new: i32) -> i32;
+            }
+            let replacement = std::fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/null")
+                .unwrap();
+            assert_eq!(unsafe { dup2(replacement.as_raw_fd(), 256) }, 256);
+        }
+    }
     std::fs::write(
         path.join(format!("started-{}", std::process::id())),
         child.id().to_string(),

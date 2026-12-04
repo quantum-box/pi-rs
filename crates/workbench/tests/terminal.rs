@@ -9332,7 +9332,7 @@ fn terminal_runner_cli_compatibility() {
         terminal_runner_order_and_signals(native, &exe);
         foreground_signal_cleanup(&exe);
     }
-    foreground_individual_signal(&exe);
+    foreground_individual_signal(&exe, flag_supported);
 
     let output = run(&["--show-output", "--exact", name]);
     assert!(output.status.success());
@@ -9421,7 +9421,12 @@ fn compare_foreground_terminal(native: &str, exe: &std::path::Path) {
 
 fn foreground_signal_cleanup(exe: &std::path::Path) {
     use std::os::unix::process::{CommandExt, ExitStatusExt};
-    for fail_fast in [false, true] {
+    for (fd_limit, fail_fast) in [
+        (None, false),
+        (None, true),
+        (Some(255), false),
+        (Some(255), true),
+    ] {
         let root = tempfile::tempdir().unwrap();
         let mut master = -1;
         let mut slave = -1;
@@ -9448,6 +9453,9 @@ fn foreground_signal_cleanup(exe: &std::path::Path) {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave));
+        if let Some(limit) = fd_limit {
+            command.env("PI_RS_TEST_CLOSE_FDS", limit.to_string());
+        }
         if fail_fast {
             command.arg("--fail-fast");
         }
@@ -9484,83 +9492,120 @@ fn foreground_signal_cleanup(exe: &std::path::Path) {
     }
 }
 
-fn foreground_individual_signal(exe: &std::path::Path) {
+fn foreground_individual_signal(exe: &std::path::Path, flag_supported: bool) {
     use std::os::unix::process::CommandExt;
-    let root = tempfile::tempdir().unwrap();
-    let mut master = -1;
-    let mut slave = -1;
-    assert_eq!(
-        unsafe {
-            libc::openpty(
-                &mut master,
-                &mut slave,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        },
-        0
-    );
-    let mut master = unsafe { File::from_raw_fd(master) };
-    let slave = unsafe { File::from_raw_fd(slave) };
-    let flags = unsafe { libc::fcntl(master.as_raw_fd(), libc::F_GETFL) };
-    assert_eq!(
-        unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
-        0
-    );
-    let mut command = Command::new(exe);
-    command
-        .env("PI_RS_LIBTEST_FIXTURE_DIR", root.path())
-        .env("PI_RS_RUNNER_SCENARIO", "signal")
-        .args(["--nocapture", "--test-threads=2", "--color=never"])
-        .stdin(Stdio::from(slave.try_clone().unwrap()))
-        .stdout(Stdio::from(slave.try_clone().unwrap()))
-        .stderr(Stdio::from(slave));
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as libc::c_ulong, 0) < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    let mut process = Process(command.spawn().unwrap());
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let pids = loop {
-        let pids: Vec<i32> = std::fs::read_dir(root.path())
-            .unwrap()
-            .filter_map(|entry| {
-                entry
-                    .unwrap()
-                    .file_name()
-                    .to_string_lossy()
-                    .strip_prefix("started-")?
-                    .parse()
-                    .ok()
-            })
-            .collect();
-        if pids.len() == 2 {
-            break pids;
+    for (fd_limit, fail_fast) in [
+        (None, false),
+        (Some(255), false),
+        (Some(255), true),
+        (Some(4095), false),
+        (Some(4095), true),
+    ] {
+        if fail_fast && !flag_supported {
+            continue;
         }
-        assert!(
-            Instant::now() < deadline,
-            "individual signal fixture timed out"
+        let root = tempfile::tempdir().unwrap();
+        let mut master = -1;
+        let mut slave = -1;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0
         );
-        std::thread::sleep(Duration::from_millis(5));
-    };
-    unsafe {
-        libc::kill(pids[0], libc::SIGINT);
+        let mut master = unsafe { File::from_raw_fd(master) };
+        let slave = unsafe { File::from_raw_fd(slave) };
+        let flags = unsafe { libc::fcntl(master.as_raw_fd(), libc::F_GETFL) };
+        assert_eq!(
+            unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
+            0
+        );
+        let mut command = Command::new(exe);
+        command
+            .env("PI_RS_LIBTEST_FIXTURE_DIR", root.path())
+            .env("PI_RS_RUNNER_SCENARIO", "signal")
+            .args(["--nocapture", "--test-threads=2", "--color=never"])
+            .stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(Stdio::from(slave.try_clone().unwrap()))
+            .stderr(Stdio::from(slave));
+        if let Some(limit) = fd_limit {
+            command.env("PI_RS_TEST_CLOSE_FDS", limit.to_string());
+        }
+        if fail_fast {
+            command
+                .env("RUSTC_BOOTSTRAP", "0")
+                .args(["-Z", "unstable-options", "--fail-fast"]);
+        }
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as libc::c_ulong, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut process = Process(command.spawn().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let pids = loop {
+            let pids: Vec<i32> = std::fs::read_dir(root.path())
+                .unwrap()
+                .filter_map(|entry| {
+                    entry
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .strip_prefix("started-")?
+                        .parse()
+                        .ok()
+                })
+                .collect();
+            if pids.len() == 2 {
+                break pids;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "individual signal fixture timed out"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        unsafe {
+            libc::kill(pids[0], libc::SIGINT);
+        }
+        output_until_with_timeout(&mut master, Duration::from_secs(10), |text| {
+            if fail_fast {
+                text.contains("0 passed; 1 failed")
+            } else {
+                text.contains("1 passed; 1 failed")
+            }
+        });
+        drop(master);
+        assert_eq!(process.0.wait().unwrap().code(), Some(101));
+        if fail_fast {
+            std::thread::sleep(Duration::from_millis(2200));
+        }
+        assert_eq!(
+            root.path()
+                .join(format!("grandchild_marker-{}", pids[1]))
+                .exists(),
+            !fail_fast
+        );
+        // When the notification remains available, cleanup must also stop the
+        // detached descendant of the individually signalled case.
+        if fd_limit != Some(4095) {
+            assert!(
+                !root
+                    .path()
+                    .join(format!("grandchild_marker-{}", pids[0]))
+                    .exists()
+            );
+        }
     }
-    output_until_with_timeout(&mut master, Duration::from_secs(10), |text| {
-        text.contains("1 passed; 1 failed")
-    });
-    assert!(
-        root.path()
-            .join(format!("grandchild_marker-{}", pids[1]))
-            .exists()
-    );
-    drop(master);
-    assert_eq!(process.0.wait().unwrap().code(), Some(101));
 }
 
 fn terminal_runner_order_and_signals(native: &str, exe: &std::path::Path) {
@@ -9574,13 +9619,17 @@ fn terminal_runner_order_and_signals(native: &str, exe: &std::path::Path) {
         }
     };
 
-    for (fail, reverse, failure_first) in [
-        (true, false, false),
-        (false, false, false),
-        (true, true, false),
-        (false, true, false),
-        (true, false, true),
-        (true, true, true),
+    for (fail, reverse, failure_first, exit_success) in [
+        (true, false, false, false),
+        (false, false, false, false),
+        (true, true, false, false),
+        (false, true, false, false),
+        (true, false, true, false),
+        (true, true, true, false),
+        (true, false, true, true),
+        (true, true, true, true),
+        (true, false, false, true),
+        (true, true, false, true),
     ] {
         let root = tempfile::tempdir().unwrap();
         let mut command = Command::new(exe);
@@ -9597,6 +9646,9 @@ fn terminal_runner_order_and_signals(native: &str, exe: &std::path::Path) {
         }
         if failure_first {
             command.env("PI_RS_FAILURE_FIRST", "1");
+        }
+        if exit_success {
+            command.env("PI_RS_EXIT_SUCCESS", "1");
         }
         command.stdout(std::process::Stdio::piped());
         let child = command.spawn().unwrap();
@@ -9628,7 +9680,14 @@ fn terminal_runner_order_and_signals(native: &str, exe: &std::path::Path) {
         let output = child.wait_with_output().unwrap();
         assert_eq!(output.status.success(), !fail);
         assert_eq!(root.path().join("queued").exists(), !fail);
-        if fail {
+        if fail && exit_success {
+            let summary = if failure_first {
+                "0 passed; 1 failed"
+            } else {
+                "1 passed; 1 failed"
+            };
+            assert!(String::from_utf8_lossy(&output.stdout).contains(summary));
+        } else if fail {
             let root_native = tempfile::tempdir().unwrap();
             std::fs::write(root_native.path().join("release"), b"").unwrap();
             let mut command = Command::new(native);
