@@ -762,7 +762,7 @@ for line in sys.stdin:
             print(json.dumps({'type':'message_start','message':live,'durableUserEventSequence':2}), flush=True)
         while not os.path.exists(os.environ['TEST_RELEASE_HISTORY']):
             time.sleep(0.01)
-        data = {'messages':[{'role':'user','content':[{'type':'text','text':'FIRST_HISTORY'}]},{'role':'user','content':[{'type':'text','text':'SECOND_HISTORY'}]},{'role':'user','content':[{'type':'text','text':'THIRD_HISTORY'}]}, assistant, live]}
+        data = {'messages':[{'role':'user','content':[{'type':'text','text':'FIRST_HISTORY'}]},{'role':'user','content':[{'type':'text','text':'SECOND_HISTORY'}]},{'role':'user','content':[{'type':'text','text':'THIRD_HISTORY'}]}, assistant, {'role':'toolResult'}, live]}
         if not legacy: data['durableUserEventWatermark'] = 1
         print(json.dumps({'type':'response','command':'get_messages','success':True,'data':data}), flush=True)
 "##).unwrap();

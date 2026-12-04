@@ -251,13 +251,19 @@ impl Conversation {
                 }
             })
             .collect();
-        let overlap = (0..=completed.len().min(history.len()))
+        // Tool results have their own execution events and do not correspond
+        // to the user/assistant message events matched below.
+        let history_messages: Vec<_> = history
+            .iter()
+            .filter(|message| matches!(message["role"].as_str(), Some("user" | "assistant")))
+            .collect();
+        let overlap = (0..=completed.len().min(history_messages.len()))
             .rev()
             .find(|&count| {
-                history[history.len() - count..]
+                history_messages[history_messages.len() - count..]
                     .iter()
                     .zip(&completed[..count])
-                    .all(|(a, b)| a == *b)
+                    .all(|(a, b)| *a == *b)
             })
             .unwrap_or(0);
         let mut remaining = overlap;
@@ -788,7 +794,7 @@ mod tests {
             &mut args,
             json!({"type":"message_start","message":user,"durableUserEventSequence":1}),
         );
-        conversation.event(&mut view, &mut args, json!({"type":"response","command":"get_messages","success":true,"data":{"messages":[assistant,user],"durableUserEventWatermark":1}}));
+        conversation.event(&mut view, &mut args, json!({"type":"response","command":"get_messages","success":true,"data":{"messages":[assistant,{"role":"toolResult"},user],"durableUserEventWatermark":1}}));
         assert_eq!(view.lines.len(), 2);
     }
 
