@@ -3989,9 +3989,13 @@ version replacement, cross-scope revision overrides, inherited resource deltas,
 deleted-source cleanup and the existing transient/offline behaviors.
 
 Package updates reconcile both user and trusted-project declarations even when
-the project shadows a different revision of the same source. Exact duplicate
-sources share a cache and are updated once; transient command-line packages are
-refreshed through startup rather than persisted update.
+the project shadows a different revision of the same source. A project
+`autoload: false` declaration with a matching user package applies resource
+filters to the user install, so `pi update` updates the user source and skips
+the project declaration. Project declarations without a matching user package
+remain eligible for update. This follows [upstream package update selection](https://github.com/earendil-works/pi/blob/153cf33133cc682c5a8cfb1c0965d36a4e82d7a0/packages/coding-agent/src/core/package-manager.ts#L1196-L1214).
+pi-rs has no separate package update availability check. Exact duplicate sources
+share a cache and update once. Startup refreshes transient command-line packages.
 
 ### MCP reconnect checkpoint
 
