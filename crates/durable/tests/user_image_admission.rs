@@ -1839,3 +1839,63 @@ async fn image_input_entry_keeps_metadata_and_blocks_across_reopen_and_fork() {
         assert_eq!(entry.blocks.as_ref().unwrap()[1]["data"], "bmV3");
     }
 }
+
+#[tokio::test]
+async fn staged_image_entry_survives_reopen_and_is_placed_with_blocks() {
+    use pi_rs_durable::{
+        input_entry::InputEntry,
+        runtime::{InputMode, Scheduler, Status},
+    };
+    use std::num::NonZeroUsize;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let adapter = Arc::new(Adapter::default());
+    let fit = UserImageAdmission::new(Arc::new(Processor::default()));
+    let mut scheduler =
+        Scheduler::open_paused_with_provider_adapter(&path, options(), adapter.clone()).unwrap();
+    let id = scheduler.create_conversation(config("first")).unwrap();
+    scheduler.select_provider_adapter(id, true).unwrap();
+    let metadata = InputEntry {
+        kind: "app.staged-image".into(),
+        data: Some(json!(null)),
+    };
+    let result = scheduler
+        .stage_fitted_user_blocks_with_entry(
+            id,
+            vec![json!({"type":"text","text":"staged image"}), image_block()],
+            &fit,
+            InputMode::Steer,
+            metadata.clone(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let submission = scheduler
+        .conversation(id)
+        .unwrap()
+        .submissions
+        .into_iter()
+        .find(|item| item.id == result.submission_id)
+        .unwrap();
+    assert_eq!(submission.status, Status::Queued);
+    assert!(!submission.input_entry.unwrap().placed);
+    scheduler.shutdown().await.unwrap();
+    let mut scheduler =
+        Scheduler::open_paused_with_provider_adapter(&path, options(), adapter).unwrap();
+    scheduler.submit(id, None, "start".into()).unwrap();
+    scheduler.wait(id).await.unwrap();
+    let page = scheduler
+        .session_messages(
+            &scheduler.session_messages_start(id).unwrap(),
+            NonZeroUsize::new(32).unwrap(),
+        )
+        .unwrap();
+    let entry = page
+        .entries
+        .iter()
+        .find(|entry| entry.input_entry.as_ref() == Some(&metadata))
+        .unwrap();
+    assert_eq!(entry.blocks.as_ref().unwrap()[1]["data"], "bmV3");
+    scheduler.shutdown().await.unwrap();
+}

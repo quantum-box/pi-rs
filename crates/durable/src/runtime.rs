@@ -27456,6 +27456,34 @@ impl Scheduler {
         )
     }
 
+    /// Persist an idle text input carrying application entry metadata.
+    pub fn stage_input_with_entry(
+        &mut self,
+        id: Uuid,
+        content: String,
+        mode: InputMode,
+        entry: crate::input_entry::InputEntry,
+    ) -> Result<Uuid, Error> {
+        entry
+            .validate()
+            .map_err(|error| Error::Invalid(error.to_string()))?;
+        self.harness.submit_internal_with_options(
+            id,
+            None,
+            content,
+            AdmissionOptions {
+                mode,
+                on_abort: OnAbort::Keep,
+                ..Default::default()
+            },
+            true,
+            &mut |_| Ok(()),
+            None,
+            None,
+            Some(entry),
+        )
+    }
+
     /// Fit and persist an idle queue input without starting a model run.
     pub async fn stage_fitted_user_blocks(
         &mut self,
@@ -27479,6 +27507,39 @@ impl Scheduler {
                 None,
                 true,
                 None,
+                cancel,
+            )
+            .await
+    }
+
+    /// Fit and persist an idle block input carrying application entry metadata.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn stage_fitted_user_blocks_with_entry(
+        &mut self,
+        id: Uuid,
+        blocks: Vec<serde_json::Value>,
+        admission: &crate::images::UserImageAdmission,
+        mode: InputMode,
+        entry: crate::input_entry::InputEntry,
+        cancel: &CancellationToken,
+    ) -> Result<crate::images::ImageAdmissionResult, Error> {
+        entry
+            .validate()
+            .map_err(|error| Error::Invalid(error.to_string()))?;
+        self.harness
+            .submit_fitted_user_blocks_inner(
+                id,
+                None,
+                blocks,
+                admission,
+                AdmissionOptions {
+                    mode,
+                    on_abort: OnAbort::Keep,
+                    ..Default::default()
+                },
+                None,
+                true,
+                Some(entry),
                 cancel,
             )
             .await

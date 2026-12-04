@@ -812,3 +812,55 @@ async fn retained_input_entry_metadata_survives_abort_and_reopen() {
     assert_eq!(entry.input_entry.as_ref(), Some(&metadata));
     s.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn staged_idle_input_entry_stays_queued_and_is_later_placed() {
+    use pi_rs_durable::{input_entry::InputEntry, runtime::InputMode};
+    use std::num::NonZeroUsize;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let model = Arc::new(ModelBarrier {
+        started: Semaphore::new(0),
+        release: Semaphore::new(0),
+    });
+    let mut s = Scheduler::open(&path, opts(model.clone(), vec![])).unwrap();
+    let id = s.create_conversation(config()).unwrap();
+    let metadata = InputEntry {
+        kind: "app.staged".into(),
+        data: Some(json!(null)),
+    };
+    let staged = s
+        .stage_input_with_entry(id, "staged".into(), InputMode::Steer, metadata.clone())
+        .unwrap();
+    let submission = s
+        .conversation(id)
+        .unwrap()
+        .submissions
+        .into_iter()
+        .find(|item| item.id == staged)
+        .unwrap();
+    assert_eq!(submission.status, Status::Queued);
+    assert!(!submission.input_entry.unwrap().placed);
+    s.shutdown().await.unwrap();
+    let mut s = Scheduler::open(&path, opts(model.clone(), vec![])).unwrap();
+    model.release.add_permits(10);
+    s.submit(id, None, "start".into()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), s.wait(id))
+        .await
+        .unwrap()
+        .unwrap();
+    let page = s
+        .session_messages(
+            &s.session_messages_start(id).unwrap(),
+            NonZeroUsize::new(32).unwrap(),
+        )
+        .unwrap();
+    let staged = page
+        .entries
+        .iter()
+        .find(|entry| matches!(&entry.message, Message::User { content } if content == "staged"))
+        .unwrap();
+    assert_eq!(staged.input_entry.as_ref(), Some(&metadata));
+    s.shutdown().await.unwrap();
+}
