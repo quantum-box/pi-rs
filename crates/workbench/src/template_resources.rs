@@ -1,4 +1,5 @@
 //! Host-controlled prompt template snapshots for native embedding.
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -96,11 +97,13 @@ impl TemplateReadGrants {
                     "duplicate prompt template name: {name}"
                 )));
             }
-            let text = super::prompt_resources::read_optional(path)?.ok_or_else(|| {
-                Error::Config(format!("prompt template is missing: {}", path.display()))
-            })?;
+            let text =
+                super::prompt_resources::read_optional_utf8_resource(path, "prompt resource")?
+                    .ok_or_else(|| {
+                        Error::Config(format!("prompt template is missing: {}", path.display()))
+                    })?;
             total = total
-                .checked_add(text.len())
+                .checked_add(without_bom(&text).len())
                 .ok_or_else(|| Error::Config("prompt templates exceed size limit".into()))?;
             if total > MAX_TOTAL_BYTES {
                 return Err(Error::Config("prompt templates exceed size limit".into()));
@@ -112,7 +115,7 @@ impl TemplateReadGrants {
 }
 
 fn parse_template(path: &Path, name: &str, text: &str) -> Result<PromptTemplate> {
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let normalized = without_bom(text).replace("\r\n", "\n").replace('\r', "\n");
     let mut description = None;
     let mut argument_hint = None;
     let body = if let Some(end) = normalized
@@ -120,16 +123,8 @@ fn parse_template(path: &Path, name: &str, text: &str) -> Result<PromptTemplate>
         .and_then(|rest| rest.find("\n---"))
         .map(|index| index + 3)
     {
-        let yaml = normalized.get(4..=end).unwrap_or_default();
-        // Pi excludes the newline before the closing fence. serde_yaml needs
-        // a final newline to match Pi's block scalar parsing at EOF, so use
-        // the fence's newline only when the YAML does not already end in one.
-        let yaml = if yaml.ends_with("\n\n") {
-            &yaml[..yaml.len() - 1]
-        } else {
-            yaml
-        };
-        let value: serde_yaml::Value = serde_yaml::from_str(yaml)
+        let yaml = yaml_at_fence(normalized.get(4..=end).unwrap_or_default());
+        let value: serde_yaml::Value = serde_yaml::from_str(&yaml)
             .map_err(|error| Error::Config(format!("invalid template frontmatter: {error}")))?;
         description = value
             .get("description")
@@ -165,6 +160,84 @@ fn parse_template(path: &Path, name: &str, text: &str) -> Result<PromptTemplate>
         body,
         path: path.to_owned(),
     })
+}
+
+fn without_bom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
+fn yaml_at_fence(with_fence_newline: &str) -> Cow<'_, str> {
+    let Some(yaml) = with_fence_newline.strip_suffix('\n') else {
+        return Cow::Borrowed(with_fence_newline);
+    };
+    // The last newline belongs to the fence. Supply it to serde_yaml only
+    // when it represents a content line that Pi implicitly terminates.
+    let mut offset = 0;
+    let last_root_line = yaml
+        .split_inclusive('\n')
+        .filter_map(|line| {
+            offset += line.len();
+            let line = line.trim_end_matches('\n');
+            (!line.is_empty() && !line.starts_with(' ')).then_some((line, offset))
+        })
+        .last();
+    if let Some((header, start)) = last_root_line
+        && start < yaml.len()
+        && let Some(indent) = template_keep_indent(header)
+    {
+        let content = &yaml[start..];
+        let final_line = content.rsplit('\n').next().unwrap_or_default();
+        if final_line.bytes().all(|byte| byte == b' ') {
+            let first_text_line = content
+                .split('\n')
+                .find(|line| !line.trim_start_matches(' ').is_empty());
+            if let Some(first) = first_text_line {
+                let indent = indent.unwrap_or(first.len() - first.trim_start_matches(' ').len());
+                if final_line.len() <= indent {
+                    return Cow::Borrowed(yaml.trim_end_matches(' '));
+                }
+            } else {
+                // With no non-space content, Pi keeps line breaks but no
+                // indentation. A partial first line must reach the indent.
+                let breaks = content.bytes().filter(|&byte| byte == b'\n').count();
+                let breaks = breaks.max(usize::from(final_line.len() >= indent.unwrap_or(1)));
+                return Cow::Owned(format!("{}{}", &yaml[..start], "\n".repeat(breaks)));
+            }
+        }
+    }
+    Cow::Borrowed(if yaml.ends_with('\n') {
+        yaml
+    } else {
+        with_fence_newline
+    })
+}
+
+/// Recognize the keep-chomp form of a top-level template metadata field.
+fn template_keep_indent(header: &str) -> Option<Option<usize>> {
+    let (key, value) = header.split_once(':')?;
+    if !value.starts_with([' ', '\t']) {
+        return None;
+    }
+    if !matches!(
+        key.trim_end(),
+        "description"
+            | "argument-hint"
+            | "'description'"
+            | "'argument-hint'"
+            | "\"description\""
+            | "\"argument-hint\""
+    ) {
+        return None;
+    }
+    let marker = value.split_ascii_whitespace().next()?;
+    let flags = marker.strip_prefix(['|', '>'])?;
+    match flags.as_bytes() {
+        [b'+'] => Some(None),
+        [b'+', digit @ b'1'..=b'9'] | [digit @ b'1'..=b'9', b'+'] => {
+            Some(Some((digit - b'0') as usize))
+        }
+        _ => None,
+    }
 }
 
 fn is_js_space(ch: char) -> bool {
