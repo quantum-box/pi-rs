@@ -765,8 +765,16 @@ for line in sys.stdin:
             .args(["--durable", "--tui"]);
         let (mut master, _process) = spawn_capability_test_terminal(&mut command);
         output_until(&mut master, |text| {
-            (!invalid_keys || text.contains("Invalid keybindings file"))
-                && text.contains("Durable session ID 00000000-0000-0000-0000-000000000001")
+            let ready = (!invalid_keys || text.contains("Invalid keybindings file"))
+                && text.contains("Durable session ID 00000000-0000-0000-0000-000000000001");
+            if ready && mode == "regular" {
+                assert!(!text.contains("\x1b[3J"), "scrollback cleared: {text:?}");
+                assert_eq!(
+                    text.matches("Invalid keybindings file").count(),
+                    usize::from(invalid_keys)
+                );
+            }
+            ready
         });
         let deadline = Instant::now() + Duration::from_secs(10);
         while !ready.exists() && Instant::now() < deadline {
