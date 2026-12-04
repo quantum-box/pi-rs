@@ -206,7 +206,12 @@ pub(super) fn run(
                     _ => {}
                 }
                 let settled_operation = match event["type"].as_str() {
-                    Some("agent_settled") if pending_compact.is_none() => {
+                    Some("agent_settled")
+                        if !is_compaction_operation(
+                            &pending_compact,
+                            event["_rpc_operation"].as_u64(),
+                        ) =>
+                    {
                         event["_rpc_operation"].as_u64()
                     }
                     Some("response") if event["command"] == "compact" => pending_compact
@@ -723,7 +728,7 @@ pub(super) fn run(
             && let Some(active) = worker.as_mut()
         {
             let (operation, phase) = active.rpc_phase();
-            if phase == 2 && pending_compact.is_none() {
+            if phase == 2 && !is_compaction_operation(&pending_compact, Some(operation)) {
                 response(&request, Ok(None))?;
                 continue;
             }
@@ -2766,6 +2771,14 @@ fn manual_compaction_end(response: &Value, aborted: bool) -> Value {
     event
 }
 
+fn is_compaction_operation(pending: &Option<Value>, operation: Option<u64>) -> bool {
+    operation.is_some()
+        && pending
+            .as_ref()
+            .and_then(|request| request["_rpc_operation"].as_u64())
+            == operation
+}
+
 fn respond_to_aborts(pending: &mut Vec<(u64, Value)>, operation: Option<u64>) -> Result<()> {
     let mut remaining = Vec::new();
     for (id, request) in pending.drain(..) {
@@ -2870,7 +2883,7 @@ fn forward_event(
         }
         Some("agent_started") => {
             *busy = true;
-            if pending_compact.is_some() {
+            if is_compaction_operation(pending_compact, event["_rpc_operation"].as_u64()) {
                 stream.reset();
                 return emit(json!({"type":"compaction_start","reason":"manual"}));
             }
@@ -2881,7 +2894,9 @@ fn forward_event(
             stream.set_request_thinking(event["thinking"].as_str().map(str::to_owned));
             Ok(())
         }
-        Some("agent_settled") if pending_compact.is_some() => {
+        Some("agent_settled")
+            if is_compaction_operation(pending_compact, event["_rpc_operation"].as_u64()) =>
+        {
             // The compact response ends this operation and releases any
             // abort response waiting for it.
             stream.mark_aborted(event["aborted"] == true);
@@ -4269,6 +4284,40 @@ mod tests {
     }
 
     #[test]
+    fn automatic_run_events_do_not_complete_a_reserved_compaction() {
+        let mut busy = true;
+        let mut abort = vec![(1, json!({"type":"abort","id":"compact-abort"}))];
+        let mut bash = None;
+        let mut compact = Some(json!({"type":"compact","id":"focus","_rpc_operation":1}));
+        let mut stream = super::super::rpc_events::Stream::default();
+        let args = Cli::try_parse_from(["pi"]).unwrap();
+        forward_event(
+            json!({"type":"agent_started","thinking":"off","_rpc_operation":2}),
+            &mut busy,
+            &mut abort,
+            &mut bash,
+            &mut compact,
+            &mut stream,
+            &args,
+        )
+        .unwrap();
+        assert!(stream.rpc_agent_active());
+        forward_event(
+            json!({"type":"agent_settled","success":true,"_rpc_operation":2}),
+            &mut busy,
+            &mut abort,
+            &mut bash,
+            &mut compact,
+            &mut stream,
+            &args,
+        )
+        .unwrap();
+        assert!(compact.is_some());
+        assert_eq!(abort.len(), 1);
+        assert_eq!(abort[0].1["id"], "compact-abort");
+    }
+
+    #[test]
     fn compaction_stays_busy_until_its_completion_response() {
         let mut busy = true;
         let mut abort = vec![
@@ -4280,7 +4329,7 @@ mod tests {
         let mut stream = super::super::rpc_events::Stream::default();
         let args = Cli::try_parse_from(["pi"]).unwrap();
         forward_event(
-            json!({"type":"agent_settled","success":true}),
+            json!({"type":"agent_settled","success":true,"_rpc_operation":0}),
             &mut busy,
             &mut abort,
             &mut bash,

@@ -2108,6 +2108,320 @@ fn abort_cancels_queued_run_during_prestart() {
     server.join().unwrap();
 }
 
+#[cfg(unix)]
+fn startup_discovery_hook(root: &std::path::Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let extension = root.join("discovery.py");
+    std::fs::write(&extension, r##"#!/usr/bin/env python3
+import json, os, pathlib, sys, time
+root = pathlib.Path(os.environ["PI_RS_HOME"])
+if '--pi-rs-extension-v2' in sys.argv:
+    frame = json.loads(sys.stdin.readline())
+    assert frame['request']['type'] == 'discover_resources'
+    (root / 'discovery-started').touch()
+    while not (root / 'release-discovery').exists():
+        time.sleep(0.01)
+    print(json.dumps({'type':'send_message','delivery':'triggerTurn','message':{'customType':'startup','content':'discovery trigger','display':False}}),flush=True)
+    assert json.loads(sys.stdin.readline()) == {'Ok':None}
+    print(json.dumps({'type':'complete','response':{'Ok':{'skillPaths':[],'promptPaths':[],'themePaths':[]}}}),flush=True)
+else:
+    request = json.load(sys.stdin)
+    result = {'id':'discovery','dependencies':[],'commands':[],'tools':[],'resource_discovery_hook':True,'resources_hook_host_calls':True} if request['type'] == 'describe' else request.get('request')
+    print(json.dumps({'version':1,'response':{'Ok':result}}))
+"##).unwrap();
+    std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
+    extension
+}
+
+#[cfg(unix)]
+#[test]
+fn startup_discovery_preserves_reserved_prompt_and_compact_aborts() {
+    for (command, close_stdin) in [
+        ("prompt", false),
+        ("prompt", true),
+        ("compact", false),
+        ("compact", true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let extension = startup_discovery_hook(dir.path());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        std::fs::write(
+            dir.path().join("models.json"),
+            json!({"providers":{"fixture":{
+                "api":"openai-completions","baseUrl":endpoint,"apiKey":"loopback-fixture",
+                "models":[{"id":"fixture-model"}]
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        let (started, model_calls) = mpsc::channel();
+        let (stop_server, stop) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (socket, _) = read_loopback_request(&listener);
+            started.send(()).unwrap();
+            write_loopback_response(
+                socket,
+                "200 OK",
+                "text/event-stream",
+                concat!(
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"trigger answer\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+            );
+            listener.set_nonblocking(true).unwrap();
+            while matches!(stop.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                match listener.accept() {
+                    Ok(_) => {
+                        let _ = started.send(());
+                        break;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("model listener: {error}"),
+                }
+            }
+        });
+        let session = dir.path().join("session.jsonl");
+        let mut rpc = Rpc::start_inner(
+            dir.path(),
+            false,
+            &[
+                "--offline",
+                "--no-skills",
+                "--endpoint",
+                &endpoint,
+                "--provider",
+                "fixture",
+                "--model",
+                "fixture-model",
+                "--session",
+                session.to_str().unwrap(),
+                "--extension",
+                extension.to_str().unwrap(),
+            ],
+        );
+        let request = if command == "prompt" {
+            json!({"type":"prompt","id":"operation","message":"must cancel"})
+        } else {
+            json!({"type":"compact","id":"operation"})
+        };
+        rpc.send(request);
+        wait_for_callback_file(
+            dir.path(),
+            "discovery",
+            "discovery-started",
+            Duration::from_secs(30),
+        );
+        rpc.send(json!({"type":"abort","id":"abort"}));
+        rpc.send(json!({"type":"probe","id":"barrier"}));
+        loop {
+            let event = rpc.next();
+            assert_ne!(event["id"], "abort", "{event}");
+            if event["id"] == "barrier" {
+                break;
+            }
+        }
+        // The worker reads its stdin in order, so this response proves the
+        // prompt or compact and its cancellation were accepted before release.
+        rpc.send(json!({"type":"abort_retry","id":"worker-barrier"}));
+        loop {
+            let event = rpc.next();
+            assert_ne!(event["id"], "abort", "{event}");
+            if event["id"] == "worker-barrier" {
+                assert_eq!(event["success"], true, "{event}");
+                break;
+            }
+        }
+        if close_stdin {
+            drop(rpc.input.take());
+        } else {
+            rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+        }
+        std::fs::write(dir.path().join("release-discovery"), "").unwrap();
+        model_calls
+            .recv_timeout(Duration::from_secs(30))
+            .expect("startup trigger did not call model");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut events = Vec::new();
+        loop {
+            match rpc
+                .events
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            {
+                Ok(event)
+                    if matches!(
+                        event["type"].as_str(),
+                        Some(
+                            "response"
+                                | "agent_start"
+                                | "agent_settled"
+                                | "compaction_start"
+                                | "compaction_end"
+                        )
+                    ) =>
+                {
+                    events.push(event)
+                }
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(error) => panic!("{command} EOF={close_stdin}: {error}; events={events:?}"),
+            }
+        }
+        let position = |predicate: &dyn Fn(&Value) -> bool| {
+            events
+                .iter()
+                .position(predicate)
+                .unwrap_or_else(|| panic!("{command} EOF={close_stdin}; events={events:?}"))
+        };
+        let trigger_settled =
+            position(&|event| event["type"] == "agent_settled" && event["aborted"] == false);
+        let operation =
+            position(&|event| event["id"] == "operation" && event["command"] == command);
+        let abort = position(&|event| event["id"] == "abort" && event["command"] == "abort");
+        assert_eq!(events[operation]["success"], false, "{events:?}");
+        if command == "prompt" {
+            assert!(
+                events[operation]["error"]
+                    .as_str()
+                    .is_some_and(|error| error.to_lowercase().contains("cancel")),
+                "{events:?}"
+            );
+        } else {
+            assert_eq!(
+                events[operation]["error"],
+                "Nothing to compact (session too small)"
+            );
+        }
+        assert_eq!(events[abort]["success"], true, "{events:?}");
+        assert!(
+            trigger_settled < operation && operation < abort,
+            "{events:?}"
+        );
+        if command == "compact" {
+            let start = position(&|event| event["type"] == "compaction_start");
+            let end = position(&|event| event["type"] == "compaction_end");
+            assert!(
+                trigger_settled < start && start < end && end < operation,
+                "{events:?}"
+            );
+            assert_eq!(events[end]["aborted"], false, "{events:?}");
+        }
+        if !close_stdin {
+            let shutdown = position(&|event| event["id"] == "shutdown");
+            assert!(abort < shutdown, "{events:?}");
+            assert_eq!(events[shutdown]["success"], true);
+        }
+        assert!(rpc.child.wait().unwrap().success());
+        stop_server.send(()).unwrap();
+        server.join().unwrap();
+        assert!(
+            model_calls.try_recv().is_err(),
+            "cancelled {command} reached the model"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn startup_discovery_trigger_then_reserved_prompt_both_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let extension = startup_discovery_hook(dir.path());
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    std::fs::write(
+        dir.path().join("models.json"),
+        json!({"providers":{"fixture":{
+            "api":"openai-completions","baseUrl":endpoint,"apiKey":"loopback-fixture",
+            "models":[{"id":"fixture-model"}]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let server = std::thread::spawn(move || {
+        for turn in 0..2 {
+            let (socket, input) = read_loopback_request(&listener);
+            let text = input.to_string();
+            assert!(text.contains("discovery trigger"), "{input}");
+            if turn == 1 {
+                assert!(text.contains("must run"), "{input}");
+            }
+            write_loopback_response(
+                socket,
+                "200 OK",
+                "text/event-stream",
+                concat!(
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+            );
+        }
+    });
+    let session = dir.path().join("session.jsonl");
+    let mut rpc = Rpc::start_inner(
+        dir.path(),
+        false,
+        &[
+            "--offline",
+            "--no-skills",
+            "--endpoint",
+            &endpoint,
+            "--provider",
+            "fixture",
+            "--model",
+            "fixture-model",
+            "--session",
+            session.to_str().unwrap(),
+            "--extension",
+            extension.to_str().unwrap(),
+        ],
+    );
+    rpc.send(json!({"type":"prompt","id":"prompt","message":"must run"}));
+    wait_for_callback_file(
+        dir.path(),
+        "discovery",
+        "discovery-started",
+        Duration::from_secs(30),
+    );
+    rpc.send(json!({"type":"abort_retry","id":"worker-barrier"}));
+    loop {
+        let event = rpc.next();
+        if event["id"] == "worker-barrier" {
+            assert_eq!(event["success"], true);
+            break;
+        }
+    }
+    std::fs::write(dir.path().join("release-discovery"), "").unwrap();
+    let mut settled = 0;
+    let mut accepted = false;
+    while settled < 2 {
+        let event = rpc.next();
+        if event["type"] == "agent_settled" {
+            assert_eq!(event["aborted"], false, "{event}");
+            settled += 1;
+        }
+        if event["id"] == "prompt" {
+            assert_eq!(settled, 1, "{event}");
+            assert_eq!(event["success"], true, "{event}");
+            accepted = true;
+        }
+    }
+    assert!(accepted);
+    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+    while rpc.next()["id"] != "shutdown" {}
+    assert!(rpc.child.wait().unwrap().success());
+    server.join().unwrap();
+}
+
 #[test]
 fn delayed_worker_cancel_does_not_cancel_next_operation() {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -2119,11 +2433,11 @@ fn delayed_worker_cancel_does_not_cancel_next_operation() {
         .create_new(true)
         .open(dir.path().join("phase"))
         .unwrap();
-    phase_file.set_len(8).unwrap();
+    phase_file.set_len(16).unwrap();
     // The file stays open and is not resized while both processes map it.
     let phase = unsafe {
         memmap2::MmapOptions::new()
-            .len(8)
+            .len(16)
             .map_mut(&phase_file)
             .unwrap()
     };
@@ -2292,7 +2606,7 @@ fn abort_after_worker_idle_waits_for_unread_settlement() {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let bytes = std::fs::read(phase_path).unwrap();
-        let state = u64::from_ne_bytes(bytes.try_into().unwrap());
+        let state = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
         if state & 3 == 0 {
             break;
         }

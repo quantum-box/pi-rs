@@ -115,6 +115,8 @@ enum Request {
         #[serde(default)]
         rpc: bool,
         id: Option<serde_json::Value>,
+        #[serde(default, rename = "_rpc_operation")]
+        rpc_operation: Option<u64>,
     },
     Extension {
         extension_id: String,
@@ -130,6 +132,8 @@ enum Request {
         #[serde(default)]
         rpc: bool,
         id: Option<serde_json::Value>,
+        #[serde(default, rename = "_rpc_operation")]
+        rpc_operation: Option<u64>,
     },
     BranchSummary {
         selected: u64,
@@ -228,6 +232,17 @@ enum Request {
         target_session_file: Option<PathBuf>,
     },
 }
+impl Request {
+    fn rpc_operation(&self) -> Option<u64> {
+        match self {
+            Self::Prompt { rpc_operation, .. } | Self::Compact { rpc_operation, .. } => {
+                *rpc_operation
+            }
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct ToolRenderRecords {
     pub invocation: u64,
@@ -306,7 +321,8 @@ struct ControlState {
     token: Option<CancellationToken>,
     queued: usize,
     pending_cancel: bool,
-    pending_rpc_cancel: Option<u64>,
+    pending_rpc_cancels: std::collections::HashSet<u64>,
+    queued_rpc_operations: std::collections::HashSet<u64>,
     rpc_operation: Option<u64>,
     shell: Option<CancellationToken>,
     shutdown: Option<(SessionShutdownReason, Option<PathBuf>)>,
@@ -319,8 +335,10 @@ impl ControlState {
             if let Some(cancel) = &self.token {
                 cancel.cancel();
             }
-        } else if self.token.is_none() && self.queued > 0 && phase == Some(operation) {
-            self.pending_rpc_cancel = Some(operation);
+        } else if self.queued_rpc_operations.contains(&operation)
+            || (self.token.is_none() && self.queued > 0 && phase == Some(operation))
+        {
+            self.pending_rpc_cancels.insert(operation);
         }
     }
 }
@@ -1241,14 +1259,14 @@ async fn run_worker(
                         }
                         match result {
                             Ok((_, Some(run_id))) => (Request::TriggerCustom { run_id }, false),
-                            Ok((true, None)) => (Request::Prompt { content: None, images: vec![], queued_only: true, require_command: false, rpc: false, id: None }, false),
+                            Ok((true, None)) => (Request::Prompt { content: None, images: vec![], queued_only: true, require_command: false, rpc: false, id: None, rpc_operation: None }, false),
                             Ok((false, None)) => continue,
                             Err(error) => { output(json!({"type":"error","message":error.to_string()})); continue; }
                         }
                     }
                     None => break,
                 },
-                _ = std::future::ready(()), if continue_queue => (Request::Prompt { content: None, images: vec![], queued_only: true, require_command: false, rpc: false, id: None }, false),
+                _ = std::future::ready(()), if continue_queue => (Request::Prompt { content: None, images: vec![], queued_only: true, require_command: false, rpc: false, id: None, rpc_operation: None }, false),
             }
         };
         cache.clear(&args.session, "conversation context changed");
@@ -1526,21 +1544,35 @@ async fn run_worker(
         let mut agent_preflight = false;
         let mut compact_result = serde_json::Value::Null;
         let cancel = CancellationToken::new();
-        let live_model = {
+        let (live_model, rpc_operation) = {
             let mut state = active.lock().expect("worker control");
             state.token = Some(cancel.clone());
-            if let Some(phase) = &rpc_phase {
-                if scheduled {
-                    phase.set_settling(false);
+            let reserved = request.rpc_operation();
+            state.rpc_operation = rpc_phase.as_ref().map(|phase| {
+                if let Some(operation) = reserved {
+                    phase.activate(operation);
+                    operation
+                } else if scheduled
+                    && matches!(
+                        &request,
+                        Request::Prompt { rpc: true, .. } | Request::Compact { rpc: true, .. }
+                    )
+                    && phase.snapshot().0 != 0
+                {
+                    // Direct serve clients predating reservation IDs can
+                    // still supply the current shared operation.
+                    let operation = phase.snapshot().0;
+                    phase.activate(operation);
+                    operation
                 } else {
-                    phase.begin();
+                    phase.begin()
                 }
-            }
-            state.rpc_operation = rpc_phase.as_ref().map(|phase| phase.snapshot().0);
-            if state.pending_rpc_cancel.take() == state.rpc_operation
-                && state.rpc_operation.is_some()
-            {
-                cancel.cancel();
+            });
+            if let Some(operation) = state.rpc_operation {
+                state.queued_rpc_operations.remove(&operation);
+                if state.pending_rpc_cancels.remove(&operation) {
+                    cancel.cancel();
+                }
             }
             state.live_model = (rpc_agent
                 || (args.terminal_managed_worker && matches!(&request, Request::Prompt { .. })))
@@ -1551,16 +1583,18 @@ async fn run_worker(
             if std::mem::take(&mut state.pending_cancel) {
                 cancel.cancel();
             }
-            state.live_model.as_ref().map(|run| run.control.clone())
+            (
+                state.live_model.as_ref().map(|run| run.control.clone()),
+                state.rpc_operation,
+            )
         };
         if rpc_agent {
-            output(json!({"type":"agent_preparing"}));
+            output(json!({"type":"agent_preparing","_rpc_operation":rpc_operation}));
         } else {
             output(
-                json!({"type":"agent_started","thinking":args.thinking.as_deref().unwrap_or("off")}),
+                json!({"type":"agent_started","thinking":args.thinking.as_deref().unwrap_or("off"),"_rpc_operation":rpc_operation}),
             );
         }
-        let rpc_operation = rpc_phase.as_ref().map(|phase| phase.snapshot().0);
         let mut completed_shells = Vec::new();
         let mut run_session = None;
         let mut cache_capture = super::cache_warming::Capture::new(
@@ -1651,7 +1685,7 @@ async fn run_worker(
                         &mut |_| {
                             if rpc_agent && !started {
                                 started = true;
-                                output(json!({"type":"agent_started","thinking":args.thinking.as_deref().unwrap_or("off")}));
+                                output(json!({"type":"agent_started","thinking":args.thinking.as_deref().unwrap_or("off"),"_rpc_operation":rpc_operation}));
                             }
                         },
                         &mut |event| match event {
@@ -1805,7 +1839,7 @@ async fn run_worker(
                                     );
                                 }
                                 started = true;
-                                output(json!({"type":"agent_started","thinking":args.thinking.as_deref().unwrap_or("off")}));
+                                output(json!({"type":"agent_started","thinking":args.thinking.as_deref().unwrap_or("off"),"_rpc_operation":rpc_operation}));
                             }
                         },
                         &mut |event| match event {
@@ -2028,8 +2062,8 @@ async fn run_worker(
         let operation_phase = rpc_phase.clone();
         let mut operation = Box::pin(pi_rs::with_agent_activity_callback(
             move |active| {
-                if let Some(phase) = &operation_phase {
-                    phase.set_settling(!active);
+                if let (Some(phase), Some(operation)) = (&operation_phase, rpc_operation) {
+                    phase.set_phase(operation, if active { 1 } else { 2 });
                 }
             },
             operation,
@@ -2064,9 +2098,9 @@ async fn run_worker(
             state.token = None;
             state.rpc_operation = None;
             if compact_response.is_none()
-                && let Some(phase) = &rpc_phase
+                && let (Some(phase), Some(operation)) = (&rpc_phase, rpc_operation)
             {
-                phase.set_idle();
+                phase.set_phase(operation, 0);
             }
             state.live_model.take()
         };
@@ -2138,8 +2172,8 @@ async fn run_worker(
             json!({"type":"agent_settled","success":result.is_ok(),"aborted":matches!(result, Err(Error::Cancelled)),"started":started,"preflight":agent_preflight,"_rpc_operation":rpc_operation}),
         );
         if let Some(id) = compact_response {
-            if let Some(phase) = &rpc_phase {
-                phase.set_idle();
+            if let (Some(phase), Some(operation)) = (&rpc_phase, rpc_operation) {
+                phase.set_phase(operation, 0);
             }
             control_response("compact", id, result.map(|_| compact_result));
         }
@@ -2464,8 +2498,10 @@ fn rpc_cancellation_does_not_cross_operation_boundaries() {
         rpc_operation: Some(2),
         ..Default::default()
     };
+    state.queued_rpc_operations.insert(1);
     state.cancel_rpc(1, Some(2));
     assert!(!token.is_cancelled());
+    assert!(state.pending_rpc_cancels.remove(&1));
     state.cancel_rpc(2, Some(2));
     assert!(token.is_cancelled());
 
@@ -2474,9 +2510,9 @@ fn rpc_cancellation_does_not_cross_operation_boundaries() {
         ..Default::default()
     };
     queued.cancel_rpc(1, Some(2));
-    assert_eq!(queued.pending_rpc_cancel, None);
+    assert!(queued.pending_rpc_cancels.is_empty());
     queued.cancel_rpc(2, Some(2));
-    assert_eq!(queued.pending_rpc_cancel, Some(2));
+    assert!(queued.pending_rpc_cancels.contains(&2));
 }
 
 #[cfg(test)]
@@ -3049,13 +3085,22 @@ fn read_requests(
                             | Request::SessionInfoChanged { .. }
                             | Request::SelectionChanged { .. }
                     );
+                    let rpc_operation = request.rpc_operation();
                     if counted {
-                        active.lock().expect("worker control").queued += 1;
+                        let mut state = active.lock().expect("worker control");
+                        state.queued += 1;
+                        if let Some(operation) = rpc_operation {
+                            state.queued_rpc_operations.insert(operation);
+                        }
                     }
                     if let Err(error) = commands.try_send(request) {
                         if counted {
                             let mut state = active.lock().expect("worker control");
                             state.queued = state.queued.saturating_sub(1);
+                            if let Some(operation) = rpc_operation {
+                                state.queued_rpc_operations.remove(&operation);
+                                state.pending_rpc_cancels.remove(&operation);
+                            }
                         }
                         let message = "operation queue is full or closed";
                         if let Request::Prompt { rpc: true, id, .. } = error.into_inner() {

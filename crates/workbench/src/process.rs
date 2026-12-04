@@ -161,8 +161,8 @@ const RPC_PHASE_ENV: &str = "PI_RS_RPC_WORKER_PHASE";
 
 /// Shared state lets the controller observe the worker's lifecycle
 /// boundary without waiting for its stdout reader to deliver an event.
-/// The low two bits encode idle, active or settling. The remaining bits
-/// identify the operation so delayed events and cancellation cannot cross runs.
+/// The first word stores the current operation and its phase. The second
+/// allocates unique IDs independently of the order operations start.
 pub(super) struct RpcPhase {
     mapping: memmap2::MmapMut,
     _file: Option<tempfile::NamedTempFile>,
@@ -171,9 +171,13 @@ pub(super) struct RpcPhase {
 impl RpcPhase {
     fn create() -> Result<Self> {
         let file = tempfile::NamedTempFile::new()?;
-        file.as_file().set_len(8)?;
+        file.as_file().set_len(16)?;
         // The file remains open and is never resized while either process maps it.
-        let mapping = unsafe { memmap2::MmapOptions::new().len(8).map_mut(file.as_file())? };
+        let mapping = unsafe {
+            memmap2::MmapOptions::new()
+                .len(16)
+                .map_mut(file.as_file())?
+        };
         Ok(Self {
             mapping,
             _file: Some(file),
@@ -188,11 +192,11 @@ impl RpcPhase {
             .read(true)
             .write(true)
             .open(path)?;
-        if file.metadata()?.len() != 8 {
+        if file.metadata()?.len() != 16 {
             return Err(Error::Config("invalid RPC worker phase file".into()));
         }
         // The controller owns the file and does not resize it during this worker's lifetime.
-        let mapping = unsafe { memmap2::MmapOptions::new().len(8).map_mut(&file)? };
+        let mapping = unsafe { memmap2::MmapOptions::new().len(16).map_mut(&file)? };
         Ok(Some(Self {
             mapping,
             _file: None,
@@ -205,31 +209,52 @@ impl RpcPhase {
         unsafe { &*self.mapping.as_ptr().cast::<std::sync::atomic::AtomicU64>() }
     }
 
-    pub(super) fn begin(&self) -> u64 {
-        let previous = self
-            .state()
-            .fetch_update(
-                std::sync::atomic::Ordering::SeqCst,
-                std::sync::atomic::Ordering::SeqCst,
-                |state| Some(((state >> 2) + 1) << 2 | 1),
-            )
-            .expect("phase update succeeds");
-        (previous >> 2) + 1
+    fn counter(&self) -> &std::sync::atomic::AtomicU64 {
+        // Both mapped words are aligned and accessed atomically.
+        unsafe {
+            &*self
+                .mapping
+                .as_ptr()
+                .add(8)
+                .cast::<std::sync::atomic::AtomicU64>()
+        }
     }
 
-    pub(super) fn set_settling(&self, settling: bool) {
-        self.set_phase(if settling { 2 } else { 1 });
-    }
-
-    pub(super) fn set_idle(&self) {
-        self.set_phase(0);
-    }
-
-    fn set_phase(&self, phase: u64) {
+    pub(super) fn reserve(&self) -> u64 {
+        let operation = self
+            .counter()
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        // A concurrently starting automatic run must keep its own active state.
         let _ = self.state().fetch_update(
             std::sync::atomic::Ordering::SeqCst,
             std::sync::atomic::Ordering::SeqCst,
-            |state| Some((state & !3) | phase),
+            |state| ((state & 3) == 0).then_some((operation << 2) | 1),
+        );
+        operation
+    }
+
+    pub(super) fn begin(&self) -> u64 {
+        let operation = self
+            .counter()
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        self.activate(operation);
+        operation
+    }
+
+    pub(super) fn activate(&self, operation: u64) {
+        self.counter()
+            .fetch_max(operation, std::sync::atomic::Ordering::SeqCst);
+        self.state()
+            .store((operation << 2) | 1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(super) fn set_phase(&self, operation: u64, phase: u64) {
+        let _ = self.state().fetch_update(
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+            |state| ((state >> 2) == operation).then_some((operation << 2) | phase),
         );
     }
 
@@ -1037,11 +1062,11 @@ impl Worker {
     }
 
     pub(super) fn observe_rpc_settlement(&mut self, operation: u64) {
-        self.rpc_settled_operation = self.rpc_settled_operation.max(operation);
+        self.rpc_settled_operation = operation;
     }
 
     pub(super) fn rpc_settlement_pending(&self, operation: u64) -> bool {
-        operation > self.rpc_settled_operation
+        operation != 0 && operation != self.rpc_settled_operation
     }
 
     pub(super) fn rpc_submitted_operation(&self) -> u64 {
@@ -1058,11 +1083,12 @@ impl Worker {
         self.send(json!({"type":"configure","model":args.model,"thinking":args.thinking,"reported_thinking":super::thinking::reported(args).is_some(),"reported_reasoning":super::thinking::adopted_reasoning(args),"session":args.session}))?;
         self.compacting = request["type"] == "compact";
         if let Some(phase) = &self.rpc_phase {
-            self.rpc_submitted_operation = phase.begin();
+            self.rpc_submitted_operation = phase.reserve();
+            request["_rpc_operation"] = json!(self.rpc_submitted_operation);
         }
         if let Err(error) = self.send(request) {
             if let Some(phase) = &self.rpc_phase {
-                phase.set_idle();
+                phase.set_phase(self.rpc_submitted_operation, 0);
                 self.rpc_settled_operation = self.rpc_submitted_operation;
             }
             return Err(error);
@@ -1256,12 +1282,22 @@ mod tests {
         assert_eq!(phase.snapshot(), (0, 0));
         assert_eq!(phase.begin(), 1);
         assert_eq!(phase.snapshot(), (1, 1));
-        phase.set_settling(true);
+        phase.set_phase(1, 2);
         assert_eq!(phase.snapshot(), (1, 2));
-        phase.set_idle();
+        phase.set_phase(1, 0);
         assert_eq!(phase.snapshot(), (1, 0));
         assert_eq!(phase.begin(), 2);
         assert_eq!(phase.snapshot(), (2, 1));
+        let reserved = phase.reserve();
+        assert_eq!(reserved, 3);
+        assert_eq!(phase.snapshot(), (2, 1));
+        let automatic = phase.begin();
+        assert_eq!(automatic, 4);
+        phase.set_phase(automatic, 0);
+        phase.activate(reserved);
+        phase.set_phase(automatic, 0);
+        assert_eq!(phase.snapshot(), (3, 1));
+        assert_eq!(phase.begin(), 5);
     }
 
     #[test]

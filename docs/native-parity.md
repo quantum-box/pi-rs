@@ -865,9 +865,11 @@ event has not yet reached the controller. The event and earlier waiting
 responses precede it. An `abort` after the event responds immediately. The controller reads
 the current worker's shared lifecycle state when accepting each abort, including
 before buffered worker events arrive. Automatically resumed steering and
-follow-up inputs mark their preparation and model run active as well. Abort
-requests and cancellation commands identify the corresponding operation, so
-a prior settlement cannot acknowledge or cancel a later run. Native shutdown
+follow-up inputs mark their preparation and model run active as well. A prompt
+or compaction reserved during startup resource discovery keeps its own operation
+ID when a discovery hook starts a trigger first. Abort requests and cancellation
+commands identify the corresponding operation, so a prior settlement cannot
+acknowledge or cancel a later run. Native shutdown
 and stdin EOF wait for accepted abort responses before stopping the worker.
 
 RPC manual compaction emits `compaction_start` and `compaction_end` before
