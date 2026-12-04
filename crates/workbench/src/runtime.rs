@@ -1702,7 +1702,11 @@ impl pi_rs::AuthorizedToolPreview for EditPreview {
         let (text, is_error, omitted) = match result {
             PreviewResult::Computed(Some(Ok(diff))) => (diff, false, false),
             PreviewResult::Computed(Some(Err(error))) => (error, true, false),
-            PreviewResult::Computed(None) => return,
+            PreviewResult::Computed(None) => (
+                "Edit preview omitted: arguments could not be rendered.".into(),
+                false,
+                true,
+            ),
             PreviewResult::Omitted(reason) => {
                 (format!("Edit preview omitted: {reason}."), false, true)
             }
