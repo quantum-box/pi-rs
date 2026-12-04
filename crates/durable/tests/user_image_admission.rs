@@ -911,7 +911,7 @@ async fn killed_unsafe_checkpointable_image_requires_reconciliation() {
         calls: 1.into(),
         inner: Adapter::default(),
     });
-    let owner = pi_rs_durable::runtime::RuntimeOwner::open_with_provider_adapter(
+    let mut owner = pi_rs_durable::runtime::RuntimeOwner::open_with_provider_adapter(
         &path,
         runtime_options,
         Default::default(),
@@ -942,6 +942,19 @@ async fn killed_unsafe_checkpointable_image_requires_reconciliation() {
             .iter()
             .any(|input| input.request_id.as_deref() == Some("image-from-tool"))
     );
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        owner.scheduler_mut().wait(id),
+    )
+    .await
+    .expect("conversation did not block")
+    .unwrap();
+    let (operation, reason) = owner
+        .scheduler()
+        .blocked(id)
+        .unwrap()
+        .expect("unsafe conversation must block");
+    assert!(reason.contains("reconciliation"), "{reason}");
     owner.shutdown().await.unwrap();
     let reopened = Harness::open_paused(&path, options()).unwrap();
     assert!(
@@ -961,6 +974,52 @@ async fn killed_unsafe_checkpointable_image_requires_reconciliation() {
     assert!(
         matches!(tasks[0].task.state(), TaskState::Failed(reason) if reason.contains("reconciliation"))
     );
+    drop(reopened);
+    let (runtime_options, registry) =
+        checkpointable_image_recovery_setup(false, false, processor.clone());
+    let adapter = Arc::new(ImageHostAdapter {
+        calls: 1.into(),
+        inner: Adapter::default(),
+    });
+    let mut owner = pi_rs_durable::runtime::RuntimeOwner::open_with_provider_adapter(
+        &path,
+        runtime_options,
+        Default::default(),
+        registry,
+        adapter,
+    )
+    .unwrap();
+    assert_eq!(owner.scheduler().blocked(id).unwrap().unwrap().0, operation);
+    owner
+        .scheduler_mut()
+        .reconcile(
+            id,
+            operation,
+            pi_rs_core::Outcome::Succeeded("verified externally".into()),
+        )
+        .unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        owner.scheduler_mut().wait(id),
+    )
+    .await
+    .expect("reconciled conversation did not finish")
+    .unwrap();
+    assert!(owner.scheduler().blocked(id).unwrap().is_none());
+    assert!(
+        processor.0.lock().unwrap().is_empty(),
+        "reconciliation reran unsafe image processing"
+    );
+    assert!(
+        !owner
+            .scheduler()
+            .conversation(id)
+            .unwrap()
+            .submissions
+            .iter()
+            .any(|input| input.request_id.as_deref() == Some("image-from-tool"))
+    );
+    owner.shutdown().await.unwrap();
 }
 
 #[tokio::test]
