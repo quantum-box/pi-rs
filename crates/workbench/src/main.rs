@@ -2069,8 +2069,38 @@ fn main() {
         == Some(std::ffi::OsStr::new("--internal-edit-preview"))
     {
         let result = (|| -> std::result::Result<(), Box<dyn std::error::Error>> {
-            let (workspace, args): (PathBuf, Value) =
-                serde_json::from_reader(std::io::stdin().lock())?;
+            use std::io::{BufRead, Read};
+            let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+            std::thread::spawn(move || {
+                let mut input = std::io::BufReader::new(std::io::stdin());
+                let mut request = String::new();
+                if input.read_line(&mut request).is_ok() && sender.send(request).is_ok() {
+                    let mut buffer = [0; 1];
+                    while matches!(input.read(&mut buffer), Ok(n) if n != 0) {}
+                }
+                #[cfg(unix)]
+                unsafe {
+                    libc::_exit(1)
+                }
+                #[cfg(not(unix))]
+                std::process::exit(1);
+            });
+            #[cfg(target_os = "macos")]
+            std::thread::spawn(|| {
+                loop {
+                    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+                    if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
+                        unsafe { libc::_exit(1) }
+                    }
+                    let usage = unsafe { usage.assume_init() };
+                    if usage.ru_maxrss > 256 * 1024 * 1024 {
+                        unsafe { libc::_exit(1) }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            });
+            let request = receiver.recv()?;
+            let (workspace, args): (PathBuf, Value) = serde_json::from_str(&request)?;
             let result = pi_rs_workbench::coding::preview_local_edit(&workspace, &args);
             serde_json::to_writer(std::io::stdout().lock(), &result)?;
             Ok(())

@@ -1593,6 +1593,54 @@ enum PreviewResult {
     Cancelled,
 }
 
+#[cfg(windows)]
+mod preview_job {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, SetInformationJobObject,
+    };
+
+    pub fn attach(child: &tokio::process::Child) -> std::io::Result<OwnedHandle> {
+        let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if raw.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let job = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        limits.BasicLimitInformation.LimitFlags =
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+        limits.ProcessMemoryLimit = 256 * 1024 * 1024;
+        let configured = unsafe {
+            SetInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of_val(&limits) as u32,
+            )
+        };
+        if configured == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let process = child
+            .raw_handle()
+            .ok_or_else(|| std::io::Error::other("preview process exited"))?;
+        if unsafe { AssignProcessToJobObject(job.as_raw_handle(), process) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(job)
+    }
+}
+
+struct CancelPreviewOnDrop(CancellationToken);
+
+impl Drop for CancelPreviewOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 async fn run_edit_preview(
     slot: Arc<tokio::sync::Semaphore>,
     cancellation: &CancellationToken,
@@ -1601,8 +1649,7 @@ async fn run_edit_preview(
     args: &serde_json::Value,
     deadline: Duration,
 ) -> PreviewResult {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let Ok(_permit) = slot.try_acquire_owned() else {
+    let Ok(permit) = slot.try_acquire_owned() else {
         return PreviewResult::Omitted("another preview is still running");
     };
     if cancellation.is_cancelled() {
@@ -1612,6 +1659,35 @@ async fn run_edit_preview(
         Ok(input) => input,
         Err(_) => return PreviewResult::Omitted("could not encode arguments"),
     };
+    let dropped = CancellationToken::new();
+    let guard = CancelPreviewOnDrop(dropped.clone());
+    let task = tokio::spawn(run_edit_preview_owned(
+        permit,
+        cancellation.clone(),
+        dropped,
+        executable.to_owned(),
+        input,
+        deadline,
+    ));
+    let result = task
+        .await
+        .unwrap_or(PreviewResult::Omitted("preview supervisor failed"));
+    drop(guard);
+    result
+}
+
+async fn run_edit_preview_owned(
+    permit: tokio::sync::OwnedSemaphorePermit,
+    cancellation: CancellationToken,
+    dropped: CancellationToken,
+    executable: std::path::PathBuf,
+    input: Vec<u8>,
+    deadline: Duration,
+) -> PreviewResult {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    if cancellation.is_cancelled() || dropped.is_cancelled() {
+        return PreviewResult::Cancelled;
+    }
     let mut command = tokio::process::Command::new(executable);
     command
         .arg("--internal-edit-preview")
@@ -1639,11 +1715,23 @@ async fn run_edit_preview(
         Ok(child) => child,
         Err(_) => return PreviewResult::Omitted("could not start preview process"),
     };
+    #[cfg(windows)]
+    let _job = match preview_job::attach(&child) {
+        Ok(job) => job,
+        Err(_) => {
+            let _ = child.start_kill();
+            if child.wait().await.is_err() {
+                std::mem::forget(permit);
+            }
+            return PreviewResult::Omitted("could not limit preview process");
+        }
+    };
     let mut stdin = child.stdin.take().expect("piped preview stdin");
     let stdout = child.stdout.take().expect("piped preview stdout");
     let exchange = async {
         stdin.write_all(&input).await?;
-        drop(stdin);
+        stdin.write_all(b"\n").await?;
+        stdin.flush().await?;
         let mut bytes = Vec::new();
         let mut limited_stdout = stdout.take(1024 * 1024);
         let (read, status) = tokio::join!(limited_stdout.read_to_end(&mut bytes), child.wait());
@@ -1657,6 +1745,7 @@ async fn run_edit_preview(
     let result = tokio::select! {
         biased;
         _ = cancellation.cancelled() => PreviewResult::Cancelled,
+        _ = dropped.cancelled() => PreviewResult::Cancelled,
         result = tokio::time::timeout(deadline, exchange) => match result {
             Ok(Ok(result)) => PreviewResult::Computed(result),
             Ok(Err(_)) => PreviewResult::Omitted("preview process failed"),
@@ -1665,7 +1754,10 @@ async fn run_edit_preview(
     };
     if !matches!(result, PreviewResult::Computed(_)) {
         let _ = child.start_kill();
-        let _ = tokio::time::timeout(Duration::from_millis(250), child.wait()).await;
+        if child.wait().await.is_err() {
+            // Do not make the slot available if we could not confirm reaping.
+            std::mem::forget(permit);
+        }
     }
     result
 }
@@ -2325,7 +2417,15 @@ mod session_lifecycle_tests {
                 _ => assert!(result.unwrap_err().is_cancelled()),
             }
             tokio::time::timeout(Duration::from_secs(2), async {
-                while unsafe { libc::kill(pid, 0) } == 0 || slot.available_permits() == 0 {
+                while unsafe { libc::kill(pid, 0) } == 0 {
+                    assert_eq!(
+                        slot.available_permits(),
+                        0,
+                        "slot released before child exit"
+                    );
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                while slot.available_permits() == 0 {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
             })

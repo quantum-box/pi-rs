@@ -9454,11 +9454,9 @@ print(json.dumps({"version":1,"response":{"Ok":result}}), flush=True)
         });
         master.write_all(b"edit sample file\r").unwrap();
         if edit_enabled {
-            let deadline = Instant::now() + Duration::from_secs(20);
-            while !root.path().join("waiting-1").exists() {
-                assert!(Instant::now() < deadline, "first hook did not start");
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            output_until_with_timeout(&mut master, Duration::from_secs(20), |_| {
+                root.path().join("waiting-1").exists()
+            });
             std::fs::write(root.path().join("release-1"), "").unwrap();
             output_until_with_timeout(&mut master, Duration::from_secs(20), has_diff);
             assert_eq!(
@@ -9466,11 +9464,9 @@ print(json.dumps({"version":1,"response":{"Ok":result}}), flush=True)
                 "original-value\n"
             );
             lock.unlock().unwrap();
-            let deadline = Instant::now() + Duration::from_secs(20);
-            while !root.path().join("waiting-2").exists() {
-                assert!(Instant::now() < deadline, "second hook did not start");
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            output_until_with_timeout(&mut master, Duration::from_secs(20), |_| {
+                root.path().join("waiting-2").exists()
+            });
             lock.lock().unwrap();
             std::fs::write(root.path().join("release-2"), "").unwrap();
             output_until_with_timeout(&mut master, Duration::from_secs(20), |text| {

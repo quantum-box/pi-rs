@@ -4332,9 +4332,15 @@ impl View {
                         ..
                     }
             ) && !matches!(outcome, pi_rs::Outcome::Structured { data, .. } | pi_rs::Outcome::StructuredWithDetails { data, .. } if data["isError"] != true);
-            if name == "edit" && *failed {
+            if name == "edit" {
                 for part in std::mem::take(parts) {
-                    if let ToolPart::EditPreview { text, is_error, .. } = &part {
+                    if let ToolPart::EditPreview {
+                        text,
+                        is_error,
+                        omitted,
+                    } = &part
+                        && (*omitted || *failed)
+                    {
                         let diagnostic = match outcome {
                             pi_rs::Outcome::Failed(reason) => reason.as_str(),
                             _ => output.as_str(),
@@ -16176,6 +16182,57 @@ exit {exit}
             None,
         );
         assert_eq!(text(&view, 1, false).matches("match failed").count(), 1);
+    }
+
+    #[test]
+    fn omitted_edit_preview_survives_custom_renderer_and_completion() {
+        use super::*;
+
+        for fail in [false, true] {
+            let mut view = View::default();
+            view.receive(
+                &json!({"type":"record","record":{"event":{"type":"assistant","invocations":[
+                    {"operation_id":"edit-op","call":{"id":"call","name":"edit","arguments":"{}"}}
+                ]}}}),
+            );
+            view.receive(
+                &json!({"type":"internal_edit_preview","operationId":"edit-op",
+                "text":"Edit preview omitted: preview exceeded the time limit.","omitted":true}),
+            );
+            let rows = || pi_rs::RenderedExtensionRows {
+                lines: vec![vec![pi_rs::UiComponentSpan {
+                    text: "custom renderer".into(),
+                    ..Default::default()
+                }]],
+                ..Default::default()
+            };
+            if let Entry::Tool { rendered, .. } = &mut view.lines[0] {
+                *rendered = Some(std::sync::Arc::new(pi_rs::RenderedTool {
+                    shell: pi_rs::ToolRenderShell::SelfFramed,
+                    call: Some(rows()),
+                    result: Some(rows()),
+                }));
+            }
+            let visible = |view: &View| {
+                view.lines[0]
+                    .render(&Theme::system(), 80, false, true, Default::default())
+                    .iter()
+                    .flat_map(|line| &line.spans)
+                    .map(|span| span.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            assert!(visible(&view).contains("preview exceeded the time limit"));
+            let outcome = if fail {
+                pi_rs::Outcome::Failed("edit failed".into())
+            } else {
+                pi_rs::Outcome::Succeeded("done".into())
+            };
+            view.finish_tool("edit-op", &outcome, None);
+            let after = visible(&view);
+            assert_eq!(after.matches("preview exceeded the time limit").count(), 1);
+            assert!(after.contains("custom renderer"));
+        }
     }
 
     #[test]

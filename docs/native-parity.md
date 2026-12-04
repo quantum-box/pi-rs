@@ -3381,10 +3381,15 @@ JSON and print modes, and resumed history do not compute live previews.
 Preview computation runs in a separate child process with a five-second
 deadline, independent of the pre-tool hook timeout. Cancellation or timeout
 terminates the child. One preview process runs at a time per terminal worker.
-On Linux its address space is limited to 2 GiB. Other platforms rely on the
-deadline and process limit.
+The child watches its input pipe so it exits when the worker dies. The slot is
+held until the child is reaped after cancellation or a dropped request.
+Linux limits the child's address space to 2 GiB. Windows uses a job with a
+256 MiB process commit limit. On macOS the child samples peak resident memory
+every 10 ms and exits above 256 MiB. That sampled threshold can be exceeded
+between checks, and separate workers can still run previews concurrently.
 The terminal reports when a preview is omitted because the process is busy,
-exceeds the deadline, or cannot start or complete. Unlike upstream, a slow
+exceeds the deadline, or cannot start or complete, including after completion
+and when a custom tool renderer is active. Unlike upstream, a slow
 preview may therefore be omitted. There is no additional file-size limit.
 Validation errors rejected before authorization appear as execution diagnostics.
 

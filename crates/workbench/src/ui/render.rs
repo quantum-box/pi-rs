@@ -771,7 +771,7 @@ impl Entry {
                     } => Some((text, *is_error, *omitted)),
                     _ => None,
                 });
-                let role = if let Some((_, is_error, omitted)) = preview {
+                let role = if let Some((_, is_error, omitted)) = preview.filter(|_| !*finished) {
                     if omitted {
                         "toolPendingBg"
                     } else if is_error {
@@ -830,9 +830,10 @@ impl Entry {
                     .as_ref()
                     .and_then(|rendered| rendered.result.as_ref());
                 if let Some((text, is_error, omitted)) = preview
-                    && rendered
-                        .as_ref()
-                        .is_none_or(|rendered| rendered.call.is_none())
+                    && (omitted
+                        || rendered
+                            .as_ref()
+                            .is_none_or(|rendered| rendered.call.is_none()))
                 {
                     if omitted {
                         lines.extend(wrap(&[Span::themed(text, theme, "warning")], inner));
