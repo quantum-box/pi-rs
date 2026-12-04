@@ -9305,6 +9305,13 @@ mod tests {
             .unwrap();
         (host, tool)
     }
+    // Readers use file existence as the readiness signal, so publish only after
+    // the complete value has been written and the file handle has been closed.
+    fn publish_terminal_state(root: &std::path::Path, name: &str, state: &crate::task::TaskState) {
+        let temporary = root.join(format!("{name}.tmp"));
+        std::fs::write(&temporary, format!("{state:?}")).unwrap();
+        std::fs::rename(temporary, root.join(name)).unwrap();
+    }
     fn wait_file(path: &std::path::Path) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         while !path.exists() {
@@ -15564,11 +15571,11 @@ mod tests {
         }
         if std::env::var_os("PI_TEST_PARK_CANCEL_WAKE").is_some() {
             let task = wait_terminal(&driver, id);
-            std::fs::write(root.join("wake-terminal"), format!("{:?}", task.state())).unwrap();
+            publish_terminal_state(&root, "wake-terminal", task.state());
         }
         if std::env::var_os("PI_TEST_PARK_CANCEL_SPEC_BARRIER").is_some() {
             let task = wait_terminal(&driver, id);
-            std::fs::write(root.join("spec-terminal"), format!("{:?}", task.state())).unwrap();
+            publish_terminal_state(&root, "spec-terminal", task.state());
         }
         loop {
             std::hint::black_box(&driver);
@@ -15707,11 +15714,8 @@ mod tests {
         std::fs::write(root.join("spec-changed"), b"yes").unwrap();
         std::fs::write(root.join("spec-release"), b"yes").unwrap();
         wait_file(&root.join("spec-terminal"));
-        assert!(
-            std::fs::read_to_string(root.join("spec-terminal"))
-                .unwrap()
-                .contains("Failed")
-        );
+        let terminal_state = std::fs::read_to_string(root.join("spec-terminal")).unwrap();
+        assert!(terminal_state.contains("Failed"), "{terminal_state}");
         assert!(!root.join("cancel-count").exists());
         process.kill().unwrap();
         process.wait().unwrap();
@@ -16013,11 +16017,11 @@ mod tests {
         }
         if std::env::var_os("PI_TEST_PARK_CANCEL_WAKE").is_some() {
             let task = wait_terminal(&driver, id);
-            std::fs::write(root.join("wake-terminal"), format!("{:?}", task.state())).unwrap();
+            publish_terminal_state(&root, "wake-terminal", task.state());
         }
         if std::env::var_os("PI_TEST_PARK_CANCEL_SPEC_BARRIER").is_some() {
             let task = wait_terminal(&driver, id);
-            std::fs::write(root.join("spec-terminal"), format!("{:?}", task.state())).unwrap();
+            publish_terminal_state(&root, "spec-terminal", task.state());
         }
         loop {
             std::hint::black_box(&driver);
@@ -16401,11 +16405,8 @@ mod tests {
         drop(store);
         std::fs::write(root.join("spec-release"), b"yes").unwrap();
         wait_file(&root.join("spec-terminal"));
-        assert!(
-            std::fs::read_to_string(root.join("spec-terminal"))
-                .unwrap()
-                .contains("Failed")
-        );
+        let terminal_state = std::fs::read_to_string(root.join("spec-terminal")).unwrap();
+        assert!(terminal_state.contains("Failed"), "{terminal_state}");
         assert!(!root.join("cancel-count").exists());
         process.kill().unwrap();
         process.wait().unwrap();

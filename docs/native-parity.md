@@ -53,6 +53,11 @@ declared in `models.json`. The saved key takes precedence over the profile key
 and is used only for endpoints declared by that profile; keys with an explicit
 endpoint remain bound to that endpoint.
 
+With terminal stdin and stdout, `pi --mode text` opens the same interactive
+terminal as `pi`. Use `--print` for one-shot text output on a terminal.
+Redirecting either stream selects non-interactive text output unless JSON or
+RPC mode is requested.
+
 `--resume` and `-r` open the session selector without consuming a following
 prompt. The picker uses the controlling terminal, keeping standard input and
 output available to print, JSON, and RPC modes. The native `--resume=PATH`
@@ -1404,10 +1409,16 @@ files or direct children of explicitly granted directories. No directories,
 settings, or packages are discovered implicitly. Directory scans are bounded,
 non-recursive and sorted, including hidden `.md` files and symlinks to files. The
 snapshot retains source paths, frontmatter description and argument hint, and
-Pi-style fallback descriptions. Reads follow symlinks, are bounded, and fail
-atomically on unreadable, malformed, duplicate-name or missing files; Pi reports
-warnings and can continue. Expansion and automatic command registration remain
-the host's responsibility.
+Pi-style fallback descriptions. The SDK strips a leading BOM before detecting
+frontmatter. For supported unindented `description` and `argument-hint`
+keep-chomp scalar markers ending at the closing fence, it normalizes trailing
+ASCII-space-only lines. Escaped key spellings and tags before the scalar marker
+are not covered. Other YAML handling uses serde_yaml, which can differ from
+Pi's parser for block scalars followed by another key, explicit tags, and
+implicit scalar types.
+Reads follow symlinks, are bounded, and fail atomically on unreadable, malformed,
+duplicate-name or missing files; Pi reports warnings and can continue. Expansion
+and automatic command registration remain the host's responsibility.
 
 Skill frontmatter treats non-string names as absent and falls back to the
 parent directory. Only the boolean `true` disables model invocation;
@@ -3287,6 +3298,29 @@ theme's syntax roles, and unknown languages use its plain code-block color.
 Paragraphs are separated from following code blocks as well. TypeScript and
 TSX fences use Syntect's JavaScript grammar as a fallback, so shared syntax is
 highlighted but TypeScript-specific tokens can differ from Pi's highlighter.
+Fenced code displays the full info string on the opening row, including options
+such as `rust title="demo"`. As in Pi, syntax highlighting uses a recognized
+language name and falls back to the plain code-block color when the full info
+string is unrecognized. Long fence labels wrap at word boundaries, including
+labels containing search-only U+0085, which remains searchable and is omitted
+from terminal output. Whitespace removed by wrapping remains in the search
+corpus when it separates U+0085 from adjacent words. ANSI sequences in fence
+labels do not contribute display columns or search text. Pi-rs translates
+SGR styles and colors and supported OSC 8 links to styled spans, including
+across wraps. OSC 8 links retain their BEL or ST terminator and up to 256
+UTF-8 bytes of parameters. Longer parameter strings are omitted while the
+destination remains clickable, bounding the data repeated on each wrapped row.
+Upstream repeats the full parameters on every row. Literal SGR RGB colors remain truecolor in indexed mode, while theme RGB
+colors use the terminal's configured color mode. A grapheme split by an ANSI
+sequence takes its first code point's style. Screen clearing, window titles,
+APC, and incomplete escapes in streamed labels are suppressed. Pi-rs keeps its existing
+Mermaid detection on the parser-decoded first word, including
+character references such as `mermaid&#32;title=demo`. Pi currently checks
+the undecoded info string.
+[Pi fence renderer](https://github.com/earendil-works/pi/blob/915ef5596ecd4e3c39f6837c9760a08c6d2fccf1/packages/tui/src/components/markdown.ts#L647-L667)
+[Pi Mermaid detection](https://github.com/earendil-works/pi/blob/915ef5596ecd4e3c39f6837c9760a08c6d2fccf1/packages/coding-agent/src/modes/interactive/components/mermaid.ts#L16-L18)
+[Pi syntax highlighting](https://github.com/earendil-works/pi/blob/17641b3082a01a55ce03cc9b3096b8aa70a0928a/packages/coding-agent/src/modes/interactive/theme/theme.ts#L936-L954)
+
 Empty fenced blocks retain one content row.
 `markdown.codeBlockIndent` sets the terminal prefix on transcript message code rows,
 including code nested in a quote or list. The default is two spaces and an
@@ -5156,6 +5190,10 @@ and context rows use the corresponding Pi theme roles. Numbered rows wrap at
 word and CJK grapheme boundaries, with the diff coloring and inverse highlights
 carried into subsequent rows. Long words split at grapheme boundaries.
 Previously stored unified patches still render through the existing path.
+Both diff formats exclude the original file's preserved UTF-8 BOM and retain
+any leading U+FEFF inserted by the replacement. A local edit regression
+checks the numbered diff, patch, first changed line, and written CRLF bytes
+for files with and without an original BOM.
 
 The CLI comparison checks exact numbered and unified diffs for two separate
 changes in a BOM/CRLF file. A PTY check reopens the journal, renders the numbered
@@ -8490,6 +8528,9 @@ so a GUI can report the failure and keep the user's original input.
 from explicitly granted absolute files without parent components. It shares schema validation and color
 resolution with the interactive frontend and exposes each name, source path and
 resolved color roles without selecting a theme or probing the terminal.
+Palette indices use the numeric value of a JSON number, including integral
+decimal and exponent spellings such as `16.0` and `2.55e2`, whether supplied
+as a color or through a theme variable. Indices must be integers in 0–255.
 `ThemeReadGrants::load_with_directories` also accepts explicitly granted absolute
 directories without parent components. As in Pi's
 [explicit theme directory loader](https://github.com/earendil-works/pi/blob/c11a73bfba1310dc4075ad836254ea87003f409b/packages/coding-agent/src/core/resource-loader.ts#L1126),

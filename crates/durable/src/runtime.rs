@@ -1614,7 +1614,7 @@ fn record_tool_result(
         call_id: call.id.clone(),
         tool: call.name.clone(),
         content_block_id: None,
-        is_error: matches!(outcome, Outcome::Failed(_) | Outcome::Skipped(_)),
+        is_error: outcome.is_error(),
         redacted: false,
         metadata_truncated,
         schema_validated: false,
@@ -2391,6 +2391,11 @@ pub fn conversation_wake(
 }
 
 impl Conversation {
+    /// Identity of the current model context, changed when it is compacted or reset.
+    pub fn context_generation(&self) -> Option<Uuid> {
+        self.context_generation
+    }
+
     /// The persisted destination, if this submission was admitted with one.
     pub fn submission_notification(&self, id: Uuid) -> Option<&SubmissionNotify> {
         self.submission_notifications.get(&id)
@@ -2508,6 +2513,17 @@ impl Conversation {
         };
         self.tool_attempt
             .filter(|attempt| attempt.operation_id == operation_id)
+    }
+    /// Provider call currently associated with the persisted tool attempt.
+    pub fn active_tool_call(&self) -> Option<&ToolCall> {
+        match &self.phase {
+            Phase::ToolRunning { calls, index, .. }
+            | Phase::ToolFinished { calls, index, .. }
+            | Phase::TaskPending { calls, index, .. }
+            | Phase::Blocked { calls, index, .. }
+            | Phase::Pending { calls, index, .. } => calls.get(*index),
+            _ => None,
+        }
     }
     /// Identity of the answer settling a submission. Older persisted answers
     /// predate answer IDs and return None.
@@ -8338,7 +8354,7 @@ impl Harness {
         let mut persisted = state.clone();
         persisted.messages.clear();
         let value = serde_json::to_vec(&persisted)?;
-        let mut event = serde_json::json!({"_transcript": state.transcript, "submissions": state.submissions, "aborted_generations": state.aborted_generations, "resets": state.resets, "abort_requested": state.abort_requested, "application_writes": state.application_writes, "tool_results": state.tool_results});
+        let mut event = serde_json::json!({"_transcript": state.transcript, "submissions": state.submissions, "aborted_generations": state.aborted_generations, "resets": state.resets, "abort_requested": state.abort_requested, "application_writes": state.application_writes, "tool_results": state.tool_results, "context_generation": state.context_generation});
         let reset_baseline: Option<serde_json::Value> = if state.pending_reset_blocks.is_empty() {
             None
         } else {
@@ -8393,6 +8409,10 @@ impl Harness {
                 (
                     "pi-rs/runtime/occurrence-epoch-proven".into(),
                     serde_json::to_value(state.occurrence_epoch_proven)?,
+                ),
+                (
+                    "pi-rs/runtime/context-generation".into(),
+                    serde_json::to_value(state.context_generation)?,
                 ),
                 (
                     "pi-rs/runtime/resets".into(),
@@ -10883,6 +10903,10 @@ impl Harness {
             || value.get("resets") != snapshot.pointer("/documents/pi-rs~1runtime~1resets")
             || value.get("application_writes")
                 != snapshot.pointer("/documents/pi-rs~1runtime~1application-writes")
+            || value.get("context_generation").is_some_and(|generation| {
+                Some(generation)
+                    != snapshot.pointer("/documents/pi-rs~1runtime~1context-generation")
+            })
         {
             return Err(Error::Invalid(
                 "inconsistent committed view snapshot".into(),
@@ -14036,6 +14060,7 @@ impl Harness {
         interval: Duration,
         cancel: CancellationToken,
     ) -> Result<Option<crate::document::SessionDocumentWatch<T>>, Error> {
+        self.subagent_store()?;
         let source = self
             .merged_source
             .as_ref()
@@ -14044,7 +14069,38 @@ impl Harness {
             &self.owner,
             source.signal.closed.clone(),
             conversation,
-            definition,
+            definition.into(),
+            key,
+            interval,
+            cancel,
+        )?)
+    }
+
+    /// Watch one latest-only conversation document without creating it.
+    pub fn watch_latest_document<T: serde::de::DeserializeOwned + serde::Serialize>(
+        &self,
+        conversation: Uuid,
+        definition: &crate::document::LatestConversationDocument<T>,
+        key: &str,
+        interval: Duration,
+        cancel: CancellationToken,
+    ) -> Result<Option<crate::document::CurrentDocumentWatch<T>>, Error> {
+        if self
+            .subagent_store()?
+            .get(&Self::key(conversation))?
+            .is_none()
+        {
+            return Err(Error::NotFound);
+        }
+        let source = self
+            .merged_source
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("document watch source already closed".into()))?;
+        Ok(crate::document::CurrentDocumentWatch::attach(
+            &self.owner,
+            source.signal.closed.clone(),
+            conversation,
+            definition.into(),
             key,
             interval,
             cancel,
@@ -24571,6 +24627,22 @@ impl Scheduler {
     ) -> Result<CommittedViewWatch, Error> {
         self.harness.watch_committed_view(id, after, interval)
     }
+    /// Capture the current committed-view cursor, including an empty legacy stream.
+    pub fn committed_view_head(&self, id: Uuid) -> Result<CommittedViewCursor, Error> {
+        self.harness.load(id)?;
+        let head = crate::observer::Observer::new(self.harness.owner.store(), id).head()?;
+        Ok(CommittedViewCursor {
+            conversation: id,
+            position: head.0,
+        })
+    }
+    /// Read the next committed view without waiting for a future observation.
+    pub fn next_committed_view(
+        &self,
+        cursor: &CommittedViewCursor,
+    ) -> Result<Option<CommittedViewFrame>, Error> {
+        self.harness.next_committed_view(cursor)
+    }
     pub fn watch_view(
         &self,
         id: Uuid,
@@ -24659,6 +24731,19 @@ impl Scheduler {
     ) -> Result<Option<crate::document::SessionDocumentWatch<T>>, Error> {
         self.harness
             .watch_session_document(conversation, definition, key, interval, cancel)
+    }
+
+    /// Watch the current value at one latest-only conversation address.
+    pub fn watch_latest_document<T: serde::de::DeserializeOwned + serde::Serialize>(
+        &self,
+        conversation: Uuid,
+        definition: &crate::document::LatestConversationDocument<T>,
+        key: &str,
+        interval: Duration,
+        cancel: CancellationToken,
+    ) -> Result<Option<crate::document::CurrentDocumentWatch<T>>, Error> {
+        self.harness
+            .watch_latest_document(conversation, definition, key, interval, cancel)
     }
 
     pub fn watch_merged_progress_handle(
