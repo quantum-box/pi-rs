@@ -162,6 +162,8 @@ Upstream was rechecked at commit `04fd0897e4df737cd8422bc99085d6953da804ec` on 2
 
 **Durable TUI coding tools:** An explicit `--coding-tools WORKSPACE` enables the existing workbench `read`, `write`, `edit`, and `bash` registrations. The companion records the canonical workspace as part of the saved execution profile and verifies it when resuming. It emits tool starts, committed progress and terminal results over RPC. The terminal uses its existing pending, error and success tool cards and expansion key, including for restored results. The tools run with the host process's filesystem permissions. Interrupted calls keep the runtime's reconciliation policy. The companion emits a message lifecycle pair for each committed tool result after execution completion and before closing the tool-use turn. Live and reopened tool results use the stored failure status and retain numbered edit diffs. The RPC companion reads committed observations in order before rebasing at a context replacement, and scopes projected tool invocation identities to the saved context generation.
 
+**Durable RPC startup boundary:** The companion adds `durableUserEventSequence` to emitted user-message events and `durableUserEventWatermark` to `get_messages` responses. These process-local fields let the Durable terminal reconcile a delayed initial history response with user events, including separate inputs with identical contents. They are pi-rs extensions to the upstream RPC shape and are not persistent message identifiers.
+
 **Defined session documents:** The same checked host transaction can read and
 change current-only documents shared through an enrolled session. Forks
 inherit membership and read the same current value. Changing membership or

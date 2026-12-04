@@ -133,7 +133,7 @@ impl Conversation {
                     .and_then(|id| self.submissions.remove(&id));
                 if event["success"] != true {
                     if event["command"] == "get_messages" {
-                        self.finish_history(view, args, &[]);
+                        self.finish_history(view, args, &[], None);
                     }
                     if let Some(pending) = pending {
                         restore_draft(view, pending);
@@ -171,9 +171,9 @@ impl Conversation {
                             if !preserve_scrollback && let Some(warning) = &self.keybindings_warning {
                                 view.append(&format!("Warning: {warning}"));
                             }
-                            self.finish_history(view, args, messages);
+                            self.finish_history(view, args, messages, event["data"]["durableUserEventWatermark"].as_u64());
                         } else {
-                            self.finish_history(view, args, &[]);
+                            self.finish_history(view, args, &[], None);
                         }
                     }
                     Some("prompt") if event["data"]["disposition"] == "started" => {
@@ -210,10 +210,11 @@ impl Conversation {
         }
     }
 
-    fn finish_history(&mut self, view: &mut View, args: &mut Cli, history: &[Value]) {
+    fn finish_history(&mut self, view: &mut View, args: &mut Cli, history: &[Value], watermark: Option<u64>) {
         self.awaiting_history = false;
         let pending = std::mem::take(&mut self.pending_events);
         let completed: Vec<&Value> = pending.iter().filter_map(|event| {
+            if watermark.is_some() && event["durableUserEventSequence"].as_u64().is_some() { return None; }
             match (event["type"].as_str(), event["message"]["role"].as_str()) {
                 (Some("message_start"), Some("user")) | (Some("message_end"), Some("assistant")) => Some(&event["message"]),
                 _ => None,
@@ -224,6 +225,13 @@ impl Conversation {
         }).unwrap_or(0);
         let mut remaining = overlap;
         for event in pending {
+            if event["type"] == "message_start" && event["message"]["role"] == "user"
+                && let (Some(sequence), Some(watermark)) = (event["durableUserEventSequence"].as_u64(), watermark)
+            {
+                if sequence <= watermark { continue; }
+                self.event(view, args, event);
+                continue;
+            }
             let completed = matches!((event["type"].as_str(), event["message"]["role"].as_str()),
                 (Some("message_start"), Some("user")) | (Some("message_end"), Some("assistant")));
             if completed && remaining > 0 {
@@ -709,6 +717,22 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_watermark_distinguishes_identical_user_messages() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        args.tui_mode = Some(TuiMode::Regular);
+        let mut view = View::default();
+        let mut conversation = Conversation { awaiting_history: true, ..Default::default() };
+        let message = json!({"role":"user","content":[{"type":"text","text":"same"}],"timestamp":0});
+        for sequence in [1, 2] {
+            conversation.event(&mut view, &mut args, json!({"type":"message_start", "message":message, "durableUserEventSequence":sequence}));
+        }
+        assert!(view.lines.is_empty());
+        conversation.event(&mut view, &mut args, json!({"type":"response", "command":"get_messages", "success":true,
+            "data":{"messages":[message],"durableUserEventWatermark":1}}));
+        assert_eq!(view.lines.iter().filter(|entry| matches!(entry, Entry::User(_))).count(), 2);
+    }
 
     #[test]
     fn keybinding_warning_survives_history_loading() {

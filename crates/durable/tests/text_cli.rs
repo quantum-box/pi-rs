@@ -193,13 +193,23 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
         r#"{{"type":"prompt","id":"run","message":"third request"}}"#
     )
     .unwrap();
-    drop(stdin);
+    let mut pending_stdin = Some(stdin);
     let stdout = BufReader::new(rpc.stdout.take().unwrap());
     let mut saw_rpc_progress = false;
     let rpc_frames: Vec<Value> = stdout
         .lines()
         .map(|line| {
             let frame: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            if frame["type"] == "message_start"
+                && frame["message"]["role"] == "user"
+                && let Some(mut stdin) = pending_stdin.take()
+            {
+                writeln!(
+                    stdin,
+                    r#"{{"type":"get_messages","id":"history-after-input"}}"#
+                )
+                .unwrap();
+            }
             if frame["assistantMessageEvent"]["type"] == "text_delta" && !saw_rpc_progress {
                 assert_eq!(frame["assistantMessageEvent"]["delta"], "third answer");
                 saw_rpc_progress = true;
@@ -225,6 +235,33 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
     assert_eq!(rpc_frames[2]["id"], "run");
     assert_eq!(rpc_frames[2]["success"], true);
     assert_eq!(rpc_frames[2]["data"]["disposition"], "started");
+    let user_start = rpc_frames
+        .iter()
+        .find(|frame| frame["type"] == "message_start" && frame["message"]["role"] == "user")
+        .unwrap();
+    let later_history = rpc_frames
+        .iter()
+        .find(|frame| frame["id"] == "history-after-input")
+        .unwrap();
+    let sequence = user_start["durableUserEventSequence"].as_u64().unwrap();
+    assert!(
+        sequence
+            > rpc_frames[1]["data"]["durableUserEventWatermark"]
+                .as_u64()
+                .unwrap()
+    );
+    assert!(
+        sequence
+            <= later_history["data"]["durableUserEventWatermark"]
+                .as_u64()
+                .unwrap()
+    );
+    assert!(
+        later_history["data"]["messages"]
+            .as_array()
+            .unwrap()
+            .contains(&user_start["message"])
+    );
     let end = rpc_frames.last().unwrap();
     assert_eq!(end["type"], "agent_end");
     assert_eq!(end["success"], true);

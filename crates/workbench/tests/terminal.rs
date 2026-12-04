@@ -749,10 +749,11 @@ for line in sys.stdin:
         open(os.environ['TEST_STATE_READY'], 'w').close()
     elif request['type'] == 'get_messages':
         live = {'role':'user','content':[{'type':'text','text':'LIVE_OVERLAP'}]}
-        print(json.dumps({'type':'message_start','message':live}), flush=True)
+        print(json.dumps({'type':'message_start','message':live,'durableUserEventSequence':1}), flush=True)
+        print(json.dumps({'type':'message_start','message':live,'durableUserEventSequence':2}), flush=True)
         while not os.path.exists(os.environ['TEST_RELEASE_HISTORY']):
             time.sleep(0.01)
-        print(json.dumps({'type':'response','command':'get_messages','success':True,'data':{'messages':[{'role':'user','content':[{'type':'text','text':'FIRST_HISTORY'}]},{'role':'user','content':[{'type':'text','text':'SECOND_HISTORY'}]},{'role':'user','content':[{'type':'text','text':'THIRD_HISTORY'}]}, live]}}), flush=True)
+        print(json.dumps({'type':'response','command':'get_messages','success':True,'data':{'durableUserEventWatermark':1,'messages':[{'role':'user','content':[{'type':'text','text':'FIRST_HISTORY'}]},{'role':'user','content':[{'type':'text','text':'SECOND_HISTORY'}]},{'role':'user','content':[{'type':'text','text':'THIRD_HISTORY'}]}, live]}}), flush=True)
 "##).unwrap();
         std::fs::set_permissions(&companion, std::fs::Permissions::from_mode(0o755)).unwrap();
         let gate = root.path().join("release");
@@ -804,6 +805,7 @@ for line in sys.stdin:
             ]
             .iter()
             .all(|part| text.contains(part))
+                && text.matches("LIVE_OVERLAP").count() >= 2
                 && (mode != "fullscreen" || text.contains("Invalid keybindings file"));
             if complete && mode == "fullscreen" {
                 assert_eq!(
@@ -813,7 +815,7 @@ for line in sys.stdin:
                 );
             }
             if complete {
-                assert_eq!(text.matches("LIVE_OVERLAP").count(), 1, "{text}");
+                assert_eq!(text.matches("LIVE_OVERLAP").count(), 2, "{text}");
                 assert!(
                     text.find("THIRD_HISTORY") < text.find("LIVE_OVERLAP"),
                     "{text}"

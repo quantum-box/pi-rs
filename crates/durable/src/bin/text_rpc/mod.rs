@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, BufRead, Read};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use pi_rs_core::{CancellationToken, Invocation, Message, Outcome, ToolCall};
@@ -20,6 +21,9 @@ use uuid::Uuid;
 use super::{RoutedModel, emit};
 
 const MAX_REQUEST_BYTES: u64 = 4 * 1024 * 1024;
+// This RPC loop emits user events and reads snapshots serially. A watermark
+// lets the terminal distinguish identical inputs across the snapshot boundary.
+static USER_EVENT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 struct Turn {
     submission: Uuid,
@@ -49,7 +53,9 @@ impl Turn {
 
     fn emit_user(&mut self, input: &Submission) -> io::Result<()> {
         let user = submission_message(input);
-        emit_committed_message(&user)?;
+        let sequence = USER_EVENT_SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1;
+        emit(&json!({"type":"message_start","message":user,"durableUserEventSequence":sequence}))?;
+        emit(&json!({"type":"message_end","message":user,"durableUserEventSequence":sequence}))?;
         self.users.push(user);
         Ok(())
     }
@@ -417,7 +423,7 @@ async fn respond(
         }).map_err(|error| error.to_string()),
         "get_foreground_subagent" => foreground_subagent_view(scheduler, id, &request).map(Some),
         "get_messages" => scheduler.conversation(id).map(|state| {
-            let mut data = json!({"messages":messages(&state)});
+            let mut data = json!({"messages":messages(&state), "durableUserEventWatermark": USER_EVENT_SEQUENCE.load(Ordering::Relaxed)});
             if request["includeNative"] == true {
                 data["nativeMessages"] = json!(state.messages);
             }
