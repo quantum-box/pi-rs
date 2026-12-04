@@ -343,7 +343,9 @@ fn continuous_drain_writer_fixture() {
         source.write_all(frame.as_bytes()).unwrap();
         match sender.try_send(frame) {
             Ok(()) | Err(std::sync::mpsc::TrySendError::Full(_)) => {}
-            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
+            // Continue recording briefly after the backend closes its pipe.
+            // This reveals a real scheduling gap that crossed completion.
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {}
         }
         // Keep delayed receiver checks within the pipe's capacity while
         // still writing frequently enough to keep the idle timer alive.
@@ -360,26 +362,30 @@ fn continuous_drain_writer_fixture() {
 async fn continuous_descendant_output_cannot_starve_post_exit_drain_deadline() {
     use std::time::{Duration, Instant};
 
-    // A dedicated subprocess lets Linux adopt and reap orphaned writers without
-    // changing child ownership for the other tests in this test binary.
-    #[cfg(target_os = "linux")]
+    // Run each attempt in its own process. On Linux this also isolates the
+    // subreaper from other tests in the same binary.
     if std::env::var_os("PI_RS_DRAIN_SUBREAPER").is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "continuous_descendant_output_cannot_starve_post_exit_drain_deadline",
-                "--nocapture",
-            ])
-            .env("PI_RS_DRAIN_SUBREAPER", "1")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        return;
+        for attempt in 1..=3 {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "continuous_descendant_output_cannot_starve_post_exit_drain_deadline",
+                    "--nocapture",
+                ])
+                .env("PI_RS_DRAIN_SUBREAPER", "1")
+                .output()
+                .unwrap();
+            if output.status.success() {
+                return;
+            }
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if attempt == 3 || !stderr.contains("fixture writers had an output gap") {
+                panic!("{stdout}\n{stderr}");
+            }
+            eprintln!("retrying after observed writer output gap (attempt {attempt})");
+        }
+        unreachable!();
     }
     #[cfg(target_os = "linux")]
     assert_eq!(
@@ -537,7 +543,17 @@ async fn continuous_descendant_output_cannot_starve_post_exit_drain_deadline() {
         let result = operations
             .exec(context, None, task_cancellation, output)
             .await;
-        (Instant::now(), result)
+        let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
+        assert_eq!(
+            unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, time.as_mut_ptr()) },
+            0
+        );
+        let time = unsafe { time.assume_init() };
+        (
+            Instant::now(),
+            time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64,
+            result,
+        )
     });
 
     tokio::time::timeout(Duration::from_secs(5), ready_receiver)
@@ -551,6 +567,14 @@ async fn continuous_descendant_output_cannot_starve_post_exit_drain_deadline() {
         .unwrap();
     // This causal boundary precedes shell exit, so it provides a strict upper
     // bound without estimating exit time from a later poll or buffered output.
+    let mut release_time = std::mem::MaybeUninit::<libc::timespec>::uninit();
+    assert_eq!(
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, release_time.as_mut_ptr()) },
+        0
+    );
+    let release_time = unsafe { release_time.assume_init() };
+    let release_source_time =
+        release_time.tv_sec as u64 * 1_000_000_000 + release_time.tv_nsec as u64;
     let released = Instant::now();
     std::fs::write(root.path().join("release"), "").unwrap();
     let observer_delay = std::env::var("PI_RS_DRAIN_OBSERVER_DELAY_MS")
@@ -566,17 +590,22 @@ async fn continuous_descendant_output_cannot_starve_post_exit_drain_deadline() {
         .await
         .expect("output reader did not finish")
         .unwrap();
+    let (finished, finished_source_time, status) = result
+        .expect("continuous output starved the drain deadline")
+        .unwrap();
+    // Allow descheduled writers to resume and record the end of a gap that
+    // straddled backend completion. These later records are never counted as
+    // output drained by the backend.
+    tokio::time::sleep(Duration::from_millis(500)).await;
     let cleanup_result = cleanup.clean();
     drop(cleanup);
 
-    let (finished, status) = result
-        .expect("continuous output starved the drain deadline")
-        .unwrap();
     assert_eq!(status.unwrap(), Some(0));
     assert!(!unexpected, "writer emitted unexpected output");
     // The source-side records remain valid even if the receiver was stalled
     // and subsequently delivered old, buffered output.
     let mut after_exit = Vec::new();
+    let mut all_source_times = Vec::new();
     for name in ["x", "y", "z"] {
         let source = std::fs::read_to_string(root.path().join(format!("source-{name}"))).unwrap();
         for line in source.lines() {
@@ -586,36 +615,66 @@ async fn continuous_descendant_output_cannot_starve_post_exit_drain_deadline() {
             let nanos: u64 = fields.next().unwrap().parse().unwrap();
             let parent: i32 = fields.next().unwrap().parse().unwrap();
             assert!(fields.next().is_none() && nanos < 1_000_000_000);
-            if parent != shell_pid {
-                after_exit.push(seconds * 1_000_000_000 + nanos);
+            let timestamp = seconds * 1_000_000_000 + nanos;
+            all_source_times.push(timestamp);
+            if parent != shell_pid && timestamp <= finished_source_time {
+                after_exit.push(timestamp);
             }
         }
     }
-    fn assert_sustained(mut times: Vec<u64>, message: &str) {
+    fn sustained(times: &mut [u64]) -> bool {
         times.sort_unstable();
-        let Some((&first, &last)) = times.first().zip(times.last()) else {
-            panic!("{message}: no output was produced after shell exit");
-        };
-        assert!(
-            last - first >= 1_500_000_000
-                && times.len() >= 30
-                && times
-                    .windows(2)
-                    .all(|pair| pair[1] - pair[0] <= 250_000_000),
-            "{message}: output did not continue after shell exit"
-        );
+        times
+            .first()
+            .zip(times.last())
+            .is_some_and(|(&first, &last)| {
+                last - first >= 1_500_000_000
+                    && times.len() >= 30
+                    && times
+                        .windows(2)
+                        .all(|pair| pair[1] - pair[0] <= 250_000_000)
+            })
     }
 
-    assert_sustained(after_exit, "writer source");
+    if !sustained(&mut after_exit) {
+        all_source_times.sort_unstable();
+        let interrupted = all_source_times.windows(2).any(|pair| {
+            let gap = pair[1] - pair[0];
+            pair[1] >= release_source_time
+                && ((gap >= 120_000_000
+                    && pair[0] <= finished_source_time
+                    && pair[1] > finished_source_time)
+                    || (gap > 250_000_000 && pair[1] <= finished_source_time))
+        });
+        if interrupted {
+            panic!("fixture writers had an output gap while output was draining");
+        }
+        let span_ms = after_exit
+            .first()
+            .zip(after_exit.last())
+            .map_or(0, |(first, last)| (last - first) / 1_000_000);
+        let max_gap_ms = after_exit
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]) / 1_000_000)
+            .max()
+            .unwrap_or(0);
+        panic!(
+            "writer source: output did not continue after shell exit (samples: {}, span: {span_ms}ms, largest gap: {max_gap_ms}ms)",
+            after_exit.len()
+        );
+    }
     // A deliberately stalled receiver exercises the short-deadline control.
     // With the normal active receiver, require sustained frames delivered by
     // the backend, using their source timestamps rather than receive times.
     if reader_delay == 0 {
-        let received_after_exit = received
+        let mut received_after_exit: Vec<_> = received
             .into_iter()
             .filter_map(|(time, parent)| (parent != shell_pid).then_some(time))
             .collect();
-        assert_sustained(received_after_exit, "backend output");
+        assert!(
+            sustained(&mut received_after_exit),
+            "backend output: output did not continue after shell exit"
+        );
     }
     let duration = finished.duration_since(released);
     assert!(
