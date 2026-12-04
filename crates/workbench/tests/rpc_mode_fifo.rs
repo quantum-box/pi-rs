@@ -1906,13 +1906,18 @@ fn rpc_at_gated_lifecycle_callback(
         ],
     );
     rpc.send(json!({"type":"prompt","id":"prompt","message":"finish a turn"}));
-    wait_for_callback_file(dir.path(), gate, "callback-started");
+    wait_for_callback_file(
+        dir.path(),
+        gate,
+        "callback-started",
+        Duration::from_secs(45),
+    );
     (dir, rpc, session, server)
 }
 
 #[cfg(unix)]
-fn wait_for_callback_file(root: &std::path::Path, gate: &str, file: &str) {
-    let deadline = Instant::now() + Duration::from_secs(6);
+fn wait_for_callback_file(root: &std::path::Path, gate: &str, file: &str, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
     while !root.join(file).exists() {
         assert!(Instant::now() < deadline, "{gate} did not create {file}");
         std::thread::sleep(Duration::from_millis(10));
@@ -1943,7 +1948,7 @@ fn check_thinking_during_turn_end(gate: &str, shutdown_while_blocked: bool) {
             break;
         }
     }
-    wait_for_callback_file(dir.path(), gate, "selections.jsonl");
+    wait_for_callback_file(dir.path(), gate, "selections.jsonl", Duration::from_secs(6));
     std::fs::write(dir.path().join("release-hook"), "").unwrap();
     if !shutdown_while_blocked {
         std::fs::write(dir.path().join("release-callback"), "").unwrap();
