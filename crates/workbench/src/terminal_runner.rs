@@ -1,9 +1,12 @@
 use std::fs::File;
 use std::io::{IsTerminal, Read, Seek, Write};
 use std::num::NonZeroUsize;
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
-use std::time::Instant;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::time::{Duration, Instant};
 
 use clap::{ArgAction, CommandFactory, FromArgMatches};
 use libtest_mimic::{Arguments, ColorSetting, FormatSetting, Trial};
@@ -19,7 +22,20 @@ fn fail(message: impl std::fmt::Display) -> ! {
     std::process::exit(101);
 }
 
+fn unrecognized_fail_fast() -> ! {
+    fail("Unrecognized option: 'fail-fast'");
+}
+
 fn argument_error(error: clap::Error) -> ! {
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+    if error.kind() == ErrorKind::TooManyValues
+        && matches!(error.get(ContextKind::InvalidArg), Some(ContextValue::String(arg)) if arg.trim_end_matches("...") == "--fail-fast")
+    {
+        if !cfg!(libtest_fail_fast) {
+            unrecognized_fail_fast();
+        }
+        fail("Option 'fail-fast' does not take an argument");
+    }
     if error.use_stderr() {
         let _ = error.print();
         std::process::exit(101);
@@ -27,52 +43,457 @@ fn argument_error(error: clap::Error) -> ! {
     error.exit();
 }
 
-fn run_case(name: &str, nocapture: bool) -> std::io::Result<(bool, String)> {
-    let mut command = Command::new(std::env::current_exe()?);
-    command.env(CASE_ENV, name);
-    if nocapture {
-        return Ok((command.status()?.success(), String::new()));
+struct SharedSignal {
+    address: *mut AtomicI32,
+}
+
+impl SharedSignal {
+    fn map(fd: libc::c_int) -> std::io::Result<Self> {
+        let address = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                std::mem::size_of::<AtomicI32>(),
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+        if address == libc::MAP_FAILED {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self {
+            address: address.cast(),
+        })
     }
 
-    // Share one file offset to preserve stdout/stderr ordering, and avoid a
-    // pipe filling while a test waits for one of its own subprocesses.
-    let mut capture = tempfile::tempfile()?;
-    command
-        .stdout(Stdio::from(capture.try_clone()?))
-        .stderr(Stdio::from(capture.try_clone()?));
-    let status = command.status()?;
-    capture.rewind()?;
-    let mut bytes = Vec::new();
-    capture.read_to_end(&mut bytes)?;
-    let mut output = String::from_utf8_lossy(&bytes).into_owned();
-    if !status.success() && status.code() != Some(101) {
-        use std::fmt::Write;
-        let _ = writeln!(output, "\ntest process {status}");
+    fn take(&self) -> i32 {
+        unsafe { (*self.address).swap(0, Ordering::SeqCst) }
     }
-    Ok((status.success(), output))
+}
+
+impl Drop for SharedSignal {
+    fn drop(&mut self) {
+        unsafe {
+            libc::munmap(self.address.cast(), std::mem::size_of::<AtomicI32>());
+        }
+    }
+}
+
+struct RunningCase {
+    child: Child,
+    capture: Option<File>,
+    status: Option<ExitStatus>,
+    foreground_signal: Option<SharedSignal>,
+    pending_foreground_signal: Option<Instant>,
+    startup_gate: Option<UnixStream>,
+    completion: File,
+    completed_at: Option<CompletionTime>,
+    exit_token: Option<u64>,
+}
+
+impl RunningCase {
+    fn spawn(name: &str, nocapture: bool) -> std::io::Result<Self> {
+        let mut command = Command::new(std::env::current_exe()?);
+        command.env(CASE_ENV, name);
+        // The shared mapping survives descriptor closure inside a test case.
+        let (foreground_signal, signal_file) = if std::io::stdin().is_terminal() {
+            let file = tempfile::tempfile()?;
+            file.set_len(std::mem::size_of::<AtomicI32>() as u64)?;
+            let signal = SharedSignal::map(file.as_raw_fd())?;
+            let fd = file.as_raw_fd();
+            command.env("PI_RS_TERMINAL_FOREGROUND_FD", fd.to_string());
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            (Some(signal), Some(file))
+        } else {
+            command.env_remove("PI_RS_TERMINAL_FOREGROUND_FD");
+            command.process_group(0);
+            (None, None)
+        };
+
+        // The case body must not start until its exit watcher is registered.
+        let (gate_writer, gate_reader) = UnixStream::pair()?;
+        let gate_fd = gate_reader.as_raw_fd();
+        command.env("PI_RS_TERMINAL_STARTUP_FD", gate_fd.to_string());
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fcntl(gate_fd, libc::F_SETFD, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+
+        let completion = tempfile::tempfile()?;
+        let completion_fd = completion.as_raw_fd();
+        command.env("PI_RS_TERMINAL_COMPLETION_FD", completion_fd.to_string());
+        // SAFETY: fcntl is async-signal-safe in the forked child.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fcntl(completion_fd, libc::F_SETFD, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+
+        // Share an offset to preserve stdout/stderr ordering without pipe backpressure.
+        let capture = if nocapture {
+            None
+        } else {
+            let file = tempfile::tempfile()?;
+            command
+                .stdout(Stdio::from(file.try_clone()?))
+                .stderr(Stdio::from(file.try_clone()?));
+            Some(file)
+        };
+        let child = command.spawn()?;
+        drop(signal_file);
+        drop(gate_reader);
+        Ok(Self {
+            child,
+            capture,
+            status: None,
+            foreground_signal,
+            pending_foreground_signal: None,
+            startup_gate: Some(gate_writer),
+            completion,
+            completed_at: None,
+            exit_token: None,
+        })
+    }
+
+    fn start(&mut self) -> std::io::Result<()> {
+        let mut gate = self.startup_gate.take().expect("case startup gate");
+        gate.write_all(&[1])
+    }
+
+    fn output(self, status: ExitStatus) -> std::io::Result<(bool, String)> {
+        let Some(mut capture) = self.capture else {
+            return Ok((status.success(), String::new()));
+        };
+        capture.rewind()?;
+        let mut bytes = Vec::new();
+        capture.read_to_end(&mut bytes)?;
+        let mut output = String::from_utf8_lossy(&bytes).into_owned();
+        if !status.success() && status.code() != Some(101) {
+            use std::fmt::Write;
+            let _ = writeln!(output, "\ntest process {status}");
+        }
+        Ok((status.success(), output))
+    }
+}
+
+type CompletionTime = (i64, i64);
+type CompletionCandidate = (usize, bool, Option<CompletionTime>);
+type FinishedCase = std::io::Result<(RunningCase, ExitStatus)>;
+type ActiveCase = (&'static str, std::io::Result<RunningCase>);
+
+static INTERRUPTED: AtomicI32 = AtomicI32::new(0);
+
+fn next_finished(
+    active: &mut Vec<ActiveCase>,
+    exit_order: &mut super::terminal_exit_order::ExitOrder,
+) -> Option<(&'static str, FinishedCase)> {
+    loop {
+        if INTERRUPTED.load(Ordering::Relaxed) != 0 {
+            return None;
+        }
+        exit_order.collect();
+        let mut finished: Vec<CompletionCandidate> = Vec::new();
+        for (index, (_, case)) in active.iter_mut().enumerate() {
+            let failed = match case {
+                Ok(case) => {
+                    if case
+                        .foreground_signal
+                        .as_ref()
+                        .is_some_and(|signal| signal.take() != 0)
+                    {
+                        case.pending_foreground_signal = Some(Instant::now());
+                    }
+                    // Give a simultaneous terminal-group signal time to
+                    // reach the runner before resuming a stopped case.
+                    if case
+                        .pending_foreground_signal
+                        .is_some_and(|at| at.elapsed() >= Duration::from_millis(10))
+                    {
+                        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                        // WSTOPPED consumes only the stop notification, so
+                        // Child still owns and reaps the eventual exit status.
+                        let result = unsafe {
+                            libc::waitid(
+                                libc::P_PID,
+                                case.child.id() as libc::id_t,
+                                &mut info,
+                                libc::WNOHANG | libc::WSTOPPED,
+                            )
+                        };
+                        if result == 0 && unsafe { info.si_pid() } != 0 {
+                            if INTERRUPTED.load(Ordering::Relaxed) != 0 {
+                                return None;
+                            }
+                            let root = case.child.id() as libc::pid_t;
+                            let processes = stop_process_tree(vec![root]);
+                            for pid in processes.into_iter().rev().filter(|pid| *pid != root) {
+                                unsafe { libc::kill(pid, libc::SIGKILL) };
+                            }
+                            if INTERRUPTED.load(Ordering::Relaxed) != 0 {
+                                return None;
+                            }
+                            unsafe { libc::kill(root, libc::SIGCONT) };
+                            case.pending_foreground_signal = None;
+                        }
+                    }
+                    if case.status.is_none() {
+                        match case.child.try_wait() {
+                            Ok(status) => {
+                                case.status = status;
+                                if status.is_some() {
+                                    let mut bytes = [0u8; 16];
+                                    if case.completion.rewind().is_ok()
+                                        && case.completion.read_exact(&mut bytes).is_ok()
+                                    {
+                                        let seconds =
+                                            i64::from_ne_bytes(bytes[..8].try_into().unwrap());
+                                        let nanos =
+                                            i64::from_ne_bytes(bytes[8..].try_into().unwrap());
+                                        case.completed_at = Some((seconds, nanos));
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                finished.push((index, true, None));
+                                continue;
+                            }
+                        }
+                    }
+                    match case.status {
+                        Some(status) => !status.success(),
+                        None => continue,
+                    }
+                }
+                Err(_) => true,
+            };
+            let completed_at = case.as_ref().ok().and_then(|case| case.completed_at);
+            finished.push((index, failed, completed_at));
+        }
+        exit_order.collect();
+        let watched = finished.iter().all(|(index, _, _)| {
+            active[*index]
+                .1
+                .as_ref()
+                .ok()
+                .and_then(|case| case.exit_token.and_then(|token| exit_order.order(token)))
+                .is_some()
+        });
+        let all_timed = finished.iter().all(|(_, _, time)| time.is_some());
+        let next = if all_timed {
+            finished
+                .into_iter()
+                .min_by_key(|(index, _, time)| (*time, *index))
+        } else if watched {
+            finished.into_iter().min_by_key(|(index, _, _)| {
+                exit_order
+                    .order(active[*index].1.as_ref().unwrap().exit_token.unwrap())
+                    .unwrap()
+            })
+        } else {
+            // Preserve the previous fallback where OS exit notifications are
+            // unavailable or a process could not be registered.
+            finished
+                .into_iter()
+                .min_by_key(|(index, failed, time)| (time.is_some(), *time, !failed, *index))
+        };
+        if let Some((index, _, _)) = next {
+            let (name, case) = active.remove(index);
+            if let Ok(case) = &case
+                && let Some(token) = case.exit_token
+            {
+                exit_order.forget(token);
+            }
+            let result = case.and_then(|case| {
+                let status = case
+                    .status
+                    .ok_or_else(|| std::io::Error::other("failed to wait for test process"))?;
+                Ok((case, status))
+            });
+            return Some((name, result));
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn stop_process_tree(mut processes: Vec<libc::pid_t>) -> Vec<libc::pid_t> {
+    // Freeze each generation before discovering its children.
+    for pid in &processes {
+        unsafe { libc::kill(*pid, libc::SIGSTOP) };
+    }
+    loop {
+        let output = Command::new("/bin/ps")
+            .args(["-axo", "pid=,ppid="])
+            .output();
+        let Ok(output) = output else {
+            break;
+        };
+        let mut added = false;
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let mut parts = line.split_whitespace();
+            let Some((pid, parent)) = parts
+                .next()
+                .and_then(|pid| pid.parse::<libc::pid_t>().ok())
+                .zip(
+                    parts
+                        .next()
+                        .and_then(|parent| parent.parse::<libc::pid_t>().ok()),
+                )
+            else {
+                continue;
+            };
+            if processes.contains(&parent) && !processes.contains(&pid) {
+                unsafe { libc::kill(pid, libc::SIGSTOP) };
+                processes.push(pid);
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    processes
+}
+
+fn cancel_cases(mut active: Vec<ActiveCase>) {
+    let roots = active
+        .iter()
+        .filter_map(|(_, case)| {
+            case.as_ref()
+                .ok()
+                .filter(|case| case.status.is_none())
+                .map(|case| case.child.id() as libc::pid_t)
+        })
+        .collect();
+    let processes = stop_process_tree(roots);
+    for pid in processes.iter().rev() {
+        unsafe { libc::kill(*pid, libc::SIGKILL) };
+    }
+    for (_, case) in &mut active {
+        if let Ok(case) = case
+            && case.status.is_none()
+        {
+            let _ = case.child.kill();
+            let _ = case.child.wait();
+        }
+    }
+}
+
+fn install_signal_handlers() -> Vec<signal_hook_registry::SigId> {
+    [libc::SIGINT, libc::SIGTERM, libc::SIGHUP]
+        .into_iter()
+        .map(|signal| {
+            // Atomic stores are safe in signal handlers.
+            unsafe {
+                signal_hook_registry::register(signal, move || {
+                    INTERRUPTED.store(signal, Ordering::Relaxed)
+                })
+            }
+            .expect("register terminal runner signal handler")
+        })
+        .collect()
 }
 
 pub(super) fn run(mut cases: Vec<Case>) {
     if let Ok(name) = std::env::var(CASE_ENV) {
         // This is the single-threaded entry point, before any case starts.
         unsafe { std::env::remove_var(CASE_ENV) };
+        let gate_fd = std::env::var("PI_RS_TERMINAL_STARTUP_FD")
+            .ok()
+            .and_then(|fd| fd.parse::<libc::c_int>().ok())
+            .expect("case startup gate");
+        unsafe { std::env::remove_var("PI_RS_TERMINAL_STARTUP_FD") };
+        let mut gate = unsafe { File::from_raw_fd(gate_fd) };
+        let mut token = [0];
+        gate.read_exact(&mut token)
+            .expect("release case startup gate");
+        drop(gate);
+        if let Some(fd) = std::env::var("PI_RS_TERMINAL_FOREGROUND_FD")
+            .ok()
+            .and_then(|fd| fd.parse::<libc::c_int>().ok())
+        {
+            unsafe { std::env::remove_var("PI_RS_TERMINAL_FOREGROUND_FD") };
+            let signal = SharedSignal::map(fd).expect("map foreground signal");
+            unsafe { libc::close(fd) };
+            // The mapping stays alive until this case process exits.
+            let address = signal.address as usize;
+            std::mem::forget(signal);
+            for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+                // The atomic store and kill are async-signal-safe.
+                unsafe {
+                    signal_hook_registry::register(signal, move || {
+                        (*(address as *const AtomicI32)).store(signal, Ordering::SeqCst);
+                        libc::kill(libc::getpid(), libc::SIGSTOP);
+                        libc::signal(signal, libc::SIG_DFL);
+                        libc::kill(libc::getpid(), signal);
+                    })
+                }
+                .expect("register foreground case signal handler");
+            }
+        }
+        let completion_fd = std::env::var("PI_RS_TERMINAL_COMPLETION_FD")
+            .ok()
+            .and_then(|fd| fd.parse::<libc::c_int>().ok());
+        unsafe {
+            std::env::remove_var("PI_RS_TERMINAL_COMPLETION_FD");
+            if let Some(fd) = completion_fd {
+                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+        }
         let Some((name, test)) = cases.into_iter().find(|(case, _)| *case == name) else {
             fail("unknown terminal case");
         };
         // Use the case name in panic diagnostics as libtest does.
-        if std::thread::Builder::new()
+        let failed = std::thread::Builder::new()
             .name(name.to_owned())
             .spawn(test)
             .expect("start terminal test case")
             .join()
-            .is_err()
-        {
+            .is_err();
+        if let Some(fd) = completion_fd {
+            let mut time: libc::timespec = unsafe { std::mem::zeroed() };
+            if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) } == 0 {
+                let mut bytes = [0u8; 16];
+                // POSIX timespec fields can be narrower on 32-bit platforms.
+                #[allow(clippy::unnecessary_cast)]
+                let seconds = time.tv_sec as i64;
+                #[allow(clippy::unnecessary_cast)]
+                let nanos = time.tv_nsec as i64;
+                bytes[..8].copy_from_slice(&seconds.to_ne_bytes());
+                bytes[8..].copy_from_slice(&nanos.to_ne_bytes());
+                unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
+            }
+        }
+        if failed {
             std::process::exit(101);
         }
         return;
     }
+    let signal_handlers = install_signal_handlers();
     cases.sort_unstable_by_key(|&(name, _)| name);
-    let mut matches = Arguments::command()
+    let mut command = Arguments::command()
+        .disable_help_flag(true)
+        .arg(
+            clap::Arg::new("help")
+                .short('h')
+                .long("help")
+                .help("Print help")
+                .action(ArgAction::SetTrue),
+        )
         .mut_arg("filter", |arg| arg.action(ArgAction::Append).num_args(1..))
         .mut_arg("nocapture", |arg| {
             arg.visible_alias("no-capture")
@@ -93,11 +514,53 @@ pub(super) fn run(mut cases: Vec<Case>) {
         .arg(
             clap::Arg::new("fail-fast")
                 .long("fail-fast")
-                .action(ArgAction::SetTrue),
-        )
-        .try_get_matches()
+                .help("Don't start new tests after the first failure")
+                .hide(!cfg!(libtest_fail_fast))
+                .action(ArgAction::Count),
+        );
+    let mut help_command = command
+        .clone()
+        .mut_arg("format", |arg| {
+            arg.value_parser(clap::builder::ValueParser::string())
+        })
+        .mut_arg("unstable_flags", |arg| {
+            arg.value_parser(clap::builder::ValueParser::string())
+        })
+        .mut_arg("color", |arg| {
+            arg.value_parser(clap::builder::ValueParser::string())
+        })
+        .mut_arg("test_threads", |arg| {
+            arg.value_parser(clap::builder::ValueParser::string())
+        });
+    let help = help_command
+        .try_get_matches_from_mut(std::env::args_os())
+        .unwrap_or_else(|error| argument_error(error))
+        .get_flag("help");
+    if help {
+        let matches = help_command
+            .try_get_matches_from_mut(std::env::args_os())
+            .unwrap_or_else(|error| argument_error(error));
+        let count = matches.get_count("fail-fast");
+        if count > 0 && !cfg!(libtest_fail_fast) {
+            unrecognized_fail_fast();
+        }
+        if count > 1 {
+            fail("Option 'fail-fast' given more than once");
+        }
+        command.print_help().unwrap();
+        return;
+    }
+    let mut matches = command
+        .try_get_matches_from_mut(std::env::args_os())
         .unwrap_or_else(|error| argument_error(error));
-    let fail_fast = matches.remove_one::<bool>("fail-fast").unwrap_or(false);
+    let fail_fast_count = matches.remove_one::<u8>("fail-fast").unwrap_or_default();
+    let fail_fast = fail_fast_count != 0;
+    if fail_fast && !cfg!(libtest_fail_fast) {
+        unrecognized_fail_fast();
+    }
+    if fail_fast_count > 1 {
+        fail("Option 'fail-fast' given more than once");
+    }
     let filters: Vec<String> = matches
         .remove_many("filter")
         .into_iter()
@@ -105,24 +568,21 @@ pub(super) fn run(mut cases: Vec<Case>) {
         .collect();
     let mut args =
         Arguments::from_arg_matches_mut(&mut matches).unwrap_or_else(|error| argument_error(error));
-    // The stable libtest reads RUSTC_BOOTSTRAP at runtime for -Z options.
-    // Its --fail-fast option is available only in nightly libtest builds.
-    if fail_fast && !cfg!(libtest_unstable) {
-        fail("Unrecognized option: 'fail-fast'");
-    }
-    let allow_unstable = cfg!(libtest_unstable) || std::env::var_os("RUSTC_BOOTSTRAP").is_some();
+    // Option availability depends on the libtest version. Permission to use
+    // unstable options also depends on the runtime environment.
+    let allow_unstable = cfg!(libtest_unstable) || std::env::var("RUSTC_BOOTSTRAP").is_ok();
     if args.unstable_flags.is_some() && !allow_unstable {
         fail("the option `Z` is only accepted on the nightly compiler");
     }
     let unstable = allow_unstable && args.unstable_flags.is_some();
-    if args.format == Some(FormatSetting::Json) && !unstable {
-        fail(
-            "The \"json\" format is only accepted on the nightly compiler with -Z unstable-options",
-        );
-    }
     if fail_fast && !unstable {
         fail(
             "The \"fail-fast\" flag is only accepted on the nightly compiler with -Z unstable-options",
+        );
+    }
+    if args.format == Some(FormatSetting::Json) && !unstable {
+        fail(
+            "The \"json\" format is only accepted on the nightly compiler with -Z unstable-options",
         );
     }
     if args.ignored && args.include_ignored {
@@ -239,102 +699,180 @@ pub(super) fn run(mut cases: Vec<Case>) {
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
         .min(count.max(1));
     let mut pending = selected.into_iter();
-    let (sender, receiver) = mpsc::channel();
-    let mut running = 0;
-    let mut stopped = false;
+    let mut active: Vec<ActiveCase> = Vec::new();
+    let mut exit_order = super::terminal_exit_order::ExitOrder::new();
     let mut passed = 0;
     let mut failed = Vec::new();
     let mut successes = Vec::new();
     let mut ignored = 0;
-    std::thread::scope(|scope| {
-        loop {
-            while running < threads && !stopped {
-                let Some((name, _)) = pending.next() else {
-                    break;
-                };
-                if args.bench {
-                    ignored += 1;
-                    record(&mut log, "ignored", name);
-                    if json {
-                        println!(
-                            "{}",
-                            serde_json::json!({"type":"test", "event":"started", "name":name})
-                        );
-                        println!(
-                            "{}",
-                            serde_json::json!({"type":"test", "event":"ignored", "name":name})
-                        );
-                    } else if terse {
-                        print!("{}", styled("i", "33", color));
-                        std::io::stdout().flush().unwrap();
-                    } else {
-                        println!("test {name} ... {}", styled("ignored", "33", color));
-                    }
-                    continue;
-                }
+    loop {
+        while active.len() < threads
+            && INTERRUPTED.load(Ordering::Relaxed) == 0
+            && !(fail_fast
+                && active.iter().any(|(_, case)| match case {
+                    Ok(case) => case.status.is_some_and(|status| !status.success()),
+                    Err(_) => true,
+                }))
+        {
+            let Some((name, _)) = pending.next() else {
+                break;
+            };
+            if args.bench {
+                ignored += 1;
+                record(&mut log, "ignored", name);
                 if json {
                     println!(
                         "{}",
                         serde_json::json!({"type":"test", "event":"started", "name":name})
                     );
-                } else if !terse && threads == 1 {
-                    print!("test {name} ... ");
+                    println!(
+                        "{}",
+                        serde_json::json!({"type":"test", "event":"ignored", "name":name})
+                    );
+                } else if terse {
+                    print!("{}", styled("i", "33", color));
                     std::io::stdout().flush().unwrap();
+                } else {
+                    println!("test {name} ... {}", styled("ignored", "33", color));
                 }
-                let sender = sender.clone();
-                scope.spawn(move || {
-                    let result = run_case(name, nocapture);
-                    let _ = sender.send((name, result));
-                });
-                running += 1;
+                continue;
             }
-            if running == 0 {
-                break;
-            }
-            let (name, result) = receiver.recv().expect("terminal case result");
-            running -= 1;
-            let (ok, output) = result.unwrap_or_else(|error| (false, error.to_string()));
-            record(&mut log, if ok { "ok" } else { "failed" }, name);
             if json {
-                let mut event = serde_json::json!({"type":"test", "name":name, "event":if ok {"ok"} else {"failed"}});
-                if !output.is_empty() && (!ok || args.show_output) {
-                    event["stdout"] = output.clone().into();
-                }
-                println!("{event}");
-            } else if terse {
-                print!(
-                    "{}",
-                    styled(
-                        if ok { "." } else { "F" },
-                        if ok { "32" } else { "31" },
-                        color
-                    )
-                );
-                std::io::stdout().flush().unwrap();
-            } else {
-                if threads != 1 {
-                    print!("test {name} ... ");
-                }
                 println!(
                     "{}",
-                    styled(
-                        if ok { "ok" } else { "FAILED" },
-                        if ok { "32" } else { "31" },
-                        color
-                    )
+                    serde_json::json!({"type":"test", "event":"started", "name":name})
                 );
+            } else if !terse && threads == 1 {
+                print!("test {name} ... ");
+                std::io::stdout().flush().unwrap();
             }
-            if ok {
-                passed += 1;
-                if args.show_output {
-                    successes.push((name, output));
+            let mut case = RunningCase::spawn(name, nocapture);
+            if let Ok(running) = &mut case {
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                if std::env::var_os("PI_RS_TEST_DELAY_EXIT_WATCH").is_some()
+                    && name == "b_registration_success"
+                {
+                    let first = active[0]
+                        .1
+                        .as_ref()
+                        .expect("first registration case")
+                        .child
+                        .id();
+                    let directory = std::path::PathBuf::from(
+                        std::env::var_os("PI_RS_LIBTEST_FIXTURE_DIR").expect("fixture directory"),
+                    );
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    loop {
+                        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                        let result = unsafe {
+                            libc::waitid(
+                                libc::P_PID,
+                                first as libc::id_t,
+                                &mut info,
+                                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                            )
+                        };
+                        assert_eq!(result, 0, "inspect first case");
+                        if unsafe { info.si_pid() } != 0 {
+                            break;
+                        }
+                        assert!(Instant::now() < deadline, "first case did not finish");
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    std::fs::write(directory.join("watch_delayed"), b"").unwrap();
+                    while !directory.join("allow_watch").exists() {
+                        assert!(Instant::now() < deadline, "watch release timed out");
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
                 }
-            } else {
-                stopped = fail_fast;
-                failed.push((name, output));
+                running.exit_token = exit_order.watch(running.child.id());
+                if let Err(error) = running.start() {
+                    let _ = running.child.kill();
+                    let _ = running.child.wait();
+                    case = Err(error);
+                }
+            }
+            active.push((name, case));
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            if std::env::var_os("PI_RS_TEST_DELAY_EXIT_WATCH").is_some()
+                && name == "b_registration_success"
+            {
+                let directory = std::path::PathBuf::from(
+                    std::env::var_os("PI_RS_LIBTEST_FIXTURE_DIR").expect("fixture directory"),
+                );
+                std::fs::write(directory.join("watch_registered"), b"").unwrap();
+                unsafe { libc::raise(libc::SIGSTOP) };
             }
         }
-    });
+        if INTERRUPTED.load(Ordering::Relaxed) != 0 {
+            cancel_cases(std::mem::take(&mut active));
+            let signal = INTERRUPTED.load(Ordering::Relaxed);
+            for handler in signal_handlers {
+                signal_hook_registry::unregister(handler);
+            }
+            unsafe {
+                libc::signal(signal, libc::SIG_DFL);
+                libc::raise(signal);
+            }
+            std::process::exit(128 + signal);
+        }
+        if active.is_empty() {
+            break;
+        }
+        let Some((name, result)) = next_finished(&mut active, &mut exit_order) else {
+            continue;
+        };
+        if fail_fast && !result.as_ref().is_ok_and(|(_, status)| status.success()) {
+            cancel_cases(std::mem::take(&mut active));
+        }
+        let (ok, output) = result
+            .and_then(|(case, status)| case.output(status))
+            .unwrap_or_else(|error| (false, error.to_string()));
+        if fail_fast && !ok && !active.is_empty() {
+            cancel_cases(std::mem::take(&mut active));
+        }
+        record(&mut log, if ok { "ok" } else { "failed" }, name);
+        if json {
+            let mut event = serde_json::json!({"type":"test", "name":name, "event":if ok {"ok"} else {"failed"}});
+            if !output.is_empty() && (!ok || args.show_output) {
+                event["stdout"] = output.clone().into();
+            }
+            println!("{event}");
+        } else if terse {
+            print!(
+                "{}",
+                styled(
+                    if ok { "." } else { "F" },
+                    if ok { "32" } else { "31" },
+                    color
+                )
+            );
+            std::io::stdout().flush().unwrap();
+        } else {
+            if threads != 1 {
+                print!("test {name} ... ");
+            }
+            println!(
+                "{}",
+                styled(
+                    if ok { "ok" } else { "FAILED" },
+                    if ok { "32" } else { "31" },
+                    color
+                )
+            );
+        }
+        if ok {
+            passed += 1;
+            if args.show_output {
+                successes.push((name, output));
+            }
+        } else {
+            failed.push((name, output));
+            if fail_fast {
+                break;
+            }
+        }
+    }
 
     if json {
         println!(

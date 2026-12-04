@@ -9184,7 +9184,18 @@ fn terminal_runner_cli_compatibility() {
         String::from_utf8_lossy(&output.stderr).contains("only accepted on the nightly compiler")
     );
 
-    if cfg!(libtest_unstable) {
+    let Some(native) = option_env!("PI_RS_NATIVE_LIBTEST") else {
+        // The host probe executable is only available to native test runs.
+        return;
+    };
+    let native_unstable = Command::new(native)
+        .env_remove("RUSTC_BOOTSTRAP")
+        .args(["--list", "-Z", "unstable-options"])
+        .output()
+        .unwrap()
+        .status
+        .success();
+    if native_unstable {
         let output = run(&[
             "-Z",
             "unstable-options",
@@ -9242,33 +9253,9 @@ fn terminal_runner_cli_compatibility() {
             .collect();
         assert_eq!(events[2]["event"], "failed");
         assert!(events[2]["stdout"].as_str().unwrap().contains("panicked"));
-
-        let output = Command::new(&exe)
-            .env("PATH", "/nonexistent-pi-terminal-test")
-            .args([
-                "-Z",
-                "unstable-options",
-                "--fail-fast",
-                "--test-threads=1",
-                "--exact",
-                "mcp_manager_handles_loopback_oauth_sign_in_and_sign_out",
-                "terminal_host",
-            ])
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(101));
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(stdout.contains("1 failed"));
-        assert!(!stdout.contains("test terminal_host"));
     } else {
         let output = run(&["-Z", "unstable-options", "--list"]);
         assert_eq!(output.status.code(), Some(101));
-        let output = run(&["-Z", "unstable-options", "--fail-fast", "--list"]);
-        assert_eq!(output.status.code(), Some(101));
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains("Unrecognized option: 'fail-fast'")
-        );
-
         // Stable libtest honors the variable at runtime, independent of how
         // the executable was built. Even an empty value enables -Z.
         for value in ["1", "0", ""] {
@@ -9292,23 +9279,631 @@ fn terminal_runner_cli_compatibility() {
                 .map(|line| serde_json::from_slice(line).unwrap())
                 .collect();
             assert_eq!(events[1]["name"], name);
-            let output = Command::new(&exe)
-                .env("RUSTC_BOOTSTRAP", value)
-                .args(["-Z", "unstable-options", "--fail-fast", "--list"])
-                .output()
-                .unwrap();
-            assert_eq!(output.status.code(), Some(101));
-            assert!(
-                String::from_utf8_lossy(&output.stderr)
-                    .contains("Unrecognized option: 'fail-fast'")
-            );
         }
     }
+
+    use std::os::unix::ffi::OsStrExt;
+    for bootstrap in [None, Some(&b"0"[..]), Some(b"1"), Some(b""), Some(b"\xff")] {
+        let compare = |args: &[&str]| {
+            let run = |program: &std::path::Path| {
+                let mut command = Command::new(program);
+                command.env_remove("RUSTC_BOOTSTRAP");
+                if let Some(bootstrap) = bootstrap {
+                    command.env("RUSTC_BOOTSTRAP", std::ffi::OsStr::from_bytes(bootstrap));
+                }
+                command.args(args).output().unwrap()
+            };
+            let expected = run(native.as_ref());
+            let actual = run(&exe);
+            assert_eq!(
+                (
+                    actual.status.code(),
+                    String::from_utf8_lossy(&actual.stderr)
+                ),
+                (
+                    expected.status.code(),
+                    String::from_utf8_lossy(&expected.stderr)
+                ),
+                "arguments {args:?}, RUSTC_BOOTSTRAP={bootstrap:?}",
+            );
+        };
+        compare(&["--list", "--fail-fast"]);
+        compare(&["--list", "-Z", "unstable-options", "--fail-fast"]);
+        compare(&["--list", "-Z", "unstable-options", "--format=json"]);
+        compare(&["--help", "--fail-fast"]);
+        compare(&["--help", "-Zfoo", "--fail-fast"]);
+        compare(&["--help", "--format=bad", "--fail-fast"]);
+        compare(&["--help", "--fail-fast=1"]);
+        compare(&["--help", "--fail-fast="]);
+        compare(&["--help", "--fail-fast", "--fail-fast"]);
+        compare(&["--help", "--", "--fail-fast"]);
+    }
+
+    compare_foreground_terminal(native, &exe);
+
+    let flag_supported = Command::new(native)
+        .args(["--help", "--fail-fast"])
+        .output()
+        .unwrap()
+        .status
+        .success();
+    if flag_supported {
+        compare_parallel_fail_fast(native, &exe);
+        terminal_runner_order_and_signals(native, &exe);
+        if cfg!(any(target_os = "macos", target_os = "linux")) {
+            exit_registration_gate(&exe);
+        }
+        foreground_signal_cleanup(&exe);
+    }
+    foreground_individual_signal(&exe, flag_supported);
 
     let output = run(&["--show-output", "--exact", name]);
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.find("successes:").unwrap() < stdout.find("test result:").unwrap());
+}
+
+fn compare_foreground_terminal(native: &str, exe: &std::path::Path) {
+    use std::os::unix::process::CommandExt;
+
+    for program in [std::path::Path::new(native), exe] {
+        for fail_fast in [false, true] {
+            if fail_fast
+                && !Command::new(native)
+                    .args(["--help", "--fail-fast"])
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            {
+                continue;
+            }
+            let mut master = -1;
+            let mut slave = -1;
+            assert_eq!(
+                unsafe {
+                    libc::openpty(
+                        &mut master,
+                        &mut slave,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    )
+                },
+                0
+            );
+            let mut master = unsafe { File::from_raw_fd(master) };
+            let slave = unsafe { File::from_raw_fd(slave) };
+            let flags = unsafe { libc::fcntl(master.as_raw_fd(), libc::F_GETFL) };
+            assert_eq!(
+                unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
+                0
+            );
+            let mut command = Command::new(program);
+            command
+                .env("PI_RS_RUNNER_SCENARIO", "foreground")
+                .env("RUSTC_BOOTSTRAP", "0")
+                .args([
+                    "--exact",
+                    "foreground_reader",
+                    "--nocapture",
+                    "--test-threads=1",
+                    "--color=never",
+                ])
+                .stdin(Stdio::from(slave.try_clone().unwrap()))
+                .stdout(Stdio::from(slave.try_clone().unwrap()))
+                .stderr(Stdio::from(slave));
+            if fail_fast {
+                command.args(["-Z", "unstable-options", "--fail-fast"]);
+            }
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as libc::c_ulong, 0) < 0
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let mut process = Process(command.spawn().unwrap());
+            output_until_with_timeout(&mut master, Duration::from_secs(10), |text| {
+                text.contains("pty-ready")
+            });
+            master.write_all(b"terminal input\n").unwrap();
+            output_until_with_timeout(&mut master, Duration::from_secs(10), |text| {
+                text.contains("pty-read-ok") && text.contains("test result: ok")
+            });
+            drop(master);
+            assert!(
+                process.0.wait().unwrap().success(),
+                "program={program:?}, fail_fast={fail_fast}"
+            );
+        }
+    }
+}
+
+fn exit_registration_gate(exe: &std::path::Path) {
+    let root = tempfile::tempdir().unwrap();
+    let child = Command::new(exe)
+        .env("PI_RS_LIBTEST_FIXTURE_DIR", root.path())
+        .env("PI_RS_RUNNER_SCENARIO", "registration")
+        .env("PI_RS_TEST_DELAY_EXIT_WATCH", "1")
+        .env("RUSTC_BOOTSTRAP", "0")
+        .args([
+            "-Z",
+            "unstable-options",
+            "--fail-fast",
+            "--test-threads=2",
+            "--format=json",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let wait_for = |name: &str| {
+        while !root.path().join(name).exists() {
+            assert!(
+                Instant::now() < deadline,
+                "registration fixture timed out at {name}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait_for("watch_delayed");
+    assert!(root.path().join("registration_failure").exists());
+    assert!(
+        !root.path().join("registration_success").exists(),
+        "case ran before watcher registration"
+    );
+    std::fs::write(root.path().join("allow_watch"), b"").unwrap();
+    wait_for("watch_registered");
+    wait_for("registration_success");
+    for name in ["registration_failure", "registration_success"] {
+        let pid = std::fs::read_to_string(root.path().join(name)).unwrap();
+        loop {
+            let output = Command::new("/bin/ps")
+                .args(["-o", "stat=", "-p", &pid])
+                .output()
+                .unwrap();
+            if String::from_utf8_lossy(&output.stdout)
+                .trim_start()
+                .starts_with('Z')
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "case did not finish");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGCONT);
+    }
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(101));
+    let events: Vec<serde_json::Value> = output
+        .stdout
+        .split(|b| *b == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_slice(line).unwrap())
+        .collect();
+    let suite = events.last().unwrap();
+    assert_eq!(suite["passed"], 0);
+    assert_eq!(suite["failed"], 1);
+    assert!(!root.path().join("queued").exists());
+}
+
+fn foreground_signal_cleanup(exe: &std::path::Path) {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    for (fd_limit, fail_fast, low_rlimit) in [
+        (None, false, false),
+        (None, true, false),
+        (Some(255), false, false),
+        (Some(255), true, false),
+        (Some(4095), false, false),
+        (Some(4095), true, false),
+        (Some(255), false, true),
+        (Some(255), true, true),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let mut master = -1;
+        let mut slave = -1;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0
+        );
+        let master = unsafe { File::from_raw_fd(master) };
+        let slave = unsafe { File::from_raw_fd(slave) };
+        let mut command = Command::new(exe);
+        command
+            .env("PI_RS_LIBTEST_FIXTURE_DIR", root.path())
+            .env("PI_RS_RUNNER_SCENARIO", "signal")
+            .env("RUSTC_BOOTSTRAP", "0")
+            .args(["-Z", "unstable-options", "--nocapture", "--test-threads=2"])
+            .stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(Stdio::from(slave.try_clone().unwrap()))
+            .stderr(Stdio::from(slave));
+        if let Some(limit) = fd_limit {
+            command.env("PI_RS_TEST_CLOSE_FDS", limit.to_string());
+        }
+        if fail_fast {
+            command.arg("--fail-fast");
+        }
+        unsafe {
+            command.pre_exec(move || {
+                if low_rlimit {
+                    let limit = libc::rlimit {
+                        rlim_cur: 128,
+                        rlim_max: 128,
+                    };
+                    if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as libc::c_ulong, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut process = Process(command.spawn().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while std::fs::read_dir(root.path()).unwrap().count() != 2 {
+            assert!(
+                Instant::now() < deadline,
+                "foreground signal fixture timed out"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        unsafe {
+            libc::kill(-(process.0.id() as i32), libc::SIGINT);
+        }
+        drop(master);
+        assert_eq!(process.0.wait().unwrap().signal(), Some(libc::SIGINT));
+        std::thread::sleep(Duration::from_millis(2200));
+        assert!(!std::fs::read_dir(root.path()).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("grandchild_marker-")
+        }));
+    }
+}
+
+fn foreground_individual_signal(exe: &std::path::Path, flag_supported: bool) {
+    use std::os::unix::process::CommandExt;
+    for (fd_limit, fail_fast, low_rlimit) in [
+        (None, false, false),
+        (Some(255), false, false),
+        (Some(255), true, false),
+        (Some(4095), false, false),
+        (Some(4095), true, false),
+        (Some(255), false, true),
+        (Some(255), true, true),
+    ] {
+        if fail_fast && !flag_supported {
+            continue;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let mut master = -1;
+        let mut slave = -1;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0
+        );
+        let mut master = unsafe { File::from_raw_fd(master) };
+        let slave = unsafe { File::from_raw_fd(slave) };
+        let flags = unsafe { libc::fcntl(master.as_raw_fd(), libc::F_GETFL) };
+        assert_eq!(
+            unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
+            0
+        );
+        let mut command = Command::new(exe);
+        command
+            .env("PI_RS_LIBTEST_FIXTURE_DIR", root.path())
+            .env("PI_RS_RUNNER_SCENARIO", "signal")
+            .args(["--nocapture", "--test-threads=2", "--color=never"])
+            .stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(Stdio::from(slave.try_clone().unwrap()))
+            .stderr(Stdio::from(slave));
+        if let Some(limit) = fd_limit {
+            command.env("PI_RS_TEST_CLOSE_FDS", limit.to_string());
+        }
+        if fail_fast {
+            command
+                .env("RUSTC_BOOTSTRAP", "0")
+                .args(["-Z", "unstable-options", "--fail-fast"]);
+        }
+        unsafe {
+            command.pre_exec(move || {
+                if low_rlimit {
+                    let limit = libc::rlimit {
+                        rlim_cur: 128,
+                        rlim_max: 128,
+                    };
+                    if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as libc::c_ulong, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut process = Process(command.spawn().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let pids = loop {
+            let pids: Vec<i32> = std::fs::read_dir(root.path())
+                .unwrap()
+                .filter_map(|entry| {
+                    entry
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .strip_prefix("started-")?
+                        .parse()
+                        .ok()
+                })
+                .collect();
+            if pids.len() == 2 {
+                break pids;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "individual signal fixture timed out"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        unsafe {
+            libc::kill(pids[0], libc::SIGINT);
+        }
+        output_until_with_timeout(&mut master, Duration::from_secs(10), |text| {
+            if fail_fast {
+                text.contains("0 passed; 1 failed")
+            } else {
+                text.contains("1 passed; 1 failed")
+            }
+        });
+        drop(master);
+        assert_eq!(process.0.wait().unwrap().code(), Some(101));
+        if fail_fast {
+            std::thread::sleep(Duration::from_millis(2200));
+        }
+        assert_eq!(
+            root.path()
+                .join(format!("grandchild_marker-{}", pids[1]))
+                .exists(),
+            !fail_fast
+        );
+        assert!(
+            !root
+                .path()
+                .join(format!("grandchild_marker-{}", pids[0]))
+                .exists()
+        );
+    }
+}
+
+fn terminal_runner_order_and_signals(native: &str, exe: &std::path::Path) {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+
+    let wait_for = |condition: &dyn Fn() -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !condition() {
+            assert!(std::time::Instant::now() < deadline, "fixture timed out");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+
+    for (fail, reverse, failure_first, exit_success) in [
+        (true, false, false, false),
+        (false, false, false, false),
+        (true, true, false, false),
+        (false, true, false, false),
+        (true, false, true, false),
+        (true, true, true, false),
+        (true, false, true, true),
+        (true, true, true, true),
+        (true, false, false, true),
+        (true, true, false, true),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let mut command = Command::new(exe);
+        command
+            .env("PI_RS_LIBTEST_FIXTURE_DIR", root.path())
+            .env(
+                "PI_RS_RUNNER_SCENARIO",
+                if reverse { "order-reversed" } else { "order" },
+            )
+            .env("RUSTC_BOOTSTRAP", "0")
+            .args(["-Z", "unstable-options", "--fail-fast", "--test-threads=2"]);
+        if fail {
+            command.env("PI_RS_ORDER_FAIL", "1");
+        }
+        if failure_first {
+            command.env("PI_RS_FAILURE_FIRST", "1");
+        }
+        if exit_success {
+            command.env("PI_RS_EXIT_SUCCESS", "1");
+        }
+        command.stdout(std::process::Stdio::piped());
+        let child = command.spawn().unwrap();
+        wait_for(&|| {
+            root.path().join("success_started").exists()
+                && root.path().join("failure_started").exists()
+        });
+        unsafe {
+            libc::kill(child.id() as i32, libc::SIGSTOP);
+        }
+        std::fs::write(root.path().join("release"), b"").unwrap();
+        wait_for(&|| {
+            ["success_started", "failure_started"]
+                .into_iter()
+                .all(|name| {
+                    let pid = std::fs::read_to_string(root.path().join(name)).unwrap();
+                    let output = Command::new("/bin/ps")
+                        .args(["-o", "stat=", "-p", &pid])
+                        .output()
+                        .unwrap();
+                    String::from_utf8_lossy(&output.stdout)
+                        .trim_start()
+                        .starts_with('Z')
+                })
+        });
+        unsafe {
+            libc::kill(child.id() as i32, libc::SIGCONT);
+        }
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.success(), !fail);
+        assert_eq!(root.path().join("queued").exists(), !fail);
+        if fail && exit_success {
+            let summary = if failure_first {
+                "0 passed; 1 failed"
+            } else {
+                "1 passed; 1 failed"
+            };
+            assert!(String::from_utf8_lossy(&output.stdout).contains(summary));
+        } else if fail {
+            let root_native = tempfile::tempdir().unwrap();
+            std::fs::write(root_native.path().join("release"), b"").unwrap();
+            let mut command = Command::new(native);
+            command
+                .env("PI_RS_LIBTEST_FIXTURE_DIR", root_native.path())
+                .env("PI_RS_ORDER_FAIL", "1")
+                .env("RUSTC_BOOTSTRAP", "0");
+            if failure_first {
+                command.env("PI_RS_FAILURE_FIRST", "1");
+            }
+            let expected = command
+                .args([
+                    "-Z",
+                    "unstable-options",
+                    "--fail-fast",
+                    "--test-threads=2",
+                    "--exact",
+                ])
+                .args(if reverse {
+                    ["a_failure", "b_success"]
+                } else {
+                    ["a_success", "b_failure"]
+                })
+                .output()
+                .unwrap();
+            assert_eq!(expected.status.code(), Some(101));
+            let summary = if failure_first {
+                "0 passed; 1 failed"
+            } else {
+                "1 passed; 1 failed"
+            };
+            assert!(String::from_utf8_lossy(&expected.stdout).contains(summary));
+            assert!(String::from_utf8_lossy(&output.stdout).contains(summary));
+        }
+    }
+
+    for fail_fast in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let mut command = Command::new(exe);
+        command
+            .process_group(0)
+            .env("PI_RS_LIBTEST_FIXTURE_DIR", root.path())
+            .env("PI_RS_RUNNER_SCENARIO", "signal")
+            .env("RUSTC_BOOTSTRAP", "0")
+            .stdout(std::process::Stdio::piped())
+            .args(["-Z", "unstable-options", "--nocapture", "--test-threads=2"]);
+        if fail_fast {
+            command.arg("--fail-fast");
+        }
+        let child = command.spawn().unwrap();
+        wait_for(&|| std::fs::read_dir(root.path()).unwrap().count() == 2);
+        let started = std::time::Instant::now();
+        unsafe {
+            libc::kill(-(child.id() as i32), libc::SIGINT);
+        }
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.signal(), Some(libc::SIGINT));
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(1500),
+            "inherited stdout remained open"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2200));
+        assert!(!std::fs::read_dir(root.path()).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("grandchild_marker-")
+        }));
+    }
+}
+
+fn compare_parallel_fail_fast(native: &str, runner: &std::path::Path) {
+    use super::native_libtest::{FIXTURE_DIR, WORK_TIME};
+
+    for fail_fast in [true, false] {
+        let run = |program: &std::path::Path| {
+            let directory = tempfile::tempdir().unwrap();
+            let mut command = Command::new(program);
+            command
+                .env(FIXTURE_DIR, directory.path())
+                .env("RUSTC_BOOTSTRAP", "0")
+                .args([
+                    "-Z",
+                    "unstable-options",
+                    "--test-threads=2",
+                    "--format=json",
+                    "--exact",
+                    "fail_fast_failure",
+                    "fail_fast_worker",
+                ]);
+            if fail_fast {
+                command.arg("--fail-fast");
+            }
+            let output = command.output().unwrap();
+            assert_eq!(output.status.code(), Some(101));
+            assert!(directory.path().join("started").exists());
+
+            // Allow a worker erroneously left alive after the runner's exit
+            // to finish and leave its marker before examining the directory.
+            if fail_fast {
+                std::thread::sleep(WORK_TIME);
+            }
+            let completed = directory.path().join("completed").exists();
+            let events: Vec<serde_json::Value> = output
+                .stdout
+                .split(|byte| *byte == b'\n')
+                .filter(|line| !line.is_empty())
+                .map(|line| serde_json::from_slice(line).unwrap())
+                .collect();
+            let suite = events.last().unwrap();
+            assert_eq!(suite["event"], "failed");
+            (
+                completed,
+                suite["passed"].as_u64().unwrap(),
+                suite["failed"].as_u64().unwrap(),
+            )
+        };
+        let expected = run(native.as_ref());
+        assert_eq!(expected, (!fail_fast, u64::from(!fail_fast), 1));
+        assert_eq!(run(runner), expected, "--fail-fast={fail_fast}");
+    }
 }
 
 pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
