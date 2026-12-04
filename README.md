@@ -1,5 +1,7 @@
 # pi-rs
 
+English | [日本語](README.ja.md)
+
 An embeddable Rust agent loop with streaming model responses, tools, an
 append-only session journal, and native Rust extensions. The workbench offers
 an interactive terminal, print and JSON output, and a JSONL control interface.
