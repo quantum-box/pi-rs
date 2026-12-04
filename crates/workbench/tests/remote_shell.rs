@@ -296,28 +296,21 @@ async fn post_exit_drain_is_bounded_when_output_receiver_stalls() {
     assert_eq!(result, Some(0));
 }
 
-// The helper timestamps each chunk when it is read from yes, and writes it
-// to fd 3 so libtest's own output cannot enter the fixture protocol.
+// The helper generates timestamped frames and writes them to fd 3 so
+// libtest's own output cannot enter the fixture protocol.
 #[cfg(unix)]
 #[test]
 fn continuous_drain_writer_fixture() {
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::os::fd::FromRawFd;
-    use std::process::{Command, Stdio};
 
     let Ok(name) = std::env::var("PI_RS_DRAIN_WRITER") else {
         return;
     };
-    let mut writer = Command::new("yes")
-        .arg(&name)
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut input = writer.stdout.take().unwrap();
     // SAFETY: the fixture shell duplicates its output pipe to fd 3.
     let mut output = unsafe { std::fs::File::from_raw_fd(3) };
     let (sender, receiver) = std::sync::mpsc::sync_channel::<String>(1);
-    let forwarder = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         while let Ok(frame) = receiver.recv() {
             if output.write_all(frame.as_bytes()).is_err() {
                 break;
@@ -325,12 +318,7 @@ fn continuous_drain_writer_fixture() {
         }
     });
     let mut source = std::fs::File::create(format!("source-{name}")).unwrap();
-    let mut bytes = [0; 8192];
     loop {
-        let count = input.read(&mut bytes).unwrap();
-        if count == 0 {
-            break;
-        }
         let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
         assert_eq!(
             unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, time.as_mut_ptr()) },
@@ -351,10 +339,6 @@ fn continuous_drain_writer_fixture() {
         // still writing frequently enough to keep the idle timer alive.
         std::thread::sleep(Duration::from_millis(15));
     }
-    let _ = writer.kill();
-    let _ = writer.wait();
-    drop(sender);
-    let _ = forwarder.join();
 }
 
 #[cfg(unix)]
@@ -644,13 +628,12 @@ async fn continuous_descendant_output_cannot_starve_post_exit_drain_deadline() {
 
     if !sustained(&mut after_exit) {
         all_source_times.sort_unstable();
+        // A source gap of one idle period can end the drain even if the
+        // writers resumed just before the backend task recorded completion.
+        const IDLE_PERIOD_NS: u64 = 100_000_000;
         let interrupted = all_source_times.windows(2).any(|pair| {
-            let gap = pair[1] - pair[0];
-            pair[1] >= release_source_time
-                && ((gap >= 120_000_000
-                    && pair[0] <= finished_source_time
-                    && pair[1] > finished_source_time)
-                    || (gap > 250_000_000 && pair[1] <= finished_source_time))
+            let gap_start = pair[0].max(release_source_time);
+            gap_start <= finished_source_time && pair[1].saturating_sub(gap_start) >= IDLE_PERIOD_NS
         });
         if interrupted {
             panic!("fixture writers had an output gap while output was draining");
