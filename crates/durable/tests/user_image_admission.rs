@@ -1415,6 +1415,178 @@ async fn task_fitted_image_notification_is_delivered_after_reopen_and_settlement
     driver.shutdown().unwrap();
 }
 
+#[cfg(unix)]
+struct KillStagedImageTask(StagedImageTask);
+
+#[cfg(unix)]
+impl pi_rs_durable::task::scheduler::Handler for KillStagedImageTask {
+    fn run(
+        &self,
+        _: &pi_rs_durable::task::Task,
+    ) -> Result<pi_rs_durable::task::scheduler::Step, String> {
+        unreachable!()
+    }
+
+    fn run_with_documents(
+        &self,
+        task: &pi_rs_durable::task::Task,
+        docs: &mut pi_rs_durable::document::TaskDocuments<'_>,
+    ) -> Result<pi_rs_durable::task::scheduler::Step, String> {
+        use std::io::Write;
+        let _step =
+            pi_rs_durable::task::scheduler::Handler::run_with_documents(&self.0, task, docs)?;
+        println!("TASK_IMAGE_STAGED");
+        std::io::stdout()
+            .flush()
+            .map_err(|error| error.to_string())?;
+        loop {
+            std::thread::park();
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn task_image_kill_worker() {
+    use pi_rs_durable::task::{Checkpoint, Task, TaskOwner, scheduler::Registry};
+    let Ok(path) = std::env::var("PI_TASK_IMAGE_KILL_DB") else {
+        return;
+    };
+    let conversation =
+        Uuid::parse_str(&std::env::var("PI_TASK_IMAGE_KILL_CONVERSATION").unwrap()).unwrap();
+    let mut h = Harness::open_paused(path, options()).unwrap();
+    h.install_provider_adapter(Arc::new(Adapter::default()))
+        .unwrap();
+    let mut registry = Registry::default();
+    registry.register(
+        "task-image-kill",
+        true,
+        KillStagedImageTask(StagedImageTask {
+            admission: Arc::new(UserImageAdmission::new(Arc::new(Processor::default()))),
+            fail: false,
+            profile_after: None,
+            target: None,
+            entry: None,
+        }),
+    );
+    let driver = h.start_tasks(registry).unwrap();
+    let task = Task::new(
+        Uuid::from_u128(93443),
+        TaskOwner::Conversation(conversation),
+        Checkpoint {
+            phase: "start".into(),
+            data: json!(null),
+        },
+        3,
+    )
+    .unwrap()
+    .registered("task-image-kill".into(), true);
+    driver.submit(&task).unwrap();
+    loop {
+        std::thread::park();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn killed_staged_task_image_replays_once_after_reopen() {
+    use durable_store::Store;
+    use pi_rs_durable::document::{Address, Documents};
+    use pi_rs_durable::task::{TaskState, scheduler::Registry};
+    use pi_rs_durable::task_store::TaskStore;
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut h = Harness::open_paused(&path, options()).unwrap();
+    h.install_provider_adapter(Arc::new(Adapter::default()))
+        .unwrap();
+    let id = h.create_conversation(config("first")).unwrap();
+    h.select_provider_adapter(id, true).unwrap();
+    drop(h);
+    let mut child = KillOnDrop(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "task_image_kill_worker", "--nocapture"])
+            .env("PI_TASK_IMAGE_KILL_DB", &path)
+            .env("PI_TASK_IMAGE_KILL_CONVERSATION", id.to_string())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap(),
+    );
+    let output = child.0.stdout.take().unwrap();
+    let (sent, received) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(output).lines().map_while(Result::ok) {
+            if line.contains("TASK_IMAGE_STAGED") {
+                let _ = sent.send(());
+                break;
+            }
+        }
+    });
+    let staged = received.recv_timeout(std::time::Duration::from_secs(30));
+    child.0.kill().unwrap();
+    child.0.wait().unwrap();
+    staged.expect("worker did not stage image admission");
+    let mut h = Harness::open_paused(&path, options()).unwrap();
+    h.install_provider_adapter(Arc::new(Adapter::default()))
+        .unwrap();
+    let store = Store::open(&path).unwrap();
+    let address = Address {
+        scope: "test".into(),
+        name: "image-effect".into(),
+        key: "".into(),
+    };
+    assert!(h.conversation(id).unwrap().submissions.is_empty());
+    assert!(Documents::new(&store).get(&address).unwrap().is_none());
+    let processor = Arc::new(Processor::default());
+    let mut registry = Registry::default();
+    registry.register(
+        "task-image-kill",
+        true,
+        StagedImageTask {
+            admission: Arc::new(UserImageAdmission::new(processor.clone())),
+            fail: false,
+            profile_after: None,
+            target: None,
+            entry: None,
+        },
+    );
+    let driver = h.start_tasks(registry).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Some(state) = TaskStore::new(&store).load(Uuid::from_u128(93443)).unwrap()
+            && matches!(
+                state.task.state(),
+                TaskState::Waiting(_) | TaskState::Failed(_)
+            )
+        {
+            assert!(
+                matches!(state.task.state(), TaskState::Waiting(_)),
+                "{:?}",
+                state.task.state()
+            );
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "recovered task did not settle"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(h.conversation(id).unwrap().submissions.len(), 1);
+    assert!(Documents::new(&store).get(&address).unwrap().is_some());
+    assert_eq!(processor.0.lock().unwrap().as_slice(), &[12]);
+    driver.shutdown().unwrap();
+}
+
 #[tokio::test]
 async fn busy_fitted_inputs_queue_dedupe_and_survive_reopen() {
     use pi_rs_durable::runtime::{AdmissionOptions, InputMode, Scheduler};
