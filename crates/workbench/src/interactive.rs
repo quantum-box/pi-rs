@@ -16605,6 +16605,54 @@ exit {exit}
     }
 
     #[test]
+    fn restored_mermaid_uses_decoded_fence_info() {
+        use super::*;
+        use clap::Parser;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut args = Cli::parse_from(["pi"]);
+        args.workspace = directory.path().to_owned();
+        args.session = directory.path().join("session.jsonl");
+        let source = "```mermaid&#32;title=demo\nflowchart LR\nA[Build] --> B[Ship]\n```";
+        {
+            let mut session = Session::open(&args.session).unwrap();
+            session
+                .append_user_with_images(source.into(), Vec::new(), None)
+                .unwrap();
+        }
+        let journal = std::fs::read(&args.session).unwrap();
+        let mut view = View::default();
+        view.restore(&args).unwrap();
+        let entry = view
+            .lines
+            .iter()
+            .find(|entry| entry.markdown(false).is_some())
+            .unwrap();
+        assert_eq!(entry.markdown(false).unwrap().1.original, source);
+        let lines = entry.render(
+            &Theme::system(),
+            80,
+            false,
+            true,
+            TranscriptOptions {
+                mermaid: Mermaid::Final,
+                ..TranscriptOptions::default()
+            },
+        );
+        let rows: Vec<String> = lines
+            .iter()
+            .map(|line| line.spans.iter().map(|span| span.text.as_str()).collect())
+            .collect();
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("Build") && row.contains("Ship")),
+            "{rows:?}"
+        );
+        assert!(!rows.iter().any(|row| row.contains("mermaid")), "{rows:?}");
+        assert_eq!(std::fs::read(&args.session).unwrap(), journal);
+    }
+
+    #[test]
     fn transformed_partial_closing_fence_changes_display_only() {
         use super::*;
         use clap::Parser;

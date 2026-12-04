@@ -2481,7 +2481,7 @@ fn fence_info(source: &str) -> String {
     let Some(marker @ ('`' | '~')) = opening.chars().next() else {
         return String::new();
     };
-    let info = opening.trim_start_matches(marker).trim();
+    let info = super::math_parser::trim_js(opening.trim_start_matches(marker));
     let mut chars = info.chars().peekable();
     let mut label = String::with_capacity(info.len());
     while let Some(ch) = chars.next() {
@@ -2535,7 +2535,7 @@ fn markdown_plain_at_depth(
     let mut strikethrough = 0usize;
     let mut heading = 0usize;
     let mut quote_skip = 0usize;
-    let mut code: Option<(String, bool)> = None;
+    let mut code: Option<(String, String, bool)> = None;
     let mut code_text = String::new();
     let mut tilde_indent = None;
     let mut lists: Vec<(Option<u64>, bool, bool)> = Vec::new();
@@ -2839,12 +2839,16 @@ fn markdown_plain_at_depth(
                 })
                 .filter(|&(_, indent)| indent != 0);
                 code = Some(match kind {
-                    CodeBlockKind::Fenced(_) => (fence_info(&text[range.clone()]), true),
-                    CodeBlockKind::Indented => (String::new(), false),
+                    CodeBlockKind::Fenced(language) => (
+                        fence_info(&text[range.clone()]),
+                        language.into_string(),
+                        true,
+                    ),
+                    CodeBlockKind::Indented => (String::new(), String::new(), false),
                 });
             }
             Event::End(TagEnd::CodeBlock) => {
-                if let Some((info, fenced)) = code.take() {
+                if let Some((info, parsed_info, fenced)) = code.take() {
                     let block_width = width.saturating_sub(
                         item_prefixes
                             .last()
@@ -2855,7 +2859,7 @@ fn markdown_plain_at_depth(
                     }
                     let (art, warning) = if depth == 0
                         && lists.is_empty()
-                        && info
+                        && parsed_info
                             .split_whitespace()
                             .next()
                             .is_some_and(|language| language.eq_ignore_ascii_case("mermaid"))
@@ -2869,7 +2873,7 @@ fn markdown_plain_at_depth(
                         code_text.clear();
                         continue;
                     }
-                    lines.extend(wrap(
+                    lines.extend(wrap_words(
                         &[Span::themed(
                             format!("```{info}"),
                             theme,
@@ -2887,7 +2891,9 @@ fn markdown_plain_at_depth(
                     } else {
                         &info
                     };
-                    let syntax = SYNTAXES.find_syntax_by_token(syntax_language);
+                    let syntax = (!syntax_language.chars().any(javascript_whitespace))
+                        .then(|| SYNTAXES.find_syntax_by_token(syntax_language))
+                        .flatten();
                     let mut highlighter =
                         syntax.map(|syntax| HighlightLines::new(syntax, &SYNTAX_THEME));
                     if list_code_start.is_some_and(|(_, _, unclosed)| unclosed) {
@@ -4885,6 +4891,70 @@ mod tests {
                     .iter()
                     .any(|span| span.text == body && span.color == theme.color("mdCodeBlock"))
             );
+        }
+    }
+
+    #[test]
+    fn fence_info_wraps_and_selects_syntax_like_pi() {
+        let theme = Theme::parse(include_str!("../../assets/themes/dark.json"), None).unwrap();
+        let rows = markdown("```rust title=demo\nhello\n```", &theme, 12);
+        let first_rows: Vec<String> = rows
+            .iter()
+            .take(2)
+            .map(|line| line.spans.iter().map(|span| span.text.as_str()).collect())
+            .collect();
+        assert_eq!(first_rows, ["```rust", "title=demo"]);
+        assert!(
+            rows.iter()
+                .take(2)
+                .flat_map(|line| &line.spans)
+                .all(|span| span.color == theme.color("mdCodeBlockBorder"))
+        );
+
+        for (info, highlighted) in [
+            ("rust", true),
+            ("\u{feff}rust\u{feff}", true),
+            ("\u{0085}rust\u{0085}", false),
+            ("rust title=demo", false),
+            ("Bourne Again Shell (bash)", false),
+        ] {
+            let source = format!("```{info}\nfn main() {{}}\n```");
+            let lines = markdown(&source, &theme, 80);
+            let body = &lines[1].spans;
+            if highlighted {
+                assert!(body.iter().any(|span| span.text == "fn"
+                    && span.color == theme.color("syntaxKeyword")), "{info:?}: {body:?}");
+            } else {
+                assert!(
+                    body.iter().any(|span| span.text == "fn main() {}"
+                        && span.color == theme.color("mdCodeBlock")),
+                    "{info:?}: {body:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mermaid_fence_uses_decoded_parser_info() {
+        use super::super::mermaid::Mermaid;
+        let theme = Theme::system();
+        for (info, diagram) in [
+            ("mermaid", true),
+            ("mermaid&#32;title=demo", true),
+            ("mermaidish&#32;title=demo", false),
+        ] {
+            let source = format!("```{info}\nflowchart LR\nA[Build] --> B[Ship]\n```");
+            let lines = markdown_at_depth(&source, &theme, 80, 0, Mermaid::Final, false, false);
+            let rows: Vec<String> = lines
+                .iter()
+                .map(|line| line.spans.iter().map(|span| span.text.as_str()).collect())
+                .collect();
+            assert_eq!(
+                rows.iter().any(|row| row.contains("flowchart LR")),
+                !diagram,
+                "{info}: {rows:?}"
+            );
+            assert_eq!(rows[0].starts_with("```"), !diagram, "{info}: {rows:?}");
         }
     }
 
