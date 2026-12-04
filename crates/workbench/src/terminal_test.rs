@@ -81,7 +81,9 @@ fn main() {
     }
 
     if let Ok(scenario) = std::env::var("PI_RS_RUNNER_SCENARIO") {
-        let cases = if scenario == "order" {
+        let cases = if scenario == "foreground" {
+            vec![("foreground_reader", native_libtest::foreground_read as fn())]
+        } else if scenario == "order" {
             vec![
                 ("a_success", native_libtest::ordered_success as fn()),
                 ("b_failure", native_libtest::ordered_failure as fn()),

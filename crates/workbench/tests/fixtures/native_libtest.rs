@@ -40,17 +40,30 @@ fn fail_fast_worker() {
 }
 
 pub(crate) fn ordered_success() {
-    std::fs::write(directory().join("success_started"), b"").unwrap();
+    std::fs::write(
+        directory().join("success_started"),
+        std::process::id().to_string(),
+    )
+    .unwrap();
     while !directory().join("release").exists() {
         std::thread::sleep(Duration::from_millis(2));
     }
+    std::fs::write(directory().join("success_complete"), b"").unwrap();
 }
 pub(crate) fn ordered_failure() {
-    std::fs::write(directory().join("failure_started"), b"").unwrap();
+    std::fs::write(
+        directory().join("failure_started"),
+        std::process::id().to_string(),
+    )
+    .unwrap();
     while !directory().join("release").exists() {
         std::thread::sleep(Duration::from_millis(2));
     }
     if std::env::var_os("PI_RS_ORDER_FAIL").is_some() {
+        while !directory().join("success_complete").exists() {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        std::thread::sleep(Duration::from_millis(100));
         panic!("ordering failure");
     }
 }
@@ -84,4 +97,34 @@ pub(crate) fn signal_worker() {
     )
     .unwrap();
     let _ = child.wait();
+}
+
+#[test]
+fn a_success() {
+    ordered_success();
+}
+
+#[test]
+fn b_failure() {
+    ordered_failure();
+}
+
+#[test]
+fn c_queued() {
+    queued_case();
+}
+
+pub(crate) fn foreground_read() {
+    use std::io::Write;
+    println!("pty-ready");
+    std::io::stdout().flush().unwrap();
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap();
+    assert_eq!(line.trim(), "terminal input");
+    println!("pty-read-ok");
+}
+
+#[test]
+fn foreground_reader() {
+    foreground_read();
 }

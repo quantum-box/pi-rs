@@ -31,7 +31,21 @@ fn main() {
         "[package]\nname = \"native-libtest-probe\"\nversion = \"0.0.0\"\nedition = \"2024\"\n[workspace]\n",
     ).expect("write probe manifest");
     std::fs::copy(PROBE, project.join("src/main.rs")).expect("copy probe source");
-    let output = Command::new(std::env::var_os("CARGO").expect("CARGO"))
+    let mut cargo = Command::new(std::env::var_os("CARGO").expect("CARGO"));
+    // Cargo exposes the effective target linker to build scripts, including
+    // values supplied through its --config command-line option.
+    if std::env::var_os("TARGET").as_ref() == Some(&host)
+        && let Some(linker) = std::env::var_os("RUSTC_LINKER")
+    {
+        let key = format!(
+            "CARGO_TARGET_{}_LINKER",
+            host.to_string_lossy()
+                .replace('-', "_")
+                .to_ascii_uppercase()
+        );
+        cargo.env(key, linker);
+    }
+    cargo
         .args([
             "test",
             "--offline",
@@ -42,9 +56,25 @@ fn main() {
         .arg(project.join("Cargo.toml"))
         .arg("--target")
         .arg(&host)
-        .env("CARGO_TARGET_DIR", project.join("target"))
-        .output()
-        .expect("build native libtest probe");
+        .env("CARGO_TARGET_DIR", project.join("target"));
+    let mut output = cargo.output().expect("build native libtest probe");
+    // During cross builds Cargo exposes the target linker, but not host
+    // linker settings supplied by --config. If the host has no usable default
+    // linker, retry with an explicitly configured host C compiler.
+    if !output.status.success() && std::env::var_os("TARGET").as_ref() != Some(&host) {
+        let key = format!(
+            "CARGO_TARGET_{}_LINKER",
+            host.to_string_lossy()
+                .replace('-', "_")
+                .to_ascii_uppercase()
+        );
+        if std::env::var_os(&key).is_none()
+            && let Some(linker) = std::env::var_os("HOST_CC").or_else(|| std::env::var_os("CC"))
+        {
+            cargo.env(key, linker);
+            output = cargo.output().expect("retry native libtest probe");
+        }
+    }
     assert!(
         output.status.success(),
         "build native libtest probe: {}\n{}",

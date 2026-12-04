@@ -51,7 +51,14 @@ impl RunningCase {
     fn spawn(name: &str, nocapture: bool) -> std::io::Result<Self> {
         let mut command = Command::new(std::env::current_exe()?);
         command.env(CASE_ENV, name);
-        command.process_group(0);
+        // A foreground terminal reader must remain in the terminal's
+        // foreground process group, otherwise the kernel sends SIGTTIN.
+        if std::io::stdin().is_terminal() {
+            command.env("PI_RS_TERMINAL_FOREGROUND", "1");
+        } else {
+            command.env_remove("PI_RS_TERMINAL_FOREGROUND");
+            command.process_group(0);
+        }
 
         // Share an offset to preserve stdout/stderr ordering without pipe backpressure.
         let capture = if nocapture {
@@ -91,10 +98,7 @@ type ActiveCase = (&'static str, std::io::Result<RunningCase>);
 
 static INTERRUPTED: AtomicI32 = AtomicI32::new(0);
 
-fn next_finished(
-    active: &mut Vec<ActiveCase>,
-    fail_fast: bool,
-) -> Option<(&'static str, FinishedCase)> {
+fn next_finished(active: &mut Vec<ActiveCase>) -> Option<(&'static str, FinishedCase)> {
     loop {
         if INTERRUPTED.load(Ordering::Relaxed) != 0 {
             return None;
@@ -126,11 +130,7 @@ fn next_finished(
                 break;
             }
         }
-        if let Some(index) = if fail_fast {
-            first_failed.or(first_finished)
-        } else {
-            first_finished
-        } {
+        if let Some(index) = first_finished.or(first_failed) {
             let (name, case) = active.remove(index);
             let result = case.and_then(|case| {
                 let status = case
@@ -222,6 +222,22 @@ pub(super) fn run(mut cases: Vec<Case>) {
     if let Ok(name) = std::env::var(CASE_ENV) {
         // This is the single-threaded entry point, before any case starts.
         unsafe { std::env::remove_var(CASE_ENV) };
+        if std::env::var_os("PI_RS_TERMINAL_FOREGROUND").is_some() {
+            unsafe { std::env::remove_var("PI_RS_TERMINAL_FOREGROUND") };
+            for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+                // Forward terminal-group signals to the runner and stay alive
+                // until it has collected this case's descendants.
+                unsafe {
+                    signal_hook_registry::register(signal, move || {
+                        let parent = libc::getppid();
+                        if parent > 1 {
+                            libc::kill(parent, signal);
+                        }
+                    })
+                }
+                .expect("register foreground case signal handler");
+            }
+        }
         let Some((name, test)) = cases.into_iter().find(|(case, _)| *case == name) else {
             fail("unknown terminal case");
         };
@@ -453,13 +469,20 @@ pub(super) fn run(mut cases: Vec<Case>) {
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
         .min(count.max(1));
     let mut pending = selected.into_iter();
-    let mut active = Vec::new();
+    let mut active: Vec<ActiveCase> = Vec::new();
     let mut passed = 0;
     let mut failed = Vec::new();
     let mut successes = Vec::new();
     let mut ignored = 0;
     loop {
-        while active.len() < threads && INTERRUPTED.load(Ordering::Relaxed) == 0 {
+        while active.len() < threads
+            && INTERRUPTED.load(Ordering::Relaxed) == 0
+            && !(fail_fast
+                && active.iter().any(|(_, case)| match case {
+                    Ok(case) => case.status.is_some_and(|status| !status.success()),
+                    Err(_) => true,
+                }))
+        {
             let Some((name, _)) = pending.next() else {
                 break;
             };
@@ -509,7 +532,7 @@ pub(super) fn run(mut cases: Vec<Case>) {
         if active.is_empty() {
             break;
         }
-        let Some((name, result)) = next_finished(&mut active, fail_fast) else {
+        let Some((name, result)) = next_finished(&mut active) else {
             continue;
         };
         if fail_fast && !result.as_ref().is_ok_and(|(_, status)| status.success()) {
