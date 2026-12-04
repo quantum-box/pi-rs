@@ -159,8 +159,10 @@ fn shutdown_reason(reason: SessionStartReason) -> SessionShutdownReason {
 
 const RPC_PHASE_ENV: &str = "PI_RS_RPC_WORKER_PHASE";
 
-/// One byte of shared state lets the controller observe the worker's lifecycle
+/// Shared state lets the controller observe the worker's lifecycle
 /// boundary without waiting for its stdout reader to deliver an event.
+/// The low two bits encode idle, active or settling. The remaining bits
+/// identify the operation so delayed events and cancellation cannot cross runs.
 pub(super) struct RpcPhase {
     mapping: memmap2::MmapMut,
     _file: Option<tempfile::NamedTempFile>,
@@ -169,9 +171,9 @@ pub(super) struct RpcPhase {
 impl RpcPhase {
     fn create() -> Result<Self> {
         let file = tempfile::NamedTempFile::new()?;
-        file.as_file().set_len(1)?;
+        file.as_file().set_len(8)?;
         // The file remains open and is never resized while either process maps it.
-        let mapping = unsafe { memmap2::MmapOptions::new().len(1).map_mut(file.as_file())? };
+        let mapping = unsafe { memmap2::MmapOptions::new().len(8).map_mut(file.as_file())? };
         Ok(Self {
             mapping,
             _file: Some(file),
@@ -186,30 +188,54 @@ impl RpcPhase {
             .read(true)
             .write(true)
             .open(path)?;
-        if file.metadata()?.len() != 1 {
+        if file.metadata()?.len() != 8 {
             return Err(Error::Config("invalid RPC worker phase file".into()));
         }
         // The controller owns the file and does not resize it during this worker's lifetime.
-        let mapping = unsafe { memmap2::MmapOptions::new().len(1).map_mut(&file)? };
+        let mapping = unsafe { memmap2::MmapOptions::new().len(8).map_mut(&file)? };
         Ok(Some(Self {
             mapping,
             _file: None,
         }))
     }
 
-    fn phase(&self) -> &std::sync::atomic::AtomicU8 {
-        // The mapping is page-aligned, the byte is initialized to zero, and
-        // both processes access it exclusively through AtomicU8.
-        unsafe { &*self.mapping.as_ptr().cast::<std::sync::atomic::AtomicU8>() }
+    fn state(&self) -> &std::sync::atomic::AtomicU64 {
+        // The mapping is page-aligned, initialized to zero, and both
+        // processes access it exclusively through AtomicU64.
+        unsafe { &*self.mapping.as_ptr().cast::<std::sync::atomic::AtomicU64>() }
+    }
+
+    pub(super) fn begin(&self) -> u64 {
+        let previous = self
+            .state()
+            .fetch_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |state| Some(((state >> 2) + 1) << 2 | 1),
+            )
+            .expect("phase update succeeds");
+        (previous >> 2) + 1
     }
 
     pub(super) fn set_settling(&self, settling: bool) {
-        self.phase()
-            .store(u8::from(settling), std::sync::atomic::Ordering::SeqCst);
+        self.set_phase(if settling { 2 } else { 1 });
     }
 
-    fn is_settling(&self) -> bool {
-        self.phase().load(std::sync::atomic::Ordering::SeqCst) != 0
+    pub(super) fn set_idle(&self) {
+        self.set_phase(0);
+    }
+
+    fn set_phase(&self, phase: u64) {
+        let _ = self.state().fetch_update(
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+            |state| Some((state & !3) | phase),
+        );
+    }
+
+    pub(super) fn snapshot(&self) -> (u64, u64) {
+        let state = self.state().load(std::sync::atomic::Ordering::SeqCst);
+        (state >> 2, state & 3)
     }
 }
 
@@ -222,6 +248,7 @@ pub(super) struct Worker {
     session: std::path::PathBuf,
     pub(super) busy: bool,
     rpc_phase: Option<RpcPhase>,
+    rpc_submitted_operation: u64,
     persistent: bool,
     prompt_shutdown: bool,
     shutdown: Option<(SessionShutdownReason, Option<std::path::PathBuf>)>,
@@ -547,6 +574,7 @@ impl Worker {
             session: args.session.clone(),
             busy: !persistent,
             rpc_phase,
+            rpc_submitted_operation: 0,
             persistent,
             prompt_shutdown: false,
             shutdown: None,
@@ -573,7 +601,7 @@ impl Worker {
     }
     pub(super) fn submit(slot: &mut Option<Self>, args: &Cli, request: Value) -> Result<()> {
         if let Some(active) = slot.as_mut().filter(|worker| worker.matches(args)) {
-            if active.busy {
+            if active.busy || active.rpc_phase().1 != 0 {
                 return Err(Error::Config("worker is still running".into()));
             }
             active.request(args, request)
@@ -1002,8 +1030,12 @@ impl Worker {
         events
     }
 
-    pub(super) fn is_rpc_settling(&self) -> bool {
-        self.rpc_phase.as_ref().is_some_and(RpcPhase::is_settling)
+    pub(super) fn rpc_phase(&self) -> (u64, u64) {
+        self.rpc_phase.as_ref().map_or((0, 0), RpcPhase::snapshot)
+    }
+
+    pub(super) fn rpc_submitted_operation(&self) -> u64 {
+        self.rpc_submitted_operation
     }
 
     pub(super) fn request(&mut self, args: &Cli, mut request: Value) -> Result<()> {
@@ -1016,9 +1048,14 @@ impl Worker {
         self.send(json!({"type":"configure","model":args.model,"thinking":args.thinking,"reported_thinking":super::thinking::reported(args).is_some(),"reported_reasoning":super::thinking::adopted_reasoning(args),"session":args.session}))?;
         self.compacting = request["type"] == "compact";
         if let Some(phase) = &self.rpc_phase {
-            phase.set_settling(false);
+            self.rpc_submitted_operation = phase.begin();
         }
-        self.send(request)?;
+        if let Err(error) = self.send(request) {
+            if let Some(phase) = &self.rpc_phase {
+                phase.set_idle();
+            }
+            return Err(error);
+        }
         self.session = args.session.clone();
         self.busy = true;
         Ok(())
@@ -1253,6 +1290,7 @@ mod tests {
             session: args.session.clone(),
             busy: false,
             rpc_phase: None,
+            rpc_submitted_operation: 0,
             persistent: true,
             prompt_shutdown: false,
             shutdown: None,

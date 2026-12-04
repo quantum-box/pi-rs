@@ -218,6 +218,9 @@ enum Request {
         state: serde_json::Value,
     },
     Cancel,
+    CancelRpc {
+        operation: u64,
+    },
     Shutdown {
         #[serde(default)]
         force: bool,
@@ -265,6 +268,7 @@ struct ReaderControls {
     registry: pi_rs::Registry,
     lifecycle_timeout: std::time::Duration,
     rpc_selection_hooks: Option<RpcSelectionHooks>,
+    rpc_phase: Option<Arc<super::process::RpcPhase>>,
     trace: bool,
     terminal_managed: bool,
     shell: ShellRunner,
@@ -302,9 +306,23 @@ struct ControlState {
     token: Option<CancellationToken>,
     queued: usize,
     pending_cancel: bool,
+    pending_rpc_cancel: Option<u64>,
+    rpc_operation: Option<u64>,
     shell: Option<CancellationToken>,
     shutdown: Option<(SessionShutdownReason, Option<PathBuf>)>,
     force_shutdown: bool,
+}
+
+impl ControlState {
+    fn cancel_rpc(&mut self, operation: u64, phase: Option<u64>) {
+        if self.rpc_operation == Some(operation) {
+            if let Some(cancel) = &self.token {
+                cancel.cancel();
+            }
+        } else if self.token.is_none() && self.queued > 0 && phase == Some(operation) {
+            self.pending_rpc_cancel = Some(operation);
+        }
+    }
 }
 
 struct SessionSnapshot {
@@ -1039,6 +1057,11 @@ async fn run_worker(
     ui.refresh_themes(&base_theme_paths);
     runtime.registry.set_ui(ui.clone());
     let active = Arc::new(Mutex::new(ControlState::default()));
+    let rpc_phase = if args.mode == Some(super::OutputMode::Rpc) {
+        super::process::RpcPhase::open()?.map(Arc::new)
+    } else {
+        None
+    };
     let stopping = Arc::new(AtomicBool::new(false));
     let (commands, mut requests) = mpsc::channel(32);
     let (shell_completed, mut shell_results) = mpsc::channel(1);
@@ -1076,6 +1099,7 @@ async fn run_worker(
             registry: runtime.registry.clone(),
             lifecycle_timeout: args.tool_timeout(),
             rpc_selection_hooks: rpc_selection_hooks.cloned(),
+            rpc_phase: rpc_phase.clone(),
             trace: args.trace,
             terminal_managed: args.terminal_managed_worker,
             shell: ShellRunner {
@@ -1505,6 +1529,19 @@ async fn run_worker(
         let live_model = {
             let mut state = active.lock().expect("worker control");
             state.token = Some(cancel.clone());
+            if let Some(phase) = &rpc_phase {
+                if scheduled {
+                    phase.set_settling(false);
+                } else {
+                    phase.begin();
+                }
+            }
+            state.rpc_operation = rpc_phase.as_ref().map(|phase| phase.snapshot().0);
+            if state.pending_rpc_cancel.take() == state.rpc_operation
+                && state.rpc_operation.is_some()
+            {
+                cancel.cancel();
+            }
             state.live_model = (rpc_agent
                 || (args.terminal_managed_worker && matches!(&request, Request::Prompt { .. })))
             .then(|| LiveModelRun::new(&args, rpc_agent));
@@ -1523,6 +1560,7 @@ async fn run_worker(
                 json!({"type":"agent_started","thinking":args.thinking.as_deref().unwrap_or("off")}),
             );
         }
+        let rpc_operation = rpc_phase.as_ref().map(|phase| phase.snapshot().0);
         let mut completed_shells = Vec::new();
         let mut run_session = None;
         let mut cache_capture = super::cache_warming::Capture::new(
@@ -1987,14 +2025,10 @@ async fn run_worker(
             }
             Ok::<(), Error>(())
         };
-        let rpc_phase = if rpc_agent {
-            super::process::RpcPhase::open()?
-        } else {
-            None
-        };
+        let operation_phase = rpc_phase.clone();
         let mut operation = Box::pin(pi_rs::with_agent_activity_callback(
             move |active| {
-                if let Some(phase) = &rpc_phase {
+                if let Some(phase) = &operation_phase {
                     phase.set_settling(!active);
                 }
             },
@@ -2028,6 +2062,12 @@ async fn run_worker(
         let live = {
             let mut state = active.lock().expect("worker control");
             state.token = None;
+            state.rpc_operation = None;
+            if compact_response.is_none()
+                && let Some(phase) = &rpc_phase
+            {
+                phase.set_idle();
+            }
             state.live_model.take()
         };
         let adopted = if let Some(live) = live {
@@ -2095,9 +2135,12 @@ async fn run_worker(
             output(json!({"type":"error","message":error.to_string()}));
         }
         output(
-            json!({"type":"agent_settled","success":result.is_ok(),"aborted":matches!(result, Err(Error::Cancelled)),"started":started,"preflight":agent_preflight}),
+            json!({"type":"agent_settled","success":result.is_ok(),"aborted":matches!(result, Err(Error::Cancelled)),"started":started,"preflight":agent_preflight,"_rpc_operation":rpc_operation}),
         );
         if let Some(id) = compact_response {
+            if let Some(phase) = &rpc_phase {
+                phase.set_idle();
+            }
             control_response("compact", id, result.map(|_| compact_result));
         }
     }
@@ -2413,6 +2456,30 @@ impl AutocompleteTask {
 }
 
 #[cfg(test)]
+#[test]
+fn rpc_cancellation_does_not_cross_operation_boundaries() {
+    let token = CancellationToken::new();
+    let mut state = ControlState {
+        token: Some(token.clone()),
+        rpc_operation: Some(2),
+        ..Default::default()
+    };
+    state.cancel_rpc(1, Some(2));
+    assert!(!token.is_cancelled());
+    state.cancel_rpc(2, Some(2));
+    assert!(token.is_cancelled());
+
+    let mut queued = ControlState {
+        queued: 1,
+        ..Default::default()
+    };
+    queued.cancel_rpc(1, Some(2));
+    assert_eq!(queued.pending_rpc_cancel, None);
+    queued.cancel_rpc(2, Some(2));
+    assert_eq!(queued.pending_rpc_cancel, Some(2));
+}
+
+#[cfg(test)]
 #[tokio::test(start_paused = true)]
 async fn autocomplete_cancel_aborts_only_the_matching_worker_task() {
     let (started, running) = oneshot::channel();
@@ -2464,6 +2531,7 @@ fn read_requests(
         registry,
         lifecycle_timeout,
         rpc_selection_hooks,
+        rpc_phase,
         trace,
         terminal_managed,
         snapshot,
@@ -2952,6 +3020,13 @@ fn read_requests(
                     } else if state.queued > 0 {
                         state.pending_cancel = true;
                     }
+                }
+                Request::CancelRpc { operation } => {
+                    let mut state = active.lock().expect("worker control");
+                    state.cancel_rpc(
+                        operation,
+                        rpc_phase.as_ref().map(|phase| phase.snapshot().0),
+                    );
                 }
                 Request::Shutdown {
                     force,

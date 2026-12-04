@@ -862,8 +862,11 @@ during the `agent_settled` lifecycle hook responds immediately, before that
 event and before responses already waiting for settlement, matching Pi.
 An `abort` after settlement also responds immediately. The controller reads
 the current worker's shared lifecycle state when accepting each abort, including
-before buffered worker events arrive. Native shutdown and stdin EOF wait for
-accepted abort responses before stopping the worker.
+before buffered worker events arrive. Automatically resumed steering and
+follow-up inputs mark their preparation and model run active as well. Abort
+requests and cancellation commands identify the corresponding operation, so
+a prior settlement cannot acknowledge or cancel a later run. Native shutdown
+and stdin EOF wait for accepted abort responses before stopping the worker.
 
 RPC manual compaction emits `compaction_start` and `compaction_end` before
 the command response. Failures use Pi's event diagnostic, and cancellation

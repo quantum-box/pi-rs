@@ -991,6 +991,13 @@ elif request["type"] == "turn_end_boundary":
     if boundary_gate:
         wait_for_release()
     result = {}
+elif request["type"] == "lifecycle" and request["event"]["type"] == "agent_start" and (root / "gate-auto-prestart").exists():
+    if not (root / "first-agent-start").exists():
+        (root / "first-agent-start").touch()
+    else:
+        (root / "active-started").touch()
+        while not (root / "release-active").exists():
+            time.sleep(0.02)
 elif request["type"] == "lifecycle" and request["event"]["type"] == "turn_start" and (root / "gate-active").exists():
     (root / "active-started").touch()
     while not (root / "release-active").exists():
@@ -1910,6 +1917,191 @@ fn aborts_during_active_run_wait_while_settled_hook_aborts_reply_immediately() {
             break;
         }
     }
+    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+    while rpc.next()["id"] != "shutdown" {}
+    assert!(rpc.child.wait().unwrap().success());
+    server.join().unwrap();
+}
+
+#[test]
+fn abort_cancels_automatically_resumed_queued_input() {
+    for kind in ["follow_up", "steer"] {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        std::fs::write(
+            dir.path().join("models.json"),
+            json!({"providers":{"fixture":{
+                "api":"openai-completions","baseUrl":endpoint,"apiKey":"loopback-fixture",
+                "models":[{"id":"fixture-model"}]
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        let (started, starts) = mpsc::channel();
+        let (release_first, first) = mpsc::channel();
+        let (release_second, second) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            for (turn, release) in [(1, first), (2, second)] {
+                let (mut socket, _) = read_loopback_request(&listener);
+                write!(socket, concat!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                    "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"working\"}},\"finish_reason\":null}}]}}\n\n"
+                )).unwrap();
+                socket.flush().unwrap();
+                started.send(turn).unwrap();
+                release.recv_timeout(Duration::from_secs(40)).unwrap();
+                let _ = write!(
+                    socket,
+                    "data: {{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"
+                );
+            }
+        });
+        let session = dir.path().join("session.jsonl");
+        let mut rpc = Rpc::start_inner(
+            dir.path(),
+            false,
+            &[
+                "--offline",
+                "--no-skills",
+                "--endpoint",
+                &endpoint,
+                "--provider",
+                "fixture",
+                "--model",
+                "fixture-model",
+                "--session",
+                session.to_str().unwrap(),
+            ],
+        );
+        rpc.send(json!({"type":"prompt","id":"first","message":"first"}));
+        assert_eq!(starts.recv_timeout(Duration::from_secs(40)).unwrap(), 1);
+        rpc.send(json!({"type":kind,"id":"queued","message":"queued input"}));
+        loop {
+            let event = rpc.next();
+            if event["id"] == "queued" {
+                assert_eq!(event["success"], true, "{kind}: {event}");
+                break;
+            }
+        }
+        rpc.send(json!({"type":"abort","id":"first-abort"}));
+        loop {
+            let event = rpc.next();
+            if event["id"] == "first-abort" {
+                assert_eq!(event["success"], true, "{kind}: {event}");
+                break;
+            }
+        }
+        release_first.send(()).unwrap();
+        assert_eq!(starts.recv_timeout(Duration::from_secs(40)).unwrap(), 2);
+        rpc.send(json!({"type":"abort","id":"second-abort"}));
+        let mut aborted = false;
+        loop {
+            let event = rpc.next();
+            if event["type"] == "agent_settled" {
+                assert_eq!(event["aborted"], true, "{kind}: {event}");
+                aborted = true;
+            }
+            if event["id"] == "second-abort" {
+                assert!(aborted, "{kind}: {event}");
+                assert_eq!(event["success"], true, "{kind}: {event}");
+                break;
+            }
+        }
+        // The server has not released the second response, so settlement
+        // proves cancellation interrupted the live model request.
+        release_second.send(()).unwrap();
+        rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+        while rpc.next()["id"] != "shutdown" {}
+        assert!(rpc.child.wait().unwrap().success());
+        server.join().unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn abort_cancels_queued_run_during_prestart() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("gate-auto-prestart"), "").unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    std::fs::write(
+        dir.path().join("models.json"),
+        json!({"providers":{"fixture":{
+            "api":"openai-completions","baseUrl":endpoint,"apiKey":"loopback-fixture",
+            "models":[{"id":"fixture-model"}]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let (started, starts) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = read_loopback_request(&listener);
+        write!(socket, concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"working\"}},\"finish_reason\":null}}]}}\n\n"
+        )).unwrap();
+        socket.flush().unwrap();
+        started.send(()).unwrap();
+        wait.recv_timeout(Duration::from_secs(40)).unwrap();
+    });
+    let extension = selection_hook(dir.path());
+    let session = dir.path().join("session.jsonl");
+    let mut rpc = Rpc::start_inner(
+        dir.path(),
+        false,
+        &[
+            "--offline",
+            "--no-skills",
+            "--endpoint",
+            &endpoint,
+            "--provider",
+            "fixture",
+            "--model",
+            "fixture-model",
+            "--session",
+            session.to_str().unwrap(),
+            "--extension",
+            extension.to_str().unwrap(),
+        ],
+    );
+    rpc.send(json!({"type":"prompt","id":"first","message":"first"}));
+    starts.recv_timeout(Duration::from_secs(40)).unwrap();
+    rpc.send(json!({"type":"follow_up","id":"queued","message":"queued input"}));
+    while rpc.next()["id"] != "queued" {}
+    rpc.send(json!({"type":"abort","id":"first-abort"}));
+    while rpc.next()["id"] != "first-abort" {}
+    release.send(()).unwrap();
+
+    wait_for_callback_file(
+        dir.path(),
+        "gate-auto-prestart",
+        "active-started",
+        Duration::from_secs(40),
+    );
+    rpc.send(json!({"type":"abort","id":"prestart-abort"}));
+    let mut settled = false;
+    loop {
+        let event = rpc.next();
+        assert_ne!(event["type"], "request", "{event}");
+        if event["type"] == "agent_settled" {
+            assert_eq!(event["aborted"], true, "{event}");
+            settled = true;
+        }
+        if event["id"] == "prestart-abort" {
+            assert!(settled, "{event}");
+            assert_eq!(event["success"], true, "{event}");
+            break;
+        }
+    }
+    assert!(!dir.path().join("release-active").exists());
     rpc.send(json!({"type":"shutdown","id":"shutdown"}));
     while rpc.next()["id"] != "shutdown" {}
     assert!(rpc.child.wait().unwrap().success());

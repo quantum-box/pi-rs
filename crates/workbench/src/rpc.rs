@@ -74,7 +74,7 @@ pub(super) fn run(
         }
     });
     let mut worker: Option<Worker> = None;
-    let mut pending_aborts = Vec::new();
+    let mut pending_aborts: Vec<(u64, Value)> = Vec::new();
     let mut pending_bash: Option<Value> = None;
     let mut pending_compact: Option<Value> = None;
     let mut pending_queries: Vec<Value> = Vec::new();
@@ -294,7 +294,7 @@ pub(super) fn run(
                     emit(json!({"type":"agent_settled","aborted":stream.aborted()}))?;
                 }
                 stream.reset();
-                for request in pending_aborts.drain(..) {
+                for (_, request) in pending_aborts.drain(..) {
                     response(&request, Ok(None))?;
                 }
                 if let Some(request) = pending_bash.take() {
@@ -672,7 +672,12 @@ pub(super) fn run(
                 )
             })();
             match result {
-                Ok(()) => pending_compact = Some(request),
+                Ok(()) => {
+                    let mut request = request;
+                    request["_rpc_operation"] =
+                        json!(worker.as_ref().map_or(0, Worker::rpc_submitted_operation));
+                    pending_compact = Some(request);
+                }
                 Err(error) => response(&request, Err(error))?,
             }
             continue;
@@ -702,20 +707,25 @@ pub(super) fn run(
             response(&request, result.map(|()| None))?;
             continue;
         }
-        if request["type"] == "abort" && worker.as_ref().is_some_and(|worker| worker.busy) {
-            if pending_compact.is_none() && worker.as_ref().is_some_and(Worker::is_rpc_settling) {
+        if request["type"] == "abort"
+            && let Some(active) = worker.as_mut()
+        {
+            let (operation, phase) = active.rpc_phase();
+            if phase == 2 && pending_compact.is_none() {
                 response(&request, Ok(None))?;
                 continue;
             }
-            if pending_aborts.is_empty()
-                && let Some(active) = &mut worker
-                && let Err(error) = active.send(json!({"type":"cancel"}))
-            {
-                response(&request, Err(error))?;
-            } else {
-                pending_aborts.push(request);
+            if phase != 0 {
+                if !pending_aborts.iter().any(|(id, _)| *id == operation)
+                    && let Err(error) =
+                        active.send(json!({"type":"cancel_rpc","operation":operation}))
+                {
+                    response(&request, Err(error))?;
+                } else {
+                    pending_aborts.push((operation, request));
+                }
+                continue;
             }
-            continue;
         }
         if request["type"] == "shutdown" {
             if !pending_aborts.is_empty() {
@@ -737,9 +747,9 @@ pub(super) fn run(
             continue;
         }
         if request["type"] == "set_thinking_level"
-            && let Some(active) = worker
-                .as_mut()
-                .filter(|active| active.busy && pending_compact.is_none())
+            && let Some(active) = worker.as_mut().filter(|active| {
+                (active.busy || active.rpc_phase().1 != 0) && pending_compact.is_none()
+            })
         {
             match begin_live_thinking(&request, active, &mut args, live_prompt) {
                 Ok(pending) => pending_thinking = pending,
@@ -1012,7 +1022,10 @@ fn submit_prompt(request: &Value, args: &Cli, worker: &mut Option<Worker>) -> Re
     let queue_kind = match name {
         "steer" => Some(InputKind::Steer),
         "follow_up" => Some(InputKind::FollowUp),
-        _ if worker.as_ref().is_some_and(|worker| worker.busy) => {
+        _ if worker
+            .as_ref()
+            .is_some_and(|worker| worker.busy || worker.rpc_phase().1 != 0) =>
+        {
             match request["streamingBehavior"].as_str() {
                 Some("steer") => Some(InputKind::Steer),
                 Some("followUp") => Some(InputKind::FollowUp),
@@ -2071,7 +2084,7 @@ pub(super) fn snapshot_command(name: &str) -> bool {
 }
 
 fn state_flags(args: &Cli, worker: &Option<Worker>) -> Result<Value> {
-    let mut state = json!({"isStreaming":worker.as_ref().is_some_and(|worker| worker.busy && !worker.compacting && !worker.retrying),"isCompacting":worker.as_ref().is_some_and(|worker| worker.busy && worker.compacting),"isBashRunning":worker.as_ref().is_some_and(|worker| worker.bashing),"model":model_value(args, &args.provider, &args.model),"thinkingLevel":args.thinking.as_deref().unwrap_or("off")});
+    let mut state = json!({"isStreaming":worker.as_ref().is_some_and(|worker| (worker.busy || worker.rpc_phase().1 != 0) && !worker.compacting && !worker.retrying),"isCompacting":worker.as_ref().is_some_and(|worker| worker.busy && worker.compacting),"isBashRunning":worker.as_ref().is_some_and(|worker| worker.bashing),"model":model_value(args, &args.provider, &args.model),"thinkingLevel":args.thinking.as_deref().unwrap_or("off")});
     if !args.no_session {
         state["sessionFile"] = json!(args.session);
     }
@@ -2706,7 +2719,7 @@ fn session_tree(session: &Session) -> Vec<Value> {
 fn busy(worker: &Option<Worker>) -> bool {
     worker
         .as_ref()
-        .is_some_and(|worker| worker.busy || worker.bashing)
+        .is_some_and(|worker| worker.busy || worker.bashing || worker.rpc_phase().1 != 0)
 }
 
 // Native extensions identify themselves by ID, whereas Pi identifies a
@@ -2737,10 +2750,23 @@ fn manual_compaction_end(response: &Value, aborted: bool) -> Value {
     event
 }
 
+fn respond_to_aborts(pending: &mut Vec<(u64, Value)>, operation: Option<u64>) -> Result<()> {
+    let mut remaining = Vec::new();
+    for (id, request) in pending.drain(..) {
+        if operation == Some(id) {
+            response(&request, Ok(None))?;
+        } else {
+            remaining.push((id, request));
+        }
+    }
+    *pending = remaining;
+    Ok(())
+}
+
 fn forward_event(
     event: Value,
     busy: &mut bool,
-    pending_aborts: &mut Vec<Value>,
+    pending_aborts: &mut Vec<(u64, Value)>,
     pending_bash: &mut Option<Value>,
     pending_compact: &mut Option<Value>,
     stream: &mut super::rpc_events::Stream,
@@ -2775,13 +2801,13 @@ fn forward_event(
             emit(event)
         }
         Some("response") if event["command"] == "compact" => {
-            pending_compact.take();
+            let operation = pending_compact
+                .take()
+                .and_then(|request| request["_rpc_operation"].as_u64());
             *busy = false;
             emit(manual_compaction_end(&event, stream.aborted()))?;
             emit(event)?;
-            for request in pending_aborts.drain(..) {
-                response(&request, Ok(None))?;
-            }
+            respond_to_aborts(pending_aborts, operation)?;
             Ok(())
         }
         Some("backend_ready" | "bash_execution_start" | "resources_discovered") => Ok(()),
@@ -2858,9 +2884,7 @@ fn forward_event(
                 )?;
             }
             stream.reset();
-            for request in pending_aborts.drain(..) {
-                response(&request, Ok(None))?;
-            }
+            respond_to_aborts(pending_aborts, event["_rpc_operation"].as_u64())?;
             Ok(())
         }
         _ => {
@@ -4231,9 +4255,12 @@ mod tests {
     #[test]
     fn compaction_stays_busy_until_its_completion_response() {
         let mut busy = true;
-        let mut abort = vec![json!({"type":"abort","id":"during-compaction"})];
+        let mut abort = vec![
+            (0, json!({"type":"abort","id":"during-compaction"})),
+            (1, json!({"type":"abort","id":"next-run"})),
+        ];
         let mut bash = None;
-        let mut compact = Some(json!({"type":"compact","id":"focus"}));
+        let mut compact = Some(json!({"type":"compact","id":"focus","_rpc_operation":0}));
         let mut stream = super::super::rpc_events::Stream::default();
         let args = Cli::try_parse_from(["pi"]).unwrap();
         forward_event(
@@ -4248,7 +4275,7 @@ mod tests {
         .unwrap();
         assert!(busy);
         assert!(compact.is_some());
-        assert_eq!(abort[0]["id"], "during-compaction");
+        assert_eq!(abort[0].1["id"], "during-compaction");
         let response = json!({
             "type": "response", "command": "compact", "id": "focus",
             "success": true, "data": {"summary": "done"},
@@ -4265,6 +4292,43 @@ mod tests {
         .unwrap();
         assert!(!busy);
         assert!(compact.is_none());
+        assert_eq!(abort.len(), 1);
+        assert_eq!(abort[0].1["id"], "next-run");
+    }
+
+    #[test]
+    fn settling_one_run_preserves_abort_waiting_for_the_next() {
+        let mut busy = true;
+        let mut abort = vec![
+            (3, json!({"type":"abort","id":"first"})),
+            (4, json!({"type":"abort","id":"second"})),
+        ];
+        let mut bash = None;
+        let mut compact = None;
+        let mut stream = super::super::rpc_events::Stream::default();
+        let args = Cli::try_parse_from(["pi"]).unwrap();
+        forward_event(
+            json!({"type":"agent_settled","success":false,"_rpc_operation":3}),
+            &mut busy,
+            &mut abort,
+            &mut bash,
+            &mut compact,
+            &mut stream,
+            &args,
+        )
+        .unwrap();
+        assert_eq!(abort.len(), 1);
+        assert_eq!(abort[0].1["id"], "second");
+        forward_event(
+            json!({"type":"agent_settled","success":false,"_rpc_operation":4}),
+            &mut busy,
+            &mut abort,
+            &mut bash,
+            &mut compact,
+            &mut stream,
+            &args,
+        )
+        .unwrap();
         assert!(abort.is_empty());
     }
 
