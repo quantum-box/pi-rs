@@ -157,6 +157,62 @@ fn shutdown_reason(reason: SessionStartReason) -> SessionShutdownReason {
     }
 }
 
+const RPC_PHASE_ENV: &str = "PI_RS_RPC_WORKER_PHASE";
+
+/// One byte of shared state lets the controller observe the worker's lifecycle
+/// boundary without waiting for its stdout reader to deliver an event.
+pub(super) struct RpcPhase {
+    mapping: memmap2::MmapMut,
+    _file: Option<tempfile::NamedTempFile>,
+}
+
+impl RpcPhase {
+    fn create() -> Result<Self> {
+        let file = tempfile::NamedTempFile::new()?;
+        file.as_file().set_len(1)?;
+        // The file remains open and is never resized while either process maps it.
+        let mapping = unsafe { memmap2::MmapOptions::new().len(1).map_mut(file.as_file())? };
+        Ok(Self {
+            mapping,
+            _file: Some(file),
+        })
+    }
+
+    pub(super) fn open() -> Result<Option<Self>> {
+        let Some(path) = std::env::var_os(RPC_PHASE_ENV) else {
+            return Ok(None);
+        };
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)?;
+        if file.metadata()?.len() != 1 {
+            return Err(Error::Config("invalid RPC worker phase file".into()));
+        }
+        // The controller owns the file and does not resize it during this worker's lifetime.
+        let mapping = unsafe { memmap2::MmapOptions::new().len(1).map_mut(&file)? };
+        Ok(Some(Self {
+            mapping,
+            _file: None,
+        }))
+    }
+
+    fn phase(&self) -> &std::sync::atomic::AtomicU8 {
+        // The mapping is page-aligned, the byte is initialized to zero, and
+        // both processes access it exclusively through AtomicU8.
+        unsafe { &*self.mapping.as_ptr().cast::<std::sync::atomic::AtomicU8>() }
+    }
+
+    pub(super) fn set_settling(&self, settling: bool) {
+        self.phase()
+            .store(u8::from(settling), std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn is_settling(&self) -> bool {
+        self.phase().load(std::sync::atomic::Ordering::SeqCst) != 0
+    }
+}
+
 pub(super) struct Worker {
     pub(super) compacting: bool,
     pub(super) retrying: bool,
@@ -165,6 +221,7 @@ pub(super) struct Worker {
     pub(super) follow_up_mode: pi_rs::QueueMode,
     session: std::path::PathBuf,
     pub(super) busy: bool,
+    rpc_phase: Option<RpcPhase>,
     persistent: bool,
     prompt_shutdown: bool,
     shutdown: Option<(SessionShutdownReason, Option<std::path::PathBuf>)>,
@@ -237,6 +294,17 @@ impl Worker {
         let follow_up_mode = session_queue_mode(&snapshot_args, pi_rs::InputKind::FollowUp)?;
         let refresh_barrier = tempfile::NamedTempFile::new()?;
         let mut command = Command::new(std::env::current_exe()?);
+        let rpc_phase = (args.mode == Some(super::OutputMode::Rpc))
+            .then(RpcPhase::create)
+            .transpose()?;
+        if let Some(phase) = &rpc_phase {
+            command.env(
+                RPC_PHASE_ENV,
+                phase._file.as_ref().expect("owned phase file").path(),
+            );
+        } else {
+            command.env_remove(RPC_PHASE_ENV);
+        }
         if args.mode != Some(super::OutputMode::Rpc) {
             command.arg("--terminal-managed-worker");
             #[cfg(unix)]
@@ -478,6 +546,7 @@ impl Worker {
             follow_up_mode,
             session: args.session.clone(),
             busy: !persistent,
+            rpc_phase,
             persistent,
             prompt_shutdown: false,
             shutdown: None,
@@ -933,6 +1002,10 @@ impl Worker {
         events
     }
 
+    pub(super) fn is_rpc_settling(&self) -> bool {
+        self.rpc_phase.as_ref().is_some_and(RpcPhase::is_settling)
+    }
+
     pub(super) fn request(&mut self, args: &Cli, mut request: Value) -> Result<()> {
         prepare_images(args, &mut request)?;
         if self.bashing && self.session != args.session {
@@ -942,6 +1015,9 @@ impl Worker {
         }
         self.send(json!({"type":"configure","model":args.model,"thinking":args.thinking,"reported_thinking":super::thinking::reported(args).is_some(),"reported_reasoning":super::thinking::adopted_reasoning(args),"session":args.session}))?;
         self.compacting = request["type"] == "compact";
+        if let Some(phase) = &self.rpc_phase {
+            phase.set_settling(false);
+        }
         self.send(request)?;
         self.session = args.session.clone();
         self.busy = true;
@@ -1176,6 +1252,7 @@ mod tests {
             follow_up_mode: pi_rs::QueueMode::All,
             session: args.session.clone(),
             busy: false,
+            rpc_phase: None,
             persistent: true,
             prompt_shutdown: false,
             shutdown: None,

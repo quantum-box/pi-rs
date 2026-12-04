@@ -3153,6 +3153,7 @@ dependencies = [
  "indexmap",
  "jsonschema",
  "libc",
+ "memmap2",
  "oauth2",
  "palette",
  "pi-rs",

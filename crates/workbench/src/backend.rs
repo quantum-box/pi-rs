@@ -1987,15 +1987,15 @@ async fn run_worker(
             }
             Ok::<(), Error>(())
         };
+        let rpc_phase = if rpc_agent {
+            super::process::RpcPhase::open()?
+        } else {
+            None
+        };
         let mut operation = Box::pin(pi_rs::with_agent_activity_callback(
             move |active| {
-                if rpc_agent {
-                    let kind = if active {
-                        "agent_running"
-                    } else {
-                        "agent_settling"
-                    };
-                    output(json!({"type":kind}));
+                if let Some(phase) = &rpc_phase {
+                    phase.set_settling(!active);
                 }
             },
             operation,

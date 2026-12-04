@@ -48,6 +48,7 @@ ignore = "0.4"
 indexmap = { version = "2", features = ["serde"] }
 libc = "0.2"
 jsonschema = { version = "0.33", default-features = false }
+memmap2 = "0.9"
 palette = "0.7"
 pulldown-cmark = "0.13"
 unicase = "2"

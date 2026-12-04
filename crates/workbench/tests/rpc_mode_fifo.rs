@@ -1918,6 +1918,76 @@ fn aborts_during_active_run_wait_while_settled_hook_aborts_reply_immediately() {
 
 #[cfg(unix)]
 #[test]
+fn abort_during_settled_hook_does_not_wait_for_controller_notifications() {
+    let (dir, mut rpc, _, server) = rpc_at_gated_lifecycle_callback("gate-arrival");
+    let pid = rpc.child.id() as i32;
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+    let paused = PausedWorker(pid);
+    std::fs::write(dir.path().join("release-model"), "").unwrap();
+    wait_for_callback_file(
+        dir.path(),
+        "gate-settled",
+        "callback-started",
+        Duration::from_secs(45),
+    );
+    rpc.send(json!({"type":"abort","id":"late"}));
+    rpc.send(json!({"type":"probe","id":"barrier"}));
+    drop(paused);
+
+    loop {
+        let event = rpc.next();
+        assert_ne!(event["type"], "agent_settled", "{event}");
+        if event["command"] == "abort" {
+            assert_abort_response(&event, json!("late"));
+            break;
+        }
+    }
+    std::fs::write(dir.path().join("release-callback"), "").unwrap();
+    while rpc.next()["type"] != "agent_settled" {}
+    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+    while rpc.next()["id"] != "shutdown" {}
+    assert!(rpc.child.wait().unwrap().success());
+    server.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn abort_cancels_new_prompt_after_worker_exits_in_settled_hook() {
+    let (dir, mut rpc, _, server) = rpc_at_gated_lifecycle_callback("gate-settled");
+    let paused = pause_rpc_worker(&rpc);
+    assert_eq!(unsafe { libc::kill(paused.0, libc::SIGKILL) }, 0);
+    drop(paused);
+    while rpc.next()["type"] != "agent_settled" {}
+    // The killed worker may leave its fixture subprocess running.
+    std::fs::write(dir.path().join("release-callback"), "").unwrap();
+    std::fs::remove_file(dir.path().join("gate-settled")).unwrap();
+    std::fs::write(dir.path().join("gate-prestart"), "").unwrap();
+    rpc.send(json!({"type":"prompt","id":"new-prompt","message":"must cancel"}));
+    rpc.send(json!({"type":"abort","id":"new-abort"}));
+    rpc.send(json!({"type":"probe","id":"barrier"}));
+    let mut prompt = None;
+    let mut abort = None;
+    while prompt.is_none() || abort.is_none() {
+        let event = rpc.next();
+        assert_ne!(event["type"], "agent_start", "{event}");
+        assert_ne!(event["type"], "request", "{event}");
+        if event["id"] == "new-prompt" {
+            prompt = Some(event.clone());
+        }
+        if event["id"] == "new-abort" {
+            abort = Some(event);
+        }
+    }
+    assert_eq!(prompt.unwrap()["success"], false);
+    assert_abort_response(&abort.unwrap(), json!("new-abort"));
+    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+    while rpc.next()["id"] != "shutdown" {}
+    assert!(rpc.child.wait().unwrap().success());
+    server.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
 fn shutdown_and_eof_preserve_accepted_aborts() {
     for close_stdin in [false, true] {
         let (dir, mut rpc, _, server) = rpc_at_gated_lifecycle_callback("gate-active");
@@ -2007,7 +2077,7 @@ fn rpc_at_gated_lifecycle_callback(
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join(gate), "").unwrap();
     let active_gate = gate == "gate-active" || gate == "gate-prestart";
-    if gate == "gate-active" {
+    if gate == "gate-active" || gate == "gate-arrival" {
         std::fs::write(dir.path().join("gate-settled"), "").unwrap();
     }
     let model = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2016,12 +2086,22 @@ fn rpc_at_gated_lifecycle_callback(
             "api":"openai-completions","baseUrl":endpoint,"apiKey":"loopback-fixture",
             "models":[{"id":"fixture-thinking","reasoning":true,"thinkingLevelMap":{"low":"low","high":"high"}}]
         }}}).to_string()).unwrap();
+    let arrival_gate = gate == "gate-arrival";
+    let server_root = dir.path().to_path_buf();
     let server = std::thread::spawn(move || {
         if active_gate {
             return;
         }
         let (socket, input) = read_loopback_request(&model);
         assert_eq!(input["reasoning_effort"], "low");
+        if arrival_gate {
+            wait_for_callback_file(
+                &server_root,
+                "gate-arrival",
+                "release-model",
+                Duration::from_secs(45),
+            );
+        }
         write_loopback_response(
             socket,
             "200 OK",
@@ -2056,16 +2136,20 @@ fn rpc_at_gated_lifecycle_callback(
         ],
     );
     rpc.send(json!({"type":"prompt","id":"prompt","message":"finish a turn"}));
-    wait_for_callback_file(
-        dir.path(),
-        gate,
-        if active_gate {
-            "active-started"
-        } else {
-            "callback-started"
-        },
-        Duration::from_secs(45),
-    );
+    if arrival_gate {
+        while rpc.next()["type"] != "agent_start" {}
+    } else {
+        wait_for_callback_file(
+            dir.path(),
+            gate,
+            if active_gate {
+                "active-started"
+            } else {
+                "callback-started"
+            },
+            Duration::from_secs(45),
+        );
+    }
     (dir, rpc, session, server)
 }
 

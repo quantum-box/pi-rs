@@ -860,8 +860,10 @@ waiting responses follow `agent_settled` in arrival order when the prompt
 started. A preflight failure can finish without an `agent_settled` event. An `abort` received
 during the `agent_settled` lifecycle hook responds immediately, before that
 event and before responses already waiting for settlement, matching Pi.
-An `abort` after settlement also responds immediately. Native shutdown and
-stdin EOF wait for accepted abort responses before stopping the worker.
+An `abort` after settlement also responds immediately. The controller reads
+the current worker's shared lifecycle state when accepting each abort, including
+before buffered worker events arrive. Native shutdown and stdin EOF wait for
+accepted abort responses before stopping the worker.
 
 RPC manual compaction emits `compaction_start` and `compaction_end` before
 the command response. Failures use Pi's event diagnostic, and cancellation

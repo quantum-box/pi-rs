@@ -82,7 +82,6 @@ pub(super) fn run(
     let mut pending_modes: Vec<PendingMode> = Vec::new();
     let mut pending_thinking: Option<PendingThinking> = None;
     let mut live_prompt = false;
-    let mut agent_settling = false;
     let mut pending_shutdown = None;
     let mut shutdown_waiting = false;
     let mut mode_worker_pid = None;
@@ -194,14 +193,8 @@ pub(super) fn run(
                 acknowledge(&mut pending_queries, &event);
                 acknowledge(&mut pending_inputs, &event);
                 match event["type"].as_str() {
-                    Some("agent_preparing") => {
-                        live_prompt = true;
-                        agent_settling = false;
-                    }
-                    Some("agent_running") => agent_settling = false,
-                    Some("agent_settling") => agent_settling = true,
+                    Some("agent_preparing") => live_prompt = true,
                     Some("agent_settled") => {
-                        agent_settling = false;
                         live_prompt = false;
                         active.retrying = false;
                     }
@@ -710,7 +703,7 @@ pub(super) fn run(
             continue;
         }
         if request["type"] == "abort" && worker.as_ref().is_some_and(|worker| worker.busy) {
-            if agent_settling && pending_compact.is_none() {
+            if pending_compact.is_none() && worker.as_ref().is_some_and(Worker::is_rpc_settling) {
                 response(&request, Ok(None))?;
                 continue;
             }
@@ -2791,13 +2784,7 @@ fn forward_event(
             }
             Ok(())
         }
-        Some(
-            "backend_ready"
-            | "bash_execution_start"
-            | "resources_discovered"
-            | "agent_running"
-            | "agent_settling",
-        ) => Ok(()),
+        Some("backend_ready" | "bash_execution_start" | "resources_discovered") => Ok(()),
         Some("bash_execution_update") => {
             let mut event = event;
             event["delta"] = event["output"].clone();
