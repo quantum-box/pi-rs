@@ -109,7 +109,6 @@ struct Conversation {
     active: bool,
     submissions: BTreeMap<Uuid, pi_rs::QueuedMessage>,
     keybindings_warning: Option<String>,
-    history_loaded: bool,
 }
 
 impl Conversation {
@@ -125,13 +124,6 @@ impl Conversation {
                     .and_then(|id| Uuid::parse_str(id).ok())
                     .and_then(|id| self.submissions.remove(&id));
                 if event["success"] != true {
-                    if event["command"] == "get_messages" && !self.history_loaded {
-                        self.history_loaded = true;
-                        append_session_reference(view);
-                        if let Some(warning) = &self.keybindings_warning {
-                            view.append(&format!("Warning: {warning}"));
-                        }
-                    }
                     if let Some(pending) = pending {
                         restore_draft(view, pending);
                     }
@@ -148,14 +140,11 @@ impl Conversation {
                             && view.session_name.as_deref() != Some(session)
                         {
                             view.session_name = Some(session.to_owned());
-                            if self.history_loaded {
-                                append_session_reference(view);
-                            }
+                            append_session_reference(view);
                         }
                     }
                     Some("get_messages") => {
                         if let Some(messages) = event["data"]["messages"].as_array() {
-                            self.history_loaded = true;
                             if view.regular.committed > 0 {
                                 view.regular.committed = 0;
                                 view.regular.redraw = true;
@@ -498,7 +487,10 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
     )
     .unwrap_or_else(|_| Theme::system());
     let (keys, keybindings_warning) = Keys::load_with_warning()?;
-    conversation.keybindings_warning = keybindings_warning;
+    if let Some(warning) = keybindings_warning {
+        view.append(&format!("Warning: {warning}"));
+        conversation.keybindings_warning = Some(warning);
+    }
     let mut watcher = ThemeWatcher::new(&theme);
     let mut terminal = Terminal::enter(
         args.tui_mode,
@@ -693,10 +685,11 @@ mod tests {
                 "data":{"sessionId":"00000000-0000-0000-0000-000000000001"}
             }),
         );
-        assert!(view.lines.is_empty());
-        // Simulate an earlier terminal draw before the delayed history reply.
+        view.append("Warning: Invalid keybindings file fixture");
+        assert_eq!(view.lines.len(), 2); // session and warning are visible before history
+        // Simulate an earlier regular-screen draw before the delayed history reply.
         view.regular.started = true;
-        view.regular.committed = 0;
+        view.regular.committed = view.lines.len();
         conversation.event(
             &mut view,
             &mut args,
@@ -710,6 +703,7 @@ mod tests {
             }),
         );
         assert_eq!(view.regular.committed, 0);
+        assert!(view.regular.redraw);
         assert_eq!(
             view.lines
                 .iter()

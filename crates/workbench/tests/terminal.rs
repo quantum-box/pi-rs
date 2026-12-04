@@ -720,22 +720,23 @@ fn spawn_child_pty(command: &mut Command) -> (File, File, Process) {
     (master, slave, process)
 }
 
-fn durable_regular_delayed_history_preserves_messages_and_warning() {
+fn durable_delayed_history_preserves_messages_and_startup_warning() {
     use std::os::unix::fs::PermissionsExt;
 
-    let root = tempfile::tempdir().unwrap();
-    let home = root.path().join("home");
-    std::fs::create_dir_all(&home).unwrap();
-    std::fs::write(home.join("keybindings.json"), "[]").unwrap();
-    std::fs::write(
-        home.join("settings.json"),
-        r#"{"tuiMode":"regular","quietStartup":true}"#,
-    )
-    .unwrap();
-    let binary = root.path().join("pi");
-    std::fs::copy(env!("CARGO_BIN_EXE_pi"), &binary).unwrap();
-    let companion = root.path().join("pi-rs-durable");
-    std::fs::write(&companion, r##"#!/usr/bin/env python3
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("keybindings.json"), "[]").unwrap();
+        std::fs::write(
+            home.join("settings.json"),
+            serde_json::json!({"tuiMode": mode, "quietStartup": true}).to_string(),
+        )
+        .unwrap();
+        let binary = root.path().join("pi");
+        std::fs::copy(env!("CARGO_BIN_EXE_pi"), &binary).unwrap();
+        let companion = root.path().join("pi-rs-durable");
+        std::fs::write(&companion, r##"#!/usr/bin/env python3
 import json, os, sys, time
 for line in sys.stdin:
     request = json.loads(line)
@@ -747,43 +748,47 @@ for line in sys.stdin:
             time.sleep(0.01)
         print(json.dumps({'type':'response','command':'get_messages','success':True,'data':{'messages':[{'role':'user','content':[{'type':'text','text':'FIRST_HISTORY'}]},{'role':'user','content':[{'type':'text','text':'SECOND_HISTORY'}]},{'role':'user','content':[{'type':'text','text':'THIRD_HISTORY'}]}]}}), flush=True)
 "##).unwrap();
-    std::fs::set_permissions(&companion, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let gate = root.path().join("release");
-    let ready = root.path().join("state-ready");
-    let mut command = Command::new(binary);
-    command
-        .current_dir(root.path())
-        .env("PI_RS_HOME", &home)
-        .env("TERM", "xterm-256color")
-        .env("TEST_STATE_READY", &ready)
-        .env("TEST_RELEASE_HISTORY", &gate)
-        .args(["--durable", "--tui"]);
-    let (mut master, _process) = spawn_capability_test_terminal(&mut command);
-    output_until(&mut master, |text| text.contains("0 tokens"));
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !ready.exists() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert!(ready.exists(), "mock companion did not return state");
-    std::fs::write(&gate, b"go").unwrap();
-    output_until(&mut master, |text| {
-        let complete = [
-            "FIRST_HISTORY",
-            "SECOND_HISTORY",
-            "THIRD_HISTORY",
-            "Invalid keybindings file",
-        ]
-        .iter()
-        .all(|part| text.contains(part));
-        if complete {
-            assert_eq!(
-                text.matches("Invalid keybindings file").count(),
-                1,
-                "{text}"
-            );
+        std::fs::set_permissions(&companion, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let gate = root.path().join("release");
+        let ready = root.path().join("state-ready");
+        let mut command = Command::new(binary);
+        command
+            .current_dir(root.path())
+            .env("PI_RS_HOME", &home)
+            .env("TERM", "xterm-256color")
+            .env("TEST_STATE_READY", &ready)
+            .env("TEST_RELEASE_HISTORY", &gate)
+            .args(["--durable", "--tui"]);
+        let (mut master, _process) = spawn_capability_test_terminal(&mut command);
+        output_until(&mut master, |text| {
+            text.contains("Invalid keybindings file")
+                && text.contains("Durable session ID 00000000-0000-0000-0000-000000000001")
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
         }
-        complete
-    });
+        assert!(ready.exists(), "mock companion did not return state");
+        std::fs::write(&gate, b"go").unwrap();
+        output_until(&mut master, |text| {
+            let complete = [
+                "FIRST_HISTORY",
+                "SECOND_HISTORY",
+                "THIRD_HISTORY",
+                "Invalid keybindings file",
+            ]
+            .iter()
+            .all(|part| text.contains(part));
+            if complete {
+                assert_eq!(
+                    text.matches("Invalid keybindings file").count(),
+                    1,
+                    "{text}"
+                );
+            }
+            complete
+        });
+    }
 }
 
 fn hotkeys_keeps_active_bindings_until_reload() {
@@ -9443,7 +9448,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         terminal_streams_live_output_after_rejecting_prestart_summary,
         rpc_prestart_abort_during_agent_start_hook_reports_no_agent_lifecycle,
         agent_start_fixture_process,
-        durable_regular_delayed_history_preserves_messages_and_warning,
+        durable_delayed_history_preserves_messages_and_startup_warning,
         hotkeys_keeps_active_bindings_until_reload,
         explicit_text_mode_opens_interactive_terminal,
         auth_login_uses_a_hidden_prompt_and_saves_the_selected_endpoint,
