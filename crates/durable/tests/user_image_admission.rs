@@ -711,7 +711,7 @@ async fn checkpointable_tool_stages_concurrent_duplicate_image_input_once() {
     assert_eq!(processor.0.lock().unwrap().as_slice(), &[12]);
     driver.shutdown().unwrap();
     scheduler.shutdown().await.unwrap();
-    let reopened = Scheduler::open_with_provider_adapter(
+    let mut reopened = Scheduler::open_with_provider_adapter(
         &path,
         options(),
         Default::default(),
@@ -731,6 +731,33 @@ async fn checkpointable_tool_stages_concurrent_duplicate_image_input_once() {
         input.input_blocks.as_ref().unwrap().blocks[0]["data"],
         "bmV3"
     );
+    let capture = reopened.session_entries_start(id).unwrap();
+    let tree = reopened.session_tree(&capture).unwrap();
+    let entry = tree
+        .entries
+        .iter()
+        .find(|entry| entry.entry.id() == message_id)
+        .expect("tool input must retain its identity in the reopened session tree");
+    let pi_rs_durable::runtime::SessionEntry::Message(entry) = &entry.entry else {
+        panic!("tool input must be a message entry");
+    };
+    assert_eq!(entry.input_entry.as_ref().unwrap().kind, "app.host-image");
+    assert_eq!(entry.input_entry.as_ref().unwrap().data, Some(json!(null)));
+    assert_eq!(entry.blocks.as_ref().unwrap()[0]["data"], "bmV3");
+    let fork = reopened.fork_by_entry_id(id, message_id).unwrap();
+    let fork_tree = reopened
+        .session_tree(&reopened.session_entries_start(fork).unwrap())
+        .unwrap();
+    let inherited = fork_tree
+        .entries
+        .iter()
+        .find(|entry| entry.entry.id() == message_id)
+        .expect("fork must retain the original tool input identity");
+    let pi_rs_durable::runtime::SessionEntry::Message(inherited) = &inherited.entry else {
+        panic!("inherited input must be a message entry");
+    };
+    assert_eq!(inherited.input_entry, entry.input_entry);
+    assert_eq!(inherited.blocks, entry.blocks);
     reopened.shutdown().await.unwrap();
 }
 
