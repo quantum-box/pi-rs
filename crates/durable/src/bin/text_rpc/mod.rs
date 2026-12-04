@@ -302,7 +302,7 @@ fn answer_occurrence_id(
         return Ok(None);
     }
     Ok(scheduler
-        .committed_message_occurrence_ids(&frame)
+        .committed_message_render_ids(&frame)
         .map_err(io::Error::other)?
         .get(index)
         .copied()
@@ -504,7 +504,7 @@ async fn respond(
         }).map_err(|error| error.to_string()),
         "get_foreground_subagent" => foreground_subagent_view(scheduler, id, &request).map(Some),
         "get_messages" => scheduler.conversation(id).and_then(|state| {
-            let ids = scheduler.message_occurrence_ids(&state)?;
+            let ids = scheduler.message_render_ids(&state)?;
             let pending_visible_inputs: Vec<_> = state.submissions.iter()
                 .filter(|input| input.kind == SubmissionKind::Input && input.status != Status::Queued && !seen.contains(&input.id))
                 .map(|input| input.id).collect();
@@ -931,7 +931,7 @@ impl ToolEvents {
             let projection = projection_key(&snapshot, generation);
             if snapshot.messages != self.previous_messages || generation != self.generation {
                 let ids = scheduler
-                    .committed_message_occurrence_ids(&frame)
+                    .committed_message_render_ids(&frame)
                     .map_err(io::Error::other)?;
                 if generation != self.generation
                     && !snapshot.messages.starts_with(&self.previous_messages)

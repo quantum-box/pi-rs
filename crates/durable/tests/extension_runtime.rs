@@ -1610,7 +1610,7 @@ async fn queued_steer_or_followup_supersedes_yield_continuation() {
                 |message| matches!(message, Message::Assistant { calls, .. } if calls.is_empty()),
             )
             .unwrap();
-        let occurrence = scheduler.message_occurrence_ids(&before).unwrap()[assistant_index]
+        let occurrence = scheduler.message_render_ids(&before).unwrap()[assistant_index]
             .expect("yielded assistant occurrence");
         scheduler
             .submit_with_mode(id, None, "queued".into(), mode)
@@ -1620,7 +1620,7 @@ async fn queued_steer_or_followup_supersedes_yield_continuation() {
         let c = scheduler.conversation(id).unwrap();
         assert!(
             scheduler
-                .message_occurrence_ids(&c)
+                .message_render_ids(&c)
                 .unwrap()
                 .contains(&Some(occurrence))
         );

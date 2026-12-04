@@ -595,7 +595,7 @@ async fn manual_compaction_retains_and_then_summarizes_tool_blocks() {
         )
         .expect("tool call");
     let original_call =
-        h.message_occurrence_ids(&before).unwrap()[call_index].expect("tool occurrence");
+        h.message_render_ids(&before).unwrap()[call_index].expect("tool occurrence");
     let original = h
         .conversation(id)
         .unwrap()
@@ -617,7 +617,7 @@ async fn manual_compaction_retains_and_then_summarizes_tool_blocks() {
         )
         .expect("retained tool call");
     assert_eq!(
-        h.message_occurrence_ids(&retained).unwrap()[retained_index],
+        h.message_render_ids(&retained).unwrap()[retained_index],
         Some(original_call)
     );
     assert!(retained.content_blocks.values().any(|b| b == &original));
