@@ -1410,10 +1410,12 @@ settings, or packages are discovered implicitly. Directory scans are bounded,
 non-recursive and sorted, including hidden `.md` files and symlinks to files. The
 snapshot retains source paths, frontmatter description and argument hint, and
 Pi-style fallback descriptions. The SDK strips a leading BOM before detecting
-frontmatter. It normalizes trailing whitespace when an unindented
-`description` or `argument-hint` keep-chomp scalar ends at the closing fence.
-Other YAML handling uses serde_yaml, which can differ from Pi's parser for
-block scalars followed by another key and for implicit scalar types.
+frontmatter. For supported unindented `description` and `argument-hint`
+keep-chomp scalar markers ending at the closing fence, it normalizes trailing
+ASCII-space-only lines. Escaped key spellings and tags before the scalar marker
+are not covered. Other YAML handling uses serde_yaml, which can differ from
+Pi's parser for block scalars followed by another key, explicit tags, and
+implicit scalar types.
 Reads follow symlinks, are bounded, and fail atomically on unreadable, malformed,
 duplicate-name or missing files; Pi reports warnings and can continue. Expansion
 and automatic command registration remain the host's responsibility.
