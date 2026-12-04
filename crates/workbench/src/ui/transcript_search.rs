@@ -223,6 +223,8 @@ impl Search {
                 lines[segment.row].style_bytes(segment.bytes.clone(), |span| {
                     span.background = Some(theme.color("searchMatchBg"));
                     span.color = theme.color("searchMatchText");
+                    span.ansi_fg = false;
+                    span.ansi_bg = false;
                     span.dim = theme.is_dim("searchMatchText");
                     span.inverse |= current;
                     span.bold |= current;

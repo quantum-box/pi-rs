@@ -1168,7 +1168,7 @@ struct StreamingTool {
     has_argument_fragment: bool,
 }
 
-type LinkRow = (u16, Vec<(std::ops::Range<usize>, String)>);
+type LinkRow = (u16, Vec<(std::ops::Range<usize>, std::sync::Arc<str>)>);
 
 struct TreeNavigationHandoff {
     id: u64,
@@ -4875,7 +4875,7 @@ render_call_id: None,
             .1
             .iter()
             .find(|(columns, _)| columns.contains(&usize::from(column)))
-            .map(|(_, url)| url.as_str())
+            .map(|(_, url)| url.as_ref())
     }
 
     fn released_link(&mut self, column: u16, row: u16) -> Option<String> {
@@ -16655,6 +16655,31 @@ exit {exit}
             );
         }
         assert_eq!(std::fs::read(&args.session).unwrap(), journal);
+    }
+
+    #[test]
+    fn streaming_ansi_fence_keeps_emoji_and_recovers_after_partial_escape() {
+        let mut view = View::default();
+        for (source, expected) in [
+            ("```a👩\x1b[31", "```a👩"),
+            ("```a👩\x1b[31m\u{200d}💻", "```a👩‍💻"),
+            ("```a👩\x1b[2J\u{200d}💻", "```a👩‍💻"),
+        ] {
+            view.streaming = source.into();
+            let lines = Entry::Assistant(view.streaming_markdown(false)).render(
+                &Theme::system(),
+                7,
+                false,
+                true,
+                TranscriptOptions::default(),
+            );
+            let row: String = lines[0]
+                .spans
+                .iter()
+                .map(|span| span.text.as_str())
+                .collect();
+            assert_eq!(row, expected);
+        }
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Styled, terminal-safe transcript rendering shared by all themes.
 use std::io::Write;
 use std::ops::Range;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use crossterm::{
     queue,
@@ -37,7 +37,16 @@ pub struct Span {
     pub strikethrough: bool,
     blink: bool,
     hidden: bool,
-    pub hyperlink: Option<String>,
+    pub(super) ansi_fg: bool,
+    pub(super) ansi_bg: bool,
+    pub hyperlink: Option<Arc<str>>,
+    osc8: Option<Arc<Osc8>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Osc8 {
+    params: String,
+    terminator: &'static str,
 }
 impl Span {
     pub(super) fn new(text: impl Into<String>, color: Color) -> Self {
@@ -58,7 +67,10 @@ impl Span {
             strikethrough: false,
             blink: false,
             hidden: false,
+            ansi_fg: false,
+            ansi_bg: false,
             hyperlink: None,
+            osc8: None,
         }
     }
     pub(super) fn searchable(&self) -> &str {
@@ -107,7 +119,10 @@ impl Span {
             strikethrough: self.strikethrough,
             blink: self.blink,
             hidden: self.hidden,
+            ansi_fg: self.ansi_fg,
+            ansi_bg: self.ansi_bg,
             hyperlink: self.hyperlink.clone(),
+            osc8: self.osc8.clone(),
         }
     }
 
@@ -210,17 +225,42 @@ impl Line {
             SetBackgroundColor(background)
         )?;
         let mut used = 0;
+        let mut active_link: Option<(&Arc<str>, Option<&Arc<Osc8>>)> = None;
         for span in &self.spans {
-            if let Some(url) = &span.hyperlink {
-                queue!(out, Print(format!("\x1b]8;;{url}\x1b\\")))?;
+            let link = span.hyperlink.as_ref().map(|url| (url, span.osc8.as_ref()));
+            if link != active_link {
+                if let Some((_, metadata)) = active_link {
+                    let terminator = metadata.map_or("\x1b\\", |meta| meta.terminator);
+                    queue!(out, Print("\x1b]8;;"), Print(terminator))?;
+                }
+                if let Some((url, metadata)) = link {
+                    let params = metadata.map_or("", |meta| meta.params.as_str());
+                    let terminator = metadata.map_or("\x1b\\", |meta| meta.terminator);
+                    queue!(
+                        out,
+                        Print("\x1b]8;"),
+                        Print(params),
+                        Print(";"),
+                        Print(url),
+                        Print(terminator)
+                    )?;
+                }
+                active_link = link;
             }
             queue!(
                 out,
-                SetForegroundColor(mode.encode(span.color)),
-                SetBackgroundColor(
-                    span.background
-                        .map_or(background, |color| mode.encode(color))
-                ),
+                SetForegroundColor(if span.ansi_fg {
+                    span.color
+                } else {
+                    mode.encode(span.color)
+                }),
+                SetBackgroundColor(span.background.map_or(background, |color| {
+                    if span.ansi_bg {
+                        color
+                    } else {
+                        mode.encode(color)
+                    }
+                })),
                 SetAttribute(Attribute::NormalIntensity),
                 SetAttribute(if span.bold {
                     Attribute::Bold
@@ -275,9 +315,10 @@ impl Line {
             if span.hidden {
                 queue!(out, SetAttribute(Attribute::NoHidden))?;
             }
-            if span.hyperlink.is_some() {
-                queue!(out, Print("\x1b]8;;\x1b\\"))?;
-            }
+        }
+        if let Some((_, metadata)) = active_link {
+            let terminator = metadata.map_or("\x1b\\", |meta| meta.terminator);
+            queue!(out, Print("\x1b]8;;"), Print(terminator))?;
         }
         queue!(
             out,
@@ -1743,7 +1784,7 @@ fn safe_hyperlink(url: &str) -> bool {
     !url.is_empty() && !url.chars().any(char::is_control)
 }
 
-fn osc8_destination(enabled: bool, url: &str) -> Option<String> {
+fn osc8_destination(enabled: bool, url: &str) -> Option<Arc<str>> {
     // Wrapping opens the destination again on each line. Use Pi's UTF-16
     // length limit before attaching it to any span that could be wrapped.
     const MAX_HYPERLINK_URL_LENGTH: usize = 8192;
@@ -1754,7 +1795,7 @@ fn osc8_destination(enabled: bool, url: &str) -> Option<String> {
             .count()
             <= MAX_HYPERLINK_URL_LENGTH
         && safe_hyperlink(url))
-    .then(|| url.to_owned())
+    .then(|| Arc::from(url))
 }
 
 // Parser formatting can split a local part across text events. Do not link a
@@ -2633,8 +2674,27 @@ fn fence_label(info: &str, theme: &Theme, hyperlinks: bool) -> Vec<Span> {
         match kind {
             'm' => apply_fence_sgr(&mut style, payload),
             ']' => {
-                if let Some((_, url)) = payload.strip_prefix("8;").and_then(|s| s.split_once(';')) {
+                if let Some((params, url)) =
+                    payload.strip_prefix("8;").and_then(|s| s.split_once(';'))
+                {
                     style.hyperlink = osc8_destination(hyperlinks, url);
+                    let terminator = if remaining[..remaining.len() - tail.len()].ends_with('\x07')
+                    {
+                        "\x07"
+                    } else {
+                        "\x1b\\"
+                    };
+                    style.osc8 = style.hyperlink.as_ref().and_then(|_| {
+                        (!params.chars().any(char::is_control)).then(|| {
+                            Arc::new(Osc8 {
+                                params: params.to_owned(),
+                                terminator,
+                            })
+                        })
+                    });
+                    if style.osc8.is_none() {
+                        style.hyperlink = None;
+                    }
                 }
             }
             _ => {}
@@ -2654,7 +2714,86 @@ fn fence_label(info: &str, theme: &Theme, hyperlinks: bool) -> Vec<Span> {
         }
         remaining = &tail[end..];
     }
-    spans
+    join_split_graphemes(spans)
+}
+
+// A terminal grapheme can contain an escape between its code points. Apply
+// the style at its first code point to the complete grapheme, so both wrapping
+// and drawing measure the same cells.
+fn join_split_graphemes(spans: Vec<Span>) -> Vec<Span> {
+    let text: String = spans.iter().map(|span| span.text.as_str()).collect();
+    let mut boundaries = spans
+        .iter()
+        .scan(0, |offset, span| {
+            *offset += span.text.len();
+            Some(*offset)
+        })
+        .peekable();
+    let mut crossing = Vec::new();
+    for (start, glyph) in text.grapheme_indices(true) {
+        let end = start + glyph.len();
+        while boundaries.peek().is_some_and(|boundary| *boundary <= start) {
+            boundaries.next();
+        }
+        if boundaries.peek().is_some_and(|boundary| *boundary < end) {
+            crossing.push(start..end);
+        }
+    }
+    if crossing.is_empty() {
+        return spans;
+    }
+    let mut output = Vec::new();
+    let mut index = 0;
+    let mut span_start = 0;
+    let mut position = 0;
+    let mut cursor = SearchCursor::new(&spans[0]);
+    let mut consume = |end: usize, merge: bool| {
+        let mut merged: Option<Span> = None;
+        while position < end {
+            let span = &spans[index];
+            let span_end = span_start + span.text.len();
+            if position == span_end {
+                index += 1;
+                span_start = span_end;
+                cursor = SearchCursor::new(&spans[index]);
+                continue;
+            }
+            let chunk_end = end.min(span_end);
+            let range = position - span_start..chunk_end - span_start;
+            let raw = cursor.take(range.end);
+            let piece = &span.text[range];
+            if merge {
+                let current = merged.get_or_insert_with(|| span.fragment(String::new(), None));
+                if raw.is_some_and(|source| source.contains('\u{85}'))
+                    && current.search_text.is_none()
+                {
+                    current.search_text = Some(current.text.clone());
+                }
+                if let Some(source) = &mut current.search_text {
+                    source.push_str(raw.unwrap_or(piece));
+                }
+                current.text.push_str(piece);
+            } else {
+                output.push(
+                    span.fragment(
+                        piece.to_owned(),
+                        raw.filter(|source| source.contains('\u{85}'))
+                            .map(str::to_owned),
+                    ),
+                );
+            }
+            position = chunk_end;
+        }
+        if let Some(span) = merged {
+            output.push(span);
+        }
+    };
+    for range in crossing {
+        consume(range.start, false);
+        consume(range.end, true);
+    }
+    consume(text.len(), false);
+    output
 }
 
 // Recognize complete CSI and control strings even when they have no visual
@@ -2714,10 +2853,31 @@ fn fence_escape(source: &str) -> (char, &str, &str) {
 }
 
 fn apply_fence_sgr(style: &mut Span, params: &str) {
-    if !params.bytes().all(|b| b.is_ascii_digit() || b == b';') {
+    let mut normalized = String::new();
+    for part in params.split(';') {
+        if !normalized.is_empty() {
+            normalized.push(';');
+        }
+        if part.contains(':') {
+            let fields: Vec<_> = part.split(':').collect();
+            match fields.as_slice() {
+                [channel @ ("38" | "48"), "2", r, g, b]
+                | [channel @ ("38" | "48"), "2", "", r, g, b] => {
+                    normalized.push_str(&format!("{channel};2;{r};{g};{b}"));
+                }
+                [channel @ ("38" | "48"), "5", value] => {
+                    normalized.push_str(&format!("{channel};5;{value}"));
+                }
+                _ => return,
+            }
+        } else {
+            normalized.push_str(part);
+        }
+    }
+    if !normalized.bytes().all(|b| b.is_ascii_digit() || b == b';') {
         return;
     }
-    let mut params = params
+    let mut params = normalized
         .split(';')
         .map(|p| if p.is_empty() { Ok(0) } else { p.parse::<u8>() });
     while let Some(code) = params.next() {
@@ -2725,8 +2885,10 @@ fn apply_fence_sgr(style: &mut Span, params: &str) {
         match code {
             0 => {
                 let hyperlink = style.hyperlink.take();
+                let osc8 = style.osc8.take();
                 *style = Span::new("", Color::Reset);
                 style.hyperlink = hyperlink;
+                style.osc8 = osc8;
             }
             1 => style.bold = true,
             2 => style.dim = true,
@@ -2765,8 +2927,10 @@ fn apply_fence_sgr(style: &mut Span, params: &str) {
                 if let Some(color) = color {
                     if code == 38 {
                         style.color = color;
+                        style.ansi_fg = true;
                     } else {
                         style.background = Some(color);
+                        style.ansi_bg = true;
                     }
                 }
             }
@@ -5208,6 +5372,150 @@ mod tests {
                     "{info:?}: {body:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn fence_ansi_keeps_emoji_graphemes_across_escape_sequences() {
+        let theme = Theme::system();
+        for escape in ["\x1b[31m", "\x1b[2J"] {
+            let input = format!("```a👩{escape}\u{200d}💻\nbody\n```");
+            for width in [6, 7] {
+                let lines = markdown(&input, &theme, width);
+                let label: String = lines[0]
+                    .spans
+                    .iter()
+                    .map(|span| span.text.as_str())
+                    .collect();
+                assert_eq!(label, "```a👩‍💻", "{escape:?} width {width}");
+                let mut output = Vec::new();
+                lines[0]
+                    .draw(&mut output, width, ColorMode::TrueColor)
+                    .unwrap();
+                let output = String::from_utf8(output).unwrap();
+                assert!(output.contains("👩‍💻"));
+                assert!(!output.contains("\x1b[2J"));
+                let mut search = super::super::transcript_search::Search::default();
+                search.paste("👩‍💻");
+                assert_eq!(search.update(&lines, 0), Some(0..1));
+            }
+        }
+    }
+
+    #[test]
+    fn fence_ansi_reuses_osc8_url_and_preserves_original_terminator() {
+        let theme = Theme::system();
+        let url = format!("https://example.test/{}", "x".repeat(8192 - 21));
+        assert_eq!(url.len(), 8192);
+        let mut input = format!("```x \x1b]8;id=fixture;{url}\x07");
+        for index in 0..8000 {
+            input.push_str(if index % 2 == 0 {
+                "\x1b[31ma"
+            } else {
+                "\x1b[32mb"
+            });
+        }
+        input.push_str("\x1b]8;;\x07\nbody\n```");
+        let lines = markdown_at_depth(
+            &input,
+            &theme,
+            9000,
+            0,
+            super::super::mermaid::Mermaid::Off,
+            true,
+            false,
+        );
+        let links: Vec<_> = lines[0]
+            .spans
+            .iter()
+            .filter_map(|span| span.hyperlink.as_ref())
+            .collect();
+        assert_eq!(links.len(), 8000);
+        assert!(links.iter().all(|link| Arc::ptr_eq(links[0], link)));
+        let mut output = Vec::new();
+        lines[0]
+            .draw(&mut output, 9000, ColorMode::TrueColor)
+            .unwrap();
+        eprintln!("8000 styled spans: {} rendered bytes", output.len());
+        assert!(output.len() < 1_000_000, "output bytes {}", output.len());
+        let output = String::from_utf8(output).unwrap();
+        assert_eq!(output.matches("\x1b]8;id=fixture;").count(), 1);
+        assert!(output.contains(&format!("\x1b]8;id=fixture;{url}\x07")));
+        assert!(output.contains("\x1b]8;;\x07"));
+
+        for terminator in ["\x07", "\x1b\\"] {
+            let source = format!(
+                "```x \x1b]8;id=fixture;https://example.test{terminator}\x1b[31mhello world\x1b]8;;{terminator}\nbody\n```"
+            );
+            let lines = markdown_at_depth(
+                &source,
+                &theme,
+                8,
+                0,
+                super::super::mermaid::Mermaid::Off,
+                true,
+                false,
+            );
+            let linked: Vec<_> = lines
+                .iter()
+                .filter(|line| line.spans.iter().any(|span| span.hyperlink.is_some()))
+                .collect();
+            assert_eq!(linked.len(), 2);
+            for line in linked {
+                let mut output = Vec::new();
+                line.draw(&mut output, 8, ColorMode::TrueColor).unwrap();
+                let output = String::from_utf8(output).unwrap();
+                assert!(
+                    output.contains(&format!(
+                        "\x1b]8;id=fixture;https://example.test{terminator}"
+                    )),
+                    "{output:?}"
+                );
+                assert!(
+                    output.contains(&format!("\x1b]8;;{terminator}")),
+                    "{output:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fence_ansi_colon_rgb_remains_truecolor_in_indexed_mode() {
+        let theme = Theme::system();
+        for sgr in [
+            "38:2::1:2:3;48:2::4:5:6",
+            "38:2:1:2:3;48:2:4:5:6",
+            "38;2;1;2;3;48;2;4;5;6",
+        ] {
+            let source = format!("```x \x1b[{sgr}mcolor\x1b[0m\nbody\n```");
+            let lines = markdown(&source, &theme, 80);
+            let span = lines[0]
+                .spans
+                .iter()
+                .find(|span| span.text == "color")
+                .unwrap();
+            assert_eq!(span.color, Color::Rgb { r: 1, g: 2, b: 3 });
+            assert_eq!(span.background, Some(Color::Rgb { r: 4, g: 5, b: 6 }));
+            let mut output = Vec::new();
+            lines[0].draw(&mut output, 80, ColorMode::Indexed).unwrap();
+            let output = String::from_utf8(output).unwrap();
+            assert!(
+                output.contains(&SetForegroundColor(Color::Rgb { r: 1, g: 2, b: 3 }).to_string())
+            );
+            assert!(
+                output.contains(&SetBackgroundColor(Color::Rgb { r: 4, g: 5, b: 6 }).to_string())
+            );
+            let mut lines = lines;
+            let mut search = super::super::transcript_search::Search::default();
+            search.paste("color");
+            assert!(search.update(&lines, 0).is_some());
+            search.highlight(&mut lines, 0..1, &theme);
+            let matched = lines[0]
+                .spans
+                .iter()
+                .find(|span| span.text == "color")
+                .unwrap();
+            assert!(!matched.ansi_fg && !matched.ansi_bg);
         }
     }
 
