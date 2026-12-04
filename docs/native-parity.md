@@ -1410,12 +1410,19 @@ settings, or packages are discovered implicitly. Directory scans are bounded,
 non-recursive and sorted, including hidden `.md` files and symlinks to files. The
 snapshot retains source paths, frontmatter description and argument hint, and
 Pi-style fallback descriptions. The SDK strips a leading BOM before detecting
-frontmatter. For supported unindented `description` and `argument-hint`
-keep-chomp scalar markers ending at the closing fence, it normalizes trailing
-ASCII-space-only lines. Escaped key spellings and tags before the scalar marker
-are not covered. Other YAML handling uses serde_yaml, which can differ from
-Pi's parser for block scalars followed by another key, explicit tags, and
-implicit scalar types.
+frontmatter. The SDK validates frontmatter with serde_yaml. For supported
+unindented `description` and `argument-hint` keep-chomp scalars at the closing
+fence, its newline adjustment covers trailing ASCII-space-only lines. That
+adjustment has limited support for escaped keys and tags before the scalar marker.
+
+After validation, the SDK uses libyaml scalar events for two metadata
+corrections. Untagged core numeric scalars such as `0123` and `1e999` do not
+supply a string description or argument hint, including when used through a
+value alias. Alias keys retain SDK behavior. For some keep-chomp scalars
+containing only spaces and line breaks, the SDK drops indentation while
+retaining the breaks, including when another key follows. Differences from
+Pi remain for some indented block boundaries, explicit tags, and numeric
+spellings serde_yaml already interprets as numbers.
 Reads follow symlinks, are bounded, and fail atomically on unreadable, malformed,
 duplicate-name or missing files; Pi reports warnings and can continue. Expansion
 and automatic command registration remain the host's responsibility.
