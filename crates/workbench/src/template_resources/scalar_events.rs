@@ -20,21 +20,29 @@ static CORE_NUMBER: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid YAML core number pattern")
 });
 
+// serde_yaml also recognizes binary and signed hex/octal literals. Pi's
+// YAML 1.2 core schema treats those untagged plain scalars as strings.
+static NON_CORE_RADIX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\A(?:[+-]?0b[01]+|[+-]0(?:x[0-9a-fA-F]+|o[0-7]+))\z")
+        .expect("valid non-core radix pattern")
+});
+
 #[derive(Clone, Copy)]
-pub(super) enum Adjustment {
+pub(super) enum Adjustment<'input> {
     NonString,
+    RadixString(&'input str),
     BlankLines(usize),
 }
 
 #[derive(Clone, Copy, Default)]
-struct Scalar {
+struct Scalar<'input> {
     field: Option<usize>,
-    adjustment: Option<Adjustment>,
+    adjustment: Option<Adjustment<'input>>,
 }
 
 /// Inspect the original fence-free source, without the compatibility newline
 /// supplied to serde_yaml. Missing syntax information leaves its values intact.
-pub(super) fn adjustments(input: &str) -> [Option<Adjustment>; 2] {
+pub(super) fn adjustments(input: &str) -> [Option<Adjustment<'_>>; 2] {
     if input.is_empty() {
         return [None; 2];
     }
@@ -95,7 +103,10 @@ impl Drop for Event {
     }
 }
 
-fn inspect(parser: &mut Parser<'_>, input: &str) -> Option<[Option<Adjustment>; 2]> {
+fn inspect<'input>(
+    parser: &mut Parser<'input>,
+    input: &'input str,
+) -> Option<[Option<Adjustment<'input>>; 2]> {
     use unsafe_yaml::*;
     let mut depth = 0;
     let mut root_mapping = false;
@@ -176,9 +187,8 @@ fn inspect(parser: &mut Parser<'_>, input: &str) -> Option<[Option<Adjustment>; 
                     let adjustment = if data.tag.is_null()
                         && core_schema
                         && data.style == YAML_PLAIN_SCALAR_STYLE
-                        && CORE_NUMBER.is_match(text)
                     {
-                        Some(Adjustment::NonString)
+                        plain_scalar_adjustment(source, text)
                     } else if data.tag.is_null()
                         && matches!(
                             data.style,
@@ -213,6 +223,19 @@ fn inspect(parser: &mut Parser<'_>, input: &str) -> Option<[Option<Adjustment>; 
             depth += 1;
         }
     }
+}
+
+fn plain_scalar_adjustment<'input>(source: &'input str, text: &str) -> Option<Adjustment<'input>> {
+    if CORE_NUMBER.is_match(text) {
+        return Some(Adjustment::NonString);
+    }
+    if NON_CORE_RADIX.is_match(text) {
+        // The event's source span may also contain an anchor. Borrow only
+        // the verified literal spelling, never the event-owned decoder buffer.
+        let prefix = source.strip_suffix(text)?;
+        return Some(Adjustment::RadixString(&source[prefix.len()..]));
+    }
+    None
 }
 
 fn blank_keep_scalar(source: &str, decoded: &str) -> Option<usize> {
