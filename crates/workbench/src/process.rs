@@ -249,6 +249,7 @@ pub(super) struct Worker {
     pub(super) busy: bool,
     rpc_phase: Option<RpcPhase>,
     rpc_submitted_operation: u64,
+    rpc_settled_operation: u64,
     persistent: bool,
     prompt_shutdown: bool,
     shutdown: Option<(SessionShutdownReason, Option<std::path::PathBuf>)>,
@@ -575,6 +576,7 @@ impl Worker {
             busy: !persistent,
             rpc_phase,
             rpc_submitted_operation: 0,
+            rpc_settled_operation: 0,
             persistent,
             prompt_shutdown: false,
             shutdown: None,
@@ -1034,6 +1036,14 @@ impl Worker {
         self.rpc_phase.as_ref().map_or((0, 0), RpcPhase::snapshot)
     }
 
+    pub(super) fn observe_rpc_settlement(&mut self, operation: u64) {
+        self.rpc_settled_operation = self.rpc_settled_operation.max(operation);
+    }
+
+    pub(super) fn rpc_settlement_pending(&self, operation: u64) -> bool {
+        operation > self.rpc_settled_operation
+    }
+
     pub(super) fn rpc_submitted_operation(&self) -> u64 {
         self.rpc_submitted_operation
     }
@@ -1053,6 +1063,7 @@ impl Worker {
         if let Err(error) = self.send(request) {
             if let Some(phase) = &self.rpc_phase {
                 phase.set_idle();
+                self.rpc_settled_operation = self.rpc_submitted_operation;
             }
             return Err(error);
         }
@@ -1240,6 +1251,20 @@ mod tests {
     }
 
     #[test]
+    fn rpc_phase_preserves_generation_across_lifecycle_changes() {
+        let phase = super::RpcPhase::create().unwrap();
+        assert_eq!(phase.snapshot(), (0, 0));
+        assert_eq!(phase.begin(), 1);
+        assert_eq!(phase.snapshot(), (1, 1));
+        phase.set_settling(true);
+        assert_eq!(phase.snapshot(), (1, 2));
+        phase.set_idle();
+        assert_eq!(phase.snapshot(), (1, 0));
+        assert_eq!(phase.begin(), 2);
+        assert_eq!(phase.snapshot(), (2, 1));
+    }
+
+    #[test]
     fn settings_bootstrap_frame_preserves_following_input_and_rejects_invalid_lengths() {
         use std::io::Read;
         let settings = super::super::config::Settings::default();
@@ -1291,6 +1316,7 @@ mod tests {
             busy: false,
             rpc_phase: None,
             rpc_submitted_operation: 0,
+            rpc_settled_operation: 0,
             persistent: true,
             prompt_shutdown: false,
             shutdown: None,

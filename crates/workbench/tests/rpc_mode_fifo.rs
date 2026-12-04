@@ -2108,6 +2108,221 @@ fn abort_cancels_queued_run_during_prestart() {
     server.join().unwrap();
 }
 
+#[test]
+fn delayed_worker_cancel_does_not_cancel_next_operation() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let phase_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(dir.path().join("phase"))
+        .unwrap();
+    phase_file.set_len(8).unwrap();
+    // The file stays open and is not resized while both processes map it.
+    let phase = unsafe {
+        memmap2::MmapOptions::new()
+            .len(8)
+            .map_mut(&phase_file)
+            .unwrap()
+    };
+    // The page-aligned bytes are initialized to zero and accessed atomically.
+    let state = unsafe { &*phase.as_ptr().cast::<AtomicU64>() };
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    std::fs::write(
+        dir.path().join("models.json"),
+        json!({"providers":{"fixture":{
+            "api":"openai-completions","baseUrl":endpoint,"apiKey":"loopback-fixture",
+            "models":[{"id":"fixture-model"}]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let (started, starts) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (first, _) = read_loopback_request(&listener);
+        write_loopback_response(
+            first,
+            "200 OK",
+            "text/event-stream",
+            concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        );
+        let (mut second, _) = read_loopback_request(&listener);
+        write!(second, concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"working\"}},\"finish_reason\":null}}]}}\n\n"
+        )).unwrap();
+        second.flush().unwrap();
+        started.send(()).unwrap();
+        wait.recv_timeout(Duration::from_secs(30)).unwrap();
+    });
+    let session = dir.path().join("session.jsonl");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pi"))
+        .current_dir(dir.path())
+        .env("PI_RS_HOME", dir.path())
+        .env("PI_RS_RPC_WORKER_PHASE", dir.path().join("phase"))
+        .args([
+            "--no-trust",
+            "--no-mcp",
+            "--offline",
+            "--no-skills",
+            "--mode",
+            "rpc",
+            "--endpoint",
+            &endpoint,
+            "--provider",
+            "fixture",
+            "--model",
+            "fixture-model",
+            "--session",
+            session.to_str().unwrap(),
+            "serve",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let input = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (send, events) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Ok(event) = serde_json::from_str(&line)
+                && send.send(event).is_err()
+            {
+                break;
+            }
+        }
+    });
+    let mut rpc = Rpc {
+        child,
+        input: Some(input),
+        events,
+    };
+    while rpc.next()["type"] != "backend_ready" {}
+    state.store((1 << 2) | 1, Ordering::SeqCst);
+    rpc.send(json!({"type":"prompt","content":"first","rpc":true,"id":"first"}));
+    loop {
+        let event = rpc.next();
+        if event["type"] == "agent_settled" {
+            assert_eq!(event["_rpc_operation"], 1);
+            assert_eq!(event["success"], true, "{event}");
+            break;
+        }
+    }
+
+    state.store((2 << 2) | 1, Ordering::SeqCst);
+    rpc.send(json!({"type":"prompt","content":"second","rpc":true,"id":"second"}));
+    starts.recv_timeout(Duration::from_secs(30)).unwrap();
+    rpc.send(json!({"type":"cancel_rpc","operation":1}));
+    rpc.send(json!({"type":"get_commands","id":"barrier"}));
+    loop {
+        let event = rpc.next();
+        assert_ne!(event["type"], "agent_settled", "{event}");
+        if event["id"] == "barrier" {
+            assert_eq!(event["success"], true, "{event}");
+            break;
+        }
+    }
+    rpc.send(json!({"type":"cancel_rpc","operation":2}));
+    loop {
+        let event = rpc.next();
+        if event["type"] == "agent_settled" {
+            assert_eq!(event["_rpc_operation"], 2);
+            assert_eq!(event["aborted"], true, "{event}");
+            break;
+        }
+    }
+    release.send(()).unwrap();
+    rpc.send(json!({"type":"shutdown"}));
+    assert!(rpc.child.wait().unwrap().success());
+    server.join().unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn abort_after_worker_idle_waits_for_unread_settlement() {
+    let (dir, mut rpc, _, server) = rpc_at_gated_lifecycle_callback("gate-active");
+    let paused_worker = pause_rpc_worker(&rpc);
+    let worker_pid = paused_worker.0;
+    rpc.send(json!({"type":"abort","id":"first-abort"}));
+    rpc.send(json!({"type":"probe","id":"barrier"}));
+    loop {
+        let event = rpc.next();
+        assert_ne!(event["command"], "abort", "{event}");
+        if event["id"] == "barrier" {
+            break;
+        }
+    }
+
+    let controller_pid = rpc.child.id() as i32;
+    assert_eq!(unsafe { libc::kill(controller_pid, libc::SIGSTOP) }, 0);
+    let paused_controller = PausedWorker(controller_pid);
+    drop(paused_worker);
+    wait_for_callback_file(
+        dir.path(),
+        "gate-settled",
+        "callback-started",
+        Duration::from_secs(45),
+    );
+    std::fs::write(dir.path().join("release-callback"), "").unwrap();
+
+    let info = Command::new("ps")
+        .args(["eww", "-p", &worker_pid.to_string(), "-o", "command="])
+        .output()
+        .unwrap();
+    assert!(info.status.success());
+    let info = std::str::from_utf8(&info.stdout).unwrap();
+    let phase_path = info
+        .split_whitespace()
+        .find_map(|part| part.strip_prefix("PI_RS_RPC_WORKER_PHASE="))
+        .expect("worker phase file");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let bytes = std::fs::read(phase_path).unwrap();
+        let state = u64::from_ne_bytes(bytes.try_into().unwrap());
+        if state & 3 == 0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "worker did not become idle");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    rpc.send(json!({"type":"abort","id":"after-idle"}));
+    rpc.send(json!({"type":"probe","id":"second-barrier"}));
+    drop(paused_controller);
+
+    let mut settled = false;
+    let mut aborts = Vec::new();
+    while aborts.len() < 2 {
+        let event = rpc.next();
+        if event["type"] == "agent_settled" {
+            settled = true;
+        }
+        if event["command"] == "abort" {
+            assert!(settled, "{event}");
+            aborts.push(event);
+        }
+    }
+    assert_abort_response(&aborts[0], json!("first-abort"));
+    assert_abort_response(&aborts[1], json!("after-idle"));
+    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+    while rpc.next()["id"] != "shutdown" {}
+    assert!(rpc.child.wait().unwrap().success());
+    server.join().unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn abort_during_settled_hook_does_not_wait_for_controller_notifications() {

@@ -205,6 +205,15 @@ pub(super) fn run(
                     Some("bash_execution_end") => active.bashing = false,
                     _ => {}
                 }
+                let settled_operation = match event["type"].as_str() {
+                    Some("agent_settled") if pending_compact.is_none() => {
+                        event["_rpc_operation"].as_u64()
+                    }
+                    Some("response") if event["command"] == "compact" => pending_compact
+                        .as_ref()
+                        .and_then(|request| request["_rpc_operation"].as_u64()),
+                    _ => None,
+                };
                 forward_event(
                     event,
                     &mut active.busy,
@@ -214,6 +223,9 @@ pub(super) fn run(
                     &mut stream,
                     &args,
                 )?;
+                if let Some(operation) = settled_operation {
+                    active.observe_rpc_settlement(operation);
+                }
             }
             if let Some(status) = active.child.try_wait()? {
                 live_prompt = false;
@@ -713,6 +725,10 @@ pub(super) fn run(
             let (operation, phase) = active.rpc_phase();
             if phase == 2 && pending_compact.is_none() {
                 response(&request, Ok(None))?;
+                continue;
+            }
+            if phase == 0 && active.rpc_settlement_pending(operation) {
+                pending_aborts.push((operation, request));
                 continue;
             }
             if phase != 0 {
