@@ -296,135 +296,316 @@ async fn post_exit_drain_is_bounded_when_output_receiver_stalls() {
     assert_eq!(result, Some(0));
 }
 
+// The helper timestamps each chunk when it is read from yes, and writes it
+// to fd 3 so libtest's own output cannot enter the fixture protocol.
+#[cfg(unix)]
+#[test]
+fn continuous_drain_writer_fixture() {
+    use std::io::{Read, Write};
+    use std::os::fd::FromRawFd;
+    use std::process::{Command, Stdio};
+
+    let Ok(name) = std::env::var("PI_RS_DRAIN_WRITER") else {
+        return;
+    };
+    let mut writer = Command::new("yes")
+        .arg(&name)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = writer.stdout.take().unwrap();
+    // SAFETY: the fixture shell duplicates its output pipe to fd 3.
+    let mut output = unsafe { std::fs::File::from_raw_fd(3) };
+    let (sender, receiver) = std::sync::mpsc::sync_channel::<String>(1);
+    let forwarder = std::thread::spawn(move || {
+        while let Ok(frame) = receiver.recv() {
+            if output.write_all(frame.as_bytes()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut source = std::fs::File::create(format!("source-{name}")).unwrap();
+    let mut bytes = [0; 8192];
+    loop {
+        let count = input.read(&mut bytes).unwrap();
+        if count == 0 {
+            break;
+        }
+        let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
+        assert_eq!(
+            unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, time.as_mut_ptr()) },
+            0
+        );
+        let time = unsafe { time.assume_init() };
+        let frame = format!("{name} {} {} {}\n", time.tv_sec, time.tv_nsec, unsafe {
+            libc::getppid()
+        });
+        source.write_all(frame.as_bytes()).unwrap();
+        match sender.try_send(frame) {
+            Ok(()) | Err(std::sync::mpsc::TrySendError::Full(_)) => {}
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
+        }
+        // Keep delayed receiver checks within the pipe's capacity while
+        // still writing frequently enough to keep the idle timer alive.
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let _ = writer.kill();
+    let _ = writer.wait();
+    drop(sender);
+    let _ = forwarder.join();
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn continuous_descendant_output_cannot_starve_post_exit_drain_deadline() {
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
-    // Kill the fixture's process group even if a timeout or assertion fails.
+    // A dedicated subprocess lets Linux adopt and reap orphaned writers without
+    // changing child ownership for the other tests in this test binary.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("PI_RS_DRAIN_SUBREAPER").is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "continuous_descendant_output_cannot_starve_post_exit_drain_deadline",
+                "--nocapture",
+            ])
+            .env("PI_RS_DRAIN_SUBREAPER", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) },
+        0,
+        "failed to enable the fixture subreaper"
+    );
+
     struct FixtureCleanup(PathBuf);
+    impl FixtureCleanup {
+        fn clean(&self) -> std::io::Result<()> {
+            let group = std::fs::read_to_string(self.0.join("shell-pid"))
+                .ok()
+                .and_then(|pid| pid.trim().parse::<i32>().ok())
+                .filter(|pid| *pid > 0);
+            if let Some(group) = group {
+                unsafe { libc::kill(-group, libc::SIGKILL) };
+            }
+            #[cfg(target_os = "linux")]
+            for name in ["x", "y", "z"] {
+                let Ok(pid) = std::fs::read_to_string(self.0.join(format!("writer-{name}"))) else {
+                    continue;
+                };
+                let pid: i32 = pid.trim().parse().map_err(std::io::Error::other)?;
+                let deadline = Instant::now() + Duration::from_secs(3);
+                loop {
+                    let mut status = 0;
+                    let waited = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+                    if waited == pid {
+                        break;
+                    }
+                    if waited < 0 {
+                        let error = std::io::Error::last_os_error();
+                        if error.raw_os_error() != Some(libc::ECHILD) {
+                            return Err(error);
+                        }
+                        if unsafe { libc::kill(pid, 0) } != 0 {
+                            break;
+                        }
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(std::io::Error::other(format!(
+                            "writer {name} ({pid}) was not reaped"
+                        )));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            // The shell may have a short-lived sleep child when it is killed.
+            // Reap any such descendants adopted by the Linux subreaper too.
+            #[cfg(target_os = "linux")]
+            if let Some(group) = group {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                loop {
+                    let mut status = 0;
+                    let waited = unsafe { libc::waitpid(-group, &mut status, libc::WNOHANG) };
+                    if waited < 0 {
+                        let error = std::io::Error::last_os_error();
+                        if error.raw_os_error() == Some(libc::ECHILD) {
+                            break;
+                        }
+                        return Err(error);
+                    }
+                    if waited == 0 {
+                        if Instant::now() >= deadline {
+                            return Err(std::io::Error::other("fixture children were not reaped"));
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
     impl Drop for FixtureCleanup {
         fn drop(&mut self) {
-            if let Ok(pid) = std::fs::read_to_string(&self.0)
-                && let Ok(pid) = pid.trim().parse::<i32>()
-                && pid > 0
-            {
-                unsafe { libc::kill(-pid, libc::SIGKILL) };
-            }
+            let _ = self.clean();
         }
     }
 
     let root = tempfile::tempdir().unwrap();
-    let shell_pid_path = root.path().join("shell-pid");
-    let cleanup = FixtureCleanup(shell_pid_path.clone());
+    let cleanup = FixtureCleanup(root.path().to_owned());
     let operations = pi_rs_workbench::coding::create_local_bash_operations(None);
     let (output, mut receiver) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
     let (ready_sender, ready_receiver) = tokio::sync::oneshot::channel();
+    let reader_delay = std::env::var("PI_RS_DRAIN_READER_DELAY_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
     let reader = tokio::spawn(async move {
         let mut ready_sender = Some(ready_sender);
         let mut seen = [false; 3];
         let mut unexpected = false;
-        let mut last_output = None;
+        let mut pending = Vec::new();
         while let Some(chunk) = receiver.recv().await {
-            for byte in chunk {
-                match byte {
-                    b'x' => seen[0] = true,
-                    b'y' => seen[1] = true,
-                    b'z' => seen[2] = true,
-                    b'\n' => {}
+            pending.extend_from_slice(&chunk);
+            while let Some(end) = pending.iter().position(|byte| *byte == b'\n') {
+                let line: Vec<_> = pending.drain(..=end).collect();
+                let Ok(line) = std::str::from_utf8(&line) else {
+                    unexpected = true;
+                    continue;
+                };
+                let mut fields = line.split_whitespace();
+                let name = fields.next();
+                let seconds = fields.next().and_then(|value| value.parse::<u64>().ok());
+                let nanos = fields.next().and_then(|value| value.parse::<u64>().ok());
+                let parent = fields.next().and_then(|value| value.parse::<i32>().ok());
+                let index = match name {
+                    Some("x") => Some(0),
+                    Some("y") => Some(1),
+                    Some("z") => Some(2),
+                    _ => None,
+                };
+                match (index, seconds, nanos, parent, fields.next()) {
+                    (Some(index), Some(_), Some(nanos), Some(_), None) if nanos < 1_000_000_000 => {
+                        seen[index] = true;
+                    }
                     _ => unexpected = true,
                 }
             }
-            last_output = Some(Instant::now());
             if seen.iter().all(|seen| *seen)
                 && let Some(sender) = ready_sender.take()
             {
                 let _ = sender.send(());
+                tokio::time::sleep(Duration::from_millis(reader_delay)).await;
             }
-            // Keep the channel bounded while letting deadline checks run.
-            tokio::time::sleep(Duration::from_millis(1)).await;
         }
-        (last_output, unexpected)
+        unexpected || !pending.is_empty()
     });
     let cancellation = CancellationToken::new();
     let context = ShellSpawnContext {
-        // Start the writers before the shell exits, and keep the shell alive
-        // until the reader has observed actual output from every writer.
-        command: r#"
+        // The helper records source time and its parent PID for every chunk.
+        // Start all helpers before allowing this shell to exit.
+        command: format!(
+            r#"
             echo "$$" > shell-pid
-            yes x & echo "$!" > writer-x
-            yes y & echo "$!" > writer-y
-            yes z & echo "$!" > writer-z
+            writer={}
+            for name in x y z; do
+                PI_RS_DRAIN_WRITER="$name" "$writer" --exact continuous_drain_writer_fixture --nocapture 3>&1 1>/dev/null &
+                echo "$!" > "writer-$name"
+            done
             while [ ! -f release ]; do sleep .01; done
-        "#
-        .into(),
+        "#,
+            shell_words::quote(std::env::current_exe().unwrap().to_str().unwrap())
+        ),
         cwd: root.path().to_owned(),
         env: std::env::vars_os().collect(),
     };
     let task_cancellation = cancellation.clone();
     let task = tokio::spawn(async move {
-        operations
+        let result = operations
             .exec(context, None, task_cancellation, output)
-            .await
+            .await;
+        (Instant::now(), result)
     });
 
     tokio::time::timeout(Duration::from_secs(5), ready_receiver)
         .await
         .expect("writers did not produce initial output")
         .expect("output closed before all writers started");
-    let shell_pid: i32 = std::fs::read_to_string(&shell_pid_path)
+    let shell_pid: i32 = std::fs::read_to_string(root.path().join("shell-pid"))
         .unwrap()
         .trim()
         .parse()
         .unwrap();
+    // This causal boundary precedes shell exit, so it provides a strict upper
+    // bound without estimating exit time from a later poll or buffered output.
+    let released = Instant::now();
     std::fs::write(root.path().join("release"), "").unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while unsafe { libc::kill(shell_pid, 0) } == 0 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("fixture shell did not exit");
-    let shell_exited = Instant::now();
-    let result = tokio::time::timeout(Duration::from_secs(3), task).await;
+    let observer_delay = std::env::var("PI_RS_DRAIN_OBSERVER_DELAY_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    tokio::time::sleep(Duration::from_millis(observer_delay)).await;
+    let result = tokio::time::timeout(Duration::from_secs(4), task).await;
     if result.is_err() {
         cancellation.cancel();
     }
-    let (last_output, unexpected) = tokio::time::timeout(Duration::from_secs(3), reader)
+    let unexpected = tokio::time::timeout(Duration::from_secs(4), reader)
         .await
         .expect("output reader did not finish")
         .unwrap();
-    // The writers must still have been active well beyond the idle timeout.
-    // The outer timeout distinguishes the two-second maximum from no maximum.
+    let cleanup_result = cleanup.clean();
     drop(cleanup);
-    assert_eq!(
-        result
-            .expect("continuous output starved the drain deadline")
-            .unwrap()
-            .unwrap(),
-        Some(0)
-    );
+
+    let (finished, status) = result
+        .expect("continuous output starved the drain deadline")
+        .unwrap();
+    assert_eq!(status.unwrap(), Some(0));
     assert!(!unexpected, "writer emitted unexpected output");
+    // The source-side records remain valid even if the receiver was stalled
+    // and subsequently delivered old, buffered output.
+    let mut after_exit = Vec::new();
+    for name in ["x", "y", "z"] {
+        let source = std::fs::read_to_string(root.path().join(format!("source-{name}"))).unwrap();
+        for line in source.lines() {
+            let mut fields = line.split_whitespace();
+            assert_eq!(fields.next(), Some(name));
+            let seconds: u64 = fields.next().unwrap().parse().unwrap();
+            let nanos: u64 = fields.next().unwrap().parse().unwrap();
+            let parent: i32 = fields.next().unwrap().parse().unwrap();
+            assert!(fields.next().is_none() && nanos < 1_000_000_000);
+            if parent != shell_pid {
+                after_exit.push(seconds * 1_000_000_000 + nanos);
+            }
+        }
+    }
+    after_exit.sort_unstable();
+    let first = after_exit
+        .first()
+        .expect("no output was produced after shell exit");
+    let last = after_exit.last().unwrap();
     assert!(
-        last_output
-            .is_some_and(|last| last.duration_since(shell_exited) >= Duration::from_millis(1500)),
+        last - first >= 1_500_000_000
+            && after_exit.len() >= 30
+            && after_exit
+                .windows(2)
+                .all(|pair| pair[1] - pair[0] <= 250_000_000),
         "writer output did not continue after shell exit"
     );
-
-    for name in ["x", "y", "z"] {
-        let pid: i32 = std::fs::read_to_string(root.path().join(format!("writer-{name}")))
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while unsafe { libc::kill(pid, 0) } == 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("writer {name} ({pid}) was not cleaned up"));
-    }
+    let duration = finished.duration_since(released);
+    assert!(
+        duration < Duration::from_millis(2600),
+        "drain exceeded its two-second maximum: {duration:?}"
+    );
+    cleanup_result.expect("fixture writers were not reaped");
 }
 
 #[cfg(unix)]
