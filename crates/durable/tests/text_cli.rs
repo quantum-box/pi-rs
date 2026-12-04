@@ -234,6 +234,13 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
                 .as_str()
                 .and_then(|id| uuid::Uuid::parse_str(id).ok())
                 .is_some()
+            && frame["durableAssistantEventSequence"]
+                .as_u64()
+                .is_some_and(|seq| {
+                    seq > rpc_frames[1]["data"]["durableAssistantEventWatermark"]
+                        .as_u64()
+                        .unwrap()
+                })
     }));
     assert_eq!(rpc_frames[0]["id"], "status");
     assert_eq!(rpc_frames[0]["data"]["sessionId"], id);
@@ -317,6 +324,7 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
         let frame: Value = serde_json::from_str(&line.unwrap()).unwrap();
         if frame["type"] == "message_end" && frame["message"]["role"] == "assistant" {
             assert_eq!(frame["durableCommitted"], false);
+            assert!(frame["durableAssistantEventSequence"].as_u64().is_some());
         }
         if frame["assistantMessageEvent"]["type"] == "text_delta" && !sent_abort {
             assert_eq!(

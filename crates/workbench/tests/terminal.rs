@@ -755,8 +755,8 @@ for line in sys.stdin:
     elif request['type'] == 'get_messages':
         live = {'role':'user','content':[{'type':'text','text':'LIVE_OVERLAP'}]}
         assistant = {'role':'assistant','content':[{'type':'text','text':'ASSISTANT_HISTORY'}],'timestamp':0,'stopReason':'stop'}
-        print(json.dumps({'type':'message_end','message':assistant}), flush=True)
         legacy = os.environ['TEST_LEGACY'] == '1'
+        print(json.dumps({'type':'message_end','message':assistant,**({} if legacy else {'durableCommitted':True,'durableAssistantEventSequence':1})}), flush=True)
         print(json.dumps({'type':'message_start','message':live,**({} if legacy else {'durableUserEventSequence':1})}), flush=True)
         if not legacy:
             print(json.dumps({'type':'message_start','message':live,'durableUserEventSequence':2}), flush=True)
@@ -767,6 +767,7 @@ for line in sys.stdin:
         answer = {'role':'assistant','content':[{'type':'text','text':'LATE_ANSWER'}],'timestamp':0,'stopReason':'stop'}
         if not legacy:
             data['durableUserEventWatermark'] = 1
+            data['durableAssistantEventWatermark'] = 1
             data['durablePendingVisibleInputIds'] = ['00000000-0000-0000-0000-000000000002']
             data['messages'].append(post)
             data['messages'].append(answer)
@@ -830,7 +831,8 @@ for line in sys.stdin:
             ]
             .iter()
             .all(|part| text.contains(part))
-                && text.matches("LIVE_OVERLAP").count() >= if legacy { 1 } else { 2 }
+                && text.matches("LIVE_OVERLAP").count() >= 2
+                && text.matches("ASSISTANT_HISTORY").count() >= if legacy { 2 } else { 1 }
                 && (legacy || text.matches("AFTER_SNAPSHOT").count() >= 2)
                 && (legacy || text.matches("LATE_ANSWER").count() >= 2)
                 && (mode != "fullscreen" || text.contains("Invalid keybindings file"));
@@ -842,12 +844,12 @@ for line in sys.stdin:
                 );
             }
             if complete {
+                assert_eq!(text.matches("LIVE_OVERLAP").count(), 2, "{text}");
                 assert_eq!(
-                    text.matches("LIVE_OVERLAP").count(),
-                    if legacy { 1 } else { 2 },
+                    text.matches("ASSISTANT_HISTORY").count(),
+                    if legacy { 2 } else { 1 },
                     "{text}"
                 );
-                assert_eq!(text.matches("ASSISTANT_HISTORY").count(), 1, "{text}");
                 if !legacy {
                     assert_eq!(text.matches("AFTER_SNAPSHOT").count(), 2, "{text}");
                     assert_eq!(text.matches("LATE_ANSWER").count(), 2, "{text}");
@@ -857,6 +859,66 @@ for line in sys.stdin:
                         && text.find("ASSISTANT_HISTORY") < text.find("LIVE_OVERLAP"),
                     "{text}"
                 );
+            }
+            complete
+        });
+    }
+}
+
+fn durable_empty_snapshot_keeps_overtaking_events() {
+    use std::os::unix::fs::PermissionsExt;
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("keybindings.json"), "[]").unwrap();
+        std::fs::write(
+            home.join("settings.json"),
+            serde_json::json!({"tuiMode":mode,"quietStartup":true,"theme":"dark"}).to_string(),
+        )
+        .unwrap();
+        let binary = root.path().join("pi");
+        std::fs::copy(env!("CARGO_BIN_EXE_pi"), &binary).unwrap();
+        let companion = root.path().join("pi-rs-durable");
+        std::fs::write(&companion, r##"#!/usr/bin/env python3
+import json, os, sys, time
+for line in sys.stdin:
+    request = json.loads(line)
+    if request['type'] == 'get_state':
+        print(json.dumps({'type':'response','command':'get_state','success':True,'data':{'sessionId':'00000000-0000-0000-0000-000000000001'}}), flush=True)
+    elif request['type'] == 'get_messages':
+        print(json.dumps({'type':'message_start','message':{'role':'user','content':[{'type':'text','text':'OVERTAKE_USER'}]},'durableUserEventSequence':1}), flush=True)
+        print(json.dumps({'type':'message_end','message':{'role':'assistant','content':[{'type':'text','text':'OVERTAKE_ANSWER'}]},'durableCommitted':True,'durableAssistantEventSequence':1}), flush=True)
+        while not os.path.exists(os.environ['TEST_RELEASE_HISTORY']): time.sleep(0.01)
+        print(json.dumps({'type':'response','command':'get_messages','success':True,'data':{'messages':[],'durableUserEventWatermark':0,'durableAssistantEventWatermark':0}}), flush=True)
+"##).unwrap();
+        std::fs::set_permissions(&companion, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let gate = root.path().join("release");
+        let mut command = Command::new(binary);
+        command
+            .current_dir(root.path())
+            .env("PI_RS_HOME", &home)
+            .env("TERM", "xterm-256color")
+            .env("TEST_RELEASE_HISTORY", &gate)
+            .args(["--durable", "--tui"]);
+        let (mut master, _process) = spawn_capability_test_terminal(&mut command);
+        output_until(&mut master, |text| {
+            text.contains("Invalid keybindings file")
+                && text.contains("Durable session ID 00000000-0000-0000-0000-000000000001")
+        });
+        std::fs::write(&gate, b"go").unwrap();
+        output_until(&mut master, |text| {
+            let complete = text.contains("OVERTAKE_USER") && text.contains("OVERTAKE_ANSWER");
+            if complete {
+                assert_eq!(text.matches("OVERTAKE_USER").count(), 1, "{text}");
+                assert_eq!(text.matches("OVERTAKE_ANSWER").count(), 1, "{text}");
+                assert!(
+                    text.find("OVERTAKE_USER") < text.find("OVERTAKE_ANSWER"),
+                    "{text}"
+                );
+                if mode == "regular" {
+                    assert!(!text.contains("\x1b[3J"), "{text:?}");
+                }
             }
             complete
         });
@@ -9521,6 +9583,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         rpc_prestart_abort_during_agent_start_hook_reports_no_agent_lifecycle,
         agent_start_fixture_process,
         durable_delayed_history_preserves_messages_and_startup_warning,
+        durable_empty_snapshot_keeps_overtaking_events,
         hotkeys_keeps_active_bindings_until_reload,
         explicit_text_mode_opens_interactive_terminal,
         auth_login_uses_a_hidden_prompt_and_saves_the_selected_endpoint,

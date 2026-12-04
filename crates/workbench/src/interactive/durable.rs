@@ -180,7 +180,7 @@ impl Conversation {
                     .and_then(|id| self.submissions.remove(&id));
                 if event["success"] != true {
                     if event["command"] == "get_messages" {
-                        self.finish_history(view, args, &[], None);
+                        self.finish_history(view, args, None, None);
                     }
                     if let Some(pending) = pending {
                         restore_draft(view, pending);
@@ -254,11 +254,11 @@ impl Conversation {
                             self.finish_history(
                                 view,
                                 args,
-                                messages,
                                 event["data"]["durableUserEventWatermark"].as_u64(),
+                                event["data"]["durableAssistantEventWatermark"].as_u64(),
                             );
                         } else {
-                            self.finish_history(view, args, &[], None);
+                            self.finish_history(view, args, None, None);
                         }
                     }
                     Some("prompt") if event["data"]["disposition"] == "started" => {
@@ -299,89 +299,33 @@ impl Conversation {
         &mut self,
         view: &mut View,
         args: &mut Cli,
-        history: &[Value],
-        watermark: Option<u64>,
+        user_watermark: Option<u64>,
+        assistant_watermark: Option<u64>,
     ) {
         self.awaiting_history = false;
-        let pending = std::mem::take(&mut self.pending_events);
-        let completed: Vec<&Value> = pending
-            .iter()
-            .filter_map(|event| {
-                if watermark.is_some()
-                    && event["type"] == "message_end"
-                    && event["message"]["role"] == "assistant"
-                    && event["durableCommitted"].as_bool().is_some()
-                {
-                    return None;
-                }
-                if let (Some(sequence), Some(watermark)) =
-                    (event["durableUserEventSequence"].as_u64(), watermark)
-                    && sequence > watermark
-                {
-                    return None;
-                }
-                match (event["type"].as_str(), event["message"]["role"].as_str()) {
-                    (Some("message_start"), Some("user"))
-                    | (Some("message_end"), Some("assistant")) => Some(&event["message"]),
-                    _ => None,
-                }
-            })
-            .collect();
-        // Tool results have their own execution events and do not correspond
-        // to the user/assistant message events matched below.
-        let history_messages: Vec<_> = history
-            .iter()
-            .filter(|message| matches!(message["role"].as_str(), Some("user" | "assistant")))
-            .collect();
-        let overlap = (0..=completed.len().min(history_messages.len()))
-            .rev()
-            .find(|&count| {
-                count == 0
-                    || history_messages.windows(count).any(|window| {
-                        window
-                            .iter()
-                            .zip(&completed[..count])
-                            .all(|(a, b)| *a == *b)
-                    })
-            })
-            .unwrap_or(0);
-        let mut remaining = overlap;
-        for event in pending {
-            if watermark.is_some()
-                && event["type"] == "message_end"
-                && event["message"]["role"] == "assistant"
-                && let Some(committed) = event["durableCommitted"].as_bool()
-            {
-                if committed {
-                    view.streaming.clear();
-                } else {
-                    self.event(view, args, event);
-                }
-                continue;
-            }
+        for event in std::mem::take(&mut self.pending_events) {
             if event["type"] == "message_start"
                 && event["message"]["role"] == "user"
                 && let (Some(sequence), Some(watermark)) =
-                    (event["durableUserEventSequence"].as_u64(), watermark)
+                    (event["durableUserEventSequence"].as_u64(), user_watermark)
+                && sequence <= watermark
             {
-                if sequence <= watermark {
-                    remaining = remaining.saturating_sub(1);
-                    continue;
-                }
-                self.event(view, args, event);
                 continue;
             }
-            let completed = matches!(
-                (event["type"].as_str(), event["message"]["role"].as_str()),
-                (Some("message_start"), Some("user")) | (Some("message_end"), Some("assistant"))
-            );
-            if completed && remaining > 0 {
-                remaining -= 1;
-                if event["message"]["role"] == "assistant" {
-                    view.streaming.clear();
-                }
+            if event["type"] == "message_end"
+                && event["message"]["role"] == "assistant"
+                && event["durableCommitted"] == true
+                && let (Some(sequence), Some(watermark)) = (
+                    event["durableAssistantEventSequence"].as_u64(),
+                    assistant_watermark,
+                )
+                && sequence <= watermark
+            {
+                view.streaming.clear();
                 continue;
             }
+            // Legacy frames lack a reliable history boundary. Keep them rather
+            // than discard a distinct message with the same contents.
             self.event(view, args, event);
         }
     }
@@ -865,6 +809,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_identical_history_and_live_input_are_both_retained() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View::default();
+        let mut conversation = Conversation {
+            awaiting_history: true,
+            ..Default::default()
+        };
+        let message =
+            json!({"role":"user","content":[{"type":"text","text":"same"}],"timestamp":0});
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"message_start","message":message}),
+        );
+        conversation.event(&mut view, &mut args, json!({"type":"response","command":"get_messages","success":true,"data":{"messages":[message]}}));
+        assert_eq!(
+            view.lines
+                .iter()
+                .filter(|row| matches!(row, Entry::User(_)))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn assistant_after_snapshot_is_retained_even_if_frame_arrives_first() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View::default();
+        let mut conversation = Conversation {
+            awaiting_history: true,
+            ..Default::default()
+        };
+        let message = json!({"role":"assistant","content":[{"type":"text","text":"answer"}],"timestamp":0,"stopReason":"stop"});
+        conversation.event(&mut view, &mut args, json!({"type":"message_end","message":message,"durableCommitted":true,"durableAssistantEventSequence":1}));
+        conversation.event(&mut view, &mut args, json!({"type":"response","command":"get_messages","success":true,"data":{"messages":[],"durableUserEventWatermark":0,"durableAssistantEventWatermark":0}}));
+        assert_eq!(
+            view.lines
+                .iter()
+                .filter(|row| matches!(row, Entry::Assistant(_)))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
     fn snapshot_tool_call_suppresses_later_assistant_by_operation_identity() {
         let mut args = Cli::try_parse_from(["pi"]).unwrap();
         let mut view = View::default();
@@ -885,7 +874,7 @@ mod tests {
         conversation.event(
             &mut view,
             &mut args,
-            json!({"type":"message_end","message":message,"durableCommitted":true}),
+            json!({"type":"message_end","message":message,"durableCommitted":true,"durableAssistantEventSequence":1}),
         );
         let distinct = pi_rs::Invocation {
             operation_id: Uuid::new_v4(),
@@ -950,7 +939,7 @@ mod tests {
             &mut args,
             json!({"type":"message_end","message":message,"durableCommitted":false}),
         );
-        conversation.event(&mut view, &mut args, json!({"type":"response","command":"get_messages","success":true,"data":{"messages":[message],"durableUserEventWatermark":0}}));
+        conversation.event(&mut view, &mut args, json!({"type":"response","command":"get_messages","success":true,"data":{"messages":[message],"durableUserEventWatermark":0,"durableAssistantEventWatermark":1}}));
         assert_eq!(
             view.lines
                 .iter()
@@ -972,9 +961,9 @@ mod tests {
         conversation.event(
             &mut view,
             &mut args,
-            json!({"type":"message_end","message":message,"durableCommitted":true}),
+            json!({"type":"message_end","message":message,"durableCommitted":true,"durableAssistantEventSequence":1}),
         );
-        conversation.event(&mut view, &mut args, json!({"type":"response","command":"get_messages","success":true,"data":{"messages":[message],"durableUserEventWatermark":0}}));
+        conversation.event(&mut view, &mut args, json!({"type":"response","command":"get_messages","success":true,"data":{"messages":[message],"durableUserEventWatermark":0,"durableAssistantEventWatermark":1}}));
         assert_eq!(
             view.lines
                 .iter()
@@ -1029,7 +1018,7 @@ mod tests {
         conversation.event(
             &mut view,
             &mut args,
-            json!({"type":"message_end","message":answer}),
+            json!({"type":"message_end","message":answer,"durableCommitted":true,"durableAssistantEventSequence":1}),
         );
         conversation.event(
             &mut view,
@@ -1037,7 +1026,7 @@ mod tests {
             json!({"type":"message_start","message":last,"durableUserEventSequence":2}),
         );
         let later = json!({"role":"user","content":[{"type":"text","text":"later"}],"timestamp":0});
-        conversation.event(&mut view, &mut args, json!({"type":"response","command":"get_messages","success":true,"data":{"messages":[first,answer,last,later],"durableUserEventWatermark":2}}));
+        conversation.event(&mut view, &mut args, json!({"type":"response","command":"get_messages","success":true,"data":{"messages":[first,answer,last,later],"durableUserEventWatermark":2,"durableAssistantEventWatermark":1}}));
         assert_eq!(view.lines.len(), 4);
         assert!(matches!(view.lines[0], Entry::User(_)));
         assert!(matches!(view.lines[1], Entry::Assistant(_)));
@@ -1058,14 +1047,14 @@ mod tests {
         conversation.event(
             &mut view,
             &mut args,
-            json!({"type":"message_end","message":assistant}),
+            json!({"type":"message_end","message":assistant,"durableCommitted":true,"durableAssistantEventSequence":1}),
         );
         conversation.event(
             &mut view,
             &mut args,
             json!({"type":"message_start","message":user,"durableUserEventSequence":1}),
         );
-        conversation.event(&mut view, &mut args, json!({"type":"response","command":"get_messages","success":true,"data":{"messages":[assistant,{"role":"toolResult"},user],"durableUserEventWatermark":1}}));
+        conversation.event(&mut view, &mut args, json!({"type":"response","command":"get_messages","success":true,"data":{"messages":[assistant,{"role":"toolResult"},user],"durableUserEventWatermark":1,"durableAssistantEventWatermark":1}}));
         assert_eq!(view.lines.len(), 2);
     }
 

@@ -25,6 +25,7 @@ const MAX_REQUEST_BYTES: u64 = 4 * 1024 * 1024;
 // This RPC loop emits user events and reads snapshots serially. A watermark
 // lets the terminal distinguish identical inputs across the snapshot boundary.
 static USER_EVENT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+static ASSISTANT_EVENT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 struct Turn {
     submission: Uuid,
@@ -171,8 +172,9 @@ impl Turn {
             });
             message["errorMessage"] = json!(reason);
         }
+        let sequence = ASSISTANT_EVENT_SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1;
         emit(
-            &json!({"type":"message_end","message":message,"durableCommitted":failure.is_none(),"durableAnswerId":if failure.is_none() { self.emitting_answer_id } else { None }}),
+            &json!({"type":"message_end","message":message,"durableCommitted":failure.is_none(),"durableAssistantEventSequence":sequence,"durableAnswerId":if failure.is_none() { self.emitting_answer_id } else { None }}),
         )?;
         self.partial.clear();
         self.assistant_open = false;
@@ -441,7 +443,7 @@ async fn respond(
             let pending_visible_answers: HashSet<_> = state.submissions.iter()
                 .filter(|input| matches!(input.status, Status::Done { .. }) && (!seen.contains(&input.id) || active.as_ref().is_some_and(|turn| turn.submission == input.id)))
                 .filter_map(|input| state.answer_id(input.id)).collect();
-            let mut data = json!({"messages":messages(&state), "durableUserEventWatermark": USER_EVENT_SEQUENCE.load(Ordering::Relaxed), "durablePendingVisibleInputIds":pending_visible_inputs,"durablePendingVisibleAnswerIds":pending_visible_answers});
+            let mut data = json!({"messages":messages(&state), "durableUserEventWatermark": USER_EVENT_SEQUENCE.load(Ordering::Relaxed), "durableAssistantEventWatermark": ASSISTANT_EVENT_SEQUENCE.load(Ordering::Relaxed), "durablePendingVisibleInputIds":pending_visible_inputs,"durablePendingVisibleAnswerIds":pending_visible_answers});
             if request["includeNative"] == true {
                 data["nativeMessages"] = json!(state.messages);
             }
