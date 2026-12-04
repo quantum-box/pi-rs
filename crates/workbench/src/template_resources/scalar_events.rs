@@ -7,7 +7,7 @@ use std::slice;
 use std::sync::LazyLock;
 
 use regex::Regex;
-use unsafe_libyaml as yaml;
+use unsafe_libyaml as unsafe_yaml;
 
 // YAML 1.2 core numeric spellings used by Pi's yaml parser. Match syntax
 // without converting to a Rust number, which would impose Rust's range.
@@ -45,20 +45,20 @@ pub(super) fn adjustments(input: &str) -> [Option<Adjustment>; 2] {
 }
 
 struct Parser<'input> {
-    raw: *mut yaml::yaml_parser_t,
+    raw: *mut unsafe_yaml::yaml_parser_t,
     input: PhantomData<&'input str>,
 }
 
 impl<'input> Parser<'input> {
     fn new(input: &'input str) -> Option<Self> {
-        let allocation = Box::into_raw(Box::<yaml::yaml_parser_t>::new_uninit());
-        let raw = allocation.cast::<yaml::yaml_parser_t>();
+        let allocation = Box::into_raw(Box::<unsafe_yaml::yaml_parser_t>::new_uninit());
+        let raw = allocation.cast::<unsafe_yaml::yaml_parser_t>();
         // SAFETY: raw points into the uniquely owned, aligned allocation.
         // libyaml saves raw as read_handler_data and uses it to update its
         // input cursor. All operations use this pointer without forming a
         // Rust reference to the parser. The input borrow outlives the guard.
         unsafe {
-            if yaml::yaml_parser_initialize(raw).fail {
+            if unsafe_yaml::yaml_parser_initialize(raw).fail {
                 drop(Box::from_raw(allocation));
                 return None;
             }
@@ -66,7 +66,7 @@ impl<'input> Parser<'input> {
                 raw,
                 input: PhantomData,
             };
-            yaml::yaml_parser_set_input_string(raw, input.as_ptr(), input.len() as u64);
+            unsafe_yaml::yaml_parser_set_input_string(raw, input.as_ptr(), input.len() as u64);
             Some(parser)
         }
     }
@@ -78,25 +78,25 @@ impl Drop for Parser<'_> {
         // its callback. Reconstitute the allocation only after delete, using
         // MaybeUninit because libyaml has cleared the parser storage.
         unsafe {
-            yaml::yaml_parser_delete(self.raw);
+            unsafe_yaml::yaml_parser_delete(self.raw);
             drop(Box::from_raw(
-                self.raw.cast::<MaybeUninit<yaml::yaml_parser_t>>(),
+                self.raw.cast::<MaybeUninit<unsafe_yaml::yaml_parser_t>>(),
             ));
         }
     }
 }
 
-struct Event(yaml::yaml_event_t);
+struct Event(unsafe_yaml::yaml_event_t);
 
 impl Drop for Event {
     fn drop(&mut self) {
         // SAFETY: this guard only owns successfully parsed events.
-        unsafe { yaml::yaml_event_delete(&mut self.0) };
+        unsafe { unsafe_yaml::yaml_event_delete(&mut self.0) };
     }
 }
 
 fn inspect(parser: &mut Parser<'_>, input: &str) -> Option<[Option<Adjustment>; 2]> {
-    use yaml::*;
+    use unsafe_yaml::*;
     let mut depth = 0;
     let mut root_mapping = false;
     let mut is_key = true;
