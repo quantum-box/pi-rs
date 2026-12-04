@@ -361,6 +361,109 @@ async fn compaction_provenance_survives_concurrent_input_admission() {
 }
 
 #[tokio::test]
+async fn session_message_history_survives_compaction_and_exact_fork_cuts() {
+    use pi_rs_durable::runtime::SessionMessageCursor;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let cancel = CancellationToken::new();
+    let mut h = Harness::open_paused(&path, opts()).unwrap();
+    let root = h
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 128,
+        })
+        .unwrap();
+    h.submit_and_run(root, None, "old".into(), &cancel)
+        .await
+        .unwrap();
+    h.submit_and_run(root, None, "latest".into(), &cancel)
+        .await
+        .unwrap();
+    let messages = h
+        .view_positioned(root, NonZeroUsize::new(32).unwrap())
+        .unwrap();
+    let old = messages
+        .entries
+        .into_iter()
+        .find(|entry| matches!(&entry.message, Message::User { content } if content == "old"))
+        .unwrap()
+        .history
+        .unwrap();
+    assert!(h.request_compaction(root, 0).unwrap());
+    h.resume(&cancel).await.unwrap();
+    let child = h.fork(root).unwrap();
+    assert!(
+        !h.conversation(child)
+            .unwrap()
+            .messages
+            .iter()
+            .any(|message| matches!(message, Message::User { content } if content == "old"))
+    );
+    h.submit_and_run(child, None, "child".into(), &cancel)
+        .await
+        .unwrap();
+    let captured = h.session_messages_start(child).unwrap();
+    h.submit_and_run(child, None, "outside capture".into(), &cancel)
+        .await
+        .unwrap();
+    h.submit_and_run(root, None, "outside ancestry".into(), &cancel)
+        .await
+        .unwrap();
+    drop(h);
+
+    let mut h = Harness::open_paused(&path, opts()).unwrap();
+    let mut cursor = Some(captured);
+    let mut entries = Vec::new();
+    while let Some(position) = cursor {
+        let json = serde_json::to_string(&position).unwrap();
+        let position: SessionMessageCursor = serde_json::from_str(&json).unwrap();
+        let page = h.session_messages(&position, NonZeroUsize::MIN).unwrap();
+        assert_eq!(page.entries.len(), 1);
+        entries.extend(page.entries);
+        cursor = page.older;
+    }
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| entry.history.id == old.id)
+            .count(),
+        1
+    );
+    let users: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| match &entry.message {
+            Message::User { content } => Some((entry.history.origin, content.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(users[0], (child, "child"));
+    assert!(
+        users
+            .iter()
+            .any(|(source, text)| *source == root && text.contains("summary of prior work"))
+    );
+    assert_eq!(users[users.len() - 2..], [(root, "latest"), (root, "old")]);
+    assert!(!users.iter().any(|(_, text)| text.starts_with("outside")));
+
+    // The raw entry is inherited even though compaction removed it from the
+    // child's model context. The new branch still cuts exactly at that entry.
+    let historical = h.fork_by_entry_id(child, old.id).unwrap();
+    let captured = h.session_messages_start(historical).unwrap();
+    let entries = h
+        .session_messages(&captured, NonZeroUsize::new(32).unwrap())
+        .unwrap()
+        .entries;
+    assert_eq!(entries.first().unwrap().history, old);
+    assert!(
+        !entries.iter().any(
+            |entry| matches!(&entry.message, Message::User { content } if content == "latest")
+        )
+    );
+}
+
+#[tokio::test]
 async fn compaction_retains_occurrence_provenance_across_reopen_and_fork() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
@@ -419,7 +522,19 @@ async fn compaction_retains_occurrence_provenance_across_reopen_and_fork() {
         .clone();
     let positioned_fork = h.fork_at_position(id, retained_position).unwrap();
     assert!(!h.conversation(positioned_fork).unwrap().messages.iter().any(|message| matches!(message, Message::User { content } if content.contains("summary of prior work"))));
+    use durable_store::{Expected, Store};
+    use pi_rs_durable::{
+        document::{Address, ForkPolicy, Transaction},
+        runtime::{ForkBoundary, ForkParent},
+    };
+    use serde_json::json;
+
+    assert!(h.fork_parent(id).unwrap().is_none());
     let child = h.fork(id).unwrap();
+    let parent = h.fork_parent(child).unwrap().unwrap();
+    assert_eq!(parent.conversation, id);
+    assert_eq!(parent.source, id);
+    assert_eq!(parent.boundary, ForkBoundary::Observation);
     let inherited = h
         .view_positioned(child, NonZeroUsize::new(100).unwrap())
         .unwrap()
@@ -430,7 +545,40 @@ async fn compaction_retains_occurrence_provenance_across_reopen_and_fork() {
         .history
         .unwrap();
     assert_eq!(inherited, original);
+    let address = Address {
+        scope: child.to_string(),
+        name: "current".into(),
+        key: String::new(),
+    };
+    let mut tx = Transaction::new();
+    tx.set_fork_policy(&address, Expected::Missing, &ForkPolicy::Current)
+        .unwrap();
+    let value = json!({"title": "from the immediate parent"});
+    tx.put(&address, Expected::Missing, value.as_object().unwrap())
+        .unwrap();
+    tx.commit(&Store::open(&path).unwrap()).unwrap();
     let historical = h.fork_by_entry_id(child, original.id).unwrap();
+    drop(h);
+    let h = Harness::open_paused(&path, opts()).unwrap();
+    assert_eq!(
+        h.fork_parent(historical).unwrap(),
+        Some(ForkParent {
+            conversation: child,
+            source: id,
+            source_observation: original.commit,
+            boundary: ForkBoundary::Message {
+                entry_id: original.id,
+            },
+        }),
+    );
+    let copied = Address {
+        scope: historical.to_string(),
+        ..address
+    };
+    assert_eq!(
+        h.document(&copied).unwrap().unwrap().value,
+        *value.as_object().unwrap(),
+    );
     let historical = h.conversation(historical).unwrap();
     assert!(
         historical
@@ -3034,6 +3182,15 @@ async fn application_entry_fork_uses_atomic_entry_commit_and_reopens() {
     membership.revoke(session, child).unwrap();
     membership.enroll(child_session, child).unwrap();
     let inherited = h.fork_at_application_entry(child, entries[0].id).unwrap();
+    let link = h.fork_parent(inherited).unwrap().unwrap();
+    assert_eq!(link.conversation, child);
+    assert_eq!(link.source, parent);
+    assert_eq!(
+        link.boundary,
+        pi_rs_durable::runtime::ForkBoundary::Application {
+            entry_id: entries[0].id,
+        },
+    );
     membership
         .authorize_pair(child_session, child, inherited)
         .unwrap()
@@ -4820,4 +4977,68 @@ async fn application_entry_fork_preserves_ordered_block_history_after_reopen() {
         h.conversation(child).unwrap().content_blocks[&0].blocks,
         blocks
     );
+}
+
+#[tokio::test]
+async fn session_equal_messages_keep_distinct_identity_across_reset_and_fork() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::open_paused(dir.path().join("db"), opts()).unwrap();
+    let root = h
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 128,
+        })
+        .unwrap();
+    let cancel = CancellationToken::new();
+    h.submit_and_run(root, None, "same".into(), &cancel)
+        .await
+        .unwrap();
+    h.submit_and_run(root, None, "same".into(), &cancel)
+        .await
+        .unwrap();
+    let entries = h
+        .view_positioned(root, NonZeroUsize::new(32).unwrap())
+        .unwrap()
+        .entries;
+    let ids: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| match &entry.message {
+            Message::User { content } if content == "same" => entry.history.as_ref().map(|h| h.id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ids.len(), 2);
+    assert_ne!(ids[0], ids[1]);
+    let child = h.fork(root).unwrap();
+    h.reset(child, Some("replacement".into())).unwrap();
+    let mut cursor = Some(h.session_messages_start(child).unwrap());
+    let mut found = Vec::new();
+    while let Some(position) = cursor {
+        let page = h.session_messages(&position, NonZeroUsize::MIN).unwrap();
+        found.extend(
+            page.entries
+                .into_iter()
+                .filter_map(|entry| match entry.message {
+                    Message::User { content } if content == "same" => Some(entry.history.id),
+                    _ => None,
+                }),
+        );
+        cursor = page.older;
+    }
+    assert_eq!(found, ids);
+    let historical = h.fork_by_entry_id(child, ids[1]).unwrap();
+    let cursor = h.session_messages_start(historical).unwrap();
+    let entries = h
+        .session_messages(&cursor, NonZeroUsize::new(32).unwrap())
+        .unwrap()
+        .entries;
+    let found: Vec<_> = entries
+        .into_iter()
+        .filter_map(|entry| match entry.message {
+            Message::User { content } if content == "same" => Some(entry.history.id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(found, vec![ids[1]]);
 }

@@ -11708,6 +11708,75 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
     assert!(status.success(), "RPC process exited with {status}");
 }
 
+// Workers inherit the CLI's process group. Executable extensions have their own
+// groups and these fixtures exit when their protocol input closes.
+#[cfg(unix)]
+struct CliFixtureGroup(Option<libc::pid_t>);
+
+#[cfg(unix)]
+impl CliFixtureGroup {
+    fn new(child: &tokio::process::Child) -> Self {
+        Self(Some(child.id().unwrap() as libc::pid_t))
+    }
+
+    fn kill(&mut self) -> std::io::Result<()> {
+        let Some(pid) = self.0.take() else {
+            return Ok(());
+        };
+        // The fixture starts the CLI in a new group with this ID.
+        if unsafe { libc::kill(-pid, libc::SIGKILL) } == 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(());
+        }
+        Err(error)
+    }
+
+    async fn reap_after_failure(&mut self, child: &mut tokio::process::Child) -> String {
+        let signal = match self.kill() {
+            Ok(()) => String::new(),
+            Err(error) => {
+                let fallback = child.start_kill();
+                format!("process group kill failed: {error}; direct child kill: {fallback:?}; ")
+            }
+        };
+        let wait = match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
+            Ok(Ok(status)) => format!("CLI exit status: {status}"),
+            Ok(Err(error)) => format!("CLI wait failed: {error}"),
+            Err(error) => format!("CLI reap timed out: {error}"),
+        };
+        format!("{signal}{wait}")
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for CliFixtureGroup {
+    fn drop(&mut self) {
+        if let Err(error) = self.kill() {
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "fixture process group kill failed: {error}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+fn cli_fixture_diagnostics(stdout: &[u8], stderr_path: &std::path::Path) -> String {
+    let stderr = std::fs::read(stderr_path).unwrap_or_default();
+    format!(
+        "stdout: {:?}; stderr: {}",
+        String::from_utf8_lossy(stdout),
+        String::from_utf8_lossy(&stderr)
+    )
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn json_session_start_emits_committed_custom_entry_before_first_turn() {
@@ -11723,7 +11792,7 @@ async fn json_session_start_reports_extension_failure_only_on_stderr() {
 #[cfg(unix)]
 async fn json_session_start_entry_case(fail_startup: bool) {
     use std::os::unix::fs::PermissionsExt;
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
     let root = tempfile::tempdir().unwrap();
     let extension = root.path().join("lifecycle.py");
     std::fs::write(&extension, r##"#!/usr/bin/env python3
@@ -11749,7 +11818,7 @@ else:
     std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
     let delayed_extension = root.path().join("delayed.py");
     std::fs::write(&delayed_extension, r##"#!/usr/bin/env python3
-import json, os, pathlib, sys, time
+import json, os, pathlib, select, sys, time
 if '--pi-rs-extension-v1' in sys.argv:
     request=json.load(sys.stdin)
     if request['type']=='describe': result={'id':'delayed','dependencies':['lifecycle'],'commands':[],'tools':[],'lifecycle_hook':True,'session_lifecycle_hook':True,'lifecycle_host_calls':True}
@@ -11763,8 +11832,16 @@ else:
     if event=='session_start':
         gate=pathlib.Path(os.environ['PI_TEST_STARTUP_GATE'])
         gate.with_suffix('.waiting').touch()
+        # Bound the gate independently in case an inherited descriptor keeps stdin open.
+        deadline=time.monotonic()+40
         while not gate.exists():
-            time.sleep(0.01)
+            remaining=deadline-time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError('startup fixture gate was never released')
+            # The host sends no input while this fixture holds the gate.
+            if select.select([sys.stdin], [], [], min(0.01, remaining))[0]:
+                assert not sys.stdin.buffer.read(1)
+                sys.exit(0)
         print(json.dumps({'type':'append_entry','entry':{'customType':'delayed','data':{'event':event}}}),flush=True)
         assert json.loads(sys.stdin.readline())=={'Ok':None}
         if os.environ['PI_TEST_FAIL_STARTUP']=='1':
@@ -11781,67 +11858,52 @@ else:
             data: Some(json!("already in history")),
         })
         .unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!(
         "http://{}/v1/chat/completions",
         listener.local_addr().unwrap()
     );
-    let server = std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(20);
+    let serve_model = async move {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         loop {
-            let (mut socket, _) = loop {
-                match listener.accept() {
-                    Ok(connection) => break connection,
-                    Err(error)
-                        if error.kind() == std::io::ErrorKind::WouldBlock
-                            && Instant::now() < deadline =>
-                    {
-                        std::thread::sleep(Duration::from_millis(10))
-                    }
-                    Err(error) => panic!("model fixture accept failed: {error}"),
-                }
-            };
-            // Accepted sockets can inherit the listener's nonblocking mode on macOS.
-            socket.set_nonblocking(false).unwrap();
-            socket
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            let mut reader = BufReader::new(&socket);
+            let (socket, _) = tokio::time::timeout_at(deadline, listener.accept()).await??;
+            let mut socket = tokio::io::BufReader::new(socket);
             let mut length = 0;
             let mut metadata_request = false;
             loop {
                 let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
+                tokio::time::timeout(Duration::from_secs(5), socket.read_line(&mut line)).await??;
                 if line.is_empty() || line == "\r\n" {
                     break;
                 }
                 metadata_request |= line.starts_with("GET /api/ps ");
                 if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    length = value.trim().parse().unwrap();
+                    length = value.trim().parse().map_err(std::io::Error::other)?;
                 }
             }
             if metadata_request {
-                write!(
-                    socket,
-                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                )
-                .unwrap();
+                socket
+                    .get_mut()
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await?;
                 continue;
             }
             let mut body = vec![0; length];
-            reader.read_exact(&mut body).unwrap();
-            let request: Value = serde_json::from_slice(&body).unwrap();
-            assert!(
-                !serde_json::to_string(&request["messages"])
-                    .unwrap()
-                    .contains("session_start")
-            );
+            tokio::time::timeout(Duration::from_secs(5), socket.read_exact(&mut body)).await??;
+            let request: Value = serde_json::from_slice(&body)?;
+            if serde_json::to_string(&request["messages"])?.contains("session_start") {
+                return Err(std::io::Error::other(
+                    "startup entry leaked into model context",
+                ));
+            }
             let response = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
-            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{response}", response.len()).unwrap();
-            break;
+            socket.get_mut().write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{response}", response.len()).as_bytes()).await?;
+            return Ok(());
         }
-    });
+    };
+    let stderr_path = root.path().join("stderr");
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_pi"))
         .current_dir(root.path())
         .env("PI_RS_HOME", root.path().join("home"))
@@ -11862,52 +11924,101 @@ else:
         .args(["--mode", "json", "same input"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(std::fs::File::create(&stderr_path).unwrap())
+        .process_group(0)
         .kill_on_drop(true)
         .spawn()
         .unwrap();
+    let mut group = CliFixtureGroup::new(&child);
     let mut stdout = tokio::io::BufReader::new(child.stdout.take().unwrap());
-    // The second hook cannot finish until stdout has delivered the first
-    // commit. A post-startup batch would block here with the gate still shut.
-    let mut transcript = String::new();
-    tokio::time::timeout(Duration::from_secs(7), async {
-        while !gate.with_extension("waiting").exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+    let mut transcript = Vec::new();
+    let exchange = async {
+        let waiting = gate.with_extension("waiting");
+        let startup = async {
+            while !waiting.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::pin!(startup);
+        let deadline = tokio::time::sleep(Duration::from_secs(30));
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut deadline => return Err("JSON startup hook did not reach its gate".into()),
+                _ = &mut startup => break,
+                read = stdout.read_until(b'\n', &mut transcript) => {
+                    if read.map_err(|error| format!("reading JSON startup stdout: {error}"))? == 0 {
+                        return Err("JSON stdout closed before the startup hook reached its gate".into());
+                    }
+                }
+            }
         }
-        for _ in 0..2 {
-            assert_ne!(stdout.read_line(&mut transcript).await.unwrap(), 0);
+
+        // Keep the second hook blocked until stdout delivers the first commit.
+        let startup = tokio::time::timeout(Duration::from_secs(7), async {
+            while transcript
+                .iter()
+                .filter(|&&byte| byte == b'\n')
+                .take(2)
+                .count()
+                < 2
+            {
+                if stdout.read_until(b'\n', &mut transcript).await? == 0 {
+                    return Err(std::io::Error::other("stdout closed"));
+                }
+            }
+            Ok::<_, std::io::Error>(())
+        })
+        .await;
+        let expected = "session header and first entry must arrive while the next hook is blocked";
+        startup
+            .map_err(|error| format!("{expected}: {error}"))?
+            .map_err(|error| format!("{expected}: {error}"))?;
+
+        let startup: Vec<Value> = transcript
+            .split_inclusive(|&byte| byte == b'\n')
+            .take(2)
+            .map(serde_json::from_slice)
+            .collect::<Result<_, _>>()
+            .map_err(|error| format!("invalid JSON startup event: {error}"))?;
+        if startup[0]["type"] != "session"
+            || startup[1]["type"] != "entry_appended"
+            || startup[1]["entry"]["customType"] != "lifecycle"
+        {
+            return Err("unexpected JSON header or first committed entry".into());
         }
-    })
-    .await
-    .expect("session header and first entry must arrive while the next hook is blocked");
-    let startup: Vec<Value> = transcript
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    assert_eq!(startup[0]["type"], "session");
-    assert_eq!(startup[1]["type"], "entry_appended");
-    assert_eq!(startup[1]["entry"]["customType"], "lifecycle");
-    std::fs::write(&gate, "").unwrap();
-    let (_, output) = tokio::time::timeout(Duration::from_secs(25), async {
-        tokio::try_join!(
-            stdout.read_to_string(&mut transcript),
-            child.wait_with_output()
-        )
-    })
-    .await
-    .unwrap()
-    .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    server.join().unwrap();
+
+        std::fs::write(&gate, "")
+            .map_err(|error| format!("releasing JSON startup gate: {error}"))?;
+        let (_, status, ()) = tokio::time::timeout(Duration::from_secs(25), async {
+            tokio::try_join!(
+                stdout.read_to_end(&mut transcript),
+                child.wait(),
+                serve_model
+            )
+        })
+        .await
+        .map_err(|error| format!("JSON turn did not exit and close stdout: {error}"))?
+        .map_err(|error| format!("finishing JSON turn: {error}"))?;
+        if !status.success() {
+            return Err(format!("JSON process exited with {status}"));
+        }
+        Ok::<(), String>(())
+    };
+    if let Err(error) = exchange.await {
+        let cleanup = group.reap_after_failure(&mut child).await;
+        panic!(
+            "{error}; {cleanup}; {}",
+            cli_fixture_diagnostics(&transcript, &stderr_path)
+        );
+    }
+    let transcript = String::from_utf8(transcript).unwrap();
     let events: Vec<Value> = transcript
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    let stderr = String::from_utf8(output.stderr).unwrap();
+    let stderr = std::fs::read_to_string(&stderr_path).unwrap();
     assert_eq!(
         stderr.contains("startup fixture failure"),
         fail_startup,
@@ -11954,6 +12065,7 @@ else:
             json!({"event":"session_shutdown"})
         ]
     );
+    group.disarm();
 }
 
 #[cfg(unix)]
@@ -12108,9 +12220,10 @@ else:
 }
 
 #[cfg(unix)]
-#[test]
-fn rpc_streamed_shell_operation_can_send_custom_message() {
+#[tokio::test]
+async fn rpc_streamed_shell_operation_can_send_custom_message() {
     use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let root = tempfile::tempdir().unwrap();
     let extension = root.path().join("shell-stream.py");
     std::fs::write(&extension, r##"#!/usr/bin/env python3
@@ -12135,7 +12248,8 @@ else:
 "##).unwrap();
     std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
     let session_path = root.path().join("session.jsonl");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_pi"))
+    let stderr_path = root.path().join("stderr");
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_pi"))
         .current_dir(root.path())
         .env("PI_RS_HOME", root.path())
         .arg("--session")
@@ -12151,57 +12265,123 @@ else:
         .arg(&extension)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(std::fs::File::create(&stderr_path).unwrap())
+        .process_group(0)
+        .kill_on_drop(true)
         .spawn()
         .unwrap();
+    let mut group = CliFixtureGroup::new(&child);
     let mut input = child.stdin.take().unwrap();
-    let output = child.stdout.take().unwrap();
-    let (sender, receive) = std::sync::mpsc::channel();
-    let reader = std::thread::spawn(move || {
-        for line in BufReader::new(output).lines().map_while(Result::ok) {
-            if sender
-                .send(serde_json::from_str::<Value>(&line).unwrap())
-                .is_err()
-            {
-                break;
-            }
+    let mut stdout = tokio::io::BufReader::new(child.stdout.take().unwrap());
+    let mut last_event = Vec::new();
+    let mut shutdown_output = Vec::new();
+    let exchange = async {
+        // get_commands starts the extension worker that will handle bash.
+        let startup = streamed_shell_fixture_request(
+            &mut input,
+            &mut stdout,
+            &mut last_event,
+            json!({"type":"get_commands","id":"startup"}),
+            Duration::from_secs(30),
+        )
+        .await?;
+        if startup["success"] != true {
+            return Err(format!("RPC startup rejected: {startup}"));
         }
-    });
-    writeln!(
-        input,
-        "{}",
-        json!({"type":"bash","id":"shell","command":"echo hi"})
-    )
-    .unwrap();
-    input.flush().unwrap();
-    loop {
-        let event = receive
-            .recv_timeout(Duration::from_secs(15))
-            .unwrap_or_else(|error| {
-                let _ = child.kill();
-                panic!("streamed shell timed out: {error}")
-            });
-        if event["type"] == "response" && event["id"] == "shell" {
-            assert_eq!(event["success"], true, "{event}");
-            assert_eq!(event["data"]["output"], "beforeafter");
-            break;
+
+        let response = streamed_shell_fixture_request(
+            &mut input,
+            &mut stdout,
+            &mut last_event,
+            json!({"type":"bash","id":"shell","command":"echo hi"}),
+            Duration::from_secs(15),
+        )
+        .await?;
+        if response["success"] != true || response["data"]["output"] != "beforeafter" {
+            return Err(format!("unexpected RPC shell response: {response}"));
         }
+
+        let (_, status) = tokio::time::timeout(Duration::from_secs(30), async {
+            input.write_all(b"{\"type\":\"shutdown\"}\n").await?;
+            drop(input);
+            tokio::try_join!(stdout.read_to_end(&mut shutdown_output), child.wait())
+        })
+        .await
+        .map_err(|error| format!("RPC shutdown did not exit and close stdout: {error}"))?
+        .map_err(|error| format!("RPC shutdown I/O: {error}"))?;
+        for line in shutdown_output.split_inclusive(|&byte| byte == b'\n') {
+            serde_json::from_slice::<Value>(line)
+                .map_err(|error| format!("invalid RPC shutdown event: {error}"))?;
+        }
+        if !status.success() {
+            return Err(format!("RPC process exited with {status}"));
+        }
+        Ok(())
+    };
+    if let Err(error) = exchange.await {
+        let cleanup = group.reap_after_failure(&mut child).await;
+        panic!(
+            "{error}; {cleanup}; last event: {:?}; {}",
+            String::from_utf8_lossy(&last_event),
+            cli_fixture_diagnostics(&shutdown_output, &stderr_path)
+        );
     }
-    writeln!(input, "{{\"type\":\"shutdown\"}}").unwrap();
-    drop(input);
-    let output = child.wait_with_output().unwrap();
-    reader.join().unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
     let session = Session::open(session_path).unwrap();
     assert_eq!(session.queued_custom_messages().len(), 1);
     assert_eq!(
         session.queued_custom_messages()[0].1.message.custom_type,
         "stream-shell"
     );
+    group.disarm();
+}
+
+#[cfg(unix)]
+async fn streamed_shell_fixture_request(
+    input: &mut tokio::process::ChildStdin,
+    stdout: &mut tokio::io::BufReader<tokio::process::ChildStdout>,
+    last_event: &mut Vec<u8>,
+    request: Value,
+    timeout: Duration,
+) -> Result<Value, String> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    use tokio::time::{Instant, timeout_at};
+
+    let id = request["id"].as_str().unwrap();
+    let command = request["type"].as_str().unwrap();
+    let deadline = Instant::now() + timeout;
+    timeout_at(deadline, input.write_all(format!("{request}\n").as_bytes()))
+        .await
+        .map_err(|error| format!("RPC {id} stdin timed out: {error}"))?
+        .map_err(|error| format!("RPC {id} stdin write failed: {error}"))?;
+    let mut line = Vec::new();
+    loop {
+        if Instant::now() >= deadline {
+            return Err(format!("RPC {id} response timed out"));
+        }
+        let read = timeout_at(deadline, stdout.read_until(b'\n', &mut line))
+            .await
+            .map_err(|error| format!("RPC {id} response timed out: {error}"))?
+            .map_err(|error| format!("RPC {id} stdout read failed: {error}"))?;
+        if read == 0 {
+            return Err(format!("RPC stdout closed while waiting for {id}"));
+        }
+        std::mem::swap(last_event, &mut line);
+        line.clear();
+        if Instant::now() >= deadline {
+            return Err(format!("RPC {id} response timed out"));
+        }
+        let event: Value = serde_json::from_slice(last_event)
+            .map_err(|error| format!("invalid RPC event while waiting for {id}: {error}"))?;
+        if event["type"] == "response" && event["id"] == id {
+            if event["command"] != command {
+                return Err(format!(
+                    "RPC {id} expected command {command:?}, got {}",
+                    event["command"]
+                ));
+            }
+            return Ok(event);
+        }
+    }
 }
 
 fn read_kimi_fixture_request(stream: TcpStream) -> std::io::Result<(TcpStream, String, Vec<u8>)> {

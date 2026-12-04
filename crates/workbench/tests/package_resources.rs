@@ -473,3 +473,51 @@ printf '%s\n' '{{"version":1,"response":{{"Ok":{{"id":"fixture","dependencies":[
     assert!(marker.is_file());
     assert_eq!(registry.registered_commands()[0].extension_id, "fixture");
 }
+
+#[test]
+fn granted_package_themes_accept_integral_json_palette_numbers() {
+    let package = tempfile::tempdir().unwrap();
+    let root = package.path();
+    write(
+        root,
+        "package.json",
+        r#"{"name":"palette-theme","pi":{"themes":["custom/palette.json"]}}"#,
+    );
+    let mut theme = serde_json::from_str::<serde_json::Value>(THEME).unwrap();
+    theme["colors"]["text"] = json!("paletteIndex");
+    theme["colors"]["accent"] = json!("DIRECT_INDEX");
+    theme["vars"]["paletteIndex"] = json!("VARIABLE_INDEX");
+    let document = theme
+        .to_string()
+        .replace("\"DIRECT_INDEX\"", "2.55e2")
+        .replace("\"VARIABLE_INDEX\"", "16.0");
+    let path = write(root, "custom/palette.json", &document);
+    let factory = ResourceFactory::default();
+    let grants = ResourceReadGrants::default();
+    let roots = [root.to_owned()];
+    let (snapshot, provenance) = factory
+        .load_with_package_provenance(&grants, &[], &roots)
+        .unwrap();
+    let theme = &snapshot.resources.themes.themes()[0];
+    assert_eq!(
+        theme.colors()["text"],
+        crossterm::style::Color::AnsiValue(16)
+    );
+    assert_eq!(
+        theme.colors()["accent"],
+        crossterm::style::Color::AnsiValue(255)
+    );
+    assert_eq!(provenance.themes, [package_selection(&path, root)]);
+
+    fs::write(&path, document.replace("16.0", "-0.0")).unwrap();
+    let reloaded = factory.load_with_packages(&grants, &[], &roots).unwrap();
+    assert_eq!(
+        reloaded.resources.themes.themes()[0].colors()["text"],
+        crossterm::style::Color::AnsiValue(0)
+    );
+
+    for invalid in ["16.5", "-1.0", "256.0"] {
+        fs::write(&path, document.replace("16.0", invalid)).unwrap();
+        assert!(factory.load_with_packages(&grants, &[], &roots).is_err());
+    }
+}

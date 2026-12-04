@@ -859,6 +859,26 @@ may behave differently. Other JavaScript date parsing edge cases
 remain open. Entries whose parent is missing or points to themselves appear as
 roots.
 
+RPC `abort` requests accepted during an active prompt wait for it to settle.
+Each success response preserves its request ID and omits `data`. Multiple
+waiting responses follow `agent_settled` in arrival order when the prompt
+started. A preflight failure can finish without an `agent_settled` event. An `abort` received
+during the `agent_settled` lifecycle hook responds immediately, before that
+event and before responses already waiting for settlement, matching Pi.
+Once the worker becomes idle, an `abort` waits if its operation's settlement
+event has not yet reached the controller. The event and earlier waiting
+responses precede it. An `abort` after the event responds immediately. The controller reads
+the current worker's shared lifecycle state when accepting each abort, including
+before buffered worker events arrive. Automatically resumed steering and
+follow-up inputs mark their preparation and model run active as well. A prompt
+or compaction reserved during startup resource discovery keeps its own operation
+ID when a discovery hook starts a trigger first. The reserved request stays busy
+through the trigger's settlement until its own completion, and compaction
+responses are matched to the operation that produced them. Abort requests and
+cancellation commands identify the corresponding operation, so a prior settlement cannot
+acknowledge or cancel a later run. Native shutdown
+and stdin EOF wait for accepted abort responses before stopping the worker.
+
 RPC manual compaction emits `compaction_start` and `compaction_end` before
 the command response. Failures use Pi's event diagnostic, and cancellation
 reports `aborted: true` without `errorMessage`. A pending `abort` response
@@ -3313,6 +3333,29 @@ theme's syntax roles, and unknown languages use its plain code-block color.
 Paragraphs are separated from following code blocks as well. TypeScript and
 TSX fences use Syntect's JavaScript grammar as a fallback, so shared syntax is
 highlighted but TypeScript-specific tokens can differ from Pi's highlighter.
+Fenced code displays the full info string on the opening row, including options
+such as `rust title="demo"`. As in Pi, syntax highlighting uses a recognized
+language name and falls back to the plain code-block color when the full info
+string is unrecognized. Long fence labels wrap at word boundaries, including
+labels containing search-only U+0085, which remains searchable and is omitted
+from terminal output. Whitespace removed by wrapping remains in the search
+corpus when it separates U+0085 from adjacent words. ANSI sequences in fence
+labels do not contribute display columns or search text. Pi-rs translates
+SGR styles and colors and supported OSC 8 links to styled spans, including
+across wraps. OSC 8 links retain their BEL or ST terminator and up to 256
+UTF-8 bytes of parameters. Longer parameter strings are omitted while the
+destination remains clickable, bounding the data repeated on each wrapped row.
+Upstream repeats the full parameters on every row. Literal SGR RGB colors remain truecolor in indexed mode, while theme RGB
+colors use the terminal's configured color mode. A grapheme split by an ANSI
+sequence takes its first code point's style. Screen clearing, window titles,
+APC, and incomplete escapes in streamed labels are suppressed. Pi-rs keeps its existing
+Mermaid detection on the parser-decoded first word, including
+character references such as `mermaid&#32;title=demo`. Pi currently checks
+the undecoded info string.
+[Pi fence renderer](https://github.com/earendil-works/pi/blob/915ef5596ecd4e3c39f6837c9760a08c6d2fccf1/packages/tui/src/components/markdown.ts#L647-L667)
+[Pi Mermaid detection](https://github.com/earendil-works/pi/blob/915ef5596ecd4e3c39f6837c9760a08c6d2fccf1/packages/coding-agent/src/modes/interactive/components/mermaid.ts#L16-L18)
+[Pi syntax highlighting](https://github.com/earendil-works/pi/blob/17641b3082a01a55ce03cc9b3096b8aa70a0928a/packages/coding-agent/src/modes/interactive/theme/theme.ts#L936-L954)
+
 Empty fenced blocks retain one content row.
 `markdown.codeBlockIndent` sets the terminal prefix on transcript message code rows,
 including code nested in a quote or list. The default is two spaces and an
@@ -3952,9 +3995,13 @@ version replacement, cross-scope revision overrides, inherited resource deltas,
 deleted-source cleanup and the existing transient/offline behaviors.
 
 Package updates reconcile both user and trusted-project declarations even when
-the project shadows a different revision of the same source. Exact duplicate
-sources share a cache and are updated once; transient command-line packages are
-refreshed through startup rather than persisted update.
+the project shadows a different revision of the same source. A project
+`autoload: false` declaration with a matching user package applies resource
+filters to the user install, so `pi update` updates the user source and skips
+the project declaration. Project declarations without a matching user package
+remain eligible for update. This follows [upstream package update selection](https://github.com/earendil-works/pi/blob/153cf33133cc682c5a8cfb1c0965d36a4e82d7a0/packages/coding-agent/src/core/package-manager.ts#L1196-L1214).
+pi-rs has no separate package update availability check. Exact duplicate sources
+share a cache and update once. Startup refreshes transient command-line packages.
 
 ### MCP reconnect checkpoint
 
@@ -8520,6 +8567,9 @@ so a GUI can report the failure and keep the user's original input.
 from explicitly granted absolute files without parent components. It shares schema validation and color
 resolution with the interactive frontend and exposes each name, source path and
 resolved color roles without selecting a theme or probing the terminal.
+Palette indices use the numeric value of a JSON number, including integral
+decimal and exponent spellings such as `16.0` and `2.55e2`, whether supplied
+as a color or through a theme variable. Indices must be integers in 0–255.
 `ThemeReadGrants::load_with_directories` also accepts explicitly granted absolute
 directories without parent components. As in Pi's
 [explicit theme directory loader](https://github.com/earendil-works/pi/blob/c11a73bfba1310dc4075ad836254ea87003f409b/packages/coding-agent/src/core/resource-loader.ts#L1126),
