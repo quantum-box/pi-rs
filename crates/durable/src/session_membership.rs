@@ -129,6 +129,10 @@ impl ForkMembershipProof {
         })
     }
 
+    pub(crate) fn parent(&self) -> Uuid {
+        self.parent
+    }
+
     pub(crate) fn append_to(
         &self,
         child: Uuid,
