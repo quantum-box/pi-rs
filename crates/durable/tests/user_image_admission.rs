@@ -586,6 +586,210 @@ struct ImageHostAdapter {
     inner: Adapter,
 }
 
+#[cfg(unix)]
+struct KillImageHostTool(ImageHostTool);
+
+#[cfg(unix)]
+#[async_trait]
+impl pi_rs_core::Tool for KillImageHostTool {
+    fn spec(&self) -> pi_rs_core::ToolSpec {
+        pi_rs_core::Tool::spec(&self.0)
+    }
+    async fn invoke(&self, _: Value, _: pi_rs_core::ToolContext) -> pi_rs_core::Outcome {
+        unreachable!()
+    }
+}
+
+#[cfg(unix)]
+#[async_trait]
+impl pi_rs_durable::async_task_tool::DurableAsyncTool for KillImageHostTool {
+    async fn execute_durable(
+        &self,
+        input: Value,
+        context: pi_rs_core::ToolContext,
+        resume: pi_rs_durable::async_task_tool::DurableToolResume,
+        host: &dyn pi_rs_durable::async_task_tool::DurableTaskHost,
+    ) -> Result<pi_rs_durable::async_task_tool::DurableToolStep, String> {
+        let _staged = pi_rs_durable::async_task_tool::DurableAsyncTool::execute_durable(
+            &self.0, input, context, resume, host,
+        )
+        .await?;
+        let marker = std::path::PathBuf::from(std::env::var_os("PI_HOST_IMAGE_READY").unwrap());
+        let temporary = marker.with_extension("tmp");
+        std::fs::write(&temporary, b"staged").map_err(|error| error.to_string())?;
+        std::fs::rename(temporary, marker).map_err(|error| error.to_string())?;
+        std::future::pending().await
+    }
+}
+
+#[cfg(unix)]
+fn checkpointable_image_recovery_setup(
+    stop_after_staging: bool,
+    processor: Arc<Processor>,
+) -> (Options, pi_rs_durable::task_scheduler::Registry) {
+    use pi_rs_durable::async_task_tool::{
+        DurableAsyncTool, ReplaySafeAuthorization, register_conversation_replay_safe_durable_tool,
+    };
+    let base = ImageHostTool {
+        admission: Arc::new(UserImageAdmission::new(processor)),
+        fail_after_staging: false,
+        target: Arc::default(),
+        entered: Arc::default(),
+    };
+    let host: Arc<dyn DurableAsyncTool> = if stop_after_staging {
+        Arc::new(KillImageHostTool(base))
+    } else {
+        Arc::new(base)
+    };
+    let mut registry = pi_rs_durable::task_scheduler::Registry::default();
+    let tool = register_conversation_replay_safe_durable_tool(
+        &mut registry,
+        host,
+        "image-host-v1",
+        1,
+        vec![],
+        ReplaySafeAuthorization::host_attests_replay_safe(),
+    )
+    .unwrap();
+    let mut options = options();
+    options.tools.push(tool.register());
+    (options, registry)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn checkpointable_image_kill_worker() {
+    let Some(dir) = std::env::var_os("PI_HOST_IMAGE_KILL_DIR") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let (options, registry) =
+        checkpointable_image_recovery_setup(true, Arc::new(Processor::default()));
+    let adapter = Arc::new(ImageHostAdapter {
+        calls: 0.into(),
+        inner: Adapter::default(),
+    });
+    let mut owner = pi_rs_durable::runtime::RuntimeOwner::open_with_provider_adapter(
+        dir.join("db"),
+        options,
+        Default::default(),
+        registry,
+        adapter,
+    )
+    .unwrap();
+    let scheduler = owner.scheduler_mut();
+    let id = scheduler.create_conversation(config("first")).unwrap();
+    scheduler.select_provider_adapter(id, true).unwrap();
+    std::fs::write(dir.join("conversation"), id.to_string()).unwrap();
+    scheduler.submit(id, None, "start".into()).unwrap();
+    std::future::pending::<()>().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn killed_checkpointable_tool_image_replays_once_after_reopen() {
+    struct Kill(std::process::Child);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("ready");
+    let mut child = Kill(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "checkpointable_image_kill_worker"])
+            .env("PI_HOST_IMAGE_KILL_DIR", dir.path())
+            .env("PI_HOST_IMAGE_READY", &marker)
+            .spawn()
+            .unwrap(),
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while !marker.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("worker never staged the image");
+    child.0.kill().unwrap();
+    child.0.wait().unwrap();
+    let id: Uuid = std::fs::read_to_string(dir.path().join("conversation"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let path = dir.path().join("db");
+    {
+        let h = Harness::open_paused(&path, options()).unwrap();
+        assert!(
+            !h.conversation(id)
+                .unwrap()
+                .submissions
+                .iter()
+                .any(|input| input.request_id.as_deref() == Some("image-from-tool"))
+        );
+    }
+    let processor = Arc::new(Processor::default());
+    let (runtime_options, registry) = checkpointable_image_recovery_setup(false, processor.clone());
+    let adapter = Arc::new(ImageHostAdapter {
+        calls: 1.into(),
+        inner: Adapter::default(),
+    });
+    let mut owner = pi_rs_durable::runtime::RuntimeOwner::open_with_provider_adapter(
+        &path,
+        runtime_options,
+        Default::default(),
+        registry,
+        adapter,
+    )
+    .unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        owner.scheduler_mut().wait(id),
+    )
+    .await
+    .expect("recovered conversation did not settle")
+    .unwrap();
+    let state = owner.scheduler().conversation(id).unwrap();
+    let inputs: Vec<_> = state
+        .submissions
+        .iter()
+        .filter(|input| input.request_id.as_deref() == Some("image-from-tool"))
+        .collect();
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(
+        inputs[0].input_blocks.as_ref().unwrap().blocks[0]["data"],
+        "bmV3"
+    );
+    assert_eq!(
+        inputs[0].input_entry.as_ref().unwrap().entry.data,
+        Some(json!(null))
+    );
+    let message_id = inputs[0].input_entry.as_ref().unwrap().message_id;
+    assert_eq!(processor.0.lock().unwrap().as_slice(), &[12]);
+    owner.shutdown().await.unwrap();
+    let reopened = Harness::open_paused(&path, options()).unwrap();
+    let state = reopened.conversation(id).unwrap();
+    let inputs: Vec<_> = state
+        .submissions
+        .iter()
+        .filter(|input| input.request_id.as_deref() == Some("image-from-tool"))
+        .collect();
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(
+        inputs[0].input_entry.as_ref().unwrap().message_id,
+        message_id
+    );
+    assert_eq!(
+        inputs[0].input_entry.as_ref().unwrap().entry.data,
+        Some(json!(null))
+    );
+    assert_eq!(
+        inputs[0].input_blocks.as_ref().unwrap().blocks[0]["data"],
+        "bmV3"
+    );
+}
+
 #[async_trait]
 impl ProviderAdapter for ImageHostAdapter {
     fn id(&self) -> &str {
