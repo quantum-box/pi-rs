@@ -120,7 +120,17 @@ impl Conversation {
 
     fn event(&mut self, view: &mut View, args: &mut Cli, event: Value) {
         if self.awaiting_history
-            && matches!(event["type"].as_str(), Some("message_start" | "message_update" | "message_end" | "tool_execution_start" | "tool_execution_update" | "tool_execution_end"))
+            && matches!(
+                event["type"].as_str(),
+                Some(
+                    "message_start"
+                        | "message_update"
+                        | "message_end"
+                        | "tool_execution_start"
+                        | "tool_execution_update"
+                        | "tool_execution_end"
+                )
+            )
         {
             self.pending_events.push(event);
             return;
@@ -168,10 +178,16 @@ impl Conversation {
                             for message in messages {
                                 append_message(view, message);
                             }
-                            if !preserve_scrollback && let Some(warning) = &self.keybindings_warning {
+                            if !preserve_scrollback && let Some(warning) = &self.keybindings_warning
+                            {
                                 view.append(&format!("Warning: {warning}"));
                             }
-                            self.finish_history(view, args, messages, event["data"]["durableUserEventWatermark"].as_u64());
+                            self.finish_history(
+                                view,
+                                args,
+                                messages,
+                                event["data"]["durableUserEventWatermark"].as_u64(),
+                            );
                         } else {
                             self.finish_history(view, args, &[], None);
                         }
@@ -210,33 +226,59 @@ impl Conversation {
         }
     }
 
-    fn finish_history(&mut self, view: &mut View, args: &mut Cli, history: &[Value], watermark: Option<u64>) {
+    fn finish_history(
+        &mut self,
+        view: &mut View,
+        args: &mut Cli,
+        history: &[Value],
+        watermark: Option<u64>,
+    ) {
         self.awaiting_history = false;
         let pending = std::mem::take(&mut self.pending_events);
-        let completed: Vec<&Value> = pending.iter().filter_map(|event| {
-            if watermark.is_some() && event["durableUserEventSequence"].as_u64().is_some() { return None; }
-            match (event["type"].as_str(), event["message"]["role"].as_str()) {
-                (Some("message_start"), Some("user")) | (Some("message_end"), Some("assistant")) => Some(&event["message"]),
-                _ => None,
-            }
-        }).collect();
-        let overlap = (0..=completed.len().min(history.len())).rev().find(|&count| {
-            history[history.len() - count..].iter().zip(&completed[..count]).all(|(a, b)| a == *b)
-        }).unwrap_or(0);
+        let completed: Vec<&Value> = pending
+            .iter()
+            .filter_map(|event| {
+                if watermark.is_some() && event["durableUserEventSequence"].as_u64().is_some() {
+                    return None;
+                }
+                match (event["type"].as_str(), event["message"]["role"].as_str()) {
+                    (Some("message_start"), Some("user"))
+                    | (Some("message_end"), Some("assistant")) => Some(&event["message"]),
+                    _ => None,
+                }
+            })
+            .collect();
+        let overlap = (0..=completed.len().min(history.len()))
+            .rev()
+            .find(|&count| {
+                history[history.len() - count..]
+                    .iter()
+                    .zip(&completed[..count])
+                    .all(|(a, b)| a == *b)
+            })
+            .unwrap_or(0);
         let mut remaining = overlap;
         for event in pending {
-            if event["type"] == "message_start" && event["message"]["role"] == "user"
-                && let (Some(sequence), Some(watermark)) = (event["durableUserEventSequence"].as_u64(), watermark)
+            if event["type"] == "message_start"
+                && event["message"]["role"] == "user"
+                && let (Some(sequence), Some(watermark)) =
+                    (event["durableUserEventSequence"].as_u64(), watermark)
             {
-                if sequence <= watermark { continue; }
+                if sequence <= watermark {
+                    continue;
+                }
                 self.event(view, args, event);
                 continue;
             }
-            let completed = matches!((event["type"].as_str(), event["message"]["role"].as_str()),
-                (Some("message_start"), Some("user")) | (Some("message_end"), Some("assistant")));
+            let completed = matches!(
+                (event["type"].as_str(), event["message"]["role"].as_str()),
+                (Some("message_start"), Some("user")) | (Some("message_end"), Some("assistant"))
+            );
             if completed && remaining > 0 {
                 remaining -= 1;
-                if event["message"]["role"] == "assistant" { view.streaming.clear(); }
+                if event["message"]["role"] == "assistant" {
+                    view.streaming.clear();
+                }
                 continue;
             }
             self.event(view, args, event);
@@ -526,7 +568,10 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
     worker.send(json!({"type":"get_state"}))?;
     worker.send(json!({"type":"get_messages"}))?;
     let mut view = prepare_view(&mut args)?;
-    let mut conversation = Conversation { awaiting_history: true, ..Default::default() };
+    let mut conversation = Conversation {
+        awaiting_history: true,
+        ..Default::default()
+    };
     #[cfg(any(unix, windows))]
     let _pending_colors = crate::ui::theme::PendingTerminalColors::new();
     let mut theme = load_resolved_theme(
@@ -723,15 +768,29 @@ mod tests {
         let mut args = Cli::try_parse_from(["pi"]).unwrap();
         args.tui_mode = Some(TuiMode::Regular);
         let mut view = View::default();
-        let mut conversation = Conversation { awaiting_history: true, ..Default::default() };
-        let message = json!({"role":"user","content":[{"type":"text","text":"same"}],"timestamp":0});
+        let mut conversation = Conversation {
+            awaiting_history: true,
+            ..Default::default()
+        };
+        let message =
+            json!({"role":"user","content":[{"type":"text","text":"same"}],"timestamp":0});
         for sequence in [1, 2] {
             conversation.event(&mut view, &mut args, json!({"type":"message_start", "message":message, "durableUserEventSequence":sequence}));
         }
         assert!(view.lines.is_empty());
-        conversation.event(&mut view, &mut args, json!({"type":"response", "command":"get_messages", "success":true,
-            "data":{"messages":[message],"durableUserEventWatermark":1}}));
-        assert_eq!(view.lines.iter().filter(|entry| matches!(entry, Entry::User(_))).count(), 2);
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"response", "command":"get_messages", "success":true,
+            "data":{"messages":[message],"durableUserEventWatermark":1}}),
+        );
+        assert_eq!(
+            view.lines
+                .iter()
+                .filter(|entry| matches!(entry, Entry::User(_)))
+                .count(),
+            2
+        );
     }
 
     #[test]
