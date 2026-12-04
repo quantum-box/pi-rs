@@ -2684,10 +2684,17 @@ fn fence_label(info: &str, theme: &Theme, hyperlinks: bool) -> Vec<Span> {
                     } else {
                         "\x1b\\"
                     };
+                    // Long parameters are repeated on every wrapped row.
+                    // Keep the destination usable while bounding that output.
+                    const MAX_OSC8_PARAMS_BYTES: usize = 256;
                     style.osc8 = style.hyperlink.as_ref().and_then(|_| {
                         (!params.chars().any(char::is_control)).then(|| {
                             Arc::new(Osc8 {
-                                params: params.to_owned(),
+                                params: if params.len() <= MAX_OSC8_PARAMS_BYTES {
+                                    params.to_owned()
+                                } else {
+                                    String::new()
+                                },
                                 terminator,
                             })
                         })
@@ -2854,8 +2861,8 @@ fn fence_escape(source: &str) -> (char, &str, &str) {
 
 fn apply_fence_sgr(style: &mut Span, params: &str) {
     let mut normalized = String::new();
-    for part in params.split(';') {
-        if !normalized.is_empty() {
+    for (index, part) in params.split(';').enumerate() {
+        if index > 0 {
             normalized.push(';');
         }
         if part.contains(':') {
@@ -5373,6 +5380,125 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn fence_ansi_empty_sgr_parameters_reset_attributes() {
+        let theme = Theme::system();
+        for (parameters, expected_color, bold, background) in [
+            (";31", Color::AnsiValue(1), false, None),
+            (";;31", Color::AnsiValue(1), false, None),
+            ("1;;31", Color::AnsiValue(1), false, None),
+            (";1;31", Color::AnsiValue(1), true, None),
+            ("31;", Color::Reset, false, None),
+            (";", Color::Reset, false, None),
+            (";38:2::1:2:3", Color::Rgb { r: 1, g: 2, b: 3 }, false, None),
+        ] {
+            let source = format!("```x \x1b[1;44mA\x1b[{parameters}mB\nbody\n```");
+            for width in [1, 80] {
+                let lines = markdown(&source, &theme, width);
+                let spans = || lines.iter().flat_map(|line| &line.spans);
+                let first = spans().find(|span| span.text == "A").unwrap();
+                assert!(first.bold);
+                assert_eq!(first.background, Some(Color::AnsiValue(4)));
+                let second = spans().find(|span| span.text == "B").unwrap();
+                assert_eq!(
+                    (second.color, second.bold, second.background),
+                    (expected_color, bold, background),
+                    "{parameters} at width {width}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fence_osc8_bounds_parameters_and_preserves_links() {
+        let theme = Theme::system();
+        for (params, retained) in [
+            ("id=".to_owned() + &"p".repeat(253), true),
+            ("id=".to_owned() + &"p".repeat(254), false),
+            ("id=".to_owned() + &"界".repeat(85), false),
+        ] {
+            for terminator in ["\x07", "\x1b\\"] {
+                let source = format!(
+                    "```x \x1b]8;{params};https://example.test{terminator}hello world\x1b]8;;{terminator}\nbody\n```"
+                );
+                let lines = markdown_at_depth(
+                    &source,
+                    &theme,
+                    8,
+                    0,
+                    super::super::mermaid::Mermaid::Off,
+                    true,
+                    false,
+                );
+                let linked: Vec<_> = lines
+                    .iter()
+                    .filter(|line| line.spans.iter().any(|span| span.hyperlink.is_some()))
+                    .collect();
+                assert_eq!(linked.len(), 2);
+                for line in linked {
+                    let mut bytes = Vec::new();
+                    line.draw(&mut bytes, 8, ColorMode::TrueColor).unwrap();
+                    let output = String::from_utf8(bytes).unwrap();
+                    let expected_params = if retained { params.as_str() } else { "" };
+                    assert!(
+                        output.contains(&format!(
+                            "\x1b]8;{expected_params};https://example.test{terminator}"
+                        )),
+                        "{output:?}"
+                    );
+                    assert!(output.contains(&format!("\x1b]8;;{terminator}")));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fence_osc8_large_parameters_scale_linearly() {
+        let theme = Theme::system();
+        let mut sizes = Vec::new();
+        for length in [10_000, 20_000, 40_000] {
+            let source = format!(
+                "```x \x1b]8;id={};https://example.test\x07{}\x1b]8;;\x07\nbody\n```",
+                "p".repeat(length),
+                "a".repeat(length)
+            );
+            let start = std::time::Instant::now();
+            let lines = markdown_at_depth(
+                &source,
+                &theme,
+                80,
+                0,
+                super::super::mermaid::Mermaid::Off,
+                true,
+                false,
+            );
+            let mut output = Vec::new();
+            for line in &lines {
+                line.draw(&mut output, 80, ColorMode::TrueColor).unwrap();
+            }
+            eprintln!(
+                "label length={length}, rows={}, output={} bytes, elapsed={:?}",
+                lines.len(),
+                output.len(),
+                start.elapsed()
+            );
+            assert!(output.len() < length * 8);
+            assert!(
+                output
+                    .windows(b"https://example.test".len())
+                    .any(|part| part == b"https://example.test")
+            );
+            assert!(
+                !output
+                    .windows(64)
+                    .any(|part| part.iter().all(|byte| *byte == b'p'))
+            );
+            sizes.push(output.len());
+        }
+        assert!(sizes[1] < sizes[0] * 3);
+        assert!(sizes[2] < sizes[1] * 3);
     }
 
     #[test]

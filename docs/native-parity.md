@@ -3296,8 +3296,10 @@ from terminal output. Whitespace removed by wrapping remains in the search
 corpus when it separates U+0085 from adjacent words. ANSI sequences in fence
 labels do not contribute display columns or search text. Pi-rs translates
 SGR styles and colors and supported OSC 8 links to styled spans, including
-across wraps. OSC 8 links retain their parameters and BEL or ST terminator.
-Literal SGR RGB colors remain truecolor in indexed mode, while theme RGB
+across wraps. OSC 8 links retain their BEL or ST terminator and up to 256
+UTF-8 bytes of parameters. Longer parameter strings are omitted while the
+destination remains clickable, bounding the data repeated on each wrapped row.
+Upstream repeats the full parameters on every row. Literal SGR RGB colors remain truecolor in indexed mode, while theme RGB
 colors use the terminal's configured color mode. A grapheme split by an ANSI
 sequence takes its first code point's style. Screen clearing, window titles,
 APC, and incomplete escapes in streamed labels are suppressed. Pi-rs keeps its existing
