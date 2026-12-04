@@ -16,15 +16,36 @@ cargo run --locked -p pi-rs-ollama --example sdk_chat
 
 Set `PI_RS_EXAMPLE_MODEL` to select a different installed model.
 
+## Install
+
+Install Rust 1.89 or newer with [rustup](https://rustup.rs/), then run the
+following commands. Cargo builds `pi` from source, which can take several minutes.
+
+```sh
+cargo install --locked --git https://github.com/quantum-box/pi-rs.git pi-rs-workbench --bin pi
+pi --version
+```
+
+If your shell cannot find `pi`, add Cargo's bin directory to your `PATH`.
+The default is `~/.cargo/bin` on macOS and Linux and
+`%USERPROFILE%\.cargo\bin` on Windows.
+
+To install from an existing checkout, run this from the repository root.
+
+```sh
+cargo install --locked --path crates/workbench --bin pi
+```
+
 ## Interactive terminal
+
+Start `pi` in the project directory you want to work in. To use a local model,
+start Ollama and run the following commands.
 
 ```sh
 ollama pull qwen2.5:7b
-cargo run --locked -p pi-rs-workbench --bin pi -- --model qwen2.5:7b
+pi --provider ollama --model qwen2.5:7b
 ```
 
-Or install the local command with
-`cargo install --locked --path crates/workbench --bin pi`, then run `pi`.
 Sessions are saved under `~/.pi-rs/sessions/`, grouped by working directory.
 `PI_RS_HOME` changes the storage root. `pi --continue` reopens the latest session
 for the working directory, and `pi --session <path>` opens an explicit session.
