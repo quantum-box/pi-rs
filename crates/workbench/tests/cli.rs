@@ -11787,7 +11787,7 @@ else:
         "http://{}/v1/chat/completions",
         listener.local_addr().unwrap()
     );
-    let server = std::thread::spawn(move || {
+    let serve_model = move || {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             let (mut socket, _) = loop {
@@ -11841,7 +11841,8 @@ else:
             write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{response}", response.len()).unwrap();
             break;
         }
-    });
+    };
+    let stderr_path = root.path().join("stderr");
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_pi"))
         .current_dir(root.path())
         .env("PI_RS_HOME", root.path().join("home"))
@@ -11862,24 +11863,55 @@ else:
         .args(["--mode", "json", "same input"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(std::fs::File::create(&stderr_path).unwrap())
         .kill_on_drop(true)
         .spawn()
         .unwrap();
     let mut stdout = tokio::io::BufReader::new(child.stdout.take().unwrap());
-    // The second hook cannot finish until stdout has delivered the first
-    // commit. A post-startup batch would block here with the gate still shut.
-    let mut transcript = String::new();
-    tokio::time::timeout(Duration::from_secs(7), async {
+    let diagnostics = |transcript: &str| {
+        let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+        format!("stdout: {transcript:?}; stderr: {stderr}")
+    };
+    let started = Instant::now();
+    tokio::time::timeout(Duration::from_secs(30), async {
         while !gate.with_extension("waiting").exists() {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!(
+                    "JSON process exited during startup ({status}); {}",
+                    diagnostics("")
+                );
+            }
             tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        for _ in 0..2 {
-            assert_ne!(stdout.read_line(&mut transcript).await.unwrap(), 0);
         }
     })
     .await
-    .expect("session header and first entry must arrive while the next hook is blocked");
+    .unwrap_or_else(|error| {
+        panic!(
+            "JSON startup hook did not reach its gate after {:?}: {error}; {}",
+            started.elapsed(),
+            diagnostics("")
+        )
+    });
+
+    // Keep the second hook blocked until stdout delivers the first commit.
+    let mut transcript = String::new();
+    tokio::time::timeout(Duration::from_secs(7), async {
+        for _ in 0..2 {
+            assert_ne!(
+                stdout.read_line(&mut transcript).await.unwrap(),
+                0,
+                "JSON stdout closed while the next hook was blocked; {}",
+                diagnostics(&transcript)
+            );
+        }
+    })
+    .await
+    .unwrap_or_else(|error| {
+        panic!(
+            "session header and first entry must arrive while the next hook is blocked: {error}; {}",
+            diagnostics(&transcript)
+        )
+    });
     let startup: Vec<Value> = transcript
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
@@ -11887,27 +11919,21 @@ else:
     assert_eq!(startup[0]["type"], "session");
     assert_eq!(startup[1]["type"], "entry_appended");
     assert_eq!(startup[1]["entry"]["customType"], "lifecycle");
+    let server = std::thread::spawn(serve_model);
     std::fs::write(&gate, "").unwrap();
-    let (_, output) = tokio::time::timeout(Duration::from_secs(25), async {
-        tokio::try_join!(
-            stdout.read_to_string(&mut transcript),
-            child.wait_with_output()
-        )
+    let (_, status) = tokio::time::timeout(Duration::from_secs(25), async {
+        tokio::try_join!(stdout.read_to_string(&mut transcript), child.wait())
     })
     .await
     .unwrap()
     .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(status.success(), "{}", diagnostics(&transcript));
     server.join().unwrap();
     let events: Vec<Value> = transcript
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    let stderr = String::from_utf8(output.stderr).unwrap();
+    let stderr = std::fs::read_to_string(&stderr_path).unwrap();
     assert_eq!(
         stderr.contains("startup fixture failure"),
         fail_startup,
@@ -12135,6 +12161,7 @@ else:
 "##).unwrap();
     std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
     let session_path = root.path().join("session.jsonl");
+    let stderr_path = root.path().join("stderr");
     let mut child = Command::new(env!("CARGO_BIN_EXE_pi"))
         .current_dir(root.path())
         .env("PI_RS_HOME", root.path())
@@ -12151,7 +12178,7 @@ else:
         .arg(&extension)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(std::fs::File::create(&stderr_path).unwrap())
         .spawn()
         .unwrap();
     let mut input = child.stdin.take().unwrap();
@@ -12167,6 +12194,32 @@ else:
             }
         }
     });
+    let mut wait_for_response = |id: &str, timeout: Duration| {
+        let started = Instant::now();
+        let mut last_event = None;
+        loop {
+            let remaining = timeout.saturating_sub(started.elapsed());
+            let event = receive.recv_timeout(remaining).unwrap_or_else(|error| {
+                let _ = child.kill();
+                let status = child.wait();
+                let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+                panic!(
+                    "RPC {id} response missing after {:?}: {error}; status: {status:?}; last event: {last_event:?}; stderr: {stderr}",
+                    started.elapsed()
+                );
+            });
+            if event["type"] == "response" && event["id"] == id {
+                return event;
+            }
+            last_event = Some(event);
+        }
+    };
+    // get_commands starts the extension worker that will handle bash.
+    writeln!(input, "{}", json!({"type":"get_commands","id":"startup"})).unwrap();
+    input.flush().unwrap();
+    let startup = wait_for_response("startup", Duration::from_secs(30));
+    assert_eq!(startup["success"], true, "{startup}");
+
     writeln!(
         input,
         "{}",
@@ -12174,27 +12227,17 @@ else:
     )
     .unwrap();
     input.flush().unwrap();
-    loop {
-        let event = receive
-            .recv_timeout(Duration::from_secs(15))
-            .unwrap_or_else(|error| {
-                let _ = child.kill();
-                panic!("streamed shell timed out: {error}")
-            });
-        if event["type"] == "response" && event["id"] == "shell" {
-            assert_eq!(event["success"], true, "{event}");
-            assert_eq!(event["data"]["output"], "beforeafter");
-            break;
-        }
-    }
+    let response = wait_for_response("shell", Duration::from_secs(15));
+    assert_eq!(response["success"], true, "{response}");
+    assert_eq!(response["data"]["output"], "beforeafter");
     writeln!(input, "{{\"type\":\"shutdown\"}}").unwrap();
     drop(input);
-    let output = child.wait_with_output().unwrap();
+    let status = child.wait().unwrap();
     reader.join().unwrap();
     assert!(
-        output.status.success(),
+        status.success(),
         "{}",
-        String::from_utf8_lossy(&output.stderr)
+        std::fs::read_to_string(&stderr_path).unwrap()
     );
     let session = Session::open(session_path).unwrap();
     assert_eq!(session.queued_custom_messages().len(), 1);
