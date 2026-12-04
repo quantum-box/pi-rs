@@ -1521,6 +1521,8 @@ async fn run_worker(
             &request,
             Request::BranchSummary { .. } | Request::Compact { .. }
         );
+        #[cfg(debug_assertions)]
+        let test_pause_after_trigger = matches!(&request, Request::TriggerCustom { .. });
         let resume_queued = matches!(
             &request,
             Request::Prompt { .. }
@@ -2171,11 +2173,27 @@ async fn run_worker(
         output(
             json!({"type":"agent_settled","success":result.is_ok(),"aborted":matches!(result, Err(Error::Cancelled)),"started":started,"preflight":agent_preflight,"_rpc_operation":rpc_operation}),
         );
+        #[cfg(debug_assertions)]
+        if test_pause_after_trigger
+            && let Some(path) = std::env::var_os("PI_RS_TEST_RPC_TRIGGER_SETTLED_GATE")
+        {
+            let path = PathBuf::from(path);
+            let _ = std::fs::write(path.join("trigger-settled"), "");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !path.join("release-trigger").exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
         if let Some(id) = compact_response {
             if let (Some(phase), Some(operation)) = (&rpc_phase, rpc_operation) {
                 phase.set_phase(operation, 0);
             }
-            control_response("compact", id, result.map(|_| compact_result));
+            control_response_with_operation(
+                "compact",
+                id,
+                result.map(|_| compact_result),
+                rpc_operation,
+            );
         }
     }
     while let Ok(request) = requests.try_recv() {
@@ -3374,7 +3392,19 @@ fn control_response(
     id: Option<serde_json::Value>,
     result: Result<serde_json::Value>,
 ) {
+    control_response_with_operation(command, id, result, None);
+}
+
+fn control_response_with_operation(
+    command: &str,
+    id: Option<serde_json::Value>,
+    result: Result<serde_json::Value>,
+    operation: Option<u64>,
+) {
     let mut response = json!({"type":"response","command":command,"success":result.is_ok()});
+    if let Some(operation) = operation {
+        response["_rpc_operation"] = json!(operation);
+    }
     if let Some(id) = id {
         response["id"] = id;
     }

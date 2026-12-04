@@ -214,9 +214,15 @@ pub(super) fn run(
                     {
                         event["_rpc_operation"].as_u64()
                     }
-                    Some("response") if event["command"] == "compact" => pending_compact
-                        .as_ref()
-                        .and_then(|request| request["_rpc_operation"].as_u64()),
+                    Some("response")
+                        if event["command"] == "compact"
+                            && is_compaction_operation(
+                                &pending_compact,
+                                event["_rpc_operation"].as_u64(),
+                            ) =>
+                    {
+                        event["_rpc_operation"].as_u64()
+                    }
                     _ => None,
                 };
                 forward_event(
@@ -732,11 +738,20 @@ pub(super) fn run(
                 response(&request, Ok(None))?;
                 continue;
             }
-            if phase == 0 && active.rpc_settlement_pending(operation) {
+            let reserved = active.rpc_pending_submission();
+            if phase == 0
+                && active.rpc_settlement_pending(operation)
+                && reserved.is_none_or(|reserved| reserved == operation)
+            {
                 pending_aborts.push((operation, request));
                 continue;
             }
-            if phase != 0 {
+            let operation = if phase == 0 {
+                reserved.unwrap_or(operation)
+            } else {
+                operation
+            };
+            if phase != 0 || reserved == Some(operation) {
                 if !pending_aborts.iter().any(|(id, _)| *id == operation)
                     && let Err(error) =
                         active.send(json!({"type":"cancel_rpc","operation":operation}))
@@ -768,9 +783,9 @@ pub(super) fn run(
             continue;
         }
         if request["type"] == "set_thinking_level"
-            && let Some(active) = worker.as_mut().filter(|active| {
-                (active.busy || active.rpc_phase().1 != 0) && pending_compact.is_none()
-            })
+            && let Some(active) = worker
+                .as_mut()
+                .filter(|active| active.operation_busy() && pending_compact.is_none())
         {
             match begin_live_thinking(&request, active, &mut args, live_prompt) {
                 Ok(pending) => pending_thinking = pending,
@@ -1045,7 +1060,7 @@ fn submit_prompt(request: &Value, args: &Cli, worker: &mut Option<Worker>) -> Re
         "follow_up" => Some(InputKind::FollowUp),
         _ if worker
             .as_ref()
-            .is_some_and(|worker| worker.busy || worker.rpc_phase().1 != 0) =>
+            .is_some_and(|worker| worker.operation_busy()) =>
         {
             match request["streamingBehavior"].as_str() {
                 Some("steer") => Some(InputKind::Steer),
@@ -2105,7 +2120,7 @@ pub(super) fn snapshot_command(name: &str) -> bool {
 }
 
 fn state_flags(args: &Cli, worker: &Option<Worker>) -> Result<Value> {
-    let mut state = json!({"isStreaming":worker.as_ref().is_some_and(|worker| (worker.busy || worker.rpc_phase().1 != 0) && !worker.compacting && !worker.retrying),"isCompacting":worker.as_ref().is_some_and(|worker| worker.busy && worker.compacting),"isBashRunning":worker.as_ref().is_some_and(|worker| worker.bashing),"model":model_value(args, &args.provider, &args.model),"thinkingLevel":args.thinking.as_deref().unwrap_or("off")});
+    let mut state = json!({"isStreaming":worker.as_ref().is_some_and(|worker| (worker.operation_busy()) && !worker.compacting && !worker.retrying),"isCompacting":worker.as_ref().is_some_and(|worker| worker.busy && worker.compacting),"isBashRunning":worker.as_ref().is_some_and(|worker| worker.bashing),"model":model_value(args, &args.provider, &args.model),"thinkingLevel":args.thinking.as_deref().unwrap_or("off")});
     if !args.no_session {
         state["sessionFile"] = json!(args.session);
     }
@@ -2740,7 +2755,7 @@ fn session_tree(session: &Session) -> Vec<Value> {
 fn busy(worker: &Option<Worker>) -> bool {
     worker
         .as_ref()
-        .is_some_and(|worker| worker.busy || worker.bashing || worker.rpc_phase().1 != 0)
+        .is_some_and(|worker| worker.operation_busy() || worker.bashing)
 }
 
 // Native extensions identify themselves by ID, whereas Pi identifies a
@@ -2830,13 +2845,21 @@ fn forward_event(
             emit(event)
         }
         Some("response") if event["command"] == "compact" => {
-            let operation = pending_compact
-                .take()
-                .and_then(|request| request["_rpc_operation"].as_u64());
-            *busy = false;
-            emit(manual_compaction_end(&event, stream.aborted()))?;
-            emit(event)?;
-            respond_to_aborts(pending_aborts, operation)?;
+            let operation = event["_rpc_operation"].as_u64();
+            let matches_pending = is_compaction_operation(pending_compact, operation);
+            let mut event = event;
+            if let Some(fields) = event.as_object_mut() {
+                fields.remove("_rpc_operation");
+            }
+            if matches_pending {
+                pending_compact.take();
+                *busy = false;
+                emit(manual_compaction_end(&event, stream.aborted()))?;
+                emit(event)?;
+                respond_to_aborts(pending_aborts, operation)?;
+            } else {
+                emit(event)?;
+            }
             Ok(())
         }
         Some("backend_ready" | "bash_execution_start" | "resources_discovered") => Ok(()),
@@ -4341,9 +4364,22 @@ mod tests {
         assert!(busy);
         assert!(compact.is_some());
         assert_eq!(abort[0].1["id"], "during-compaction");
+        forward_event(
+            json!({"type":"response","command":"compact","id":"unrelated",
+                "success":true,"data":{"summary":"other"},"_rpc_operation":1}),
+            &mut busy,
+            &mut abort,
+            &mut bash,
+            &mut compact,
+            &mut stream,
+            &args,
+        )
+        .unwrap();
+        assert!(compact.is_some());
+        assert_eq!(abort.len(), 2);
         let response = json!({
             "type": "response", "command": "compact", "id": "focus",
-            "success": true, "data": {"summary": "done"},
+            "success": true, "data": {"summary": "done"}, "_rpc_operation": 0,
         });
         forward_event(
             response,

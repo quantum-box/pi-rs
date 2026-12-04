@@ -274,6 +274,7 @@ pub(super) struct Worker {
     pub(super) busy: bool,
     rpc_phase: Option<RpcPhase>,
     rpc_submitted_operation: u64,
+    rpc_pending_submission: Option<u64>,
     rpc_settled_operation: u64,
     persistent: bool,
     prompt_shutdown: bool,
@@ -601,6 +602,7 @@ impl Worker {
             busy: !persistent,
             rpc_phase,
             rpc_submitted_operation: 0,
+            rpc_pending_submission: None,
             rpc_settled_operation: 0,
             persistent,
             prompt_shutdown: false,
@@ -628,7 +630,7 @@ impl Worker {
     }
     pub(super) fn submit(slot: &mut Option<Self>, args: &Cli, request: Value) -> Result<()> {
         if let Some(active) = slot.as_mut().filter(|worker| worker.matches(args)) {
-            if active.busy || active.rpc_phase().1 != 0 {
+            if active.operation_busy() {
                 return Err(Error::Config("worker is still running".into()));
             }
             active.request(args, request)
@@ -669,7 +671,7 @@ impl Worker {
         {
             if slot
                 .as_ref()
-                .is_some_and(|worker| worker.busy || worker.bashing)
+                .is_some_and(|worker| worker.operation_busy() || worker.bashing)
             {
                 return Err(Error::Config(
                     "cannot redirect controls for an active session".into(),
@@ -693,7 +695,7 @@ impl Worker {
         request: Value,
     ) -> Result<()> {
         if let Some(active) = slot.as_mut()
-            && (active.busy || active.bashing)
+            && (active.operation_busy() || active.bashing)
             && active.session == args.session
         {
             return active.send(request);
@@ -866,10 +868,9 @@ impl Worker {
     pub(super) fn request_share_context(slot: &mut Option<Self>, args: &Cli) -> Result<uuid::Uuid> {
         let mut previous = None;
         let mut pending = Vec::new();
-        if slot
-            .as_ref()
-            .is_some_and(|worker| !worker.busy && !worker.bashing && !worker.matches(args))
-        {
+        if slot.as_ref().is_some_and(|worker| {
+            !worker.operation_busy() && !worker.bashing && !worker.matches(args)
+        }) {
             previous = Self::settings_for(slot, args).cloned();
             if let Some(mut worker) = slot.take() {
                 pending = worker.take_events_for_replacement();
@@ -1013,7 +1014,7 @@ impl Worker {
         if active.session == args.session && !matches!(reason, SessionStartReason::Reload) {
             return Ok(());
         }
-        if active.busy || active.bashing {
+        if active.operation_busy() || active.bashing {
             return Err(Error::Config(
                 "wait for the current operation before changing sessions".into(),
             ));
@@ -1061,8 +1062,19 @@ impl Worker {
         self.rpc_phase.as_ref().map_or((0, 0), RpcPhase::snapshot)
     }
 
+    pub(super) fn operation_busy(&self) -> bool {
+        self.busy || self.rpc_phase().1 != 0 || self.rpc_pending_submission.is_some()
+    }
+
+    pub(super) fn rpc_pending_submission(&self) -> Option<u64> {
+        self.rpc_pending_submission
+    }
+
     pub(super) fn observe_rpc_settlement(&mut self, operation: u64) {
         self.rpc_settled_operation = operation;
+        if self.rpc_pending_submission == Some(operation) {
+            self.rpc_pending_submission = None;
+        }
     }
 
     pub(super) fn rpc_settlement_pending(&self, operation: u64) -> bool {
@@ -1094,6 +1106,10 @@ impl Worker {
             return Err(error);
         }
         self.session = args.session.clone();
+        self.rpc_pending_submission = self
+            .rpc_phase
+            .as_ref()
+            .map(|_| self.rpc_submitted_operation);
         self.busy = true;
         Ok(())
     }
@@ -1342,7 +1358,7 @@ mod tests {
             .unwrap();
         let stdin = child.stdin.take();
         let (sender, events) = mpsc::channel();
-        let worker = super::Worker {
+        let mut worker = super::Worker {
             compacting: false,
             retrying: false,
             bashing: false,
@@ -1352,6 +1368,7 @@ mod tests {
             busy: false,
             rpc_phase: None,
             rpc_submitted_operation: 0,
+            rpc_pending_submission: None,
             rpc_settled_operation: 0,
             persistent: true,
             prompt_shutdown: false,
@@ -1376,6 +1393,12 @@ mod tests {
             readers: Vec::new(),
             refresh_barrier: tempfile::NamedTempFile::new().unwrap(),
         };
+        worker.rpc_pending_submission = Some(1);
+        worker.observe_rpc_settlement(2);
+        assert!(worker.operation_busy());
+        worker.observe_rpc_settlement(1);
+        assert!(!worker.operation_busy());
+
         let cancelled = Arc::new(AtomicBool::new(false));
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()

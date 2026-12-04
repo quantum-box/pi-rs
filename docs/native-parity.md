@@ -867,8 +867,10 @@ the current worker's shared lifecycle state when accepting each abort, including
 before buffered worker events arrive. Automatically resumed steering and
 follow-up inputs mark their preparation and model run active as well. A prompt
 or compaction reserved during startup resource discovery keeps its own operation
-ID when a discovery hook starts a trigger first. Abort requests and cancellation
-commands identify the corresponding operation, so a prior settlement cannot
+ID when a discovery hook starts a trigger first. The reserved request stays busy
+through the trigger's settlement until its own completion, and compaction
+responses are matched to the operation that produced them. Abort requests and
+cancellation commands identify the corresponding operation, so a prior settlement cannot
 acknowledge or cancel a later run. Native shutdown
 and stdin EOF wait for accepted abort responses before stopping the worker.
 
