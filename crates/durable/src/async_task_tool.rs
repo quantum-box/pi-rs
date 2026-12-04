@@ -883,10 +883,28 @@ pub struct ForegroundSubagentRequest {
     pub allowed_tools: Vec<String>,
 }
 
+/// Image-aware input staged with the currently executing task step.
+pub struct FittedTaskInput {
+    /// `None` targets the owning conversation; another target requires the
+    /// host to have enrolled both conversations in the same session.
+    pub target: Option<uuid::Uuid>,
+    pub request_id: Option<String>,
+    pub blocks: Vec<serde_json::Value>,
+    pub admission: Arc<crate::images::UserImageAdmission>,
+    pub options: crate::state::AdmissionOptions,
+    pub notify: Option<crate::runtime::SubmissionNotify>,
+    pub entry: Option<crate::input_entry::InputEntry>,
+}
+
 /// Task-owned nested admission and result access. Implementations must fence
 /// every operation against the current parent reservation and abort state.
 #[async_trait::async_trait]
 pub trait DurableTaskHost: Send + Sync {
+    /// Stage a fitted input atomically with the task transition. The caller's
+    /// cancellation token is supplied by the host and cannot be overridden.
+    async fn submit_fitted_user_blocks(&self, _input: FittedTaskInput) -> Result<(), String> {
+        Err("task image admission is unavailable".into())
+    }
     /// Atomically admit and wake a task-owned foreground conversation. A
     /// replay-safe conversation tool can reattach using the same request key.
     async fn start_foreground_subagent(

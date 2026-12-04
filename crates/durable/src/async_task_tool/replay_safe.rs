@@ -1126,9 +1126,121 @@ struct Executor {
     woken_identity: Option<String>,
 }
 
+// Tokio's mutex is cancellation-friendly but does not poison on panic. The
+// previous synchronous mutex did, so retain that failure fence when an async
+// document operation unwinds after partially staging a task step.
+struct TaskDocsMutex<T> {
+    inner: tokio::sync::Mutex<T>,
+    poisoned: std::sync::atomic::AtomicBool,
+}
+
+struct TaskDocsGuard<'a, T> {
+    inner: tokio::sync::MutexGuard<'a, T>,
+    poisoned: &'a std::sync::atomic::AtomicBool,
+}
+
+impl<T> TaskDocsMutex<T> {
+    fn new(value: T) -> Self {
+        Self {
+            inner: tokio::sync::Mutex::new(value),
+            poisoned: false.into(),
+        }
+    }
+    async fn lock(&self) -> Result<TaskDocsGuard<'_, T>, String> {
+        let inner = self.inner.lock().await;
+        if self.poisoned.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("task documents unavailable after panic".into());
+        }
+        Ok(TaskDocsGuard {
+            inner,
+            poisoned: &self.poisoned,
+        })
+    }
+    fn blocking_lock(&self) -> Result<TaskDocsGuard<'_, T>, String> {
+        let inner = self.inner.blocking_lock();
+        if self.poisoned.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("task documents unavailable after panic".into());
+        }
+        Ok(TaskDocsGuard {
+            inner,
+            poisoned: &self.poisoned,
+        })
+    }
+    fn into_inner(self) -> Result<T, String> {
+        if self.poisoned.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("task documents unavailable after panic".into());
+        }
+        Ok(self.inner.into_inner())
+    }
+}
+
+impl<T> std::ops::Deref for TaskDocsGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.inner
+    }
+}
+impl<T> std::ops::DerefMut for TaskDocsGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.inner
+    }
+}
+impl<T> Drop for TaskDocsGuard<'_, T> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.poisoned
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+#[cfg(test)]
+mod task_docs_mutex_tests {
+    use super::TaskDocsMutex;
+
+    #[test]
+    fn panic_fences_later_document_access_and_settlement() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let docs = TaskDocsMutex::new(1u8);
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            runtime.block_on(async {
+                let mut guard = docs.lock().await.unwrap();
+                *guard = 2;
+                panic!("fixture panic while staging documents");
+            });
+        }));
+        assert!(panic.is_err());
+        assert!(runtime.block_on(docs.lock()).is_err());
+        assert!(docs.into_inner().is_err());
+    }
+
+    #[test]
+    fn cancelled_wait_does_not_poison_document_access() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let docs = TaskDocsMutex::new(1u8);
+        runtime.block_on(async {
+            let guard = docs.lock().await.unwrap();
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(10), docs.lock())
+                    .await
+                    .is_err()
+            );
+            drop(guard);
+            assert_eq!(*docs.lock().await.unwrap(), 1);
+        });
+        assert_eq!(docs.into_inner().unwrap(), 1);
+    }
+}
+
 struct Host<'a, 'b> {
     task: Task,
-    docs: Mutex<&'a mut crate::document::TaskDocuments<'b>>,
+    docs: TaskDocsMutex<&'a mut crate::document::TaskDocuments<'b>>,
     children: &'a HashMap<String, Arc<TaskTool>>,
     started: Mutex<HashSet<uuid::Uuid>>,
     immediate: Mutex<HashSet<uuid::Uuid>>,
@@ -1149,6 +1261,39 @@ impl Host<'_, '_> {
 
 #[async_trait::async_trait]
 impl DurableTaskHost for Host<'_, '_> {
+    async fn submit_fitted_user_blocks(&self, input: super::FittedTaskInput) -> Result<(), String> {
+        let mut docs = tokio::select! {
+            biased;
+            _ = self.cancellation.cancelled() => return Err("task image admission cancelled".into()),
+            docs = self.docs.lock() => docs?,
+        };
+        let result = if let Some(target) = input.target {
+            docs.submit_fitted_user_blocks_to_session_conversation(
+                target,
+                input.request_id,
+                input.blocks,
+                &input.admission,
+                input.options,
+                input.notify,
+                input.entry,
+                self.cancellation,
+            )
+            .await
+        } else {
+            docs.submit_fitted_user_blocks(
+                input.request_id,
+                input.blocks,
+                &input.admission,
+                input.options,
+                input.notify,
+                input.entry,
+                self.cancellation,
+            )
+            .await
+        };
+        result.map_err(|error| error.to_string())
+    }
+
     async fn wait_foreground_subagent(
         &self,
         child: &crate::owned_subagent::Admission,
@@ -1227,7 +1372,7 @@ impl DurableTaskHost for Host<'_, '_> {
         input: serde_json::Value,
     ) -> Result<AsyncTaskCall, String> {
         let child = self.children.get(tool).ok_or("child is not registered")?;
-        let mut docs = self.docs.lock().map_err(|e| e.to_string())?;
+        let mut docs = self.docs.lock().await?;
         let call = child.start_child(&self.task, &mut docs, key, input)?;
         self.started
             .lock()
@@ -1243,7 +1388,7 @@ impl DurableTaskHost for Host<'_, '_> {
         input: serde_json::Value,
     ) -> Result<AsyncTaskCall, String> {
         let child = self.children.get(tool).ok_or("child is not registered")?;
-        let docs = self.docs.lock().map_err(|error| error.to_string())?;
+        let docs = self.docs.lock().await?;
         if self.cancellation.is_cancelled()
             || docs
                 .keyed_children
@@ -1267,7 +1412,7 @@ impl DurableTaskHost for Host<'_, '_> {
     }
 
     async fn child_result(&self, child: &AsyncTaskCall) -> Result<Option<AsyncTaskResult>, String> {
-        let mut docs = self.docs.lock().map_err(|e| e.to_string())?;
+        let mut docs = self.docs.lock().await?;
         if !child.0.belongs_to(self.task.id()) {
             return Err("child belongs to another parent".into());
         }
@@ -1406,7 +1551,7 @@ impl DurableTaskHost for Host<'_, '_> {
                 return Err("child result read cancelled".into());
             }
             let after = {
-                let mut docs = self.docs.lock().map_err(|e| e.to_string())?;
+                let mut docs = self.docs.lock().await?;
                 if !child.0.belongs_to(self.task.id()) {
                     return Err("child belongs to another parent".into());
                 }
@@ -1444,7 +1589,7 @@ impl Host<'_, '_> {
             return Err("invalid wait size".into());
         }
         let started = self.started.lock().map_err(|e| e.to_string())?;
-        let mut docs = self.docs.lock().map_err(|e| e.to_string())?;
+        let mut docs = self.docs.blocking_lock()?;
         let mut seen = HashSet::new();
         let mut ids = Vec::with_capacity(calls.len());
         for call in calls {
@@ -3626,7 +3771,7 @@ impl Handler for Executor {
         output_limits.max_bytes = output_limits.max_bytes.min(4 * 1024);
         let host = Host {
             task: task.clone(),
-            docs: Mutex::new(docs),
+            docs: TaskDocsMutex::new(docs),
             children: &self.children,
             started: Mutex::new(HashSet::new()),
             immediate: Mutex::new(HashSet::new()),
@@ -3643,7 +3788,7 @@ impl Handler for Executor {
                     _ = cancellation.cancelled() => return Err("argument preparation cancelled".into()),
                     prepared = self.tool.prepare_arguments(task.input().clone()) => match prepared {
                         Ok(args) => args,
-                        Err(_) if !cancellation.is_cancelled() && (fresh_unhooked || (unsafe_first && host.docs.lock().map_err(|e| e.to_string())?.prove_first_checkpointable_intent(&intent)?)) => return Ok((DurableToolStep::Complete(Outcome::Failed("argument preparation failed".into())), serde_json::Value::Null, unsafe_first)),
+                        Err(_) if !cancellation.is_cancelled() && (fresh_unhooked || (unsafe_first && host.docs.lock().await?.prove_first_checkpointable_intent(&intent)?)) => return Ok((DurableToolStep::Complete(Outcome::Failed("argument preparation failed".into())), serde_json::Value::Null, unsafe_first)),
                         Err(error) => return Err(error.to_string()),
                     },
                 },
@@ -3654,7 +3799,7 @@ impl Handler for Executor {
                 || !jsonschema::validator_for(&self.tool.spec().parameters)
                     .is_ok_and(|v| v.is_valid(&args))
             {
-                if fresh_unhooked || (unsafe_first && host.docs.lock().map_err(|e| e.to_string())?.prove_first_checkpointable_intent(&intent)?) {
+                if fresh_unhooked || (unsafe_first && host.docs.lock().await?.prove_first_checkpointable_intent(&intent)?) {
                     return Ok((DurableToolStep::Complete(Outcome::Failed("normalized arguments do not match schema".into())), serde_json::Value::Null, unsafe_first));
                 }
                 return Err("normalized arguments do not match schema".into());
@@ -3780,7 +3925,7 @@ impl Handler for Executor {
                 }
             }
         };
-        let docs = host.docs.into_inner().map_err(|e| e.to_string())?;
+        let docs = host.docs.into_inner()?;
         if self.hook.is_none() {
             docs.stage_checkpointable_result_diagnostics(successful_diagnostics)?;
         }

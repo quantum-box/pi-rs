@@ -508,6 +508,248 @@ fn image_block() -> Value {
     json!({"type":"image","data":"aGk=","mimeType":"image/png"})
 }
 
+struct ImageHostTool {
+    admission: Arc<UserImageAdmission>,
+}
+
+struct YieldingImageProcessor(Arc<Processor>);
+
+#[async_trait]
+impl ImageProcessor for YieldingImageProcessor {
+    async fn prepare(
+        &self,
+        bytes: &[u8],
+        mime: &str,
+        limits: ImageLimits,
+    ) -> Result<Option<PreparedImage>, String> {
+        tokio::task::yield_now().await;
+        self.0.prepare(bytes, mime, limits).await
+    }
+}
+
+#[async_trait]
+impl pi_rs_core::Tool for ImageHostTool {
+    fn spec(&self) -> pi_rs_core::ToolSpec {
+        pi_rs_core::ToolSpec {
+            name: "stage_image".into(),
+            description: String::new(),
+            parameters: json!({"type":"object"}),
+        }
+    }
+    async fn invoke(&self, _: Value, _: pi_rs_core::ToolContext) -> pi_rs_core::Outcome {
+        unreachable!()
+    }
+}
+
+#[async_trait]
+impl pi_rs_durable::async_task_tool::DurableAsyncTool for ImageHostTool {
+    async fn execute_durable(
+        &self,
+        _: Value,
+        _: pi_rs_core::ToolContext,
+        _: pi_rs_durable::async_task_tool::DurableToolResume,
+        host: &dyn pi_rs_durable::async_task_tool::DurableTaskHost,
+    ) -> Result<pi_rs_durable::async_task_tool::DurableToolStep, String> {
+        use pi_rs_durable::async_task_tool::{DurableToolStep, FittedTaskInput};
+        let request = || FittedTaskInput {
+            target: None,
+            request_id: Some("image-from-tool".into()),
+            blocks: vec![image_block()],
+            admission: self.admission.clone(),
+            options: Default::default(),
+            notify: None,
+            entry: None,
+        };
+        tokio::try_join!(
+            host.submit_fitted_user_blocks(request()),
+            host.submit_fitted_user_blocks(request())
+        )?;
+        Ok(DurableToolStep::Complete(pi_rs_core::Outcome::Succeeded(
+            "staged".into(),
+        )))
+    }
+}
+
+struct ImageHostAdapter {
+    calls: std::sync::atomic::AtomicUsize,
+    inner: Adapter,
+}
+
+#[async_trait]
+impl ProviderAdapter for ImageHostAdapter {
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+    fn supports_durable_blocks(&self) -> bool {
+        true
+    }
+    fn image_profile(&self, model: &str) -> Option<ModelImageProfile> {
+        self.inner.image_profile(model)
+    }
+    async fn prepare(&self, a: &ProviderAttempt, r: &ModelRequest) -> Result<Value, Error> {
+        self.inner.prepare(a, r).await
+    }
+    fn validate(&self, a: &ProviderAttempt, r: &ModelRequest, body: &Value) -> Result<(), Error> {
+        self.inner.validate(a, r, body)
+    }
+    async fn prepare_durable(
+        &self,
+        a: &ProviderAttempt,
+        r: &DurableRequest,
+    ) -> Result<Value, Error> {
+        self.inner.prepare_durable(a, r).await
+    }
+    fn validate_durable(
+        &self,
+        a: &ProviderAttempt,
+        r: &DurableRequest,
+        body: &Value,
+    ) -> Result<(), Error> {
+        self.inner.validate_durable(a, r, body)
+    }
+    async fn dispatch(
+        &self,
+        _: &ProviderAttempt,
+        _: &ModelRequest,
+        _: Value,
+    ) -> Result<ModelStream, Error> {
+        let calls = if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            vec![pi_rs_core::ToolCall {
+                id: "image-call".into(),
+                name: "stage_image".into(),
+                arguments: "{}".into(),
+            }]
+        } else {
+            Vec::new()
+        };
+        Ok(stream::iter(vec![Ok(ModelEvent::Complete { calls, usage: None })]).boxed())
+    }
+}
+
+#[tokio::test]
+async fn checkpointable_tool_stages_concurrent_duplicate_image_input_once() {
+    use pi_rs_durable::async_task_tool::{
+        ReplaySafeAuthorization, register_conversation_replay_safe_durable_tool,
+    };
+    use pi_rs_durable::runtime::Scheduler;
+    use pi_rs_durable::task_scheduler::Registry;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let processor = Arc::new(Processor::default());
+    let mut registry = Registry::default();
+    let tool = register_conversation_replay_safe_durable_tool(
+        &mut registry,
+        Arc::new(ImageHostTool {
+            admission: Arc::new(UserImageAdmission::new(Arc::new(YieldingImageProcessor(
+                processor.clone(),
+            )))),
+        }),
+        "image-host-v1",
+        1,
+        vec![],
+        ReplaySafeAuthorization::host_attests_replay_safe(),
+    )
+    .unwrap();
+    let mut opts = options();
+    opts.tools.push(tool.register());
+    let adapter = Arc::new(ImageHostAdapter {
+        calls: 0.into(),
+        inner: Adapter::default(),
+    });
+    let mut scheduler =
+        Scheduler::open_with_provider_adapter(&path, opts, Default::default(), adapter).unwrap();
+    let driver = scheduler.start_tasks(registry).unwrap();
+    let id = scheduler.create_conversation(config("first")).unwrap();
+    scheduler.select_provider_adapter(id, true).unwrap();
+    scheduler.submit(id, None, "start".into()).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(15), scheduler.wait(id))
+        .await
+        .unwrap()
+        .unwrap();
+    let state = scheduler.conversation(id).unwrap();
+    assert_eq!(
+        state
+            .submissions
+            .iter()
+            .filter(|input| input.request_id.as_deref() == Some("image-from-tool"))
+            .count(),
+        1
+    );
+    assert!(state.submissions.iter().any(|input| {
+        input
+            .input_blocks
+            .as_ref()
+            .is_some_and(|value| value.blocks[0]["data"] == "bmV3")
+    }));
+    assert_eq!(processor.0.lock().unwrap().as_slice(), &[12]);
+    driver.shutdown().unwrap();
+}
+
+#[tokio::test]
+async fn abort_cancels_checkpointable_tool_image_preparation_and_waiter() {
+    use pi_rs_durable::async_task_tool::{
+        ReplaySafeAuthorization, register_conversation_replay_safe_durable_tool,
+    };
+    use pi_rs_durable::runtime::Scheduler;
+    use pi_rs_durable::task_scheduler::Registry;
+    let dir = tempfile::tempdir().unwrap();
+    let (started, receiver) = std::sync::mpsc::channel();
+    let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut registry = Registry::default();
+    let tool = register_conversation_replay_safe_durable_tool(
+        &mut registry,
+        Arc::new(ImageHostTool {
+            admission: Arc::new(UserImageAdmission::new(Arc::new(PendingImageProcessor {
+                started,
+                dropped: dropped.clone(),
+            }))),
+        }),
+        "image-host-v1",
+        1,
+        vec![],
+        ReplaySafeAuthorization::host_attests_replay_safe(),
+    )
+    .unwrap();
+    let mut opts = options();
+    opts.tools.push(tool.register());
+    let adapter = Arc::new(ImageHostAdapter {
+        calls: 0.into(),
+        inner: Adapter::default(),
+    });
+    let mut scheduler = Scheduler::open_with_provider_adapter(
+        dir.path().join("db"),
+        opts,
+        Default::default(),
+        adapter,
+    )
+    .unwrap();
+    let driver = scheduler.start_tasks(registry).unwrap();
+    let id = scheduler.create_conversation(config("first")).unwrap();
+    scheduler.select_provider_adapter(id, true).unwrap();
+    scheduler.submit(id, None, "start".into()).unwrap();
+    tokio::task::spawn_blocking(move || receiver.recv_timeout(std::time::Duration::from_secs(15)))
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        scheduler.abort_and_wait(id),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(
+        !scheduler
+            .conversation(id)
+            .unwrap()
+            .submissions
+            .iter()
+            .any(|input| { input.request_id.as_deref() == Some("image-from-tool") })
+    );
+    driver.shutdown().unwrap();
+}
+
 struct StagedImageTask {
     admission: Arc<UserImageAdmission>,
     fail: bool,
