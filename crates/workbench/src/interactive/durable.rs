@@ -145,16 +145,19 @@ impl Conversation {
                     }
                     Some("get_messages") => {
                         if let Some(messages) = event["data"]["messages"].as_array() {
-                            if view.regular.committed > 0 {
-                                view.regular.committed = 0;
-                                view.regular.redraw = true;
+                            // Already committed regular-screen lines are part of the
+                            // terminal scrollback. Append the restored history after
+                            // them instead of clearing and repainting that scrollback.
+                            let preserve_scrollback = args.tui_mode == Some(TuiMode::Regular)
+                                && view.regular.committed > 0;
+                            if !preserve_scrollback {
+                                view.lines.clear();
+                                append_session_reference(view);
                             }
-                            view.lines.clear();
-                            append_session_reference(view);
                             for message in messages {
                                 append_message(view, message);
                             }
-                            if let Some(warning) = &self.keybindings_warning {
+                            if !preserve_scrollback && let Some(warning) = &self.keybindings_warning {
                                 view.append(&format!("Warning: {warning}"));
                             }
                         }
@@ -702,8 +705,8 @@ mod tests {
                 ]}
             }),
         );
-        assert_eq!(view.regular.committed, 0);
-        assert!(view.regular.redraw);
+        assert_eq!(view.regular.committed, 2);
+        assert!(!view.regular.redraw);
         assert_eq!(
             view.lines
                 .iter()

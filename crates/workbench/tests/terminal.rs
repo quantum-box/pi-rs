@@ -723,14 +723,18 @@ fn spawn_child_pty(command: &mut Command) -> (File, File, Process) {
 fn durable_delayed_history_preserves_messages_and_startup_warning() {
     use std::os::unix::fs::PermissionsExt;
 
-    for mode in ["regular", "fullscreen"] {
+    for (mode, invalid_keys) in [("regular", true), ("regular", false), ("fullscreen", true)] {
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
-        std::fs::write(home.join("keybindings.json"), "[]").unwrap();
+        std::fs::write(
+            home.join("keybindings.json"),
+            if invalid_keys { "[]" } else { "{}" },
+        )
+        .unwrap();
         std::fs::write(
             home.join("settings.json"),
-            serde_json::json!({"tuiMode": mode, "quietStartup": true}).to_string(),
+            serde_json::json!({"tuiMode": mode, "quietStartup": true, "theme": "dark"}).to_string(),
         )
         .unwrap();
         let binary = root.path().join("pi");
@@ -761,7 +765,7 @@ for line in sys.stdin:
             .args(["--durable", "--tui"]);
         let (mut master, _process) = spawn_capability_test_terminal(&mut command);
         output_until(&mut master, |text| {
-            text.contains("Invalid keybindings file")
+            (!invalid_keys || text.contains("Invalid keybindings file"))
                 && text.contains("Durable session ID 00000000-0000-0000-0000-000000000001")
         });
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -771,15 +775,18 @@ for line in sys.stdin:
         assert!(ready.exists(), "mock companion did not return state");
         std::fs::write(&gate, b"go").unwrap();
         output_until(&mut master, |text| {
-            let complete = [
-                "FIRST_HISTORY",
-                "SECOND_HISTORY",
-                "THIRD_HISTORY",
-                "Invalid keybindings file",
-            ]
-            .iter()
-            .all(|part| text.contains(part));
-            if complete {
+            if mode == "regular" {
+                assert!(!text.contains("\x1b[3J"), "scrollback cleared: {text:?}");
+                assert!(
+                    !text.contains("Invalid keybindings file"),
+                    "warning repeated: {text:?}"
+                );
+            }
+            let complete = ["FIRST_HISTORY", "SECOND_HISTORY", "THIRD_HISTORY"]
+                .iter()
+                .all(|part| text.contains(part))
+                && (mode != "fullscreen" || text.contains("Invalid keybindings file"));
+            if complete && mode == "fullscreen" {
                 assert_eq!(
                     text.matches("Invalid keybindings file").count(),
                     1,
