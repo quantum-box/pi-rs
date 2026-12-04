@@ -299,54 +299,132 @@ async fn post_exit_drain_is_bounded_when_output_receiver_stalls() {
 #[cfg(unix)]
 #[tokio::test]
 async fn continuous_descendant_output_cannot_starve_post_exit_drain_deadline() {
+    use std::time::Instant;
+
+    // Kill the fixture's process group even if a timeout or assertion fails.
+    struct FixtureCleanup(PathBuf);
+    impl Drop for FixtureCleanup {
+        fn drop(&mut self) {
+            if let Ok(pid) = std::fs::read_to_string(&self.0)
+                && let Ok(pid) = pid.trim().parse::<i32>()
+                && pid > 0
+            {
+                unsafe { libc::kill(-pid, libc::SIGKILL) };
+            }
+        }
+    }
+
     let root = tempfile::tempdir().unwrap();
+    let shell_pid_path = root.path().join("shell-pid");
+    let cleanup = FixtureCleanup(shell_pid_path.clone());
     let operations = pi_rs_workbench::coding::create_local_bash_operations(None);
     let (output, mut receiver) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+    let (ready_sender, ready_receiver) = tokio::sync::oneshot::channel();
     let reader = tokio::spawn(async move {
-        let mut bytes = 0usize;
+        let mut ready_sender = Some(ready_sender);
+        let mut seen = [false; 3];
+        let mut unexpected = false;
+        let mut last_output = None;
         while let Some(chunk) = receiver.recv().await {
-            bytes += chunk.len();
+            for byte in chunk {
+                match byte {
+                    b'x' => seen[0] = true,
+                    b'y' => seen[1] = true,
+                    b'z' => seen[2] = true,
+                    b'\n' => {}
+                    _ => unexpected = true,
+                }
+            }
+            last_output = Some(Instant::now());
+            if seen.iter().all(|seen| *seen)
+                && let Some(sender) = ready_sender.take()
+            {
+                let _ = sender.send(());
+            }
+            // Keep the channel bounded while letting deadline checks run.
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
-        bytes
+        (last_output, unexpected)
     });
     let cancellation = CancellationToken::new();
     let context = ShellSpawnContext {
-        // Wait until all three descendants have started, then have them begin
-        // writing only after this shell exits. This guarantees that observed
-        // output exercises the post-exit drain, even on a loaded runner.
+        // Start the writers before the shell exits, and keep the shell alive
+        // until the reader has observed actual output from every writer.
         command: r#"
-            parent=$$
-            for name in x y z; do
-                (
-                    touch "ready-$name"
-                    while kill -0 "$parent" 2>/dev/null; do sleep .01; done
-                    exec yes "$name"
-                ) &
-            done
-            while [ ! -f ready-x ] || [ ! -f ready-y ] || [ ! -f ready-z ]; do sleep .01; done
+            echo "$$" > shell-pid
+            yes x & echo "$!" > writer-x
+            yes y & echo "$!" > writer-y
+            yes z & echo "$!" > writer-z
+            while [ ! -f release ]; do sleep .01; done
         "#
         .into(),
         cwd: root.path().to_owned(),
         env: std::env::vars_os().collect(),
     };
-    let result = tokio::time::timeout(
-        Duration::from_secs(3),
-        operations.exec(context, None, cancellation.clone(), output),
-    )
-    .await;
+    let task_cancellation = cancellation.clone();
+    let task = tokio::spawn(async move {
+        operations
+            .exec(context, None, task_cancellation, output)
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), ready_receiver)
+        .await
+        .expect("writers did not produce initial output")
+        .expect("output closed before all writers started");
+    let shell_pid: i32 = std::fs::read_to_string(&shell_pid_path)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    std::fs::write(root.path().join("release"), "").unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while unsafe { libc::kill(shell_pid, 0) } == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("fixture shell did not exit");
+    let shell_exited = Instant::now();
+    let result = tokio::time::timeout(Duration::from_secs(3), task).await;
     if result.is_err() {
         cancellation.cancel();
     }
+    let (last_output, unexpected) = tokio::time::timeout(Duration::from_secs(3), reader)
+        .await
+        .expect("output reader did not finish")
+        .unwrap();
+    // The writers must still have been active well beyond the idle timeout.
+    // The outer timeout distinguishes the two-second maximum from no maximum.
+    drop(cleanup);
     assert_eq!(
         result
             .expect("continuous output starved the drain deadline")
+            .unwrap()
             .unwrap(),
         Some(0)
     );
+    assert!(!unexpected, "writer emitted unexpected output");
     assert!(
-        reader.await.unwrap() > 0,
-        "descendants must have produced output"
+        last_output
+            .is_some_and(|last| last.duration_since(shell_exited) >= Duration::from_millis(1500)),
+        "writer output did not continue after shell exit"
     );
+
+    for name in ["x", "y", "z"] {
+        let pid: i32 = std::fs::read_to_string(root.path().join(format!("writer-{name}")))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while unsafe { libc::kill(pid, 0) } == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("writer {name} ({pid}) was not cleaned up"));
+    }
 }
 
 #[cfg(unix)]
