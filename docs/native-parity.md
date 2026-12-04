@@ -3293,7 +3293,12 @@ language name and falls back to the plain code-block color when the full info
 string is unrecognized. Long fence labels wrap at word boundaries, including
 labels containing search-only U+0085, which remains searchable and is omitted
 from terminal output. Whitespace removed by wrapping remains in the search
-corpus when it separates U+0085 from adjacent words. Pi-rs keeps its existing
+corpus when it separates U+0085 from adjacent words. ANSI sequences in fence
+labels do not contribute display columns or search text. Pi-rs translates
+standard SGR styles and colors and supported OSC 8 links to styled spans,
+including across wraps. It emits links using its normal terminal hyperlink
+format and suppresses terminal operations such as screen clearing, window
+titles, APC, and incomplete escapes in streamed labels. Pi-rs keeps its existing
 Mermaid detection on the parser-decoded first word, including
 character references such as `mermaid&#32;title=demo`. Pi currently checks
 the undecoded info string.

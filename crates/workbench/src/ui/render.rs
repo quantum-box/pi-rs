@@ -35,6 +35,8 @@ pub struct Span {
     pub underline: bool,
     pub inverse: bool,
     pub strikethrough: bool,
+    blink: bool,
+    hidden: bool,
     pub hyperlink: Option<String>,
 }
 impl Span {
@@ -54,6 +56,8 @@ impl Span {
             underline: false,
             inverse: false,
             strikethrough: false,
+            blink: false,
+            hidden: false,
             hyperlink: None,
         }
     }
@@ -101,6 +105,8 @@ impl Span {
             underline: self.underline,
             inverse: self.inverse,
             strikethrough: self.strikethrough,
+            blink: self.blink,
+            hidden: self.hidden,
             hyperlink: self.hyperlink.clone(),
         }
     }
@@ -249,6 +255,12 @@ impl Line {
                     Attribute::NotCrossedOut
                 })
             )?;
+            if span.blink {
+                queue!(out, SetAttribute(Attribute::SlowBlink))?;
+            }
+            if span.hidden {
+                queue!(out, SetAttribute(Attribute::Hidden))?;
+            }
             for grapheme in span.text.graphemes(true) {
                 let size = UnicodeWidthStr::width(grapheme);
                 if used + size > width {
@@ -256,6 +268,12 @@ impl Line {
                 }
                 queue!(out, Print(grapheme))?;
                 used += size;
+            }
+            if span.blink {
+                queue!(out, SetAttribute(Attribute::NoBlink))?;
+            }
+            if span.hidden {
+                queue!(out, SetAttribute(Attribute::NoHidden))?;
             }
             if span.hyperlink.is_some() {
                 queue!(out, Print("\x1b]8;;\x1b\\"))?;
@@ -2592,6 +2610,171 @@ fn fence_info(source: &str) -> String {
     label
 }
 
+// Keep raw terminal operations out of the transcript. Like Pi's ANSI wrapper,
+// style and hyperlinks carry across the words and rows that use them.
+fn fence_label(info: &str, theme: &Theme, hyperlinks: bool) -> Vec<Span> {
+    const ESCAPES: [char; 7] = [
+        '\x1b', '\u{9b}', '\u{9d}', '\u{9f}', '\u{90}', '\u{98}', '\u{9e}',
+    ];
+    let Some(start) = info.find(ESCAPES) else {
+        return vec![Span::themed(
+            format!("```{info}"),
+            theme,
+            "mdCodeBlockBorder",
+        )];
+    };
+
+    let prefix = Span::themed(format!("```{}", &info[..start]), theme, "mdCodeBlockBorder");
+    let mut style = prefix.fragment(String::new(), None);
+    let mut spans = vec![prefix];
+    let mut remaining = &info[start..];
+    while !remaining.is_empty() {
+        let (kind, payload, tail) = fence_escape(remaining);
+        match kind {
+            'm' => apply_fence_sgr(&mut style, payload),
+            ']' => {
+                if let Some((_, url)) = payload.strip_prefix("8;").and_then(|s| s.split_once(';')) {
+                    style.hyperlink = osc8_destination(hyperlinks, url);
+                }
+            }
+            _ => {}
+        }
+        let end = tail.find(ESCAPES).unwrap_or(tail.len());
+        style.set_source(&tail[..end]);
+        if !style.text.is_empty() {
+            spans.push(style.clone());
+        } else if let Some(raw) = &style.search_text {
+            // A style change around a search-only control must not create an
+            // empty span that bypasses word wrapping.
+            let previous = spans.last_mut().unwrap();
+            let source = previous
+                .search_text
+                .get_or_insert_with(|| previous.text.clone());
+            source.push_str(raw);
+        }
+        remaining = &tail[end..];
+    }
+    spans
+}
+
+// Recognize complete CSI and control strings even when they have no visual
+// effect. Discard an unfinished sequence at the end of a streamed label.
+fn fence_escape(source: &str) -> (char, &str, &str) {
+    let mut chars = source.chars();
+    let kind = match chars.next().unwrap() {
+        '\u{9b}' => '[',
+        '\u{9d}' => ']',
+        '\u{9f}' => '_',
+        '\u{90}' => 'P',
+        '\u{98}' => 'X',
+        '\u{9e}' => '^',
+        _ => match chars.next() {
+            Some(kind @ ('[' | ']' | '_' | 'P' | 'X' | '^')) => kind,
+            _ => {
+                let tail = &source[1..];
+                let end = tail
+                    .bytes()
+                    .take_while(|b| (0x20..=0x2f).contains(b))
+                    .count();
+                let final_byte = usize::from(
+                    tail.as_bytes()
+                        .get(end)
+                        .is_some_and(|b| (0x30..=0x7e).contains(b)),
+                );
+                return ('\0', "", &tail[end + final_byte..]);
+            }
+        },
+    };
+    let body = chars.as_str();
+    if kind == '[' {
+        let end = body
+            .bytes()
+            .take_while(|b| (0x20..=0x3f).contains(b))
+            .count();
+        if let Some(&byte @ (0x40..=0x7e)) = body.as_bytes().get(end) {
+            let kind = if byte == b'm' { 'm' } else { '\0' };
+            return (kind, &body[..end], &body[end + 1..]);
+        }
+        return ('\0', "", &body[end..]);
+    }
+    for (offset, ch) in body.char_indices() {
+        match ch {
+            '\x07' | '\u{9c}' => return (kind, &body[..offset], &body[offset + ch.len_utf8()..]),
+            '\x1b' => {
+                return if let Some(tail) = body[offset..].strip_prefix("\x1b\\") {
+                    (kind, &body[..offset], tail)
+                } else {
+                    ('\0', "", &body[offset..])
+                };
+            }
+            _ => {}
+        }
+    }
+    ('\0', "", "")
+}
+
+fn apply_fence_sgr(style: &mut Span, params: &str) {
+    if !params.bytes().all(|b| b.is_ascii_digit() || b == b';') {
+        return;
+    }
+    let mut params = params
+        .split(';')
+        .map(|p| if p.is_empty() { Ok(0) } else { p.parse::<u8>() });
+    while let Some(code) = params.next() {
+        let Ok(code) = code else { continue };
+        match code {
+            0 => {
+                let hyperlink = style.hyperlink.take();
+                *style = Span::new("", Color::Reset);
+                style.hyperlink = hyperlink;
+            }
+            1 => style.bold = true,
+            2 => style.dim = true,
+            3 => style.italic = true,
+            4 => style.underline = true,
+            5 | 6 => style.blink = true,
+            7 => style.inverse = true,
+            8 => style.hidden = true,
+            9 => style.strikethrough = true,
+            21 => style.bold = false,
+            22 => {
+                style.bold = false;
+                style.dim = false;
+            }
+            23 => style.italic = false,
+            24 => style.underline = false,
+            25 => style.blink = false,
+            27 => style.inverse = false,
+            28 => style.hidden = false,
+            29 => style.strikethrough = false,
+            30..=37 => style.color = Color::AnsiValue(code - 30),
+            39 => style.color = Color::Reset,
+            40..=47 => style.background = Some(Color::AnsiValue(code - 40)),
+            49 => style.background = Some(Color::Reset),
+            90..=97 => style.color = Color::AnsiValue(code - 90 + 8),
+            100..=107 => style.background = Some(Color::AnsiValue(code - 100 + 8)),
+            38 | 48 => {
+                let color = match params.next() {
+                    Some(Ok(5)) => params.next().and_then(Result::ok).map(Color::AnsiValue),
+                    Some(Ok(2)) => match (params.next(), params.next(), params.next()) {
+                        (Some(Ok(r)), Some(Ok(g)), Some(Ok(b))) => Some(Color::Rgb { r, g, b }),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(color) = color {
+                    if code == 38 {
+                        style.color = color;
+                    } else {
+                        style.background = Some(color);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 // The parser treats a short closing fence as code until its final marker
 // arrives. Ignore that last display row only at the end of the document.
 fn trim_partial_closing_fence(source: &str, code: &mut String) {
@@ -2972,11 +3155,7 @@ fn markdown_plain_at_depth(
                         continue;
                     }
                     lines.extend(wrap_words(
-                        &[Span::themed(
-                            format!("```{info}"),
-                            theme,
-                            "mdCodeBlockBorder",
-                        )],
+                        &fence_label(&info, theme, hyperlinks),
                         block_width,
                     ));
                     // Syntect's bundled grammars omit TypeScript and TSX. Use
@@ -5030,6 +5209,132 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn fence_ansi_preserves_style_wrap_and_search() {
+        use super::super::transcript_search::Search;
+        let theme = Theme::system();
+        let source = "```rust \x1b[1;31;48;5;24mtitle=日本語\x1b[0m end\nbody\n```";
+        let mut lines = markdown(source, &theme, 12);
+        let rows: Vec<String> = lines
+            .iter()
+            .map(|line| line.spans.iter().map(|span| span.text.as_str()).collect())
+            .collect();
+        assert_eq!(rows, ["```rust", "title=日本語", "end", "  body", "```"]);
+        for span in &lines[1].spans {
+            assert_eq!(span.color, Color::AnsiValue(1));
+            assert_eq!(span.background, Some(Color::AnsiValue(24)));
+            assert!(span.bold);
+        }
+        assert_eq!(lines[2].spans[0].color, Color::Reset);
+        assert!(!lines[2].spans[0].bold);
+
+        let mut output = Vec::new();
+        lines[1]
+            .draw(&mut output, 12, ColorMode::TrueColor)
+            .unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains(&SetForegroundColor(Color::AnsiValue(1)).to_string()));
+        assert!(output.contains(&SetBackgroundColor(Color::AnsiValue(24)).to_string()));
+        assert!(output.contains("\x1b[1m"));
+
+        let mut search = Search::default();
+        search.paste("rust title=日本語");
+        assert_eq!(search.update(&lines, 0), Some(0..2));
+        search.highlight(&mut lines, 0..2, &theme);
+        assert!(lines[1].spans.iter().all(|span| span.inverse));
+        for residue in ["[1;31", "[0m"] {
+            let mut search = Search::default();
+            search.paste(residue);
+            assert_eq!(search.update(&lines, 0), None);
+        }
+    }
+
+    #[test]
+    fn fence_ansi_handles_osc_apc_csi_and_streamed_prefixes() {
+        let theme = Theme::system();
+        for terminator in ["\x07", "\x1b\\"] {
+            let source = format!(
+                "```rust \x1b]8;id=fixture;https://example.test{terminator}\x1b[38;2;1;2;3mhello world\x1b]8;;{terminator}\x1b[39m\x1b]0;ignored{terminator}\x1b_ignored{terminator}\x1b[2J end\nbody\n```"
+            );
+            let lines = markdown_at_depth(
+                &source,
+                &theme,
+                10,
+                0,
+                super::super::mermaid::Mermaid::Off,
+                true,
+                false,
+            );
+            let rows: Vec<String> = lines
+                .iter()
+                .map(|line| line.spans.iter().map(|span| span.text.as_str()).collect())
+                .collect();
+            assert_eq!(rows, ["```rust", "hello", "world end", "  body", "```"]);
+            for (row, word) in [(1, "hello"), (2, "world")] {
+                let span = lines[row]
+                    .spans
+                    .iter()
+                    .find(|span| span.text == word)
+                    .unwrap();
+                assert_eq!(span.color, Color::Rgb { r: 1, g: 2, b: 3 });
+                assert_eq!(span.hyperlink.as_deref(), Some("https://example.test"));
+            }
+            assert!(lines[2].spans.last().unwrap().hyperlink.is_none());
+            let mut output = Vec::new();
+            lines[2]
+                .draw(&mut output, 10, ColorMode::TrueColor)
+                .unwrap();
+            let output = String::from_utf8(output).unwrap();
+            assert!(
+                output.contains(&SetForegroundColor(Color::Rgb { r: 1, g: 2, b: 3 }).to_string())
+            );
+            assert!(!output.contains("\x1b[2J"));
+            assert!(!output.contains("ignored"));
+        }
+
+        for suffix in [
+            "\x1b",
+            "\x1b[",
+            "\x1b[31",
+            "\x1b]8;;https://example.test",
+            "\x1b_ignored",
+        ] {
+            let lines = markdown(&format!("```rust {suffix}"), &theme, 20);
+            let label: String = lines[0].spans.iter().map(Span::searchable).collect();
+            assert_eq!(label, "```rust ", "{suffix:?}");
+        }
+    }
+
+    #[test]
+    fn fence_ansi_keeps_search_only_whitespace_at_the_wrap() {
+        use super::super::transcript_search::Search;
+        let theme = Theme::system();
+        let mut lines = markdown(
+            "```rust  \x1b[31m\u{85}\x1b[39m  verylongtitle=demo\nbody\n```",
+            &theme,
+            20,
+        );
+        let visible: String = lines[0]
+            .spans
+            .iter()
+            .map(|span| span.text.as_str())
+            .collect();
+        assert_eq!(visible, "```rust");
+        let mut search = Search::default();
+        search.paste("rust \u{85}");
+        assert_eq!(search.update(&lines, 0), Some(0..1));
+        search.highlight(&mut lines, 0..1, &theme);
+        assert!(
+            lines[0]
+                .spans
+                .iter()
+                .any(|span| span.text == "rust" && span.bold)
+        );
+        let mut search = Search::default();
+        search.paste("rust\u{85}");
+        assert_eq!(search.update(&lines, 0), None);
     }
 
     #[test]
