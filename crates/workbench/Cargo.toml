@@ -6,16 +6,24 @@ rust-version = "1.89"
 license = "MIT"
 publish = false
 default-run = "pi-rs"
+# main.rs is shared frontend code included by the explicit entry points.
+autobins = false
 
 [[bin]]
 name = "pi-rs"
-path = "src/main.rs"
+path = "src/cli_entry.rs"
 
 [[bin]]
 name = "pi"
 path = "src/pi.rs"
 # This alias includes main.rs, whose unit tests already run in the pi-rs target.
 test = false
+
+[[test]]
+name = "terminal"
+path = "src/terminal_test.rs"
+# Keep cfg(test) for fixture deadlines without registering the included frontend tests.
+harness = false
 
 [features]
 evaluation-fixtures = ["dep:pi-rs-fixture-tools"]
@@ -95,6 +103,9 @@ tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "test-util"] }
 tower = "0.5"
 zstd = { version = "0.13.3", default-features = false }
+
+[target.'cfg(unix)'.dev-dependencies]
+libtest-mimic = "0.8.2"
 
 [target.'cfg(unix)'.dependencies]
 signal-hook-registry = "1"
