@@ -113,6 +113,7 @@ struct Conversation {
     pending_events: Vec<Value>,
     history_pending_inputs: HashSet<Uuid>,
     history_pending_answers: HashSet<Uuid>,
+    history_tool_invocations: HashSet<Uuid>,
 }
 
 impl Conversation {
@@ -152,6 +153,21 @@ impl Conversation {
                 .as_str()
                 .and_then(|value| Uuid::parse_str(value).ok())
             && self.history_pending_answers.remove(&id)
+        {
+            view.streaming.clear();
+            return;
+        }
+        if event["type"] == "message_end"
+            && event["message"]["role"] == "assistant"
+            && event["durableCommitted"] == true
+            && let Some(invocations) = event["message"]["durableInvocations"].as_array()
+            && !invocations.is_empty()
+            && invocations.iter().all(|item| {
+                item["operation_id"]
+                    .as_str()
+                    .and_then(|id| Uuid::parse_str(id).ok())
+                    .is_some_and(|id| self.history_tool_invocations.contains(&id))
+            })
         {
             view.streaming.clear();
             return;
@@ -205,6 +221,20 @@ impl Conversation {
                                         id.as_str().and_then(|id| Uuid::parse_str(id).ok())
                                     })
                                     .collect();
+                            self.history_tool_invocations = messages
+                                .iter()
+                                .flat_map(|message| {
+                                    message["durableInvocations"]
+                                        .as_array()
+                                        .into_iter()
+                                        .flatten()
+                                })
+                                .filter_map(|item| {
+                                    item["operation_id"]
+                                        .as_str()
+                                        .and_then(|id| Uuid::parse_str(id).ok())
+                                })
+                                .collect();
                             // Already committed regular-screen lines are part of the
                             // terminal scrollback. Append the restored history after
                             // them instead of clearing and repainting that scrollback.
@@ -833,6 +863,55 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_tool_call_suppresses_later_assistant_by_operation_identity() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View::default();
+        let mut conversation = Conversation {
+            awaiting_history: true,
+            ..Default::default()
+        };
+        let invocation = pi_rs::Invocation {
+            operation_id: Uuid::new_v4(),
+            call: pi_rs::ToolCall {
+                id: "call".into(),
+                name: "edit".into(),
+                arguments: "{}".into(),
+            },
+        };
+        let message = json!({"role":"assistant","content":[{"type":"text","text":"same"}],"durableInvocations":[invocation]});
+        conversation.event(&mut view, &mut args, json!({"type":"response","command":"get_messages","success":true,"data":{"messages":[message],"durableUserEventWatermark":0}}));
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"message_end","message":message,"durableCommitted":true}),
+        );
+        let distinct = pi_rs::Invocation {
+            operation_id: Uuid::new_v4(),
+            ..invocation
+        };
+        let other = json!({"role":"assistant","content":[{"type":"text","text":"same"}],"durableInvocations":[distinct]});
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"message_end","message":other,"durableCommitted":true}),
+        );
+        assert_eq!(
+            view.lines
+                .iter()
+                .filter(|row| matches!(row, Entry::Assistant(_)))
+                .count(),
+            2
+        );
+        assert_eq!(
+            view.lines
+                .iter()
+                .filter(|row| matches!(row, Entry::Tool { .. }))
+                .count(),
+            2
+        );
+    }
 
     #[test]
     fn snapshot_answer_suppresses_later_event_by_answer_identity() {
