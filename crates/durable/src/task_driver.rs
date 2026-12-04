@@ -4135,7 +4135,7 @@ mod tests {
     }
 
     #[test]
-    fn replacement_drains_pool_before_starting_more_handlers() {
+    fn replacement_waits_for_live_handlers_and_applies_to_later_tasks() {
         let dir = tempfile::tempdir().unwrap();
         let (entered_tx, entered_rx) = mpsc::channel();
         let (fifth_tx, fifth_rx) = mpsc::channel();
@@ -4196,12 +4196,40 @@ mod tests {
             assert!(std::time::Instant::now() < deadline);
             thread::yield_now();
         }
+        // All four old handlers are still blocked, so replacement cannot
+        // complete and the fifth task cannot have entered the worker pool.
+        assert!(!replacement.is_finished());
+        assert!(fifth_rx.try_recv().is_err());
         {
             let (lock, wake) = &*release;
             *lock.lock().unwrap() = true;
             wake.notify_all();
         }
         replacement.join().unwrap().unwrap();
+        // While graph settlement is pending, independent roots may still be
+        // admitted with the old registry. The fifth task may therefore have
+        // crossed either side of the replacement boundary.
+        let fifth = fifth_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(fifth, "old" | "new"));
+        let later = Task::new(
+            Uuid::from_u128(6),
+            TaskOwner::Conversation(Uuid::from_u128(16)),
+            Checkpoint {
+                phase: "start".into(),
+                data: json!({}),
+            },
+            3,
+        )
+        .unwrap()
+        .registered("work".into(), false);
+        driver
+            .shared
+            .scheduler
+            .lock()
+            .unwrap()
+            .submit(&later)
+            .unwrap();
+        driver.shared.notify_work();
         assert_eq!(
             fifth_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
             "new"
