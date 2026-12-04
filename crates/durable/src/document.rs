@@ -3443,6 +3443,58 @@ impl<'a> TaskDocuments<'a> {
             self.task_input.as_mut().unwrap().admissions = admissions;
             return Ok(());
         }
+        let (conversation, record, ancestry_checks, cross_conversation) =
+            self.task_submission_snapshot(target, after_snapshot)?;
+        let validation = (|| {
+            let mut admissions = vec![TaskAdmission {
+                request_id,
+                draft,
+                notify,
+                notification_binding: None,
+            }];
+            crate::runtime::validate_task_submissions(
+                self.store,
+                &record.value,
+                &mut admissions,
+                cross_conversation,
+            )?;
+            if matches!(
+                admissions[0].draft,
+                TaskSubmissionDraft::Input { .. } | TaskSubmissionDraft::Continue
+            ) {
+                self.input_validator
+                    .ok_or_else(|| {
+                        Error::InvalidSessionAdmission(
+                            "task submission requires an attached harness".into(),
+                        )
+                    })?
+                    .validate_task_input_context(conversation, &record.value)?;
+            } else if self.input_validator.is_none() {
+                return Err(Error::InvalidSessionAdmission(
+                    "task submission requires an attached harness".into(),
+                ));
+            }
+            Ok(admissions)
+        })();
+        let admissions = validation.map_err(|error| self.remember_task_input_error(error))?;
+        self.task_input = Some(TaskInputIntent {
+            conversation,
+            version: record.version,
+            ancestry_checks,
+            cross_conversation,
+            snapshot: record.value,
+            admissions,
+        });
+        Ok(())
+    }
+
+    /// Capture and authorize a target without staging an admission. Keeping the
+    /// snapshot separate allows fallible preparation before a draft is added.
+    fn task_submission_snapshot(
+        &mut self,
+        target: Option<uuid::Uuid>,
+        after_snapshot: impl FnOnce(),
+    ) -> Result<(uuid::Uuid, durable_store::Entry, Vec<Check>, bool), Error> {
         let mut owner = self.task.owner().clone();
         let mut seen = HashSet::from([self.task.id()]);
         let mut ancestry_checks = Vec::new();
@@ -3522,61 +3574,22 @@ impl<'a> TaskDocuments<'a> {
             .map_err(|error| self.remember_task_input_error(Error::Store(error)))?
             .ok_or_else(|| Error::InvalidSessionAdmission("conversation missing".into()))?;
         after_snapshot();
-        let validation = (|| {
-            if cross_conversation {
-                crate::session_membership::validate_conversation(conversation, &record.value)
-                    .map_err(|_| {
-                        Error::InvalidSessionAdmission(
-                            "target conversation lacks valid authorization evidence".into(),
-                        )
-                    })?;
-            }
-            let state: crate::runtime::Conversation = serde_json::from_slice(&record.value)?;
-            if state.id != conversation || state.abort_requested {
-                return Err(Error::InvalidSessionAdmission(
-                    "conversation is aborting or invalid".into(),
-                ));
-            }
-            let mut admissions = vec![TaskAdmission {
-                request_id,
-                draft,
-                notify,
-                notification_binding: None,
-            }];
-            crate::runtime::validate_task_submissions(
-                self.store,
-                &record.value,
-                &mut admissions,
-                cross_conversation,
+        if cross_conversation {
+            crate::session_membership::validate_conversation(conversation, &record.value).map_err(
+                |_| {
+                    Error::InvalidSessionAdmission(
+                        "target conversation lacks valid authorization evidence".into(),
+                    )
+                },
             )?;
-            if matches!(
-                admissions[0].draft,
-                TaskSubmissionDraft::Input { .. } | TaskSubmissionDraft::Continue
-            ) {
-                self.input_validator
-                    .ok_or_else(|| {
-                        Error::InvalidSessionAdmission(
-                            "task submission requires an attached harness".into(),
-                        )
-                    })?
-                    .validate_task_input_context(conversation, &record.value)?;
-            } else if self.input_validator.is_none() {
-                return Err(Error::InvalidSessionAdmission(
-                    "task submission requires an attached harness".into(),
-                ));
-            }
-            Ok(admissions)
-        })();
-        let admissions = validation.map_err(|error| self.remember_task_input_error(error))?;
-        self.task_input = Some(TaskInputIntent {
-            conversation,
-            version: record.version,
-            ancestry_checks,
-            cross_conversation,
-            snapshot: record.value,
-            admissions,
-        });
-        Ok(())
+        }
+        let state: crate::runtime::Conversation = serde_json::from_slice(&record.value)?;
+        if state.id != conversation || state.abort_requested {
+            return Err(Error::InvalidSessionAdmission(
+                "conversation is aborting or invalid".into(),
+            ));
+        }
+        Ok((conversation, record, ancestry_checks, cross_conversation))
     }
 
     /// Stage a keyed direct child for this invocation. Nothing is persisted until
