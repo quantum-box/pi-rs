@@ -3,6 +3,7 @@ use std::io::{IsTerminal, Read, Seek, Write};
 use std::num::NonZeroUsize;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 use clap::{ArgAction, CommandFactory, FromArgMatches};
@@ -43,15 +44,14 @@ fn argument_error(error: clap::Error) -> ! {
 struct RunningCase {
     child: Child,
     capture: Option<File>,
+    status: Option<ExitStatus>,
 }
 
 impl RunningCase {
-    fn spawn(name: &str, nocapture: bool, fail_fast: bool) -> std::io::Result<Self> {
+    fn spawn(name: &str, nocapture: bool) -> std::io::Result<Self> {
         let mut command = Command::new(std::env::current_exe()?);
         command.env(CASE_ENV, name);
-        if fail_fast {
-            command.process_group(0);
-        }
+        command.process_group(0);
 
         // Share an offset to preserve stdout/stderr ordering without pipe backpressure.
         let capture = if nocapture {
@@ -66,6 +66,7 @@ impl RunningCase {
         Ok(Self {
             child: command.spawn()?,
             capture,
+            status: None,
         })
     }
 
@@ -88,42 +89,133 @@ impl RunningCase {
 type FinishedCase = std::io::Result<(RunningCase, ExitStatus)>;
 type ActiveCase = (&'static str, std::io::Result<RunningCase>);
 
-fn next_finished(active: &mut Vec<ActiveCase>, threads: usize) -> (&'static str, FinishedCase) {
+static INTERRUPTED: AtomicI32 = AtomicI32::new(0);
+
+fn next_finished(
+    active: &mut Vec<ActiveCase>,
+    fail_fast: bool,
+) -> Option<(&'static str, FinishedCase)> {
     loop {
+        if INTERRUPTED.load(Ordering::Relaxed) != 0 {
+            return None;
+        }
+        let mut first_finished = None;
+        let mut first_failed = None;
         for (index, (_, case)) in active.iter_mut().enumerate() {
-            let status = match case {
-                Ok(case) if threads == 1 => case.child.wait().map(Some),
-                Ok(case) => case.child.try_wait(),
-                Err(_) => Ok(None),
+            let failed = match case {
+                Ok(case) => {
+                    if case.status.is_none() {
+                        match case.child.try_wait() {
+                            Ok(status) => case.status = status,
+                            Err(_) => {
+                                first_failed = Some(index);
+                                break;
+                            }
+                        }
+                    }
+                    match case.status {
+                        Some(status) => !status.success(),
+                        None => continue,
+                    }
+                }
+                Err(_) => true,
             };
-            if case.is_ok() && matches!(status, Ok(None)) {
-                continue;
+            first_finished.get_or_insert(index);
+            if failed {
+                first_failed = Some(index);
+                break;
             }
+        }
+        if let Some(index) = if fail_fast {
+            first_failed.or(first_finished)
+        } else {
+            first_finished
+        } {
             let (name, case) = active.remove(index);
-            let result = case.and_then(|case| Ok((case, status?.expect("completed child"))));
-            return (name, result);
+            let result = case.and_then(|case| {
+                let status = case
+                    .status
+                    .ok_or_else(|| std::io::Error::other("failed to wait for test process"))?;
+                Ok((case, status))
+            });
+            return Some((name, result));
         }
         std::thread::sleep(Duration::from_millis(2));
     }
 }
 
 fn cancel_cases(mut active: Vec<ActiveCase>) {
-    // These children each lead their own process group. Signal every group
-    // before waiting, so fixture subprocesses in those groups stop as well.
-    for (_, case) in &mut active {
-        if let Ok(case) = case {
-            let group = -(case.child.id() as libc::pid_t);
-            // The unreaped child's PID still identifies its process group.
-            if unsafe { libc::kill(group, libc::SIGKILL) } == -1 {
-                let _ = case.child.kill();
+    // Stop case leaders before inspecting descendants so they cannot create
+    // additional children while the process tree is being collected.
+    let mut processes: Vec<libc::pid_t> = active
+        .iter()
+        .filter_map(|(_, case)| {
+            case.as_ref()
+                .ok()
+                .filter(|case| case.status.is_none())
+                .map(|case| case.child.id() as libc::pid_t)
+        })
+        .collect();
+    for pid in &processes {
+        unsafe { libc::kill(*pid, libc::SIGSTOP) };
+    }
+    loop {
+        let output = Command::new("/bin/ps")
+            .args(["-axo", "pid=,ppid="])
+            .output();
+        let Ok(output) = output else {
+            break;
+        };
+        let mut added = false;
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let mut parts = line.split_whitespace();
+            let Some((pid, parent)) = parts
+                .next()
+                .and_then(|pid| pid.parse::<libc::pid_t>().ok())
+                .zip(
+                    parts
+                        .next()
+                        .and_then(|parent| parent.parse::<libc::pid_t>().ok()),
+                )
+            else {
+                continue;
+            };
+            if processes.contains(&parent) && !processes.contains(&pid) {
+                unsafe { libc::kill(pid, libc::SIGSTOP) };
+                processes.push(pid);
+                added = true;
             }
         }
+        if !added {
+            break;
+        }
     }
-    for (_, case) in active {
-        if let Ok(mut case) = case {
+    for pid in processes.iter().rev() {
+        unsafe { libc::kill(*pid, libc::SIGKILL) };
+    }
+    for (_, case) in &mut active {
+        if let Ok(case) = case
+            && case.status.is_none()
+        {
+            let _ = case.child.kill();
             let _ = case.child.wait();
         }
     }
+}
+
+fn install_signal_handlers() -> Vec<signal_hook_registry::SigId> {
+    [libc::SIGINT, libc::SIGTERM, libc::SIGHUP]
+        .into_iter()
+        .map(|signal| {
+            // Atomic stores are safe in signal handlers.
+            unsafe {
+                signal_hook_registry::register(signal, move || {
+                    INTERRUPTED.store(signal, Ordering::Relaxed)
+                })
+            }
+            .expect("register terminal runner signal handler")
+        })
+        .collect()
 }
 
 pub(super) fn run(mut cases: Vec<Case>) {
@@ -145,6 +237,7 @@ pub(super) fn run(mut cases: Vec<Case>) {
         }
         return;
     }
+    let signal_handlers = install_signal_handlers();
     cases.sort_unstable_by_key(|&(name, _)| name);
     let mut command = Arguments::command()
         .disable_help_flag(true)
@@ -179,6 +272,38 @@ pub(super) fn run(mut cases: Vec<Case>) {
                 .hide(!cfg!(libtest_fail_fast))
                 .action(ArgAction::Count),
         );
+    let mut help_command = command
+        .clone()
+        .mut_arg("format", |arg| {
+            arg.value_parser(clap::builder::ValueParser::string())
+        })
+        .mut_arg("unstable_flags", |arg| {
+            arg.value_parser(clap::builder::ValueParser::string())
+        })
+        .mut_arg("color", |arg| {
+            arg.value_parser(clap::builder::ValueParser::string())
+        })
+        .mut_arg("test_threads", |arg| {
+            arg.value_parser(clap::builder::ValueParser::string())
+        });
+    let help = help_command
+        .try_get_matches_from_mut(std::env::args_os())
+        .unwrap_or_else(|error| argument_error(error))
+        .get_flag("help");
+    if help {
+        let matches = help_command
+            .try_get_matches_from_mut(std::env::args_os())
+            .unwrap_or_else(|error| argument_error(error));
+        let count = matches.get_count("fail-fast");
+        if count > 0 && !cfg!(libtest_fail_fast) {
+            unrecognized_fail_fast();
+        }
+        if count > 1 {
+            fail("Option 'fail-fast' given more than once");
+        }
+        command.print_help().unwrap();
+        return;
+    }
     let mut matches = command
         .try_get_matches_from_mut(std::env::args_os())
         .unwrap_or_else(|error| argument_error(error));
@@ -189,10 +314,6 @@ pub(super) fn run(mut cases: Vec<Case>) {
     }
     if fail_fast_count > 1 {
         fail("Option 'fail-fast' given more than once");
-    }
-    if matches.remove_one::<bool>("help").unwrap_or_default() {
-        command.print_help().unwrap();
-        return;
     }
     let filters: Vec<String> = matches
         .remove_many("filter")
@@ -338,7 +459,7 @@ pub(super) fn run(mut cases: Vec<Case>) {
     let mut successes = Vec::new();
     let mut ignored = 0;
     loop {
-        while active.len() < threads {
+        while active.len() < threads && INTERRUPTED.load(Ordering::Relaxed) == 0 {
             let Some((name, _)) = pending.next() else {
                 break;
             };
@@ -371,12 +492,26 @@ pub(super) fn run(mut cases: Vec<Case>) {
                 print!("test {name} ... ");
                 std::io::stdout().flush().unwrap();
             }
-            active.push((name, RunningCase::spawn(name, nocapture, fail_fast)));
+            active.push((name, RunningCase::spawn(name, nocapture)));
+        }
+        if INTERRUPTED.load(Ordering::Relaxed) != 0 {
+            cancel_cases(std::mem::take(&mut active));
+            let signal = INTERRUPTED.load(Ordering::Relaxed);
+            for handler in signal_handlers {
+                signal_hook_registry::unregister(handler);
+            }
+            unsafe {
+                libc::signal(signal, libc::SIG_DFL);
+                libc::raise(signal);
+            }
+            std::process::exit(128 + signal);
         }
         if active.is_empty() {
             break;
         }
-        let (name, result) = next_finished(&mut active, threads);
+        let Some((name, result)) = next_finished(&mut active, fail_fast) else {
+            continue;
+        };
         if fail_fast && !result.as_ref().is_ok_and(|(_, status)| status.success()) {
             cancel_cases(std::mem::take(&mut active));
         }

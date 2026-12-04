@@ -80,6 +80,22 @@ fn main() {
         }
     }
 
+    if let Ok(scenario) = std::env::var("PI_RS_RUNNER_SCENARIO") {
+        let cases = if scenario == "order" {
+            vec![
+                ("a_success", native_libtest::ordered_success as fn()),
+                ("b_failure", native_libtest::ordered_failure as fn()),
+                ("c_queued", native_libtest::queued_case as fn()),
+            ]
+        } else {
+            vec![
+                ("signal_one", native_libtest::signal_worker as fn()),
+                ("signal_two", native_libtest::signal_worker as fn()),
+            ]
+        };
+        terminal_runner::run(cases);
+        return;
+    }
     if std::env::var_os(native_libtest::FIXTURE_DIR).is_some() {
         terminal_runner::run(vec![
             (

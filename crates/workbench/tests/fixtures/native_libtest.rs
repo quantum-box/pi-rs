@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -35,4 +37,51 @@ fn fail_fast_failure() {
 #[test]
 fn fail_fast_worker() {
     record_completion();
+}
+
+pub(crate) fn ordered_success() {
+    std::fs::write(directory().join("success_started"), b"").unwrap();
+    while !directory().join("release").exists() {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+pub(crate) fn ordered_failure() {
+    std::fs::write(directory().join("failure_started"), b"").unwrap();
+    while !directory().join("release").exists() {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    if std::env::var_os("PI_RS_ORDER_FAIL").is_some() {
+        panic!("ordering failure");
+    }
+}
+pub(crate) fn queued_case() {
+    std::fs::write(directory().join("queued"), b"").unwrap();
+}
+#[cfg(unix)]
+pub(crate) fn signal_worker() {
+    use std::os::unix::process::CommandExt;
+    unsafe extern "C" {
+        fn setsid() -> i32;
+    }
+    let path = directory();
+    let mut child = std::process::Command::new("/bin/sh");
+    child
+        .args(["-c", "sleep 2; printf done > \"$1\"", "fixture"])
+        .arg(path.join("grandchild_marker"));
+    unsafe {
+        child.pre_exec(|| {
+            if setsid() < 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
+    }
+    let mut child = child.spawn().unwrap();
+    std::fs::write(
+        path.join(format!("started-{}", std::process::id())),
+        child.id().to_string(),
+    )
+    .unwrap();
+    let _ = child.wait();
 }

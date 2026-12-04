@@ -23,21 +23,46 @@ fn main() {
         probe.set_extension("exe");
     }
     let host = std::env::var_os("HOST").expect("HOST");
-    let status = Command::new(std::env::var_os("RUSTC").expect("RUSTC"))
+    // Let Cargo apply host target configuration and compiler wrappers.
+    let project = probe.with_file_name("native-libtest-project");
+    std::fs::create_dir_all(project.join("src")).expect("create probe project");
+    std::fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = \"native-libtest-probe\"\nversion = \"0.0.0\"\nedition = \"2024\"\n[workspace]\n",
+    ).expect("write probe manifest");
+    std::fs::copy(PROBE, project.join("src/main.rs")).expect("copy probe source");
+    let output = Command::new(std::env::var_os("CARGO").expect("CARGO"))
         .args([
-            "--test",
-            "--edition=2024",
-            "--crate-name",
-            "native_libtest",
-            "--target",
+            "test",
+            "--offline",
+            "--no-run",
+            "--message-format=json",
+            "--manifest-path",
         ])
+        .arg(project.join("Cargo.toml"))
+        .arg("--target")
         .arg(&host)
-        .arg(PROBE)
-        .arg("-o")
-        .arg(&probe)
-        .status()
-        .expect("compile native libtest probe");
-    assert!(status.success(), "compile native libtest probe: {status}");
+        .env("CARGO_TARGET_DIR", project.join("target"))
+        .output()
+        .expect("build native libtest probe");
+    assert!(
+        output.status.success(),
+        "build native libtest probe: {}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let binary = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find_map(|message| {
+            if message["reason"] == "compiler-artifact" && message["profile"]["test"] == true {
+                message["executable"].as_str().map(PathBuf::from)
+            } else {
+                None
+            }
+        })
+        .expect("native libtest executable");
+    std::fs::copy(binary, &probe).expect("copy native libtest executable");
 
     for (cfg, args) in [
         ("libtest_unstable", ["--list", "-Zunstable-options"]),
