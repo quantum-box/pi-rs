@@ -478,7 +478,10 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
         false,
     )
     .unwrap_or_else(|_| Theme::system());
-    let keys = Keys::load()?;
+    let (keys, keybindings_warning) = Keys::load_with_warning()?;
+    if let Some(warning) = keybindings_warning {
+        view.append(&format!("Warning: {warning}"));
+    }
     let mut watcher = ThemeWatcher::new(&theme);
     let mut terminal = Terminal::enter(
         args.tui_mode,

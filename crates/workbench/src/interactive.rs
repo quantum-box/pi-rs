@@ -5920,7 +5920,7 @@ fn slash(
     let rest = rest.trim();
     match name {
         "/help" => view.append(HELP),
-        "/hotkeys" => view.append(&Keys::load()?.describe()),
+        "/hotkeys" => view.append(&Keys::load_with_warning()?.0.describe()),
         "/session" => {
             let session = Session::snapshot(&args.session)?;
             view.append(&serde_json::to_string_pretty(&sessions::summary(
@@ -6969,7 +6969,7 @@ pub(super) fn select_startup_session(args: &mut Cli) -> Result<Option<PathBuf>> 
         Hide
     )?;
     screen.input = Some(crate::ui::input::Reader::new_for_handoff()?);
-    let keys = Keys::load()?;
+    let (keys, _) = Keys::load_with_warning()?;
     let mut theme = startup_picker_theme(args)?;
     let mut view = View::default();
     slash("/resume", args, &mut view, None)?;
@@ -7125,7 +7125,10 @@ pub(super) async fn run(
     {
         slash("/resume", &mut args, &mut view, None)?;
     }
-    let mut keys = Keys::load()?;
+    let (mut keys, keybindings_warning) = Keys::load_with_warning()?;
+    if let Some(warning) = keybindings_warning {
+        view.append(&format!("Warning: {warning}"));
+    }
     let mut _terminal = Some(Terminal::enter(
         args.tui_mode,
         view.graphics.cleanup(),
@@ -9433,9 +9436,10 @@ pub(super) async fn run(
                             }
                             view.resources = super::resources::Resources::load(&args)?;
                             args.theme_paths = view.resources.themes.clone();
-                            match Keys::load() {
-                                Ok(next) => keys = next,
-                                Err(error) => view.append(&error.to_string()),
+                            let (next, warning) = Keys::load_with_warning()?;
+                            keys = next;
+                            if let Some(warning) = warning {
+                                view.append(&format!("Warning: {warning}"));
                             }
                             match load_resolved_theme(
                                 args.theme_setting().unwrap_or("system"),
