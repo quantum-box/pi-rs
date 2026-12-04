@@ -5004,3 +5004,67 @@ async fn application_entry_fork_preserves_ordered_block_history_after_reopen() {
         blocks
     );
 }
+
+#[tokio::test]
+async fn session_equal_messages_keep_distinct_identity_across_reset_and_fork() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::open_paused(dir.path().join("db"), opts()).unwrap();
+    let root = h
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 128,
+        })
+        .unwrap();
+    let cancel = CancellationToken::new();
+    h.submit_and_run(root, None, "same".into(), &cancel)
+        .await
+        .unwrap();
+    h.submit_and_run(root, None, "same".into(), &cancel)
+        .await
+        .unwrap();
+    let entries = h
+        .view_positioned(root, NonZeroUsize::new(32).unwrap())
+        .unwrap()
+        .entries;
+    let ids: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| match &entry.message {
+            Message::User { content } if content == "same" => entry.history.as_ref().map(|h| h.id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ids.len(), 2);
+    assert_ne!(ids[0], ids[1]);
+    let child = h.fork(root).unwrap();
+    h.reset(child, Some("replacement".into())).unwrap();
+    let mut cursor = Some(h.session_messages_start(child).unwrap());
+    let mut found = Vec::new();
+    while let Some(position) = cursor {
+        let page = h.session_messages(&position, NonZeroUsize::MIN).unwrap();
+        found.extend(
+            page.entries
+                .into_iter()
+                .filter_map(|entry| match entry.message {
+                    Message::User { content } if content == "same" => Some(entry.history.id),
+                    _ => None,
+                }),
+        );
+        cursor = page.older;
+    }
+    assert_eq!(found, ids);
+    let historical = h.fork_by_entry_id(child, ids[1]).unwrap();
+    let cursor = h.session_messages_start(historical).unwrap();
+    let entries = h
+        .session_messages(&cursor, NonZeroUsize::new(32).unwrap())
+        .unwrap()
+        .entries;
+    let found: Vec<_> = entries
+        .into_iter()
+        .filter_map(|entry| match entry.message {
+            Message::User { content } if content == "same" => Some(entry.history.id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(found, vec![ids[1]]);
+}
