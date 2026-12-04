@@ -7580,7 +7580,7 @@ mod tests {
         assert_eq!(details["diff"], preview);
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
-            "\u{feff}first\r\nsecond\nlast\r"
+            "\u{feff}first\r\nsecond\nlast\n"
         );
 
         let missing = json!({"path":"missing","oldText":"old","newText":"new"});
