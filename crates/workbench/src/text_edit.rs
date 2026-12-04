@@ -28,8 +28,18 @@ struct Group {
 fn lf(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
-pub(super) fn normalized_content(text: &str) -> String {
-    lf(text.strip_prefix('\u{feff}').unwrap_or(text))
+
+fn split_bom(text: &str) -> (&str, &str) {
+    text.strip_prefix('\u{feff}')
+        .map_or(("", text), |body| ("\u{feff}", body))
+}
+
+pub(super) fn normalized_diff_inputs(original: &str, output: &str) -> (String, String) {
+    let (bom, original) = split_bom(original);
+    // The write restores this original prefix. A leading U+FEFF from the
+    // replacement belongs to the edited content and must appear in the diff.
+    let edited = output.strip_prefix(bom).unwrap_or(output);
+    (lf(original), lf(edited))
 }
 pub(super) struct EditDiff<'a> {
     old: Vec<&'a str>,
@@ -417,9 +427,7 @@ fn line_ending_at(original: &str, offset: usize) -> &'static str {
 pub fn apply(original: &str, arguments: &Value) -> Result<(String, usize)> {
     let edits = edits(arguments)?;
     let count = edits.len();
-    let (bom, body) = original
-        .strip_prefix('\u{feff}')
-        .map_or(("", original), |body| ("\u{feff}", body));
+    let (bom, body) = split_bom(original);
     let normalized = lf(body);
     let fuzzy_content = fuzzy(&normalized);
     let edits: Vec<_> = edits

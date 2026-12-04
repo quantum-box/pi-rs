@@ -44,6 +44,9 @@ use unicode_width::UnicodeWidthStr;
 
 use super::{Cli, Provider, TuiMode, changelog, process::Worker, radius_auth, sessions};
 
+mod durable;
+pub(super) use durable::run as run_durable;
+
 fn plain_notice_text(text: &str) -> String {
     // Keep U+0085 for transcript search. Span rendering strips it from terminal output.
     text.chars()
@@ -1165,7 +1168,7 @@ struct StreamingTool {
     has_argument_fragment: bool,
 }
 
-type LinkRow = (u16, Vec<(std::ops::Range<usize>, String)>);
+type LinkRow = (u16, Vec<(std::ops::Range<usize>, std::sync::Arc<str>)>);
 
 struct TreeNavigationHandoff {
     id: u64,
@@ -1620,6 +1623,47 @@ fn append_indexed(
 }
 
 impl View {
+    fn editor_vertical_action(&mut self, action: &str) -> bool {
+        match action {
+            "tui.editor.pageUp" | "tui.editor.pageDown" => {
+                let step = self.editor_page as isize;
+                let delta = if action == "tui.editor.pageUp" {
+                    -step
+                } else {
+                    step
+                };
+                self.editor.visual_move(self.editor_width, delta);
+            }
+            "tui.editor.cursorUp" if self.editor.visual_move(self.editor_width, -1) => {}
+            "tui.editor.cursorDown" if self.editor.visual_move(self.editor_width, 1) => {}
+            "tui.editor.cursorUp"
+                if self.history_index.is_none()
+                    && self.editor.cursor != self.editor.line_start() =>
+            {
+                self.editor.action("tui.editor.cursorLineStart");
+            }
+            "tui.editor.cursorUp" | "tui.editor.historyPrevious" if !self.history.is_empty() => {
+                let index = self
+                    .history_index
+                    .unwrap_or(self.history.len())
+                    .saturating_sub(1);
+                self.editor.replace(self.history[index].clone());
+                self.history_index = Some(index);
+            }
+            "tui.editor.cursorDown" | "tui.editor.historyNext" if self.history_index.is_some() => {
+                let index = self.history_index.unwrap() + 1;
+                self.editor
+                    .replace(self.history.get(index).cloned().unwrap_or_default());
+                self.history_index = (index < self.history.len()).then_some(index);
+            }
+            "tui.editor.cursorDown" => {
+                self.editor.action("tui.editor.cursorLineEnd");
+            }
+            _ => return false,
+        }
+        true
+    }
+
     fn invalidate_model_catalog(&mut self) {
         self.available_models.clear();
         self.footer_data.catalog_provider_count = None;
@@ -4316,6 +4360,11 @@ impl View {
                     is_error: false,
                     ..
                 } if name == "edit" => details["diff"].as_str().filter(|diff| !diff.is_empty()),
+                pi_rs::Outcome::StructuredWithDetails { data, details, .. }
+                    if name == "edit" && data["isError"] != true =>
+                {
+                    details["diff"].as_str().filter(|diff| !diff.is_empty())
+                }
                 _ => None,
             };
             *numbered_diff = diff.is_some();
@@ -4831,7 +4880,7 @@ render_call_id: None,
             .1
             .iter()
             .find(|(columns, _)| columns.contains(&usize::from(column)))
-            .map(|(_, url)| url.as_str())
+            .map(|(_, url)| url.as_ref())
     }
 
     fn released_link(&mut self, column: u16, row: u16) -> Option<String> {
@@ -9431,44 +9480,7 @@ pub(super) async fn run(
                             }
                         }
                     }
-                    "tui.editor.pageUp" | "tui.editor.pageDown" => {
-                        let step = view.editor_page as isize;
-                        let delta = if action == "tui.editor.pageUp" {
-                            -step
-                        } else {
-                            step
-                        };
-                        view.editor.visual_move(view.editor_width, delta);
-                    }
-                    "tui.editor.cursorUp" if view.editor.visual_move(view.editor_width, -1) => {}
-                    "tui.editor.cursorDown" if view.editor.visual_move(view.editor_width, 1) => {}
-                    "tui.editor.cursorUp"
-                        if view.history_index.is_none()
-                            && view.editor.cursor != view.editor.line_start() =>
-                    {
-                        view.editor.action("tui.editor.cursorLineStart");
-                    }
-                    "tui.editor.cursorUp" | "tui.editor.historyPrevious"
-                        if !view.history.is_empty() =>
-                    {
-                        let index = view
-                            .history_index
-                            .unwrap_or(view.history.len())
-                            .saturating_sub(1);
-                        view.editor.replace(view.history[index].clone());
-                        view.history_index = Some(index);
-                    }
-                    "tui.editor.cursorDown" | "tui.editor.historyNext"
-                        if view.history_index.is_some() =>
-                    {
-                        let index = view.history_index.unwrap() + 1;
-                        view.editor
-                            .replace(view.history.get(index).cloned().unwrap_or_default());
-                        view.history_index = (index < view.history.len()).then_some(index);
-                    }
-                    "tui.editor.cursorDown" => {
-                        view.editor.action("tui.editor.cursorLineEnd");
-                    }
+                    action if view.editor_vertical_action(action) => {}
                     "" => {
                         if let KeyCode::Char(character) = key.code
                             && !key.modifiers.intersects(
@@ -16595,6 +16607,184 @@ exit {exit}
                 .collect();
             assert_eq!(row, expected);
         }
+    }
+
+    #[test]
+    fn saved_and_streaming_fence_labels_wrap_with_search_only_controls() {
+        use super::*;
+        use clap::Parser;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut args = Cli::parse_from(["pi"]);
+        args.workspace = directory.path().to_owned();
+        args.session = directory.path().join("session.jsonl");
+        let source = "```rust\u{85} title=demo\nbody\n```";
+        {
+            let mut session = Session::open(&args.session).unwrap();
+            session
+                .append_user_with_images(source.into(), Vec::new(), None)
+                .unwrap();
+        }
+        let journal = std::fs::read(&args.session).unwrap();
+        let mut view = View::default();
+        view.restore(&args).unwrap();
+        view.streaming = source.into();
+        let saved = view
+            .lines
+            .iter()
+            .find(|entry| entry.markdown(false).is_some())
+            .unwrap()
+            .render(
+                &Theme::system(),
+                12,
+                false,
+                true,
+                TranscriptOptions::default(),
+            );
+        let live = Entry::Assistant(view.streaming_markdown(false)).render(
+            &Theme::system(),
+            12,
+            false,
+            true,
+            TranscriptOptions::default(),
+        );
+        for lines in [saved, live] {
+            let rows: Vec<String> = lines
+                .iter()
+                .map(|line| line.spans.iter().map(|span| span.text.as_str()).collect())
+                .collect();
+            assert!(
+                rows.windows(2)
+                    .any(|pair| pair == ["```rust", "title=demo"]),
+                "{rows:?}"
+            );
+        }
+        assert_eq!(std::fs::read(&args.session).unwrap(), journal);
+    }
+
+    #[test]
+    fn streaming_ansi_fence_keeps_emoji_and_recovers_after_partial_escape() {
+        let mut view = View::default();
+        for (source, expected) in [
+            ("```a👩\x1b[31", "```a👩"),
+            ("```a👩\x1b[31m\u{200d}💻", "```a👩‍💻"),
+            ("```a👩\x1b[2J\u{200d}💻", "```a👩‍💻"),
+        ] {
+            view.streaming = source.into();
+            let lines = Entry::Assistant(view.streaming_markdown(false)).render(
+                &Theme::system(),
+                7,
+                false,
+                true,
+                TranscriptOptions::default(),
+            );
+            let row: String = lines[0]
+                .spans
+                .iter()
+                .map(|span| span.text.as_str())
+                .collect();
+            assert_eq!(row, expected);
+        }
+    }
+
+    #[test]
+    fn restored_and_streaming_search_keep_hidden_space_boundaries() {
+        use super::*;
+        use clap::Parser;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut args = Cli::parse_from(["pi"]);
+        args.workspace = directory.path().to_owned();
+        args.session = directory.path().join("session.jsonl");
+        let source = "```rust  \u{85}  verylongtitle=demo\nbody\n```";
+        {
+            let mut session = Session::open(&args.session).unwrap();
+            session
+                .append_user_with_images(source.into(), Vec::new(), None)
+                .unwrap();
+        }
+        let journal = std::fs::read(&args.session).unwrap();
+        let mut view = View::default();
+        view.restore(&args).unwrap();
+        view.streaming = source.into();
+        let saved = view
+            .lines
+            .iter()
+            .find(|entry| entry.markdown(false).is_some())
+            .unwrap()
+            .render(
+                &Theme::system(),
+                20,
+                false,
+                true,
+                TranscriptOptions::default(),
+            );
+        let live = Entry::Assistant(view.streaming_markdown(false)).render(
+            &Theme::system(),
+            20,
+            false,
+            true,
+            TranscriptOptions::default(),
+        );
+        for lines in [saved, live] {
+            let mut positive = Search::default();
+            positive.paste("rust \u{85}");
+            positive.update(&lines, 0);
+            assert_eq!(positive.result(), "1/1");
+            let mut negative = Search::default();
+            negative.paste("rust\u{85}");
+            negative.update(&lines, 0);
+            assert_eq!(negative.result(), "No matches");
+        }
+        assert_eq!(std::fs::read(&args.session).unwrap(), journal);
+    }
+
+    #[test]
+    fn restored_mermaid_uses_decoded_fence_info() {
+        use super::*;
+        use clap::Parser;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut args = Cli::parse_from(["pi"]);
+        args.workspace = directory.path().to_owned();
+        args.session = directory.path().join("session.jsonl");
+        let source = "```mermaid&#32;title=demo\nflowchart LR\nA[Build] --> B[Ship]\n```";
+        {
+            let mut session = Session::open(&args.session).unwrap();
+            session
+                .append_user_with_images(source.into(), Vec::new(), None)
+                .unwrap();
+        }
+        let journal = std::fs::read(&args.session).unwrap();
+        let mut view = View::default();
+        view.restore(&args).unwrap();
+        let entry = view
+            .lines
+            .iter()
+            .find(|entry| entry.markdown(false).is_some())
+            .unwrap();
+        assert_eq!(entry.markdown(false).unwrap().1.original, source);
+        let lines = entry.render(
+            &Theme::system(),
+            80,
+            false,
+            true,
+            TranscriptOptions {
+                mermaid: Mermaid::Final,
+                ..TranscriptOptions::default()
+            },
+        );
+        let rows: Vec<String> = lines
+            .iter()
+            .map(|line| line.spans.iter().map(|span| span.text.as_str()).collect())
+            .collect();
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("Build") && row.contains("Ship")),
+            "{rows:?}"
+        );
+        assert!(!rows.iter().any(|row| row.contains("mermaid")), "{rows:?}");
+        assert_eq!(std::fs::read(&args.session).unwrap(), journal);
     }
 
     #[test]

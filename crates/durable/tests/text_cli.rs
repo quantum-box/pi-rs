@@ -361,11 +361,16 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
     for line in BufReader::new(rpc.stdout.take().unwrap()).lines() {
         let frame: Value = serde_json::from_str(&line.unwrap()).unwrap();
         if !sent && frame["assistantMessageEvent"]["delta"] == "queue base answer" {
+            writeln!(
+                stdin,
+                "{}",
+                json!({"type":"steer","id":"steer","message":"discard steer","images":[image]})
+            )
+            .unwrap();
             for request in [
-                r#"{"type":"steer","id":"steer","message":"discard steer"}"#,
                 r#"{"type":"prompt","id":"original-follow","message":"discard follow-up","streamingBehavior":"followUp"}"#,
                 r#"{"type":"get_state","id":"pending"}"#,
-                r#"{"type":"clear_queue","id":"clear"}"#,
+                r#"{"type":"clear_queue","id":"clear","includeContent":true}"#,
                 r#"{"type":"set_follow_up_mode","id":"mode","mode":"all"}"#,
                 r#"{"type":"get_state","id":"modes"}"#,
                 r#"{"type":"set_follow_up_mode","mode":"one-at-a-time"}"#,
@@ -398,6 +403,7 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
             }
             Some("pending") => assert_eq!(frame["data"]["pendingMessageCount"], 2),
             Some("clear") => {
+                assert_eq!(frame["data"]["inputs"][0]["content"][1], image);
                 assert_eq!(
                     frame["data"]["steering"],
                     serde_json::json!(["discard steer"])
@@ -677,6 +683,423 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
     let follow_up = bodies[15]["input"].to_string();
     assert!(follow_up.contains("idle image"));
     assert!(!follow_up.contains("withdraw idle"));
+}
+
+#[test]
+fn coding_tool_calls_are_committed_and_reopened_through_rpc() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}/v1/responses", listener.local_addr().unwrap());
+    let provider = thread::spawn(move || {
+        for step in 0..2 {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "provider request timed out");
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("accept provider request: {error}"),
+                }
+            };
+            socket.set_nonblocking(false).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut length = None;
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = Some(value.trim().parse().unwrap());
+                }
+            }
+            let mut body = vec![0; length.unwrap()];
+            reader.read_exact(&mut body).unwrap();
+            let request: Value = serde_json::from_slice(&body).unwrap();
+            let events = if step == 0 {
+                let tools = request["tools"].as_array().unwrap();
+                assert_eq!(tools.len(), 4);
+                assert!(tools.iter().any(|tool| tool["name"] == "read"));
+                let calls = [
+                    ("fixture-call", "fixture.txt"),
+                    ("missing-call", "missing.txt"),
+                ]
+                .map(|(call_id, path)| {
+                    json!({
+                        "type":"function_call", "call_id":call_id, "name":"read",
+                        "arguments":json!({"path":path}).to_string()
+                    })
+                });
+                let mut events = Vec::new();
+                for (index, call) in calls.iter().enumerate() {
+                    events.extend([
+                        json!({"type":"response.output_item.added","output_index":index,"item":call}),
+                        json!({"type":"response.function_call_arguments.delta","output_index":index,"delta":call["arguments"]}),
+                    ]);
+                }
+                events.push(json!({"type":"response.completed","response":{"status":"completed","output":calls,"usage":{"input_tokens":1,"output_tokens":1}}}));
+                events
+            } else {
+                assert!(request["input"].as_array().unwrap().iter().any(|item| {
+                    item["type"] == "function_call_output"
+                        && item["call_id"] == "fixture-call"
+                        && item["output"].to_string().contains("durable-file-content")
+                }));
+                vec![
+                    json!({"type":"response.output_text.delta","output_index":0,"delta":"File read."}),
+                    json!({"type":"response.completed","response":{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"File read."}]}],"usage":{"input_tokens":1,"output_tokens":1}}}),
+                ]
+            };
+            let response = events
+                .into_iter()
+                .map(|event| format!("data: {event}\n\n"))
+                .collect::<String>();
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("durable.sqlite");
+    std::fs::write(dir.path().join("fixture.txt"), "durable-file-content").unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let rpc = |workspace: &std::path::Path, args: &[&str], requests: &[Value]| {
+        let mut process = Command::new(env!("CARGO_BIN_EXE_pi-rs-durable"))
+            .env("OPENAI_API_KEY", "fixture-key")
+            .args(["--endpoint", &endpoint, "--rpc", "--db"])
+            .arg(&db)
+            .arg("--coding-tools")
+            .arg(workspace)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = process.stdin.take().unwrap();
+        for request in requests {
+            writeln!(input, "{request}").unwrap();
+        }
+        drop(input);
+        process.wait_with_output().unwrap()
+    };
+    let events = frames(rpc(
+        dir.path(),
+        &["--model", "fixture"],
+        &[
+            json!({"type":"get_state"}),
+            json!({"type":"prompt", "message":"Read the fixture"}),
+        ],
+    ));
+    let id = events[0]["data"]["sessionId"].as_str().unwrap();
+    let start = events
+        .iter()
+        .position(|event| {
+            event["type"] == "tool_execution_start" && event["toolCallId"] == "fixture-call"
+        })
+        .unwrap_or_else(|| panic!("missing tool event: {events:#?}"));
+    let end = events
+        .iter()
+        .position(|event| {
+            event["type"] == "tool_execution_end" && event["toolCallId"] == "fixture-call"
+        })
+        .unwrap_or_else(|| panic!("missing tool event: {events:#?}"));
+    assert!(start < end);
+    assert_eq!(events[start]["toolName"], "read");
+    assert_eq!(events[end]["isError"], false);
+    assert!(
+        events[end]["result"]["content"]
+            .to_string()
+            .contains("durable-file-content")
+    );
+    let failed = events
+        .iter()
+        .position(|event| {
+            event["type"] == "tool_execution_end" && event["toolCallId"] == "missing-call"
+        })
+        .expect("missing file should produce a tool result");
+    assert_eq!(events[failed]["isError"], true);
+    let failed_outcome: pi_rs_core::Outcome =
+        serde_json::from_value(events[failed]["durableOutcome"].clone()).unwrap();
+    assert!(failed_outcome.is_error());
+    let tool_turns: Vec<_> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| {
+            event["type"] == "turn_end" && event["message"]["stopReason"] == "toolUse"
+        })
+        .collect();
+    let [(turn_index, turn)] = tool_turns.as_slice() else {
+        panic!("expected exactly one completed tool-use turn: {tool_turns:#?}");
+    };
+    assert!(*turn_index > end.max(failed));
+    let results = turn["toolResults"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    for execution_end in [end, failed] {
+        let call = &events[execution_end]["toolCallId"];
+        let result = results
+            .iter()
+            .find(|result| &result["toolCallId"] == call)
+            .unwrap();
+        let lifecycle: Vec<_> = events
+            .iter()
+            .enumerate()
+            .filter(|(_, event)| {
+                event["message"]["role"] == "toolResult" && &event["message"]["toolCallId"] == call
+            })
+            .collect();
+        let [(start_index, start_event), (end_index, end_event)] = lifecycle.as_slice() else {
+            panic!("expected one start and one end for {call}: {lifecycle:#?}");
+        };
+        assert!(
+            execution_end < *start_index && *start_index < *end_index && end_index < turn_index
+        );
+        assert_eq!(start_event["type"], "message_start");
+        assert_eq!(end_event["type"], "message_end");
+        assert_eq!(&start_event["message"], result);
+        assert_eq!(&end_event["message"], result);
+    }
+    assert!(
+        results
+            .iter()
+            .any(|result| result["toolCallId"] == "fixture-call" && result["isError"] == false)
+    );
+    assert!(
+        results
+            .iter()
+            .any(|result| result["toolCallId"] == "missing-call" && result["isError"] == true)
+    );
+    assert_eq!(events.last().unwrap()["type"], "agent_end");
+    assert_eq!(events.last().unwrap()["success"], true);
+    let reopened = frames(rpc(
+        dir.path(),
+        &["--conversation", id],
+        &[json!({"type":"get_messages"})],
+    ));
+    assert!(
+        reopened[0]["data"]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| {
+                message["role"] == "toolResult"
+                    && message["durableInvocation"] == events[start]["durableInvocation"]
+                    && message["content"]
+                        .to_string()
+                        .contains("durable-file-content")
+            })
+    );
+    let failed_result = reopened[0]["data"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["toolCallId"] == "missing-call")
+        .expect("the failed result should also reopen");
+    assert_eq!(failed_result["isError"], true);
+    assert_eq!(
+        failed_result["durableOutcome"],
+        events[failed]["durableOutcome"]
+    );
+    let wrong_workspace = rpc(other.path(), &["--conversation", id], &[]);
+    assert!(!wrong_workspace.status.success());
+    assert!(String::from_utf8_lossy(&wrong_workspace.stderr).contains("coding tools workspace"));
+    provider.join().unwrap();
+}
+
+#[test]
+fn coding_tool_events_continue_after_context_overflow_compaction() {
+    for reused in [false, true] {
+        exercise_tool_events_across_compaction(reused);
+    }
+}
+
+fn exercise_tool_events_across_compaction(reused: bool) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}/v1/responses", listener.local_addr().unwrap());
+    let provider = thread::spawn(move || {
+        for step in 0..6 {
+            let deadline = Instant::now() + Duration::from_secs(25);
+            let mut socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "provider request {step} timed out"
+                        );
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("accept provider request: {error}"),
+                }
+            };
+            socket.set_nonblocking(false).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut length = None;
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = Some(value.trim().parse().unwrap());
+                }
+            }
+            let mut request = vec![0; length.unwrap()];
+            reader.read_exact(&mut request).unwrap();
+            let (status, content_type, body) = if step == 2 {
+                ("400 Bad Request", "application/json", json!({"error":{"code":"context_length_exceeded","message":"context too long"}}).to_string())
+            } else {
+                let events = if step == 4 || (reused && step == 0) || (!reused && step == 1) {
+                    let id = if reused {
+                        "reused"
+                    } else if step == 4 {
+                        "after"
+                    } else {
+                        "before"
+                    };
+                    let call = json!({"type":"function_call", "call_id":id, "name":"read", "arguments":json!({"path":if step == 4 {"missing.txt"} else {"fixture.txt"}}).to_string()});
+                    vec![
+                        json!({"type":"response.output_item.added","output_index":0,"item":call}),
+                        json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":call["arguments"]}),
+                        json!({"type":"response.completed","response":{"status":"completed","output":[call],"usage":{"input_tokens":1,"output_tokens":1}}}),
+                    ]
+                } else {
+                    let answer = match step {
+                        0 | 1 => "first answer",
+                        3 => "summary",
+                        _ => "second answer",
+                    };
+                    vec![
+                        json!({"type":"response.output_text.delta","output_index":0,"delta":answer}),
+                        json!({"type":"response.completed","response":{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":answer}]}],"usage":{"input_tokens":1,"output_tokens":1}}}),
+                    ]
+                };
+                (
+                    "200 OK",
+                    "text/event-stream",
+                    events
+                        .into_iter()
+                        .map(|event| format!("data: {event}\n\n"))
+                        .collect(),
+                )
+            };
+            write!(socket, "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("fixture.txt"), "contents").unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pi-rs-durable"))
+        .env("OPENAI_API_KEY", "fixture-key")
+        .args([
+            "--endpoint",
+            &endpoint,
+            "--rpc",
+            "--model",
+            "fixture",
+            "--db",
+        ])
+        .arg(dir.path().join("db"))
+        .arg("--coding-tools")
+        .arg(dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (send, receive) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            if send
+                .send(serde_json::from_str::<Value>(&line.unwrap()).unwrap())
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    writeln!(
+        stdin,
+        "{}",
+        json!({"type":"prompt", "message":"read first"})
+    )
+    .unwrap();
+    let mut events = Vec::new();
+    let mut ends = 0;
+    while ends < 2 {
+        let event = match receive.recv_timeout(Duration::from_secs(60)) {
+            Ok(event) => event,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("RPC did not finish both turns: {error}");
+            }
+        };
+        if event["type"] == "agent_end" {
+            ends += 1;
+            if ends == 1 {
+                writeln!(
+                    stdin,
+                    "{}",
+                    json!({"type":"prompt", "message":"read again"})
+                )
+                .unwrap();
+            }
+        }
+        events.push(event);
+    }
+    drop(stdin);
+    let status = child.wait().unwrap();
+    reader.join().unwrap();
+    let provider_result = provider.join();
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        pipe.read_to_string(&mut stderr).unwrap();
+    }
+    assert!(
+        status.success() && provider_result.is_ok(),
+        "status: {status}, stderr: {stderr}, events: {events:#?}"
+    );
+    let starts: Vec<_> = events
+        .iter()
+        .filter(|event| event["type"] == "tool_execution_start")
+        .collect();
+    let ends: Vec<_> = events
+        .iter()
+        .filter(|event| event["type"] == "tool_execution_end")
+        .collect();
+    assert_eq!(starts.len(), 2, "tool starts: {events:#?}");
+    assert_eq!(ends.len(), 2, "tool ends: {events:#?}");
+    assert_eq!(
+        starts[0]["toolCallId"],
+        if reused { "reused" } else { "before" }
+    );
+    assert_eq!(
+        starts[1]["toolCallId"],
+        if reused { "reused" } else { "after" }
+    );
+    assert_eq!(ends[0]["isError"], false);
+    assert_eq!(ends[1]["isError"], true);
+    assert_ne!(
+        starts[0]["durableInvocation"]["operation_id"],
+        starts[1]["durableInvocation"]["operation_id"]
+    );
+    for (start, end) in starts.iter().zip(ends) {
+        assert_eq!(
+            start["durableInvocation"]["operation_id"],
+            end["durableInvocation"]["operation_id"]
+        );
+    }
 }
 
 fn frames(output: Output) -> Vec<Value> {
