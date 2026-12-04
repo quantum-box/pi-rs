@@ -9184,7 +9184,18 @@ fn terminal_runner_cli_compatibility() {
         String::from_utf8_lossy(&output.stderr).contains("only accepted on the nightly compiler")
     );
 
-    if cfg!(libtest_unstable) {
+    let Some(native) = option_env!("PI_RS_NATIVE_LIBTEST") else {
+        // The host probe executable is only available to native test runs.
+        return;
+    };
+    let native_unstable = Command::new(native)
+        .env_remove("RUSTC_BOOTSTRAP")
+        .args(["--list", "-Z", "unstable-options"])
+        .output()
+        .unwrap()
+        .status
+        .success();
+    if native_unstable {
         let output = run(&[
             "-Z",
             "unstable-options",
@@ -9271,64 +9282,104 @@ fn terminal_runner_cli_compatibility() {
         }
     }
 
-    for bootstrap in [None, Some("0"), Some("1"), Some("")] {
-        for unstable in [false, true] {
-            let mut command = Command::new(&exe);
-            command.env_remove("RUSTC_BOOTSTRAP");
-            if let Some(value) = bootstrap {
-                command.env("RUSTC_BOOTSTRAP", value);
-            }
-            if unstable {
-                command.args(["-Z", "unstable-options"]);
-            }
-            let output = command
-                .args(["--list", "--fail-fast", "--exact", name])
-                .output()
-                .unwrap();
-            let diagnostic = if !cfg!(libtest_fail_fast) {
-                Some("Unrecognized option: 'fail-fast'")
-            } else if !unstable {
-                Some("The \"fail-fast\" flag is only accepted")
-            } else if !cfg!(libtest_unstable) && bootstrap.is_none() {
-                Some("the option `Z` is only accepted")
-            } else {
-                None
+    use std::os::unix::ffi::OsStrExt;
+    for bootstrap in [None, Some(&b"0"[..]), Some(b"1"), Some(b""), Some(b"\xff")] {
+        let compare = |args: &[&str]| {
+            let run = |program: &std::path::Path| {
+                let mut command = Command::new(program);
+                command.env_remove("RUSTC_BOOTSTRAP");
+                if let Some(bootstrap) = bootstrap {
+                    command.env("RUSTC_BOOTSTRAP", std::ffi::OsStr::from_bytes(bootstrap));
+                }
+                command.args(args).output().unwrap()
             };
-            if let Some(diagnostic) = diagnostic {
-                assert_eq!(output.status.code(), Some(101));
-                assert!(String::from_utf8_lossy(&output.stderr).contains(diagnostic));
-            } else {
-                assert!(output.status.success());
-                assert!(String::from_utf8_lossy(&output.stdout).contains(&format!("{name}: test")));
-            }
-        }
+            let expected = run(native.as_ref());
+            let actual = run(&exe);
+            assert_eq!(
+                (
+                    actual.status.code(),
+                    String::from_utf8_lossy(&actual.stderr)
+                ),
+                (
+                    expected.status.code(),
+                    String::from_utf8_lossy(&expected.stderr)
+                ),
+                "arguments {args:?}, RUSTC_BOOTSTRAP={bootstrap:?}",
+            );
+        };
+        compare(&["--list", "--fail-fast"]);
+        compare(&["--list", "-Z", "unstable-options", "--fail-fast"]);
+        compare(&["--list", "-Z", "unstable-options", "--format=json"]);
+        compare(&["--help", "--fail-fast"]);
+        compare(&["--help", "--fail-fast=1"]);
+        compare(&["--help", "--fail-fast="]);
+        compare(&["--help", "--fail-fast", "--fail-fast"]);
+        compare(&["--help", "--", "--fail-fast"]);
     }
 
-    if cfg!(libtest_fail_fast) {
-        let output = Command::new(&exe)
-            .env("PATH", "/nonexistent-pi-terminal-test")
-            .env("RUSTC_BOOTSTRAP", "0")
-            .args([
-                "-Z",
-                "unstable-options",
-                "--fail-fast",
-                "--test-threads=1",
-                "--exact",
-                "mcp_manager_handles_loopback_oauth_sign_in_and_sign_out",
-                "terminal_host",
-            ])
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(101));
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(stdout.contains("1 failed"));
-        assert!(!stdout.contains("test terminal_host"));
+    let flag_supported = Command::new(native)
+        .args(["--help", "--fail-fast"])
+        .output()
+        .unwrap()
+        .status
+        .success();
+    if flag_supported {
+        compare_parallel_fail_fast(native, &exe);
     }
 
     let output = run(&["--show-output", "--exact", name]);
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.find("successes:").unwrap() < stdout.find("test result:").unwrap());
+}
+
+fn compare_parallel_fail_fast(native: &str, runner: &std::path::Path) {
+    use super::native_libtest::{FIXTURE_DIR, WORK_TIME};
+
+    for fail_fast in [true, false] {
+        let run = |program: &std::path::Path| {
+            let directory = tempfile::tempdir().unwrap();
+            let mut command = Command::new(program);
+            command
+                .env(FIXTURE_DIR, directory.path())
+                .env("RUSTC_BOOTSTRAP", "0")
+                .args([
+                    "-Z",
+                    "unstable-options",
+                    "--test-threads=2",
+                    "--format=json",
+                ]);
+            if fail_fast {
+                command.arg("--fail-fast");
+            }
+            let output = command.output().unwrap();
+            assert_eq!(output.status.code(), Some(101));
+            assert!(directory.path().join("started").exists());
+
+            // Allow a worker erroneously left alive after the runner's exit
+            // to finish and leave its marker before examining the directory.
+            if fail_fast {
+                std::thread::sleep(WORK_TIME);
+            }
+            let completed = directory.path().join("completed").exists();
+            let events: Vec<serde_json::Value> = output
+                .stdout
+                .split(|byte| *byte == b'\n')
+                .filter(|line| !line.is_empty())
+                .map(|line| serde_json::from_slice(line).unwrap())
+                .collect();
+            let suite = events.last().unwrap();
+            assert_eq!(suite["event"], "failed");
+            (
+                completed,
+                suite["passed"].as_u64().unwrap(),
+                suite["failed"].as_u64().unwrap(),
+            )
+        };
+        let expected = run(native.as_ref());
+        assert_eq!(expected, (!fail_fast, u64::from(!fail_fast), 1));
+        assert_eq!(run(runner), expected, "--fail-fast={fail_fast}");
+    }
 }
 
 pub(super) fn cases() -> Vec<super::terminal_runner::Case> {

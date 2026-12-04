@@ -1,9 +1,9 @@
 use std::fs::File;
 use std::io::{IsTerminal, Read, Seek, Write};
 use std::num::NonZeroUsize;
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
-use std::time::Instant;
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 
 use clap::{ArgAction, CommandFactory, FromArgMatches};
 use libtest_mimic::{Arguments, ColorSetting, FormatSetting, Trial};
@@ -19,7 +19,20 @@ fn fail(message: impl std::fmt::Display) -> ! {
     std::process::exit(101);
 }
 
+fn unrecognized_fail_fast() -> ! {
+    fail("Unrecognized option: 'fail-fast'");
+}
+
 fn argument_error(error: clap::Error) -> ! {
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+    if error.kind() == ErrorKind::TooManyValues
+        && matches!(error.get(ContextKind::InvalidArg), Some(ContextValue::String(arg)) if arg.trim_end_matches("...") == "--fail-fast")
+    {
+        if !cfg!(libtest_fail_fast) {
+            unrecognized_fail_fast();
+        }
+        fail("Option 'fail-fast' does not take an argument");
+    }
     if error.use_stderr() {
         let _ = error.print();
         std::process::exit(101);
@@ -27,29 +40,90 @@ fn argument_error(error: clap::Error) -> ! {
     error.exit();
 }
 
-fn run_case(name: &str, nocapture: bool) -> std::io::Result<(bool, String)> {
-    let mut command = Command::new(std::env::current_exe()?);
-    command.env(CASE_ENV, name);
-    if nocapture {
-        return Ok((command.status()?.success(), String::new()));
+struct RunningCase {
+    child: Child,
+    capture: Option<File>,
+}
+
+impl RunningCase {
+    fn spawn(name: &str, nocapture: bool, fail_fast: bool) -> std::io::Result<Self> {
+        let mut command = Command::new(std::env::current_exe()?);
+        command.env(CASE_ENV, name);
+        if fail_fast {
+            command.process_group(0);
+        }
+
+        // Share an offset to preserve stdout/stderr ordering without pipe backpressure.
+        let capture = if nocapture {
+            None
+        } else {
+            let file = tempfile::tempfile()?;
+            command
+                .stdout(Stdio::from(file.try_clone()?))
+                .stderr(Stdio::from(file.try_clone()?));
+            Some(file)
+        };
+        Ok(Self {
+            child: command.spawn()?,
+            capture,
+        })
     }
 
-    // Share one file offset to preserve stdout/stderr ordering, and avoid a
-    // pipe filling while a test waits for one of its own subprocesses.
-    let mut capture = tempfile::tempfile()?;
-    command
-        .stdout(Stdio::from(capture.try_clone()?))
-        .stderr(Stdio::from(capture.try_clone()?));
-    let status = command.status()?;
-    capture.rewind()?;
-    let mut bytes = Vec::new();
-    capture.read_to_end(&mut bytes)?;
-    let mut output = String::from_utf8_lossy(&bytes).into_owned();
-    if !status.success() && status.code() != Some(101) {
-        use std::fmt::Write;
-        let _ = writeln!(output, "\ntest process {status}");
+    fn output(self, status: ExitStatus) -> std::io::Result<(bool, String)> {
+        let Some(mut capture) = self.capture else {
+            return Ok((status.success(), String::new()));
+        };
+        capture.rewind()?;
+        let mut bytes = Vec::new();
+        capture.read_to_end(&mut bytes)?;
+        let mut output = String::from_utf8_lossy(&bytes).into_owned();
+        if !status.success() && status.code() != Some(101) {
+            use std::fmt::Write;
+            let _ = writeln!(output, "\ntest process {status}");
+        }
+        Ok((status.success(), output))
     }
-    Ok((status.success(), output))
+}
+
+type FinishedCase = std::io::Result<(RunningCase, ExitStatus)>;
+type ActiveCase = (&'static str, std::io::Result<RunningCase>);
+
+fn next_finished(active: &mut Vec<ActiveCase>, threads: usize) -> (&'static str, FinishedCase) {
+    loop {
+        for (index, (_, case)) in active.iter_mut().enumerate() {
+            let status = match case {
+                Ok(case) if threads == 1 => case.child.wait().map(Some),
+                Ok(case) => case.child.try_wait(),
+                Err(_) => Ok(None),
+            };
+            if case.is_ok() && matches!(status, Ok(None)) {
+                continue;
+            }
+            let (name, case) = active.remove(index);
+            let result = case.and_then(|case| Ok((case, status?.expect("completed child"))));
+            return (name, result);
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn cancel_cases(mut active: Vec<ActiveCase>) {
+    // These children each lead their own process group. Signal every group
+    // before waiting, so fixture subprocesses in those groups stop as well.
+    for (_, case) in &mut active {
+        if let Ok(case) = case {
+            let group = -(case.child.id() as libc::pid_t);
+            // The unreaped child's PID still identifies its process group.
+            if unsafe { libc::kill(group, libc::SIGKILL) } == -1 {
+                let _ = case.child.kill();
+            }
+        }
+    }
+    for (_, case) in active {
+        if let Ok(mut case) = case {
+            let _ = case.child.wait();
+        }
+    }
 }
 
 pub(super) fn run(mut cases: Vec<Case>) {
@@ -72,7 +146,15 @@ pub(super) fn run(mut cases: Vec<Case>) {
         return;
     }
     cases.sort_unstable_by_key(|&(name, _)| name);
-    let mut matches = Arguments::command()
+    let mut command = Arguments::command()
+        .disable_help_flag(true)
+        .arg(
+            clap::Arg::new("help")
+                .short('h')
+                .long("help")
+                .help("Print help")
+                .action(ArgAction::SetTrue),
+        )
         .mut_arg("filter", |arg| arg.action(ArgAction::Append).num_args(1..))
         .mut_arg("nocapture", |arg| {
             arg.visible_alias("no-capture")
@@ -95,11 +177,23 @@ pub(super) fn run(mut cases: Vec<Case>) {
                 .long("fail-fast")
                 .help("Don't start new tests after the first failure")
                 .hide(!cfg!(libtest_fail_fast))
-                .action(ArgAction::SetTrue),
-        )
-        .try_get_matches()
+                .action(ArgAction::Count),
+        );
+    let mut matches = command
+        .try_get_matches_from_mut(std::env::args_os())
         .unwrap_or_else(|error| argument_error(error));
-    let fail_fast = matches.remove_one::<bool>("fail-fast").unwrap_or(false);
+    let fail_fast_count = matches.remove_one::<u8>("fail-fast").unwrap_or_default();
+    let fail_fast = fail_fast_count != 0;
+    if fail_fast && !cfg!(libtest_fail_fast) {
+        unrecognized_fail_fast();
+    }
+    if fail_fast_count > 1 {
+        fail("Option 'fail-fast' given more than once");
+    }
+    if matches.remove_one::<bool>("help").unwrap_or_default() {
+        command.print_help().unwrap();
+        return;
+    }
     let filters: Vec<String> = matches
         .remove_many("filter")
         .into_iter()
@@ -109,10 +203,7 @@ pub(super) fn run(mut cases: Vec<Case>) {
         Arguments::from_arg_matches_mut(&mut matches).unwrap_or_else(|error| argument_error(error));
     // Option availability depends on the libtest version. Permission to use
     // unstable options also depends on the runtime environment.
-    if fail_fast && !cfg!(libtest_fail_fast) {
-        fail("Unrecognized option: 'fail-fast'");
-    }
-    let allow_unstable = cfg!(libtest_unstable) || std::env::var_os("RUSTC_BOOTSTRAP").is_some();
+    let allow_unstable = cfg!(libtest_unstable) || std::env::var("RUSTC_BOOTSTRAP").is_ok();
     if args.unstable_flags.is_some() && !allow_unstable {
         fail("the option `Z` is only accepted on the nightly compiler");
     }
@@ -241,102 +332,102 @@ pub(super) fn run(mut cases: Vec<Case>) {
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
         .min(count.max(1));
     let mut pending = selected.into_iter();
-    let (sender, receiver) = mpsc::channel();
-    let mut running = 0;
-    let mut stopped = false;
+    let mut active = Vec::new();
     let mut passed = 0;
     let mut failed = Vec::new();
     let mut successes = Vec::new();
     let mut ignored = 0;
-    std::thread::scope(|scope| {
-        loop {
-            while running < threads && !stopped {
-                let Some((name, _)) = pending.next() else {
-                    break;
-                };
-                if args.bench {
-                    ignored += 1;
-                    record(&mut log, "ignored", name);
-                    if json {
-                        println!(
-                            "{}",
-                            serde_json::json!({"type":"test", "event":"started", "name":name})
-                        );
-                        println!(
-                            "{}",
-                            serde_json::json!({"type":"test", "event":"ignored", "name":name})
-                        );
-                    } else if terse {
-                        print!("{}", styled("i", "33", color));
-                        std::io::stdout().flush().unwrap();
-                    } else {
-                        println!("test {name} ... {}", styled("ignored", "33", color));
-                    }
-                    continue;
-                }
+    loop {
+        while active.len() < threads {
+            let Some((name, _)) = pending.next() else {
+                break;
+            };
+            if args.bench {
+                ignored += 1;
+                record(&mut log, "ignored", name);
                 if json {
                     println!(
                         "{}",
                         serde_json::json!({"type":"test", "event":"started", "name":name})
                     );
-                } else if !terse && threads == 1 {
-                    print!("test {name} ... ");
+                    println!(
+                        "{}",
+                        serde_json::json!({"type":"test", "event":"ignored", "name":name})
+                    );
+                } else if terse {
+                    print!("{}", styled("i", "33", color));
                     std::io::stdout().flush().unwrap();
+                } else {
+                    println!("test {name} ... {}", styled("ignored", "33", color));
                 }
-                let sender = sender.clone();
-                scope.spawn(move || {
-                    let result = run_case(name, nocapture);
-                    let _ = sender.send((name, result));
-                });
-                running += 1;
+                continue;
             }
-            if running == 0 {
-                break;
-            }
-            let (name, result) = receiver.recv().expect("terminal case result");
-            running -= 1;
-            let (ok, output) = result.unwrap_or_else(|error| (false, error.to_string()));
-            record(&mut log, if ok { "ok" } else { "failed" }, name);
             if json {
-                let mut event = serde_json::json!({"type":"test", "name":name, "event":if ok {"ok"} else {"failed"}});
-                if !output.is_empty() && (!ok || args.show_output) {
-                    event["stdout"] = output.clone().into();
-                }
-                println!("{event}");
-            } else if terse {
-                print!(
-                    "{}",
-                    styled(
-                        if ok { "." } else { "F" },
-                        if ok { "32" } else { "31" },
-                        color
-                    )
-                );
-                std::io::stdout().flush().unwrap();
-            } else {
-                if threads != 1 {
-                    print!("test {name} ... ");
-                }
                 println!(
                     "{}",
-                    styled(
-                        if ok { "ok" } else { "FAILED" },
-                        if ok { "32" } else { "31" },
-                        color
-                    )
+                    serde_json::json!({"type":"test", "event":"started", "name":name})
                 );
+            } else if !terse && threads == 1 {
+                print!("test {name} ... ");
+                std::io::stdout().flush().unwrap();
             }
-            if ok {
-                passed += 1;
-                if args.show_output {
-                    successes.push((name, output));
-                }
-            } else {
-                stopped = fail_fast;
-                failed.push((name, output));
+            active.push((name, RunningCase::spawn(name, nocapture, fail_fast)));
+        }
+        if active.is_empty() {
+            break;
+        }
+        let (name, result) = next_finished(&mut active, threads);
+        if fail_fast && !result.as_ref().is_ok_and(|(_, status)| status.success()) {
+            cancel_cases(std::mem::take(&mut active));
+        }
+        let (ok, output) = result
+            .and_then(|(case, status)| case.output(status))
+            .unwrap_or_else(|error| (false, error.to_string()));
+        if fail_fast && !ok && !active.is_empty() {
+            cancel_cases(std::mem::take(&mut active));
+        }
+        record(&mut log, if ok { "ok" } else { "failed" }, name);
+        if json {
+            let mut event = serde_json::json!({"type":"test", "name":name, "event":if ok {"ok"} else {"failed"}});
+            if !output.is_empty() && (!ok || args.show_output) {
+                event["stdout"] = output.clone().into();
+            }
+            println!("{event}");
+        } else if terse {
+            print!(
+                "{}",
+                styled(
+                    if ok { "." } else { "F" },
+                    if ok { "32" } else { "31" },
+                    color
+                )
+            );
+            std::io::stdout().flush().unwrap();
+        } else {
+            if threads != 1 {
+                print!("test {name} ... ");
+            }
+            println!(
+                "{}",
+                styled(
+                    if ok { "ok" } else { "FAILED" },
+                    if ok { "32" } else { "31" },
+                    color
+                )
+            );
+        }
+        if ok {
+            passed += 1;
+            if args.show_output {
+                successes.push((name, output));
+            }
+        } else {
+            failed.push((name, output));
+            if fail_fast {
+                break;
             }
         }
-    });
+    }
 
     if json {
         println!(

@@ -47,6 +47,10 @@ fn terminal_autocomplete_process() {
 }
 
 #[cfg(unix)]
+#[path = "../tests/fixtures/native_libtest.rs"]
+mod native_libtest;
+
+#[cfg(unix)]
 mod terminal_runner;
 
 #[cfg(unix)]
@@ -74,6 +78,17 @@ fn main() {
             }
             _ => {}
         }
+    }
+
+    if std::env::var_os(native_libtest::FIXTURE_DIR).is_some() {
+        terminal_runner::run(vec![
+            (
+                "fail_fast_failure",
+                native_libtest::fail_after_worker_starts,
+            ),
+            ("fail_fast_worker", native_libtest::record_completion),
+        ]);
+        return;
     }
 
     let mut cases = terminal::cases();
