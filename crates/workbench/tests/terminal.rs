@@ -9242,33 +9242,9 @@ fn terminal_runner_cli_compatibility() {
             .collect();
         assert_eq!(events[2]["event"], "failed");
         assert!(events[2]["stdout"].as_str().unwrap().contains("panicked"));
-
-        let output = Command::new(&exe)
-            .env("PATH", "/nonexistent-pi-terminal-test")
-            .args([
-                "-Z",
-                "unstable-options",
-                "--fail-fast",
-                "--test-threads=1",
-                "--exact",
-                "mcp_manager_handles_loopback_oauth_sign_in_and_sign_out",
-                "terminal_host",
-            ])
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(101));
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(stdout.contains("1 failed"));
-        assert!(!stdout.contains("test terminal_host"));
     } else {
         let output = run(&["-Z", "unstable-options", "--list"]);
         assert_eq!(output.status.code(), Some(101));
-        let output = run(&["-Z", "unstable-options", "--fail-fast", "--list"]);
-        assert_eq!(output.status.code(), Some(101));
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains("Unrecognized option: 'fail-fast'")
-        );
-
         // Stable libtest honors the variable at runtime, independent of how
         // the executable was built. Even an empty value enables -Z.
         for value in ["1", "0", ""] {
@@ -9292,17 +9268,61 @@ fn terminal_runner_cli_compatibility() {
                 .map(|line| serde_json::from_slice(line).unwrap())
                 .collect();
             assert_eq!(events[1]["name"], name);
-            let output = Command::new(&exe)
-                .env("RUSTC_BOOTSTRAP", value)
-                .args(["-Z", "unstable-options", "--fail-fast", "--list"])
+        }
+    }
+
+    for bootstrap in [None, Some("0"), Some("1"), Some("")] {
+        for unstable in [false, true] {
+            let mut command = Command::new(&exe);
+            command.env_remove("RUSTC_BOOTSTRAP");
+            if let Some(value) = bootstrap {
+                command.env("RUSTC_BOOTSTRAP", value);
+            }
+            if unstable {
+                command.args(["-Z", "unstable-options"]);
+            }
+            let output = command
+                .args(["--list", "--fail-fast", "--exact", name])
                 .output()
                 .unwrap();
-            assert_eq!(output.status.code(), Some(101));
-            assert!(
-                String::from_utf8_lossy(&output.stderr)
-                    .contains("Unrecognized option: 'fail-fast'")
-            );
+            let diagnostic = if !cfg!(libtest_fail_fast) {
+                Some("Unrecognized option: 'fail-fast'")
+            } else if !unstable {
+                Some("The \"fail-fast\" flag is only accepted")
+            } else if !cfg!(libtest_unstable) && bootstrap.is_none() {
+                Some("the option `Z` is only accepted")
+            } else {
+                None
+            };
+            if let Some(diagnostic) = diagnostic {
+                assert_eq!(output.status.code(), Some(101));
+                assert!(String::from_utf8_lossy(&output.stderr).contains(diagnostic));
+            } else {
+                assert!(output.status.success());
+                assert!(String::from_utf8_lossy(&output.stdout).contains(&format!("{name}: test")));
+            }
         }
+    }
+
+    if cfg!(libtest_fail_fast) {
+        let output = Command::new(&exe)
+            .env("PATH", "/nonexistent-pi-terminal-test")
+            .env("RUSTC_BOOTSTRAP", "0")
+            .args([
+                "-Z",
+                "unstable-options",
+                "--fail-fast",
+                "--test-threads=1",
+                "--exact",
+                "mcp_manager_handles_loopback_oauth_sign_in_and_sign_out",
+                "terminal_host",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(101));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("1 failed"));
+        assert!(!stdout.contains("test terminal_host"));
     }
 
     let output = run(&["--show-output", "--exact", name]);

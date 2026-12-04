@@ -93,6 +93,8 @@ pub(super) fn run(mut cases: Vec<Case>) {
         .arg(
             clap::Arg::new("fail-fast")
                 .long("fail-fast")
+                .help("Don't start new tests after the first failure")
+                .hide(!cfg!(libtest_fail_fast))
                 .action(ArgAction::SetTrue),
         )
         .try_get_matches()
@@ -105,9 +107,9 @@ pub(super) fn run(mut cases: Vec<Case>) {
         .collect();
     let mut args =
         Arguments::from_arg_matches_mut(&mut matches).unwrap_or_else(|error| argument_error(error));
-    // The stable libtest reads RUSTC_BOOTSTRAP at runtime for -Z options.
-    // Its --fail-fast option is available only in nightly libtest builds.
-    if fail_fast && !cfg!(libtest_unstable) {
+    // Option availability depends on the libtest version. Permission to use
+    // unstable options also depends on the runtime environment.
+    if fail_fast && !cfg!(libtest_fail_fast) {
         fail("Unrecognized option: 'fail-fast'");
     }
     let allow_unstable = cfg!(libtest_unstable) || std::env::var_os("RUSTC_BOOTSTRAP").is_some();
@@ -115,14 +117,14 @@ pub(super) fn run(mut cases: Vec<Case>) {
         fail("the option `Z` is only accepted on the nightly compiler");
     }
     let unstable = allow_unstable && args.unstable_flags.is_some();
-    if args.format == Some(FormatSetting::Json) && !unstable {
-        fail(
-            "The \"json\" format is only accepted on the nightly compiler with -Z unstable-options",
-        );
-    }
     if fail_fast && !unstable {
         fail(
             "The \"fail-fast\" flag is only accepted on the nightly compiler with -Z unstable-options",
+        );
+    }
+    if args.format == Some(FormatSetting::Json) && !unstable {
+        fail(
+            "The \"json\" format is only accepted on the nightly compiler with -Z unstable-options",
         );
     }
     if args.ignored && args.include_ignored {
