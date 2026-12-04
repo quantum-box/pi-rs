@@ -1491,19 +1491,25 @@ impl Agent<'_> {
                 agent_start_incoming = Some(receiver);
                 crate::lifecycle::ActiveHost::AgentStart {
                     scoped: AgentStartHost {
+                        classifier: self.registry.classifier.clone(),
                         sender: scoped_sender,
                         run_id: *run_id,
                         phase: phase.clone(),
                         cancellation: cancel.clone(),
                     },
-                    mcp: callback_root_host(session, sender, *run_id, phase),
+                    mcp: callback_root_host(
+                        self.registry.classifier.clone(),
+                        sender,
+                        *run_id,
+                        phase,
+                    ),
                 }
             }
             _ => crate::lifecycle::ActiveHost::Shared(match &event {
                 crate::LifecycleEvent::TurnStart {
                     run_id, turn_index, ..
                 } => callback_root_host(
-                    session,
+                    self.registry.classifier.clone(),
                     sender,
                     *run_id,
                     callback_turn_phase("turn_start", *turn_index),
@@ -1511,12 +1517,13 @@ impl Agent<'_> {
                 crate::LifecycleEvent::TurnEnd {
                     run_id, turn_index, ..
                 } => callback_root_host(
-                    session,
+                    self.registry.classifier.clone(),
                     sender,
                     *run_id,
                     callback_turn_phase("turn_end", *turn_index),
                 ),
                 _ => Arc::new(LifecycleMessageHost {
+                    classifier: self.registry.classifier.clone(),
                     sender,
                     idle: false,
                 }),
@@ -3752,7 +3759,7 @@ impl Agent<'_> {
             let (sender, mut incoming) = mpsc::channel(32);
             let host: Arc<dyn ToolHost> = match session.current_run_id() {
                 Some(run_id) => callback_root_host(
-                    session,
+                    self.registry.classifier.clone(),
                     sender,
                     run_id,
                     format!(
@@ -3763,6 +3770,7 @@ impl Agent<'_> {
                 .for_extension(extension.id())
                 .expect("callback host scope"),
                 None => Arc::new(LifecycleMessageHost {
+                    classifier: self.registry.classifier.clone(),
                     sender,
                     idle: false,
                 }),
@@ -3816,7 +3824,7 @@ impl Agent<'_> {
             let (sender, mut incoming) = mpsc::channel(32);
             let host: Arc<dyn ToolHost> = match session.current_run_id() {
                 Some(run_id) => callback_root_host(
-                    session,
+                    self.registry.classifier.clone(),
                     sender,
                     run_id,
                     format!(
@@ -3827,6 +3835,7 @@ impl Agent<'_> {
                 .for_extension(extension.id())
                 .expect("callback host scope"),
                 None => Arc::new(LifecycleMessageHost {
+                    classifier: self.registry.classifier.clone(),
                     sender,
                     idle: false,
                 }),
@@ -4990,11 +4999,12 @@ impl Agent<'_> {
             };
             let (sender, mut incoming) = mpsc::channel(32);
             let host = Arc::new(LifecycleMessageHost {
+                classifier: self.registry.classifier.clone(),
                 sender: sender.clone(),
                 idle: false,
             });
             let result_host = callback_root_host(
-                session,
+                None,
                 sender,
                 invocation.operation_id,
                 "recovered_tool_result",
@@ -5742,7 +5752,11 @@ impl Agent<'_> {
                 .filter(|extension| extension.handles_tree_navigation())
             {
                 let (sender, mut incoming) = mpsc::channel(32);
-                let host = Arc::new(LifecycleMessageHost { sender, idle: true });
+                let host = Arc::new(LifecycleMessageHost {
+                    classifier: self.registry.classifier.clone(),
+                    sender,
+                    idle: true,
+                });
                 let result = {
                     let future = platform_time::timeout_at(
                         deadline,
@@ -6438,7 +6452,11 @@ impl Agent<'_> {
         {
             let (sender, incoming) = mpsc::channel(32);
             let idle = session.current_run_id().is_none();
-            let host = Arc::new(LifecycleMessageHost { sender, idle });
+            let host = Arc::new(LifecycleMessageHost {
+                classifier: self.registry.classifier.clone(),
+                sender,
+                idle,
+            });
             let result = serve_compaction_hook(
                 session,
                 incoming,
@@ -6748,7 +6766,11 @@ impl Agent<'_> {
         for extension in &self.registry.extensions {
             let (sender, incoming) = mpsc::channel(32);
             let idle = session.current_run_id().is_none();
-            let host = Arc::new(LifecycleMessageHost { sender, idle });
+            let host = Arc::new(LifecycleMessageHost {
+                classifier: self.registry.classifier.clone(),
+                sender,
+                idle,
+            });
             let result = serve_compaction_hook(
                 session,
                 incoming,
@@ -6817,7 +6839,11 @@ impl Agent<'_> {
         for extension in &self.registry.extensions {
             let (sender, incoming) = mpsc::channel(32);
             let idle = session.current_run_id().is_none();
-            let host = Arc::new(LifecycleMessageHost { sender, idle });
+            let host = Arc::new(LifecycleMessageHost {
+                classifier: self.registry.classifier.clone(),
+                sender,
+                idle,
+            });
             let result = serve_compaction_hook(
                 session,
                 incoming,
@@ -7898,12 +7924,13 @@ fn open_request_callback(session: &Session, run_id: Uuid, purpose: RequestPurpos
 }
 
 fn callback_root_host(
-    _session: &Session,
+    classifier: Option<Arc<dyn crate::Classifier>>,
     sender: CallbackMessageSender,
     run_id: Uuid,
     phase: impl Into<String>,
 ) -> Arc<dyn ToolHost> {
     Arc::new(CallbackRootHost {
+        classifier,
         sender,
         run_id,
         phase: phase.into(),
@@ -7911,17 +7938,31 @@ fn callback_root_host(
 }
 
 struct CallbackRootHost {
+    classifier: Option<Arc<dyn crate::Classifier>>,
     sender: CallbackMessageSender,
     run_id: Uuid,
     phase: String,
 }
 #[async_trait::async_trait]
 impl ToolHost for CallbackRootHost {
+    async fn classify(
+        &self,
+        request: &crate::ClassifierRequest,
+        cancellation: &CancellationToken,
+    ) -> crate::ClassifierResult {
+        tokio::select! {
+            biased;
+            _ = self.sender.closed() => crate::ClassifierResult::failure(request, Error::Cancelled),
+            result = crate::classification::classify(self.classifier.as_ref(), request, cancellation, None) => result,
+        }
+    }
+
     fn tools(&self) -> Vec<ToolSpec> {
         Vec::new()
     }
     fn for_extension(&self, extension_id: &str) -> Option<Arc<dyn ToolHost>> {
         Some(Arc::new(ScopedCallbackHost {
+            classifier: self.classifier.clone(),
             lane: CallbackMessageLane::Shared(self.sender.clone()),
             run_id: self.run_id,
             phase: self.phase.clone(),
@@ -7935,6 +7976,7 @@ impl ToolHost for CallbackRootHost {
 
 #[derive(Clone)]
 pub(crate) struct AgentStartHost {
+    classifier: Option<Arc<dyn crate::Classifier>>,
     sender: mpsc::Sender<AgentStartMessage>,
     run_id: Uuid,
     phase: String,
@@ -7950,6 +7992,7 @@ impl AgentStartHost {
         budget: Duration,
     ) -> Arc<dyn ToolHost> {
         Arc::new(ScopedCallbackHost {
+            classifier: self.classifier.clone(),
             lane: CallbackMessageLane::AgentStart {
                 sender: self.sender.clone(),
                 scope: AgentStartScope {
@@ -7993,6 +8036,7 @@ enum CallbackMessageLane {
 }
 
 struct ScopedCallbackHost {
+    classifier: Option<Arc<dyn crate::Classifier>>,
     lane: CallbackMessageLane,
     run_id: Uuid,
     phase: String,
@@ -8047,6 +8091,29 @@ impl ScopedCallbackHost {
 }
 #[async_trait::async_trait]
 impl ToolHost for ScopedCallbackHost {
+    async fn classify(
+        &self,
+        request: &crate::ClassifierRequest,
+        cancellation: &CancellationToken,
+    ) -> crate::ClassifierResult {
+        match &self.lane {
+            CallbackMessageLane::Shared(sender) => tokio::select! {
+                biased;
+                _ = sender.closed() => crate::ClassifierResult::failure(request, Error::Cancelled),
+                result = crate::classification::classify(self.classifier.as_ref(), request, cancellation, None) => result,
+            },
+            CallbackMessageLane::AgentStart { scope, .. } => {
+                crate::classification::classify(
+                    self.classifier.as_ref(),
+                    request,
+                    cancellation,
+                    Some(&scope.lifetime),
+                )
+                .await
+            }
+        }
+    }
+
     fn tools(&self) -> Vec<ToolSpec> {
         Vec::new()
     }
@@ -8094,6 +8161,7 @@ impl ToolHost for ScopedCallbackHost {
 }
 
 pub(crate) struct LifecycleMessageHost {
+    pub(crate) classifier: Option<Arc<dyn crate::Classifier>>,
     pub(crate) idle: bool,
     pub(crate) sender: mpsc::Sender<(
         crate::QueuedCustomMessage,
@@ -8102,6 +8170,17 @@ pub(crate) struct LifecycleMessageHost {
 }
 #[async_trait::async_trait]
 impl ToolHost for LifecycleMessageHost {
+    async fn classify(
+        &self,
+        request: &crate::ClassifierRequest,
+        cancellation: &CancellationToken,
+    ) -> crate::ClassifierResult {
+        tokio::select! {
+            biased;
+            _ = self.sender.closed() => crate::ClassifierResult::failure(request, Error::Cancelled),
+            result = crate::classification::classify(self.classifier.as_ref(), request, cancellation, None) => result,
+        }
+    }
     fn tools(&self) -> Vec<ToolSpec> {
         Vec::new()
     }
@@ -8142,6 +8221,7 @@ impl ToolHost for LifecycleMessageHost {
 
 #[derive(Clone)]
 struct NestedHost {
+    classifier: Option<Arc<dyn crate::Classifier>>,
     ui: Option<Arc<dyn crate::ExtensionUi>>,
     requests: mpsc::Sender<Vec<NestedRequest>>,
     specs: Arc<Vec<ToolSpec>>,
@@ -8269,6 +8349,19 @@ enum TurnProgress {
 }
 #[async_trait::async_trait]
 impl ToolHost for NestedHost {
+    async fn classify(
+        &self,
+        request: &crate::ClassifierRequest,
+        cancellation: &CancellationToken,
+    ) -> crate::ClassifierResult {
+        crate::classification::classify(
+            self.classifier.as_ref(),
+            request,
+            cancellation,
+            Some(&self.cancellation),
+        )
+        .await
+    }
     fn supports_prevalidated_call_accounting(&self) -> bool {
         true
     }
@@ -14340,6 +14433,7 @@ mod nested_host_tests {
         let parent = CancellationToken::new();
         let invocation = parent.child_token();
         let host = Arc::new(NestedHost {
+            classifier: None,
             ui: None,
             progress: None,
             requests,
@@ -14387,6 +14481,7 @@ mod nested_host_tests {
         let (requests, mut incoming) = mpsc::channel(1);
         let cancel = CancellationToken::new();
         let host = NestedHost {
+            classifier: None,
             ui: None,
             progress: None,
             requests,
@@ -14422,6 +14517,7 @@ mod nested_host_tests {
     async fn batch_retains_invalid_argument_positions_without_dispatching_them() {
         let (requests, mut incoming) = mpsc::channel(1);
         let host = NestedHost {
+            classifier: None,
             ui: None,
             progress: None,
             requests,
@@ -14456,6 +14552,7 @@ mod nested_host_tests {
     async fn prevalidated_oversized_calls_preserve_order_and_consume_call_budget() {
         let (requests, mut incoming) = mpsc::channel(1);
         let host = NestedHost {
+            classifier: None,
             ui: None,
             progress: None,
             requests,
@@ -14914,6 +15011,7 @@ mod queue_tests {
             let cancel = CancellationToken::new();
             let (sender, mut incoming) = mpsc::channel(1);
             let host = AgentStartHost {
+                classifier: None,
                 sender,
                 run_id: Uuid::new_v4(),
                 phase: "agent_start".into(),

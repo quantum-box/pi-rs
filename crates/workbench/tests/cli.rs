@@ -9,6 +9,126 @@ use pi_rs::{
 };
 use serde_json::{Value, json};
 
+#[cfg(unix)]
+#[tokio::test]
+async fn rpc_classifier_discovery_preserves_legacy_extension_wire_without_codemode() {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("settings.json"),
+        json!({"extensions":["-builtin:codemode"]}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        root.path().join("models.json"),
+        json!({"providers":{"ollama":{"models":[{"id":"alpha"},{"id":"beta"}]}}}).to_string(),
+    )
+    .unwrap();
+    let extension = root.path().join("wire.py");
+    std::fs::write(
+        &extension,
+        r#"#!/usr/bin/env python3
+import json, pathlib, sys
+duplex = '--pi-rs-extension-v2' in sys.argv
+request = json.loads(sys.stdin.readline())['request'] if duplex else json.load(sys.stdin)
+result = None
+if request['type'] == 'describe':
+    result = dict(id='wire-probe', dependencies=[], commands=[], tools=[], lifecycle_hook=True,
+                  model_selection_hook=True, lifecycle_host_calls=True)
+elif request['type'] == 'lifecycle':
+    with pathlib.Path('wire.jsonl').open('a') as log:
+        log.write(json.dumps([duplex, request['event']['type']]) + '\n')
+reply = dict(type='complete') if duplex else dict(version=1)
+print(json.dumps(dict(reply, response={'Ok':result})), flush=True)
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let router = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = tokio::io::BufReader::new(socket);
+        let mut line = String::new();
+        socket.read_line(&mut line).await.unwrap();
+        assert_eq!(line, "GET /models HTTP/1.1\r\n");
+        loop {
+            line.clear();
+            assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        let body = json!({"data":[{"id":"router-only-judge","status":{"value":"loaded"},
+            "architecture":{"output_modalities":["decisions"]}}]})
+        .to_string();
+        socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+    });
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_pi"))
+        .current_dir(root.path())
+        .env("PI_RS_HOME", root.path())
+        .env("LLAMA_BASE_URL", endpoint)
+        .env_remove("LLAMA_API_KEY")
+        .args([
+            "--mode",
+            "rpc",
+            "--no-trust",
+            "--no-mcp",
+            "--no-session",
+            "--model",
+            "alpha",
+            "--extension",
+        ])
+        .arg(extension)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(concat!(
+        "{\"type\":\"set_model\",\"id\":\"switch\",\"provider\":\"ollama\",\"modelId\":\"beta\"}\n",
+        "{\"type\":\"shutdown\",\"id\":\"end\"}\n",
+    ).as_bytes()).await.unwrap();
+    let output = tokio::time::timeout(Duration::from_secs(20), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+        let event: Value = serde_json::from_str(line).unwrap();
+        event["id"] == "switch" && event["success"] == true
+    }));
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("wire.jsonl"))
+            .unwrap()
+            .trim(),
+        "[false, \"model_select\"]"
+    );
+    tokio::time::timeout(Duration::from_secs(2), router)
+        .await
+        .unwrap()
+        .unwrap();
+    let cache = std::fs::read_to_string(root.path().join("llama-classifier-models.json")).unwrap();
+    assert!(cache.contains("router-only-judge"), "{cache}");
+}
+
 #[tokio::test]
 async fn mcp_login_timeout_bounds_discovery_and_preserves_configuration() {
     use sha2::{Digest, Sha256};
@@ -8320,6 +8440,40 @@ fn print_and_json_modes_accept_positional_prompts() {
             );
             assert!(!records.iter().any(|record| record["type"] == "answer"));
         }
+    }
+    server.join().unwrap();
+}
+
+#[test]
+fn explicit_text_mode_prints_when_redirected() {
+    let root = tempfile::tempdir().unwrap();
+    let (endpoint, server) = model_fixture();
+    for print in [false, true] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+        command
+            .current_dir(root.path())
+            .env("PI_RS_HOME", root.path())
+            .args([
+                "--offline",
+                "--no-trust",
+                "--no-mcp",
+                "--no-extensions",
+                "--no-session",
+                "--endpoint",
+                &endpoint,
+                "--mode",
+                "text",
+            ]);
+        if print {
+            command.arg("--print");
+        }
+        let output = command.arg("same input").output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"fixture answer\n");
     }
     server.join().unwrap();
 }

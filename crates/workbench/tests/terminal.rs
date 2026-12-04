@@ -720,6 +720,26 @@ fn spawn_child_pty(command: &mut Command) -> (File, File, Process) {
     (master, slave, process)
 }
 
+fn explicit_text_mode_opens_interactive_terminal() {
+    let root = tempfile::tempdir().unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+    command
+        .current_dir(root.path())
+        .env("PI_RS_HOME", root.path().join("home"))
+        .env("TERM", "xterm-256color")
+        .args([
+            "--offline",
+            "--no-trust",
+            "--no-mcp",
+            "--no-extensions",
+            "--no-session",
+            "--mode",
+            "text",
+        ]);
+    let (mut master, _process) = spawn_capability_test_terminal(&mut command);
+    output_until(&mut master, |text| text.contains("Enter to send"));
+}
+
 fn auth_login_uses_a_hidden_prompt_and_saves_the_selected_endpoint() {
     let root = tempfile::tempdir().unwrap();
     let models = serde_json::json!({"providers":{"relay":{
@@ -9305,6 +9325,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         terminal_streams_live_output_after_rejecting_prestart_summary,
         rpc_prestart_abort_during_agent_start_hook_reports_no_agent_lifecycle,
         agent_start_fixture_process,
+        explicit_text_mode_opens_interactive_terminal,
         auth_login_uses_a_hidden_prompt_and_saves_the_selected_endpoint,
         auth_login_sigint_exits_while_waiting_for_browser_authorization,
         bug_report_completion_consent_and_branch_export_in_both_modes,

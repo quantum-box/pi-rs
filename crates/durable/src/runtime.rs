@@ -2594,6 +2594,11 @@ pub enum ViewWatchEnd {
 /// Call `close` (or drop the watch) to release its store ownership.
 pub struct ViewWatch {
     pub initial: ConversationView,
+    updates: ViewWatchUpdates,
+}
+
+/// The live watch state after the initial view has been moved to its caller.
+pub struct ViewWatchUpdates {
     end: Option<ViewWatchEnd>,
     reader: Option<Harness>,
     id: Uuid,
@@ -2603,6 +2608,41 @@ pub struct ViewWatch {
 }
 
 impl ViewWatch {
+    /// Move the initial view to the caller so the watch need not retain it.
+    pub fn into_parts(self) -> (ConversationView, ViewWatchUpdates) {
+        (self.initial, self.updates)
+    }
+
+    /// Wait for the latest changed view. Dropping the wait leaves the watch open.
+    pub async fn next(&mut self) -> Result<Option<ConversationView>, Error> {
+        self.updates.next().await
+    }
+
+    /// Wait for a change or abort the watch when the token is cancelled.
+    pub async fn next_with_cancel(
+        &mut self,
+        cancel: &CancellationToken,
+    ) -> Result<Option<ConversationView>, Error> {
+        self.updates.next_with_cancel(cancel).await
+    }
+
+    /// Return the first terminal reason, if the watch has ended.
+    pub fn end_reason(&self) -> Option<&ViewWatchEnd> {
+        self.updates.end_reason()
+    }
+
+    /// Abort the watch and release store ownership.
+    pub fn abort(&mut self) {
+        self.updates.abort();
+    }
+
+    /// Stop the watch and release store ownership.
+    pub fn close(&mut self) {
+        self.updates.close();
+    }
+}
+
+impl ViewWatchUpdates {
     /// Wait for a changed snapshot, or return `None` after close. A slow reader
     /// retains no queued frames and sees the latest snapshot on its next poll.
     pub async fn next(&mut self) -> Result<Option<ConversationView>, Error> {
@@ -2693,12 +2733,51 @@ pub struct CommittedViewFrame {
 /// are coalesced. Stop or abort releases its store owner.
 pub struct CommittedViewWatch {
     pub initial: CommittedViewFrame,
+    updates: CommittedViewWatchUpdates,
+}
+
+/// The committed watch state after its initial frame has been moved to its caller.
+pub struct CommittedViewWatchUpdates {
     reader: Option<Harness>,
     cursor: CommittedViewCursor,
     interval: Duration,
     end: Option<ViewWatchEnd>,
 }
 impl CommittedViewWatch {
+    /// Move the initial frame to the caller so the watch need not retain it.
+    pub fn into_parts(self) -> (CommittedViewFrame, CommittedViewWatchUpdates) {
+        (self.initial, self.updates)
+    }
+
+    pub fn cursor(&self) -> &CommittedViewCursor {
+        self.updates.cursor()
+    }
+
+    pub fn end_reason(&self) -> Option<&ViewWatchEnd> {
+        self.updates.end_reason()
+    }
+
+    pub fn close(&mut self) {
+        self.updates.close();
+    }
+
+    pub fn abort(&mut self) {
+        self.updates.abort();
+    }
+
+    pub async fn next(&mut self) -> Result<Option<CommittedViewFrame>, Error> {
+        self.updates.next().await
+    }
+
+    pub async fn next_with_cancel(
+        &mut self,
+        cancel: &CancellationToken,
+    ) -> Result<Option<CommittedViewFrame>, Error> {
+        self.updates.next_with_cancel(cancel).await
+    }
+}
+
+impl CommittedViewWatchUpdates {
     pub fn cursor(&self) -> &CommittedViewCursor {
         &self.cursor
     }
@@ -9057,6 +9136,12 @@ impl Harness {
             let mut batch = crate::document::Documents::new(self.owner.store())
                 .fork_scope(id, state.id, revision)?;
             self.record_display_fork_origin(&state, id, observation, &mut batch)?;
+            crate::document::session_current::append_latest_fork(
+                self.owner.store(),
+                membership.parent,
+                state.id,
+                &mut batch,
+            )?;
             membership
                 .append_to(state.id, &mut batch)
                 .map_err(|error| Error::Invalid(format!("fork session membership: {error}")))?;
@@ -9498,6 +9583,12 @@ impl Harness {
             )?;
             batch.checks.extend_from_slice(evidence);
             batch.checks.extend_from_slice(&source_checks);
+            crate::document::session_current::append_latest_fork(
+                self.owner.store(),
+                membership.parent,
+                state.id,
+                &mut batch,
+            )?;
             membership
                 .append_to(state.id, &mut batch)
                 .map_err(|error| Error::Invalid(format!("fork session membership: {error}")))?;
@@ -9809,6 +9900,7 @@ impl Harness {
                 b"durable/application-entries/",
                 b"durable/document/",
                 b"durable/document-policy/",
+                b"durable/conversation-current-document/v1/",
             ],
             crate::transcript::DISPLAY_FORK_RECORD_LIMIT,
         );
@@ -10845,10 +10937,12 @@ impl Harness {
         let initial = self.committed_view_frame(id, cursor.position)?;
         Ok(CommittedViewWatch {
             initial,
-            reader: Some(self.watch_worker()),
-            cursor,
-            interval,
-            end: None,
+            updates: CommittedViewWatchUpdates {
+                reader: Some(self.watch_worker()),
+                cursor,
+                interval,
+                end: None,
+            },
         })
     }
 
@@ -10866,12 +10960,14 @@ impl Harness {
         let last = view_fingerprint(&initial)?;
         Ok(ViewWatch {
             initial,
-            end: None,
-            reader: Some(self.watch_worker()),
-            id,
-            limit,
-            interval,
-            last,
+            updates: ViewWatchUpdates {
+                end: None,
+                reader: Some(self.watch_worker()),
+                id,
+                limit,
+                interval,
+                last,
+            },
         })
     }
 
@@ -13931,6 +14027,30 @@ impl Harness {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Some((revision, sequence, changes)))
     }
+    /// Watch the current scoped value without creating a missing document.
+    pub fn watch_session_document<T: serde::de::DeserializeOwned + serde::Serialize>(
+        &self,
+        conversation: Uuid,
+        definition: &crate::document::SessionDocument<T>,
+        key: &str,
+        interval: Duration,
+        cancel: CancellationToken,
+    ) -> Result<Option<crate::document::SessionDocumentWatch<T>>, Error> {
+        let source = self
+            .merged_source
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("session document watch source already closed".into()))?;
+        Ok(crate::document::SessionDocumentWatch::attach(
+            &self.owner,
+            source.signal.closed.clone(),
+            conversation,
+            definition,
+            key,
+            interval,
+            cancel,
+        )?)
+    }
+
     /// Attach a lifecycle-aware merged watch from now or after a consumed cursor.
     /// Older cursors keep their original document selection on resume.
     pub fn watch_merged_progress_handle(
@@ -14439,6 +14559,19 @@ impl Harness {
                 key: key.clone(),
                 expected: Expected::Version(entry.version),
             });
+            let observation = crate::progress_retention::observation_key(&key);
+            if let Some(entry) = store.get(&observation)? {
+                checks.push(Check {
+                    key: observation.clone(),
+                    expected: Expected::Version(entry.version),
+                });
+                mutations.push(Mutation::Delete { key: observation });
+            } else {
+                checks.push(Check {
+                    key: observation,
+                    expected: Expected::Missing,
+                });
+            }
             mutations.push(Mutation::Delete { key });
         }
         store.commit(&checks, &mutations)?;
@@ -23343,6 +23476,7 @@ pub struct Scheduler {
     reporter_cancel: CancellationToken,
     reporter: Option<tokio::task::JoinHandle<()>>,
     foreground_worker: Option<tokio::task::JoinHandle<()>>,
+    progress_retention: Option<tokio::task::JoinHandle<Result<(), Error>>>,
     reporter_error: Arc<std::sync::Mutex<Option<String>>>,
     worker_errors: Arc<std::sync::Mutex<HashMap<Uuid, String>>>,
     summary_tasks: HashMap<Uuid, SummaryTask>,
@@ -24167,6 +24301,7 @@ impl Scheduler {
             reporter_cancel: CancellationToken::new(),
             reporter: None,
             foreground_worker: None,
+            progress_retention: None,
             reporter_error: Arc::new(std::sync::Mutex::new(None)),
         }
     }
@@ -24401,6 +24536,19 @@ impl Scheduler {
     ) -> Result<crate::task_driver::Driver, Error> {
         self.harness.start_tasks(registry)
     }
+    /// Watch one shared session document without retaining the runtime.
+    pub fn watch_session_document<T: serde::de::DeserializeOwned + serde::Serialize>(
+        &self,
+        conversation: Uuid,
+        definition: &crate::document::SessionDocument<T>,
+        key: &str,
+        interval: Duration,
+        cancel: CancellationToken,
+    ) -> Result<Option<crate::document::SessionDocumentWatch<T>>, Error> {
+        self.harness
+            .watch_session_document(conversation, definition, key, interval, cancel)
+    }
+
     pub fn watch_merged_progress_handle(
         &self,
         conversation: Uuid,
@@ -25834,6 +25982,44 @@ impl Scheduler {
         }
         Error::Invalid(format!("summary: {error}"))
     }
+    /// Periodically expire unpublished tool progress after the same terminal task
+    /// and progress versions have been observed for at least `retain_for`.
+    /// Reattach after reopening to resume the persisted retention clocks.
+    pub fn start_checkpointable_progress_retention(
+        &mut self,
+        retain_for: Duration,
+        interval: Duration,
+    ) -> Result<(), Error> {
+        let retain_ms = u64::try_from(retain_for.as_millis())
+            .ok()
+            .filter(|time| *time > 0)
+            .ok_or_else(|| Error::Invalid("invalid checkpointable progress retention".into()))?;
+        if interval.is_zero() || self.progress_retention.is_some() {
+            return Err(Error::Invalid(
+                "checkpointable progress retention needs a nonzero interval and one worker".into(),
+            ));
+        }
+        let reader = self.harness.worker();
+        let cancel = self.reporter_cancel.clone();
+        self.progress_retention = Some(tokio::spawn(async move {
+            let mut after = Vec::new();
+            while !cancel.is_cancelled() {
+                crate::progress_retention::sweep(
+                    reader.owner.store(),
+                    &mut after,
+                    unix_ms(),
+                    retain_ms,
+                )?;
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(interval) => (),
+                }
+            }
+            Ok(())
+        }));
+        Ok(())
+    }
+
     /// Most recent background reporter failure, if any. Reopen after storage errors.
     pub fn reporter_error(&self) -> Option<String> {
         self.reporter_error
@@ -26119,6 +26305,17 @@ impl Scheduler {
             && let Err(e) = worker.await
         {
             error.get_or_insert(Error::Invalid(format!("foreground scheduler task: {e}")));
+        }
+        if let Some(worker) = self.progress_retention.take() {
+            match worker.await {
+                Ok(Ok(())) => (),
+                Ok(Err(e)) => {
+                    error.get_or_insert(e);
+                }
+                Err(e) => {
+                    error.get_or_insert(Error::Invalid(format!("progress retention: {e}")));
+                }
+            }
         }
         if let Some(reporter) = self.reporter.take()
             && let Err(e) = reporter.await

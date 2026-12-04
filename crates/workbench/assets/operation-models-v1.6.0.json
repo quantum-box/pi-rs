@@ -2107,35 +2107,6 @@
       },
       {
         "type": "image",
-        "id": "openai/gpt-image-1",
-        "inputLimits": {
-          "images": {
-            "resize": {
-              "maxWidth": 2000,
-              "maxHeight": 2000,
-              "maxBytes": 4718592,
-              "jpegQuality": 80
-            }
-          }
-        },
-        "name": "OpenAI: GPT Image 1",
-        "api": "openrouter-images",
-        "input": [
-          "text",
-          "image"
-        ],
-        "output": [
-          "image"
-        ],
-        "cost": {
-          "input": 10,
-          "output": 10,
-          "cacheRead": 1.25,
-          "cacheWrite": 0
-        }
-      },
-      {
-        "type": "image",
         "id": "openai/gpt-image-1-mini",
         "inputLimits": {
           "images": {
@@ -3257,6 +3228,48 @@
           "cacheWrite": 0,
           "imageOutput": 9.58083832335329
         }
+      },
+      {
+        "type": "classifier",
+        "id": "~perplexity/pplx-decider-flash-latest:free",
+        "name": "Perplexity: Decider Flash Latest (free)",
+        "api": "typesafe-system-one",
+        "input": [
+          "text",
+          "image"
+        ],
+        "cost": {
+          "input": 0,
+          "output": 0,
+          "cacheRead": 0,
+          "cacheWrite": 0
+        },
+        "contextWindow": 262144,
+        "compat": {
+          "imageInput": "state-image-urls",
+          "sendImageOptInHeader": false
+        }
+      },
+      {
+        "type": "classifier",
+        "id": "~perplexity/pplx-decider-latest:free",
+        "name": "Perplexity: Decider Latest (free)",
+        "api": "typesafe-system-one",
+        "input": [
+          "text",
+          "image"
+        ],
+        "cost": {
+          "input": 0,
+          "output": 0,
+          "cacheRead": 0,
+          "cacheWrite": 0
+        },
+        "contextWindow": 262144,
+        "compat": {
+          "imageInput": "state-image-urls",
+          "sendImageOptInHeader": false
+        }
       }
     ]
   },
@@ -3488,38 +3501,6 @@
       },
       {
         "type": "classifier",
-        "id": "nace-ai/drex-max-finance",
-        "name": "Drex Max Finance",
-        "api": "typesafe-system-one",
-        "input": [
-          "text"
-        ],
-        "contextWindow": 262144,
-        "cost": {
-          "input": 0.03,
-          "output": 0,
-          "cacheRead": 0,
-          "cacheWrite": 0
-        }
-      },
-      {
-        "type": "classifier",
-        "id": "nace-ai/drex-max-v1.1",
-        "name": "Drex Max v1.1",
-        "api": "typesafe-system-one",
-        "input": [
-          "text"
-        ],
-        "contextWindow": 262144,
-        "cost": {
-          "input": 0.03,
-          "output": 0,
-          "cacheRead": 0,
-          "cacheWrite": 0
-        }
-      },
-      {
-        "type": "classifier",
         "id": "nace-ai/drex-v2.0",
         "name": "Drex 2.0",
         "api": "typesafe-system-one",
@@ -3693,6 +3674,54 @@
           "cacheWrite": 0
         },
         "contextWindow": 32000
+      },
+      {
+        "type": "classifier",
+        "id": "liquid/d1.3-ultra",
+        "name": "Liquid d1.3 Ultra",
+        "api": "typesafe-system-one",
+        "input": [
+          "text"
+        ],
+        "cost": {
+          "input": 0.042,
+          "output": 0,
+          "cacheRead": 0,
+          "cacheWrite": 0
+        },
+        "contextWindow": 65536
+      },
+      {
+        "type": "classifier",
+        "id": "nace-ai/drex-max-v1.2",
+        "name": "Drex Max v1.2",
+        "api": "typesafe-system-one",
+        "input": [
+          "text"
+        ],
+        "cost": {
+          "input": 0.04,
+          "output": 0,
+          "cacheRead": 0,
+          "cacheWrite": 0
+        },
+        "contextWindow": 262144
+      },
+      {
+        "type": "classifier",
+        "id": "subquadratic/subq-snap-1.2",
+        "name": "SubQ Snap 1.2",
+        "api": "typesafe-system-one",
+        "input": [
+          "text"
+        ],
+        "cost": {
+          "input": 0.04,
+          "output": 0,
+          "cacheRead": 0,
+          "cacheWrite": 0
+        },
+        "contextWindow": 393216
       }
     ]
   },

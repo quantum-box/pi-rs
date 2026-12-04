@@ -1450,6 +1450,40 @@ impl Tool for Operations {
     }
 
     async fn invoke(&self, args: Value, context: ToolContext) -> Outcome {
+        self.invoke_operation(args, &context.cancellation).await
+    }
+}
+
+#[async_trait::async_trait]
+impl pi_rs::Classifier for Operations {
+    async fn classify(
+        &self,
+        request: &pi_rs::ClassifierRequest,
+        cancellation: &pi_rs::CancellationToken,
+    ) -> Result<pi_rs::ClassifierResult> {
+        let args = json!({
+            "action": "classify",
+            "provider": request.provider,
+            "id": request.model,
+            "context": request.context,
+            "options": request.options,
+        });
+        match self.invoke_operation(args, cancellation).await {
+            Outcome::Structured { data, .. } => serde_json::from_value(data)
+                .map_err(|_| Error::Model("invalid native classifier result".into())),
+            Outcome::Failed(_) if cancellation.is_cancelled() => Err(Error::Cancelled),
+            Outcome::Failed(message) => Err(Error::Model(message)),
+            _ => Err(Error::Model("invalid native classifier outcome".into())),
+        }
+    }
+}
+
+impl Operations {
+    async fn invoke_operation(
+        &self,
+        args: Value,
+        cancellation: &pi_rs::CancellationToken,
+    ) -> Outcome {
         let catalogue = self.args.model_profiles.operations();
         let provider = args["provider"].as_str();
         if args["action"] == "resolve" {
@@ -1463,10 +1497,7 @@ impl Tool for Operations {
                 && provider == Some("radius")
                 && let Some(kind @ (Kind::Classifier | Kind::Image)) = kind
             {
-                match self
-                    .radius_operations(kind, &context.cancellation, true)
-                    .await
-                {
+                match self.radius_operations(kind, cancellation, true).await {
                     Ok(entries) => entries
                         .iter()
                         .any(|entry| Some(entry.model.id.as_str()) == args["id"].as_str()),
@@ -1534,7 +1565,7 @@ impl Tool for Operations {
         if args["action"] == "list" {
             // Unfiltered catalogue lookups do not consult credentials in Pi.
             let keys = if args["available"] == true {
-                match load_operation_keys(&context.cancellation).await {
+                match load_operation_keys(cancellation).await {
                     Ok(keys) => keys,
                     Err(error) => return Outcome::Failed(error.to_string()),
                 }
@@ -1548,14 +1579,14 @@ impl Tool for Operations {
                 let id = args["id"].as_str();
                 let mut entries = tokio::select! {
                     biased;
-                    _ = context.cancellation.cancelled() => {
+                    _ = cancellation.cancelled() => {
                         return Outcome::Failed(Error::Cancelled.to_string());
                     }
                     entries = catalogue.list(kind, provider, id, args["available"] == true, &keys) => entries,
                 };
                 if provider.is_none_or(|provider| provider == "radius") {
                     let discovered = match self
-                        .radius_operations(kind, &context.cancellation, args["available"] == true)
+                        .radius_operations(kind, cancellation, args["available"] == true)
                         .await
                     {
                         Ok(entries) => entries,
@@ -1605,14 +1636,14 @@ impl Tool for Operations {
             }
             Outcome::Failed(error.to_string())
         };
-        let keys = match load_operation_keys(&context.cancellation).await {
+        let keys = match load_operation_keys(cancellation).await {
             Ok(keys) => keys,
             Err(error) => return unavailable(error),
         };
         let radius = if configured.is_none() && provider == Some("radius") {
             let binding = tokio::select! {
                 biased;
-                _ = context.cancellation.cancelled() => Err(Error::Cancelled),
+                _ = cancellation.cancelled() => Err(Error::Cancelled),
                 result = self.radius_operation(kind, args["id"].as_str()) => result,
             };
             match binding {
@@ -1636,7 +1667,7 @@ impl Tool for Operations {
                 .as_array()
                 .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "image"))
         };
-        let result = if context.cancellation.is_cancelled() {
+        let result = if cancellation.is_cancelled() {
             Err(Error::Cancelled)
         } else if has_images && self.args.settings.block_model_images() {
             Err(Error::Config(super::image_policy::BLOCKED_IMAGE.into()))
@@ -1653,7 +1684,7 @@ impl Tool for Operations {
             );
             tokio::select! {
                 biased;
-                _ = context.cancellation.cancelled() => Err(Error::Cancelled),
+                _ = cancellation.cancelled() => Err(Error::Cancelled),
                 result = operation => result,
             }
         };
@@ -1806,7 +1837,9 @@ impl Operations {
             }
             Api::SystemOne | Api::WorkersAiSystemOne => classifier_payload(entry, context)?,
             Api::OpenAiDecisions => (decisions::payload(entry, context)?, false),
-            Api::PiClassifier | Api::PiDecision => (pi_classifier::payload(entry, context)?, false),
+            Api::PiClassifier | Api::PiDecision => {
+                (pi_classifier::payload(entry, context, options)?, false)
+            }
             Api::OpenRouterImages => (image_payload(entry, context, options)?, false),
             Api::PiImage => (wire::pi_image_payload(entry, context, options)?, false),
             Api::OpenRouterImageGeneration => (
@@ -3144,7 +3177,7 @@ mod tests {
             .iter()
             .filter(|entry| entry.provider == "vercel-ai-gateway")
             .collect();
-        assert_eq!(models.len(), 27);
+        assert_eq!(models.len(), 28);
         let ids: BTreeSet<_> = models.iter().map(|entry| entry.model.id.as_str()).collect();
         assert_eq!(
             ids,
@@ -3160,11 +3193,11 @@ mod tests {
                 "liquid/d1-ultra",
                 "liquid/d1.2",
                 "liquid/d1.2-ultra",
+                "liquid/d1.3-ultra",
                 "microsoft/decision-1.1",
                 "microsoft/microsoft-decision-1",
                 "modaic/mo",
-                "nace-ai/drex-max-finance",
-                "nace-ai/drex-max-v1.1",
+                "nace-ai/drex-max-v1.2",
                 "nace-ai/drex-v2.0",
                 "openai/gpt-6-luna-decisions",
                 "parallel/parallel-decisions-fast",
@@ -3173,6 +3206,7 @@ mod tests {
                 "perplexity/pplx-decider-v1.2",
                 "perplexity/pplx-decider-v1.3",
                 "scaledown/scaledown-classify-1",
+                "subquadratic/subq-snap-1.2",
                 "typesafe-ai/jev",
                 "typesafe-ai/jev-1.13.0",
                 "typesafe-ai/jev-1.14.0",
@@ -3242,7 +3276,7 @@ mod tests {
                 &keys,
             )
             .await;
-        assert_eq!(available.len(), 27);
+        assert_eq!(available.len(), 28);
         assert!(available.iter().all(|entry| entry["type"] == "classifier"));
     }
 
@@ -3340,7 +3374,8 @@ mod tests {
             .0
             .iter()
             .find(|entry| {
-                entry.provider == "vercel-ai-gateway" && entry.model.id == "typesafe-ai/jev"
+                entry.provider == "vercel-ai-gateway"
+                    && entry.model.id == "subquadratic/subq-snap-1.2"
             })
             .unwrap();
         let keys = Keys::parse(&json!({}));
@@ -3349,7 +3384,7 @@ mod tests {
                 .list(
                     Kind::Classifier,
                     Some("vercel-ai-gateway"),
-                    Some("typesafe-ai/jev"),
+                    Some("subquadratic/subq-snap-1.2"),
                     true,
                     &keys
                 )
@@ -3385,7 +3420,7 @@ mod tests {
         assert!(headers.starts_with("post /typesafe/v1/systemone "));
         assert!(headers.contains("authorization: bearer fixture-key"));
         let body: Value = serde_json::from_slice(&request[end..]).unwrap();
-        assert_eq!(body["model"], "typesafe-ai/jev");
+        assert_eq!(body["model"], "subquadratic/subq-snap-1.2");
         assert_eq!(body["questions"]["ok"]["type"], "noul");
         assert_eq!(result["answers"]["ok"]["probability"], 0.8);
     }
@@ -5297,12 +5332,89 @@ mod tests {
         assert!(!opt_in);
     }
 
+    #[tokio::test]
+    async fn nix_openrouter_classifier_is_available_to_the_native_sdk() {
+        use clap::Parser;
+        use pi_rs::{Classifier, ClassifierAnswer, ClassifierRequest, ClassifierStopReason};
+
+        let id = "~perplexity/pplx-decider-latest:free";
+        let catalogue = Catalogue::parse(&Map::new()).unwrap();
+        for alias in [id, "~perplexity/pplx-decider-flash-latest:free"] {
+            let entry = catalogue
+                .0
+                .iter()
+                .find(|entry| entry.provider == "openrouter" && entry.model.id == alias)
+                .unwrap();
+            assert!(entry.is_official());
+            assert_eq!(
+                entry.endpoint.as_str(),
+                "https://openrouter.ai/api/v1/systemone"
+            );
+            assert_eq!(entry.descriptor()["contextWindow"], 262_144);
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(capture_system_one_request(listener));
+        let config = json!({"providers":{"openrouter":{"baseUrl":base,"apiKey":"fixture-key"}}});
+        let mut args = Cli::parse_from(["pi"]);
+        args.model_profiles = super::super::model_profiles::Profiles::parse(&config).unwrap();
+        let operation =
+            Operations::with_client(args, reqwest::Client::builder().no_proxy().build().unwrap());
+        let request = ClassifierRequest {
+            provider: "openrouter".into(),
+            model: id.into(),
+            context: serde_json::from_value(json!({
+                "state":{"text":"fixture"},
+                "questions":{"ok":{"type":"bool","instructions":"decide","criteria":{"true":"yes","false":"no"}}},
+                "images":[{"mimeType":"image/png","data":"aGVsbG8="}]
+            })).unwrap(),
+            options: Default::default(),
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            operation.classify(&request, &Default::default()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result.model, id);
+        assert_eq!(result.api.as_deref(), Some("typesafe-system-one"));
+        assert_eq!(result.stop_reason, ClassifierStopReason::Stop);
+        assert_eq!(
+            result.answers["ok"],
+            ClassifierAnswer::Bool { probability: 0.8 }
+        );
+
+        let request = tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .unwrap()
+            .unwrap();
+        let (headers, body) = std::str::from_utf8(&request)
+            .unwrap()
+            .split_once("\r\n\r\n")
+            .unwrap();
+        assert!(headers.starts_with("POST /v1/systemone "));
+        assert!(
+            !headers
+                .to_ascii_lowercase()
+                .contains("typesafe-danger-zone-images:")
+        );
+        let body: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body["model"], id);
+        assert_eq!(
+            body["state"][0]["image_url"]["url"],
+            "data:image/png;base64,aGVsbG8="
+        );
+        assert!(body.get("assets").is_none());
+    }
+
     #[test]
     fn pinned_openrouter_catalogue_routes_images_and_includes_image_rates() {
         let catalogue = Catalogue::parse(&Map::new()).unwrap();
         for (provider, kind, expected) in [
-            ("openrouter", Kind::Classifier, 44),
-            ("openrouter", Kind::Image, 74),
+            ("openrouter", Kind::Classifier, 46),
+            ("openrouter", Kind::Image, 73),
         ] {
             let entries = catalogue
                 .0
@@ -5355,7 +5467,9 @@ mod tests {
                 .any(|entry| entry.provider == "openrouter"
                     && matches!(
                         entry.model.id.as_str(),
-                        "inception/mercury-decide" | "x-ai/grok-imagine-image-quality"
+                        "inception/mercury-decide"
+                            | "x-ai/grok-imagine-image-quality"
+                            | "openai/gpt-image-1"
                     ))
         );
     }
@@ -5373,7 +5487,7 @@ mod tests {
                 .iter()
                 .filter(|entry| entry.descriptor().get("inputLimits").is_some())
                 .count(),
-            70
+            69
         );
         let flux = images
             .iter()

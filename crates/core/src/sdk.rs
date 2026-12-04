@@ -1084,6 +1084,18 @@ struct ScopedIdleHost {
 
 #[async_trait::async_trait]
 impl crate::ToolHost for ScopedIdleHost {
+    async fn classify(
+        &self,
+        request: &crate::ClassifierRequest,
+        cancellation: &CancellationToken,
+    ) -> crate::ClassifierResult {
+        tokio::select! {
+            biased;
+            _ = self.scope.lifetime.cancelled() => crate::ClassifierResult::failure(request, Error::Cancelled),
+            _ = self.scope.cancellation.cancelled() => crate::ClassifierResult::failure(request, Error::Cancelled),
+            result = self.inner.classify(request, cancellation) => result,
+        }
+    }
     fn supports_custom_entries(&self) -> bool {
         !self.scope.lifetime.is_cancelled()
             && !self.scope.cancellation.is_cancelled()
@@ -1229,6 +1241,13 @@ struct OwnerBoundHost {
 }
 #[async_trait::async_trait]
 impl crate::ToolHost for OwnerBoundHost {
+    async fn classify(
+        &self,
+        request: &crate::ClassifierRequest,
+        cancellation: &CancellationToken,
+    ) -> crate::ClassifierResult {
+        self.inner.classify(request, cancellation).await
+    }
     fn supports_prevalidated_call_accounting(&self) -> bool {
         self.inner.supports_prevalidated_call_accounting()
     }
@@ -1315,10 +1334,23 @@ pub struct SessionControl {
 }
 
 struct InputMessageHost {
+    classifier: Option<Arc<dyn crate::Classifier>>,
     input: mpsc::Sender<crate::AgentInput>,
 }
 #[async_trait::async_trait]
 impl crate::ToolHost for InputMessageHost {
+    async fn classify(
+        &self,
+        request: &crate::ClassifierRequest,
+        cancellation: &CancellationToken,
+    ) -> crate::ClassifierResult {
+        tokio::select! {
+            biased;
+            _ = self.input.closed() => crate::ClassifierResult::failure(request, Error::Cancelled),
+            result = crate::classification::classify(self.classifier.as_ref(), request, cancellation, None) => result,
+        }
+    }
+
     fn tools(&self) -> Vec<crate::ToolSpec> {
         Vec::new()
     }
@@ -1360,6 +1392,7 @@ impl crate::ToolHost for InputMessageHost {
 
 #[derive(Clone, Default)]
 struct InputHooks {
+    classifier: Option<Arc<dyn crate::Classifier>>,
     extensions: Vec<Arc<dyn Extension>>,
     lifecycle: Option<Registry>,
     states: crate::ExtensionStates,
@@ -1382,6 +1415,7 @@ impl InputHooks {
             session.extension_states()
         };
         Self {
+            classifier: registry.classifier.clone(),
             extensions,
             lifecycle,
             states,
@@ -1540,7 +1574,7 @@ impl SessionControl {
                 _ = active_token.as_ref().expect("active operation").cancelled() => return Err(Error::Cancelled),
                 result = async {
                     if streaming {
-                        crate::extension::prepare_input_with_host(&hooks.extensions, event, &hooks.states, Arc::new(InputMessageHost { input: self.input.clone() })).await
+                        crate::extension::prepare_input_with_host(&hooks.extensions, event, &hooks.states, Arc::new(InputMessageHost { input: self.input.clone(), classifier: hooks.classifier.clone() })).await
                     } else {
                         crate::extension::prepare_input(&hooks.extensions, event, &hooks.states).await
                     }
@@ -1683,7 +1717,11 @@ impl SessionControl {
             .await?;
         let (sender, mut incoming) = mpsc::channel(32);
         let host: Arc<dyn crate::ToolHost> = Arc::new(OwnerBoundHost {
-            inner: Arc::new(crate::agent::LifecycleMessageHost { sender, idle: true }),
+            inner: Arc::new(crate::agent::LifecycleMessageHost {
+                sender,
+                idle: true,
+                classifier: hooks.classifier.clone(),
+            }),
             owner_id: self.owner.id,
         });
         let (children, mut child_requests) = mpsc::unbounded_channel();
@@ -1845,7 +1883,11 @@ impl SessionControl {
         let states = journal.extension_states();
         let (sender, mut incoming) = mpsc::channel(32);
         let host: Arc<dyn crate::ToolHost> = Arc::new(OwnerBoundHost {
-            inner: Arc::new(crate::agent::LifecycleMessageHost { sender, idle: true }),
+            inner: Arc::new(crate::agent::LifecycleMessageHost {
+                sender,
+                idle: true,
+                classifier: registry.classifier.clone(),
+            }),
             owner_id: self.owner.id,
         });
         let (children, mut child_requests) = mpsc::unbounded_channel();
@@ -1960,6 +2002,7 @@ impl SessionControl {
                 .unwrap_or_else(|| {
                     Arc::new(InputMessageHost {
                         input: self.input.clone(),
+                        classifier: registry.classifier.clone(),
                     })
                 });
             let future = crate::lifecycle::notify_with_host(
@@ -2204,6 +2247,11 @@ impl SessionBuilder {
     /// supported for ordinary use. Reload requires unshared instances.
     pub fn registry(mut self, registry: Registry) -> Self {
         self.registry = registry;
+        self
+    }
+    /// Install a classifier on this builder's current registry.
+    pub fn classifier(mut self, classifier: Arc<dyn crate::Classifier>) -> Self {
+        self.registry.set_classifier(classifier);
         self
     }
     pub fn limits(mut self, limits: Limits) -> Self {
@@ -2869,6 +2917,21 @@ impl AgentSession {
             Some(events) => events.subscribe(),
             None => broadcast::channel(1).1,
         }
+    }
+
+    /// Classify without a chat request, tool dispatch, or journal mutation.
+    pub async fn classify(
+        &self,
+        request: &crate::ClassifierRequest,
+        cancellation: &CancellationToken,
+    ) -> crate::ClassifierResult {
+        crate::classification::classify(
+            self.registry.classifier.as_ref(),
+            request,
+            cancellation,
+            Some(&self.control.owner.closed),
+        )
+        .await
     }
 
     /// The stable, Pi-visible session ID. Imported journals can retain an
@@ -6033,8 +6096,11 @@ async fn prepare_idle_input_with_host(
 ) -> Result<Option<crate::InputEvent>> {
     let states = session.extension_states();
     let (sender, mut incoming) = mpsc::channel(32);
-    let host: Arc<dyn crate::ToolHost> =
-        Arc::new(crate::agent::LifecycleMessageHost { sender, idle: true });
+    let host: Arc<dyn crate::ToolHost> = Arc::new(crate::agent::LifecycleMessageHost {
+        sender,
+        idle: true,
+        classifier: registry.classifier.clone(),
+    });
     if let Some(control) = control {
         let host: Arc<dyn crate::ToolHost> = Arc::new(OwnerBoundHost {
             inner: host,
@@ -16963,7 +17029,11 @@ mod tests {
                 owner: control.owner.clone(),
                 detached_hooks: None,
                 children: children_sender.clone(),
-                host: Arc::new(crate::agent::LifecycleMessageHost { sender, idle: true }),
+                host: Arc::new(crate::agent::LifecycleMessageHost {
+                    sender,
+                    idle: true,
+                    classifier: None,
+                }),
                 states: Default::default(),
                 cancellation: CancellationToken::new(),
                 lifetime: CancellationToken::new(),

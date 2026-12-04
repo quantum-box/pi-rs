@@ -331,7 +331,9 @@ paths still hydrate all messages. Store reads are synchronous and may block.
 
 `Harness::watch_view` and `Scheduler::watch_view` attach a pull watch with an
 initial `ConversationView`; `next().await` polls for the next changed bounded
-snapshot, including committed generation and tool progress. The interval must be nonzero.
+snapshot, including committed generation and tool progress. Call `into_parts`
+to move the initial view out and keep a watch that no longer owns it. Existing
+watches retain their publicly accessible `initial` field. The interval must be nonzero.
 Cancel a wait by dropping its future without ending the watch. `next_with_cancel`
 ends it when its cancellation token fires; `abort` and `close` also end it and
 release store ownership. `end_reason` records the first stopped, aborted, or
@@ -460,7 +462,8 @@ separate pull stream of runtime conversation observations. Attachment captures
 the latest observation and returns it as `initial`; pass a saved
 `CommittedViewCursor` to resume from that exact observation after reopen. Each
 `next` returns the next observation without coalescing, with a single Chord root
-replacement `["r", value]`. Stop, abort, cancellation and source failure have the
+replacement `["r", value]`. Its `into_parts` method similarly separates the
+initial frame from the remaining watch. Stop, abort, cancellation and source failure have the
 same first-wins end reasons as the latest-state watch. Each observation must have
 a matching runtime fork snapshot in the same tracked store commit; untracked
 legacy history, foreign observer appends and inconsistent snapshots fail closed.
@@ -480,8 +483,20 @@ membership changes reject the enclosing commit. Forks share the current value
 with the parent through the inherited membership. A migration keeps the
 incarnation ID, and recreating after retirement assigns a new ID. The store
 replaces the current payload and retains no historical document snapshots for
-these addresses.
+these addresses. Use `watch_session_document` from a member conversation to
+observe the current value without creating it. The pull watch follows the
+address through retirement and recreation, and coalesces commits between reads.
+Membership revocation, runtime shutdown, cancellation, or a definition change
+ends the watch. Acquire a watch with the new definition after migration.
 
+
+Use `document::LatestConversationDocument<T>` for a conversation value
+that does not require historical reads. `LatestDocumentFork::Current` copies
+the immediate parent's committed value into an independent incarnation, even
+when the transcript is forked at an older entry. `Initial` leaves the child's
+address absent until it is first edited. Migration keeps the fork policy and
+incarnation. Updates replace the current payload, and retirement reclaims the
+payload while preserving definition metadata.
 
 Nested tool calls are journaled by parent operation and call order. The standalone
 `NestedHost::call_keyed` API also accepts explicit caller-scoped keys and reuses

@@ -173,6 +173,18 @@
         }
         return checked;
     };
+    const checkClassifierOptions = options => {
+        if (options == null) return undefined;
+        if (!record(options))
+            throw new Error("models.classify() expects an options object as its third argument");
+        const unknown = Object.keys(options).find(key => key !== "sessionId");
+        if (unknown !== undefined)
+            throw new Error(`models.classify() does not accept options.${unknown}`);
+        if (!Object.hasOwn(options, "sessionId")) return undefined;
+        if (typeof options.sessionId !== "string")
+            throw new Error("models.classify() options.sessionId must be a string");
+        return { sessionId: options.sessionId };
+    };
     const modelOperation = async (action, model, context, options) => {
         if (!record(model) || typeof model.provider !== "string" || typeof model.id !== "string")
             throw new Error(`models.${action}() expects a model with provider and id strings`);
@@ -184,8 +196,8 @@
         let argumentsJson = JSON.stringify({ action, provider, id, context, options });
         const args = JSON.parse(argumentsJson);
         validateContext(action, args.context);
-        if (action === "generateImages" && Object.hasOwn(args, "options")) {
-            args.options = checkImagesOptions(args.options);
+        if (Object.hasOwn(args, "options")) {
+            args.options = action === "classify" ? checkClassifierOptions(args.options) : checkImagesOptions(args.options);
             argumentsJson = JSON.stringify(args);
         }
         const reply = JSON.parse(await callModel(argumentsJson));
@@ -202,7 +214,7 @@
                 throw new Error(`models.getModelOfType(type, provider, id) expects three strings, got (${values.map(describeModelArg).join(", ")}). The provider and the id are separate arguments, for example models.getModelOfType("classifier", "typesafe", "jev-latest").`);
             return (await listModels(false, true, kind, owner, modelId))[0];
         },
-        classify: (model, context) => modelOperation("classify", model, context),
+        classify: (model, context, options) => modelOperation("classify", model, context, options),
         generateImages: (model, context, options) => modelOperation("generateImages", model, context, options),
     });
     const exitToken = Symbol("exit");
