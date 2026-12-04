@@ -1195,6 +1195,22 @@ fn rpc_session_name_is_sanitized_and_retained_on_reopen() {
         reopened[3]["data"]["tree"][0]["children"][0]["entry"],
         *new_entry
     );
+    let forked = rpc(
+        &["--conversation", id],
+        &[
+            json!({"type":"set_session_label","target":leaf,"label":"earlier"}),
+            json!({"type":"fork_at_entry","entryId":leaf}),
+            json!({"type":"get_state"}),
+            json!({"type":"get_tree"}),
+        ],
+    );
+    let child = forked[1]["data"]["sessionId"].as_str().unwrap();
+    assert_ne!(child, id);
+    assert_eq!(forked[2]["data"]["sessionId"], child);
+    assert_eq!(forked[2]["data"]["sessionName"], "Test Title");
+    assert_eq!(forked[3]["data"]["tree"][0]["label"], "earlier");
+    let parent = rpc(&["--conversation", id], &[json!({"type":"get_state"})]);
+    assert_eq!(parent[0]["data"]["sessionName"], "Updated");
     let unicode = rpc(
         &["--conversation", id],
         &[
@@ -1212,4 +1228,56 @@ fn rpc_session_name_is_sanitized_and_retained_on_reopen() {
         listener.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
     );
+}
+
+#[test]
+fn rpc_fork_reinitializes_coding_tool_observers() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("durable.sqlite");
+    let rpc = |args: &[&str], requests: &[Value]| {
+        let mut process = Command::new(env!("CARGO_BIN_EXE_pi-rs-durable"))
+            .env("OPENAI_API_KEY", "fixture-key")
+            .args([
+                "--endpoint",
+                "http://127.0.0.1:1/v1/responses",
+                "--rpc",
+                "--db",
+            ])
+            .arg(&db)
+            .arg("--coding-tools")
+            .arg(dir.path())
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = process.stdin.take().unwrap();
+        for request in requests {
+            writeln!(input, "{request}").unwrap();
+        }
+        drop(input);
+        frames(process.wait_with_output().unwrap())
+    };
+    let initial = rpc(
+        &["--model", "fixture"],
+        &[
+            json!({"type":"set_session_name", "name":"first"}),
+            json!({"type":"get_entries"}),
+            json!({"type":"get_state"}),
+        ],
+    );
+    let leaf = initial[1]["data"]["leafId"].as_str().unwrap();
+    let parent = initial[2]["data"]["sessionId"].as_str().unwrap();
+    let forked = rpc(
+        &["--conversation", parent],
+        &[
+            json!({"type":"fork_at_entry", "entryId":leaf}),
+            json!({"type":"get_state"}),
+        ],
+    );
+    assert_eq!(forked[0]["success"], true);
+    let child = forked[0]["data"]["sessionId"].as_str().unwrap();
+    assert_ne!(child, parent);
+    assert_eq!(forked[1]["data"]["sessionId"], child);
 }
