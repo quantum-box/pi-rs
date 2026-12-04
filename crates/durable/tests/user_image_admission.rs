@@ -511,6 +511,8 @@ fn image_block() -> Value {
 struct ImageHostTool {
     admission: Arc<UserImageAdmission>,
     fail_after_staging: bool,
+    target: Arc<std::sync::Mutex<Option<Uuid>>>,
+    entered: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 struct YieldingImageProcessor(Arc<Processor>);
@@ -552,8 +554,10 @@ impl pi_rs_durable::async_task_tool::DurableAsyncTool for ImageHostTool {
         host: &dyn pi_rs_durable::async_task_tool::DurableTaskHost,
     ) -> Result<pi_rs_durable::async_task_tool::DurableToolStep, String> {
         use pi_rs_durable::async_task_tool::{DurableToolStep, FittedTaskInput};
+        self.entered
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let request = || FittedTaskInput {
-            target: None,
+            target: *self.target.lock().unwrap(),
             request_id: Some("image-from-tool".into()),
             blocks: vec![image_block()],
             admission: self.admission.clone(),
@@ -648,6 +652,8 @@ async fn checkpointable_tool_stages_concurrent_duplicate_image_input_once() {
                 processor.clone(),
             )))),
             fail_after_staging: false,
+            target: Arc::default(),
+            entered: Arc::default(),
         }),
         "image-host-v1",
         1,
@@ -691,6 +697,74 @@ async fn checkpointable_tool_stages_concurrent_duplicate_image_input_once() {
 }
 
 #[tokio::test]
+async fn checkpointable_tool_image_target_requires_same_session() {
+    use pi_rs_durable::async_task_tool::{
+        ReplaySafeAuthorization, register_conversation_replay_safe_durable_tool,
+    };
+    use pi_rs_durable::runtime::Scheduler;
+    use pi_rs_durable::session_membership::SessionMembership;
+    use pi_rs_durable::task_scheduler::Registry;
+    for authorized in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let processor = Arc::new(Processor::default());
+        let target = Arc::new(std::sync::Mutex::new(None));
+        let entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut registry = Registry::default();
+        let tool = register_conversation_replay_safe_durable_tool(
+            &mut registry,
+            Arc::new(ImageHostTool {
+                admission: Arc::new(UserImageAdmission::new(processor.clone())),
+                fail_after_staging: false,
+                target: target.clone(),
+                entered: entered.clone(),
+            }),
+            "image-host-v1",
+            1,
+            vec![],
+            ReplaySafeAuthorization::host_attests_replay_safe(),
+        )
+        .unwrap();
+        let mut opts = options();
+        opts.tools.push(tool.register());
+        let adapter = Arc::new(ImageHostAdapter {
+            calls: 0.into(),
+            inner: Adapter::default(),
+        });
+        let mut scheduler =
+            Scheduler::open_with_provider_adapter(&path, opts, Default::default(), adapter)
+                .unwrap();
+        let driver = scheduler.start_tasks(registry).unwrap();
+        let owner = scheduler.create_conversation(config("first")).unwrap();
+        let other = scheduler.create_conversation(config("first")).unwrap();
+        scheduler.select_provider_adapter(owner, true).unwrap();
+        scheduler.select_provider_adapter(other, true).unwrap();
+        *target.lock().unwrap() = Some(other);
+        let store = durable_store::Store::open(&path).unwrap();
+        let membership = SessionMembership::new(&store);
+        let session = membership.create().unwrap();
+        membership.enroll(session, owner).unwrap();
+        if authorized {
+            membership.enroll(session, other).unwrap();
+        }
+        scheduler.submit(owner, None, "start".into()).unwrap();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(15), scheduler.wait(owner))
+            .await
+            .expect("tool must settle");
+        let inputs = scheduler.conversation(other).unwrap().submissions;
+        let received = inputs
+            .iter()
+            .filter(|input| input.request_id.as_deref() == Some("image-from-tool"))
+            .count();
+        assert_eq!(received, usize::from(authorized));
+        assert!(entered.load(std::sync::atomic::Ordering::SeqCst) > 0);
+        assert_eq!(processor.0.lock().unwrap().len(), usize::from(authorized));
+        driver.shutdown().unwrap();
+        scheduler.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn checkpointable_tool_failure_discards_staged_image_input() {
     use pi_rs_durable::async_task_tool::{
         ReplaySafeAuthorization, register_conversation_replay_safe_durable_tool,
@@ -706,6 +780,8 @@ async fn checkpointable_tool_failure_discards_staged_image_input() {
         Arc::new(ImageHostTool {
             admission: Arc::new(UserImageAdmission::new(processor.clone())),
             fail_after_staging: true,
+            target: Arc::default(),
+            entered: Arc::default(),
         }),
         "image-host-v1",
         1,
@@ -778,6 +854,8 @@ async fn abort_cancels_checkpointable_tool_image_preparation_and_waiter() {
                 dropped: dropped.clone(),
             }))),
             fail_after_staging: false,
+            target: Arc::default(),
+            entered: Arc::default(),
         }),
         "image-host-v1",
         1,
