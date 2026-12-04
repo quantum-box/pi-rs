@@ -754,13 +754,15 @@ for line in sys.stdin:
         open(os.environ['TEST_STATE_READY'], 'w').close()
     elif request['type'] == 'get_messages':
         live = {'role':'user','content':[{'type':'text','text':'LIVE_OVERLAP'}]}
+        assistant = {'role':'assistant','content':[{'type':'text','text':'ASSISTANT_HISTORY'}],'timestamp':0,'stopReason':'stop'}
+        print(json.dumps({'type':'message_end','message':assistant}), flush=True)
         legacy = os.environ['TEST_LEGACY'] == '1'
         print(json.dumps({'type':'message_start','message':live,**({} if legacy else {'durableUserEventSequence':1})}), flush=True)
         if not legacy:
             print(json.dumps({'type':'message_start','message':live,'durableUserEventSequence':2}), flush=True)
         while not os.path.exists(os.environ['TEST_RELEASE_HISTORY']):
             time.sleep(0.01)
-        data = {'messages':[{'role':'user','content':[{'type':'text','text':'FIRST_HISTORY'}]},{'role':'user','content':[{'type':'text','text':'SECOND_HISTORY'}]},{'role':'user','content':[{'type':'text','text':'THIRD_HISTORY'}]}, live]}
+        data = {'messages':[{'role':'user','content':[{'type':'text','text':'FIRST_HISTORY'}]},{'role':'user','content':[{'type':'text','text':'SECOND_HISTORY'}]},{'role':'user','content':[{'type':'text','text':'THIRD_HISTORY'}]}, assistant, live]}
         if not legacy: data['durableUserEventWatermark'] = 1
         print(json.dumps({'type':'response','command':'get_messages','success':True,'data':data}), flush=True)
 "##).unwrap();
@@ -811,6 +813,7 @@ for line in sys.stdin:
                 "FIRST_HISTORY",
                 "SECOND_HISTORY",
                 "THIRD_HISTORY",
+                "ASSISTANT_HISTORY",
                 "LIVE_OVERLAP",
             ]
             .iter()
@@ -830,8 +833,10 @@ for line in sys.stdin:
                     if legacy { 1 } else { 2 },
                     "{text}"
                 );
+                assert_eq!(text.matches("ASSISTANT_HISTORY").count(), 1, "{text}");
                 assert!(
-                    text.find("THIRD_HISTORY") < text.find("LIVE_OVERLAP"),
+                    text.find("THIRD_HISTORY") < text.find("ASSISTANT_HISTORY")
+                        && text.find("ASSISTANT_HISTORY") < text.find("LIVE_OVERLAP"),
                     "{text}"
                 );
             }

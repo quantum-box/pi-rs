@@ -238,7 +238,10 @@ impl Conversation {
         let completed: Vec<&Value> = pending
             .iter()
             .filter_map(|event| {
-                if watermark.is_some() && event["durableUserEventSequence"].as_u64().is_some() {
+                if let (Some(sequence), Some(watermark)) =
+                    (event["durableUserEventSequence"].as_u64(), watermark)
+                    && sequence > watermark
+                {
                     return None;
                 }
                 match (event["type"].as_str(), event["message"]["role"].as_str()) {
@@ -265,6 +268,7 @@ impl Conversation {
                     (event["durableUserEventSequence"].as_u64(), watermark)
             {
                 if sequence <= watermark {
+                    remaining = remaining.saturating_sub(1);
                     continue;
                 }
                 self.event(view, args, event);
@@ -762,6 +766,31 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_overlap_includes_watermarked_user_after_assistant() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        args.tui_mode = Some(TuiMode::Regular);
+        let mut view = View::default();
+        let mut conversation = Conversation {
+            awaiting_history: true,
+            ..Default::default()
+        };
+        let assistant = json!({"role":"assistant","content":[{"type":"text","text":"answer"}],"timestamp":0,"stopReason":"stop"});
+        let user = json!({"role":"user","content":[{"type":"text","text":"next"}],"timestamp":0});
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"message_end","message":assistant}),
+        );
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"message_start","message":user,"durableUserEventSequence":1}),
+        );
+        conversation.event(&mut view, &mut args, json!({"type":"response","command":"get_messages","success":true,"data":{"messages":[assistant,user],"durableUserEventWatermark":1}}));
+        assert_eq!(view.lines.len(), 2);
+    }
 
     #[test]
     fn history_watermark_distinguishes_identical_user_messages() {
