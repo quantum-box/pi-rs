@@ -178,3 +178,69 @@ fn directory_grants_enforce_template_count_at_the_boundary() {
     std::fs::write(directory.join("extra.md"), "text").unwrap();
     assert!(grants.load_with_directories(&[directory]).is_err());
 }
+
+#[test]
+fn template_frontmatter_keeps_only_upstream_block_scalar_newlines() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("review.md");
+    let grants = TemplateReadGrants {
+        files: vec![path.clone()],
+    };
+    for (yaml, expected_description) in [
+        ("description: |+\n  Review this", "Review this\n"),
+        ("description: |+\n  Review this\n", "Review this\n"),
+        ("description: |+\n  Review this\n\n", "Review this\n\n"),
+        ("description: |\n  Review this", "Review this\n"),
+        ("description: |+\n", "Template body"),
+    ] {
+        std::fs::write(&path, format!("---\n{yaml}\n---\nTemplate body\n")).unwrap();
+        let templates = grants.load().unwrap();
+        assert_eq!(templates[0].description, expected_description, "{yaml:?}");
+        assert_eq!(templates[0].body, "Template body");
+    }
+}
+
+#[test]
+fn template_frontmatter_handles_keep_scalars_and_bom_at_the_fence() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("review.md");
+    let grants = TemplateReadGrants {
+        files: vec![path.clone()],
+    };
+    for newline in ["\n", "\r\n", "\r"] {
+        for bom in ["", "\u{feff}"] {
+            for (yaml, description, hint) in [
+                ("description: |+\n  one\n\n ", "one\n\n", None),
+                ("description: |+\n  one\n    ", "one\n  \n", None),
+                ("description: |2+\n    ", "\n", None),
+                ("description: |2+\n ", "Body", None),
+                ("description: |2+\n    \n  \n", "\n\n", None),
+                ("argument-hint: >+2\n    ", "Body", Some("\n")),
+                (
+                    "argument-hint: >+2\n  one\n  two\n ",
+                    "Body",
+                    Some("one two\n"),
+                ),
+                (
+                    "description: 'quoted  '\nargument-hint: '|2+'",
+                    "quoted  ",
+                    Some("|2+"),
+                ),
+            ] {
+                let text = format!("{bom}---\n{yaml}\n---\n  Body\n").replace('\n', newline);
+                std::fs::write(&path, text).unwrap();
+                let templates = grants.load().unwrap();
+                assert_eq!(templates[0].description, description, "{yaml:?}");
+                assert_eq!(templates[0].argument_hint.as_deref(), hint, "{yaml:?}");
+                assert_eq!(templates[0].body, "Body");
+            }
+        }
+    }
+
+    std::fs::write(&path, "\u{feff}\u{feff}---\ndescription: text\n---\nBody").unwrap();
+    let templates = grants.load().unwrap();
+    assert_eq!(
+        templates[0].body,
+        "\u{feff}---\ndescription: text\n---\nBody"
+    );
+}

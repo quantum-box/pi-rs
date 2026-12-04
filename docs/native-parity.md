@@ -53,6 +53,11 @@ declared in `models.json`. The saved key takes precedence over the profile key
 and is used only for endpoints declared by that profile; keys with an explicit
 endpoint remain bound to that endpoint.
 
+With terminal stdin and stdout, `pi --mode text` opens the same interactive
+terminal as `pi`. Use `--print` for one-shot text output on a terminal.
+Redirecting either stream selects non-interactive text output unless JSON or
+RPC mode is requested.
+
 `--resume` and `-r` open the session selector without consuming a following
 prompt. The picker uses the controlling terminal, keeping standard input and
 output available to print, JSON, and RPC modes. The native `--resume=PATH`
@@ -1424,10 +1429,16 @@ files or direct children of explicitly granted directories. No directories,
 settings, or packages are discovered implicitly. Directory scans are bounded,
 non-recursive and sorted, including hidden `.md` files and symlinks to files. The
 snapshot retains source paths, frontmatter description and argument hint, and
-Pi-style fallback descriptions. Reads follow symlinks, are bounded, and fail
-atomically on unreadable, malformed, duplicate-name or missing files; Pi reports
-warnings and can continue. Expansion and automatic command registration remain
-the host's responsibility.
+Pi-style fallback descriptions. The SDK strips a leading BOM before detecting
+frontmatter. For supported unindented `description` and `argument-hint`
+keep-chomp scalar markers ending at the closing fence, it normalizes trailing
+ASCII-space-only lines. Escaped key spellings and tags before the scalar marker
+are not covered. Other YAML handling uses serde_yaml, which can differ from
+Pi's parser for block scalars followed by another key, explicit tags, and
+implicit scalar types.
+Reads follow symlinks, are bounded, and fail atomically on unreadable, malformed,
+duplicate-name or missing files; Pi reports warnings and can continue. Expansion
+and automatic command registration remain the host's responsibility.
 
 Skill frontmatter treats non-string names as absent and falls back to the
 parent directory. Only the boolean `true` disables model invocation;
@@ -5176,6 +5187,10 @@ and context rows use the corresponding Pi theme roles. Numbered rows wrap at
 word and CJK grapheme boundaries, with the diff coloring and inverse highlights
 carried into subsequent rows. Long words split at grapheme boundaries.
 Previously stored unified patches still render through the existing path.
+Both diff formats exclude the original file's preserved UTF-8 BOM and retain
+any leading U+FEFF inserted by the replacement. A local edit regression
+checks the numbered diff, patch, first changed line, and written CRLF bytes
+for files with and without an original BOM.
 
 The CLI comparison checks exact numbered and unified diffs for two separate
 changes in a BOM/CRLF file. A PTY check reopens the journal, renders the numbered

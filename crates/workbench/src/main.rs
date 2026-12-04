@@ -94,7 +94,7 @@ type RpcModelImages = std::sync::Arc<std::sync::Mutex<rpc::ModelImageCache>>;
     version,
     about,
     args_override_self = true,
-    after_help = "Pi aliases: -v (--version), -nt (--no-tools), -nbt (--no-builtin-tools), -xt (--exclude-tools), -ne (--no-extensions), -ns (--no-skills), -np (--no-prompt-templates), -nc (--no-context-files), -na (--no-approve).\nUse pi-rs --durable --help for the experimental durable text CLI."
+    after_help = "Pi aliases: -v (--version), -nt (--no-tools), -nbt (--no-builtin-tools), -xt (--exclude-tools), -ne (--no-extensions), -ns (--no-skills), -np (--no-prompt-templates), -nc (--no-context-files), -na (--no-approve).\nUse pi-rs --durable --help for the experimental Durable CLI, or pi-rs --durable --tui for its terminal interface."
 )]
 struct Cli {
     /// Config directory for settings, authentication, and resources.
@@ -2030,15 +2030,21 @@ fn startup_ready(ready: &mut Option<tokio::sync::oneshot::Sender<()>>) {
 }
 
 fn run_durable_cli(argv: &[std::ffi::OsString]) -> Option<i32> {
-    let mut arguments = argv.iter().skip(1);
-    if arguments.next().map(std::ffi::OsString::as_os_str)
-        != Some(std::ffi::OsStr::new("--durable"))
-    {
+    let mut arguments = argv.iter().skip(1).cloned().peekable();
+    if arguments.next().as_deref() != Some(std::ffi::OsStr::new("--durable")) {
         return None;
     }
+    let tui = arguments.next_if(|arg| arg == "--tui").is_some();
+    let arguments: Vec<_> = arguments.collect();
+    let help = arguments.iter().any(|arg| arg == "--help" || arg == "-h");
     let result = std::env::current_exe().and_then(|executable| {
         let companion =
             executable.with_file_name(format!("pi-rs-durable{}", std::env::consts::EXE_SUFFIX));
+        if tui && !help {
+            return interactive::run_durable(&companion, &arguments)
+                .map(|()| 0)
+                .map_err(std::io::Error::other);
+        }
         let mut command = std::process::Command::new(companion);
         command.args(arguments);
         #[cfg(unix)]
@@ -2062,66 +2068,6 @@ fn run_durable_cli(argv: &[std::ffi::OsString]) -> Option<i32> {
             1
         }
     })
-}
-
-fn main() {
-    let resume_token = std::env::var_os(program_resume::TOKEN_ENV);
-    if resume_token.is_some() {
-        // This is the binary entry point, before the runtime, other threads,
-        // or any child process starts. The token must never reach a child.
-        unsafe { std::env::remove_var(program_resume::TOKEN_ENV) };
-    }
-    let resume_token = resume_token.and_then(|token| token.into_string().ok());
-    let (argv, agent_dir) = match agent_dir_arg::take(std::env::args_os().collect()) {
-        Ok(value) => value,
-        Err(error) => {
-            eprintln!("Error: {error}");
-            std::process::exit(1);
-        }
-    };
-    if let Some(path) = &agent_dir {
-        // Before the runtime or any worker threads start, make the explicit
-        // choice authoritative for native code and inherited child processes.
-        unsafe {
-            std::env::set_var("PI_RS_HOME", path);
-            std::env::set_var("PI_CODING_AGENT_DIR", path);
-        }
-    }
-    let resume_agent_dir = match agent_dir {
-        Some(path) => Ok(Some(path)),
-        None if std::env::var_os("PI_RS_HOME").is_some()
-            || std::env::var_os("PI_CODING_AGENT_DIR").is_some() =>
-        {
-            agent_dir_arg::resolve_existing_profile(&pi_rs_workbench::agent_dir())
-                .map(Some)
-                .map_err(|error| error.kind())
-        }
-        None => Ok(None),
-    };
-    if let Some(code) = run_durable_cli(&argv) {
-        std::process::exit(code);
-    }
-    #[cfg(windows)]
-    let code = {
-        // Windows executables start with a smaller stack than Unix binaries.
-        std::thread::Builder::new()
-            .name("pi".into())
-            .stack_size(4 * 1024 * 1024)
-            .spawn(move || run_cli(resume_token, argv, resume_agent_dir))
-            .expect("start Pi runtime thread")
-            .join()
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-    };
-    #[cfg(not(windows))]
-    let code = run_cli(resume_token, argv, resume_agent_dir);
-    // Detached discovery threads may still be finishing. Wait for any token
-    // rotation and prevent another one from starting before process exit.
-    let _refreshes = process::stop_new_refreshes();
-    pi_rs_workbench::mcp_refresh::finish_refreshes();
-    mcp_model_content::cleanup_output_files();
-    let _ = std::io::stdout().flush();
-    let _ = std::io::stderr().flush();
-    std::process::exit(code);
 }
 
 const RPC_FILE_ARGUMENT_ERROR: &str = "Error: @file arguments are not supported in RPC mode";
@@ -3103,7 +3049,7 @@ async fn execute(
     let mut skip_initial_prompt = false;
     if args.command.is_none() {
         let interactive = !args.print
-            && args.mode.is_none()
+            && matches!(args.mode, None | Some(OutputMode::Text))
             && std::io::stdin().is_terminal()
             && std::io::stdout().is_terminal();
         let mut arguments = std::mem::take(&mut args.prompt);

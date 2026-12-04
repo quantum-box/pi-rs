@@ -8445,6 +8445,40 @@ fn print_and_json_modes_accept_positional_prompts() {
 }
 
 #[test]
+fn explicit_text_mode_prints_when_redirected() {
+    let root = tempfile::tempdir().unwrap();
+    let (endpoint, server) = model_fixture();
+    for print in [false, true] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+        command
+            .current_dir(root.path())
+            .env("PI_RS_HOME", root.path())
+            .args([
+                "--offline",
+                "--no-trust",
+                "--no-mcp",
+                "--no-extensions",
+                "--no-session",
+                "--endpoint",
+                &endpoint,
+                "--mode",
+                "text",
+            ]);
+        if print {
+            command.arg("--print");
+        }
+        let output = command.arg("same input").output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"fixture answer\n");
+    }
+    server.join().unwrap();
+}
+
+#[test]
 fn trace_and_native_run_preserve_json_message_update_snapshots() {
     let root = tempfile::tempdir().unwrap();
     let (endpoint, server) = model_fixture();

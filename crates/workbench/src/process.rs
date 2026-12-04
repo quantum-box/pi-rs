@@ -347,7 +347,14 @@ impl Worker {
         let steering_mode = session_queue_mode(&snapshot_args, pi_rs::InputKind::Steer)?;
         let follow_up_mode = session_queue_mode(&snapshot_args, pi_rs::InputKind::FollowUp)?;
         let refresh_barrier = tempfile::NamedTempFile::new()?;
-        let mut command = Command::new(std::env::current_exe()?);
+        let executable = std::env::current_exe()?;
+        // The PTY harness runs the worker in a test subprocess so callbacks
+        // can use fixture deadlines.
+        #[cfg(all(test, unix))]
+        let executable = std::env::var_os("PI_RS_TEST_TERMINAL_WORKER")
+            .map(std::path::PathBuf::from)
+            .unwrap_or(executable);
+        let mut command = Command::new(executable);
         let rpc_phase = (args.mode == Some(super::OutputMode::Rpc))
             .then(RpcPhase::create)
             .transpose()?;
