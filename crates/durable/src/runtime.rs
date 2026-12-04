@@ -5183,6 +5183,46 @@ impl crate::session_transaction::SessionTransaction<'_> {
                 "model image profile changed during admission".into(),
             ));
         }
+        self.admit_prepared_user_blocks(
+            request_id,
+            options,
+            notify,
+            input_entry,
+            output,
+            notes,
+            profile,
+        )
+    }
+
+    /// Admit already fitted blocks after the caller verifies the model and adapter.
+    /// The stored profile is checked again when this transaction is prepared.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn admit_prepared_user_blocks(
+        &mut self,
+        request_id: Option<String>,
+        options: AdmissionOptions,
+        notify: Option<SubmissionNotify>,
+        input_entry: Option<crate::input_entry::InputEntry>,
+        output: Vec<serde_json::Value>,
+        notes: Vec<String>,
+        profile: Option<crate::images::ModelImageProfile>,
+    ) -> Result<crate::images::ImageAdmissionResult, crate::document::Error> {
+        use crate::document::Error as DError;
+        if let Some(id) =
+            self.admission_duplicate(request_id.as_deref(), Some(SubmissionKind::Input))?
+        {
+            let notes = self
+                .state
+                .submissions
+                .iter()
+                .find(|s| s.id == id)
+                .map(|s| s.image_notes.clone())
+                .unwrap_or_default();
+            return Ok(crate::images::ImageAdmissionResult {
+                submission_id: id,
+                notes,
+            });
+        }
         if output.is_empty()
             || crate::content::UserContent::from_yield(
                 serde_json::Value::Array(output.clone()),
