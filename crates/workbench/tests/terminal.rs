@@ -9150,7 +9150,13 @@ fn mcp_manager_handles_loopback_oauth_sign_in_and_sign_out() {
 
 fn terminal_runner_cli_compatibility() {
     let exe = std::env::current_exe().unwrap();
-    let run = |arguments: &[&str]| Command::new(&exe).args(arguments).output().unwrap();
+    let run = |arguments: &[&str]| {
+        Command::new(&exe)
+            .env_remove("RUSTC_BOOTSTRAP")
+            .args(arguments)
+            .output()
+            .unwrap()
+    };
     let name = "gate_waits_for_delayed_bytes_even_if_accepted_socket_was_nonblocking";
     let output = run(&["--list", "--exact", name, "--format=json"]);
     assert_eq!(output.status.code(), Some(101));
@@ -9237,6 +9243,46 @@ fn terminal_runner_cli_compatibility() {
     } else {
         let output = run(&["-Z", "unstable-options", "--list"]);
         assert_eq!(output.status.code(), Some(101));
+        let output = run(&["-Z", "unstable-options", "--fail-fast", "--list"]);
+        assert_eq!(output.status.code(), Some(101));
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("Unrecognized option: 'fail-fast'")
+        );
+
+        // Stable libtest honors the variable at runtime, independent of how
+        // the executable was built. Even an empty value enables -Z.
+        for value in ["1", "0", ""] {
+            let output = Command::new(&exe)
+                .env("RUSTC_BOOTSTRAP", value)
+                .args([
+                    "-Z",
+                    "unstable-options",
+                    "--format=json",
+                    "--list",
+                    "--exact",
+                    name,
+                ])
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            let events: Vec<serde_json::Value> = output
+                .stdout
+                .split(|byte| *byte == b'\n')
+                .filter(|line| !line.is_empty())
+                .map(|line| serde_json::from_slice(line).unwrap())
+                .collect();
+            assert_eq!(events[1]["name"], name);
+            let output = Command::new(&exe)
+                .env("RUSTC_BOOTSTRAP", value)
+                .args(["-Z", "unstable-options", "--fail-fast", "--list"])
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(101));
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains("Unrecognized option: 'fail-fast'")
+            );
+        }
     }
 
     let output = run(&["--show-output", "--exact", name]);
