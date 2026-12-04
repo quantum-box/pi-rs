@@ -121,6 +121,14 @@ fn parse_template(path: &Path, name: &str, text: &str) -> Result<PromptTemplate>
         .map(|index| index + 3)
     {
         let yaml = normalized.get(4..=end).unwrap_or_default();
+        // Pi excludes the newline before the closing fence. serde_yaml needs
+        // a final newline to match Pi's block scalar parsing at EOF, so use
+        // the fence's newline only when the YAML does not already end in one.
+        let yaml = if yaml.ends_with("\n\n") {
+            &yaml[..yaml.len() - 1]
+        } else {
+            yaml
+        };
         let value: serde_yaml::Value = serde_yaml::from_str(yaml)
             .map_err(|error| Error::Config(format!("invalid template frontmatter: {error}")))?;
         description = value

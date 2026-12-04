@@ -1409,10 +1409,11 @@ files or direct children of explicitly granted directories. No directories,
 settings, or packages are discovered implicitly. Directory scans are bounded,
 non-recursive and sorted, including hidden `.md` files and symlinks to files. The
 snapshot retains source paths, frontmatter description and argument hint, and
-Pi-style fallback descriptions. Reads follow symlinks, are bounded, and fail
-atomically on unreadable, malformed, duplicate-name or missing files; Pi reports
-warnings and can continue. Expansion and automatic command registration remain
-the host's responsibility.
+Pi-style fallback descriptions. SDK template frontmatter matches Pi's trailing
+newline handling for YAML block scalars such as `|+` before the closing fence.
+Reads follow symlinks, are bounded, and fail atomically on unreadable, malformed,
+duplicate-name or missing files; Pi reports warnings and can continue. Expansion
+and automatic command registration remain the host's responsibility.
 
 Skill frontmatter treats non-string names as absent and falls back to the
 parent directory. Only the boolean `true` disables model invocation;

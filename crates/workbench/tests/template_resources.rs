@@ -178,3 +178,24 @@ fn directory_grants_enforce_template_count_at_the_boundary() {
     std::fs::write(directory.join("extra.md"), "text").unwrap();
     assert!(grants.load_with_directories(&[directory]).is_err());
 }
+
+#[test]
+fn template_frontmatter_keeps_only_upstream_block_scalar_newlines() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("review.md");
+    let grants = TemplateReadGrants {
+        files: vec![path.clone()],
+    };
+    for (yaml, expected_description) in [
+        ("description: |+\n  Review this", "Review this\n"),
+        ("description: |+\n  Review this\n", "Review this\n"),
+        ("description: |+\n  Review this\n\n", "Review this\n\n"),
+        ("description: |\n  Review this", "Review this\n"),
+        ("description: |+\n", "Template body"),
+    ] {
+        std::fs::write(&path, format!("---\n{yaml}\n---\nTemplate body\n")).unwrap();
+        let templates = grants.load().unwrap();
+        assert_eq!(templates[0].description, expected_description, "{yaml:?}");
+        assert_eq!(templates[0].body, "Template body");
+    }
+}
