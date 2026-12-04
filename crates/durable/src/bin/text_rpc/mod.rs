@@ -10,7 +10,8 @@ use pi_rs_durable::images::{BuiltinImageProcessor, UserImageAdmission};
 use pi_rs_durable::progress;
 use pi_rs_durable::runtime::{
     AdmissionError, AdmissionOptions, CommittedViewCursor, Conversation, ConversationStatusView,
-    Error, InputMode, OnAbort, QueueMode, Scheduler, Status, Submission, ToolAttempt, WithdrawnInput,
+    Error, InputMode, OnAbort, QueueMode, Scheduler, Status, Submission, ToolAttempt,
+    WithdrawnInput,
 };
 use pi_rs_durable::tool_progress;
 use pi_rs_durable::worker_activity::WorkerKind;
