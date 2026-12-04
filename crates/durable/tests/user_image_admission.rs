@@ -625,10 +625,12 @@ impl pi_rs_durable::async_task_tool::DurableAsyncTool for KillImageHostTool {
 #[cfg(unix)]
 fn checkpointable_image_recovery_setup(
     stop_after_staging: bool,
+    replay_safe: bool,
     processor: Arc<Processor>,
 ) -> (Options, pi_rs_durable::task_scheduler::Registry) {
     use pi_rs_durable::async_task_tool::{
-        DurableAsyncTool, ReplaySafeAuthorization, register_conversation_replay_safe_durable_tool,
+        DurableAsyncTool, ReplaySafeAuthorization, UnsafeDurableAuthorization,
+        register_conversation_replay_safe_durable_tool, register_conversation_unsafe_durable_tool,
     };
     let base = ImageHostTool {
         admission: Arc::new(UserImageAdmission::new(processor)),
@@ -642,16 +644,30 @@ fn checkpointable_image_recovery_setup(
         Arc::new(base)
     };
     let mut registry = pi_rs_durable::task_scheduler::Registry::default();
-    let tool = register_conversation_replay_safe_durable_tool(
-        &mut registry,
-        host,
-        "image-host-v1",
-        1,
-        vec![],
-        ReplaySafeAuthorization::host_attests_replay_safe(),
-    )
+    let tool = if replay_safe {
+        register_conversation_replay_safe_durable_tool(
+            &mut registry,
+            host,
+            "image-host-v1",
+            1,
+            vec![],
+            ReplaySafeAuthorization::host_attests_replay_safe(),
+        )
+    } else {
+        register_conversation_unsafe_durable_tool(
+            &mut registry,
+            host,
+            "image-host-v1",
+            1,
+            vec![],
+            UnsafeDurableAuthorization::interruption_requires_reconciliation(),
+        )
+    }
     .unwrap();
     let mut options = options();
+    if !replay_safe {
+        options.uncertain_policy = UncertainPolicy::RequireReconciliation;
+    }
     options.tools.push(tool.register());
     (options, registry)
 }
@@ -663,8 +679,11 @@ async fn checkpointable_image_kill_worker() {
         return;
     };
     let dir = std::path::PathBuf::from(dir);
-    let (options, registry) =
-        checkpointable_image_recovery_setup(true, Arc::new(Processor::default()));
+    let (options, registry) = checkpointable_image_recovery_setup(
+        true,
+        std::env::var_os("PI_HOST_IMAGE_UNSAFE").is_none(),
+        Arc::new(Processor::default()),
+    );
     let adapter = Arc::new(ImageHostAdapter {
         calls: 0.into(),
         inner: Adapter::default(),
@@ -733,7 +752,8 @@ async fn killed_checkpointable_tool_image_replays_once_after_reopen() {
         );
     }
     let processor = Arc::new(Processor::default());
-    let (runtime_options, registry) = checkpointable_image_recovery_setup(false, processor.clone());
+    let (runtime_options, registry) =
+        checkpointable_image_recovery_setup(false, true, processor.clone());
     let adapter = Arc::new(ImageHostAdapter {
         calls: 1.into(),
         inner: Adapter::default(),
@@ -842,6 +862,105 @@ impl ProviderAdapter for ImageHostAdapter {
         };
         Ok(stream::iter(vec![Ok(ModelEvent::Complete { calls, usage: None })]).boxed())
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn killed_unsafe_checkpointable_image_requires_reconciliation() {
+    use pi_rs_durable::task::TaskState;
+    use pi_rs_durable::task_store::TaskStore;
+    struct Kill(std::process::Child);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("ready");
+    let mut child = Kill(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "checkpointable_image_kill_worker"])
+            .env("PI_HOST_IMAGE_KILL_DIR", dir.path())
+            .env("PI_HOST_IMAGE_READY", &marker)
+            .env("PI_HOST_IMAGE_UNSAFE", "1")
+            .spawn()
+            .unwrap(),
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while !marker.exists() {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                panic!("unsafe image worker exited before staging: {status}");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("unsafe worker never staged the image");
+    child.0.kill().unwrap();
+    child.0.wait().unwrap();
+    let id: Uuid = std::fs::read_to_string(dir.path().join("conversation"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let path = dir.path().join("db");
+    let processor = Arc::new(Processor::default());
+    let (runtime_options, registry) =
+        checkpointable_image_recovery_setup(false, false, processor.clone());
+    let adapter = Arc::new(ImageHostAdapter {
+        calls: 1.into(),
+        inner: Adapter::default(),
+    });
+    let owner = pi_rs_durable::runtime::RuntimeOwner::open_with_provider_adapter(
+        &path,
+        runtime_options,
+        Default::default(),
+        registry,
+        adapter,
+    )
+    .unwrap();
+    let store = durable_store::Store::open(&path).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let tasks = TaskStore::new(&store).list().unwrap();
+            if tasks.iter().any(|task| matches!(task.task.state(), TaskState::Failed(reason) if reason.contains("reconciliation"))) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }).await.expect("unsafe task did not reach reconciliation");
+    assert!(
+        processor.0.lock().unwrap().is_empty(),
+        "unsafe tool was executed again"
+    );
+    assert!(
+        !owner
+            .scheduler()
+            .conversation(id)
+            .unwrap()
+            .submissions
+            .iter()
+            .any(|input| input.request_id.as_deref() == Some("image-from-tool"))
+    );
+    owner.shutdown().await.unwrap();
+    let reopened = Harness::open_paused(&path, options()).unwrap();
+    assert!(
+        !reopened
+            .conversation(id)
+            .unwrap()
+            .submissions
+            .iter()
+            .any(|input| input.request_id.as_deref() == Some("image-from-tool"))
+    );
+    let tasks = TaskStore::new(&store).list().unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(
+        tasks[0].task.owner(),
+        &pi_rs_durable::task::TaskOwner::Conversation(id)
+    );
+    assert!(
+        matches!(tasks[0].task.state(), TaskState::Failed(reason) if reason.contains("reconciliation"))
+    );
 }
 
 #[tokio::test]
