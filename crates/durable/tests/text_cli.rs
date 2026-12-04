@@ -188,6 +188,7 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
     let mut stdin = rpc.stdin.take().unwrap();
     writeln!(stdin, r#"{{"type":"get_state","id":"status"}}"#).unwrap();
     writeln!(stdin, r#"{{"type":"get_messages","id":"history"}}"#).unwrap();
+    writeln!(stdin, r#"{{"type":"get_last_assistant_text","id":"last"}}"#).unwrap();
     writeln!(
         stdin,
         r#"{{"type":"prompt","id":"run","message":"third request"}}"#
@@ -222,9 +223,12 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
         rpc_frames[1]["data"]["messages"].as_array().unwrap().len(),
         4
     );
-    assert_eq!(rpc_frames[2]["id"], "run");
+    assert_eq!(rpc_frames[2]["id"], "last");
     assert_eq!(rpc_frames[2]["success"], true);
-    assert_eq!(rpc_frames[2]["data"]["disposition"], "started");
+    assert_eq!(rpc_frames[2]["data"]["text"], "second answer");
+    assert_eq!(rpc_frames[3]["id"], "run");
+    assert_eq!(rpc_frames[3]["success"], true);
+    assert_eq!(rpc_frames[3]["data"]["disposition"], "started");
     let end = rpc_frames.last().unwrap();
     assert_eq!(end["type"], "agent_end");
     assert_eq!(end["success"], true);
