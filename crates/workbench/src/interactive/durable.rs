@@ -109,6 +109,7 @@ struct Conversation {
     active: bool,
     submissions: BTreeMap<Uuid, pi_rs::QueuedMessage>,
     keybindings_warning: Option<String>,
+    history_loaded: bool,
 }
 
 impl Conversation {
@@ -124,6 +125,13 @@ impl Conversation {
                     .and_then(|id| Uuid::parse_str(id).ok())
                     .and_then(|id| self.submissions.remove(&id));
                 if event["success"] != true {
+                    if event["command"] == "get_messages" && !self.history_loaded {
+                        self.history_loaded = true;
+                        append_session_reference(view);
+                        if let Some(warning) = &self.keybindings_warning {
+                            view.append(&format!("Warning: {warning}"));
+                        }
+                    }
                     if let Some(pending) = pending {
                         restore_draft(view, pending);
                     }
@@ -140,11 +148,18 @@ impl Conversation {
                             && view.session_name.as_deref() != Some(session)
                         {
                             view.session_name = Some(session.to_owned());
-                            append_session_reference(view);
+                            if self.history_loaded {
+                                append_session_reference(view);
+                            }
                         }
                     }
                     Some("get_messages") => {
                         if let Some(messages) = event["data"]["messages"].as_array() {
+                            self.history_loaded = true;
+                            if view.regular.committed > 0 {
+                                view.regular.committed = 0;
+                                view.regular.redraw = true;
+                            }
                             view.lines.clear();
                             append_session_reference(view);
                             for message in messages {
@@ -483,10 +498,7 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
     )
     .unwrap_or_else(|_| Theme::system());
     let (keys, keybindings_warning) = Keys::load_with_warning()?;
-    if let Some(warning) = keybindings_warning {
-        view.append(&format!("Warning: {warning}"));
-        conversation.keybindings_warning = Some(warning);
-    }
+    conversation.keybindings_warning = keybindings_warning;
     let mut watcher = ThemeWatcher::new(&theme);
     let mut terminal = Terminal::enter(
         args.tui_mode,
@@ -667,6 +679,7 @@ mod tests {
     #[test]
     fn keybinding_warning_survives_history_loading() {
         let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        args.tui_mode = Some(TuiMode::Regular);
         let mut view = View::default();
         let mut conversation = Conversation {
             keybindings_warning: Some("Invalid keybindings file fixture".into()),
@@ -675,11 +688,43 @@ mod tests {
         conversation.event(
             &mut view,
             &mut args,
-            json!({"type":"response", "command":"get_messages", "success":true,
-                "data":{"messages":[]}}),
+            json!({
+                "type":"response", "command":"get_state", "success":true,
+                "data":{"sessionId":"00000000-0000-0000-0000-000000000001"}
+            }),
         );
-        assert!(view.lines.iter().any(|entry| matches!(entry,
-            Entry::Notice(text) if text.contains("Warning: Invalid keybindings file fixture"))));
+        assert!(view.lines.is_empty());
+        // Simulate an earlier terminal draw before the delayed history reply.
+        view.regular.started = true;
+        view.regular.committed = 0;
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({
+                "type":"response", "command":"get_messages", "success":true,
+                "data":{"messages":[
+                    {"role":"user","content":[{"type":"text","text":"first saved message"}]},
+                    {"role":"user","content":[{"type":"text","text":"second saved message"}]},
+                    {"role":"user","content":[{"type":"text","text":"third saved message"}]}
+                ]}
+            }),
+        );
+        assert_eq!(view.regular.committed, 0);
+        assert_eq!(
+            view.lines
+                .iter()
+                .filter(|entry| matches!(entry, Entry::User(_)))
+                .count(),
+            3
+        );
+        assert_eq!(
+            view.lines
+                .iter()
+                .filter(|entry| matches!(entry,
+            Entry::Notice(text) if text.contains("Warning: Invalid keybindings file fixture")))
+                .count(),
+            1
+        );
     }
 
     #[test]
