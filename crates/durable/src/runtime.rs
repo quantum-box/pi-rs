@@ -3069,7 +3069,7 @@ pub struct SessionTree {
 enum SessionTreeEvent {
     ContextStart,
     Checkout(Option<Uuid>),
-    Entry(SessionEntry),
+    Entry(Box<SessionEntry>),
 }
 
 #[derive(Clone, Debug)]
@@ -11300,7 +11300,7 @@ impl Harness {
         let mut visited = HashSet::new();
         for event in events.into_iter().rev() {
             let entry = match event {
-                SessionTreeEvent::Entry(entry) => entry,
+                SessionTreeEvent::Entry(entry) => *entry,
                 SessionTreeEvent::ContextStart => {
                     tree.leaf_id = None;
                     continue;
@@ -12159,11 +12159,15 @@ impl Harness {
                 events.push(SessionTreeEvent::ContextStart);
             }
             for entry in messages.by_ref().take(len) {
-                events.push(SessionTreeEvent::Entry(entry));
+                events.push(SessionTreeEvent::Entry(Box::new(entry)));
             }
             if starts_context {
                 if let Some(writes) = writes_by_replacement.remove(&replacement_index) {
-                    events.extend(writes.into_iter().map(SessionTreeEvent::Entry));
+                    events.extend(
+                        writes
+                            .into_iter()
+                            .map(|entry| SessionTreeEvent::Entry(Box::new(entry))),
+                    );
                 }
                 replacement_index += 1;
             }
@@ -12174,7 +12178,10 @@ impl Harness {
         if messages.len() > 0 || !writes_by_replacement.is_empty() {
             return Err(crate::fork::Error::InvalidSnapshot.into());
         }
-        events.extend(tail.into_iter().map(SessionTreeEvent::Entry));
+        events.extend(
+            tail.into_iter()
+                .map(|entry| SessionTreeEvent::Entry(Box::new(entry))),
+        );
         Ok(events)
     }
 
