@@ -3364,8 +3364,9 @@ word highlighting in fullscreen and regular mode.
 
 The local built-in `edit` also shows a pre-execution preview in the interactive
 terminal, following upstream 075bf722. pi-rs computes it after argument
-normalization and before pre-tool hooks and execution, after preceding sequential
-tools have run. It reads the target without write access and uses the same
+normalization and authorization and before execution, after preceding sequential
+tools have run. The preview cannot read a target rejected by a policy hook,
+including nested calls in plan mode. It reads the target without write access and uses the same
 replacement and numbered diff logic as execution. Arrays, single objects,
 JSON-encoded edits and legacy oldText/newText arguments use the same normalization
 as execution. A readable, read-only file can therefore show a diff before execution
@@ -3377,12 +3378,15 @@ terminal mode. A successful execution supplies the definitive diff, and an
 identical preview and execution error appears once. Inactive or replaced tools,
 tools excluded from the current turn (including read-only plan mode), RPC,
 JSON and print modes, and resumed history do not compute live previews.
-Preview computation runs on a blocking worker with one slot per terminal worker.
-Files above 4 MiB, an occupied slot, or computation exceeding one second omit
-the preview. Cancellation and the deadline release the turn immediately while
-an already-running blocking read or diff finishes in the background. The result
-is discarded, and its slot remains occupied until it finishes. Validation errors
-rejected before pre-tool hooks appear as execution diagnostics.
+Preview computation runs in a separate child process with a five-second
+deadline, independent of the pre-tool hook timeout. Cancellation or timeout
+terminates the child. One preview process runs at a time per terminal worker.
+On Linux its address space is limited to 2 GiB. Other platforms rely on the
+deadline and process limit.
+The terminal reports when a preview is omitted because the process is busy,
+exceeds the deadline, or cannot start or complete. Unlike upstream, a slow
+preview may therefore be omitted. There is no additional file-size limit.
+Validation errors rejected before authorization appear as execution diagnostics.
 
 The PTY regression holds successive edits before execution and checks each
 numbered diff against the latest file contents.

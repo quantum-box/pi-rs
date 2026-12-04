@@ -9254,6 +9254,7 @@ fn mcp_manager_handles_loopback_oauth_sign_in_and_sign_out() {
 #[test]
 fn edit_preview_is_visible_before_the_file_changes_in_both_terminal_modes() {
     use serde_json::json;
+    use sha2::{Digest, Sha256};
     use std::os::unix::fs::PermissionsExt;
 
     let sgr = regex::Regex::new(r"\x1b\[[0-9;]*m").unwrap();
@@ -9427,31 +9428,60 @@ print(json.dumps({"version":1,"response":{"Ok":result}}), flush=True)
                 .unwrap();
             command.arg("--session").arg(session_path);
         }
+        let lock_owner = std::env::var_os("HOME").unwrap_or_default();
+        let lock_dir = std::env::temp_dir().join(format!(
+            "pi-rs-file-locks-{:x}",
+            Sha256::digest(lock_owner.as_encoded_bytes())
+        ));
+        std::fs::create_dir_all(&lock_dir).unwrap();
+        let canonical = target.canonicalize().unwrap();
+        let lock_path = lock_dir.join(format!(
+            "{:x}.lock",
+            Sha256::digest(canonical.as_os_str().as_encoded_bytes())
+        ));
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(lock_path)
+            .unwrap();
+        lock.lock().unwrap();
+
         let (mut master, _process) = spawn_capability_test_terminal(&mut command);
         output_until_with_timeout(&mut master, Duration::from_secs(20), |text| {
             text.contains("Ctrl+O")
         });
         master.write_all(b"edit sample file\r").unwrap();
         if edit_enabled {
-            output_until_with_timeout(&mut master, Duration::from_secs(20), |text| {
-                has_diff(text) && root.path().join("waiting-1").exists()
-            });
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !root.path().join("waiting-1").exists() {
+                assert!(Instant::now() < deadline, "first hook did not start");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::fs::write(root.path().join("release-1"), "").unwrap();
+            output_until_with_timeout(&mut master, Duration::from_secs(20), has_diff);
             assert_eq!(
                 std::fs::read_to_string(&target).unwrap(),
                 "original-value\n"
             );
-        }
-        std::fs::write(root.path().join("release-1"), "").unwrap();
-        if edit_enabled {
+            lock.unlock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !root.path().join("waiting-2").exists() {
+                assert!(Instant::now() < deadline, "second hook did not start");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            lock.lock().unwrap();
+            std::fs::write(root.path().join("release-2"), "").unwrap();
             output_until_with_timeout(&mut master, Duration::from_secs(20), |text| {
                 let plain = sgr.replace_all(text, "");
-                plain.contains("-1 updated-value")
-                    && plain.contains("+1 final-value")
-                    && root.path().join("waiting-2").exists()
+                plain.contains("-1 updated-value") && plain.contains("+1 final-value")
             });
             assert_eq!(std::fs::read_to_string(&target).unwrap(), "updated-value\n");
+            lock.unlock().unwrap();
+        } else {
+            lock.unlock().unwrap();
         }
-        std::fs::write(root.path().join("release-2"), "").unwrap();
         output_until_with_timeout(&mut master, Duration::from_secs(20), |text| {
             if !edit_enabled {
                 assert!(
@@ -9471,4 +9501,117 @@ print(json.dumps({"version":1,"response":{"Ok":result}}), flush=True)
         );
         server.join().unwrap();
     }
+}
+
+#[test]
+fn slow_large_edit_reports_omitted_preview_before_mutation() {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("large.txt");
+    let old = (0..70_000)
+        .map(|i| format!("a{i:06}\n"))
+        .collect::<String>();
+    let new = (0..70_000)
+        .map(|i| format!("b{i:06}\n"))
+        .collect::<String>();
+    std::fs::write(&path, &old).unwrap();
+    let owner = std::env::var_os("HOME").unwrap_or_default();
+    let lock_dir = std::env::temp_dir().join(format!(
+        "pi-rs-file-locks-{:x}",
+        Sha256::digest(owner.as_encoded_bytes())
+    ));
+    std::fs::create_dir_all(&lock_dir).unwrap();
+    let canonical = path.canonicalize().unwrap();
+    let lock_path = lock_dir.join(format!(
+        "{:x}.lock",
+        Sha256::digest(canonical.as_os_str().as_encoded_bytes())
+    ));
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .unwrap();
+    lock.lock().unwrap();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let args = json!({"path":"large.txt","edits":[{"oldText":old,"newText":new}]}).to_string();
+    let server = std::thread::spawn(move || {
+        let mut socket = loop {
+            let (mut socket, _) = listener.accept().unwrap();
+            prepare_gate(&socket);
+            let mut reader = BufReader::new(&socket);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let post = line.starts_with("POST ");
+            let mut length = 0;
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            reader.read_exact(&mut vec![0; length]).unwrap();
+            if post {
+                break socket;
+            }
+            socket
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+        };
+        let delta = json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,
+            "id":"large-edit","type":"function","function":{"name":"edit","arguments":args}
+        }]},"finish_reason":null}]});
+        let finish = json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]});
+        let body = format!("data: {delta}\n\ndata: {finish}\n\ndata: [DONE]\n\n");
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    });
+    let (mut master, _process) = spawn_capability_test_terminal(
+        Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(root.path())
+            .env("PI_RS_HOME", root.path().join("home"))
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env("no_proxy", "127.0.0.1,localhost")
+            .env("TERM", "xterm-256color")
+            .args([
+                "--no-session",
+                "--no-trust",
+                "--no-mcp",
+                "--offline",
+                "--model",
+                "fixture",
+                "--endpoint",
+                &endpoint,
+                "--tui-mode",
+                "regular",
+            ]),
+    );
+    output_until_with_timeout(&mut master, Duration::from_secs(20), |text| {
+        text.contains("Ctrl+O")
+    });
+    master.write_all(b"edit the large file\r").unwrap();
+    output_until_with_timeout(&mut master, Duration::from_secs(30), |text| {
+        text.contains("Edit preview omitted: preview exceeded the time limit.")
+    });
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .starts_with("a000000\n")
+    );
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 70_000 * 8);
+    master.write_all(b"\x1b").unwrap();
+    lock.unlock().unwrap();
+    server.join().unwrap();
 }

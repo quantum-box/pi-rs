@@ -1585,7 +1585,6 @@ async fn run_worker(
                 .as_ref()
                 .map(|_| runtime.live_tool_model_context(&args, session));
             let mut summary_request = false;
-            runtime.update_edit_preview();
             let mut observer = |event: pi_rs::Notification<'_>| {
                 if let Some(update) = tool_model_context.as_mut()
                     && let pi_rs::Notification::Committed(record) = &event

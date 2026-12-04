@@ -1925,26 +1925,14 @@ pub fn preview_local_edit(
         if !file.metadata()?.is_file() {
             return Err(Error::Config("expected a regular text file".into()));
         }
-        const PREVIEW_MAX_BYTES: u64 = 4 * 1024 * 1024;
-        if file.metadata()?.len() > PREVIEW_MAX_BYTES {
-            return Ok(None);
-        }
         let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut file.take(PREVIEW_MAX_BYTES + 1), &mut bytes)?;
-        if bytes.len() as u64 > PREVIEW_MAX_BYTES {
-            return Ok(None);
-        }
+        std::io::Read::read_to_end(&mut &file, &mut bytes)?;
         let original =
             String::from_utf8(bytes).map_err(|error| Error::Config(error.to_string()))?;
-        let (edited, count) = crate::text_edit::apply(&original, &args)?;
-        let Outcome::SucceededWithDetails { details, .. } =
-            edit_success(display, &original, &edited, count)
-        else {
-            unreachable!("edit_success always returns details");
-        };
-        Ok(Some(
-            details["diff"].as_str().unwrap_or_default().to_owned(),
-        ))
+        let (edited, _) = crate::text_edit::apply(&original, &args)?;
+        let (original, edited) = crate::text_edit::normalized_diff_inputs(&original, &edited);
+        let diff = crate::text_edit::EditDiff::new(&original, &edited);
+        Ok(Some(bounded(diff.numbered_diff())))
     };
     match preview() {
         Ok(Some(diff)) => Some(Ok(diff)),
@@ -7676,11 +7664,19 @@ mod tests {
         let args = json!({"path":"sample.txt","oldText":"one","newText":"two"});
         assert!(preview_local_edit(root.path(), &args).unwrap().is_ok());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\n");
+    }
 
-        std::fs::write(&path, vec![b'x'; 4 * 1024 * 1024 + 1]).unwrap();
-        let oversized = json!({"path":"sample.txt","oldText":"x","newText":"y"});
-        assert!(preview_local_edit(root.path(), &oversized).is_none());
-        assert_eq!(std::fs::metadata(path).unwrap().len(), 4 * 1024 * 1024 + 1);
+    #[test]
+    fn preview_supports_readable_files_larger_than_four_mib() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("large.txt");
+        let original = format!("{}old\n", format!("{}\n", "x".repeat(1024)).repeat(5120));
+        std::fs::write(&path, &original).unwrap();
+        let args = json!({"path":"large.txt","edits":[{"oldText":"old","newText":"new"}]});
+        let preview = preview_local_edit(root.path(), &args).unwrap().unwrap();
+        assert!(preview.contains("-5121 old"));
+        assert!(preview.contains("+5121 new"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
     }
 
     #[test]

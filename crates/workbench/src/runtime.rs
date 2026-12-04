@@ -16,7 +16,6 @@ pub struct Runtime {
     pub(super) provider: super::image_policy::WorkbenchModel,
     operation_models: Option<super::operation_models::Operations>,
     pub registry: Registry,
-    edit_preview_enabled: Arc<std::sync::atomic::AtomicBool>,
     pub extension_sources: std::collections::BTreeMap<String, std::path::PathBuf>,
     pub(super) loaded_extension_packages: Vec<super::packages::ExtensionPackage>,
     shell: ShellConfig,
@@ -92,14 +91,6 @@ fn discovered_resource_source(item: &pi_rs::ExtensionResources, registry: &Regis
 }
 
 impl Runtime {
-    pub(super) fn update_edit_preview(&self) {
-        let enabled = self.registry.registered_tool("edit").is_some_and(|tool| {
-            tool.active && tool.extension_id == pi_rs_workbench::coding::LOCAL_CODING_TOOLS_ID
-        });
-        self.edit_preview_enabled
-            .store(enabled, std::sync::atomic::Ordering::Release);
-    }
-
     pub fn share_base(&self) -> super::sessions::ShareContext {
         super::sessions::ShareContext {
             system_prompt: self.system_prompt.clone(),
@@ -1592,70 +1583,135 @@ async fn load_configured_extensions(
 
 struct EditPreview {
     workspace: std::path::PathBuf,
-    enabled: Arc<std::sync::atomic::AtomicBool>,
     slot: Arc<tokio::sync::Semaphore>,
+}
+
+#[derive(Debug, PartialEq)]
+enum PreviewResult {
+    Computed(Option<std::result::Result<String, String>>),
+    Omitted(&'static str),
+    Cancelled,
 }
 
 async fn run_edit_preview(
     slot: Arc<tokio::sync::Semaphore>,
     cancellation: &CancellationToken,
-    compute: impl FnOnce() -> Option<std::result::Result<String, String>> + Send + 'static,
-) -> Option<std::result::Result<String, String>> {
-    let permit = slot.try_acquire_owned().ok()?;
-    let task = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        compute()
-    });
-    tokio::select! {
-        biased;
-        _ = cancellation.cancelled() => None,
-        result = tokio::time::timeout(Duration::from_secs(1), task) => {
-            result.ok().and_then(|result| result.ok()).flatten()
-        }
+    executable: &std::path::Path,
+    workspace: &std::path::Path,
+    args: &serde_json::Value,
+    deadline: Duration,
+) -> PreviewResult {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let Ok(_permit) = slot.try_acquire_owned() else {
+        return PreviewResult::Omitted("another preview is still running");
+    };
+    if cancellation.is_cancelled() {
+        return PreviewResult::Cancelled;
     }
+    let input = match serde_json::to_vec(&(workspace, args)) {
+        Ok(input) => input,
+        Err(_) => return PreviewResult::Omitted("could not encode arguments"),
+    };
+    let mut command = tokio::process::Command::new(executable);
+    command
+        .arg("--internal-edit-preview")
+        .env_remove("PI_RS_MODEL_TOKEN")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(target_os = "linux")]
+    unsafe {
+        command.pre_exec(|| {
+            let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
+            if libc::getrlimit(libc::RLIMIT_AS, limit.as_mut_ptr()) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let mut limit = limit.assume_init();
+            limit.rlim_cur = limit.rlim_cur.min(2 * 1024 * 1024 * 1024);
+            if libc::setrlimit(libc::RLIMIT_AS, &limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(_) => return PreviewResult::Omitted("could not start preview process"),
+    };
+    let mut stdin = child.stdin.take().expect("piped preview stdin");
+    let stdout = child.stdout.take().expect("piped preview stdout");
+    let exchange = async {
+        stdin.write_all(&input).await?;
+        drop(stdin);
+        let mut bytes = Vec::new();
+        let mut limited_stdout = stdout.take(1024 * 1024);
+        let (read, status) = tokio::join!(limited_stdout.read_to_end(&mut bytes), child.wait());
+        read?;
+        let status = status?;
+        if !status.success() {
+            return Err(std::io::Error::other("preview process failed"));
+        }
+        serde_json::from_slice(&bytes).map_err(std::io::Error::other)
+    };
+    let result = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => PreviewResult::Cancelled,
+        result = tokio::time::timeout(deadline, exchange) => match result {
+            Ok(Ok(result)) => PreviewResult::Computed(result),
+            Ok(Err(_)) => PreviewResult::Omitted("preview process failed"),
+            Err(_) => PreviewResult::Omitted("preview exceeded the time limit"),
+        }
+    };
+    if !matches!(result, PreviewResult::Computed(_)) {
+        let _ = child.start_kill();
+        let _ = tokio::time::timeout(Duration::from_millis(250), child.wait()).await;
+    }
+    result
 }
 
 #[async_trait::async_trait]
-impl pi_rs::Extension for EditPreview {
-    fn id(&self) -> &str {
-        "terminal-edit-preview"
-    }
-
-    fn source_is_builtin(&self) -> bool {
-        true
-    }
-
-    async fn before_tool(
+impl pi_rs::AuthorizedToolPreview for EditPreview {
+    async fn preview(
         &self,
+        owner: &str,
         name: &str,
         args: &serde_json::Value,
         context: &pi_rs::ToolContext,
-        _state: Option<&pi_rs::ExtensionState>,
-    ) -> pi_rs::ExtensionResult<pi_rs::Decision> {
-        if name != "edit" || !self.enabled.load(std::sync::atomic::Ordering::Acquire) {
-            return Ok(pi_rs::Decision::Allow);
+    ) {
+        if name != "edit" || owner != pi_rs_workbench::coding::LOCAL_CODING_TOOLS_ID {
+            return;
         }
-        let workspace = self.workspace.clone();
-        let args = args.clone();
-        let result = run_edit_preview(self.slot.clone(), &context.cancellation, move || {
-            pi_rs_workbench::coding::preview_local_edit(&workspace, &args)
-        })
-        .await;
-        if !context.cancellation.is_cancelled()
-            && let Some(preview) = result
-        {
-            let (text, is_error) = match preview {
-                Ok(diff) => (diff, false),
-                Err(error) => (error, true),
-            };
-            output(json!({
-                "type": "internal_edit_preview",
-                "operationId": context.operation_id,
-                "text": text,
-                "isError": is_error,
-            }));
+        let result = match std::env::current_exe() {
+            Ok(executable) => {
+                run_edit_preview(
+                    self.slot.clone(),
+                    &context.cancellation,
+                    &executable,
+                    &self.workspace,
+                    args,
+                    Duration::from_secs(5),
+                )
+                .await
+            }
+            Err(_) => PreviewResult::Omitted("could not locate preview process"),
+        };
+        if context.cancellation.is_cancelled() {
+            return;
         }
-        Ok(pi_rs::Decision::Allow)
+        let (text, is_error, omitted) = match result {
+            PreviewResult::Computed(Some(Ok(diff))) => (diff, false, false),
+            PreviewResult::Computed(Some(Err(error))) => (error, true, false),
+            PreviewResult::Computed(None) => return,
+            PreviewResult::Omitted(reason) => {
+                (format!("Edit preview omitted: {reason}."), false, true)
+            }
+            PreviewResult::Cancelled => return,
+        };
+        output(json!({
+            "type": "internal_edit_preview", "operationId": context.operation_id,
+            "text": text, "isError": is_error, "omitted": omitted,
+        }));
     }
 }
 
@@ -1691,15 +1747,6 @@ async fn configure_after(
         };
         let enabled = |name: &str| super::resource_paths::builtin_enabled(args, name);
         let mut extensions: Vec<Arc<dyn pi_rs::Extension>> = Vec::new();
-        let edit_preview_enabled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        if args.terminal_managed_worker {
-            extensions.push(Arc::new(EditPreview {
-                workspace: args.workspace.clone(),
-                enabled: edit_preview_enabled.clone(),
-                slot: Arc::new(tokio::sync::Semaphore::new(1)),
-            }));
-        }
-
         let builtin_tool_search = enabled("builtin:tool-search")?;
         if builtin_tool_search {
             extensions.push(Arc::new(pi_rs_extensions::tool_search::ToolSearch::new(
@@ -1816,6 +1863,12 @@ async fn configure_after(
         } else {
             Vec::new()
         };
+        if args.terminal_managed_worker {
+            registry.set_authorized_tool_preview(Arc::new(EditPreview {
+                workspace: args.workspace.clone(),
+                slot: Arc::new(tokio::sync::Semaphore::new(1)),
+            }));
+        }
         registry.omit_default_tool_timeout(args.tool_timeout_secs.is_none());
         registry.publish_tool_attempts(
             args.terminal_managed_worker
@@ -1925,7 +1978,6 @@ async fn configure_after(
             operation_models,
             read_image_model,
             registry,
-            edit_preview_enabled,
             extension_sources,
             loaded_extension_packages,
             shell,
@@ -2189,68 +2241,93 @@ mod session_lifecycle_tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
-    async fn edit_preview_does_not_block_cancellation_or_start_extra_workers() {
+    async fn preview_process_is_killed_on_timeout_cancellation_and_future_drop() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let executable = root.path().join("slow-preview");
+        std::fs::write(
+            &executable,
+            "#!/bin/sh\nprintf '%s' $$ > \"$(dirname \"$0\")/pid\"\nexec sleep 60\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let marker = root.path().join("pid");
         let slot = Arc::new(tokio::sync::Semaphore::new(1));
-        let cancellation = CancellationToken::new();
-        let (started, start) = tokio::sync::oneshot::channel();
-        let (release, blocked) = std::sync::mpsc::channel();
-        let task_slot = slot.clone();
-        let task_cancel = cancellation.clone();
-        let task = tokio::spawn(async move {
-            run_edit_preview(task_slot, &task_cancel, move || {
-                let _ = started.send(());
-                blocked.recv().unwrap();
-                Some(Ok("late".into()))
+
+        for action in ["timeout", "cancel", "drop"] {
+            let _ = std::fs::remove_file(&marker);
+            let cancellation = CancellationToken::new();
+            let task_cancel = cancellation.clone();
+            let task_slot = slot.clone();
+            let path = executable.clone();
+            let workspace = root.path().to_owned();
+            let task = tokio::spawn(async move {
+                run_edit_preview(
+                    task_slot,
+                    &task_cancel,
+                    &path,
+                    &workspace,
+                    &json!({}),
+                    if action == "timeout" {
+                        Duration::from_millis(300)
+                    } else {
+                        Duration::from_secs(30)
+                    },
+                )
+                .await
+            });
+            let pid: i32 = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let Ok(contents) = std::fs::read_to_string(&marker)
+                        && let Ok(pid) = contents.parse()
+                    {
+                        break pid;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
             })
             .await
-        });
-        start.await.unwrap();
-        let second = run_edit_preview(slot.clone(), &CancellationToken::new(), || {
-            panic!("a second blocking task must not start")
-        })
-        .await;
-        assert!(second.is_none());
-        cancellation.cancel();
-        assert!(
-            tokio::time::timeout(Duration::from_millis(250), task)
+            .unwrap();
+            let busy = run_edit_preview(
+                slot.clone(),
+                &CancellationToken::new(),
+                &executable,
+                root.path(),
+                &json!({}),
+                Duration::from_secs(1),
+            )
+            .await;
+            assert_eq!(
+                busy,
+                PreviewResult::Omitted("another preview is still running")
+            );
+            match action {
+                "cancel" => cancellation.cancel(),
+                "drop" => task.abort(),
+                _ => {}
+            }
+            let result = tokio::time::timeout(Duration::from_secs(2), task)
                 .await
-                .unwrap()
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(slot.available_permits(), 0);
-        release.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while slot.available_permits() == 0 {
-                tokio::task::yield_now().await;
+                .unwrap();
+            match action {
+                "cancel" => assert_eq!(result.unwrap(), PreviewResult::Cancelled),
+                "timeout" => assert_eq!(
+                    result.unwrap(),
+                    PreviewResult::Omitted("preview exceeded the time limit")
+                ),
+                _ => assert!(result.unwrap_err().is_cancelled()),
             }
-        })
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn edit_preview_timeout_keeps_the_worker_bounded() {
-        let slot = Arc::new(tokio::sync::Semaphore::new(1));
-        let (release, blocked) = std::sync::mpsc::channel();
-        let started = std::time::Instant::now();
-        let result = run_edit_preview(slot.clone(), &CancellationToken::new(), move || {
-            blocked.recv().unwrap();
-            Some(Ok("late".into()))
-        })
-        .await;
-        assert!(result.is_none());
-        assert!(started.elapsed() < Duration::from_secs(3));
-        assert_eq!(slot.available_permits(), 0);
-        release.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while slot.available_permits() == 0 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while unsafe { libc::kill(pid, 0) } == 0 || slot.available_permits() == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("preview child must exit and release its slot");
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

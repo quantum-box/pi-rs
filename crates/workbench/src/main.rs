@@ -2065,6 +2065,21 @@ fn run_durable_cli(argv: &[std::ffi::OsString]) -> Option<i32> {
 }
 
 fn main() {
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("--internal-edit-preview"))
+    {
+        let result = (|| -> std::result::Result<(), Box<dyn std::error::Error>> {
+            let (workspace, args): (PathBuf, Value) =
+                serde_json::from_reader(std::io::stdin().lock())?;
+            let result = pi_rs_workbench::coding::preview_local_edit(&workspace, &args);
+            serde_json::to_writer(std::io::stdout().lock(), &result)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            std::process::exit(1);
+        }
+        return;
+    }
     let resume_token = std::env::var_os(program_resume::TOKEN_ENV);
     if resume_token.is_some() {
         // This is the binary entry point, before the runtime, other threads,

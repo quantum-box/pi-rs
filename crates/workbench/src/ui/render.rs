@@ -255,7 +255,11 @@ pub enum ToolPart {
     Text(String),
     Warning(String),
     TruncationNotice(String),
-    EditPreview { text: String, is_error: bool },
+    EditPreview {
+        text: String,
+        is_error: bool,
+        omitted: bool,
+    },
     Image(std::sync::Arc<super::images::InlineAttachment>),
 }
 
@@ -760,11 +764,17 @@ impl Entry {
                     .then(|| strip_shell_ansi(output));
                 let output = shell_output.as_deref().unwrap_or(output);
                 let preview = parts.iter().find_map(|part| match part {
-                    ToolPart::EditPreview { text, is_error } => Some((text, *is_error)),
+                    ToolPart::EditPreview {
+                        text,
+                        is_error,
+                        omitted,
+                    } => Some((text, *is_error, *omitted)),
                     _ => None,
                 });
-                let role = if let Some((_, is_error)) = preview {
-                    if is_error {
+                let role = if let Some((_, is_error, omitted)) = preview {
+                    if omitted {
+                        "toolPendingBg"
+                    } else if is_error {
                         "toolErrorBg"
                     } else {
                         "toolSuccessBg"
@@ -819,12 +829,14 @@ impl Entry {
                 let custom_result = rendered
                     .as_ref()
                     .and_then(|rendered| rendered.result.as_ref());
-                if let Some((text, is_error)) = preview
+                if let Some((text, is_error, omitted)) = preview
                     && rendered
                         .as_ref()
                         .is_none_or(|rendered| rendered.call.is_none())
                 {
-                    if is_error {
+                    if omitted {
+                        lines.extend(wrap(&[Span::themed(text, theme, "warning")], inner));
+                    } else if is_error {
                         lines.extend(wrap(&[Span::themed(text, theme, "error")], inner));
                     } else {
                         lines.extend(super::diff::render_numbered(text, theme, inner));

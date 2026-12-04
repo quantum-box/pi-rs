@@ -4334,7 +4334,7 @@ impl View {
             ) && !matches!(outcome, pi_rs::Outcome::Structured { data, .. } | pi_rs::Outcome::StructuredWithDetails { data, .. } if data["isError"] != true);
             if name == "edit" && *failed {
                 for part in std::mem::take(parts) {
-                    if let ToolPart::EditPreview { text, is_error } = &part {
+                    if let ToolPart::EditPreview { text, is_error, .. } = &part {
                         let diagnostic = match outcome {
                             pi_rs::Outcome::Failed(reason) => reason.as_str(),
                             _ => output.as_str(),
@@ -4500,6 +4500,7 @@ render_call_id: None,
                     parts.push(ToolPart::EditPreview {
                         text: text.to_owned(),
                         is_error: value["isError"] == true,
+                        omitted: value["omitted"] == true,
                     });
                 }
             }
@@ -16136,10 +16137,21 @@ exit {exit}
                 .collect::<Vec<_>>()
                 .join(" ")
         };
+        view.receive(
+            &json!({"type":"internal_edit_preview","operationId":"other",
+            "text":"Edit preview omitted: preview exceeded the time limit.",
+            "omitted":true}),
+        );
+        assert!(text(&view, 1, false).contains("preview exceeded the time limit"));
+        assert!(
+            matches!(&view.lines[1], Entry::Tool { parts, .. } if matches!(
+                parts.as_slice(), [ToolPart::EditPreview { omitted: true, is_error: false, .. }]
+            ))
+        );
         let collapsed = text(&view, 0, false);
         assert!(collapsed.contains("preview-12"));
         assert_eq!(collapsed, text(&view, 0, true));
-        assert!(!text(&view, 1, false).contains("preview-1"));
+        assert!(!text(&view, 1, false).contains("preview-12"));
 
         view.finish_tool(
             "edit-op",
