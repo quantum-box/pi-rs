@@ -400,6 +400,14 @@ fn latest_conversation_documents_fork_current_values_without_retaining_payload_h
     );
 
     let child = harness.fork_at(root, cut).unwrap();
+    let ancestry = harness.fork_parent(child).unwrap().unwrap();
+    assert_eq!(ancestry.conversation, root);
+    assert_eq!(ancestry.source, root);
+    assert_eq!(ancestry.source_observation, cut.0);
+    assert_eq!(
+        ancestry.boundary,
+        pi_rs_durable::runtime::ForkBoundary::Observation
+    );
     let copied = harness
         .session_transaction(child, |tx| {
             assert!(tx.read_latest_document(&initial, "")?.is_none());
