@@ -112,6 +112,7 @@ struct Conversation {
     awaiting_history: bool,
     pending_events: Vec<Value>,
     history_pending_inputs: HashSet<Uuid>,
+    history_pending_answers: HashSet<Uuid>,
 }
 
 impl Conversation {
@@ -143,6 +144,16 @@ impl Conversation {
                 .and_then(|value| Uuid::parse_str(value).ok())
             && self.history_pending_inputs.remove(&id)
         {
+            return;
+        }
+        if event["type"] == "message_end"
+            && event["message"]["role"] == "assistant"
+            && let Some(id) = event["durableAnswerId"]
+                .as_str()
+                .and_then(|value| Uuid::parse_str(value).ok())
+            && self.history_pending_answers.remove(&id)
+        {
+            view.streaming.clear();
             return;
         }
         match event["type"].as_str() {
@@ -178,6 +189,15 @@ impl Conversation {
                         if let Some(messages) = event["data"]["messages"].as_array() {
                             self.history_pending_inputs =
                                 event["data"]["durablePendingVisibleInputIds"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(|id| {
+                                        id.as_str().and_then(|id| Uuid::parse_str(id).ok())
+                                    })
+                                    .collect();
+                            self.history_pending_answers =
+                                event["data"]["durablePendingVisibleAnswerIds"]
                                     .as_array()
                                     .into_iter()
                                     .flatten()
@@ -813,6 +833,29 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_answer_suppresses_later_event_by_answer_identity() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View::default();
+        let mut conversation = Conversation {
+            awaiting_history: true,
+            ..Default::default()
+        };
+        let message = json!({"role":"assistant","content":[{"type":"text","text":"same"}],"timestamp":0,"stopReason":"stop"});
+        let covered = Uuid::new_v4();
+        let distinct = Uuid::new_v4();
+        conversation.event(&mut view, &mut args, json!({"type":"response","command":"get_messages","success":true,"data":{"messages":[message],"durableUserEventWatermark":0,"durablePendingVisibleAnswerIds":[covered]}}));
+        conversation.event(&mut view, &mut args, json!({"type":"message_end","message":message,"durableCommitted":true,"durableAnswerId":covered}));
+        conversation.event(&mut view, &mut args, json!({"type":"message_end","message":message,"durableCommitted":true,"durableAnswerId":distinct}));
+        assert_eq!(
+            view.lines
+                .iter()
+                .filter(|row| matches!(row, Entry::Assistant(_)))
+                .count(),
+            2
+        );
+    }
 
     #[test]
     fn transient_assistant_is_not_deduplicated_against_equal_history() {

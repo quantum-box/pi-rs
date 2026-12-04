@@ -764,14 +764,19 @@ for line in sys.stdin:
             time.sleep(0.01)
         data = {'messages':[{'role':'user','content':[{'type':'text','text':'FIRST_HISTORY'}]},{'role':'user','content':[{'type':'text','text':'SECOND_HISTORY'}]},{'role':'user','content':[{'type':'text','text':'THIRD_HISTORY'}]}, assistant, {'role':'toolResult'}, live]}
         post = {'role':'user','content':[{'type':'text','text':'AFTER_SNAPSHOT'}]}
+        answer = {'role':'assistant','content':[{'type':'text','text':'LATE_ANSWER'}],'timestamp':0,'stopReason':'stop'}
         if not legacy:
             data['durableUserEventWatermark'] = 1
             data['durablePendingVisibleInputIds'] = ['00000000-0000-0000-0000-000000000002']
             data['messages'].append(post)
+            data['messages'].append(answer)
+            data['durablePendingVisibleAnswerIds'] = ['00000000-0000-0000-0000-000000000004']
         print(json.dumps({'type':'response','command':'get_messages','success':True,'data':data}), flush=True)
         if not legacy:
             print(json.dumps({'type':'message_start','message':post,'durableUserEventSequence':3,'durableSubmissionId':'00000000-0000-0000-0000-000000000002'}), flush=True)
             print(json.dumps({'type':'message_start','message':post,'durableUserEventSequence':4,'durableSubmissionId':'00000000-0000-0000-0000-000000000003'}), flush=True)
+            print(json.dumps({'type':'message_end','message':answer,'durableCommitted':True,'durableAnswerId':'00000000-0000-0000-0000-000000000004'}), flush=True)
+            print(json.dumps({'type':'message_end','message':answer,'durableCommitted':True,'durableAnswerId':'00000000-0000-0000-0000-000000000005'}), flush=True)
 "##).unwrap();
         std::fs::set_permissions(&companion, std::fs::Permissions::from_mode(0o755)).unwrap();
         let gate = root.path().join("release");
@@ -827,6 +832,7 @@ for line in sys.stdin:
             .all(|part| text.contains(part))
                 && text.matches("LIVE_OVERLAP").count() >= if legacy { 1 } else { 2 }
                 && (legacy || text.matches("AFTER_SNAPSHOT").count() >= 2)
+                && (legacy || text.matches("LATE_ANSWER").count() >= 2)
                 && (mode != "fullscreen" || text.contains("Invalid keybindings file"));
             if complete && mode == "fullscreen" {
                 assert_eq!(
@@ -844,6 +850,7 @@ for line in sys.stdin:
                 assert_eq!(text.matches("ASSISTANT_HISTORY").count(), 1, "{text}");
                 if !legacy {
                     assert_eq!(text.matches("AFTER_SNAPSHOT").count(), 2, "{text}");
+                    assert_eq!(text.matches("LATE_ANSWER").count(), 2, "{text}");
                 }
                 assert!(
                     text.find("THIRD_HISTORY") < text.find("ASSISTANT_HISTORY")

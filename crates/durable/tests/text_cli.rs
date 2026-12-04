@@ -226,9 +226,15 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(saw_rpc_progress);
-    assert!(rpc_frames.iter().any(|frame| frame["type"] == "message_end"
-        && frame["message"]["role"] == "assistant"
-        && frame["durableCommitted"] == true));
+    assert!(rpc_frames.iter().any(|frame| {
+        frame["type"] == "message_end"
+            && frame["message"]["role"] == "assistant"
+            && frame["durableCommitted"] == true
+            && frame["durableAnswerId"]
+                .as_str()
+                .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                .is_some()
+    }));
     assert_eq!(rpc_frames[0]["id"], "status");
     assert_eq!(rpc_frames[0]["data"]["sessionId"], id);
     assert_eq!(rpc_frames[1]["id"], "history");

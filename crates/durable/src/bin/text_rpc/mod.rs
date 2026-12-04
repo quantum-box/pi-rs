@@ -28,6 +28,7 @@ static USER_EVENT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 struct Turn {
     submission: Uuid,
+    emitting_answer_id: Option<Uuid>,
     users: Vec<Value>,
     partial: String,
     attempt: Option<Uuid>,
@@ -41,6 +42,7 @@ impl Turn {
         emit(&json!({"type":"agent_start"}))?;
         let mut turn = Self {
             submission: input.id,
+            emitting_answer_id: None,
             users: Vec::new(),
             partial: String::new(),
             attempt: None,
@@ -170,7 +172,7 @@ impl Turn {
             message["errorMessage"] = json!(reason);
         }
         emit(
-            &json!({"type":"message_end","message":message,"durableCommitted":failure.is_none()}),
+            &json!({"type":"message_end","message":message,"durableCommitted":failure.is_none(),"durableAnswerId":if failure.is_none() { self.emitting_answer_id } else { None }}),
         )?;
         self.partial.clear();
         self.assistant_open = false;
@@ -214,7 +216,10 @@ impl Turn {
             .find(|input| input.id == self.submission)
             .map(|input| &input.status);
         match status {
-            Some(Status::Done { answer }) => self.end(answer, None),
+            Some(Status::Done { answer }) => {
+                self.emitting_answer_id = state.answer_id(self.submission);
+                self.end(answer, None)
+            }
             Some(Status::Unanswered { reason }) => {
                 if let Some(partial) =
                     state.aborted_generations.iter().rev().find(|partial| {
@@ -433,7 +438,10 @@ async fn respond(
             let pending_visible_inputs: Vec<_> = state.submissions.iter()
                 .filter(|input| input.kind == SubmissionKind::Input && input.status != Status::Queued && !seen.contains(&input.id))
                 .map(|input| input.id).collect();
-            let mut data = json!({"messages":messages(&state), "durableUserEventWatermark": USER_EVENT_SEQUENCE.load(Ordering::Relaxed), "durablePendingVisibleInputIds":pending_visible_inputs});
+            let pending_visible_answers: HashSet<_> = state.submissions.iter()
+                .filter(|input| matches!(input.status, Status::Done { .. }) && (!seen.contains(&input.id) || active.as_ref().is_some_and(|turn| turn.submission == input.id)))
+                .filter_map(|input| state.answer_id(input.id)).collect();
+            let mut data = json!({"messages":messages(&state), "durableUserEventWatermark": USER_EVENT_SEQUENCE.load(Ordering::Relaxed), "durablePendingVisibleInputIds":pending_visible_inputs,"durablePendingVisibleAnswerIds":pending_visible_answers});
             if request["includeNative"] == true {
                 data["nativeMessages"] = json!(state.messages);
             }
