@@ -4352,7 +4352,6 @@ impl View {
                 )));
             }
             rendered_parts.extend(truncation_notice.map(ToolPart::TruncationNotice));
-            *parts = rendered_parts;
             let diff = match outcome {
                 pi_rs::Outcome::SucceededWithDetails { details, .. }
                 | pi_rs::Outcome::TextResult {
@@ -4364,15 +4363,6 @@ impl View {
             };
             *numbered_diff = diff.is_some();
             *output = diff.map_or_else(|| display_tool_result(outcome), str::to_owned);
-            if name == "codemode"
-                && let Some(text) = nested_progress
-            {
-                if parts.is_empty() {
-                    parts.push(ToolPart::Text(output.clone()));
-                }
-                output.insert_str(0, &format!("{text}\n"));
-                parts.insert(0, ToolPart::Text(text));
-            }
             *failed = !matches!(
                 outcome,
                 pi_rs::Outcome::Succeeded(_)
@@ -4386,6 +4376,36 @@ impl View {
                         ..
                     }
             ) && !matches!(outcome, pi_rs::Outcome::Structured { data, .. } | pi_rs::Outcome::StructuredWithDetails { data, .. } if data["isError"] != true);
+            if name == "edit" {
+                for part in std::mem::take(parts) {
+                    if let ToolPart::EditPreview {
+                        text,
+                        is_error,
+                        omitted,
+                    } = &part
+                        && (*omitted || *failed)
+                    {
+                        let diagnostic = match outcome {
+                            pi_rs::Outcome::Failed(reason) => reason.as_str(),
+                            _ => output.as_str(),
+                        };
+                        if *is_error && text == diagnostic {
+                            output.clear();
+                        }
+                        rendered_parts.push(part);
+                    }
+                }
+            }
+            *parts = rendered_parts;
+            if name == "codemode"
+                && let Some(text) = nested_progress
+            {
+                if parts.is_empty() {
+                    parts.push(ToolPart::Text(output.clone()));
+                }
+                output.insert_str(0, &format!("{text}\n"));
+                parts.insert(0, ToolPart::Text(text));
+            }
             *finished = true;
         }
     }
@@ -4518,6 +4538,22 @@ render_call_id: None,
                 self.streaming_tools.clear();
             }
             Some("compaction_end") => self.summarizing = false,
+            Some("internal_edit_preview") => {
+                if let (Some(operation), Some(text)) =
+                    (value["operationId"].as_str(), value["text"].as_str())
+                    && let Some(Entry::Tool { parts, .. }) = self.lines.iter_mut().rev().find(|entry| {
+                        matches!(entry, Entry::Tool { id, name, finished: false, .. }
+                            if id == operation && name == "edit")
+                    })
+                {
+                    parts.retain(|part| !matches!(part, ToolPart::EditPreview { .. }));
+                    parts.push(ToolPart::EditPreview {
+                        text: text.to_owned(),
+                        is_error: value["isError"] == true,
+                        omitted: value["omitted"] == true,
+                    });
+                }
+            }
             Some("tool_execution_update") => {
                 if !self.render_tool_progress(value) {
                     self.update_tool_progress(value);
@@ -16085,6 +16121,125 @@ exit {exit}
         assert!(
             matches!(view.lines[0], Entry::Tool { ref output, finished: true, .. } if output == "done")
         );
+    }
+
+    #[test]
+    fn edit_preview_is_complete_in_both_expansion_states_and_settles_once() {
+        use super::*;
+
+        let mut view = View::default();
+        view.receive(
+            &json!({"type":"record","record":{"event":{"type":"assistant","invocations":[
+                {"operation_id":"edit-op","call":{"id":"duplicate","name":"edit","arguments":"{}"}},
+                {"operation_id":"other","call":{"id":"duplicate","name":"edit","arguments":"{}"}}
+            ]}}}),
+        );
+        let diff = (1..=12)
+            .map(|i| format!("+{i:2} preview-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let preview = json!({"type":"internal_edit_preview","operationId":"edit-op","text":diff});
+        view.receive(&preview);
+        let theme = crate::ui::theme::Theme::system();
+        let text = |view: &View, index: usize, expanded| {
+            view.lines[index]
+                .render(&theme, 80, expanded, true, Default::default())
+                .iter()
+                .flat_map(|line| &line.spans)
+                .map(|span| span.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        view.receive(
+            &json!({"type":"internal_edit_preview","operationId":"other",
+            "text":"Edit preview omitted: preview exceeded the time limit.",
+            "omitted":true}),
+        );
+        assert!(text(&view, 1, false).contains("preview exceeded the time limit"));
+        assert!(
+            matches!(&view.lines[1], Entry::Tool { parts, .. } if matches!(
+                parts.as_slice(), [ToolPart::EditPreview { omitted: true, is_error: false, .. }]
+            ))
+        );
+        let collapsed = text(&view, 0, false);
+        assert!(collapsed.contains("preview-12"));
+        assert_eq!(collapsed, text(&view, 0, true));
+        assert!(!text(&view, 1, false).contains("preview-12"));
+
+        view.finish_tool(
+            "edit-op",
+            &pi_rs::Outcome::SucceededWithDetails {
+                output: "done".into(),
+                details: json!({"diff":"+1 final-diff"}),
+            },
+            None,
+        );
+        view.receive(&preview);
+        let finished = text(&view, 0, false);
+        assert_eq!(finished.matches("final-diff").count(), 1);
+        assert!(!finished.contains("preview-"));
+
+        view.receive(
+            &json!({"type":"internal_edit_preview","operationId":"other",
+            "text":"match failed","isError":true}),
+        );
+        view.finish_tool(
+            "other",
+            &pi_rs::Outcome::Failed("match failed".into()),
+            None,
+        );
+        assert_eq!(text(&view, 1, false).matches("match failed").count(), 1);
+    }
+
+    #[test]
+    fn omitted_edit_preview_survives_custom_renderer_and_completion() {
+        use super::*;
+
+        for fail in [false, true] {
+            let mut view = View::default();
+            view.receive(
+                &json!({"type":"record","record":{"event":{"type":"assistant","invocations":[
+                    {"operation_id":"edit-op","call":{"id":"call","name":"edit","arguments":"{}"}}
+                ]}}}),
+            );
+            view.receive(
+                &json!({"type":"internal_edit_preview","operationId":"edit-op",
+                "text":"Edit preview omitted: preview exceeded the time limit.","omitted":true}),
+            );
+            let rows = || pi_rs::RenderedExtensionRows {
+                lines: vec![vec![pi_rs::UiComponentSpan {
+                    text: "custom renderer".into(),
+                    ..Default::default()
+                }]],
+                ..Default::default()
+            };
+            if let Entry::Tool { rendered, .. } = &mut view.lines[0] {
+                *rendered = Some(std::sync::Arc::new(pi_rs::RenderedTool {
+                    shell: pi_rs::ToolRenderShell::SelfFramed,
+                    call: Some(rows()),
+                    result: Some(rows()),
+                }));
+            }
+            let visible = |view: &View| {
+                view.lines[0]
+                    .render(&Theme::system(), 80, false, true, Default::default())
+                    .iter()
+                    .flat_map(|line| &line.spans)
+                    .map(|span| span.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            assert!(visible(&view).contains("preview exceeded the time limit"));
+            let outcome = if fail {
+                pi_rs::Outcome::Failed("edit failed".into())
+            } else {
+                pi_rs::Outcome::Succeeded("done".into())
+            };
+            view.finish_tool("edit-op", &outcome, None);
+            let after = visible(&view);
+            assert_eq!(after.matches("preview exceeded the time limit").count(), 1);
+            assert!(after.contains("custom renderer"));
+        }
     }
 
     #[test]

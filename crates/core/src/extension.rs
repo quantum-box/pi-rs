@@ -2307,6 +2307,12 @@ pub trait RegistryRefresher: Send + Sync {
     }
 }
 
+/// Host presentation invoked only after a tool has passed authorization.
+#[async_trait::async_trait]
+pub trait AuthorizedToolPreview: Send + Sync {
+    async fn preview(&self, owner: &str, name: &str, args: &Value, context: &ToolContext);
+}
+
 #[derive(Clone, Default)]
 pub struct Registry {
     pub(crate) extensions: Vec<Arc<dyn Extension>>,
@@ -2318,6 +2324,7 @@ pub struct Registry {
     pub(crate) mcp_servers: Arc<crate::mcp_registration::McpRuntime>,
     omit_mcp_declarations: bool,
     pub(crate) publish_tool_attempts: bool,
+    pub(crate) authorized_tool_preview: Option<Arc<dyn AuthorizedToolPreview>>,
     branch_models: Arc<RwLock<BranchModels>>,
     branch_reservations: Arc<RwLock<BTreeMap<ReservedBranchModel, bool>>>,
     pub(crate) classifier: Option<Arc<dyn crate::Classifier>>,
@@ -2325,6 +2332,11 @@ pub struct Registry {
 }
 
 impl Registry {
+    /// Install optional host presentation after tool authorization.
+    pub fn set_authorized_tool_preview(&mut self, preview: Arc<dyn AuthorizedToolPreview>) {
+        self.authorized_tool_preview = Some(preview);
+    }
+
     /// Install the host-authorized classifier service for SDK calls and native extensions.
     pub fn set_classifier(&mut self, classifier: Arc<dyn crate::Classifier>) {
         self.classifier = Some(classifier);
@@ -2345,6 +2357,7 @@ impl Registry {
         self.ui = current.ui.clone();
         self.omit_default_tool_timeout = current.omit_default_tool_timeout;
         self.publish_tool_attempts = current.publish_tool_attempts;
+        self.authorized_tool_preview = current.authorized_tool_preview.clone();
         self.omit_mcp_declarations |= current.omit_mcp_declarations;
         if self.omit_mcp_declarations {
             self.mcp_servers = Default::default();
@@ -3661,6 +3674,7 @@ impl Registry {
             mcp_servers: Arc::new(self.mcp_servers.copy_registrations()),
             omit_mcp_declarations: self.omit_mcp_declarations,
             publish_tool_attempts: self.publish_tool_attempts,
+            authorized_tool_preview: self.authorized_tool_preview.clone(),
             branch_models: self.branch_models.clone(),
             branch_reservations: self.branch_reservations.clone(),
             classifier: None,

@@ -3367,6 +3367,40 @@ derives from jsdiff 8.0.4; its BSD license is in
 A PTY fixture runs an actual file edit and verifies numbered output and inverse
 word highlighting in fullscreen and regular mode.
 
+The local built-in `edit` also shows a pre-execution preview in the interactive
+terminal, following upstream 075bf722. pi-rs computes it after argument
+normalization and authorization and before execution, after preceding sequential
+tools have run. The preview cannot read a target rejected by a policy hook,
+including nested calls in plan mode. It reads the target without write access and uses the same
+replacement and numbered diff logic as execution. Arrays, single objects,
+JSON-encoded edits and legacy oldText/newText arguments use the same normalization
+as execution. A readable, read-only file can therefore show a diff before execution
+reports the permissions error. Fully formed calls with match errors show the
+diagnostic in the call panel.
+
+The full bounded diff appears with either `expandTools` setting and either
+terminal mode. A successful execution supplies the definitive diff, and an
+identical preview and execution error appears once. Inactive or replaced tools,
+tools excluded from the current turn (including read-only plan mode), RPC,
+JSON and print modes, and resumed history do not compute live previews.
+Preview computation runs in a separate child process with a five-second
+deadline, independent of the pre-tool hook timeout. Cancellation or timeout
+terminates the child. One preview process runs at a time per terminal worker.
+The child watches its input pipe so it exits when the worker dies. The slot is
+held until the child is reaped after cancellation or a dropped request.
+Linux limits the child's address space to 2 GiB. Windows uses a job with a
+256 MiB process commit limit. On macOS the child samples peak resident memory
+every 10 ms and exits above 256 MiB. That sampled threshold can be exceeded
+between checks, and separate workers can still run previews concurrently.
+The terminal reports when a preview is omitted because the process is busy,
+exceeds the deadline, or cannot start or complete, including after completion
+and when a custom tool renderer is active. Unlike upstream, a slow
+preview may therefore be omitted. There is no additional file-size limit.
+Validation errors rejected before authorization appear as execution diagnostics.
+
+The PTY regression holds successive edits before execution and checks each
+numbered diff against the latest file contents.
+
 ### Terminal input and redraw checkpoint
 
 Editor history retains the 100 most recent distinct prompts. Repeating a prompt
@@ -5161,6 +5195,10 @@ and context rows use the corresponding Pi theme roles. Numbered rows wrap at
 word and CJK grapheme boundaries, with the diff coloring and inverse highlights
 carried into subsequent rows. Long words split at grapheme boundaries.
 Previously stored unified patches still render through the existing path.
+Both diff formats exclude the original file's preserved UTF-8 BOM and retain
+any leading U+FEFF inserted by the replacement. A local edit regression
+checks the numbered diff, patch, first changed line, and written CRLF bytes
+for files with and without an original BOM.
 
 The CLI comparison checks exact numbered and unified diffs for two separate
 changes in a BOM/CRLF file. A PTY check reopens the journal, renders the numbered
