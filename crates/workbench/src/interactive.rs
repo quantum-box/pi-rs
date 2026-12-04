@@ -16658,6 +16658,58 @@ exit {exit}
     }
 
     #[test]
+    fn restored_and_streaming_search_keep_hidden_space_boundaries() {
+        use super::*;
+        use clap::Parser;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut args = Cli::parse_from(["pi"]);
+        args.workspace = directory.path().to_owned();
+        args.session = directory.path().join("session.jsonl");
+        let source = "```rust  \u{85}  verylongtitle=demo\nbody\n```";
+        {
+            let mut session = Session::open(&args.session).unwrap();
+            session
+                .append_user_with_images(source.into(), Vec::new(), None)
+                .unwrap();
+        }
+        let journal = std::fs::read(&args.session).unwrap();
+        let mut view = View::default();
+        view.restore(&args).unwrap();
+        view.streaming = source.into();
+        let saved = view
+            .lines
+            .iter()
+            .find(|entry| entry.markdown(false).is_some())
+            .unwrap()
+            .render(
+                &Theme::system(),
+                20,
+                false,
+                true,
+                TranscriptOptions::default(),
+            );
+        let live = Entry::Assistant(view.streaming_markdown(false)).render(
+            &Theme::system(),
+            20,
+            false,
+            true,
+            TranscriptOptions::default(),
+        );
+        for lines in [saved, live] {
+            let mut positive = Search::default();
+            positive.paste("rust \u{85}");
+            positive.update(&lines, 0);
+            assert_eq!(positive.result(), "1/1");
+            let mut negative = Search::default();
+            negative.paste("rust\u{85}");
+            negative.update(&lines, 0);
+            assert_eq!(negative.result(), "No matches");
+        }
+        assert_eq!(std::fs::read(&args.session).unwrap(), journal);
+    }
+
+    #[test]
     fn restored_mermaid_uses_decoded_fence_info() {
         use super::*;
         use clap::Parser;

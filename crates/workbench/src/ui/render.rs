@@ -87,6 +87,24 @@ impl Span {
         let result = &raw[boundary(range.start)..boundary(range.end)];
         result.contains('\u{85}').then(|| result.to_owned())
     }
+    fn fragment(&self, text: String, search_text: Option<String>) -> Self {
+        Self {
+            text,
+            search_text,
+            base_text: self.base_text,
+            thinking_link: self.thinking_link,
+            color: self.color,
+            background: self.background,
+            bold: self.bold,
+            dim: self.dim,
+            italic: self.italic,
+            underline: self.underline,
+            inverse: self.inverse,
+            strikethrough: self.strikethrough,
+            hyperlink: self.hyperlink.clone(),
+        }
+    }
+
     pub(super) fn themed(text: impl Into<String>, theme: &Theme, role: &str) -> Self {
         let mut span = Self::new(text, theme.color(role));
         span.base_text = role == "text";
@@ -1111,6 +1129,10 @@ fn wrap_bounded(spans: &[Span], width: usize, limit: usize) -> Vec<Line> {
     let mut used = 0;
     let mut full = false;
     for span in spans {
+        if span.text.is_empty() && span.search_text.is_some() {
+            lines.last_mut().unwrap().spans.push(span.clone());
+            continue;
+        }
         let mut fragment = span.clone();
         fragment.text.clear();
         fragment.search_text = span.search_text.as_ref().map(|_| String::new());
@@ -1163,6 +1185,40 @@ fn wrap_bounded(spans: &[Span], width: usize, limit: usize) -> Vec<Line> {
     lines
 }
 
+// Advances monotonically through one span, mapping visible byte offsets to
+// search text without rescanning the prefix for each wrapped row.
+struct SearchCursor<'a> {
+    source: Option<&'a str>,
+    raw_offset: usize,
+    visible_offset: usize,
+}
+
+impl<'a> SearchCursor<'a> {
+    fn new(span: &'a Span) -> Self {
+        Self {
+            source: span.search_text.as_deref(),
+            raw_offset: 0,
+            visible_offset: 0,
+        }
+    }
+
+    fn take(&mut self, end: usize) -> Option<&'a str> {
+        let source = self.source?;
+        let start = self.raw_offset;
+        while self.raw_offset < source.len() {
+            let ch = source[self.raw_offset..].chars().next().unwrap();
+            if self.visible_offset >= end && ch != '\u{85}' {
+                break;
+            }
+            self.raw_offset += ch.len_utf8();
+            if ch != '\u{85}' {
+                self.visible_offset += ch.len_utf8();
+            }
+        }
+        Some(&source[start..self.raw_offset])
+    }
+}
+
 /// Wrap styled prose at word boundaries and at literal source breaks.
 pub(super) fn wrap_words(spans: &[Span], width: usize) -> Vec<Line> {
     if !spans.iter().any(|span| span.text.contains('\n')) {
@@ -1171,19 +1227,27 @@ pub(super) fn wrap_words(spans: &[Span], width: usize) -> Vec<Line> {
     let mut output = Vec::new();
     let mut row = Vec::new();
     for span in spans {
+        let mut cursor = SearchCursor::new(span);
         let mut offset = 0;
         for (index, text) in span.text.split('\n').enumerate() {
+            let mut leading = "";
             if index > 0 {
                 output.extend(wrap_word_row(&row, width));
                 row.clear();
+                leading = cursor
+                    .take(offset)
+                    .unwrap_or("")
+                    .strip_prefix('\n')
+                    .unwrap_or("");
             }
-            if !text.is_empty() {
-                let mut fragment = span.clone();
-                fragment.text = text.to_owned();
-                fragment.search_text = span.search_slice(offset..offset + text.len());
-                row.push(fragment);
+            let end = offset + text.len();
+            let raw = cursor.take(end).unwrap_or("");
+            if !text.is_empty() || !leading.is_empty() || raw.contains('\u{85}') {
+                let search = (leading.contains('\u{85}') || raw.contains('\u{85}'))
+                    .then(|| format!("{leading}{raw}"));
+                row.push(span.fragment(text.to_owned(), search));
             }
-            offset += text.len() + 1;
+            offset = end + 1;
         }
     }
     output.extend(wrap_word_row(&row, width));
@@ -1209,66 +1273,54 @@ fn wrap_word_row(spans: &[Span], width: usize) -> Vec<Line> {
     let Some(ranges) = wrapped_ranges(&text, width) else {
         return wrap(spans, width);
     };
-    let has_search_text = spans.iter().any(|span| span.search_text.is_some());
-    let omitted_controls = |gap: Range<usize>| {
-        if !has_search_text || gap.is_empty() {
-            return String::new();
-        }
-        let mut offset = 0;
-        let mut controls = String::new();
-        for span in spans {
-            let start = gap.start.saturating_sub(offset).min(span.text.len());
-            let end = gap.end.saturating_sub(offset).min(span.text.len());
-            if start < end
-                && let Some(source) = span.search_slice(start..end)
-            {
-                controls.extend(source.chars().filter(|ch| *ch == '\u{85}'));
-            }
-            offset += span.text.len();
-        }
-        controls
-    };
+    let mut index = 0;
     let mut span_start = 0;
-    let mut remaining = spans.iter().peekable();
-    let mut previous_end = 0;
+    let mut cursor = spans.first().map(SearchCursor::new);
+    let mut position = 0;
+    let mut consume = |end: usize, visible: bool, output: &mut Vec<Span>| {
+        let mut omitted = String::new();
+        while position < end {
+            let span = &spans[index];
+            let span_end = span_start + span.text.len();
+            if position == span_end {
+                index += 1;
+                span_start = span_end;
+                cursor = spans.get(index).map(SearchCursor::new);
+                continue;
+            }
+            let chunk_end = end.min(span_end);
+            let local = position - span_start..chunk_end - span_start;
+            let raw = cursor.as_mut().and_then(|cursor| cursor.take(local.end));
+            if visible {
+                let search = raw
+                    .filter(|source| source.contains('\u{85}'))
+                    .map(str::to_owned);
+                output.push(span.fragment(span.text[local].to_owned(), search));
+            } else {
+                omitted.push_str(raw.unwrap_or(&span.text[local]));
+            }
+            position = chunk_end;
+        }
+        if omitted.contains('\u{85}') {
+            let span = &spans[index];
+            output.push(span.fragment(String::new(), Some(omitted)));
+        }
+    };
     let mut lines: Vec<Line> = Vec::new();
     for range in ranges {
-        let controls = omitted_controls(previous_end..range.start);
-        if !controls.is_empty()
-            && let Some(span) = lines.last_mut().and_then(|line| line.spans.last_mut())
-        {
-            span.search_text
-                .get_or_insert_with(|| span.text.clone())
-                .push_str(&controls);
+        let mut omitted = Vec::new();
+        consume(range.start, false, &mut omitted);
+        if let Some(previous) = lines.last_mut() {
+            previous.spans.extend(omitted);
         }
-        previous_end = range.end;
         let mut line = Line::default();
-        while let Some(span) = remaining.peek() {
-            let span_end = span_start + span.text.len();
-            let start = range.start.max(span_start);
-            let end = range.end.min(span_end);
-            if start < end {
-                let mut piece = (*span).clone();
-                let span_range = start - span_start..end - span_start;
-                piece.search_text = span.search_slice(span_range.clone());
-                piece.text = span.text[span_range].into();
-                line.spans.push(piece);
-            }
-            if span_end > range.end {
-                break;
-            }
-            remaining.next();
-            span_start = span_end;
-        }
+        consume(range.end, true, &mut line.spans);
         lines.push(line);
     }
-    let controls = omitted_controls(previous_end..text.len());
-    if !controls.is_empty()
-        && let Some(span) = lines.last_mut().and_then(|line| line.spans.last_mut())
-    {
-        span.search_text
-            .get_or_insert_with(|| span.text.clone())
-            .push_str(&controls);
+    let mut omitted = Vec::new();
+    consume(text.len(), false, &mut omitted);
+    if let Some(last) = lines.last_mut() {
+        last.spans.extend(omitted);
     }
     lines
 }
@@ -5037,6 +5089,27 @@ mod tests {
     }
 
     #[test]
+    fn nested_fence_keeps_search_only_spaces_invisible() {
+        let theme = Theme::system();
+        let lines = markdown(
+            "- ```rust  \u{85}  verylongtitle=demo\n  body\n  ```",
+            &theme,
+            22,
+        );
+        let rows: Vec<String> = lines
+            .iter()
+            .map(|line| line.spans.iter().map(|span| span.text.as_str()).collect())
+            .collect();
+        assert_eq!(&rows[..2], ["- ```rust", "  verylongtitle=demo"]);
+        assert!(
+            lines[0]
+                .spans
+                .iter()
+                .any(|span| span.text.is_empty() && span.searchable() == "  \u{85}  ")
+        );
+    }
+
+    #[test]
     fn word_wrap_preserves_search_text_and_styles_across_spans() {
         let first = Span::new("alpha\u{85} beta", Color::Red);
         let second = Span::new(" gamma", Color::Blue);
@@ -5054,6 +5127,37 @@ mod tests {
         assert_eq!(lines[0].spans[0].color, Color::Red);
         assert_eq!(lines[1].spans[0].color, Color::Red);
         assert_eq!(lines[2].spans[0].color, Color::Blue);
+    }
+
+    #[test]
+    #[ignore = "manual performance measurement"]
+    fn long_searchable_word_wrap_measurement() {
+        let theme = Theme::system();
+        for (size, control) in [(80_000, true), (160_000, false), (160_000, true)] {
+            let mut text = "x".repeat(size);
+            if control {
+                text.insert(size / 2, '\u{85}');
+            }
+            let span = Span::new(text.clone(), Color::Red);
+            let start = std::time::Instant::now();
+            let lines = wrap_words(&[span], 80);
+            eprintln!(
+                "{size} characters, control={control}: wrap {:?}, {} lines",
+                start.elapsed(),
+                lines.len()
+            );
+            assert_eq!(lines.len(), size / 80);
+
+            let entry = Entry::Assistant(text.into());
+            let start = std::time::Instant::now();
+            let lines = entry.render(&theme, 80, false, true, TranscriptOptions::default());
+            eprintln!(
+                "{size} characters, control={control}: transcript {:?}, {} lines",
+                start.elapsed(),
+                lines.len()
+            );
+            assert!(lines.len() >= size / 80);
+        }
     }
 
     #[test]

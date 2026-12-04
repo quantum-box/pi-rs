@@ -20,6 +20,8 @@ type Match = Vec<Segment>;
 pub struct Search {
     editor: Editor,
     rows: Vec<String>,
+    hidden: Vec<Vec<Hidden>>,
+    display_rows: Vec<String>,
     query: String,
     matches: Vec<Match>,
     selected: usize,
@@ -164,22 +166,19 @@ impl Search {
     pub fn update(&mut self, lines: &[Line], top: usize) -> Option<Range<usize>> {
         let query = normalize_whitespace(&self.editor.text);
         let query_changed = query != self.query;
-        let source_changed = self.rows.len() != lines.len()
-            || self.rows.iter().zip(lines).any(|(text, line)| {
-                text.bytes()
-                    .ne(line.spans.iter().flat_map(|span| span.searchable().bytes()))
-            });
+        let (rows, hidden, display_rows) = search_rows(lines);
+        let source_changed =
+            self.rows != rows || self.hidden != hidden || self.display_rows != display_rows;
         let previous = self.matches.get(self.selected);
         let anchor = previous.map_or(top, |found| found[0].row);
 
         if source_changed {
-            self.rows = lines
-                .iter()
-                .map(|line| line.spans.iter().map(|span| span.searchable()).collect())
-                .collect();
+            self.rows = rows;
+            self.hidden = hidden;
+            self.display_rows = display_rows;
         }
         if source_changed || query_changed {
-            let matches = find_matches(&self.rows, &query);
+            let matches = find_matches_mapped(&self.rows, &self.hidden, &self.display_rows, &query);
             self.selected = (!query_changed)
                 .then(|| matches.iter().position(|found| Some(found) == previous))
                 .flatten()
@@ -234,6 +233,52 @@ impl Search {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct Hidden {
+    start: usize,
+    end: usize,
+    removed_before: usize,
+}
+
+fn search_rows(lines: &[Line]) -> (Vec<String>, Vec<Vec<Hidden>>, Vec<String>) {
+    let mut rows = Vec::with_capacity(lines.len());
+    let mut hidden_rows = Vec::with_capacity(lines.len());
+    let mut display_rows = Vec::with_capacity(lines.len());
+    for line in lines {
+        let mut row = String::new();
+        let mut display = String::new();
+        let mut hidden = Vec::new();
+        let mut removed = 0;
+        for span in &line.spans {
+            let source = span.searchable();
+            let offset = row.len();
+            if span.text.is_empty() && !source.is_empty() {
+                hidden.push(Hidden {
+                    start: offset,
+                    end: offset + source.len(),
+                    removed_before: removed,
+                });
+                removed += source.len();
+            } else {
+                for (position, _) in source.match_indices('\u{85}') {
+                    hidden.push(Hidden {
+                        start: offset + position,
+                        end: offset + position + '\u{85}'.len_utf8(),
+                        removed_before: removed,
+                    });
+                    removed += '\u{85}'.len_utf8();
+                }
+            }
+            row.push_str(source);
+            display.push_str(&span.text);
+        }
+        rows.push(row);
+        hidden_rows.push(hidden);
+        display_rows.push(display);
+    }
+    (rows, hidden_rows, display_rows)
+}
+
 struct Source {
     corpus: Range<usize>,
     row: usize,
@@ -255,25 +300,27 @@ fn normalize_whitespace(value: &str) -> String {
         .join(" ")
 }
 
+#[cfg(test)]
 fn find_matches(rows: &[String], query: &str) -> Vec<Match> {
+    let lines: Vec<_> = rows
+        .iter()
+        .map(|row| Line::plain(row, crossterm::style::Color::Reset))
+        .collect();
+    let (rows, hidden, display_rows) = search_rows(&lines);
+    find_matches_mapped(&rows, &hidden, &display_rows, query)
+}
+
+fn find_matches_mapped(
+    rows: &[String],
+    hidden: &[Vec<Hidden>],
+    display_rows: &[String],
+    query: &str,
+) -> Vec<Match> {
     if query.is_empty() {
         return vec![];
     }
     let mut corpus = String::new();
     let mut source = Vec::new();
-    let controls: Vec<Vec<usize>> = rows
-        .iter()
-        .map(|row| {
-            row.match_indices('\u{85}')
-                .map(|(offset, _)| offset)
-                .collect()
-        })
-        .collect();
-    let display_rows: Vec<_> = rows
-        .iter()
-        .zip(&controls)
-        .map(|(row, offsets)| (!offsets.is_empty()).then(|| row.replace('\u{85}', "")))
-        .collect();
     for (row, text) in rows.iter().enumerate() {
         let mut append = |offset: usize, word: &str| {
             if !corpus.is_empty() {
@@ -347,14 +394,18 @@ fn find_matches(rows: &[String], query: &str) -> Vec<Match> {
                     // Search-only U+0085 contributes no bytes to the terminal
                     // span. Empty ranges still identify a navigable row.
                     let display_offset = |offset: usize| {
-                        offset
-                            - controls[part.row].partition_point(|position| *position < offset)
-                                * '\u{85}'.len_utf8()
+                        let entries = &hidden[part.row];
+                        let index = entries.partition_point(|entry| entry.start < offset);
+                        if index == 0 {
+                            offset
+                        } else {
+                            let entry = &entries[index - 1];
+                            offset - entry.removed_before - (offset.min(entry.end) - entry.start)
+                        }
                     };
                     let mut display_bytes = display_offset(bytes.start)..display_offset(bytes.end);
-                    if let Some(display) = &display_rows[part.row]
-                        && !display_bytes.is_empty()
-                    {
+                    if !hidden[part.row].is_empty() && !display_bytes.is_empty() {
+                        let display = &display_rows[part.row];
                         let mut glyphs =
                             display
                                 .grapheme_indices(true)
@@ -401,6 +452,34 @@ mod tests {
         let rendered = Line::plain("a\u{85}b", Color::Reset);
         assert_eq!(rendered.spans[0].text, "ab");
         assert_eq!(rendered.spans[0].searchable(), "a\u{85}b");
+    }
+
+    #[test]
+    fn wrapped_search_only_control_keeps_its_whitespace_boundary() {
+        use super::super::render::{Entry, TranscriptOptions};
+        let theme = Theme::system();
+        let entry = Entry::Assistant("```rust  \u{85}  verylongtitle=demo\nbody\n```".into());
+        let mut lines = entry.render(&theme, 20, false, true, TranscriptOptions::default());
+        let rows: Vec<String> = lines
+            .iter()
+            .map(|line| line.spans.iter().map(|span| span.text.as_str()).collect())
+            .collect();
+        assert_eq!(&rows[..3], ["```rust", "verylongtitle=demo", "  body"]);
+        let mut search = Search::default();
+        search.paste("rust \u{85}");
+        assert_eq!(search.update(&lines, 0), Some(0..1));
+        assert_eq!(search.result(), "1/1");
+        search.highlight(&mut lines, 0..3, &theme);
+        assert!(
+            lines[0]
+                .spans
+                .iter()
+                .any(|span| span.text.contains("rust") && span.bold)
+        );
+        let mut negative = Search::default();
+        negative.paste("rust\u{85}");
+        assert_eq!(negative.update(&lines, 0), None);
+        assert_eq!(negative.result(), "No matches");
     }
 
     #[test]
