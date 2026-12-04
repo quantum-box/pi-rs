@@ -1438,11 +1438,13 @@ adjustment has limited support for escaped keys and tags before the scalar marke
 After validation, the SDK uses libyaml scalar events for two metadata
 corrections. Untagged core numeric scalars such as `0123` and `1e999` do not
 supply a string description or argument hint, including when used through a
-value alias. Alias keys retain SDK behavior. For some keep-chomp scalars
+value alias. Untagged binary literals and signed octal or hexadecimal
+literals used as these fields or their value aliases retain their original
+string spelling. Alias keys retain SDK behavior. For some keep-chomp scalars
 containing only spaces and line breaks, the SDK drops indentation while
 retaining the breaks, including when another key follows. Differences from
 Pi remain for some indented block boundaries, explicit tags, and numeric
-spellings serde_yaml already interprets as numbers.
+spellings outside these cases.
 Reads follow symlinks, are bounded, and fail atomically on unreadable, malformed,
 duplicate-name or missing files; Pi reports warnings and can continue. Expansion
 and automatic command registration remain the host's responsibility.

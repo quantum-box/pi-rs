@@ -161,14 +161,21 @@ fn parse_template(path: &Path, name: &str, text: &str) -> Result<PromptTemplate>
 fn template_metadata(
     value: &serde_yaml::Value,
     field: &str,
-    adjustment: Option<scalar_events::Adjustment>,
+    adjustment: Option<scalar_events::Adjustment<'_>>,
 ) -> Option<String> {
-    let text = value.get(field)?.as_str()?;
+    let value = value.get(field)?;
     match adjustment {
         Some(scalar_events::Adjustment::NonString) => None,
-        Some(scalar_events::Adjustment::BlankLines(count)) => Some("\n".repeat(count)),
-        None if text.is_empty() => None,
-        None => Some(text.to_owned()),
+        Some(scalar_events::Adjustment::RadixString(text)) if value.is_number() => {
+            Some(text.to_owned())
+        }
+        Some(scalar_events::Adjustment::BlankLines(count)) if value.is_string() => {
+            Some("\n".repeat(count))
+        }
+        _ => value
+            .as_str()
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned),
     }
 }
 
