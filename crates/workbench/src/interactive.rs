@@ -16605,6 +16605,59 @@ exit {exit}
     }
 
     #[test]
+    fn saved_and_streaming_fence_labels_wrap_with_search_only_controls() {
+        use super::*;
+        use clap::Parser;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut args = Cli::parse_from(["pi"]);
+        args.workspace = directory.path().to_owned();
+        args.session = directory.path().join("session.jsonl");
+        let source = "```rust\u{85} title=demo\nbody\n```";
+        {
+            let mut session = Session::open(&args.session).unwrap();
+            session
+                .append_user_with_images(source.into(), Vec::new(), None)
+                .unwrap();
+        }
+        let journal = std::fs::read(&args.session).unwrap();
+        let mut view = View::default();
+        view.restore(&args).unwrap();
+        view.streaming = source.into();
+        let saved = view
+            .lines
+            .iter()
+            .find(|entry| entry.markdown(false).is_some())
+            .unwrap()
+            .render(
+                &Theme::system(),
+                12,
+                false,
+                true,
+                TranscriptOptions::default(),
+            );
+        let live = Entry::Assistant(view.streaming_markdown(false)).render(
+            &Theme::system(),
+            12,
+            false,
+            true,
+            TranscriptOptions::default(),
+        );
+        for lines in [saved, live] {
+            let rows: Vec<String> = lines
+                .iter()
+                .map(|line| line.spans.iter().map(|span| span.text.as_str()).collect())
+                .collect();
+            assert!(
+                rows.windows(2)
+                    .any(|pair| pair == ["```rust", "title=demo"]),
+                "{rows:?}"
+            );
+        }
+        assert_eq!(std::fs::read(&args.session).unwrap(), journal);
+    }
+
+    #[test]
     fn restored_mermaid_uses_decoded_fence_info() {
         use super::*;
         use clap::Parser;

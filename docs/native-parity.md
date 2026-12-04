@@ -3290,8 +3290,9 @@ highlighted but TypeScript-specific tokens can differ from Pi's highlighter.
 Fenced code displays the full info string on the opening row, including options
 such as `rust title="demo"`. As in Pi, syntax highlighting uses a recognized
 language name and falls back to the plain code-block color when the full info
-string is unrecognized. Long fence labels wrap at word boundaries. Pi-rs keeps
-its existing Mermaid detection on the parser-decoded first word, including
+string is unrecognized. Long fence labels wrap at word boundaries, including
+labels containing search-only U+0085, which remains searchable and is omitted
+from terminal output. Pi-rs keeps its existing Mermaid detection on the parser-decoded first word, including
 character references such as `mermaid&#32;title=demo`. Pi currently checks
 the undecoded info string.
 [Pi fence renderer](https://github.com/earendil-works/pi/blob/915ef5596ecd4e3c39f6837c9760a08c6d2fccf1/packages/tui/src/components/markdown.ts#L647-L667)
