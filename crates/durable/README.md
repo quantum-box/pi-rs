@@ -20,6 +20,17 @@ checked. Rejections persist nothing, and concurrent admissions recheck their
 policies after a version conflict. A duplicate input request ID is resolved before content validation. The runtime
 does not expose upstream's submit-in-commit API.
 
+For application metadata on a user input, use `input_entry::InputEntry` with
+`submit_with_entry` or `submit_fitted_user_blocks_with_entry`. Its `kind` must
+be nonempty and must not start with `pi.`; optional JSON `data` distinguishes
+an omitted value from `null`. The metadata is part of the same user entry and
+can be read as `SessionMessageEntry::input_entry` in session history. Session
+transactions and task input helpers also accept this metadata; task input helpers
+currently accept text only. As a pi-rs extension, companion RPC accepts an
+optional `durableInputEntry` on input commands and returns it with session
+history entries and retained queued inputs. Requests without it keep the usual
+pi-compatible format.
+
 `Scheduler::abort` durably withdraws queued inputs unless marked `OnAbort::Keep` and fences further local
 dispatch for that conversation; `abort_and_wait` also waits for its workers.
 Queued resets remain. Uncertain dispatched effects require reconciliation, even

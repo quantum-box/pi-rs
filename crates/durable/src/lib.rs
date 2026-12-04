@@ -21,6 +21,7 @@ pub mod extension;
 pub mod foreground_subagent;
 pub mod fork;
 pub mod images;
+pub mod input_entry;
 #[allow(dead_code)] // Storage foundation; not wired into tool execution yet.
 mod keyed_child;
 pub mod keyed_tool;

@@ -5730,3 +5730,400 @@ fn local_reservation_fails_closed_on_malformed_signal_storage() {
     );
     assert!(store.get(binding.as_bytes()).unwrap().is_none());
 }
+
+struct StageInputEntry;
+impl Handler for StageInputEntry {
+    fn run(&self, _: &Task) -> Result<Step, String> {
+        unreachable!()
+    }
+    fn run_with_documents(
+        &self,
+        task: &Task,
+        docs: &mut TaskDocuments<'_>,
+    ) -> Result<Step, String> {
+        if task.checkpoint().phase == "waiting" {
+            return Ok(Step::Succeed(json!(null)));
+        }
+        docs.submit_input_with_entry(
+            Some("entry-request".into()),
+            "task input".into(),
+            AdmissionOptions::default(),
+            Some(SubmissionNotify {
+                task_id: task.id(),
+                key: "entry-settled".into(),
+            }),
+            pi_rs_durable::input_entry::InputEntry {
+                kind: "app.task".into(),
+                data: Some(json!(null)),
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        docs.get(&address()).map_err(|e| e.to_string())?;
+        docs.put(
+            &address(),
+            json!({"committed":true}).as_object().unwrap().clone(),
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(Step::Wait {
+            checkpoint: Checkpoint {
+                phase: "waiting".into(),
+                data: json!(null),
+            },
+            condition: WaitFor::TypedSleep {
+                until_millis: None,
+                signals: vec![submission_settled_signal().key("entry-settled").unwrap()],
+            },
+            children: vec![],
+        })
+    }
+}
+
+#[tokio::test]
+async fn task_input_entry_and_document_commit_atomically_and_reopen() {
+    use std::num::NonZeroUsize;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let (mut h, id) = setup(&path);
+    h.submit(id, None, "first".into()).unwrap();
+    let root = task(id, "hold");
+    let child = descendant(root.id(), "input-entry");
+    let mut registry = Registry::default();
+    registry.register(
+        "hold",
+        true,
+        Hold(std::collections::HashMap::from([(
+            root.id(),
+            vec![child.clone()],
+        )])),
+    );
+    registry.register("input-entry", true, StageInputEntry);
+    let driver = h.start_tasks(registry).unwrap();
+    driver.submit(&root).unwrap();
+    wait_task(&path, child.id(), |s| matches!(s, TaskState::Waiting(_)));
+    let state = h.conversation(id).unwrap();
+    assert_eq!(state.submissions.len(), 2);
+    assert_eq!(state.submissions[1].status, Status::Queued);
+    let store = Store::open(&path).unwrap();
+    assert!(Documents::new(&store).get(&address()).unwrap().is_some());
+    h.resume_conversation(id, &CancellationToken::new())
+        .await
+        .unwrap();
+    wait_task(&path, child.id(), |s| matches!(s, TaskState::Succeeded(_)));
+    driver.shutdown().unwrap();
+    drop(h);
+    let h = Harness::open_paused(&path, options()).unwrap();
+    let page = h
+        .session_messages(
+            &h.session_messages_start(id).unwrap(),
+            NonZeroUsize::new(32).unwrap(),
+        )
+        .unwrap();
+    let entry = page.entries.iter().find(|entry| matches!(&entry.message, pi_rs_core::Message::User { content } if content == "task input")).unwrap().input_entry.as_ref().unwrap();
+    assert_eq!(entry.kind, "app.task");
+    assert_eq!(entry.data, Some(json!(null)));
+    assert!(
+        TaskStore::new(&store)
+            .read_typed_signal(child.id(), &submission_settled_signal(), "entry-settled")
+            .unwrap()
+            .is_some()
+    );
+}
+
+struct FailInputEntry;
+impl Handler for FailInputEntry {
+    fn run(&self, _: &Task) -> Result<Step, String> {
+        unreachable!()
+    }
+    fn run_with_documents(
+        &self,
+        task: &Task,
+        docs: &mut TaskDocuments<'_>,
+    ) -> Result<Step, String> {
+        docs.submit_input_with_entry(
+            Some("entry-rollback".into()),
+            "discard".into(),
+            AdmissionOptions::default(),
+            Some(SubmissionNotify {
+                task_id: task.id(),
+                key: "rollback".into(),
+            }),
+            pi_rs_durable::input_entry::InputEntry {
+                kind: "app.rollback".into(),
+                data: Some(json!(null)),
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        docs.get(&address()).map_err(|e| e.to_string())?;
+        docs.put(
+            &address(),
+            json!({"committed":true}).as_object().unwrap().clone(),
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(Step::Fail("discard".into()))
+    }
+}
+
+#[test]
+fn failed_task_input_entry_rolls_back_input_document_and_notification() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let (h, id) = setup(&path);
+    let mut registry = Registry::default();
+    registry.register("entry-fail", true, FailInputEntry);
+    let driver = h.start_tasks(registry).unwrap();
+    let task = task(id, "entry-fail");
+    driver.submit(&task).unwrap();
+    wait_task(&path, task.id(), |state| {
+        matches!(state, TaskState::Failed(_))
+    });
+    assert!(h.conversation(id).unwrap().submissions.is_empty());
+    let store = Store::open(&path).unwrap();
+    assert!(Documents::new(&store).get(&address()).unwrap().is_none());
+    assert!(
+        TaskStore::new(&store)
+            .read_typed_signal(task.id(), &submission_settled_signal(), "rollback")
+            .unwrap()
+            .is_none()
+    );
+    driver.shutdown().unwrap();
+}
+
+struct RacingInputEntry {
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    staged: std::sync::mpsc::Sender<()>,
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+impl Handler for RacingInputEntry {
+    fn run(&self, _: &Task) -> Result<Step, String> {
+        unreachable!()
+    }
+    fn run_with_documents(&self, _: &Task, docs: &mut TaskDocuments<'_>) -> Result<Step, String> {
+        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        docs.submit_input_with_entry(
+            Some("entry-race".into()),
+            "raced".into(),
+            AdmissionOptions::default(),
+            None,
+            pi_rs_durable::input_entry::InputEntry {
+                kind: "app.race".into(),
+                data: Some(json!({"n":1})),
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        docs.get(&address()).map_err(|e| e.to_string())?;
+        docs.put(
+            &address(),
+            json!({"committed":true}).as_object().unwrap().clone(),
+        )
+        .map_err(|e| e.to_string())?;
+        if call == 0 {
+            self.staged.send(()).map_err(|e| e.to_string())?;
+            self.release
+                .lock()
+                .map_err(|e| e.to_string())?
+                .recv_timeout(Duration::from_secs(10))
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(Step::Succeed(json!(null)))
+    }
+}
+
+#[test]
+fn task_input_entry_retries_conflict_without_duplicate_or_metadata_loss() {
+    use std::num::NonZeroUsize;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let (mut h, id) = setup(&path);
+    let (staged_tx, staged_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut registry = Registry::default();
+    registry.register(
+        "entry-race",
+        true,
+        RacingInputEntry {
+            calls: calls.clone(),
+            staged: staged_tx,
+            release: std::sync::Mutex::new(release_rx),
+        },
+    );
+    let driver = h.start_tasks(registry).unwrap();
+    let task = task(id, "entry-race");
+    driver.submit(&task).unwrap();
+    staged_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    h.submit_write(id, None, "app.concurrent".into(), None)
+        .unwrap();
+    release_tx.send(()).unwrap();
+    wait_task(&path, task.id(), |state| {
+        matches!(state, TaskState::Succeeded(_))
+    });
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    let state = h.conversation(id).unwrap();
+    assert_eq!(state.submissions.len(), 1);
+    assert_eq!(
+        state.submissions[0]
+            .input_entry
+            .as_ref()
+            .unwrap()
+            .entry
+            .kind,
+        "app.race"
+    );
+    let page = h
+        .session_messages(
+            &h.session_messages_start(id).unwrap(),
+            NonZeroUsize::new(32).unwrap(),
+        )
+        .unwrap();
+    let entries: Vec<_> = page
+        .entries
+        .iter()
+        .filter(|entry| entry.input_entry.is_some())
+        .collect();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        entries[0].input_entry.as_ref().unwrap().data,
+        Some(json!({"n":1}))
+    );
+    assert!(
+        Documents::new(&Store::open(&path).unwrap())
+            .get(&address())
+            .unwrap()
+            .is_some()
+    );
+    driver.shutdown().unwrap();
+}
+
+struct CrossSessionInputEntry {
+    target: Uuid,
+}
+impl Handler for CrossSessionInputEntry {
+    fn run(&self, _: &Task) -> Result<Step, String> {
+        unreachable!()
+    }
+    fn run_with_documents(
+        &self,
+        task: &Task,
+        docs: &mut TaskDocuments<'_>,
+    ) -> Result<Step, String> {
+        if task.checkpoint().phase == "waiting" {
+            return Ok(Step::Succeed(json!(null)));
+        }
+        if let Err(error) = docs.submit_input_entry_to_session_conversation(
+            self.target,
+            Some("cross-entry".into()),
+            "cross metadata".into(),
+            AdmissionOptions::default(),
+            Some(SubmissionNotify {
+                task_id: task.id(),
+                key: "cross-entry-settled".into(),
+            }),
+            pi_rs_durable::input_entry::InputEntry {
+                kind: "app.cross".into(),
+                data: Some(json!({"n":7})),
+            },
+        ) {
+            return Ok(Step::Fail(error.to_string()));
+        }
+        Ok(Step::Wait {
+            checkpoint: Checkpoint {
+                phase: "waiting".into(),
+                data: json!(null),
+            },
+            condition: WaitFor::TypedSleep {
+                until_millis: None,
+                signals: vec![
+                    submission_settled_signal()
+                        .key("cross-entry-settled")
+                        .unwrap(),
+                ],
+            },
+            children: vec![],
+        })
+    }
+}
+
+#[tokio::test]
+async fn same_session_task_input_entry_keeps_metadata_and_notifies() {
+    use std::num::NonZeroUsize;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let (mut h, owner, target, _) = cross_setup(&path);
+    let mut registry = Registry::default();
+    registry.register("cross-entry", true, CrossSessionInputEntry { target });
+    let driver = h.start_tasks(registry).unwrap();
+    let child = task(owner, "cross-entry");
+    driver.submit(&child).unwrap();
+    wait_task(&path, child.id(), |state| {
+        matches!(state, TaskState::Waiting(_))
+    });
+    assert!(h.conversation(owner).unwrap().submissions.is_empty());
+    h.resume_conversation(target, &CancellationToken::new())
+        .await
+        .unwrap();
+    wait_task(&path, child.id(), |state| {
+        matches!(state, TaskState::Succeeded(_))
+    });
+    driver.shutdown().unwrap();
+    drop(h);
+    let h = Harness::open_paused(&path, options()).unwrap();
+    let page = h
+        .session_messages(
+            &h.session_messages_start(target).unwrap(),
+            NonZeroUsize::new(32).unwrap(),
+        )
+        .unwrap();
+    let entry = page.entries.iter().find(|entry| matches!(&entry.message, pi_rs_core::Message::User { content } if content == "cross metadata")).unwrap().input_entry.as_ref().unwrap();
+    assert_eq!(entry.kind, "app.cross");
+    assert_eq!(entry.data, Some(json!({"n":7})));
+    let store = Store::open(&path).unwrap();
+    assert!(
+        TaskStore::new(&store)
+            .read_typed_signal(
+                child.id(),
+                &submission_settled_signal(),
+                "cross-entry-settled"
+            )
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn task_input_entry_rejects_a_conversation_outside_the_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let (mut h, owner, _, _) = cross_setup(&path);
+    let outsider = h
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 10,
+        })
+        .unwrap();
+    let mut registry = Registry::default();
+    registry.register(
+        "cross-entry",
+        true,
+        CrossSessionInputEntry { target: outsider },
+    );
+    let driver = h.start_tasks(registry).unwrap();
+    let child = task(owner, "cross-entry");
+    driver.submit(&child).unwrap();
+    wait_task(&path, child.id(), |state| {
+        matches!(state, TaskState::Failed(_))
+    });
+    assert!(h.conversation(owner).unwrap().submissions.is_empty());
+    assert!(h.conversation(outsider).unwrap().submissions.is_empty());
+    assert!(
+        TaskStore::new(&Store::open(&path).unwrap())
+            .read_typed_signal(
+                child.id(),
+                &submission_settled_signal(),
+                "cross-entry-settled"
+            )
+            .unwrap()
+            .is_none()
+    );
+    driver.shutdown().unwrap();
+}

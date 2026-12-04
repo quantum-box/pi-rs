@@ -304,6 +304,14 @@ impl<'a> Transcript<'a> {
         self.prepare_writes(records, false)
     }
 
+    /// Create a transcript and its ordered initial entries atomically.
+    pub(crate) fn prepare_create_batch(
+        &self,
+        records: &[(Value, Option<Vec<MessageContentBlocks>>)],
+    ) -> Result<(Batch, Vec<Cursor>), Error> {
+        self.prepare_writes(records, true)
+    }
+
     fn prepare_writes(
         &self,
         records: &[(Value, Option<Vec<MessageContentBlocks>>)],

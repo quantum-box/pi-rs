@@ -1760,6 +1760,7 @@ fn idle_queue_staging_and_withdrawal_merge_with_stale_worker_commits() {
             &mut |_| Ok(()),
             None,
             None,
+            None,
         )
         .unwrap();
     worker.save(&stale, Expected::Version(version)).unwrap();

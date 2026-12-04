@@ -4978,3 +4978,206 @@ async fn application_entry_fork_preserves_ordered_block_history_after_reopen() {
         blocks
     );
 }
+
+#[tokio::test]
+async fn input_entry_metadata_survives_queue_reopen_and_historical_fork() {
+    use pi_rs_durable::{input_entry::InputEntry, runtime::AdmissionOptions};
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let cancel = CancellationToken::new();
+    let mut h = Harness::open_paused(&path, opts()).unwrap();
+    let root = h
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 128,
+        })
+        .unwrap();
+    let first_entry = InputEntry {
+        kind: "app.first".into(),
+        data: Some(serde_json::Value::Null),
+    };
+    let second_entry = InputEntry {
+        kind: "app.second".into(),
+        data: Some(json!({"n": 2})),
+    };
+    let first_submission = h
+        .submit_with_entry(
+            root,
+            Some("first".into()),
+            "same".into(),
+            AdmissionOptions::default(),
+            first_entry.clone(),
+        )
+        .unwrap();
+    assert!(
+        h.submit_with_entry(
+            root,
+            Some("first".into()),
+            "same".into(),
+            AdmissionOptions::default(),
+            InputEntry {
+                kind: "pi.invalid".into(),
+                data: None
+            }
+        )
+        .is_err()
+    );
+    assert_eq!(
+        h.submit_with_entry(
+            root,
+            Some("first".into()),
+            "changed".into(),
+            AdmissionOptions::default(),
+            second_entry.clone()
+        )
+        .unwrap(),
+        first_submission
+    );
+    h.submit_with_entry(
+        root,
+        Some("second".into()),
+        "same".into(),
+        AdmissionOptions::default(),
+        second_entry.clone(),
+    )
+    .unwrap();
+
+    let page = h
+        .session_messages(
+            &h.session_messages_start(root).unwrap(),
+            NonZeroUsize::new(128).unwrap(),
+        )
+        .unwrap();
+    let users: Vec<_> = page
+        .entries
+        .iter()
+        .filter(|e| matches!(&e.message, Message::User { content } if content == "same"))
+        .collect();
+    assert_eq!(users.len(), 1, "queued input must not yet be placed");
+    assert_eq!(users[0].input_entry.as_ref(), Some(&first_entry));
+    let first_id = users[0].history.id;
+    drop(h);
+
+    let mut h = Harness::open_paused(&path, opts()).unwrap();
+    h.resume(&cancel).await.unwrap();
+    let page = h
+        .session_messages(
+            &h.session_messages_start(root).unwrap(),
+            NonZeroUsize::new(128).unwrap(),
+        )
+        .unwrap();
+    let users: Vec<_> = page
+        .entries
+        .iter()
+        .filter(|e| matches!(&e.message, Message::User { content } if content == "same"))
+        .collect();
+    assert_eq!(users.len(), 2);
+    assert_eq!(users[0].input_entry.as_ref(), Some(&second_entry));
+    assert_eq!(users[1].input_entry.as_ref(), Some(&first_entry));
+    assert_ne!(users[0].history.id, first_id);
+    let fork = h.fork_by_entry_id(root, first_id).unwrap();
+    drop(h);
+
+    let h = Harness::open_paused(&path, opts()).unwrap();
+    let page = h
+        .session_messages(
+            &h.session_messages_start(fork).unwrap(),
+            NonZeroUsize::new(128).unwrap(),
+        )
+        .unwrap();
+    let users: Vec<_> = page
+        .entries
+        .iter()
+        .filter(|e| matches!(&e.message, Message::User { content } if content == "same"))
+        .collect();
+    assert_eq!(users.len(), 1);
+    assert_eq!(users[0].history.id, first_id);
+    assert_eq!(users[0].input_entry.as_ref(), Some(&first_entry));
+}
+
+#[tokio::test]
+async fn input_entry_metadata_survives_compaction_and_checkout() {
+    use pi_rs_durable::{input_entry::InputEntry, runtime::AdmissionOptions};
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let cancel = CancellationToken::new();
+    let mut h = Harness::open_paused(&path, opts()).unwrap();
+    let root = h
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 128,
+        })
+        .unwrap();
+    let metadata = InputEntry {
+        kind: "app.note".into(),
+        data: Some(json!({"n": 1})),
+    };
+    h.submit_with_entry(
+        root,
+        Some("marked".into()),
+        "old".into(),
+        AdmissionOptions::default(),
+        metadata.clone(),
+    )
+    .unwrap();
+    h.resume(&cancel).await.unwrap();
+    h.submit_and_run(root, None, "latest".into(), &cancel)
+        .await
+        .unwrap();
+    let before = h
+        .session_messages(
+            &h.session_messages_start(root).unwrap(),
+            NonZeroUsize::new(32).unwrap(),
+        )
+        .unwrap();
+    let original = before
+        .entries
+        .iter()
+        .find(|entry| entry.input_entry.as_ref() == Some(&metadata))
+        .unwrap()
+        .history
+        .id;
+    assert!(h.request_compaction(root, 0).unwrap());
+    h.resume(&cancel).await.unwrap();
+    drop(h);
+    let mut h = Harness::open_paused(&path, opts()).unwrap();
+    let history = h
+        .session_messages(
+            &h.session_messages_start(root).unwrap(),
+            NonZeroUsize::new(32).unwrap(),
+        )
+        .unwrap();
+    let old = history
+        .entries
+        .iter()
+        .find(|entry| entry.history.id == original)
+        .unwrap();
+    assert_eq!(old.input_entry.as_ref(), Some(&metadata));
+    h.checkout_session_entry(root, original).unwrap();
+    let tree = h
+        .session_tree(&h.session_entries_start(root).unwrap())
+        .unwrap();
+    assert_eq!(tree.leaf_id, Some(original));
+    let fork = h.fork_by_entry_id(root, original).unwrap();
+    let entries = h
+        .session_messages(
+            &h.session_messages_start(fork).unwrap(),
+            NonZeroUsize::new(32).unwrap(),
+        )
+        .unwrap()
+        .entries;
+    assert_eq!(
+        entries
+            .iter()
+            .find(|entry| entry.history.id == original)
+            .unwrap()
+            .input_entry
+            .as_ref(),
+        Some(&metadata)
+    );
+}
