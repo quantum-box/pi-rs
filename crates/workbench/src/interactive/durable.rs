@@ -108,6 +108,7 @@ impl Drop for Companion {
 struct Conversation {
     active: bool,
     submissions: BTreeMap<Uuid, pi_rs::QueuedMessage>,
+    keybindings_warning: Option<String>,
 }
 
 impl Conversation {
@@ -148,6 +149,9 @@ impl Conversation {
                             append_session_reference(view);
                             for message in messages {
                                 append_message(view, message);
+                            }
+                            if let Some(warning) = &self.keybindings_warning {
+                                view.append(&format!("Warning: {warning}"));
                             }
                         }
                     }
@@ -481,6 +485,7 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
     let (keys, keybindings_warning) = Keys::load_with_warning()?;
     if let Some(warning) = keybindings_warning {
         view.append(&format!("Warning: {warning}"));
+        conversation.keybindings_warning = Some(warning);
     }
     let mut watcher = ThemeWatcher::new(&theme);
     let mut terminal = Terminal::enter(
@@ -658,6 +663,24 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keybinding_warning_survives_history_loading() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View::default();
+        let mut conversation = Conversation {
+            keybindings_warning: Some("Invalid keybindings file fixture".into()),
+            ..Default::default()
+        };
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"response", "command":"get_messages", "success":true,
+                "data":{"messages":[]}}),
+        );
+        assert!(view.lines.iter().any(|entry| matches!(entry,
+            Entry::Notice(text) if text.contains("Warning: Invalid keybindings file fixture"))));
+    }
 
     #[test]
     fn runtime_drives_spawned_terminal_tasks() {
