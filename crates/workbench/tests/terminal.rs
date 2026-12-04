@@ -9256,6 +9256,12 @@ fn edit_preview_is_visible_before_the_file_changes_in_both_terminal_modes() {
     use serde_json::json;
     use std::os::unix::fs::PermissionsExt;
 
+    let sgr = regex::Regex::new(r"\x1b\[[0-9;]*m").unwrap();
+    let has_diff = |text: &str| {
+        let plain = sgr.replace_all(text, "");
+        plain.contains("-1 original-value") && plain.contains("+1 updated-value")
+    };
+
     for (mode, expanded, edit_enabled) in [
         ("regular", false, true),
         ("fullscreen", true, true),
@@ -9416,11 +9422,6 @@ else:
         let (mut master, mut process) = spawn_capability_test_terminal(&mut command);
         output_until(&mut master, |text| text.contains("Ctrl+O"));
         master.write_all(b"edit sample file\r").unwrap();
-        let sgr = regex::Regex::new(r"\x1b\[[0-9;]*m").unwrap();
-        let has_diff = |text: &str| {
-            let plain = sgr.replace_all(text, "");
-            plain.contains("-1 original-value") && plain.contains("+1 updated-value")
-        };
         if edit_enabled {
             output_until(&mut master, |text| {
                 has_diff(text) && root.path().join("waiting").exists()
