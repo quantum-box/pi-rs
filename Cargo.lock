@@ -3191,6 +3191,7 @@ dependencies = [
  "unicode-normalization",
  "unicode-segmentation",
  "unicode-width",
+ "unsafe-libyaml",
  "uuid",
  "winapi",
  "windows-sys 0.61.2",
