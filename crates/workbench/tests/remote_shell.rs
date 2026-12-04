@@ -311,7 +311,21 @@ async fn continuous_descendant_output_cannot_starve_post_exit_drain_deadline() {
     });
     let cancellation = CancellationToken::new();
     let context = ShellSpawnContext {
-        command: "yes x & yes y & yes z &".into(),
+        // Wait until all three descendants have started, then have them begin
+        // writing only after this shell exits. This guarantees that observed
+        // output exercises the post-exit drain, even on a loaded runner.
+        command: r#"
+            parent=$$
+            for name in x y z; do
+                (
+                    touch "ready-$name"
+                    while kill -0 "$parent" 2>/dev/null; do sleep .01; done
+                    exec yes "$name"
+                ) &
+            done
+            while [ ! -f ready-x ] || [ ! -f ready-y ] || [ ! -f ready-z ]; do sleep .01; done
+        "#
+        .into(),
         cwd: root.path().to_owned(),
         env: std::env::vars_os().collect(),
     };
