@@ -3287,6 +3287,13 @@ theme's syntax roles, and unknown languages use its plain code-block color.
 Paragraphs are separated from following code blocks as well. TypeScript and
 TSX fences use Syntect's JavaScript grammar as a fallback, so shared syntax is
 highlighted but TypeScript-specific tokens can differ from Pi's highlighter.
+Fenced code displays the full info string on the opening row, including options
+such as `rust title="demo"`. As in Pi, syntax highlighting uses a recognized
+language name and falls back to the plain code-block color when the full info
+string is unrecognized. The Mermaid transformer recognizes the first word.
+[Pi fence renderer](https://github.com/earendil-works/pi/blob/17641b3082a01a55ce03cc9b3096b8aa70a0928a/packages/tui/src/components/markdown.ts#L647-L667)
+[Pi syntax highlighting](https://github.com/earendil-works/pi/blob/17641b3082a01a55ce03cc9b3096b8aa70a0928a/packages/coding-agent/src/modes/interactive/theme/theme.ts#L936-L954)
+
 Empty fenced blocks retain one content row.
 `markdown.codeBlockIndent` sets the terminal prefix on transcript message code rows,
 including code nested in a quote or list. The default is two spaces and an

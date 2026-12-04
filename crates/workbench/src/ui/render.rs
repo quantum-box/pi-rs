@@ -2475,6 +2475,25 @@ fn insert_list_math(
     output
 }
 
+// Pi unescapes punctuation in the info string but displays entity references literally.
+fn fence_info(source: &str) -> String {
+    let opening = source.lines().next().unwrap_or("");
+    let Some(marker @ ('`' | '~')) = opening.chars().next() else {
+        return String::new();
+    };
+    let info = opening.trim_start_matches(marker).trim();
+    let mut chars = info.chars().peekable();
+    let mut label = String::with_capacity(info.len());
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && chars.peek().is_some_and(char::is_ascii_punctuation) {
+            label.extend(chars.next());
+        } else {
+            label.push(ch);
+        }
+    }
+    label
+}
+
 // The parser treats a short closing fence as code until its final marker
 // arrives. Ignore that last display row only at the end of the document.
 fn trim_partial_closing_fence(source: &str, code: &mut String) {
@@ -2820,15 +2839,12 @@ fn markdown_plain_at_depth(
                 })
                 .filter(|&(_, indent)| indent != 0);
                 code = Some(match kind {
-                    CodeBlockKind::Fenced(language) => (
-                        language.split_whitespace().next().unwrap_or("").to_owned(),
-                        true,
-                    ),
+                    CodeBlockKind::Fenced(_) => (fence_info(&text[range.clone()]), true),
                     CodeBlockKind::Indented => (String::new(), false),
                 });
             }
             Event::End(TagEnd::CodeBlock) => {
-                if let Some((language, fenced)) = code.take() {
+                if let Some((info, fenced)) = code.take() {
                     let block_width = width.saturating_sub(
                         item_prefixes
                             .last()
@@ -2839,7 +2855,10 @@ fn markdown_plain_at_depth(
                     }
                     let (art, warning) = if depth == 0
                         && lists.is_empty()
-                        && language.eq_ignore_ascii_case("mermaid")
+                        && info
+                            .split_whitespace()
+                            .next()
+                            .is_some_and(|language| language.eq_ignore_ascii_case("mermaid"))
                     {
                         super::mermaid::render(&code_text, theme, width, mermaid)
                     } else {
@@ -2852,7 +2871,7 @@ fn markdown_plain_at_depth(
                     }
                     lines.extend(wrap(
                         &[Span::themed(
-                            format!("```{language}"),
+                            format!("```{info}"),
                             theme,
                             "mdCodeBlockBorder",
                         )],
@@ -2861,12 +2880,12 @@ fn markdown_plain_at_depth(
                     // Syntect's bundled grammars omit TypeScript and TSX. Use
                     // its JavaScript grammar for their shared syntax.
                     let syntax_language = if matches!(
-                        language.to_ascii_lowercase().as_str(),
+                        info.to_ascii_lowercase().as_str(),
                         "ts" | "typescript" | "tsx"
                     ) {
                         "javascript"
                     } else {
-                        &language
+                        &info
                     };
                     let syntax = SYNTAXES.find_syntax_by_token(syntax_language);
                     let mut highlighter =
@@ -4827,6 +4846,48 @@ mod tests {
                 .any(|span| span.hyperlink.as_deref() == Some("https://example.com"))
         );
     }
+    #[test]
+    fn fenced_code_preserves_full_info_string_and_uses_plain_fallback() {
+        let theme = Theme::parse(include_str!("../../assets/themes/dark.json"), None).unwrap();
+        for (source, expected, body) in [
+            (
+                "~~~  rust title=\"demo\"  \nfn main() {}\n~~~",
+                ["```rust title=\"demo\"", "  fn main() {}", "```"],
+                "fn main() {}",
+            ),
+            (
+                "> ```txt example &amp; a\\+b\n> text\n> ```",
+                ["│ ```txt example &amp; a+b", "│   text", "│ ```"],
+                "text",
+            ),
+            (
+                "- ```text example\n  content\n  ```",
+                ["- ```text example", "    content", "  ```"],
+                "content",
+            ),
+        ] {
+            let lines = markdown(source, &theme, 80);
+            let rows: Vec<String> = lines
+                .iter()
+                .map(|line| line.spans.iter().map(|span| span.text.as_str()).collect())
+                .collect();
+            assert_eq!(rows, expected, "{source}");
+            assert!(
+                lines[0]
+                    .spans
+                    .iter()
+                    .any(|span| span.text.starts_with("```")
+                        && span.color == theme.color("mdCodeBlockBorder"))
+            );
+            assert!(
+                lines[1]
+                    .spans
+                    .iter()
+                    .any(|span| span.text == body && span.color == theme.color("mdCodeBlock"))
+            );
+        }
+    }
+
     #[test]
     fn markdown_partial_closing_fences_keep_their_rows_when_completed() {
         let theme = Theme::parse(include_str!("../../assets/themes/dark.json"), None).unwrap();
