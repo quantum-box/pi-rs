@@ -969,9 +969,10 @@ result = None
 root = pathlib.Path(os.environ["PI_RS_HOME"])
 boundary_gate = (root / "gate-boundary").exists()
 observer_gate = (root / "gate-observer").exists()
+settled_gate = (root / "gate-settled").exists()
 def wait_for_release():
-    (root / "turn-end-started").touch()
-    while not (root / "release-turn-end").exists():
+    (root / "callback-started").touch()
+    while not (root / "release-callback").exists():
         time.sleep(0.02)
 if request["type"] == "describe":
     result = {"id":"selection","dependencies":[],"commands":[],"tools":[],
@@ -985,6 +986,9 @@ elif request["type"] == "turn_end_boundary":
     result = {}
 elif request["type"] == "lifecycle" and request["event"]["type"] == "turn_end":
     if observer_gate:
+        wait_for_release()
+elif request["type"] == "lifecycle" and request["event"]["type"] == "agent_settled":
+    if settled_gate:
         wait_for_release()
 elif request["type"] == "before_tool":
     result = {"allow":True,"reason":None}
@@ -1790,7 +1794,73 @@ fn rpc_shutdown_cancels_a_blocked_structural_turn_end_hook() {
 }
 
 #[cfg(unix)]
-fn check_thinking_during_turn_end(gate: &str, shutdown_while_blocked: bool) {
+#[test]
+fn repeated_rpc_aborts_wait_for_the_same_turn_to_settle() {
+    // This callback runs during settlement and is allowed to finish after
+    // cancellation, so both abort requests reach the same busy worker.
+    let (dir, mut rpc, _, server) = rpc_at_gated_lifecycle_callback("gate-settled");
+    rpc.send(json!({"type":"abort","id":"first-abort"}));
+    rpc.send(json!({"type":"abort","id":"second-abort"}));
+    // The controller answers unknown commands directly. Its response confirms
+    // it has processed both abort requests before the callback is released.
+    rpc.send(json!({"type":"probe","id":"barrier"}));
+    loop {
+        let event = rpc.next();
+        assert_ne!(event["type"], "agent_settled", "{event}");
+        assert_ne!(event["command"], "abort", "{event}");
+        if event["id"] == "barrier" {
+            assert_eq!(
+                event,
+                json!({"type":"response","command":"probe","id":"barrier",
+                "success":false,"error":"Unknown command: probe"})
+            );
+            break;
+        }
+    }
+
+    std::fs::write(dir.path().join("release-callback"), "").unwrap();
+    let mut settled = false;
+    let mut ids = Vec::new();
+    loop {
+        let event = rpc.next();
+        if event["type"] == "agent_settled" {
+            settled = true;
+        }
+        if event["command"] == "abort" {
+            assert!(settled, "{event}");
+            assert_eq!(
+                event,
+                json!({"type":"response","command":"abort","id":event["id"],"success":true})
+            );
+            ids.push(event["id"].clone());
+            if ids.len() == 2 {
+                break;
+            }
+        }
+    }
+    assert_eq!(ids, [json!("first-abort"), json!("second-abort")]);
+    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+    loop {
+        let event = rpc.next();
+        assert_ne!(event["command"], "abort", "{event}");
+        if event["id"] == "shutdown" {
+            assert_eq!(event["success"], true, "{event}");
+            break;
+        }
+    }
+    assert!(rpc.child.wait().unwrap().success());
+    server.join().unwrap();
+}
+
+#[cfg(unix)]
+fn rpc_at_gated_lifecycle_callback(
+    gate: &str,
+) -> (
+    tempfile::TempDir,
+    Rpc,
+    std::path::PathBuf,
+    std::thread::JoinHandle<()>,
+) {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join(gate), "").unwrap();
     let model = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1836,14 +1906,22 @@ fn check_thinking_during_turn_end(gate: &str, shutdown_while_blocked: bool) {
         ],
     );
     rpc.send(json!({"type":"prompt","id":"prompt","message":"finish a turn"}));
-    let wait_file = |file: &str| {
-        let deadline = Instant::now() + Duration::from_secs(6);
-        while !dir.path().join(file).exists() {
-            assert!(Instant::now() < deadline, "{gate} did not create {file}");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    };
-    wait_file("turn-end-started");
+    wait_for_callback_file(dir.path(), gate, "callback-started");
+    (dir, rpc, session, server)
+}
+
+#[cfg(unix)]
+fn wait_for_callback_file(root: &std::path::Path, gate: &str, file: &str) {
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while !root.join(file).exists() {
+        assert!(Instant::now() < deadline, "{gate} did not create {file}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(unix)]
+fn check_thinking_during_turn_end(gate: &str, shutdown_while_blocked: bool) {
+    let (dir, mut rpc, session, server) = rpc_at_gated_lifecycle_callback(gate);
     rpc.send(json!({"type":"set_thinking_level","id":"thinking","level":"high"}));
     let deadline = Instant::now() + Duration::from_secs(4);
     let mut committed = false;
@@ -1865,10 +1943,10 @@ fn check_thinking_during_turn_end(gate: &str, shutdown_while_blocked: bool) {
             break;
         }
     }
-    wait_file("selections.jsonl");
+    wait_for_callback_file(dir.path(), gate, "selections.jsonl");
     std::fs::write(dir.path().join("release-hook"), "").unwrap();
     if !shutdown_while_blocked {
-        std::fs::write(dir.path().join("release-turn-end"), "").unwrap();
+        std::fs::write(dir.path().join("release-callback"), "").unwrap();
         loop {
             if rpc.next()["type"] == "agent_settled" {
                 break;
@@ -1882,7 +1960,7 @@ fn check_thinking_during_turn_end(gate: &str, shutdown_while_blocked: bool) {
             .events
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .unwrap_or_else(|error| {
-                std::fs::write(dir.path().join("release-turn-end"), "").unwrap();
+                std::fs::write(dir.path().join("release-callback"), "").unwrap();
                 panic!("{gate} delayed shutdown after acknowledging thinking: {error}");
             });
         if event["id"] == "shutdown" {
@@ -1895,7 +1973,7 @@ fn check_thinking_during_turn_end(gate: &str, shutdown_while_blocked: bool) {
     let saved = pi_rs::Session::snapshot(&session).unwrap();
     assert_eq!(saved.model_selection().unwrap().1.as_deref(), Some("high"));
     if shutdown_while_blocked {
-        assert!(!dir.path().join("release-turn-end").exists());
+        assert!(!dir.path().join("release-callback").exists());
         let plan = saved
             .records()
             .iter()

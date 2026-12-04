@@ -74,7 +74,7 @@ pub(super) fn run(
         }
     });
     let mut worker: Option<Worker> = None;
-    let mut pending_abort: Option<Value> = None;
+    let mut pending_aborts = Vec::new();
     let mut pending_bash: Option<Value> = None;
     let mut pending_compact: Option<Value> = None;
     let mut pending_queries: Vec<Value> = Vec::new();
@@ -207,7 +207,7 @@ pub(super) fn run(
                 forward_event(
                     event,
                     &mut active.busy,
-                    &mut pending_abort,
+                    &mut pending_aborts,
                     &mut pending_bash,
                     &mut pending_compact,
                     &mut stream,
@@ -231,7 +231,7 @@ pub(super) fn run(
                     forward_event(
                         event,
                         &mut finished.busy,
-                        &mut pending_abort,
+                        &mut pending_aborts,
                         &mut pending_bash,
                         &mut pending_compact,
                         &mut stream,
@@ -293,7 +293,7 @@ pub(super) fn run(
                     emit(json!({"type":"agent_settled","aborted":stream.aborted()}))?;
                 }
                 stream.reset();
-                if let Some(request) = pending_abort.take() {
+                for request in pending_aborts.drain(..) {
                     response(&request, Ok(None))?;
                 }
                 if let Some(request) = pending_bash.take() {
@@ -694,13 +694,13 @@ pub(super) fn run(
             continue;
         }
         if request["type"] == "abort" && worker.as_ref().is_some_and(|worker| worker.busy) {
-            if pending_abort.is_some() {
-                response(&request, Err(Error::Config("abort already pending".into())))?;
-            } else if let Some(active) = &mut worker {
-                match active.send(json!({"type":"cancel"})) {
-                    Ok(()) => pending_abort = Some(request),
-                    Err(error) => response(&request, Err(error))?,
-                }
+            if pending_aborts.is_empty()
+                && let Some(active) = &mut worker
+                && let Err(error) = active.send(json!({"type":"cancel"}))
+            {
+                response(&request, Err(error))?;
+            } else {
+                pending_aborts.push(request);
             }
             continue;
         }
@@ -2722,7 +2722,7 @@ fn manual_compaction_end(response: &Value, aborted: bool) -> Value {
 fn forward_event(
     event: Value,
     busy: &mut bool,
-    pending_abort: &mut Option<Value>,
+    pending_aborts: &mut Vec<Value>,
     pending_bash: &mut Option<Value>,
     pending_compact: &mut Option<Value>,
     stream: &mut super::rpc_events::Stream,
@@ -2761,7 +2761,7 @@ fn forward_event(
             *busy = false;
             emit(manual_compaction_end(&event, stream.aborted()))?;
             emit(event)?;
-            if let Some(request) = pending_abort.take() {
+            for request in pending_aborts.drain(..) {
                 response(&request, Ok(None))?;
             }
             Ok(())
@@ -2840,7 +2840,7 @@ fn forward_event(
                 )?;
             }
             stream.reset();
-            if let Some(request) = pending_abort.take() {
+            for request in pending_aborts.drain(..) {
                 response(&request, Ok(None))?;
             }
             Ok(())
@@ -4213,7 +4213,7 @@ mod tests {
     #[test]
     fn compaction_stays_busy_until_its_completion_response() {
         let mut busy = true;
-        let mut abort = Some(json!({"type":"abort","id":"during-compaction"}));
+        let mut abort = vec![json!({"type":"abort","id":"during-compaction"})];
         let mut bash = None;
         let mut compact = Some(json!({"type":"compact","id":"focus"}));
         let mut stream = super::super::rpc_events::Stream::default();
@@ -4230,7 +4230,7 @@ mod tests {
         .unwrap();
         assert!(busy);
         assert!(compact.is_some());
-        assert_eq!(abort.as_ref().unwrap()["id"], "during-compaction");
+        assert_eq!(abort[0]["id"], "during-compaction");
         let response = json!({
             "type": "response", "command": "compact", "id": "focus",
             "success": true, "data": {"summary": "done"},
@@ -4247,7 +4247,7 @@ mod tests {
         .unwrap();
         assert!(!busy);
         assert!(compact.is_none());
-        assert!(abort.is_none());
+        assert!(abort.is_empty());
     }
 
     #[test]

@@ -854,6 +854,11 @@ may behave differently. Other JavaScript date parsing edge cases
 remain open. Entries whose parent is missing or points to themselves appear as
 roots.
 
+When multiple RPC `abort` requests arrive during the same cancellation, each
+receives a success response with its own request ID after the operation
+settles. During a prompt, the `agent_settled` event precedes these responses.
+The responses omit `data`.
+
 RPC manual compaction emits `compaction_start` and `compaction_end` before
 the command response. Failures use Pi's event diagnostic, and cancellation
 reports `aborted: true` without `errorMessage`. A pending `abort` response
