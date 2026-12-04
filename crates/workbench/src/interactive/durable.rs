@@ -257,6 +257,13 @@ impl Conversation {
         let completed: Vec<&Value> = pending
             .iter()
             .filter_map(|event| {
+                if watermark.is_some()
+                    && event["type"] == "message_end"
+                    && event["message"]["role"] == "assistant"
+                    && event["durableCommitted"].as_bool().is_some()
+                {
+                    return None;
+                }
                 if let (Some(sequence), Some(watermark)) =
                     (event["durableUserEventSequence"].as_u64(), watermark)
                     && sequence > watermark
@@ -290,6 +297,18 @@ impl Conversation {
             .unwrap_or(0);
         let mut remaining = overlap;
         for event in pending {
+            if watermark.is_some()
+                && event["type"] == "message_end"
+                && event["message"]["role"] == "assistant"
+                && let Some(committed) = event["durableCommitted"].as_bool()
+            {
+                if committed {
+                    view.streaming.clear();
+                } else {
+                    self.event(view, args, event);
+                }
+                continue;
+            }
             if event["type"] == "message_start"
                 && event["message"]["role"] == "user"
                 && let (Some(sequence), Some(watermark)) =
@@ -794,6 +813,54 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transient_assistant_is_not_deduplicated_against_equal_history() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View::default();
+        let mut conversation = Conversation {
+            awaiting_history: true,
+            ..Default::default()
+        };
+        let message = json!({"role":"assistant","content":[{"type":"text","text":"same"}],"timestamp":0,"stopReason":"error"});
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"message_end","message":message,"durableCommitted":false}),
+        );
+        conversation.event(&mut view, &mut args, json!({"type":"response","command":"get_messages","success":true,"data":{"messages":[message],"durableUserEventWatermark":0}}));
+        assert_eq!(
+            view.lines
+                .iter()
+                .filter(|row| matches!(row, Entry::Assistant(_)))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn committed_assistant_is_not_replayed_after_history() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View::default();
+        let mut conversation = Conversation {
+            awaiting_history: true,
+            ..Default::default()
+        };
+        let message = json!({"role":"assistant","content":[{"type":"text","text":"done"}],"timestamp":0,"stopReason":"stop"});
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"message_end","message":message,"durableCommitted":true}),
+        );
+        conversation.event(&mut view, &mut args, json!({"type":"response","command":"get_messages","success":true,"data":{"messages":[message],"durableUserEventWatermark":0}}));
+        assert_eq!(
+            view.lines
+                .iter()
+                .filter(|row| matches!(row, Entry::Assistant(_)))
+                .count(),
+            1
+        );
+    }
 
     #[test]
     fn snapshot_input_suppresses_later_event_by_submission_identity() {

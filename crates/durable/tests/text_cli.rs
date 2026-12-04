@@ -226,6 +226,9 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(saw_rpc_progress);
+    assert!(rpc_frames.iter().any(|frame| frame["type"] == "message_end"
+        && frame["message"]["role"] == "assistant"
+        && frame["durableCommitted"] == true));
     assert_eq!(rpc_frames[0]["id"], "status");
     assert_eq!(rpc_frames[0]["data"]["sessionId"], id);
     assert_eq!(rpc_frames[1]["id"], "history");
@@ -306,6 +309,9 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
     let mut acknowledged = false;
     for line in stdout.lines() {
         let frame: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        if frame["type"] == "message_end" && frame["message"]["role"] == "assistant" {
+            assert_eq!(frame["durableCommitted"], false);
+        }
         if frame["assistantMessageEvent"]["type"] == "text_delta" && !sent_abort {
             assert_eq!(
                 frame["assistantMessageEvent"]["delta"],

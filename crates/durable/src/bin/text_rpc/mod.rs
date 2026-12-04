@@ -169,7 +169,9 @@ impl Turn {
             });
             message["errorMessage"] = json!(reason);
         }
-        emit(&json!({"type":"message_end","message":message}))?;
+        emit(
+            &json!({"type":"message_end","message":message,"durableCommitted":failure.is_none()}),
+        )?;
         self.partial.clear();
         self.assistant_open = false;
         self.attempt = None;
