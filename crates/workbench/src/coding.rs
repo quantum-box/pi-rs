@@ -1921,12 +1921,12 @@ pub fn preview_local_edit(
             use std::os::unix::fs::OpenOptionsExt;
             options.custom_flags(libc::O_NONBLOCK);
         }
-        let file = options.open(path).map_err(access_error)?;
+        let mut file = options.open(path).map_err(access_error)?;
         if !file.metadata()?.is_file() {
             return Err(Error::Config("expected a regular text file".into()));
         }
         let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut &file, &mut bytes)?;
+        file.read_to_end(&mut bytes)?;
         let original =
             String::from_utf8(bytes).map_err(|error| Error::Config(error.to_string()))?;
         let (edited, _) = crate::text_edit::apply(&original, &args)?;
