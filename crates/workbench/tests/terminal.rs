@@ -748,9 +748,11 @@ for line in sys.stdin:
         print(json.dumps({'type':'response','command':'get_state','success':True,'data':{'sessionId':'00000000-0000-0000-0000-000000000001'}}), flush=True)
         open(os.environ['TEST_STATE_READY'], 'w').close()
     elif request['type'] == 'get_messages':
+        live = {'role':'user','content':[{'type':'text','text':'LIVE_OVERLAP'}]}
+        print(json.dumps({'type':'message_start','message':live}), flush=True)
         while not os.path.exists(os.environ['TEST_RELEASE_HISTORY']):
             time.sleep(0.01)
-        print(json.dumps({'type':'response','command':'get_messages','success':True,'data':{'messages':[{'role':'user','content':[{'type':'text','text':'FIRST_HISTORY'}]},{'role':'user','content':[{'type':'text','text':'SECOND_HISTORY'}]},{'role':'user','content':[{'type':'text','text':'THIRD_HISTORY'}]}]}}), flush=True)
+        print(json.dumps({'type':'response','command':'get_messages','success':True,'data':{'messages':[{'role':'user','content':[{'type':'text','text':'FIRST_HISTORY'}]},{'role':'user','content':[{'type':'text','text':'SECOND_HISTORY'}]},{'role':'user','content':[{'type':'text','text':'THIRD_HISTORY'}]}, live]}}), flush=True)
 "##).unwrap();
         std::fs::set_permissions(&companion, std::fs::Permissions::from_mode(0o755)).unwrap();
         let gate = root.path().join("release");
@@ -769,6 +771,10 @@ for line in sys.stdin:
                 && text.contains("Durable session ID 00000000-0000-0000-0000-000000000001");
             if ready && mode == "regular" {
                 assert!(!text.contains("\x1b[3J"), "scrollback cleared: {text:?}");
+                assert!(
+                    !text.contains("LIVE_OVERLAP"),
+                    "live message preceded history: {text:?}"
+                );
                 assert_eq!(
                     text.matches("Invalid keybindings file").count(),
                     usize::from(invalid_keys)
@@ -790,14 +796,26 @@ for line in sys.stdin:
                     "warning repeated: {text:?}"
                 );
             }
-            let complete = ["FIRST_HISTORY", "SECOND_HISTORY", "THIRD_HISTORY"]
-                .iter()
-                .all(|part| text.contains(part))
+            let complete = [
+                "FIRST_HISTORY",
+                "SECOND_HISTORY",
+                "THIRD_HISTORY",
+                "LIVE_OVERLAP",
+            ]
+            .iter()
+            .all(|part| text.contains(part))
                 && (mode != "fullscreen" || text.contains("Invalid keybindings file"));
             if complete && mode == "fullscreen" {
                 assert_eq!(
                     text.matches("Invalid keybindings file").count(),
                     1,
+                    "{text}"
+                );
+            }
+            if complete {
+                assert_eq!(text.matches("LIVE_OVERLAP").count(), 1, "{text}");
+                assert!(
+                    text.find("THIRD_HISTORY") < text.find("LIVE_OVERLAP"),
                     "{text}"
                 );
             }

@@ -109,6 +109,8 @@ struct Conversation {
     active: bool,
     submissions: BTreeMap<Uuid, pi_rs::QueuedMessage>,
     keybindings_warning: Option<String>,
+    awaiting_history: bool,
+    pending_events: Vec<Value>,
 }
 
 impl Conversation {
@@ -117,6 +119,12 @@ impl Conversation {
     }
 
     fn event(&mut self, view: &mut View, args: &mut Cli, event: Value) {
+        if self.awaiting_history
+            && matches!(event["type"].as_str(), Some("message_start" | "message_update" | "message_end" | "tool_execution_start" | "tool_execution_update" | "tool_execution_end"))
+        {
+            self.pending_events.push(event);
+            return;
+        }
         match event["type"].as_str() {
             Some("response") => {
                 let pending = event["id"]
@@ -124,6 +132,9 @@ impl Conversation {
                     .and_then(|id| Uuid::parse_str(id).ok())
                     .and_then(|id| self.submissions.remove(&id));
                 if event["success"] != true {
+                    if event["command"] == "get_messages" {
+                        self.finish_history(view, args, &[]);
+                    }
                     if let Some(pending) = pending {
                         restore_draft(view, pending);
                     }
@@ -160,6 +171,9 @@ impl Conversation {
                             if !preserve_scrollback && let Some(warning) = &self.keybindings_warning {
                                 view.append(&format!("Warning: {warning}"));
                             }
+                            self.finish_history(view, args, messages);
+                        } else {
+                            self.finish_history(view, args, &[]);
                         }
                     }
                     Some("prompt") if event["data"]["disposition"] == "started" => {
@@ -193,6 +207,31 @@ impl Conversation {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn finish_history(&mut self, view: &mut View, args: &mut Cli, history: &[Value]) {
+        self.awaiting_history = false;
+        let pending = std::mem::take(&mut self.pending_events);
+        let completed: Vec<&Value> = pending.iter().filter_map(|event| {
+            match (event["type"].as_str(), event["message"]["role"].as_str()) {
+                (Some("message_start"), Some("user")) | (Some("message_end"), Some("assistant")) => Some(&event["message"]),
+                _ => None,
+            }
+        }).collect();
+        let overlap = (0..=completed.len().min(history.len())).rev().find(|&count| {
+            history[history.len() - count..].iter().zip(&completed[..count]).all(|(a, b)| a == *b)
+        }).unwrap_or(0);
+        let mut remaining = overlap;
+        for event in pending {
+            let completed = matches!((event["type"].as_str(), event["message"]["role"].as_str()),
+                (Some("message_start"), Some("user")) | (Some("message_end"), Some("assistant")));
+            if completed && remaining > 0 {
+                remaining -= 1;
+                if event["message"]["role"] == "assistant" { view.streaming.clear(); }
+                continue;
+            }
+            self.event(view, args, event);
         }
     }
 
@@ -479,7 +518,7 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
     worker.send(json!({"type":"get_state"}))?;
     worker.send(json!({"type":"get_messages"}))?;
     let mut view = prepare_view(&mut args)?;
-    let mut conversation = Conversation::default();
+    let mut conversation = Conversation { awaiting_history: true, ..Default::default() };
     #[cfg(any(unix, windows))]
     let _pending_colors = crate::ui::theme::PendingTerminalColors::new();
     let mut theme = load_resolved_theme(
