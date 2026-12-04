@@ -1919,12 +1919,39 @@ pub trait BashOperations: Send + Sync {
 pub fn create_local_bash_operations(shell_path: Option<&str>) -> Arc<dyn BashOperations> {
     Arc::new(LocalBashOperations {
         shell: ShellConfig::new(shell_path, None),
+        #[cfg(all(test, unix))]
+        drain_observation: None,
     })
 }
 
+#[cfg(all(test, unix))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DrainReason {
+    Idle,
+    Maximum,
+}
+
+#[cfg(all(test, unix))]
+#[derive(Clone, Copy)]
+struct DrainObservation {
+    reason: DrainReason,
+    maximum_interval: Duration,
+    last_activity: std::time::Instant,
+    finished: std::time::Instant,
+}
+
+#[cfg(all(test, unix))]
+type DrainObserver = std::sync::Arc<std::sync::Mutex<Option<DrainObservation>>>;
+
 struct LocalBashOperations {
     shell: ShellConfig,
+    #[cfg(all(test, unix))]
+    drain_observation: Option<DrainObserver>,
 }
+
+#[cfg(all(test, unix))]
+#[path = "continuous_drain_tests.rs"]
+mod continuous_drain_tests;
 
 async fn check_local_shell_cwd(
     cwd: &Path,
@@ -2015,6 +2042,12 @@ impl BashOperations for LocalBashOperations {
         let mut shell_exit = None;
         let mut drain_deadline = None;
         let mut drain_max = None;
+        #[cfg(all(test, unix))]
+        let mut last_activity = std::time::Instant::now();
+        #[cfg(all(test, unix))]
+        let mut drain_reason = None;
+        #[cfg(all(test, unix))]
+        let mut maximum_interval = None;
         'drain: while shell_exit.is_none() || stdout_open || stderr_open {
             tokio::select! {
                 biased;
@@ -2027,14 +2060,29 @@ impl BashOperations for LocalBashOperations {
                 },
                 result = process.wait(), if shell_exit.is_none() => {
                     shell_exit = Some((result?, spawned_at.elapsed()));
+                    #[cfg(all(test, unix))]
+                    { last_activity = std::time::Instant::now(); }
                     drain_deadline = Some(tokio::time::Instant::now() + SHELL_POST_EXIT_IDLE);
-                    drain_max = Some(tokio::time::Instant::now() + SHELL_POST_EXIT_MAX);
+                    let max_started = tokio::time::Instant::now();
+                    drain_max = Some(max_started + SHELL_POST_EXIT_MAX);
+                    #[cfg(all(test, unix))]
+                    { maximum_interval = drain_max.map(|deadline| deadline.duration_since(max_started)); }
                 },
-                _ = async { match drain_deadline { Some(deadline) => tokio::time::sleep_until(deadline).await, None => std::future::pending().await } } => break,
-                _ = async { match drain_max { Some(deadline) => tokio::time::sleep_until(deadline).await, None => std::future::pending().await } } => break,
+                _ = async { match drain_deadline { Some(deadline) => tokio::time::sleep_until(deadline).await, None => std::future::pending().await } } => {
+                    #[cfg(all(test, unix))]
+                    { drain_reason = Some(DrainReason::Idle); }
+                    break;
+                },
+                _ = async { match drain_max { Some(deadline) => tokio::time::sleep_until(deadline).await, None => std::future::pending().await } } => {
+                    #[cfg(all(test, unix))]
+                    { drain_reason = Some(DrainReason::Maximum); }
+                    break;
+                },
                 count = stdout.read(&mut stdout_buffer), if stdout_open => {
                     let count = count?; stdout_open = count != 0;
                     if count != 0 {
+                        #[cfg(all(test, unix))]
+                        { last_activity = std::time::Instant::now(); }
                         if shell_exit.is_some() { drain_deadline = Some(tokio::time::Instant::now() + SHELL_POST_EXIT_IDLE); }
                         loop {
                             tokio::select! {
@@ -2048,10 +2096,19 @@ impl BashOperations for LocalBashOperations {
                                 },
                                 result = process.wait(), if shell_exit.is_none() => {
                                     shell_exit = Some((result?, spawned_at.elapsed()));
+                                    #[cfg(all(test, unix))]
+                                    { last_activity = std::time::Instant::now(); }
                                     drain_deadline = Some(tokio::time::Instant::now() + SHELL_POST_EXIT_IDLE);
-                                    drain_max = Some(tokio::time::Instant::now() + SHELL_POST_EXIT_MAX);
+                                    let max_started = tokio::time::Instant::now();
+                                    drain_max = Some(max_started + SHELL_POST_EXIT_MAX);
+                                    #[cfg(all(test, unix))]
+                                    { maximum_interval = drain_max.map(|deadline| deadline.duration_since(max_started)); }
                                 },
-                                _ = async { match drain_max { Some(deadline) => tokio::time::sleep_until(deadline).await, None => std::future::pending().await } } => break 'drain,
+                                _ = async { match drain_max { Some(deadline) => tokio::time::sleep_until(deadline).await, None => std::future::pending().await } } => {
+                                    #[cfg(all(test, unix))]
+                                    { drain_reason = Some(DrainReason::Maximum); }
+                                    break 'drain;
+                                },
                                 result = output.send(stdout_buffer[..count].to_vec()) => {
                                     if result.is_err() { return Err(Error::Cancelled); }
                                     break;
@@ -2063,6 +2120,8 @@ impl BashOperations for LocalBashOperations {
                 count = stderr.read(&mut stderr_buffer), if stderr_open => {
                     let count = count?; stderr_open = count != 0;
                     if count != 0 {
+                        #[cfg(all(test, unix))]
+                        { last_activity = std::time::Instant::now(); }
                         if shell_exit.is_some() { drain_deadline = Some(tokio::time::Instant::now() + SHELL_POST_EXIT_IDLE); }
                         loop {
                             tokio::select! {
@@ -2076,10 +2135,19 @@ impl BashOperations for LocalBashOperations {
                                 },
                                 result = process.wait(), if shell_exit.is_none() => {
                                     shell_exit = Some((result?, spawned_at.elapsed()));
+                                    #[cfg(all(test, unix))]
+                                    { last_activity = std::time::Instant::now(); }
                                     drain_deadline = Some(tokio::time::Instant::now() + SHELL_POST_EXIT_IDLE);
-                                    drain_max = Some(tokio::time::Instant::now() + SHELL_POST_EXIT_MAX);
+                                    let max_started = tokio::time::Instant::now();
+                                    drain_max = Some(max_started + SHELL_POST_EXIT_MAX);
+                                    #[cfg(all(test, unix))]
+                                    { maximum_interval = drain_max.map(|deadline| deadline.duration_since(max_started)); }
                                 },
-                                _ = async { match drain_max { Some(deadline) => tokio::time::sleep_until(deadline).await, None => std::future::pending().await } } => break 'drain,
+                                _ = async { match drain_max { Some(deadline) => tokio::time::sleep_until(deadline).await, None => std::future::pending().await } } => {
+                                    #[cfg(all(test, unix))]
+                                    { drain_reason = Some(DrainReason::Maximum); }
+                                    break 'drain;
+                                },
                                 result = output.send(stderr_buffer[..count].to_vec()) => {
                                     if result.is_err() { return Err(Error::Cancelled); }
                                     break;
@@ -2089,6 +2157,15 @@ impl BashOperations for LocalBashOperations {
                     }
                 },
             }
+        }
+        #[cfg(all(test, unix))]
+        if let (Some(observer), Some(reason)) = (&self.drain_observation, drain_reason) {
+            *observer.lock().unwrap() = Some(DrainObservation {
+                reason,
+                maximum_interval: maximum_interval.expect("maximum deadline set"),
+                last_activity,
+                finished: std::time::Instant::now(),
+            });
         }
         if let Some(task) = input_task {
             task.abort();
