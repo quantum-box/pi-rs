@@ -768,9 +768,11 @@ mod strict_argument_tests {
                     tool,
                     args,
                     context,
+                    guard: _guard,
                     ..
                 } => {
                     assert!(!deny);
+                    assert!(!context.cancellation.is_cancelled());
                     assert!(matches!(
                         tool.tool.invoke(args, context).await,
                         Outcome::Succeeded(_)
