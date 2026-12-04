@@ -8528,6 +8528,9 @@ so a GUI can report the failure and keep the user's original input.
 from explicitly granted absolute files without parent components. It shares schema validation and color
 resolution with the interactive frontend and exposes each name, source path and
 resolved color roles without selecting a theme or probing the terminal.
+Palette indices use the numeric value of a JSON number, including integral
+decimal and exponent spellings such as `16.0` and `2.55e2`, whether supplied
+as a color or through a theme variable. Indices must be integers in 0–255.
 `ThemeReadGrants::load_with_directories` also accepts explicitly granted absolute
 directories without parent components. As in Pi's
 [explicit theme directory loader](https://github.com/earendil-works/pi/blob/c11a73bfba1310dc4075ad836254ea87003f409b/packages/coding-agent/src/core/resource-loader.ts#L1126),
