@@ -342,6 +342,35 @@ fn continuous_drain_writer_fixture() {
 }
 
 #[cfg(unix)]
+fn writer_output_interrupted(times: &[u64], release: u64, finished: u64) -> bool {
+    const IDLE_PERIOD_NS: u64 = 100_000_000;
+    times.windows(2).any(|pair| {
+        let gap_start = pair[0].max(release);
+        let gap_end = pair[1].min(finished);
+        gap_end.saturating_sub(gap_start) >= IDLE_PERIOD_NS
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn writer_gap_counts_only_time_between_release_and_completion() {
+    let ms = 1_000_000;
+    assert!(!writer_output_interrupted(&[0, 101 * ms], 0, 3 * ms));
+    assert!(!writer_output_interrupted(
+        &[0, 200 * ms],
+        150 * ms,
+        200 * ms
+    ));
+    assert!(!writer_output_interrupted(&[0, 99 * ms], 0, 200 * ms));
+    assert!(writer_output_interrupted(&[0, 100 * ms], 0, 100 * ms));
+    assert!(writer_output_interrupted(
+        &[0, 250 * ms],
+        100 * ms,
+        200 * ms
+    ));
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn continuous_descendant_output_cannot_starve_post_exit_drain_deadline() {
     use std::time::{Duration, Instant};
@@ -628,13 +657,9 @@ async fn continuous_descendant_output_cannot_starve_post_exit_drain_deadline() {
 
     if !sustained(&mut after_exit) {
         all_source_times.sort_unstable();
-        // A source gap of one idle period can end the drain even if the
-        // writers resumed just before the backend task recorded completion.
-        const IDLE_PERIOD_NS: u64 = 100_000_000;
-        let interrupted = all_source_times.windows(2).any(|pair| {
-            let gap_start = pair[0].max(release_source_time);
-            gap_start <= finished_source_time && pair[1].saturating_sub(gap_start) >= IDLE_PERIOD_NS
-        });
+        // Only the portion before backend completion can explain an idle drain.
+        let interrupted =
+            writer_output_interrupted(&all_source_times, release_source_time, finished_source_time);
         if interrupted {
             panic!("fixture writers had an output gap while output was draining");
         }
