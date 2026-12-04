@@ -4335,7 +4335,11 @@ impl View {
             if name == "edit" && *failed {
                 for part in std::mem::take(parts) {
                     if let ToolPart::EditPreview { text, is_error } = &part {
-                        if *is_error && *text == *output {
+                        let diagnostic = match outcome {
+                            pi_rs::Outcome::Failed(reason) => reason.as_str(),
+                            _ => output.as_str(),
+                        };
+                        if *is_error && text == diagnostic {
                             output.clear();
                         }
                         rendered_parts.push(part);
