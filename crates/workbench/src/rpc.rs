@@ -82,6 +82,8 @@ pub(super) fn run(
     let mut pending_modes: Vec<PendingMode> = Vec::new();
     let mut pending_thinking: Option<PendingThinking> = None;
     let mut live_prompt = false;
+    let mut agent_settling = false;
+    let mut pending_shutdown = None;
     let mut shutdown_waiting = false;
     let mut mode_worker_pid = None;
     let mut model_queries: Vec<(Value, mpsc::Receiver<Result<Value>>)> = Vec::new();
@@ -192,8 +194,14 @@ pub(super) fn run(
                 acknowledge(&mut pending_queries, &event);
                 acknowledge(&mut pending_inputs, &event);
                 match event["type"].as_str() {
-                    Some("agent_preparing") => live_prompt = true,
+                    Some("agent_preparing") => {
+                        live_prompt = true;
+                        agent_settling = false;
+                    }
+                    Some("agent_running") => agent_settling = false,
+                    Some("agent_settling") => agent_settling = true,
                     Some("agent_settled") => {
+                        agent_settling = false;
                         live_prompt = false;
                         active.retrying = false;
                     }
@@ -306,6 +314,13 @@ pub(super) fn run(
                 }
             }
         }
+        if pending_aborts.is_empty()
+            && let Some(request) = pending_shutdown.take()
+        {
+            drop(worker.take());
+            response(&request, Ok(None))?;
+            break;
+        }
         // Keep a following session change from replacing the discovery worker.
         if !pending_queries.is_empty() {
             std::thread::sleep(Duration::from_millis(20));
@@ -340,7 +355,8 @@ pub(super) fn run(
                         && transition.is_none()
                         && deferred.is_empty()
                         && pending_modes.is_empty()
-                        && pending_thinking.is_none() =>
+                        && pending_thinking.is_none()
+                        && pending_aborts.is_empty() =>
                 {
                     break;
                 }
@@ -694,6 +710,10 @@ pub(super) fn run(
             continue;
         }
         if request["type"] == "abort" && worker.as_ref().is_some_and(|worker| worker.busy) {
+            if agent_settling && pending_compact.is_none() {
+                response(&request, Ok(None))?;
+                continue;
+            }
             if pending_aborts.is_empty()
                 && let Some(active) = &mut worker
                 && let Err(error) = active.send(json!({"type":"cancel"}))
@@ -705,6 +725,11 @@ pub(super) fn run(
             continue;
         }
         if request["type"] == "shutdown" {
+            if !pending_aborts.is_empty() {
+                shutdown_waiting = true;
+                pending_shutdown = Some(request);
+                continue;
+            }
             drop(worker.take());
             response(&request, Ok(None))?;
             break;
@@ -2766,7 +2791,13 @@ fn forward_event(
             }
             Ok(())
         }
-        Some("backend_ready" | "bash_execution_start" | "resources_discovered") => Ok(()),
+        Some(
+            "backend_ready"
+            | "bash_execution_start"
+            | "resources_discovered"
+            | "agent_running"
+            | "agent_settling",
+        ) => Ok(()),
         Some("bash_execution_update") => {
             let mut event = event;
             event["delta"] = event["output"].clone();

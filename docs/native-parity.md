@@ -854,10 +854,14 @@ may behave differently. Other JavaScript date parsing edge cases
 remain open. Entries whose parent is missing or points to themselves appear as
 roots.
 
-When multiple RPC `abort` requests arrive during the same cancellation, each
-receives a success response with its own request ID after the operation
-settles. During a prompt, the `agent_settled` event precedes these responses.
-The responses omit `data`.
+RPC `abort` requests accepted during an active prompt wait for it to settle.
+Each success response preserves its request ID and omits `data`. Multiple
+waiting responses follow `agent_settled` in arrival order when the prompt
+started. A preflight failure can finish without an `agent_settled` event. An `abort` received
+during the `agent_settled` lifecycle hook responds immediately, before that
+event and before responses already waiting for settlement, matching Pi.
+An `abort` after settlement also responds immediately. Native shutdown and
+stdin EOF wait for accepted abort responses before stopping the worker.
 
 RPC manual compaction emits `compaction_start` and `compaction_end` before
 the command response. Failures use Pi's event diagnostic, and cancellation

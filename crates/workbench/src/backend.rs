@@ -1530,7 +1530,7 @@ async fn run_worker(
             matches!(&request, Request::Prompt { .. }),
             cache.clone(),
         );
-        let mut operation = Box::pin(async {
+        let operation = async {
             if !rpc_agent
                 && matches!(
                     &request,
@@ -1986,7 +1986,20 @@ async fn run_worker(
                 _ => return Err(Error::Config("invalid worker operation".into())),
             }
             Ok::<(), Error>(())
-        });
+        };
+        let mut operation = Box::pin(pi_rs::with_agent_activity_callback(
+            move |active| {
+                if rpc_agent {
+                    let kind = if active {
+                        "agent_running"
+                    } else {
+                        "agent_settling"
+                    };
+                    output(json!({"type":kind}));
+                }
+            },
+            operation,
+        ));
         let mut pending_usage = None;
         let mut result = loop {
             tokio::select! {
