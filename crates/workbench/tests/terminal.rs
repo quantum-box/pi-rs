@@ -9330,6 +9330,9 @@ fn terminal_runner_cli_compatibility() {
     if flag_supported {
         compare_parallel_fail_fast(native, &exe);
         terminal_runner_order_and_signals(native, &exe);
+        if cfg!(any(target_os = "macos", target_os = "linux")) {
+            exit_registration_gate(&exe);
+        }
         foreground_signal_cleanup(&exe);
     }
     foreground_individual_signal(&exe, flag_supported);
@@ -9419,13 +9422,88 @@ fn compare_foreground_terminal(native: &str, exe: &std::path::Path) {
     }
 }
 
+fn exit_registration_gate(exe: &std::path::Path) {
+    let root = tempfile::tempdir().unwrap();
+    let child = Command::new(exe)
+        .env("PI_RS_LIBTEST_FIXTURE_DIR", root.path())
+        .env("PI_RS_RUNNER_SCENARIO", "registration")
+        .env("PI_RS_TEST_DELAY_EXIT_WATCH", "1")
+        .env("RUSTC_BOOTSTRAP", "0")
+        .args([
+            "-Z",
+            "unstable-options",
+            "--fail-fast",
+            "--test-threads=2",
+            "--format=json",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let wait_for = |name: &str| {
+        while !root.path().join(name).exists() {
+            assert!(
+                Instant::now() < deadline,
+                "registration fixture timed out at {name}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait_for("watch_delayed");
+    assert!(root.path().join("registration_failure").exists());
+    assert!(
+        !root.path().join("registration_success").exists(),
+        "case ran before watcher registration"
+    );
+    std::fs::write(root.path().join("allow_watch"), b"").unwrap();
+    wait_for("watch_registered");
+    wait_for("registration_success");
+    for name in ["registration_failure", "registration_success"] {
+        let pid = std::fs::read_to_string(root.path().join(name)).unwrap();
+        loop {
+            let output = Command::new("/bin/ps")
+                .args(["-o", "stat=", "-p", &pid])
+                .output()
+                .unwrap();
+            if String::from_utf8_lossy(&output.stdout)
+                .trim_start()
+                .starts_with('Z')
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "case did not finish");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGCONT);
+    }
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(101));
+    let events: Vec<serde_json::Value> = output
+        .stdout
+        .split(|b| *b == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_slice(line).unwrap())
+        .collect();
+    let suite = events.last().unwrap();
+    assert_eq!(suite["passed"], 0);
+    assert_eq!(suite["failed"], 1);
+    assert!(!root.path().join("queued").exists());
+}
+
 fn foreground_signal_cleanup(exe: &std::path::Path) {
     use std::os::unix::process::{CommandExt, ExitStatusExt};
-    for (fd_limit, fail_fast) in [
-        (None, false),
-        (None, true),
-        (Some(255), false),
-        (Some(255), true),
+    for (fd_limit, fail_fast, low_rlimit) in [
+        (None, false, false),
+        (None, true, false),
+        (Some(255), false, false),
+        (Some(255), true, false),
+        (Some(4095), false, false),
+        (Some(4095), true, false),
+        (Some(255), false, true),
+        (Some(255), true, true),
     ] {
         let root = tempfile::tempdir().unwrap();
         let mut master = -1;
@@ -9460,7 +9538,16 @@ fn foreground_signal_cleanup(exe: &std::path::Path) {
             command.arg("--fail-fast");
         }
         unsafe {
-            command.pre_exec(|| {
+            command.pre_exec(move || {
+                if low_rlimit {
+                    let limit = libc::rlimit {
+                        rlim_cur: 128,
+                        rlim_max: 128,
+                    };
+                    if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
                 if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as libc::c_ulong, 0) < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
@@ -9494,12 +9581,14 @@ fn foreground_signal_cleanup(exe: &std::path::Path) {
 
 fn foreground_individual_signal(exe: &std::path::Path, flag_supported: bool) {
     use std::os::unix::process::CommandExt;
-    for (fd_limit, fail_fast) in [
-        (None, false),
-        (Some(255), false),
-        (Some(255), true),
-        (Some(4095), false),
-        (Some(4095), true),
+    for (fd_limit, fail_fast, low_rlimit) in [
+        (None, false, false),
+        (Some(255), false, false),
+        (Some(255), true, false),
+        (Some(4095), false, false),
+        (Some(4095), true, false),
+        (Some(255), false, true),
+        (Some(255), true, true),
     ] {
         if fail_fast && !flag_supported {
             continue;
@@ -9543,7 +9632,16 @@ fn foreground_individual_signal(exe: &std::path::Path, flag_supported: bool) {
                 .args(["-Z", "unstable-options", "--fail-fast"]);
         }
         unsafe {
-            command.pre_exec(|| {
+            command.pre_exec(move || {
+                if low_rlimit {
+                    let limit = libc::rlimit {
+                        rlim_cur: 128,
+                        rlim_max: 128,
+                    };
+                    if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
                 if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as libc::c_ulong, 0) < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
@@ -9595,16 +9693,12 @@ fn foreground_individual_signal(exe: &std::path::Path, flag_supported: bool) {
                 .exists(),
             !fail_fast
         );
-        // When the notification remains available, cleanup must also stop the
-        // detached descendant of the individually signalled case.
-        if fd_limit != Some(4095) {
-            assert!(
-                !root
-                    .path()
-                    .join(format!("grandchild_marker-{}", pids[0]))
-                    .exists()
-            );
-        }
+        assert!(
+            !root
+                .path()
+                .join(format!("grandchild_marker-{}", pids[0]))
+                .exists()
+        );
     }
 }
 

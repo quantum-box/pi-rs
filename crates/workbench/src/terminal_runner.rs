@@ -43,12 +43,50 @@ fn argument_error(error: clap::Error) -> ! {
     error.exit();
 }
 
+struct SharedSignal {
+    address: *mut AtomicI32,
+}
+
+impl SharedSignal {
+    fn map(fd: libc::c_int) -> std::io::Result<Self> {
+        let address = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                std::mem::size_of::<AtomicI32>(),
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+        if address == libc::MAP_FAILED {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self {
+            address: address.cast(),
+        })
+    }
+
+    fn take(&self) -> i32 {
+        unsafe { (*self.address).swap(0, Ordering::SeqCst) }
+    }
+}
+
+impl Drop for SharedSignal {
+    fn drop(&mut self) {
+        unsafe {
+            libc::munmap(self.address.cast(), std::mem::size_of::<AtomicI32>());
+        }
+    }
+}
+
 struct RunningCase {
     child: Child,
     capture: Option<File>,
     status: Option<ExitStatus>,
-    foreground_signal: Option<UnixStream>,
+    foreground_signal: Option<SharedSignal>,
     pending_foreground_signal: Option<Instant>,
+    startup_gate: Option<UnixStream>,
     completion: File,
     completed_at: Option<CompletionTime>,
     exit_token: Option<u64>,
@@ -58,23 +96,13 @@ impl RunningCase {
     fn spawn(name: &str, nocapture: bool) -> std::io::Result<Self> {
         let mut command = Command::new(std::env::current_exe()?);
         command.env(CASE_ENV, name);
-        // Foreground children share the terminal group. A signal notification
-        // lets the runner distinguish an individually signalled case from
-        // a signal received by the whole terminal group.
-        let (foreground_signal, signal_writer) = if std::io::stdin().is_terminal() {
-            let (reader, writer) = UnixStream::pair()?;
-            reader.set_nonblocking(true)?;
-            // Keep the control channel away from the descriptors commonly
-            // closed by test cases, when the process limit permits it.
-            let high_fd = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 256) };
-            let writer = if high_fd >= 0 {
-                unsafe { UnixStream::from_raw_fd(high_fd) }
-            } else {
-                writer
-            };
-            let fd = writer.as_raw_fd();
+        // The shared mapping survives descriptor closure inside a test case.
+        let (foreground_signal, signal_file) = if std::io::stdin().is_terminal() {
+            let file = tempfile::tempfile()?;
+            file.set_len(std::mem::size_of::<AtomicI32>() as u64)?;
+            let signal = SharedSignal::map(file.as_raw_fd())?;
+            let fd = file.as_raw_fd();
             command.env("PI_RS_TERMINAL_FOREGROUND_FD", fd.to_string());
-            // SAFETY: fcntl is async-signal-safe in the forked child.
             unsafe {
                 command.pre_exec(move || {
                     if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
@@ -83,12 +111,25 @@ impl RunningCase {
                     Ok(())
                 });
             }
-            (Some(reader), Some(writer))
+            (Some(signal), Some(file))
         } else {
             command.env_remove("PI_RS_TERMINAL_FOREGROUND_FD");
             command.process_group(0);
             (None, None)
         };
+
+        // The case body must not start until its exit watcher is registered.
+        let (gate_writer, gate_reader) = UnixStream::pair()?;
+        let gate_fd = gate_reader.as_raw_fd();
+        command.env("PI_RS_TERMINAL_STARTUP_FD", gate_fd.to_string());
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fcntl(gate_fd, libc::F_SETFD, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
 
         let completion = tempfile::tempfile()?;
         let completion_fd = completion.as_raw_fd();
@@ -114,17 +155,24 @@ impl RunningCase {
             Some(file)
         };
         let child = command.spawn()?;
-        drop(signal_writer);
+        drop(signal_file);
+        drop(gate_reader);
         Ok(Self {
             child,
             capture,
             status: None,
             foreground_signal,
             pending_foreground_signal: None,
+            startup_gate: Some(gate_writer),
             completion,
             completed_at: None,
             exit_token: None,
         })
+    }
+
+    fn start(&mut self) -> std::io::Result<()> {
+        let mut gate = self.startup_gate.take().expect("case startup gate");
+        gate.write_all(&[1])
     }
 
     fn output(self, status: ExitStatus) -> std::io::Result<(bool, String)> {
@@ -163,11 +211,12 @@ fn next_finished(
         for (index, (_, case)) in active.iter_mut().enumerate() {
             let failed = match case {
                 Ok(case) => {
-                    if let Some(reader) = &mut case.foreground_signal {
-                        let mut byte = [0];
-                        if reader.read(&mut byte).is_ok_and(|count| count == 1) {
-                            case.pending_foreground_signal = Some(Instant::now());
-                        }
+                    if case
+                        .foreground_signal
+                        .as_ref()
+                        .is_some_and(|signal| signal.take() != 0)
+                    {
+                        case.pending_foreground_signal = Some(Instant::now());
                     }
                     // Give a simultaneous terminal-group signal time to
                     // reach the runner before resuming a stopped case.
@@ -363,30 +412,32 @@ pub(super) fn run(mut cases: Vec<Case>) {
     if let Ok(name) = std::env::var(CASE_ENV) {
         // This is the single-threaded entry point, before any case starts.
         unsafe { std::env::remove_var(CASE_ENV) };
+        let gate_fd = std::env::var("PI_RS_TERMINAL_STARTUP_FD")
+            .ok()
+            .and_then(|fd| fd.parse::<libc::c_int>().ok())
+            .expect("case startup gate");
+        unsafe { std::env::remove_var("PI_RS_TERMINAL_STARTUP_FD") };
+        let mut gate = unsafe { File::from_raw_fd(gate_fd) };
+        let mut token = [0];
+        gate.read_exact(&mut token)
+            .expect("release case startup gate");
+        drop(gate);
         if let Some(fd) = std::env::var("PI_RS_TERMINAL_FOREGROUND_FD")
             .ok()
             .and_then(|fd| fd.parse::<libc::c_int>().ok())
         {
-            unsafe {
-                std::env::remove_var("PI_RS_TERMINAL_FOREGROUND_FD");
-                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-            }
-            let mut identity: libc::stat = unsafe { std::mem::zeroed() };
-            let valid_identity = unsafe { libc::fstat(fd, &mut identity) } == 0;
+            unsafe { std::env::remove_var("PI_RS_TERMINAL_FOREGROUND_FD") };
+            let signal = SharedSignal::map(fd).expect("map foreground signal");
+            unsafe { libc::close(fd) };
+            // The mapping stays alive until this case process exits.
+            let address = signal.address as usize;
+            std::mem::forget(signal);
             for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-                // All operations in this handler are async-signal-safe.
+                // The atomic store and kill are async-signal-safe.
                 unsafe {
                     signal_hook_registry::register(signal, move || {
-                        let mut current: libc::stat = std::mem::zeroed();
-                        let byte = signal as u8;
-                        if valid_identity
-                            && libc::fstat(fd, &mut current) == 0
-                            && current.st_dev == identity.st_dev
-                            && current.st_ino == identity.st_ino
-                            && libc::write(fd, (&byte as *const u8).cast(), 1) == 1
-                        {
-                            libc::kill(libc::getpid(), libc::SIGSTOP);
-                        }
+                        (*(address as *const AtomicI32)).store(signal, Ordering::SeqCst);
+                        libc::kill(libc::getpid(), libc::SIGSTOP);
                         libc::signal(signal, libc::SIG_DFL);
                         libc::kill(libc::getpid(), signal);
                     })
@@ -696,10 +747,62 @@ pub(super) fn run(mut cases: Vec<Case>) {
                 std::io::stdout().flush().unwrap();
             }
             let mut case = RunningCase::spawn(name, nocapture);
-            if let Ok(case) = &mut case {
-                case.exit_token = exit_order.watch(case.child.id());
+            if let Ok(running) = &mut case {
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                if std::env::var_os("PI_RS_TEST_DELAY_EXIT_WATCH").is_some()
+                    && name == "b_registration_success"
+                {
+                    let first = active[0]
+                        .1
+                        .as_ref()
+                        .expect("first registration case")
+                        .child
+                        .id();
+                    let directory = std::path::PathBuf::from(
+                        std::env::var_os("PI_RS_LIBTEST_FIXTURE_DIR").expect("fixture directory"),
+                    );
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    loop {
+                        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                        let result = unsafe {
+                            libc::waitid(
+                                libc::P_PID,
+                                first as libc::id_t,
+                                &mut info,
+                                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                            )
+                        };
+                        assert_eq!(result, 0, "inspect first case");
+                        if unsafe { info.si_pid() } != 0 {
+                            break;
+                        }
+                        assert!(Instant::now() < deadline, "first case did not finish");
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    std::fs::write(directory.join("watch_delayed"), b"").unwrap();
+                    while !directory.join("allow_watch").exists() {
+                        assert!(Instant::now() < deadline, "watch release timed out");
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                }
+                running.exit_token = exit_order.watch(running.child.id());
+                if let Err(error) = running.start() {
+                    let _ = running.child.kill();
+                    let _ = running.child.wait();
+                    case = Err(error);
+                }
             }
             active.push((name, case));
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            if std::env::var_os("PI_RS_TEST_DELAY_EXIT_WATCH").is_some()
+                && name == "b_registration_success"
+            {
+                let directory = std::path::PathBuf::from(
+                    std::env::var_os("PI_RS_LIBTEST_FIXTURE_DIR").expect("fixture directory"),
+                );
+                std::fs::write(directory.join("watch_registered"), b"").unwrap();
+                unsafe { libc::raise(libc::SIGSTOP) };
+            }
         }
         if INTERRUPTED.load(Ordering::Relaxed) != 0 {
             cancel_cases(std::mem::take(&mut active));

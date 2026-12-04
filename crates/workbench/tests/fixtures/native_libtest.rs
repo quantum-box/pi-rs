@@ -175,3 +175,22 @@ fn a_failure() {
 fn b_success() {
     ordered_success();
 }
+
+pub(crate) fn registration_failure() {
+    std::fs::write(
+        directory().join("registration_failure"),
+        std::process::id().to_string(),
+    )
+    .unwrap();
+    panic!("registration failure");
+}
+
+#[cfg(unix)]
+pub(crate) fn registration_success() {
+    std::fs::write(
+        directory().join("registration_success"),
+        std::process::id().to_string(),
+    )
+    .unwrap();
+    std::process::exit(0);
+}
