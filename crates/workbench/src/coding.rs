@@ -1880,8 +1880,7 @@ impl Tool for RemoteEditTool {
 }
 
 fn edit_success(display_path: &str, original: &str, output: &str, count: usize) -> Outcome {
-    let original = crate::text_edit::normalized_content(original);
-    let edited = crate::text_edit::normalized_content(output);
+    let (original, edited) = crate::text_edit::normalized_diff_inputs(original, output);
     let diff = crate::text_edit::EditDiff::new(&original, &edited);
     let first_changed_line = diff.first_changed_line();
     let display = diff.numbered_diff();
@@ -7184,6 +7183,40 @@ mod tests {
                 .tool_content(),
             "personal skill"
         );
+    }
+
+    #[test]
+    fn local_edit_diff_reports_a_new_leading_bom() {
+        let directory = tempfile::tempdir().unwrap();
+        let tool = CodingTool {
+            unrestricted: true,
+            shell: ShellConfig::default(),
+            root: directory.path().canonicalize().unwrap(),
+            kind: Kind::Edit,
+        };
+        let path = tool.root.join("file.txt");
+        for original_bom in ["", "\u{feff}"] {
+            std::fs::write(&path, format!("{original_bom}one\r\nthree\r\n")).unwrap();
+            let outcome = tool
+                .edit(&json!({
+                    "path": "file.txt",
+                    "edits": [{"oldText": "one", "newText": "\u{feff}one"}]
+                }))
+                .unwrap();
+            let Outcome::SucceededWithDetails { details, .. } = outcome else {
+                panic!("expected edit details, got {outcome:?}");
+            };
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                format!("{original_bom}\u{feff}one\r\nthree\r\n")
+            );
+            assert_eq!(details["firstChangedLine"], 1);
+            assert_eq!(details["diff"], "-1 one\n+1 \u{feff}one\n 2 three");
+            assert_eq!(
+                details["patch"],
+                "--- file.txt\n+++ file.txt\n@@ -1,2 +1,2 @@\n-one\n+\u{feff}one\n three\n"
+            );
+        }
     }
 
     #[test]

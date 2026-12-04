@@ -5172,6 +5172,10 @@ and context rows use the corresponding Pi theme roles. Numbered rows wrap at
 word and CJK grapheme boundaries, with the diff coloring and inverse highlights
 carried into subsequent rows. Long words split at grapheme boundaries.
 Previously stored unified patches still render through the existing path.
+Both diff formats exclude the original file's preserved UTF-8 BOM and retain
+any leading U+FEFF inserted by the replacement. A local edit regression
+checks the numbered diff, patch, first changed line, and written CRLF bytes
+for files with and without an original BOM.
 
 The CLI comparison checks exact numbered and unified diffs for two separate
 changes in a BOM/CRLF file. A PTY check reopens the journal, renders the numbered
