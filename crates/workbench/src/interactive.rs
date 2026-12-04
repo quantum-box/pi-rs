@@ -1168,7 +1168,7 @@ struct StreamingTool {
     has_argument_fragment: bool,
 }
 
-type LinkRow = (u16, Vec<(std::ops::Range<usize>, String)>);
+type LinkRow = (u16, Vec<(std::ops::Range<usize>, std::sync::Arc<str>)>);
 
 struct TreeNavigationHandoff {
     id: u64,
@@ -4875,7 +4875,7 @@ render_call_id: None,
             .1
             .iter()
             .find(|(columns, _)| columns.contains(&usize::from(column)))
-            .map(|(_, url)| url.as_str())
+            .map(|(_, url)| url.as_ref())
     }
 
     fn released_link(&mut self, column: u16, row: u16) -> Option<String> {
@@ -16602,6 +16602,184 @@ exit {exit}
                 .collect();
             assert_eq!(row, expected);
         }
+    }
+
+    #[test]
+    fn saved_and_streaming_fence_labels_wrap_with_search_only_controls() {
+        use super::*;
+        use clap::Parser;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut args = Cli::parse_from(["pi"]);
+        args.workspace = directory.path().to_owned();
+        args.session = directory.path().join("session.jsonl");
+        let source = "```rust\u{85} title=demo\nbody\n```";
+        {
+            let mut session = Session::open(&args.session).unwrap();
+            session
+                .append_user_with_images(source.into(), Vec::new(), None)
+                .unwrap();
+        }
+        let journal = std::fs::read(&args.session).unwrap();
+        let mut view = View::default();
+        view.restore(&args).unwrap();
+        view.streaming = source.into();
+        let saved = view
+            .lines
+            .iter()
+            .find(|entry| entry.markdown(false).is_some())
+            .unwrap()
+            .render(
+                &Theme::system(),
+                12,
+                false,
+                true,
+                TranscriptOptions::default(),
+            );
+        let live = Entry::Assistant(view.streaming_markdown(false)).render(
+            &Theme::system(),
+            12,
+            false,
+            true,
+            TranscriptOptions::default(),
+        );
+        for lines in [saved, live] {
+            let rows: Vec<String> = lines
+                .iter()
+                .map(|line| line.spans.iter().map(|span| span.text.as_str()).collect())
+                .collect();
+            assert!(
+                rows.windows(2)
+                    .any(|pair| pair == ["```rust", "title=demo"]),
+                "{rows:?}"
+            );
+        }
+        assert_eq!(std::fs::read(&args.session).unwrap(), journal);
+    }
+
+    #[test]
+    fn streaming_ansi_fence_keeps_emoji_and_recovers_after_partial_escape() {
+        let mut view = View::default();
+        for (source, expected) in [
+            ("```a👩\x1b[31", "```a👩"),
+            ("```a👩\x1b[31m\u{200d}💻", "```a👩‍💻"),
+            ("```a👩\x1b[2J\u{200d}💻", "```a👩‍💻"),
+        ] {
+            view.streaming = source.into();
+            let lines = Entry::Assistant(view.streaming_markdown(false)).render(
+                &Theme::system(),
+                7,
+                false,
+                true,
+                TranscriptOptions::default(),
+            );
+            let row: String = lines[0]
+                .spans
+                .iter()
+                .map(|span| span.text.as_str())
+                .collect();
+            assert_eq!(row, expected);
+        }
+    }
+
+    #[test]
+    fn restored_and_streaming_search_keep_hidden_space_boundaries() {
+        use super::*;
+        use clap::Parser;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut args = Cli::parse_from(["pi"]);
+        args.workspace = directory.path().to_owned();
+        args.session = directory.path().join("session.jsonl");
+        let source = "```rust  \u{85}  verylongtitle=demo\nbody\n```";
+        {
+            let mut session = Session::open(&args.session).unwrap();
+            session
+                .append_user_with_images(source.into(), Vec::new(), None)
+                .unwrap();
+        }
+        let journal = std::fs::read(&args.session).unwrap();
+        let mut view = View::default();
+        view.restore(&args).unwrap();
+        view.streaming = source.into();
+        let saved = view
+            .lines
+            .iter()
+            .find(|entry| entry.markdown(false).is_some())
+            .unwrap()
+            .render(
+                &Theme::system(),
+                20,
+                false,
+                true,
+                TranscriptOptions::default(),
+            );
+        let live = Entry::Assistant(view.streaming_markdown(false)).render(
+            &Theme::system(),
+            20,
+            false,
+            true,
+            TranscriptOptions::default(),
+        );
+        for lines in [saved, live] {
+            let mut positive = Search::default();
+            positive.paste("rust \u{85}");
+            positive.update(&lines, 0);
+            assert_eq!(positive.result(), "1/1");
+            let mut negative = Search::default();
+            negative.paste("rust\u{85}");
+            negative.update(&lines, 0);
+            assert_eq!(negative.result(), "No matches");
+        }
+        assert_eq!(std::fs::read(&args.session).unwrap(), journal);
+    }
+
+    #[test]
+    fn restored_mermaid_uses_decoded_fence_info() {
+        use super::*;
+        use clap::Parser;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut args = Cli::parse_from(["pi"]);
+        args.workspace = directory.path().to_owned();
+        args.session = directory.path().join("session.jsonl");
+        let source = "```mermaid&#32;title=demo\nflowchart LR\nA[Build] --> B[Ship]\n```";
+        {
+            let mut session = Session::open(&args.session).unwrap();
+            session
+                .append_user_with_images(source.into(), Vec::new(), None)
+                .unwrap();
+        }
+        let journal = std::fs::read(&args.session).unwrap();
+        let mut view = View::default();
+        view.restore(&args).unwrap();
+        let entry = view
+            .lines
+            .iter()
+            .find(|entry| entry.markdown(false).is_some())
+            .unwrap();
+        assert_eq!(entry.markdown(false).unwrap().1.original, source);
+        let lines = entry.render(
+            &Theme::system(),
+            80,
+            false,
+            true,
+            TranscriptOptions {
+                mermaid: Mermaid::Final,
+                ..TranscriptOptions::default()
+            },
+        );
+        let rows: Vec<String> = lines
+            .iter()
+            .map(|line| line.spans.iter().map(|span| span.text.as_str()).collect())
+            .collect();
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("Build") && row.contains("Ship")),
+            "{rows:?}"
+        );
+        assert!(!rows.iter().any(|row| row.contains("mermaid")), "{rows:?}");
+        assert_eq!(std::fs::read(&args.session).unwrap(), journal);
     }
 
     #[test]
