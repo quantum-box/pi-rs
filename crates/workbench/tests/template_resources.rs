@@ -305,3 +305,62 @@ fn template_metadata_uses_scalar_syntax_and_resolves_anchors() {
         assert!(grants.load().is_err(), "{yaml:?}");
     }
 }
+
+#[test]
+fn untagged_noncore_radix_metadata_keeps_the_original_spelling() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("palette.md");
+    let grants = TemplateReadGrants {
+        files: vec![path.clone()],
+    };
+    for newline in ["\n", "\r\n"] {
+        for (yaml, description, hint) in [
+            (
+                "description: 0b10\nargument-hint: +0x10",
+                "0b10",
+                Some("+0x10"),
+            ),
+            (
+                "description: -0o10\nargument-hint: -0b10",
+                "-0o10",
+                Some("-0b10"),
+            ),
+            (
+                "description: +0b10\nargument-hint: -0x10",
+                "+0b10",
+                Some("-0x10"),
+            ),
+            ("description: 0x10\nargument-hint: 0o10", "Body", None),
+            (
+                "description: '0b10'\nargument-hint: !!str +0x10",
+                "0b10",
+                Some("+0x10"),
+            ),
+            ("description: !!int 0x10", "Body", None),
+            ("source: &v !!str 0b10\ndescription: *v", "0b10", None),
+            ("source: &v !!int 0x10\ndescription: *v", "Body", None),
+            ("é: {nested: &v +0o10}\ndescription: *v", "+0o10", None),
+            (
+                "source: &v 0b10\nreplace: &v []\ndescription: *v",
+                "Body",
+                None,
+            ),
+            ("key: &k description\n*k: 0b10", "Body", None),
+        ] {
+            let input = format!("---\n{yaml}\n---\nBody\n").replace('\n', newline);
+            std::fs::write(&path, input).unwrap();
+            let template = &grants.load().unwrap()[0];
+            assert_eq!(template.description, description, "{yaml:?}");
+            assert_eq!(template.argument_hint.as_deref(), hint, "{yaml:?}");
+            assert_eq!(template.body, "Body", "{yaml:?}");
+        }
+    }
+    for yaml in [
+        "description: 0b10\nx: *missing",
+        "description: 0b10\nx: one\nx: two",
+        "description: 0b10\nx: &a [*a]",
+    ] {
+        std::fs::write(&path, format!("---\n{yaml}\n---\nBody\n")).unwrap();
+        assert!(grants.load().is_err(), "{yaml:?}");
+    }
+}
