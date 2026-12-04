@@ -3362,6 +3362,22 @@ derives from jsdiff 8.0.4; its BSD license is in
 A PTY fixture runs an actual file edit and verifies numbered output and inverse
 word highlighting in fullscreen and regular mode.
 
+The local built-in `edit` also shows a pre-execution preview in the interactive
+terminal, following upstream 075bf722. pi-rs computes it when a complete call
+reaches the tool attempt, after preceding sequential tools have run. It reads the
+target without write access and uses the same replacements and numbered diff as
+execution. A readable, read-only file can therefore show a diff before execution
+reports the permissions error. Fully formed calls with match errors show the
+diagnostic in the call panel.
+
+The full bounded diff appears with either `expandTools` setting and either
+terminal mode. A successful execution supplies the definitive diff, and an
+identical preview and execution error appears once. Inactive or replaced tools,
+tools excluded from the current turn (including read-only plan mode), RPC,
+JSON and print modes, and resumed history do not compute live previews.
+The PTY regression holds the tool before execution and checks the numbered diff
+while the file still contains its original bytes.
+
 ### Terminal input and redraw checkpoint
 
 Editor history retains the 100 most recent distinct prompts. Repeating a prompt

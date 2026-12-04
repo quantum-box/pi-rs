@@ -9250,3 +9250,197 @@ fn mcp_manager_handles_loopback_oauth_sign_in_and_sign_out() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn edit_preview_is_visible_before_the_file_changes_in_both_terminal_modes() {
+    use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
+
+    for (mode, expanded, edit_enabled) in [
+        ("regular", false, true),
+        ("fullscreen", true, true),
+        ("regular", false, false),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(
+            home.join("settings.json"),
+            json!({"expandTools":expanded}).to_string(),
+        )
+        .unwrap();
+        let target = root.path().join("sample.txt");
+        std::fs::write(&target, "original-value\n").unwrap();
+        let extension = root.path().join("hold-edit.py");
+        std::fs::write(
+            &extension,
+            r#"#!/usr/bin/env python3
+import json, pathlib, sys, time
+if "--pi-rs-extension-v1" in sys.argv:
+    request = json.load(sys.stdin)
+    descriptor = {"id":"hold-edit","dependencies":[],"tools":[],"commands":[],
+                  "lifecycle_hook":True,"lifecycle_host_calls":True}
+    result = descriptor if request["type"] == "describe" else None
+    print(json.dumps({"version":1,"response":{"Ok":result}}), flush=True)
+else:
+    event = json.loads(sys.stdin.readline())["request"]["event"]
+    if event["type"] == "tool_execution_start" and event["toolName"] == "edit":
+        root = pathlib.Path(__file__).parent
+        (root / "waiting").touch()
+        deadline = time.monotonic() + 20
+        while not (root / "release").exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+    print(json.dumps({"type":"complete","response":{"Ok":None}}), flush=True)
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(25);
+            for (delta, finish) in [
+                (
+                    json!({"tool_calls":[{"index":0,"id":"edit-call","type":"function",
+                    "function":{"name":"edit","arguments":json!({"path":"sample.txt","edits":[
+                        {"oldText":"original-value","newText":"updated-value"}
+                    ]}).to_string()}}]}),
+                    "tool_calls",
+                ),
+                (json!({"content":"Edit fixture finished"}), "stop"),
+            ] {
+                let mut socket = loop {
+                    let mut socket = match listener.accept() {
+                        Ok((socket, _)) => socket,
+                        Err(error)
+                            if error.kind() == ErrorKind::WouldBlock
+                                && Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(Duration::from_millis(5));
+                            continue;
+                        }
+                        Err(error) => panic!("waiting for model request: {error}"),
+                    };
+                    prepare_gate(&socket);
+                    let mut reader = BufReader::new(&socket);
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let post = line.starts_with("POST ");
+                    let mut length = 0;
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                            break;
+                        }
+                        if let Some(value) =
+                            line.to_ascii_lowercase().strip_prefix("content-length:")
+                        {
+                            length = value.trim().parse().unwrap();
+                        }
+                    }
+                    reader.read_exact(&mut vec![0; length]).unwrap();
+                    if post {
+                        break socket;
+                    }
+                    socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                };
+                let chunk = json!({"choices":[{"index":0,"delta":delta,"finish_reason":null}]});
+                let end = json!({"choices":[{"index":0,"delta":{},"finish_reason":finish}]});
+                let events = format!("data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n");
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}", events.len()).unwrap();
+            }
+        });
+
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+        command
+            .current_dir(root.path())
+            .env("PI_RS_HOME", &home)
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env("no_proxy", "127.0.0.1,localhost")
+            .env("TERM", "xterm-256color")
+            .args([
+                "--no-trust",
+                "--no-mcp",
+                "--offline",
+                "--model",
+                "fixture",
+                "--endpoint",
+                &endpoint,
+                "--tui-mode",
+                mode,
+                "--extension",
+            ])
+            .arg(&extension);
+        if edit_enabled {
+            command.arg("--no-session");
+        } else {
+            let session_path = root.path().join("plan.jsonl");
+            let mut session = pi_rs::Session::open(&session_path).unwrap();
+            session
+                .append(pi_rs::Event::ExtensionStates {
+                    states: [(
+                        "plan-mode".into(),
+                        pi_rs::ExtensionState {
+                            version: 1,
+                            data: json!({"mode":"planning","plan":"Inspect the workspace"}),
+                        },
+                    )]
+                    .into_iter()
+                    .collect(),
+                })
+                .unwrap();
+            command.arg("--session").arg(session_path);
+        }
+        let (mut master, mut process) = spawn_capability_test_terminal(&mut command);
+        output_until(&mut master, |text| text.contains("Ctrl+O"));
+        master.write_all(b"edit sample file\r").unwrap();
+        let sgr = regex::Regex::new(r"\x1b\[[0-9;]*m").unwrap();
+        let has_diff = |text: &str| {
+            let plain = sgr.replace_all(text, "");
+            plain.contains("-1 original-value") && plain.contains("+1 updated-value")
+        };
+        if edit_enabled {
+            output_until(&mut master, |text| {
+                has_diff(text) && root.path().join("waiting").exists()
+            });
+            assert_eq!(
+                std::fs::read_to_string(&target).unwrap(),
+                "original-value\n"
+            );
+        }
+        std::fs::write(root.path().join("release"), "").unwrap();
+        output_until(&mut master, |text| {
+            if !edit_enabled {
+                assert!(
+                    !has_diff(text),
+                    "read-only tool profile rendered an edit preview"
+                );
+            }
+            text.contains("Edit fixture finished")
+        });
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            if edit_enabled {
+                "updated-value\n"
+            } else {
+                "original-value\n"
+            },
+        );
+        master.write_all(b"\x04").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = process.0.try_wait().unwrap() {
+                assert!(status.success());
+                break;
+            }
+            assert!(Instant::now() < deadline, "pi did not exit in {mode} mode");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        server.join().unwrap();
+    }
+}

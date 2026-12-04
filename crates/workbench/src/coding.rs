@@ -680,9 +680,11 @@ fn append_user_shell_chunk(
     }
 }
 
+pub const LOCAL_CODING_TOOLS_ID: &str = "local-coding-tools";
+
 impl Extension for CodingTools {
     fn id(&self) -> &str {
-        "local-coding-tools"
+        LOCAL_CODING_TOOLS_ID
     }
 
     fn tools(&self) -> Vec<Arc<dyn Tool>> {
@@ -1888,6 +1890,60 @@ fn edit_success(display_path: &str, original: &str, output: &str, count: usize) 
         output: format!("Successfully replaced {count} block(s) in {display_path}."),
         details: json!({"diff":bounded(display),"patch":bounded(patch),"firstChangedLine":first_changed_line}),
     }
+}
+
+/// Compute the local edit's display diff using a read-only file handle.
+/// Incomplete arguments have no preview.
+pub fn preview_local_edit(
+    root: &Path,
+    args: &Value,
+) -> Option<std::result::Result<String, String>> {
+    let display = args["path"].as_str().filter(|path| !path.is_empty())?;
+    let replacement = |edit: &Value| edit["oldText"].is_string() && edit["newText"].is_string();
+    if !args["edits"]
+        .as_array()
+        .is_some_and(|edits| !edits.is_empty() && edits.iter().all(replacement))
+        && !replacement(args)
+    {
+        return None;
+    }
+    let preview = || {
+        let requested = crate::coding_paths::normalize(display)?;
+        let path = crate::coding_paths::resolve(root, &requested);
+        let access_error = |error: std::io::Error| {
+            #[cfg(unix)]
+            let mapped = unix_edit_access_error(error, display);
+            #[cfg(windows)]
+            let mapped = windows_edit_access_error(error, display);
+            #[cfg(not(any(unix, windows)))]
+            let mapped = Error::Io(error);
+            mapped
+        };
+        if !path.metadata().map_err(access_error)?.is_file() {
+            return Err(Error::Config("expected a regular text file".into()));
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NONBLOCK);
+        }
+        let mut file = options.open(path).map_err(access_error)?;
+        if !file.metadata()?.is_file() {
+            return Err(Error::Config("expected a regular text file".into()));
+        }
+        let mut original = String::new();
+        std::io::Read::read_to_string(&mut file, &mut original)?;
+        let (edited, count) = crate::text_edit::apply(&original, args)?;
+        let Outcome::SucceededWithDetails { details, .. } =
+            edit_success(display, &original, &edited, count)
+        else {
+            unreachable!("edit_success always returns details");
+        };
+        Ok(details["diff"].as_str().unwrap_or_default().to_owned())
+    };
+    Some(preview().map_err(|error| bounded(edit_error_text(error))))
 }
 
 /// Asynchronous streaming model-shell execution. The backend owns remote
@@ -7491,6 +7547,59 @@ mod tests {
         let result = std::fs::read_to_string(root.path().join("large.txt")).unwrap();
         assert_eq!(result.len(), content.len() - 2);
         assert!(result.ends_with("\nchanged\n"));
+    }
+
+    #[test]
+    fn preview_local_edit_matches_execution_and_does_not_write() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("sample.txt");
+        let original = "\u{feff}a “quoted” line\r\nsecond\nthird\r";
+        std::fs::write(&path, original).unwrap();
+        let args = json!({"path":"sample.txt","edits":[
+            {"oldText":"a \"quoted\" line","newText":"first"},
+            {"oldText":"third","newText":"last"}
+        ]});
+        let mut permissions = path.metadata().unwrap().permissions();
+        let writable = permissions.clone();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        let preview = preview_local_edit(root.path(), &args).unwrap().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert!(path.metadata().unwrap().permissions().readonly());
+        std::fs::set_permissions(&path, writable).unwrap();
+
+        let tool = CodingTool {
+            root: root.path().to_owned(),
+            unrestricted: true,
+            shell: ShellConfig::default(),
+            kind: Kind::Edit,
+        };
+        let Outcome::SucceededWithDetails { details, .. } = tool.edit(&args).unwrap() else {
+            panic!("expected a successful edit");
+        };
+        assert_eq!(details["diff"], preview);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "\u{feff}first\r\nsecond\nlast\r"
+        );
+
+        let missing = json!({"path":"missing","oldText":"old","newText":"new"});
+        assert!(
+            preview_local_edit(root.path(), &missing)
+                .unwrap()
+                .unwrap_err()
+                .contains("ENOENT")
+        );
+        assert!(!root.path().join("missing").exists());
+        let invalid = json!({"path":"sample.txt","edits":[{"oldText":"first"}]});
+        assert!(preview_local_edit(root.path(), &invalid).is_none());
+        let unmatched = json!({"path":"sample.txt","oldText":"absent","newText":"new"});
+        assert_eq!(
+            preview_local_edit(root.path(), &unmatched)
+                .unwrap()
+                .unwrap_err(),
+            edit_error_text(tool.edit(&unmatched).unwrap_err())
+        );
     }
 
     #[test]

@@ -1585,6 +1585,14 @@ async fn run_worker(
                 .as_ref()
                 .map(|_| runtime.live_tool_model_context(&args, session));
             let mut summary_request = false;
+            let preview_edits = args.terminal_managed_worker
+                && runtime
+                    .registry
+                    .registered_tool("edit")
+                    .is_some_and(|tool| {
+                        tool.active
+                            && tool.extension_id == pi_rs_workbench::coding::LOCAL_CODING_TOOLS_ID
+                    });
             let mut observer = |event: pi_rs::Notification<'_>| {
                 if let Some(update) = tool_model_context.as_mut()
                     && let pi_rs::Notification::Committed(record) = &event
@@ -1596,6 +1604,11 @@ async fn run_worker(
                     .expect("session snapshot")
                     .track_share_event(&event, &mut summary_request);
                 cache_capture.observe(&event);
+                // Tool attempts precede lifecycle hooks and dispatch. The
+                // frontend can draw the diff while the tool is still pending.
+                if preview_edits {
+                    emit_edit_preview(&event, &args.workspace);
+                }
                 observe_snapshot(event, args.trace, &snapshot);
             };
             match request {
@@ -2246,6 +2259,30 @@ fn apply_idle_queue(
     input.apply(&mut session, &mut |event| {
         observe_snapshot(event, args.trace, snapshot)
     })
+}
+
+fn emit_edit_preview(event: &pi_rs::Notification<'_>, workspace: &std::path::Path) {
+    if let pi_rs::Notification::ToolProgress(pi_rs::LifecycleEvent::ToolExecutionStart {
+        tool_name,
+        args,
+        ..
+    }) = event
+        && tool_name == "edit"
+        && pi_rs::tool_attempt_advertised()
+        && let Some(operation) = pi_rs::tool_attempt_operation_id()
+        && let Some(preview) = pi_rs_workbench::coding::preview_local_edit(workspace, args)
+    {
+        let (text, is_error) = match preview {
+            Ok(diff) => (diff, false),
+            Err(error) => (error, true),
+        };
+        output(json!({
+            "type": "internal_edit_preview",
+            "operationId": operation,
+            "text": text,
+            "isError": is_error,
+        }));
+    }
 }
 
 fn observe_snapshot(

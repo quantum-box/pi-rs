@@ -1730,10 +1730,13 @@ async fn configure_after(
             Vec::new()
         };
         registry.omit_default_tool_timeout(args.tool_timeout_secs.is_none());
-        registry.publish_tool_attempts(matches!(
-            args.mode,
-            Some(super::OutputMode::Json | super::OutputMode::Rpc)
-        ));
+        registry.publish_tool_attempts(
+            args.terminal_managed_worker
+                || matches!(
+                    args.mode,
+                    Some(super::OutputMode::Json | super::OutputMode::Rpc)
+                ),
+        );
         registry.register(Arc::new(LocalCommandPolicy(CommandPolicy {
             allow_commands: args.allow_commands,
         })))?;
