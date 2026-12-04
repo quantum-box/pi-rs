@@ -723,7 +723,12 @@ fn spawn_child_pty(command: &mut Command) -> (File, File, Process) {
 fn durable_delayed_history_preserves_messages_and_startup_warning() {
     use std::os::unix::fs::PermissionsExt;
 
-    for (mode, invalid_keys) in [("regular", true), ("regular", false), ("fullscreen", true)] {
+    for (mode, invalid_keys, legacy) in [
+        ("regular", true, false),
+        ("regular", false, false),
+        ("fullscreen", true, false),
+        ("regular", true, true),
+    ] {
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
@@ -749,11 +754,15 @@ for line in sys.stdin:
         open(os.environ['TEST_STATE_READY'], 'w').close()
     elif request['type'] == 'get_messages':
         live = {'role':'user','content':[{'type':'text','text':'LIVE_OVERLAP'}]}
-        print(json.dumps({'type':'message_start','message':live,'durableUserEventSequence':1}), flush=True)
-        print(json.dumps({'type':'message_start','message':live,'durableUserEventSequence':2}), flush=True)
+        legacy = os.environ['TEST_LEGACY'] == '1'
+        print(json.dumps({'type':'message_start','message':live,**({} if legacy else {'durableUserEventSequence':1})}), flush=True)
+        if not legacy:
+            print(json.dumps({'type':'message_start','message':live,'durableUserEventSequence':2}), flush=True)
         while not os.path.exists(os.environ['TEST_RELEASE_HISTORY']):
             time.sleep(0.01)
-        print(json.dumps({'type':'response','command':'get_messages','success':True,'data':{'durableUserEventWatermark':1,'messages':[{'role':'user','content':[{'type':'text','text':'FIRST_HISTORY'}]},{'role':'user','content':[{'type':'text','text':'SECOND_HISTORY'}]},{'role':'user','content':[{'type':'text','text':'THIRD_HISTORY'}]}, live]}}), flush=True)
+        data = {'messages':[{'role':'user','content':[{'type':'text','text':'FIRST_HISTORY'}]},{'role':'user','content':[{'type':'text','text':'SECOND_HISTORY'}]},{'role':'user','content':[{'type':'text','text':'THIRD_HISTORY'}]}, live]}
+        if not legacy: data['durableUserEventWatermark'] = 1
+        print(json.dumps({'type':'response','command':'get_messages','success':True,'data':data}), flush=True)
 "##).unwrap();
         std::fs::set_permissions(&companion, std::fs::Permissions::from_mode(0o755)).unwrap();
         let gate = root.path().join("release");
@@ -765,6 +774,7 @@ for line in sys.stdin:
             .env("TERM", "xterm-256color")
             .env("TEST_STATE_READY", &ready)
             .env("TEST_RELEASE_HISTORY", &gate)
+            .env("TEST_LEGACY", if legacy { "1" } else { "0" })
             .args(["--durable", "--tui"]);
         let (mut master, _process) = spawn_capability_test_terminal(&mut command);
         output_until(&mut master, |text| {
@@ -805,7 +815,7 @@ for line in sys.stdin:
             ]
             .iter()
             .all(|part| text.contains(part))
-                && text.matches("LIVE_OVERLAP").count() >= 2
+                && text.matches("LIVE_OVERLAP").count() >= if legacy { 1 } else { 2 }
                 && (mode != "fullscreen" || text.contains("Invalid keybindings file"));
             if complete && mode == "fullscreen" {
                 assert_eq!(
@@ -815,7 +825,11 @@ for line in sys.stdin:
                 );
             }
             if complete {
-                assert_eq!(text.matches("LIVE_OVERLAP").count(), 2, "{text}");
+                assert_eq!(
+                    text.matches("LIVE_OVERLAP").count(),
+                    if legacy { 1 } else { 2 },
+                    "{text}"
+                );
                 assert!(
                     text.find("THIRD_HISTORY") < text.find("LIVE_OVERLAP"),
                     "{text}"
