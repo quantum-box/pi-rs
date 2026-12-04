@@ -1,1 +1,1 @@
-include!("main.rs");
+include!("cli_entry.rs");
