@@ -270,11 +270,9 @@ fn answer_occurrence_id(
         .map_err(io::Error::other)?;
     let mut earliest = None;
     while cursor.position > 0 {
-        let frame = scheduler
-            .committed_view_at(&cursor)
+        let submissions = scheduler
+            .committed_view_submissions(&cursor)
             .map_err(io::Error::other)?;
-        let submissions: Vec<Submission> =
-            serde_json::from_value(frame.value["submissions"].clone())?;
         let is_done = submissions.iter().any(|input| {
             input.id == submission
                 && matches!(&input.status, Status::Done { answer: value } if value == answer)
@@ -282,12 +280,15 @@ fn answer_occurrence_id(
         if !is_done {
             break;
         }
-        earliest = Some(frame);
+        earliest = Some(cursor.clone());
         cursor.position -= 1;
     }
-    let Some(frame) = earliest else {
+    let Some(cursor) = earliest else {
         return Ok(None);
     };
+    let frame = scheduler
+        .committed_view_at(&cursor)
+        .map_err(io::Error::other)?;
     let messages: Vec<Message> = serde_json::from_value(frame.value["messages"].clone())?;
     let Some((index, Message::Assistant { content, calls, .. })) = messages
         .iter()

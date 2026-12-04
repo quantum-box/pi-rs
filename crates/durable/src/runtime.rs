@@ -11062,7 +11062,7 @@ impl Harness {
         })
     }
 
-    fn committed_view_frame(&self, id: Uuid, position: u64) -> Result<CommittedViewFrame, Error> {
+    fn committed_view_record(&self, id: Uuid, position: u64) -> Result<serde_json::Value, Error> {
         if position == 0 {
             return Err(Error::Invalid(
                 "committed view cursor has no snapshot".into(),
@@ -11086,7 +11086,7 @@ impl Harness {
         {
             return Err(Error::Invalid("unproven committed view transaction".into()));
         }
-        let mut value: serde_json::Value = serde_json::from_slice(&event.value)?;
+        let value: serde_json::Value = serde_json::from_slice(&event.value)?;
         let snapshot: serde_json::Value = serde_json::from_slice(&fork.value)?;
         if snapshot["version"] != 1
             || snapshot["conversation_id"] != serde_json::json!(id)
@@ -11120,6 +11120,11 @@ impl Harness {
                 "inconsistent committed view snapshot".into(),
             ));
         }
+        Ok(value)
+    }
+
+    fn committed_view_frame(&self, id: Uuid, position: u64) -> Result<CommittedViewFrame, Error> {
+        let mut value = self.committed_view_record(id, position)?;
         self.expand_event(id, &mut value)?;
         Ok(CommittedViewFrame {
             cursor: CommittedViewCursor {
@@ -24788,6 +24793,17 @@ impl Scheduler {
             position: head.0,
         })
     }
+    /// Read authenticated submission statuses without expanding the transcript.
+    pub fn committed_view_submissions(
+        &self,
+        cursor: &CommittedViewCursor,
+    ) -> Result<Vec<Submission>, Error> {
+        let value = self
+            .harness
+            .committed_view_record(cursor.conversation, cursor.position)?;
+        Ok(serde_json::from_value(value["submissions"].clone())?)
+    }
+
     /// Read one authenticated committed observation by its exact position.
     pub fn committed_view_at(
         &self,
