@@ -1598,12 +1598,32 @@ async fn queued_steer_or_followup_supersedes_yield_continuation() {
             .unwrap()
             .unwrap()
             .forget();
+        // The yielded assistant has already entered the committed transcript,
+        // although the submission is still running and has no final answer ID.
+        let before = scheduler.conversation(id).unwrap();
+        assert!(matches!(before.submissions[0].status, Status::Running));
+        assert!(before.answer_id(before.submissions[0].id).is_none());
+        let assistant_index = before
+            .messages
+            .iter()
+            .rposition(
+                |message| matches!(message, Message::Assistant { calls, .. } if calls.is_empty()),
+            )
+            .unwrap();
+        let occurrence = scheduler.message_occurrence_ids(&before).unwrap()[assistant_index]
+            .expect("yielded assistant occurrence");
         scheduler
             .submit_with_mode(id, None, "queued".into(), mode)
             .unwrap();
         release.add_permits(1);
         scheduler.wait(id).await.unwrap();
         let c = scheduler.conversation(id).unwrap();
+        assert!(
+            scheduler
+                .message_occurrence_ids(&c)
+                .unwrap()
+                .contains(&Some(occurrence))
+        );
         assert!(
             c.submissions
                 .iter()

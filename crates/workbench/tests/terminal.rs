@@ -771,6 +771,8 @@ for line in sys.stdin:
             data['durablePendingVisibleInputIds'] = ['00000000-0000-0000-0000-000000000002']
             data['messages'].append(post)
             data['messages'].append(answer)
+            occurrence_answer = {'role':'assistant','content':[{'type':'text','text':'OCCURRENCE_ANSWER'}],'durableMessageId':'00000000-0000-0000-0000-000000000006'}
+            data['messages'].append(occurrence_answer)
             data['durablePendingVisibleAnswerIds'] = ['00000000-0000-0000-0000-000000000004']
         print(json.dumps({'type':'response','command':'get_messages','success':True,'data':data}), flush=True)
         if not legacy:
@@ -778,6 +780,9 @@ for line in sys.stdin:
             print(json.dumps({'type':'message_start','message':post,'durableUserEventSequence':4,'durableSubmissionId':'00000000-0000-0000-0000-000000000003'}), flush=True)
             print(json.dumps({'type':'message_end','message':answer,'durableCommitted':True,'durableAnswerId':'00000000-0000-0000-0000-000000000004'}), flush=True)
             print(json.dumps({'type':'message_end','message':answer,'durableCommitted':True,'durableAnswerId':'00000000-0000-0000-0000-000000000005'}), flush=True)
+            print(json.dumps({'type':'message_end','message':occurrence_answer,'durableCommitted':True,'durableAssistantEventSequence':2}), flush=True)
+            occurrence_answer['durableMessageId'] = '00000000-0000-0000-0000-000000000007'
+            print(json.dumps({'type':'message_end','message':occurrence_answer,'durableCommitted':True,'durableAssistantEventSequence':3}), flush=True)
 "##).unwrap();
         std::fs::set_permissions(&companion, std::fs::Permissions::from_mode(0o755)).unwrap();
         let gate = root.path().join("release");
@@ -835,6 +840,7 @@ for line in sys.stdin:
                 && text.matches("ASSISTANT_HISTORY").count() >= if legacy { 2 } else { 1 }
                 && (legacy || text.matches("AFTER_SNAPSHOT").count() >= 2)
                 && (legacy || text.matches("LATE_ANSWER").count() >= 2)
+                && (legacy || text.matches("OCCURRENCE_ANSWER").count() >= 2)
                 && (mode != "fullscreen" || text.contains("Invalid keybindings file"));
             if complete && mode == "fullscreen" {
                 assert_eq!(
@@ -853,6 +859,7 @@ for line in sys.stdin:
                 if !legacy {
                     assert_eq!(text.matches("AFTER_SNAPSHOT").count(), 2, "{text}");
                     assert_eq!(text.matches("LATE_ANSWER").count(), 2, "{text}");
+                    assert_eq!(text.matches("OCCURRENCE_ANSWER").count(), 2, "{text}");
                 }
                 assert!(
                     text.find("THIRD_HISTORY") < text.find("ASSISTANT_HISTORY")

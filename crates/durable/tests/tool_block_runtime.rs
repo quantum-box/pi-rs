@@ -586,6 +586,16 @@ async fn manual_compaction_retains_and_then_summarizes_tool_blocks() {
     h.submit_and_run(id, None, "tool turn".into(), &CancellationToken::new())
         .await
         .unwrap();
+    let before = h.conversation(id).unwrap();
+    let call_index = before
+        .messages
+        .iter()
+        .position(
+            |message| matches!(message, Message::Assistant { calls, .. } if !calls.is_empty()),
+        )
+        .expect("tool call");
+    let original_call =
+        h.message_occurrence_ids(&before).unwrap()[call_index].expect("tool occurrence");
     let original = h
         .conversation(id)
         .unwrap()
@@ -599,6 +609,17 @@ async fn manual_compaction_retains_and_then_summarizes_tool_blocks() {
         .await
         .unwrap();
     let retained = h.conversation(id).unwrap();
+    let retained_index = retained
+        .messages
+        .iter()
+        .position(
+            |message| matches!(message, Message::Assistant { calls, .. } if !calls.is_empty()),
+        )
+        .expect("retained tool call");
+    assert_eq!(
+        h.message_occurrence_ids(&retained).unwrap()[retained_index],
+        Some(original_call)
+    );
     assert!(retained.content_blocks.values().any(|b| b == &original));
     let fork = h.fork(id).unwrap();
     assert_eq!(

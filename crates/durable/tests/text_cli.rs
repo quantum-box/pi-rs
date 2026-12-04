@@ -1033,18 +1033,18 @@ fn exercise_tool_events_across_compaction(reused: bool) {
             }
             let mut request = vec![0; length.unwrap()];
             reader.read_exact(&mut request).unwrap();
-            let (status, content_type, body) = if step == 2 {
+            let (status, content_type, body) = if step == if reused { 2 } else { 3 } {
                 ("400 Bad Request", "application/json", json!({"error":{"code":"context_length_exceeded","message":"context too long"}}).to_string())
             } else {
-                let events = if step == 4 || (reused && step == 0) || (!reused && step == 1) {
+                let events = if step == 0 || step == if reused { 4 } else { 2 } {
                     let id = if reused {
                         "reused"
-                    } else if step == 4 {
+                    } else if step == if reused { 4 } else { 2 } {
                         "after"
                     } else {
                         "before"
                     };
-                    let call = json!({"type":"function_call", "call_id":id, "name":"read", "arguments":json!({"path":if step == 4 {"missing.txt"} else {"fixture.txt"}}).to_string()});
+                    let call = json!({"type":"function_call", "call_id":id, "name":"read", "arguments":json!({"path":if step == if reused {4} else {2} {"missing.txt"} else {"fixture.txt"}}).to_string()});
                     vec![
                         json!({"type":"response.output_item.added","output_index":0,"item":call}),
                         json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":call["arguments"]}),
@@ -1052,8 +1052,10 @@ fn exercise_tool_events_across_compaction(reused: bool) {
                     ]
                 } else {
                     let answer = match step {
+                        0 | 1 if reused => "second answer",
                         0 | 1 => "first answer",
-                        3 => "summary",
+                        3 if reused => "summary",
+                        4 if !reused => "summary",
                         _ => "second answer",
                     };
                     vec![
@@ -1136,6 +1138,21 @@ fn exercise_tool_events_across_compaction(reused: bool) {
         }
         events.push(event);
     }
+    writeln!(
+        stdin,
+        "{}",
+        json!({"type":"get_messages", "id":"after-compaction"})
+    )
+    .unwrap();
+    let history = loop {
+        let event = receive
+            .recv_timeout(Duration::from_secs(60))
+            .expect("history after compaction");
+        if event["type"] == "response" && event["id"] == "after-compaction" {
+            break event;
+        }
+        events.push(event);
+    };
     drop(stdin);
     let status = child.wait().unwrap();
     reader.join().unwrap();
@@ -1147,6 +1164,36 @@ fn exercise_tool_events_across_compaction(reused: bool) {
     assert!(
         status.success() && provider_result.is_ok(),
         "status: {status}, stderr: {stderr}, events: {events:#?}"
+    );
+    let answer_events: Vec<_> = events
+        .iter()
+        .filter(|event| event["type"] == "message_end" && event["durableAnswerId"].is_string())
+        .collect();
+    assert_eq!(
+        answer_events.len(),
+        2,
+        "two final answer events: {events:#?}"
+    );
+    assert!(
+        answer_events
+            .iter()
+            .all(|event| event["message"]["durableMessageId"].is_string())
+    );
+    assert_ne!(
+        answer_events[0]["message"]["durableMessageId"],
+        answer_events[1]["message"]["durableMessageId"],
+        "separate answers need separate occurrence IDs even when their text is equal"
+    );
+    let final_answer = history["data"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|message| message["role"] == "assistant" && message["durableInvocations"].is_null())
+        .unwrap();
+    assert_eq!(
+        final_answer["durableMessageId"],
+        answer_events[1]["message"]["durableMessageId"]
     );
     let starts: Vec<_> = events
         .iter()
@@ -1171,6 +1218,37 @@ fn exercise_tool_events_across_compaction(reused: bool) {
     assert_ne!(
         starts[0]["durableInvocation"]["operation_id"],
         starts[1]["durableInvocation"]["operation_id"]
+    );
+    let invocations: Vec<_> = history["data"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|message| {
+            message["durableInvocations"]
+                .as_array()
+                .into_iter()
+                .flatten()
+        })
+        .collect();
+    for invocation in &invocations {
+        let matching: Vec<_> = starts
+            .iter()
+            .filter(|start| {
+                start["durableInvocation"]["operation_id"] == invocation["operation_id"]
+            })
+            .collect();
+        assert_eq!(
+            matching.len(),
+            1,
+            "retained invocation must match exactly one live tool event: {history:#?}"
+        );
+    }
+    assert!(
+        invocations
+            .iter()
+            .any(|invocation| invocation["operation_id"]
+                == starts[1]["durableInvocation"]["operation_id"]),
+        "the second call must be present in history: {history:#?}"
     );
     for (start, end) in starts.iter().zip(ends) {
         assert_eq!(

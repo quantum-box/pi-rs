@@ -10902,6 +10902,28 @@ impl Harness {
             _ => Err(crate::fork::Error::InvalidCursor.into()),
         }
     }
+    /// Stable identities aligned with this exact conversation snapshot. Legacy
+    /// entries without proven provenance are returned as None.
+    pub fn message_occurrence_ids(&self, state: &Conversation) -> Result<Vec<Option<Uuid>>, Error> {
+        let Some(cursor) = state.transcript.clone() else {
+            return Ok(vec![None; state.messages.len()]);
+        };
+        let occurrences = self.resolved_occurrences(state.id, cursor)?;
+        if occurrences
+            .iter()
+            .map(|(message, _)| message)
+            .ne(state.messages.iter())
+        {
+            return Err(Error::Invalid(
+                "conversation transcript does not match snapshot".into(),
+            ));
+        }
+        Ok(occurrences
+            .into_iter()
+            .map(|(_, history)| history.map(|h| h.id))
+            .collect())
+    }
+
     pub fn conversation(&self, id: Uuid) -> Result<Conversation, Error> {
         self.load(id).map(|x| {
             let mut state = x.0;
@@ -24684,6 +24706,55 @@ impl Scheduler {
     pub fn view_status(&self, id: Uuid) -> Result<ConversationStatusView, Error> {
         self.harness.view_status(id)
     }
+    /// Stable identities aligned with this exact conversation snapshot.
+    pub fn message_occurrence_ids(&self, state: &Conversation) -> Result<Vec<Option<Uuid>>, Error> {
+        self.harness.message_occurrence_ids(state)
+    }
+
+    /// Resolve identities at the authenticated observation boundary, not the
+    /// latest conversation boundary, which may already have been compacted.
+    pub fn committed_message_occurrence_ids(
+        &self,
+        frame: &CommittedViewFrame,
+    ) -> Result<Vec<Option<Uuid>>, Error> {
+        let verified = self
+            .harness
+            .committed_view_frame(frame.cursor.conversation, frame.cursor.position)?;
+        if verified.value != frame.value {
+            return Err(Error::Invalid(
+                "committed observation does not match its cursor".into(),
+            ));
+        }
+        let mut key = b"durable/observer/".to_vec();
+        key.extend_from_slice(frame.cursor.conversation.as_bytes());
+        key.extend_from_slice(b"/r");
+        key.extend_from_slice(&frame.cursor.position.to_be_bytes());
+        let entry = self
+            .harness
+            .owner
+            .store()
+            .get(&key)?
+            .ok_or(Error::NotFound)?;
+        let value: serde_json::Value = serde_json::from_slice(&entry.value)?;
+        let cursor = serde_json::from_value(value["_transcript"].clone())?;
+        let occurrences = self
+            .harness
+            .resolved_occurrences(frame.cursor.conversation, cursor)?;
+        let messages: Vec<Message> = serde_json::from_value(frame.value["messages"].clone())?;
+        if occurrences
+            .iter()
+            .map(|(message, _)| message)
+            .ne(messages.iter())
+        {
+            return Err(Error::Invalid(
+                "observation transcript does not match snapshot".into(),
+            ));
+        }
+        Ok(occurrences
+            .into_iter()
+            .map(|(_, history)| history.map(|h| h.id))
+            .collect())
+    }
     pub fn tool_progress_events(
         &self,
         attempt_id: Uuid,
@@ -24716,6 +24787,14 @@ impl Scheduler {
             conversation: id,
             position: head.0,
         })
+    }
+    /// Read one authenticated committed observation by its exact position.
+    pub fn committed_view_at(
+        &self,
+        cursor: &CommittedViewCursor,
+    ) -> Result<CommittedViewFrame, Error> {
+        self.harness
+            .committed_view_frame(cursor.conversation, cursor.position)
     }
     /// Read the next committed view without waiting for a future observation.
     pub fn next_committed_view(

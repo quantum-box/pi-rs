@@ -113,6 +113,7 @@ struct Conversation {
     pending_events: Vec<Value>,
     history_pending_inputs: HashSet<Uuid>,
     history_pending_answers: HashSet<Uuid>,
+    history_assistant_messages: HashSet<Uuid>,
     history_tool_invocations: HashSet<Uuid>,
 }
 
@@ -153,6 +154,17 @@ impl Conversation {
                 .as_str()
                 .and_then(|value| Uuid::parse_str(value).ok())
             && self.history_pending_answers.remove(&id)
+        {
+            view.streaming.clear();
+            return;
+        }
+        if event["type"] == "message_end"
+            && event["message"]["role"] == "assistant"
+            && event["durableCommitted"] == true
+            && let Some(id) = event["message"]["durableMessageId"]
+                .as_str()
+                .and_then(|value| Uuid::parse_str(value).ok())
+            && self.history_assistant_messages.remove(&id)
         {
             view.streaming.clear();
             return;
@@ -221,6 +233,12 @@ impl Conversation {
                                         id.as_str().and_then(|id| Uuid::parse_str(id).ok())
                                     })
                                     .collect();
+                            self.history_assistant_messages = messages
+                                .iter()
+                                .filter(|message| message["role"] == "assistant")
+                                .filter_map(|message| message["durableMessageId"].as_str())
+                                .filter_map(|id| Uuid::parse_str(id).ok())
+                                .collect();
                             self.history_tool_invocations = messages
                                 .iter()
                                 .flat_map(|message| {
@@ -916,6 +934,30 @@ mod tests {
         conversation.event(&mut view, &mut args, json!({"type":"response","command":"get_messages","success":true,"data":{"messages":[message],"durableUserEventWatermark":0,"durablePendingVisibleAnswerIds":[covered]}}));
         conversation.event(&mut view, &mut args, json!({"type":"message_end","message":message,"durableCommitted":true,"durableAnswerId":covered}));
         conversation.event(&mut view, &mut args, json!({"type":"message_end","message":message,"durableCommitted":true,"durableAnswerId":distinct}));
+        assert_eq!(
+            view.lines
+                .iter()
+                .filter(|row| matches!(row, Entry::Assistant(_)))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn snapshot_occurrence_suppresses_late_committed_answer_but_not_distinct_equal_answer() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View::default();
+        let mut conversation = Conversation {
+            awaiting_history: true,
+            ..Default::default()
+        };
+        let id = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let message = json!({"role":"assistant","content":[{"type":"text","text":"same"}],"durableMessageId":id});
+        conversation.event(&mut view, &mut args, json!({"type":"response","command":"get_messages","success":true,"data":{"messages":[message],"durableAssistantEventWatermark":0}}));
+        conversation.event(&mut view, &mut args, json!({"type":"message_end","message":message,"durableCommitted":true,"durableAssistantEventSequence":1}));
+        let distinct = json!({"role":"assistant","content":[{"type":"text","text":"same"}],"durableMessageId":other});
+        conversation.event(&mut view, &mut args, json!({"type":"message_end","message":distinct,"durableCommitted":true,"durableAssistantEventSequence":2}));
         assert_eq!(
             view.lines
                 .iter()
