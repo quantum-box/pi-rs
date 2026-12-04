@@ -508,6 +508,1085 @@ fn image_block() -> Value {
     json!({"type":"image","data":"aGk=","mimeType":"image/png"})
 }
 
+struct StagedImageTask {
+    admission: Arc<UserImageAdmission>,
+    fail: bool,
+    profile_after: Option<Arc<MutableProfileAdapter>>,
+    target: Option<Uuid>,
+    entry: Option<pi_rs_durable::input_entry::InputEntry>,
+}
+
+impl pi_rs_durable::task::scheduler::Handler for StagedImageTask {
+    fn run(
+        &self,
+        _: &pi_rs_durable::task::Task,
+    ) -> Result<pi_rs_durable::task::scheduler::Step, String> {
+        unreachable!()
+    }
+
+    fn run_with_documents(
+        &self,
+        task: &pi_rs_durable::task::Task,
+        docs: &mut pi_rs_durable::document::TaskDocuments<'_>,
+    ) -> Result<pi_rs_durable::task::scheduler::Step, String> {
+        use pi_rs_durable::runtime::{
+            AdmissionOptions, SubmissionNotify, submission_settled_signal,
+        };
+        use pi_rs_durable::task::{Checkpoint, WaitFor, scheduler::Step};
+        if task.checkpoint().phase == "wait" {
+            return Ok(Step::Succeed(json!(null)));
+        }
+        let notify = Some(SubmissionNotify {
+            task_id: task.id(),
+            key: "image-settled".into(),
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| error.to_string())?;
+        let staged = runtime.block_on(async {
+            for _ in 0..2 {
+                let blocks = vec![json!({"type":"text","text":"look"}), image_block()];
+                let cancel = CancellationToken::new();
+                let result = if let Some(target) = self.target {
+                    docs.submit_fitted_user_blocks_to_session_conversation(
+                        target,
+                        Some("image-request".into()),
+                        blocks,
+                        &self.admission,
+                        AdmissionOptions::default(),
+                        notify.clone(),
+                        self.entry.clone(),
+                        &cancel,
+                    )
+                    .await
+                } else {
+                    docs.submit_fitted_user_blocks(
+                        Some("image-request".into()),
+                        blocks,
+                        &self.admission,
+                        AdmissionOptions::default(),
+                        notify.clone(),
+                        self.entry.clone(),
+                        &cancel,
+                    )
+                    .await
+                };
+                result.map_err(|error| error.to_string())?;
+            }
+            Ok::<_, String>(())
+        });
+        if let Err(error) = staged {
+            return Ok(Step::Fail(error));
+        }
+        if let Some(adapter) = &self.profile_after {
+            adapter.0.store(25, std::sync::atomic::Ordering::SeqCst);
+        }
+        let address = pi_rs_durable::document::Address {
+            scope: "test".into(),
+            name: "image-effect".into(),
+            key: "".into(),
+        };
+        docs.get(&address).map_err(|error| error.to_string())?;
+        docs.put(&address, json!({"ok":true}).as_object().unwrap().clone())
+            .map_err(|error| error.to_string())?;
+        if self.fail {
+            return Ok(Step::Fail("rollback image".into()));
+        }
+        Ok(Step::Wait {
+            checkpoint: Checkpoint {
+                phase: "wait".into(),
+                data: json!(null),
+            },
+            condition: WaitFor::TypedSleep {
+                until_millis: None,
+                signals: vec![submission_settled_signal().key("image-settled").unwrap()],
+            },
+            children: vec![],
+        })
+    }
+}
+
+#[test]
+fn task_fitted_images_deduplicate_and_commit_or_rollback_with_documents() {
+    use durable_store::Store;
+    use pi_rs_durable::document::{Address, Documents};
+    use pi_rs_durable::task::{Checkpoint, Task, TaskOwner, TaskState, scheduler::Registry};
+    use pi_rs_durable::task_store::TaskStore;
+    for fail in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let mut h = Harness::open_paused(&path, options()).unwrap();
+        h.install_provider_adapter(Arc::new(Adapter::default()))
+            .unwrap();
+        let id = h.create_conversation(config("first")).unwrap();
+        h.select_provider_adapter(id, true).unwrap();
+        let processor = Arc::new(Processor::default());
+        let mut registry = Registry::default();
+        registry.register(
+            "image-stage",
+            true,
+            StagedImageTask {
+                admission: Arc::new(UserImageAdmission::new(processor.clone())),
+                fail,
+                profile_after: None,
+                target: None,
+                entry: None,
+            },
+        );
+        let driver = h.start_tasks(registry).unwrap();
+        let task = Task::new(
+            Uuid::new_v4(),
+            TaskOwner::Conversation(id),
+            Checkpoint {
+                phase: "start".into(),
+                data: json!(null),
+            },
+            3,
+        )
+        .unwrap()
+        .registered("image-stage".into(), true);
+        driver.submit(&task).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let store = Store::open(&path).unwrap();
+            if let Some(state) = TaskStore::new(&store).load(task.id()).unwrap()
+                && matches!(
+                    state.task.state(),
+                    TaskState::Waiting(_) | TaskState::Failed(_)
+                )
+            {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "task did not settle");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let store = Store::open(&path).unwrap();
+        let task_state = TaskStore::new(&store).load(task.id()).unwrap().unwrap();
+        let state = h.conversation(id).unwrap();
+        let address = Address {
+            scope: "test".into(),
+            name: "image-effect".into(),
+            key: "".into(),
+        };
+        assert_eq!(processor.0.lock().unwrap().as_slice(), &[12]);
+        if fail {
+            assert!(matches!(task_state.task.state(), TaskState::Failed(_)));
+            assert!(state.submissions.is_empty());
+            assert!(Documents::new(&store).get(&address).unwrap().is_none());
+        } else {
+            assert!(matches!(task_state.task.state(), TaskState::Waiting(_)));
+            assert_eq!(state.submissions.len(), 1);
+            assert_eq!(
+                state.submissions[0].input_blocks.as_ref().unwrap().blocks[1]["data"],
+                "bmV3"
+            );
+            assert!(Documents::new(&store).get(&address).unwrap().is_some());
+        }
+        driver.shutdown().unwrap();
+        drop(h);
+        let reopened = Harness::open_paused(&path, options()).unwrap();
+        assert_eq!(
+            reopened.conversation(id).unwrap().submissions.len(),
+            usize::from(!fail)
+        );
+    }
+}
+
+#[test]
+fn task_fitted_images_fence_profile_changes_before_task_commit() {
+    use durable_store::Store;
+    use pi_rs_durable::document::{Address, Documents};
+    use pi_rs_durable::task::{Checkpoint, Task, TaskOwner, TaskState, scheduler::Registry};
+    use pi_rs_durable::task_store::TaskStore;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut h = Harness::open_paused(&path, options()).unwrap();
+    let adapter = Arc::new(MutableProfileAdapter(12.into()));
+    h.install_provider_adapter(adapter.clone()).unwrap();
+    let id = h.create_conversation(config("first")).unwrap();
+    h.select_provider_adapter(id, true).unwrap();
+    let processor = Arc::new(Processor::default());
+    let mut registry = Registry::default();
+    registry.register(
+        "image-profile",
+        true,
+        StagedImageTask {
+            admission: Arc::new(UserImageAdmission::new(processor.clone())),
+            fail: false,
+            profile_after: Some(adapter),
+            target: None,
+            entry: None,
+        },
+    );
+    let driver = h.start_tasks(registry).unwrap();
+    let task = Task::new(
+        Uuid::new_v4(),
+        TaskOwner::Conversation(id),
+        Checkpoint {
+            phase: "start".into(),
+            data: json!(null),
+        },
+        3,
+    )
+    .unwrap()
+    .registered("image-profile".into(), true);
+    driver.submit(&task).unwrap();
+    let store = Store::open(&path).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let task_state = loop {
+        if let Some(state) = TaskStore::new(&store).load(task.id()).unwrap()
+            && matches!(
+                state.task.state(),
+                TaskState::Waiting(_) | TaskState::Failed(_)
+            )
+        {
+            break state.task.state().clone();
+        }
+        assert!(std::time::Instant::now() < deadline, "task did not settle");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let state = h.conversation(id).unwrap();
+    let address = Address {
+        scope: "test".into(),
+        name: "image-effect".into(),
+        key: "".into(),
+    };
+    let widths = processor.0.lock().unwrap().clone();
+    assert_eq!(widths.first(), Some(&12));
+    assert!(
+        matches!(task_state, TaskState::Waiting(_)),
+        "{task_state:?}"
+    );
+    assert!(
+        widths.len() >= 2,
+        "the task must reprocess after the profile changes: {widths:?}"
+    );
+    assert_eq!(
+        widths.last(),
+        Some(&25),
+        "a stale fitted image was committed"
+    );
+    assert_eq!(state.submissions.len(), 1);
+    assert!(Documents::new(&store).get(&address).unwrap().is_some());
+    driver.shutdown().unwrap();
+}
+
+struct CancelledImageTask(Arc<UserImageAdmission>);
+
+#[test]
+fn unsafe_task_profile_change_requires_reconciliation_without_image_commit() {
+    use durable_store::Store;
+    use pi_rs_durable::document::{Address, Documents};
+    use pi_rs_durable::task::{Checkpoint, Task, TaskOwner, TaskState, scheduler::Registry};
+    use pi_rs_durable::task_store::TaskStore;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut h = Harness::open_paused(&path, options()).unwrap();
+    let adapter = Arc::new(MutableProfileAdapter(12.into()));
+    h.install_provider_adapter(adapter.clone()).unwrap();
+    let id = h.create_conversation(config("first")).unwrap();
+    h.select_provider_adapter(id, true).unwrap();
+    let processor = Arc::new(Processor::default());
+    let mut registry = Registry::default();
+    registry.register(
+        "unsafe-image-profile",
+        false,
+        StagedImageTask {
+            admission: Arc::new(UserImageAdmission::new(processor.clone())),
+            fail: false,
+            profile_after: Some(adapter),
+            target: None,
+            entry: None,
+        },
+    );
+    let driver = h.start_tasks(registry).unwrap();
+    let task = Task::new(
+        Uuid::new_v4(),
+        TaskOwner::Conversation(id),
+        Checkpoint {
+            phase: "start".into(),
+            data: json!(null),
+        },
+        3,
+    )
+    .unwrap()
+    .registered("unsafe-image-profile".into(), false);
+    driver.submit(&task).unwrap();
+    let store = Store::open(&path).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Some(state) = TaskStore::new(&store).load(task.id()).unwrap()
+            && matches!(state.task.state(), TaskState::Failed(_))
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "unsafe task did not reach reconciliation"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(processor.0.lock().unwrap().as_slice(), &[12]);
+    assert!(h.conversation(id).unwrap().submissions.is_empty());
+    let address = Address {
+        scope: "test".into(),
+        name: "image-effect".into(),
+        key: "".into(),
+    };
+    assert!(Documents::new(&store).get(&address).unwrap().is_none());
+    driver.shutdown().unwrap();
+}
+
+impl pi_rs_durable::task::scheduler::Handler for CancelledImageTask {
+    fn run(
+        &self,
+        _: &pi_rs_durable::task::Task,
+    ) -> Result<pi_rs_durable::task::scheduler::Step, String> {
+        unreachable!()
+    }
+
+    fn run_with_documents(
+        &self,
+        _: &pi_rs_durable::task::Task,
+        docs: &mut pi_rs_durable::document::TaskDocuments<'_>,
+    ) -> Result<pi_rs_durable::task::scheduler::Step, String> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| error.to_string())?;
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let result = runtime.block_on(docs.submit_fitted_user_blocks(
+            Some("cancelled-image".into()),
+            vec![image_block()],
+            &self.0,
+            Default::default(),
+            None,
+            None,
+            &cancel,
+        ));
+        if result.is_ok() {
+            return Err("cancelled image was admitted".into());
+        }
+        let address = pi_rs_durable::document::Address {
+            scope: "test".into(),
+            name: "after-cancel".into(),
+            key: "".into(),
+        };
+        docs.get(&address).map_err(|error| error.to_string())?;
+        docs.put(&address, json!({"ok":true}).as_object().unwrap().clone())
+            .map_err(|error| error.to_string())?;
+        Ok(pi_rs_durable::task::scheduler::Step::Succeed(json!(null)))
+    }
+}
+
+#[test]
+fn task_cancelled_image_preparation_leaves_no_staged_input() {
+    use durable_store::Store;
+    use pi_rs_durable::document::{Address, Documents};
+    use pi_rs_durable::task::{Checkpoint, Task, TaskOwner, TaskState, scheduler::Registry};
+    use pi_rs_durable::task_store::TaskStore;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut h = Harness::open_paused(&path, options()).unwrap();
+    h.install_provider_adapter(Arc::new(Adapter::default()))
+        .unwrap();
+    let id = h.create_conversation(config("first")).unwrap();
+    h.select_provider_adapter(id, true).unwrap();
+    let processor = Arc::new(Processor::default());
+    let mut registry = Registry::default();
+    registry.register(
+        "cancel-image",
+        true,
+        CancelledImageTask(Arc::new(UserImageAdmission::new(processor.clone()))),
+    );
+    let driver = h.start_tasks(registry).unwrap();
+    let task = Task::new(
+        Uuid::new_v4(),
+        TaskOwner::Conversation(id),
+        Checkpoint {
+            phase: "start".into(),
+            data: json!(null),
+        },
+        3,
+    )
+    .unwrap()
+    .registered("cancel-image".into(), true);
+    driver.submit(&task).unwrap();
+    let store = Store::open(&path).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Some(state) = TaskStore::new(&store).load(task.id()).unwrap()
+            && matches!(
+                state.task.state(),
+                TaskState::Succeeded(_) | TaskState::Failed(_)
+            )
+        {
+            assert!(
+                matches!(state.task.state(), TaskState::Succeeded(_)),
+                "{:?}",
+                state.task.state()
+            );
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "task did not settle");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(processor.0.lock().unwrap().is_empty());
+    assert!(h.conversation(id).unwrap().submissions.is_empty());
+    let address = Address {
+        scope: "test".into(),
+        name: "after-cancel".into(),
+        key: "".into(),
+    };
+    assert!(Documents::new(&store).get(&address).unwrap().is_some());
+    driver.shutdown().unwrap();
+}
+
+struct PendingImageProcessor {
+    started: std::sync::mpsc::Sender<()>,
+    dropped: Arc<std::sync::atomic::AtomicBool>,
+}
+
+struct PreparationDrop(Arc<std::sync::atomic::AtomicBool>);
+impl Drop for PreparationDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl ImageProcessor for PendingImageProcessor {
+    async fn prepare(
+        &self,
+        _: &[u8],
+        _: &str,
+        _: ImageLimits,
+    ) -> Result<Option<PreparedImage>, String> {
+        let _drop_signal = PreparationDrop(self.dropped.clone());
+        self.started.send(()).map_err(|error| error.to_string())?;
+        std::future::pending::<Result<Option<PreparedImage>, String>>().await
+    }
+}
+
+struct InFlightCancelledImageTask {
+    admission: Arc<UserImageAdmission>,
+    cancel: CancellationToken,
+}
+
+impl pi_rs_durable::task::scheduler::Handler for InFlightCancelledImageTask {
+    fn run(
+        &self,
+        _: &pi_rs_durable::task::Task,
+    ) -> Result<pi_rs_durable::task::scheduler::Step, String> {
+        unreachable!()
+    }
+
+    fn run_with_documents(
+        &self,
+        _: &pi_rs_durable::task::Task,
+        docs: &mut pi_rs_durable::document::TaskDocuments<'_>,
+    ) -> Result<pi_rs_durable::task::scheduler::Step, String> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| error.to_string())?;
+        let result = runtime.block_on(docs.submit_fitted_user_blocks(
+            Some("cancel-in-flight".into()),
+            vec![image_block()],
+            &self.admission,
+            Default::default(),
+            None,
+            None,
+            &self.cancel,
+        ));
+        if result.is_ok() {
+            return Err("cancelled image was admitted".into());
+        }
+        Ok(pi_rs_durable::task::scheduler::Step::Succeed(json!(null)))
+    }
+}
+
+#[test]
+fn task_inflight_image_cancellation_drops_preparation_without_admission() {
+    use durable_store::Store;
+    use pi_rs_durable::task::{Checkpoint, Task, TaskOwner, TaskState, scheduler::Registry};
+    use pi_rs_durable::task_store::TaskStore;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut h = Harness::open_paused(&path, options()).unwrap();
+    h.install_provider_adapter(Arc::new(Adapter::default()))
+        .unwrap();
+    let id = h.create_conversation(config("first")).unwrap();
+    h.select_provider_adapter(id, true).unwrap();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let processor = Arc::new(PendingImageProcessor {
+        started: started_tx,
+        dropped: dropped.clone(),
+    });
+    let cancel = CancellationToken::new();
+    let mut registry = Registry::default();
+    registry.register(
+        "cancel-in-flight",
+        true,
+        InFlightCancelledImageTask {
+            admission: Arc::new(UserImageAdmission::new(processor)),
+            cancel: cancel.clone(),
+        },
+    );
+    let driver = h.start_tasks(registry).unwrap();
+    let task = Task::new(
+        Uuid::new_v4(),
+        TaskOwner::Conversation(id),
+        Checkpoint {
+            phase: "start".into(),
+            data: json!(null),
+        },
+        3,
+    )
+    .unwrap()
+    .registered("cancel-in-flight".into(), true);
+    driver.submit(&task).unwrap();
+    started_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    cancel.cancel();
+    let store = Store::open(&path).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Some(state) = TaskStore::new(&store).load(task.id()).unwrap()
+            && matches!(
+                state.task.state(),
+                TaskState::Succeeded(_) | TaskState::Failed(_)
+            )
+        {
+            assert!(
+                matches!(state.task.state(), TaskState::Succeeded(_)),
+                "{:?}",
+                state.task.state()
+            );
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "cancelled task did not settle"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(h.conversation(id).unwrap().submissions.is_empty());
+    driver.shutdown().unwrap();
+}
+
+struct GatedTaskImageProcessor {
+    started: std::sync::mpsc::Sender<()>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl ImageProcessor for GatedTaskImageProcessor {
+    async fn prepare(
+        &self,
+        _: &[u8],
+        _: &str,
+        _: ImageLimits,
+    ) -> Result<Option<PreparedImage>, String> {
+        if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            self.started.send(()).map_err(|error| error.to_string())?;
+            self.release
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(Some(PreparedImage {
+            data: "bmV3".into(),
+            mime_type: "image/png".into(),
+            resized: None,
+            converted_from: None,
+        }))
+    }
+}
+
+#[test]
+fn task_fitted_images_replay_atomically_after_concurrent_conversation_write() {
+    use durable_store::Store;
+    use pi_rs_durable::document::{Address, Documents};
+    use pi_rs_durable::task::{Checkpoint, Task, TaskOwner, TaskState, scheduler::Registry};
+    use pi_rs_durable::task_store::TaskStore;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut h = Harness::open_paused(&path, options()).unwrap();
+    h.install_provider_adapter(Arc::new(Adapter::default()))
+        .unwrap();
+    let id = h.create_conversation(config("first")).unwrap();
+    h.select_provider_adapter(id, true).unwrap();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let processor = Arc::new(GatedTaskImageProcessor {
+        started: started_tx,
+        release: Mutex::new(release_rx),
+        calls: 0.into(),
+    });
+    let mut registry = Registry::default();
+    registry.register(
+        "image-race",
+        true,
+        StagedImageTask {
+            admission: Arc::new(UserImageAdmission::new(processor.clone())),
+            fail: false,
+            profile_after: None,
+            target: None,
+            entry: None,
+        },
+    );
+    let driver = h.start_tasks(registry).unwrap();
+    let task = Task::new(
+        Uuid::new_v4(),
+        TaskOwner::Conversation(id),
+        Checkpoint {
+            phase: "start".into(),
+            data: json!(null),
+        },
+        3,
+    )
+    .unwrap()
+    .registered("image-race".into(), true);
+    driver.submit(&task).unwrap();
+    started_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    h.submit_write(id, None, "app.concurrent".into(), None)
+        .unwrap();
+    let store = Store::open(&path).unwrap();
+    let address = Address {
+        scope: "test".into(),
+        name: "image-effect".into(),
+        key: "".into(),
+    };
+    assert!(h.conversation(id).unwrap().submissions.is_empty());
+    assert!(Documents::new(&store).get(&address).unwrap().is_none());
+    release_tx.send(()).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Some(state) = TaskStore::new(&store).load(task.id()).unwrap()
+            && matches!(
+                state.task.state(),
+                TaskState::Waiting(_) | TaskState::Failed(_)
+            )
+        {
+            assert!(
+                matches!(state.task.state(), TaskState::Waiting(_)),
+                "{:?}",
+                state.task.state()
+            );
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "task did not settle");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let state = h.conversation(id).unwrap();
+    assert!(processor.calls.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+    assert_eq!(state.submissions.len(), 1);
+    assert_eq!(state.application_writes.len(), 1);
+    assert!(Documents::new(&store).get(&address).unwrap().is_some());
+    driver.shutdown().unwrap();
+}
+
+#[test]
+fn task_fitted_images_require_same_session_authority_before_processing() {
+    use durable_store::Store;
+    use pi_rs_durable::session_membership::SessionMembership;
+    use pi_rs_durable::task::{Checkpoint, Task, TaskOwner, TaskState, scheduler::Registry};
+    use pi_rs_durable::task_store::TaskStore;
+    for authorized in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let mut h = Harness::open_paused(&path, options()).unwrap();
+        h.install_provider_adapter(Arc::new(Adapter::default()))
+            .unwrap();
+        let owner = h.create_conversation(config("first")).unwrap();
+        let target = h.create_conversation(config("first")).unwrap();
+        h.select_provider_adapter(owner, true).unwrap();
+        h.select_provider_adapter(target, true).unwrap();
+        let store = Store::open(&path).unwrap();
+        let membership = SessionMembership::new(&store);
+        let session = membership.create().unwrap();
+        membership.enroll(session, owner).unwrap();
+        if authorized {
+            membership.enroll(session, target).unwrap();
+        }
+        let processor = Arc::new(Processor::default());
+        let mut registry = Registry::default();
+        registry.register(
+            "image-cross",
+            true,
+            StagedImageTask {
+                admission: Arc::new(UserImageAdmission::new(processor.clone())),
+                fail: false,
+                profile_after: None,
+                target: Some(target),
+                entry: None,
+            },
+        );
+        let driver = h.start_tasks(registry).unwrap();
+        let task = Task::new(
+            Uuid::new_v4(),
+            TaskOwner::Conversation(owner),
+            Checkpoint {
+                phase: "start".into(),
+                data: json!(null),
+            },
+            3,
+        )
+        .unwrap()
+        .registered("image-cross".into(), true);
+        driver.submit(&task).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let task_state = loop {
+            if let Some(state) = TaskStore::new(&store).load(task.id()).unwrap()
+                && matches!(
+                    state.task.state(),
+                    TaskState::Waiting(_) | TaskState::Failed(_)
+                )
+            {
+                break state.task.state().clone();
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "task did not settle (authorized={authorized}): {:?}",
+                TaskStore::new(&store)
+                    .load(task.id())
+                    .unwrap()
+                    .map(|state| state.task.state().clone())
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert!(h.conversation(owner).unwrap().submissions.is_empty());
+        let inputs = h.conversation(target).unwrap().submissions;
+        if authorized {
+            assert!(
+                matches!(task_state, TaskState::Waiting(_)),
+                "{task_state:?}"
+            );
+            assert_eq!(inputs.len(), 1);
+            assert_eq!(processor.0.lock().unwrap().as_slice(), &[12]);
+        } else {
+            assert!(matches!(task_state, TaskState::Failed(_)), "{task_state:?}");
+            assert!(inputs.is_empty());
+            assert!(processor.0.lock().unwrap().is_empty());
+        }
+        driver.shutdown().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn task_fitted_image_notification_is_delivered_after_reopen_and_settlement() {
+    use durable_store::Store;
+    use pi_rs_durable::runtime::submission_settled_signal;
+    use pi_rs_durable::task::{Checkpoint, Task, TaskOwner, TaskState, scheduler::Registry};
+    use pi_rs_durable::task_store::TaskStore;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let adapter = Arc::new(Adapter::default());
+    let mut h = Harness::open_paused(&path, options()).unwrap();
+    h.install_provider_adapter(adapter.clone()).unwrap();
+    let id = h.create_conversation(config("first")).unwrap();
+    h.select_provider_adapter(id, true).unwrap();
+    let processor = Arc::new(Processor::default());
+    let mut registry = Registry::default();
+    registry.register(
+        "image-notify",
+        true,
+        StagedImageTask {
+            admission: Arc::new(UserImageAdmission::new(processor.clone())),
+            fail: false,
+            profile_after: None,
+            target: None,
+            entry: Some(pi_rs_durable::input_entry::InputEntry {
+                kind: "app.image".into(),
+                data: Some(json!({"source":"task"})),
+            }),
+        },
+    );
+    let driver = h.start_tasks(registry).unwrap();
+    let task = Task::new(
+        Uuid::new_v4(),
+        TaskOwner::Conversation(id),
+        Checkpoint {
+            phase: "start".into(),
+            data: json!(null),
+        },
+        3,
+    )
+    .unwrap()
+    .registered("image-notify".into(), true);
+    driver.submit(&task).unwrap();
+    let store = Store::open(&path).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Some(state) = TaskStore::new(&store).load(task.id()).unwrap()
+            && matches!(state.task.state(), TaskState::Waiting(_))
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "task did not reach notification wait"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let staged = h.conversation(id).unwrap();
+    let input = &staged.submissions[0];
+    let input_id = input.id;
+    let entry = input.input_entry.as_ref().unwrap();
+    assert_eq!(entry.entry.kind, "app.image");
+    assert_eq!(entry.entry.data, Some(json!({"source":"task"})));
+    assert_eq!(
+        entry.message_id,
+        input.input_blocks.as_ref().unwrap().message_id
+    );
+    let message_id = entry.message_id;
+    assert!(
+        TaskStore::new(&store)
+            .read_typed_signal(task.id(), &submission_settled_signal(), "image-settled")
+            .unwrap()
+            .is_none()
+    );
+    driver.shutdown().unwrap();
+    drop(h);
+    let mut h = Harness::open_paused(&path, options()).unwrap();
+    h.install_provider_adapter(adapter).unwrap();
+    let reopened = h.conversation(id).unwrap();
+    assert_eq!(
+        reopened.submissions[0]
+            .input_entry
+            .as_ref()
+            .unwrap()
+            .message_id,
+        message_id
+    );
+    assert_eq!(
+        reopened.submissions[0]
+            .input_blocks
+            .as_ref()
+            .unwrap()
+            .message_id,
+        message_id
+    );
+    let mut registry = Registry::default();
+    registry.register(
+        "image-notify",
+        true,
+        StagedImageTask {
+            admission: Arc::new(UserImageAdmission::new(processor.clone())),
+            fail: false,
+            profile_after: None,
+            target: None,
+            entry: None,
+        },
+    );
+    let driver = h.start_tasks(registry).unwrap();
+    h.resume_conversation(id, &CancellationToken::new())
+        .await
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Some(state) = TaskStore::new(&store).load(task.id()).unwrap()
+            && matches!(state.task.state(), TaskState::Succeeded(_))
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "task was not notified"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let signal = TaskStore::new(&store)
+        .read_typed_signal(task.id(), &submission_settled_signal(), "image-settled")
+        .unwrap()
+        .unwrap();
+    assert_eq!(signal["id"], input_id.to_string());
+    assert_eq!(processor.0.lock().unwrap().as_slice(), &[12]);
+    driver.shutdown().unwrap();
+}
+
+#[cfg(unix)]
+struct KillStagedImageTask(StagedImageTask);
+
+#[cfg(unix)]
+impl pi_rs_durable::task::scheduler::Handler for KillStagedImageTask {
+    fn run(
+        &self,
+        _: &pi_rs_durable::task::Task,
+    ) -> Result<pi_rs_durable::task::scheduler::Step, String> {
+        unreachable!()
+    }
+
+    fn run_with_documents(
+        &self,
+        task: &pi_rs_durable::task::Task,
+        docs: &mut pi_rs_durable::document::TaskDocuments<'_>,
+    ) -> Result<pi_rs_durable::task::scheduler::Step, String> {
+        use std::io::Write;
+        let _step =
+            pi_rs_durable::task::scheduler::Handler::run_with_documents(&self.0, task, docs)?;
+        println!("TASK_IMAGE_STAGED");
+        std::io::stdout()
+            .flush()
+            .map_err(|error| error.to_string())?;
+        loop {
+            std::thread::park();
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn task_image_kill_worker() {
+    use pi_rs_durable::task::{Checkpoint, Task, TaskOwner, scheduler::Registry};
+    let Ok(path) = std::env::var("PI_TASK_IMAGE_KILL_DB") else {
+        return;
+    };
+    let conversation =
+        Uuid::parse_str(&std::env::var("PI_TASK_IMAGE_KILL_CONVERSATION").unwrap()).unwrap();
+    let mut h = Harness::open_paused(path, options()).unwrap();
+    h.install_provider_adapter(Arc::new(Adapter::default()))
+        .unwrap();
+    let mut registry = Registry::default();
+    registry.register(
+        "task-image-kill",
+        true,
+        KillStagedImageTask(StagedImageTask {
+            admission: Arc::new(UserImageAdmission::new(Arc::new(Processor::default()))),
+            fail: false,
+            profile_after: None,
+            target: None,
+            entry: None,
+        }),
+    );
+    let driver = h.start_tasks(registry).unwrap();
+    let task = Task::new(
+        Uuid::from_u128(93443),
+        TaskOwner::Conversation(conversation),
+        Checkpoint {
+            phase: "start".into(),
+            data: json!(null),
+        },
+        3,
+    )
+    .unwrap()
+    .registered("task-image-kill".into(), true);
+    driver.submit(&task).unwrap();
+    loop {
+        std::thread::park();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn killed_staged_task_image_replays_once_after_reopen() {
+    use durable_store::Store;
+    use pi_rs_durable::document::{Address, Documents};
+    use pi_rs_durable::task::{TaskState, scheduler::Registry};
+    use pi_rs_durable::task_store::TaskStore;
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut h = Harness::open_paused(&path, options()).unwrap();
+    h.install_provider_adapter(Arc::new(Adapter::default()))
+        .unwrap();
+    let id = h.create_conversation(config("first")).unwrap();
+    h.select_provider_adapter(id, true).unwrap();
+    drop(h);
+    let mut child = KillOnDrop(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "task_image_kill_worker", "--nocapture"])
+            .env("PI_TASK_IMAGE_KILL_DB", &path)
+            .env("PI_TASK_IMAGE_KILL_CONVERSATION", id.to_string())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap(),
+    );
+    let output = child.0.stdout.take().unwrap();
+    let (sent, received) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(output).lines().map_while(Result::ok) {
+            if line.contains("TASK_IMAGE_STAGED") {
+                let _ = sent.send(());
+                break;
+            }
+        }
+    });
+    let staged = received.recv_timeout(std::time::Duration::from_secs(30));
+    child.0.kill().unwrap();
+    child.0.wait().unwrap();
+    staged.expect("worker did not stage image admission");
+    let mut h = Harness::open_paused(&path, options()).unwrap();
+    h.install_provider_adapter(Arc::new(Adapter::default()))
+        .unwrap();
+    let store = Store::open(&path).unwrap();
+    let address = Address {
+        scope: "test".into(),
+        name: "image-effect".into(),
+        key: "".into(),
+    };
+    assert!(h.conversation(id).unwrap().submissions.is_empty());
+    assert!(Documents::new(&store).get(&address).unwrap().is_none());
+    let processor = Arc::new(Processor::default());
+    let mut registry = Registry::default();
+    registry.register(
+        "task-image-kill",
+        true,
+        StagedImageTask {
+            admission: Arc::new(UserImageAdmission::new(processor.clone())),
+            fail: false,
+            profile_after: None,
+            target: None,
+            entry: None,
+        },
+    );
+    let driver = h.start_tasks(registry).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Some(state) = TaskStore::new(&store).load(Uuid::from_u128(93443)).unwrap()
+            && matches!(
+                state.task.state(),
+                TaskState::Waiting(_) | TaskState::Failed(_)
+            )
+        {
+            assert!(
+                matches!(state.task.state(), TaskState::Waiting(_)),
+                "{:?}",
+                state.task.state()
+            );
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "recovered task did not settle"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(h.conversation(id).unwrap().submissions.len(), 1);
+    assert!(Documents::new(&store).get(&address).unwrap().is_some());
+    assert_eq!(processor.0.lock().unwrap().as_slice(), &[12]);
+    driver.shutdown().unwrap();
+}
+
 #[tokio::test]
 async fn busy_fitted_inputs_queue_dedupe_and_survive_reopen() {
     use pi_rs_durable::runtime::{AdmissionOptions, InputMode, Scheduler};

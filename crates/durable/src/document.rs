@@ -2316,6 +2316,14 @@ pub(crate) enum TaskSubmissionDraft {
         options: crate::state::AdmissionOptions,
         entry: Option<crate::input_entry::InputEntry>,
     },
+    PreparedInput {
+        blocks: Vec<Value>,
+        notes: Vec<String>,
+        profile: Option<crate::images::ModelImageProfile>,
+        options: crate::state::AdmissionOptions,
+        entry: Option<crate::input_entry::InputEntry>,
+    },
+    ExistingInput,
     Write {
         kind: String,
         data: Option<Value>,
@@ -3344,12 +3352,158 @@ impl<'a> TaskDocuments<'a> {
         }
     }
 
+    /// Prepare and stage user content for the owning conversation together with
+    /// this task step. Processing can be cancelled without staging any input.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn submit_fitted_user_blocks(
+        &mut self,
+        request_id: Option<String>,
+        blocks: Vec<Value>,
+        admission: &crate::images::UserImageAdmission,
+        options: crate::state::AdmissionOptions,
+        notify: Option<crate::runtime::SubmissionNotify>,
+        entry: Option<crate::input_entry::InputEntry>,
+        cancel: &pi_rs_core::CancellationToken,
+    ) -> Result<(), Error> {
+        self.stage_fitted_user_blocks(
+            None, request_id, blocks, admission, options, notify, entry, cancel,
+        )
+        .await
+    }
+
+    /// Prepare and stage user content for an explicitly authorized same-session
+    /// conversation. Any settlement notification must target this task.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn submit_fitted_user_blocks_to_session_conversation(
+        &mut self,
+        target: uuid::Uuid,
+        request_id: Option<String>,
+        blocks: Vec<Value>,
+        admission: &crate::images::UserImageAdmission,
+        options: crate::state::AdmissionOptions,
+        notify: Option<crate::runtime::SubmissionNotify>,
+        entry: Option<crate::input_entry::InputEntry>,
+        cancel: &pi_rs_core::CancellationToken,
+    ) -> Result<(), Error> {
+        self.stage_fitted_user_blocks(
+            Some(target),
+            request_id,
+            blocks,
+            admission,
+            options,
+            notify,
+            entry,
+            cancel,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn stage_fitted_user_blocks(
+        &mut self,
+        target: Option<uuid::Uuid>,
+        request_id: Option<String>,
+        blocks: Vec<Value>,
+        admission: &crate::images::UserImageAdmission,
+        options: crate::state::AdmissionOptions,
+        notify: Option<crate::runtime::SubmissionNotify>,
+        entry: Option<crate::input_entry::InputEntry>,
+        cancel: &pi_rs_core::CancellationToken,
+    ) -> Result<(), Error> {
+        if let Some(entry) = &entry {
+            entry
+                .validate()
+                .map_err(|error| Error::InvalidSessionAdmission(error.to_string()))?;
+        }
+        if target.is_some()
+            && notify
+                .as_ref()
+                .is_some_and(|item| item.task_id != self.task.id())
+        {
+            return Err(Error::InvalidSessionAdmission(
+                "cross-conversation notification must target the submitting task".into(),
+            ));
+        }
+        if !self.keyed_children.is_empty()
+            || self.entries.as_ref().is_some_and(|entry| entry.4)
+            || !self.signals.batch.mutations.is_empty()
+        {
+            return Err(Error::ReadAfterWrite);
+        }
+        if request_id.as_ref().is_some_and(String::is_empty) {
+            return Err(Error::InvalidSessionAdmission("request ID required".into()));
+        }
+        let (conversation, snapshot, prior, cross, captured) =
+            if let Some(intent) = &self.task_input {
+                if target.is_some() != intent.cross_conversation
+                    || target.is_some_and(|target| target != intent.conversation)
+                {
+                    return Err(Error::InvalidSessionAdmission(
+                        "all admissions in a step must use the same conversation".into(),
+                    ));
+                }
+                if intent.admissions.len() >= 16 {
+                    return Err(Error::InvalidSessionAdmission(
+                        "at most 16 task admissions per step".into(),
+                    ));
+                }
+                (
+                    intent.conversation,
+                    intent.snapshot.clone(),
+                    intent.admissions.clone(),
+                    intent.cross_conversation,
+                    None,
+                )
+            } else {
+                let captured = self.task_submission_snapshot(target, || {})?;
+                (
+                    captured.0,
+                    captured.1.value.clone(),
+                    Vec::new(),
+                    captured.3,
+                    Some(captured),
+                )
+            };
+        let validator = self.input_validator.ok_or_else(|| {
+            Error::InvalidSessionAdmission("task submission requires an attached harness".into())
+        })?;
+        let result = validator
+            .prepare_task_fitted_draft(
+                conversation,
+                &snapshot,
+                &prior,
+                cross,
+                request_id.clone(),
+                blocks,
+                admission,
+                options,
+                notify.clone(),
+                entry,
+                cancel,
+            )
+            .await;
+        let draft = result.map_err(|error| self.remember_task_input_error(error))?;
+        self.stage_submission_with_snapshot(target, request_id, draft, notify, captured, || {})
+    }
+
     fn stage_submission(
         &mut self,
         target: Option<uuid::Uuid>,
         request_id: Option<String>,
         draft: TaskSubmissionDraft,
         notify: Option<crate::runtime::SubmissionNotify>,
+        after_snapshot: impl FnOnce(),
+    ) -> Result<(), Error> {
+        self.stage_submission_with_snapshot(target, request_id, draft, notify, None, after_snapshot)
+    }
+
+    fn stage_submission_with_snapshot(
+        &mut self,
+        target: Option<uuid::Uuid>,
+        request_id: Option<String>,
+        draft: TaskSubmissionDraft,
+        notify: Option<crate::runtime::SubmissionNotify>,
+        captured: Option<(uuid::Uuid, durable_store::Entry, Vec<Check>, bool)>,
         after_snapshot: impl FnOnce(),
     ) -> Result<(), Error> {
         if !self.keyed_children.is_empty()
@@ -3427,7 +3581,10 @@ impl<'a> TaskDocuments<'a> {
             if admissions.iter().any(|item| {
                 matches!(
                     item.draft,
-                    TaskSubmissionDraft::Input { .. } | TaskSubmissionDraft::Continue
+                    TaskSubmissionDraft::Input { .. }
+                        | TaskSubmissionDraft::PreparedInput { .. }
+                        | TaskSubmissionDraft::ExistingInput
+                        | TaskSubmissionDraft::Continue
                 )
             }) {
                 let validation = self
@@ -3443,6 +3600,63 @@ impl<'a> TaskDocuments<'a> {
             self.task_input.as_mut().unwrap().admissions = admissions;
             return Ok(());
         }
+        let (conversation, record, ancestry_checks, cross_conversation) = match captured {
+            Some(captured) => captured,
+            None => self.task_submission_snapshot(target, after_snapshot)?,
+        };
+        let validation = (|| {
+            let mut admissions = vec![TaskAdmission {
+                request_id,
+                draft,
+                notify,
+                notification_binding: None,
+            }];
+            crate::runtime::validate_task_submissions(
+                self.store,
+                &record.value,
+                &mut admissions,
+                cross_conversation,
+            )?;
+            if matches!(
+                admissions[0].draft,
+                TaskSubmissionDraft::Input { .. }
+                    | TaskSubmissionDraft::PreparedInput { .. }
+                    | TaskSubmissionDraft::ExistingInput
+                    | TaskSubmissionDraft::Continue
+            ) {
+                self.input_validator
+                    .ok_or_else(|| {
+                        Error::InvalidSessionAdmission(
+                            "task submission requires an attached harness".into(),
+                        )
+                    })?
+                    .validate_task_input_context(conversation, &record.value)?;
+            } else if self.input_validator.is_none() {
+                return Err(Error::InvalidSessionAdmission(
+                    "task submission requires an attached harness".into(),
+                ));
+            }
+            Ok(admissions)
+        })();
+        let admissions = validation.map_err(|error| self.remember_task_input_error(error))?;
+        self.task_input = Some(TaskInputIntent {
+            conversation,
+            version: record.version,
+            ancestry_checks,
+            cross_conversation,
+            snapshot: record.value,
+            admissions,
+        });
+        Ok(())
+    }
+
+    /// Capture and authorize a target without staging an admission. Keeping the
+    /// snapshot separate allows fallible preparation before a draft is added.
+    fn task_submission_snapshot(
+        &mut self,
+        target: Option<uuid::Uuid>,
+        after_snapshot: impl FnOnce(),
+    ) -> Result<(uuid::Uuid, durable_store::Entry, Vec<Check>, bool), Error> {
         let mut owner = self.task.owner().clone();
         let mut seen = HashSet::from([self.task.id()]);
         let mut ancestry_checks = Vec::new();
@@ -3522,61 +3736,22 @@ impl<'a> TaskDocuments<'a> {
             .map_err(|error| self.remember_task_input_error(Error::Store(error)))?
             .ok_or_else(|| Error::InvalidSessionAdmission("conversation missing".into()))?;
         after_snapshot();
-        let validation = (|| {
-            if cross_conversation {
-                crate::session_membership::validate_conversation(conversation, &record.value)
-                    .map_err(|_| {
-                        Error::InvalidSessionAdmission(
-                            "target conversation lacks valid authorization evidence".into(),
-                        )
-                    })?;
-            }
-            let state: crate::runtime::Conversation = serde_json::from_slice(&record.value)?;
-            if state.id != conversation || state.abort_requested {
-                return Err(Error::InvalidSessionAdmission(
-                    "conversation is aborting or invalid".into(),
-                ));
-            }
-            let mut admissions = vec![TaskAdmission {
-                request_id,
-                draft,
-                notify,
-                notification_binding: None,
-            }];
-            crate::runtime::validate_task_submissions(
-                self.store,
-                &record.value,
-                &mut admissions,
-                cross_conversation,
+        if cross_conversation {
+            crate::session_membership::validate_conversation(conversation, &record.value).map_err(
+                |_| {
+                    Error::InvalidSessionAdmission(
+                        "target conversation lacks valid authorization evidence".into(),
+                    )
+                },
             )?;
-            if matches!(
-                admissions[0].draft,
-                TaskSubmissionDraft::Input { .. } | TaskSubmissionDraft::Continue
-            ) {
-                self.input_validator
-                    .ok_or_else(|| {
-                        Error::InvalidSessionAdmission(
-                            "task submission requires an attached harness".into(),
-                        )
-                    })?
-                    .validate_task_input_context(conversation, &record.value)?;
-            } else if self.input_validator.is_none() {
-                return Err(Error::InvalidSessionAdmission(
-                    "task submission requires an attached harness".into(),
-                ));
-            }
-            Ok(admissions)
-        })();
-        let admissions = validation.map_err(|error| self.remember_task_input_error(error))?;
-        self.task_input = Some(TaskInputIntent {
-            conversation,
-            version: record.version,
-            ancestry_checks,
-            cross_conversation,
-            snapshot: record.value,
-            admissions,
-        });
-        Ok(())
+        }
+        let state: crate::runtime::Conversation = serde_json::from_slice(&record.value)?;
+        if state.id != conversation || state.abort_requested {
+            return Err(Error::InvalidSessionAdmission(
+                "conversation is aborting or invalid".into(),
+            ));
+        }
+        Ok((conversation, record, ancestry_checks, cross_conversation))
     }
 
     /// Stage a keyed direct child for this invocation. Nothing is persisted until

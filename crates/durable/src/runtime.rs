@@ -5183,6 +5183,46 @@ impl crate::session_transaction::SessionTransaction<'_> {
                 "model image profile changed during admission".into(),
             ));
         }
+        self.admit_prepared_user_blocks(
+            request_id,
+            options,
+            notify,
+            input_entry,
+            output,
+            notes,
+            profile,
+        )
+    }
+
+    /// Admit already fitted blocks after the caller verifies the model and adapter.
+    /// The stored profile is checked again when this transaction is prepared.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn admit_prepared_user_blocks(
+        &mut self,
+        request_id: Option<String>,
+        options: AdmissionOptions,
+        notify: Option<SubmissionNotify>,
+        input_entry: Option<crate::input_entry::InputEntry>,
+        output: Vec<serde_json::Value>,
+        notes: Vec<String>,
+        profile: Option<crate::images::ModelImageProfile>,
+    ) -> Result<crate::images::ImageAdmissionResult, crate::document::Error> {
+        use crate::document::Error as DError;
+        if let Some(id) =
+            self.admission_duplicate(request_id.as_deref(), Some(SubmissionKind::Input))?
+        {
+            let notes = self
+                .state
+                .submissions
+                .iter()
+                .find(|s| s.id == id)
+                .map(|s| s.image_notes.clone())
+                .unwrap_or_default();
+            return Ok(crate::images::ImageAdmissionResult {
+                submission_id: id,
+                notes,
+            });
+        }
         if output.is_empty()
             || crate::content::UserContent::from_yield(
                 serde_json::Value::Array(output.clone()),
@@ -5192,6 +5232,14 @@ impl crate::session_transaction::SessionTransaction<'_> {
         {
             return Err(DError::InvalidSessionAdmission(
                 "image admission produced invalid or empty content".into(),
+            ));
+        }
+        if self
+            .image_profile_guard
+            .is_some_and(|previous| previous != profile)
+        {
+            return Err(DError::InvalidSessionAdmission(
+                "model image profile changed between admissions".into(),
             ));
         }
         let prompt_index = self.state.messages.len();
@@ -5375,6 +5423,32 @@ fn admit_task_draft(
                 notify.clone(),
             ),
         },
+        crate::document::TaskSubmissionDraft::PreparedInput {
+            blocks,
+            notes,
+            profile,
+            options,
+            entry,
+        } => Ok(tx
+            .admit_prepared_user_blocks(
+                request_id.map(str::to_owned),
+                *options,
+                notify.clone(),
+                entry.clone(),
+                blocks.clone(),
+                notes.clone(),
+                *profile,
+            )?
+            .submission_id),
+        crate::document::TaskSubmissionDraft::ExistingInput => {
+            match tx.admission_duplicate(request_id, Some(SubmissionKind::Input))? {
+                Some(existing) => Ok(existing),
+                _ => Err(durable_store::Error::Conflict {
+                    key: Harness::key(tx.state.id),
+                }
+                .into()),
+            }
+        }
         crate::document::TaskSubmissionDraft::Write { kind, data } => tx.submit_write(
             request_id.map(str::to_owned),
             kind.clone(),
@@ -5548,6 +5622,101 @@ fn task_input_admission_error(error: Error) -> crate::document::Error {
 }
 
 impl Harness {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn prepare_task_fitted_draft(
+        &self,
+        conversation: Uuid,
+        snapshot: &[u8],
+        prior: &[crate::document::TaskAdmission],
+        cross_conversation: bool,
+        request_id: Option<String>,
+        blocks: Vec<serde_json::Value>,
+        admission: &crate::images::UserImageAdmission,
+        options: AdmissionOptions,
+        notify: Option<SubmissionNotify>,
+        entry: Option<crate::input_entry::InputEntry>,
+        cancel: &CancellationToken,
+    ) -> Result<crate::document::TaskSubmissionDraft, crate::document::Error> {
+        use crate::document::{Error as DError, TaskSubmissionDraft};
+        let mut state: Conversation = serde_json::from_slice(snapshot)?;
+        if state.id != conversation {
+            return Err(DError::InvalidSessionAdmission(
+                "conversation identity mismatch".into(),
+            ));
+        }
+        validate_task_submissions(
+            self.owner.store(),
+            snapshot,
+            &mut prior.to_vec(),
+            cross_conversation,
+        )
+        .map_err(|error| match error {
+            DError::InvalidSessionAdmission(_) if !prior.is_empty() => {
+                DError::Store(durable_store::Error::Conflict {
+                    key: b"runtime/conversation/".to_vec(),
+                })
+            }
+            other => other,
+        })?;
+        self.hydrate(&mut state)
+            .map_err(task_input_admission_error)?;
+        let supports = self.supports_context_blocks(&state);
+        let mut tx = crate::session_transaction::SessionTransaction::new(
+            self.owner.store(),
+            state,
+            None,
+            true,
+            supports,
+            self.provider_adapter.clone(),
+            self.clock.clone(),
+        )?;
+        for item in prior {
+            tx.table_written = false;
+            admit_task_draft(
+                &mut tx,
+                item.request_id.as_deref(),
+                &item.draft,
+                &item.notify,
+            )?;
+        }
+        tx.table_written = false;
+        if let Some(_id) =
+            tx.admission_duplicate(request_id.as_deref(), Some(SubmissionKind::Input))?
+        {
+            return Ok(TaskSubmissionDraft::ExistingInput);
+        }
+        let result = tx
+            .submit_fitted_user_blocks_inner(
+                request_id,
+                blocks,
+                admission,
+                options,
+                notify,
+                entry.clone(),
+                cancel,
+            )
+            .await?;
+        let fitted = tx
+            .state
+            .submissions
+            .iter()
+            .find(|item| item.id == result.submission_id)
+            .and_then(|item| item.input_blocks.as_ref())
+            .ok_or_else(|| DError::InvalidSessionAdmission("prepared input is missing".into()))?;
+        let output = fitted.blocks.clone();
+        let profile = tx.image_profile_guard.ok_or_else(|| {
+            DError::InvalidSessionAdmission("prepared image profile is missing".into())
+        })?;
+        tx.into_parts()?;
+        Ok(TaskSubmissionDraft::PreparedInput {
+            blocks: output,
+            notes: result.notes,
+            profile,
+            options,
+            entry,
+        })
+    }
+
     pub(crate) fn task_submission_clock(&self) -> i64 {
         (self.clock)()
     }
@@ -5615,6 +5784,15 @@ impl Harness {
             return Err(error);
         }
         let supports = self.supports_context_blocks(&state);
+        let has_fitted_input = intent.admissions.iter().any(|item| {
+            matches!(
+                item.draft,
+                crate::document::TaskSubmissionDraft::PreparedInput { .. }
+            )
+        });
+        if has_fitted_input && !supports {
+            return Err(durable_store::Error::Conflict { key }.into());
+        }
         let mut tx = crate::session_transaction::SessionTransaction::new(
             self.owner.store(),
             state,
@@ -5642,7 +5820,22 @@ impl Harness {
             changed |= tx.table_written;
         }
         tx.table_written = changed;
-        let (state, batch, changed, tasks, children) = tx.into_parts()?;
+        let (state, batch, changed, tasks, children) = tx.into_parts().map_err(|error| {
+            // A fitted draft is replayable only against the adapter profile
+            // used to prepare it. Route a stale profile through the task's
+            // normal conflict/reconciliation policy instead of retaining an
+            // unfinishable settlement indefinitely.
+            match error {
+                DError::InvalidSessionAdmission(message)
+                    if has_fitted_input
+                        && (message == "model image profile changed during transaction"
+                            || message == "block adapter changed during transaction") =>
+                {
+                    DError::Store(durable_store::Error::Conflict { key: key.clone() })
+                }
+                other => other,
+            }
+        })?;
         if !tasks.is_empty()
             || !children.is_empty()
             || !batch.checks.is_empty()
