@@ -714,6 +714,18 @@ async fn submit_input(
     request: &Value,
     continue_after_settlement: bool,
 ) -> Result<(Uuid, bool), Error> {
+    let input_entry = request
+        .get("durableInputEntry")
+        .map(|value| {
+            serde_json::from_value::<pi_rs_durable::input_entry::InputEntry>(value.clone())
+                .map_err(|error| Error::Invalid(format!("invalid durableInputEntry: {error}")))
+        })
+        .transpose()?;
+    if let Some(entry) = &input_entry {
+        entry
+            .validate()
+            .map_err(|error| Error::Invalid(error.to_string()))?;
+    }
     let attachments = match request.get("images") {
         Some(value) => value
             .as_array()
@@ -751,10 +763,17 @@ async fn submit_input(
         on_abort: OnAbort::Keep,
     };
     let submission = if attachments.is_empty() {
-        if hold {
-            scheduler.stage_input(state.id, message.to_owned(), options.mode)
-        } else {
-            scheduler.submit_with_options(state.id, None, message.to_owned(), options)
+        match (hold, input_entry) {
+            (true, Some(entry)) => {
+                scheduler.stage_input_with_entry(state.id, message.to_owned(), options.mode, entry)
+            }
+            (true, None) => scheduler.stage_input(state.id, message.to_owned(), options.mode),
+            (false, Some(entry)) => {
+                scheduler.submit_with_entry(state.id, None, message.to_owned(), options, entry)
+            }
+            (false, None) => {
+                scheduler.submit_with_options(state.id, None, message.to_owned(), options)
+            }
         }
     } else {
         if attachments.iter().any(|image| {
@@ -768,16 +787,38 @@ async fn submit_input(
         blocks.extend_from_slice(attachments);
         let admission = UserImageAdmission::new(Arc::new(BuiltinImageProcessor));
         let cancel = CancellationToken::default();
-        let fitted = if hold {
-            scheduler
-                .stage_fitted_user_blocks(state.id, blocks, &admission, options.mode, &cancel)
-                .await
-        } else {
-            scheduler
-                .submit_fitted_user_blocks_with_options(
-                    state.id, None, blocks, &admission, options, &cancel,
-                )
-                .await
+        let fitted = match (hold, input_entry) {
+            (true, Some(entry)) => {
+                scheduler
+                    .stage_fitted_user_blocks_with_entry(
+                        state.id,
+                        blocks,
+                        &admission,
+                        options.mode,
+                        entry,
+                        &cancel,
+                    )
+                    .await
+            }
+            (true, None) => {
+                scheduler
+                    .stage_fitted_user_blocks(state.id, blocks, &admission, options.mode, &cancel)
+                    .await
+            }
+            (false, Some(entry)) => {
+                scheduler
+                    .submit_fitted_user_blocks_with_entry(
+                        state.id, None, blocks, &admission, options, entry, &cancel,
+                    )
+                    .await
+            }
+            (false, None) => {
+                scheduler
+                    .submit_fitted_user_blocks_with_options(
+                        state.id, None, blocks, &admission, options, &cancel,
+                    )
+                    .await
+            }
         };
         fitted.map(|input| input.submission_id)
     };
@@ -1400,10 +1441,14 @@ fn tool_call_block(call: &ToolCall) -> Value {
 }
 
 fn submission_message(input: &Submission) -> Value {
-    input.input_blocks.as_ref().map_or_else(
+    let mut message = input.input_blocks.as_ref().map_or_else(
         || text_message("user", &input.content),
         |value| user_message(&value.blocks),
-    )
+    );
+    if let Some(binding) = &input.input_entry {
+        message["durableInputEntry"] = json!(binding.entry);
+    }
+    message
 }
 
 fn user_message(blocks: &[Value]) -> Value {

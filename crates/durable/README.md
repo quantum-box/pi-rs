@@ -26,8 +26,10 @@ be nonempty and must not start with `pi.`; optional JSON `data` distinguishes
 an omitted value from `null`. The metadata is part of the same user entry and
 can be read as `SessionMessageEntry::input_entry` in session history. Session
 transactions and task input helpers also accept this metadata; task input helpers
-currently accept text only. The pi-compatible companion RPC does not expose the
-metadata on prompt or history commands.
+currently accept text only. As a pi-rs extension, companion RPC accepts an
+optional `durableInputEntry` on input commands and returns it with session
+history entries and retained queued inputs. Requests without it keep the usual
+pi-compatible format.
 
 `Scheduler::abort` durably withdraws queued inputs unless marked `OnAbort::Keep` and fences further local
 dispatch for that conversation; `abort_and_wait` also waits for its workers.
