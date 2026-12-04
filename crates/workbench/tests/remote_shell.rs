@@ -600,8 +600,14 @@ async fn continuous_descendant_output_cannot_starve_post_exit_drain_deadline() {
     let cleanup_result = cleanup.clean();
     drop(cleanup);
 
+    cleanup_result.expect("fixture writers were not reaped");
     assert_eq!(status.unwrap(), Some(0));
     assert!(!unexpected, "writer emitted unexpected output");
+    let duration = finished.duration_since(released);
+    assert!(
+        duration < Duration::from_millis(2600),
+        "drain exceeded its two-second maximum: {duration:?}"
+    );
     // The source-side records remain valid even if the receiver was stalled
     // and subsequently delivered old, buffered output.
     let mut after_exit = Vec::new();
@@ -676,12 +682,6 @@ async fn continuous_descendant_output_cannot_starve_post_exit_drain_deadline() {
             "backend output: output did not continue after shell exit"
         );
     }
-    let duration = finished.duration_since(released);
-    assert!(
-        duration < Duration::from_millis(2600),
-        "drain exceeded its two-second maximum: {duration:?}"
-    );
-    cleanup_result.expect("fixture writers were not reaped");
 }
 
 #[cfg(unix)]
