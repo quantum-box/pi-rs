@@ -1440,11 +1440,14 @@ corrections. Untagged core numeric scalars such as `0123` and `1e999` do not
 supply a string description or argument hint, including when used through a
 value alias. Untagged binary literals and signed octal or hexadecimal
 literals used as these fields or their value aliases retain their original
-string spelling. Alias keys retain SDK behavior. For some keep-chomp scalars
-containing only spaces and line breaks, the SDK drops indentation while
-retaining the breaks, including when another key follows. Differences from
-Pi remain for some indented block boundaries, explicit tags, and numeric
-spellings outside these cases.
+string spelling. Alias keys retain SDK behavior. For literal and folded
+keep-chomp metadata, the SDK uses the original scalar span to count breaks
+in ASCII-space-only values. It also removes an extra fence newline when the
+validated value differs from the original decoded value by that newline
+alone. These corrections cover escaped metadata keys, indentation and value
+aliases. Explicit string tags are covered when the tag and the block scalar
+marker appear on the same line. String tags on a separate line, other explicit
+tags, and some numeric spellings can still differ from Pi.
 Reads follow symlinks, are bounded, and fail atomically on unreadable, malformed,
 duplicate-name or missing files; Pi reports warnings and can continue. Expansion
 and automatic command registration remain the host's responsibility.
