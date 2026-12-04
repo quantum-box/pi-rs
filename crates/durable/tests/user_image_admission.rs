@@ -707,6 +707,9 @@ async fn killed_checkpointable_tool_image_replays_once_after_reopen() {
     );
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
         while !marker.exists() {
+            if let Some(status) = child.0.try_wait().expect("failed to inspect image worker") {
+                panic!("image worker exited before staging: {status}");
+            }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
