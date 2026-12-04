@@ -859,6 +859,26 @@ may behave differently. Other JavaScript date parsing edge cases
 remain open. Entries whose parent is missing or points to themselves appear as
 roots.
 
+RPC `abort` requests accepted during an active prompt wait for it to settle.
+Each success response preserves its request ID and omits `data`. Multiple
+waiting responses follow `agent_settled` in arrival order when the prompt
+started. A preflight failure can finish without an `agent_settled` event. An `abort` received
+during the `agent_settled` lifecycle hook responds immediately, before that
+event and before responses already waiting for settlement, matching Pi.
+Once the worker becomes idle, an `abort` waits if its operation's settlement
+event has not yet reached the controller. The event and earlier waiting
+responses precede it. An `abort` after the event responds immediately. The controller reads
+the current worker's shared lifecycle state when accepting each abort, including
+before buffered worker events arrive. Automatically resumed steering and
+follow-up inputs mark their preparation and model run active as well. A prompt
+or compaction reserved during startup resource discovery keeps its own operation
+ID when a discovery hook starts a trigger first. The reserved request stays busy
+through the trigger's settlement until its own completion, and compaction
+responses are matched to the operation that produced them. Abort requests and
+cancellation commands identify the corresponding operation, so a prior settlement cannot
+acknowledge or cancel a later run. Native shutdown
+and stdin EOF wait for accepted abort responses before stopping the worker.
+
 RPC manual compaction emits `compaction_start` and `compaction_end` before
 the command response. Failures use Pi's event diagnostic, and cancellation
 reports `aborted: true` without `errorMessage`. A pending `abort` response

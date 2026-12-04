@@ -3389,6 +3389,8 @@ pub enum ProgressHistoryChange {
         attempt: Uuid,
         progress: Box<crate::async_task_tool::DurableToolProgress>,
     },
+    /// The checkpointable report's payload expired; its identity and commit remain.
+    ExpiredCheckpointableTool { task: Uuid, attempt: Uuid },
 }
 fn same_progress_identity(a: &ProgressHistoryChange, b: &ProgressHistoryChange) -> bool {
     match (a, b) {
@@ -3405,10 +3407,30 @@ fn same_progress_identity(a: &ProgressHistoryChange, b: &ProgressHistoryChange) 
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-struct ProgressHistoryRecord {
+pub(crate) struct ProgressHistoryRecord {
     version: u32,
     conversation: Uuid,
     changes: Vec<ProgressHistoryChange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checkpointable: Option<crate::published_progress_retention::Reference>,
+}
+
+impl ProgressHistoryRecord {
+    pub(crate) fn checkpointable_reference(
+        &self,
+        conversation: Uuid,
+    ) -> Result<&crate::published_progress_retention::Reference, Error> {
+        self.checkpointable
+            .as_ref()
+            .filter(|reference| {
+                self.version == 2
+                    && self.conversation == conversation
+                    && self.changes.is_empty()
+                    && !reference.task.is_nil()
+                    && !reference.attempt.is_nil()
+            })
+            .ok_or_else(|| Error::Invalid("invalid checkpointable progress history record".into()))
+    }
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProgressHistoryFrame {
@@ -3419,20 +3441,46 @@ pub struct ProgressHistoryFrame {
 }
 
 fn decode_progress_history_frame(
+    store: &durable_store::Store,
     record: serde_json::Value,
     conversation: Uuid,
     position: u64,
     commit_sequence: u64,
 ) -> Result<ProgressHistoryFrame, Error> {
     let event: ProgressHistoryRecord = serde_json::from_value(record)?;
-    if event.version != 1
-        || event.conversation != conversation
-        || event.changes.is_empty()
-        || event.changes.len() > 2
-        || position == 0
-    {
+    if position == 0 || event.conversation != conversation {
         return Err(Error::Invalid("invalid progress history record".into()));
     }
+    let changes = match event.version {
+        1 if event.checkpointable.is_none()
+            && !event.changes.is_empty()
+            && event.changes.len() <= 2 =>
+        {
+            event.changes
+        }
+        2 => {
+            let reference = event.checkpointable_reference(conversation)?;
+            let progress = crate::published_progress_retention::read(
+                store,
+                conversation,
+                position,
+                commit_sequence,
+                reference,
+            )?;
+            vec![match progress {
+                Some(progress) => ProgressHistoryChange::CheckpointableTool {
+                    task: reference.task,
+                    attempt: reference.attempt,
+                    progress: Box::new(progress),
+                },
+                None => ProgressHistoryChange::ExpiredCheckpointableTool {
+                    task: reference.task,
+                    attempt: reference.attempt,
+                },
+            }]
+        }
+        _ => return Err(Error::Invalid("invalid progress history record".into())),
+    };
     Ok(ProgressHistoryFrame {
         cursor: ProgressHistoryCursor {
             version: 1,
@@ -3440,7 +3488,7 @@ fn decode_progress_history_frame(
             position,
         },
         commit_sequence,
-        changes: event.changes,
+        changes,
     })
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -3850,6 +3898,7 @@ fn prepare_progress_history(
         version: 1,
         conversation,
         changes,
+        checkpointable: None,
     };
     let value = serde_json::to_value(record)?;
     if serde_json::to_vec(&value)?.len() > MAX_PROGRESS_HISTORY_BYTES {
@@ -3868,7 +3917,30 @@ pub(crate) fn prepare_checkpointable_progress_history(
     attempt: Uuid,
     progress: &crate::async_task_tool::DurableToolProgress,
 ) -> Result<crate::observer::Append, Error> {
-    prepare_progress_history(
+    use crate::published_progress_retention as retention;
+    if retention::enabled(store)? {
+        let payload = serde_json::to_vec(progress)?;
+        let reference = retention::Reference::new(task, attempt, &payload)?;
+        let record = ProgressHistoryRecord {
+            version: 2,
+            conversation,
+            changes: Vec::new(),
+            checkpointable: Some(reference),
+        };
+        let observer = crate::observer::Observer::progress_history(store, conversation);
+        let mut append = observer.prepare_append(&serde_json::to_value(record)?)?;
+        let key = retention::key(conversation, append.cursor.0);
+        append.checks.push(Check {
+            key: key.clone(),
+            expected: Expected::Missing,
+        });
+        append.mutations.push(Mutation::Put {
+            key,
+            value: payload,
+        });
+        return Ok(append);
+    }
+    let mut append = prepare_progress_history(
         store,
         conversation,
         vec![ProgressHistoryChange::CheckpointableTool {
@@ -3876,7 +3948,9 @@ pub(crate) fn prepare_checkpointable_progress_history(
             attempt,
             progress: Box::new(progress.clone()),
         }],
-    )
+    )?;
+    append.checks.push(retention::unconfigured_check());
+    Ok(append)
 }
 
 /// Trusted cursor for a finite database-local unified history capture.
@@ -3909,6 +3983,49 @@ pub struct UnifiedHistoryPage {
     pub commits: Vec<UnifiedHistoryCommit>,
     pub next: UnifiedHistoryCursor,
     pub has_more: bool,
+}
+
+/// The inclusive boundary used to copy a conversation's history.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ForkBoundary {
+    Observation,
+    Message { entry_id: Uuid },
+    Application { entry_id: Uuid },
+    Display { entry_id: Uuid },
+}
+
+/// An immutable link to the conversation that exposed the selected history.
+/// The source may be an earlier ancestor for inherited entries.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ForkParent {
+    pub conversation: Uuid,
+    pub source: Uuid,
+    pub source_observation: u64,
+    pub boundary: ForkBoundary,
+}
+
+impl ForkParent {
+    fn key(child: Uuid) -> Vec<u8> {
+        format!("runtime/fork-parent/{child}").into_bytes()
+    }
+
+    fn append_to(
+        &self,
+        child: Uuid,
+        batch: &mut crate::task_store::OwnedBatch,
+    ) -> Result<(), Error> {
+        let key = Self::key(child);
+        batch.checks.push(Check {
+            key: key.clone(),
+            expected: Expected::Missing,
+        });
+        batch.mutations.push(Mutation::Put {
+            key,
+            value: serde_json::to_vec(self)?,
+        });
+        Ok(())
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -9086,6 +9203,42 @@ impl Harness {
         )
     }
 
+    /// Return the immediate parent and the exact inherited cut when recorded.
+    /// Conversations created before ancestry was recorded also return `None`.
+    pub fn fork_parent(&self, id: Uuid) -> Result<Option<ForkParent>, Error> {
+        let store = self.owner.store();
+        let root = Self::key(id);
+        if store.get(&root)?.is_none() {
+            return Err(Error::NotFound);
+        }
+        let key = ForkParent::key(id);
+        let Some(record) = store.get_bounded(&key, 4096)? else {
+            return Ok(None);
+        };
+        let parent: ForkParent = serde_json::from_slice(&record.value)?;
+        let child_commit = store.first_commit_for_key(&root)?;
+        let first_snapshot = format!("runtime/fork/{id}/{:020}", 1);
+        let source_key = format!(
+            "runtime/fork/{}/{:020}",
+            parent.source, parent.source_observation
+        );
+        let source_commit = store.first_commit_for_key(source_key.as_bytes())?;
+        if parent.conversation.is_nil()
+            || parent.source.is_nil()
+            || parent.conversation == id
+            || parent.source == id
+            || parent.source_observation == 0
+            || source_commit
+                .zip(child_commit)
+                .is_none_or(|(source, child)| source >= child)
+            || store.commit_for_version(&key, record.version)? != child_commit
+            || store.first_commit_for_key(first_snapshot.as_bytes())? != child_commit
+        {
+            return Err(crate::fork::Error::InvalidSnapshot.into());
+        }
+        Ok(Some(parent))
+    }
+
     /// Fork the current settled conversation. Queued inputs and request IDs
     /// are not inherited. Use `fork_at` for historical observation cuts.
     pub fn fork(&mut self, id: Uuid) -> Result<Uuid, Error> {
@@ -9155,6 +9308,13 @@ impl Harness {
         retry_document_fork(|| {
             let mut batch = crate::document::Documents::new(self.owner.store())
                 .fork_scope(id, state.id, revision)?;
+            ForkParent {
+                conversation: id,
+                source: id,
+                source_observation: observation.0,
+                boundary: ForkBoundary::Observation,
+            }
+            .append_to(state.id, &mut batch)?;
             self.record_display_fork_origin(&state, id, observation, &mut batch)?;
             crate::document::session_current::append_latest_fork(
                 self.owner.store(),
@@ -9223,16 +9383,17 @@ impl Harness {
     /// Incomplete tool batches and snapshots without historical state fail closed.
     pub fn fork_at(&mut self, id: Uuid, cursor: crate::observer::Cursor) -> Result<Uuid, Error> {
         let membership = self.fork_membership_proof(id)?;
-        self.fork_at_cut(id, cursor, None, &membership)
-    }
-    fn fork_at_cut(
-        &mut self,
-        id: Uuid,
-        cursor: crate::observer::Cursor,
-        prefix: Option<(usize, usize)>,
-        membership: &crate::session_membership::ForkMembershipProof,
-    ) -> Result<Uuid, Error> {
-        self.fork_at_selected(id, cursor, prefix, None, None, None, &[], membership)
+        self.fork_at_selected(
+            id,
+            cursor,
+            ForkBoundary::Observation,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            &membership,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9240,10 +9401,11 @@ impl Harness {
         &mut self,
         id: Uuid,
         cursor: crate::observer::Cursor,
+        boundary: ForkBoundary,
         prefix: Option<(usize, usize)>,
-        application_cut: Option<(u64, Uuid, Vec<crate::application_entry::ApplicationEntry>)>,
+        application_cut: Option<(u64, Vec<crate::application_entry::ApplicationEntry>)>,
         reset_cut: Option<(Conversation, crate::transcript::Cursor, u64, Vec<Check>)>,
-        display_cut: Option<(usize, Uuid)>,
+        display_cut: Option<usize>,
         evidence: &[Check],
         membership: &crate::session_membership::ForkMembershipProof,
     ) -> Result<Uuid, Error> {
@@ -9259,7 +9421,7 @@ impl Harness {
             .ok_or(crate::fork::Error::InvalidCursor)?;
         let revision = match (&application_cut, &reset_cut) {
             (_, Some((_, _, revision, _))) => *revision,
-            (Some((revision, _, _)), None) => *revision,
+            (Some((revision, _)), None) => *revision,
             (None, None) => self
                 .owner
                 .store()
@@ -9277,7 +9439,7 @@ impl Harness {
             }
         }
         let mut value: serde_json::Value = serde_json::from_slice(&entry.value)?;
-        if let Some((len, _)) = display_cut {
+        if let Some(len) = display_cut {
             let writes = value
                 .pointer_mut("/documents/pi-rs~1runtime~1application-writes")
                 .and_then(serde_json::Value::as_array_mut)
@@ -9590,14 +9752,9 @@ impl Harness {
             phase: Phase::Idle,
         };
         retry_document_fork(|| {
-            let current_parent = application_cut
-                .as_ref()
-                .map(|(_, parent, _)| *parent)
-                .or_else(|| display_cut.map(|(_, parent)| parent))
-                .unwrap_or(id);
             let mut batch = crate::document::Documents::new(self.owner.store()).fork_scope_from(
                 id,
-                current_parent,
+                membership.parent(),
                 state.id,
                 revision,
             )?;
@@ -9605,10 +9762,17 @@ impl Harness {
             batch.checks.extend_from_slice(&source_checks);
             crate::document::session_current::append_latest_fork(
                 self.owner.store(),
-                membership.parent,
+                membership.parent(),
                 state.id,
                 &mut batch,
             )?;
+            ForkParent {
+                conversation: membership.parent(),
+                source: id,
+                source_observation: cursor.0,
+                boundary: boundary.clone(),
+            }
+            .append_to(state.id, &mut batch)?;
             membership
                 .append_to(state.id, &mut batch)
                 .map_err(|error| Error::Invalid(format!("fork session membership: {error}")))?;
@@ -9617,7 +9781,7 @@ impl Harness {
             } else {
                 self.record_display_fork_origin(&state, id, cursor, &mut batch)?;
             }
-            if let Some((_, _, entries)) = &application_cut {
+            if let Some((_, entries)) = &application_cut {
                 let target = crate::application_entry::key(state.id);
                 let mutation = batch
                     .mutations
@@ -9897,8 +10061,9 @@ impl Harness {
         self.fork_at_selected(
             origin,
             crate::observer::Cursor(cursor),
+            ForkBoundary::Application { entry_id },
             None,
-            Some((revision, id, visible)),
+            Some((revision, visible)),
             None,
             None,
             &[],
@@ -9928,7 +10093,6 @@ impl Harness {
         let _proof_scope = ResetProofScope::enter();
         self.fork_by_display_entry_with_origin(
             id,
-            id,
             entry_id,
             None,
             Vec::new(),
@@ -9937,11 +10101,9 @@ impl Harness {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn fork_by_display_entry_with_origin(
         &mut self,
         id: Uuid,
-        requested: Uuid,
         entry_id: Uuid,
         through: Option<crate::observer::Cursor>,
         mut checks: Vec<Check>,
@@ -10106,7 +10268,6 @@ impl Harness {
                     ]);
                     return self.fork_by_display_entry_with_origin(
                         origin.source,
-                        requested,
                         entry_id,
                         Some(crate::observer::Cursor(origin.observation)),
                         checks,
@@ -10162,10 +10323,11 @@ impl Harness {
                         return self.fork_at_selected(
                             id,
                             record.cursor,
+                            ForkBoundary::Display { entry_id },
                             None,
                             None,
                             None,
-                            Some((index + 1, requested)),
+                            Some(index + 1),
                             &checks,
                             membership,
                         );
@@ -10226,10 +10388,11 @@ impl Harness {
                 commit,
                 origin,
                 system_end,
+                summary_id,
                 ..
             } => {
                 let occurrences = self.resolved_occurrences(id, position.cursor.clone())?;
-                Some((*commit, *origin, *system_end, occurrences))
+                Some((*commit, *origin, *system_end, *summary_id, occurrences))
             }
             _ => None,
         };
@@ -10240,11 +10403,12 @@ impl Harness {
         };
         let (messages, _, metadata) = change.parts()?;
         let (commit, origin) = metadata
-            .map(|(_, commit, origin)| (commit, origin))
+            .as_ref()
+            .map(|(_, commit, origin)| (*commit, *origin))
             .or_else(|| {
                 compacted_metadata
                     .as_ref()
-                    .map(|(commit, origin, _, _)| (*commit, *origin))
+                    .map(|(commit, origin, ..)| (*commit, *origin))
             })
             .ok_or(crate::fork::Error::InvalidSnapshot)?;
         if origin != id {
@@ -10280,9 +10444,14 @@ impl Harness {
             }
             let (cut, revision, checks) =
                 self.prove_failure_reset_cut(id, &position.cursor, commit)?;
+            let entry_id = metadata
+                .as_ref()
+                .and_then(|(ids, _, _)| ids.get(count - 1).copied())
+                .ok_or(crate::fork::Error::InvalidSnapshot)?;
             return self.fork_at_selected(
                 id,
                 record.cursor,
+                ForkBoundary::Message { entry_id },
                 None,
                 None,
                 Some((cut, position.cursor, revision, checks)),
@@ -10323,7 +10492,7 @@ impl Harness {
                 return Err(crate::fork::Error::InvalidSnapshot.into());
             }
         }
-        if let Some((_, _, summary_index, occurrences)) = &compacted_metadata
+        if let Some((_, _, summary_index, _, occurrences)) = &compacted_metadata
             && count - 1 != *summary_index
         {
             let (message, history) = occurrences
@@ -10335,17 +10504,34 @@ impl Harness {
             let original = self.original_occurrence_position(history, message)?;
             return self.fork_at_position_with_membership(history.origin, original, membership);
         }
-        if count == messages.len() {
-            return self.fork_at_cut(id, record.cursor, None, membership);
-        }
-        let prefix = stable_prefix.ok_or(crate::fork::Error::InvalidSnapshot)?;
-        let total = prefix
-            .checked_add(count)
+        let entry_id = metadata
+            .as_ref()
+            .and_then(|(ids, _, _)| ids.get(count - 1).copied())
+            .or_else(|| compacted_metadata.as_ref().map(|(_, _, _, id, _)| *id))
             .ok_or(crate::fork::Error::InvalidSnapshot)?;
-        let expected_len = prefix
-            .checked_add(messages.len())
-            .ok_or(crate::fork::Error::InvalidSnapshot)?;
-        self.fork_at_cut(id, record.cursor, Some((total, expected_len)), membership)
+        let prefix = if count == messages.len() {
+            None
+        } else {
+            let prefix = stable_prefix.ok_or(crate::fork::Error::InvalidSnapshot)?;
+            let total = prefix
+                .checked_add(count)
+                .ok_or(crate::fork::Error::InvalidSnapshot)?;
+            let expected_len = prefix
+                .checked_add(messages.len())
+                .ok_or(crate::fork::Error::InvalidSnapshot)?;
+            Some((total, expected_len))
+        };
+        self.fork_at_selected(
+            id,
+            record.cursor,
+            ForkBoundary::Message { entry_id },
+            prefix,
+            None,
+            None,
+            None,
+            &[],
+            membership,
+        )
     }
 
     fn original_occurrence_position(
@@ -13898,6 +14084,7 @@ impl Harness {
                             .map_err(|_| Error::Invalid("invalid progress history key".into()))?,
                     );
                     progress.push(decode_progress_history_frame(
+                        store,
                         serde_json::from_slice(&entry.value)?,
                         cursor.conversation,
                         position,
@@ -14691,6 +14878,7 @@ impl Harness {
                     .commit_for_version(&key, entry.version)?
                     .ok_or_else(|| Error::Invalid("untracked progress history record".into()))?;
                 decode_progress_history_frame(
+                    self.owner.store(),
                     persisted,
                     cursor.conversation,
                     record.cursor.0,
@@ -23533,6 +23721,7 @@ pub struct Scheduler {
     reporter: Option<tokio::task::JoinHandle<()>>,
     foreground_worker: Option<tokio::task::JoinHandle<()>>,
     progress_retention: Option<tokio::task::JoinHandle<Result<(), Error>>>,
+    published_progress_retention: Option<tokio::task::JoinHandle<Result<(), Error>>>,
     reporter_error: Arc<std::sync::Mutex<Option<String>>>,
     worker_errors: Arc<std::sync::Mutex<HashMap<Uuid, String>>>,
     summary_tasks: HashMap<Uuid, SummaryTask>,
@@ -24358,6 +24547,7 @@ impl Scheduler {
             reporter: None,
             foreground_worker: None,
             progress_retention: None,
+            published_progress_retention: None,
             reporter_error: Arc::new(std::sync::Mutex::new(None)),
         }
     }
@@ -24450,6 +24640,9 @@ impl Scheduler {
     }
     pub fn fork(&mut self, id: Uuid) -> Result<Uuid, Error> {
         self.harness.fork(id)
+    }
+    pub fn fork_parent(&self, id: Uuid) -> Result<Option<ForkParent>, Error> {
+        self.harness.fork_parent(id)
     }
     pub fn fork_at(&mut self, id: Uuid, cursor: crate::observer::Cursor) -> Result<Uuid, Error> {
         self.harness.fork_at(id, cursor)
@@ -26105,6 +26298,47 @@ impl Scheduler {
         Ok(())
     }
 
+    /// Opt into expiry of new published checkpointable progress payloads.
+    ///
+    /// The format opt-in is persisted so every writer uses the same storage,
+    /// including after reopen. Reattach the worker after reopening to continue
+    /// collection. Legacy inline frames, tool outcomes and fork data stay readable.
+    pub fn start_published_checkpointable_progress_retention(
+        &mut self,
+        retain_for: Duration,
+        interval: Duration,
+    ) -> Result<(), Error> {
+        let retain_ms = u64::try_from(retain_for.as_millis())
+            .ok()
+            .filter(|time| *time > 0)
+            .ok_or_else(|| Error::Invalid("invalid published progress retention".into()))?;
+        if interval.is_zero() || self.published_progress_retention.is_some() {
+            return Err(Error::Invalid(
+                "published progress retention needs a nonzero interval and one worker".into(),
+            ));
+        }
+        let reader = self.harness.worker();
+        crate::published_progress_retention::enable(reader.owner.store())?;
+        let cancel = self.reporter_cancel.clone();
+        self.published_progress_retention = Some(tokio::spawn(async move {
+            let mut after = Vec::new();
+            while !cancel.is_cancelled() {
+                crate::published_progress_retention::sweep(
+                    reader.owner.store(),
+                    &mut after,
+                    unix_ms(),
+                    retain_ms,
+                )?;
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(interval) => (),
+                }
+            }
+            Ok(())
+        }));
+        Ok(())
+    }
+
     /// Most recent background reporter failure, if any. Reopen after storage errors.
     pub fn reporter_error(&self) -> Option<String> {
         self.reporter_error
@@ -26391,7 +26625,13 @@ impl Scheduler {
         {
             error.get_or_insert(Error::Invalid(format!("foreground scheduler task: {e}")));
         }
-        if let Some(worker) = self.progress_retention.take() {
+        for worker in [
+            self.progress_retention.take(),
+            self.published_progress_retention.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
             match worker.await {
                 Ok(Ok(())) => (),
                 Ok(Err(e)) => {
