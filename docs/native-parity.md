@@ -859,6 +859,26 @@ may behave differently. Other JavaScript date parsing edge cases
 remain open. Entries whose parent is missing or points to themselves appear as
 roots.
 
+RPC `abort` requests accepted during an active prompt wait for it to settle.
+Each success response preserves its request ID and omits `data`. Multiple
+waiting responses follow `agent_settled` in arrival order when the prompt
+started. A preflight failure can finish without an `agent_settled` event. An `abort` received
+during the `agent_settled` lifecycle hook responds immediately, before that
+event and before responses already waiting for settlement, matching Pi.
+Once the worker becomes idle, an `abort` waits if its operation's settlement
+event has not yet reached the controller. The event and earlier waiting
+responses precede it. An `abort` after the event responds immediately. The controller reads
+the current worker's shared lifecycle state when accepting each abort, including
+before buffered worker events arrive. Automatically resumed steering and
+follow-up inputs mark their preparation and model run active as well. A prompt
+or compaction reserved during startup resource discovery keeps its own operation
+ID when a discovery hook starts a trigger first. The reserved request stays busy
+through the trigger's settlement until its own completion, and compaction
+responses are matched to the operation that produced them. Abort requests and
+cancellation commands identify the corresponding operation, so a prior settlement cannot
+acknowledge or cancel a later run. Native shutdown
+and stdin EOF wait for accepted abort responses before stopping the worker.
+
 RPC manual compaction emits `compaction_start` and `compaction_end` before
 the command response. Failures use Pi's event diagnostic, and cancellation
 reports `aborted: true` without `errorMessage`. A pending `abort` response
@@ -1410,12 +1430,21 @@ settings, or packages are discovered implicitly. Directory scans are bounded,
 non-recursive and sorted, including hidden `.md` files and symlinks to files. The
 snapshot retains source paths, frontmatter description and argument hint, and
 Pi-style fallback descriptions. The SDK strips a leading BOM before detecting
-frontmatter. For supported unindented `description` and `argument-hint`
-keep-chomp scalar markers ending at the closing fence, it normalizes trailing
-ASCII-space-only lines. Escaped key spellings and tags before the scalar marker
-are not covered. Other YAML handling uses serde_yaml, which can differ from
-Pi's parser for block scalars followed by another key, explicit tags, and
-implicit scalar types.
+frontmatter. The SDK validates frontmatter with serde_yaml. For supported
+unindented `description` and `argument-hint` keep-chomp scalars at the closing
+fence, its newline adjustment covers trailing ASCII-space-only lines. That
+adjustment has limited support for escaped keys and tags before the scalar marker.
+
+After validation, the SDK uses libyaml scalar events for two metadata
+corrections. Untagged core numeric scalars such as `0123` and `1e999` do not
+supply a string description or argument hint, including when used through a
+value alias. Untagged binary literals and signed octal or hexadecimal
+literals used as these fields or their value aliases retain their original
+string spelling. Alias keys retain SDK behavior. For some keep-chomp scalars
+containing only spaces and line breaks, the SDK drops indentation while
+retaining the breaks, including when another key follows. Differences from
+Pi remain for some indented block boundaries, explicit tags, and numeric
+spellings outside these cases.
 Reads follow symlinks, are bounded, and fail atomically on unreadable, malformed,
 duplicate-name or missing files; Pi reports warnings and can continue. Expansion
 and automatic command registration remain the host's responsibility.
@@ -3960,9 +3989,13 @@ version replacement, cross-scope revision overrides, inherited resource deltas,
 deleted-source cleanup and the existing transient/offline behaviors.
 
 Package updates reconcile both user and trusted-project declarations even when
-the project shadows a different revision of the same source. Exact duplicate
-sources share a cache and are updated once; transient command-line packages are
-refreshed through startup rather than persisted update.
+the project shadows a different revision of the same source. A project
+`autoload: false` declaration with a matching user package applies resource
+filters to the user install, so `pi update` updates the user source and skips
+the project declaration. Project declarations without a matching user package
+remain eligible for update. This follows [upstream package update selection](https://github.com/earendil-works/pi/blob/153cf33133cc682c5a8cfb1c0965d36a4e82d7a0/packages/coding-agent/src/core/package-manager.ts#L1196-L1214).
+pi-rs has no separate package update availability check. Exact duplicate sources
+share a cache and update once. Startup refreshes transient command-line packages.
 
 ### MCP reconnect checkpoint
 
