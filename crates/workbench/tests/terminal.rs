@@ -9380,9 +9380,11 @@ else:
             command.arg("--no-session");
         } else {
             let session_path = root.path().join("plan.jsonl");
-            let mut session = pi_rs::Session::open(&session_path).unwrap();
-            session
-                .append(pi_rs::Event::ExtensionStates {
+            let events = [
+                pi_rs::Event::Created {
+                    session_id: uuid::Uuid::new_v4(),
+                },
+                pi_rs::Event::ExtensionStates {
                     states: [(
                         "plan-mode".into(),
                         pi_rs::ExtensionState {
@@ -9392,7 +9394,22 @@ else:
                     )]
                     .into_iter()
                     .collect(),
-                })
+                },
+            ];
+            let records = events
+                .into_iter()
+                .zip(1..)
+                .map(|(event, id)| pi_rs::Record {
+                    id,
+                    parent: (id > 1).then_some(id - 1),
+                    run_id: None,
+                    version: 3,
+                    timestamp: None,
+                    event,
+                });
+            pi_rs::Session::from_records(records.collect())
+                .unwrap()
+                .export_jsonl(&session_path)
                 .unwrap();
             command.arg("--session").arg(session_path);
         }
