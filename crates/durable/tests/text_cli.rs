@@ -193,13 +193,24 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
         r#"{{"type":"prompt","id":"run","message":"third request"}}"#
     )
     .unwrap();
-    drop(stdin);
+    writeln!(stdin, r#"{{"type":"get_messages","id":"history-race"}}"#).unwrap();
+    let mut pending_stdin = Some(stdin);
     let stdout = BufReader::new(rpc.stdout.take().unwrap());
     let mut saw_rpc_progress = false;
     let rpc_frames: Vec<Value> = stdout
         .lines()
         .map(|line| {
             let frame: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            if frame["type"] == "message_start"
+                && frame["message"]["role"] == "user"
+                && let Some(mut stdin) = pending_stdin.take()
+            {
+                writeln!(
+                    stdin,
+                    r#"{{"type":"get_messages","id":"history-after-input"}}"#
+                )
+                .unwrap();
+            }
             if frame["assistantMessageEvent"]["type"] == "text_delta" && !saw_rpc_progress {
                 assert_eq!(frame["assistantMessageEvent"]["delta"], "third answer");
                 saw_rpc_progress = true;
@@ -215,6 +226,22 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(saw_rpc_progress);
+    assert!(rpc_frames.iter().any(|frame| {
+        frame["type"] == "message_end"
+            && frame["message"]["role"] == "assistant"
+            && frame["durableCommitted"] == true
+            && frame["durableAnswerId"]
+                .as_str()
+                .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                .is_some()
+            && frame["durableAssistantEventSequence"]
+                .as_u64()
+                .is_some_and(|seq| {
+                    seq > rpc_frames[1]["data"]["durableAssistantEventWatermark"]
+                        .as_u64()
+                        .unwrap()
+                })
+    }));
     assert_eq!(rpc_frames[0]["id"], "status");
     assert_eq!(rpc_frames[0]["data"]["sessionId"], id);
     assert_eq!(rpc_frames[1]["id"], "history");
@@ -225,6 +252,53 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
     assert_eq!(rpc_frames[2]["id"], "run");
     assert_eq!(rpc_frames[2]["success"], true);
     assert_eq!(rpc_frames[2]["data"]["disposition"], "started");
+    let user_start = rpc_frames
+        .iter()
+        .find(|frame| frame["type"] == "message_start" && frame["message"]["role"] == "user")
+        .unwrap();
+    let later_history = rpc_frames
+        .iter()
+        .find(|frame| frame["id"] == "history-after-input")
+        .unwrap();
+    let sequence = user_start["durableUserEventSequence"].as_u64().unwrap();
+    let race_history = rpc_frames
+        .iter()
+        .find(|frame| frame["id"] == "history-race")
+        .unwrap();
+    if race_history["data"]["messages"]
+        .as_array()
+        .unwrap()
+        .contains(&user_start["message"])
+    {
+        assert!(
+            race_history["data"]["durableUserEventWatermark"]
+                .as_u64()
+                .unwrap()
+                >= sequence
+                || race_history["data"]["durablePendingVisibleInputIds"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&user_start["durableSubmissionId"])
+        );
+    }
+    assert!(
+        sequence
+            > rpc_frames[1]["data"]["durableUserEventWatermark"]
+                .as_u64()
+                .unwrap()
+    );
+    assert!(
+        sequence
+            <= later_history["data"]["durableUserEventWatermark"]
+                .as_u64()
+                .unwrap()
+    );
+    assert!(
+        later_history["data"]["messages"]
+            .as_array()
+            .unwrap()
+            .contains(&user_start["message"])
+    );
     let end = rpc_frames.last().unwrap();
     assert_eq!(end["type"], "agent_end");
     assert_eq!(end["success"], true);
@@ -248,6 +322,10 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
     let mut acknowledged = false;
     for line in stdout.lines() {
         let frame: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        if frame["type"] == "message_end" && frame["message"]["role"] == "assistant" {
+            assert_eq!(frame["durableCommitted"], false);
+            assert!(frame["durableAssistantEventSequence"].as_u64().is_some());
+        }
         if frame["assistantMessageEvent"]["type"] == "text_delta" && !sent_abort {
             assert_eq!(
                 frame["assistantMessageEvent"]["delta"],

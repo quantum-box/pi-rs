@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, BufRead, Read};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use pi_rs_core::{CancellationToken, Invocation, Message, Outcome, ToolCall};
@@ -10,7 +11,8 @@ use pi_rs_durable::images::{BuiltinImageProcessor, UserImageAdmission};
 use pi_rs_durable::progress;
 use pi_rs_durable::runtime::{
     AdmissionError, AdmissionOptions, CommittedViewCursor, Conversation, ConversationStatusView,
-    Error, InputMode, OnAbort, QueueMode, Scheduler, Status, Submission, ToolAttempt,
+    Error, InputMode, OnAbort, QueueMode, Scheduler, Status, Submission, SubmissionKind,
+    ToolAttempt,
 };
 use pi_rs_durable::tool_progress;
 use pi_rs_durable::worker_activity::WorkerKind;
@@ -20,9 +22,14 @@ use uuid::Uuid;
 use super::{RoutedModel, emit};
 
 const MAX_REQUEST_BYTES: u64 = 4 * 1024 * 1024;
+// This RPC loop emits user events and reads snapshots serially. A watermark
+// lets the terminal distinguish identical inputs across the snapshot boundary.
+static USER_EVENT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+static ASSISTANT_EVENT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 struct Turn {
     submission: Uuid,
+    emitting_answer_id: Option<Uuid>,
     users: Vec<Value>,
     partial: String,
     attempt: Option<Uuid>,
@@ -36,6 +43,7 @@ impl Turn {
         emit(&json!({"type":"agent_start"}))?;
         let mut turn = Self {
             submission: input.id,
+            emitting_answer_id: None,
             users: Vec::new(),
             partial: String::new(),
             attempt: None,
@@ -49,7 +57,13 @@ impl Turn {
 
     fn emit_user(&mut self, input: &Submission) -> io::Result<()> {
         let user = submission_message(input);
-        emit_committed_message(&user)?;
+        let sequence = USER_EVENT_SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1;
+        emit(
+            &json!({"type":"message_start","message":user,"durableUserEventSequence":sequence,"durableSubmissionId":input.id}),
+        )?;
+        emit(
+            &json!({"type":"message_end","message":user,"durableUserEventSequence":sequence,"durableSubmissionId":input.id}),
+        )?;
         self.users.push(user);
         Ok(())
     }
@@ -158,7 +172,10 @@ impl Turn {
             });
             message["errorMessage"] = json!(reason);
         }
-        emit(&json!({"type":"message_end","message":message}))?;
+        let sequence = ASSISTANT_EVENT_SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1;
+        emit(
+            &json!({"type":"message_end","message":message,"durableCommitted":failure.is_none(),"durableAssistantEventSequence":sequence,"durableAnswerId":if failure.is_none() { self.emitting_answer_id } else { None }}),
+        )?;
         self.partial.clear();
         self.assistant_open = false;
         self.attempt = None;
@@ -201,7 +218,10 @@ impl Turn {
             .find(|input| input.id == self.submission)
             .map(|input| &input.status);
         match status {
-            Some(Status::Done { answer }) => self.end(answer, None),
+            Some(Status::Done { answer }) => {
+                self.emitting_answer_id = state.answer_id(self.submission);
+                self.end(answer, None)
+            }
             Some(Status::Unanswered { reason }) => {
                 if let Some(partial) =
                     state.aborted_generations.iter().rev().find(|partial| {
@@ -417,7 +437,13 @@ async fn respond(
         }).map_err(|error| error.to_string()),
         "get_foreground_subagent" => foreground_subagent_view(scheduler, id, &request).map(Some),
         "get_messages" => scheduler.conversation(id).map(|state| {
-            let mut data = json!({"messages":messages(&state)});
+            let pending_visible_inputs: Vec<_> = state.submissions.iter()
+                .filter(|input| input.kind == SubmissionKind::Input && input.status != Status::Queued && !seen.contains(&input.id))
+                .map(|input| input.id).collect();
+            let pending_visible_answers: HashSet<_> = state.submissions.iter()
+                .filter(|input| matches!(input.status, Status::Done { .. }) && (!seen.contains(&input.id) || active.as_ref().is_some_and(|turn| turn.submission == input.id)))
+                .filter_map(|input| state.answer_id(input.id)).collect();
+            let mut data = json!({"messages":messages(&state), "durableUserEventWatermark": USER_EVENT_SEQUENCE.load(Ordering::Relaxed), "durableAssistantEventWatermark": ASSISTANT_EVENT_SEQUENCE.load(Ordering::Relaxed), "durablePendingVisibleInputIds":pending_visible_inputs,"durablePendingVisibleAnswerIds":pending_visible_answers});
             if request["includeNative"] == true {
                 data["nativeMessages"] = json!(state.messages);
             }
