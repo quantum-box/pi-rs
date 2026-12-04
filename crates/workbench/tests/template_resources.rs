@@ -244,3 +244,64 @@ fn template_frontmatter_handles_keep_scalars_and_bom_at_the_fence() {
         "\u{feff}---\ndescription: text\n---\nBody"
     );
 }
+
+#[test]
+fn template_metadata_uses_scalar_syntax_and_resolves_anchors() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("review.md");
+    let grants = TemplateReadGrants {
+        files: vec![path.clone()],
+    };
+    for newline in ["\n", "\r\n"] {
+        for (yaml, description, hint) in [
+            ("argument-hint: |2+\n   \nx: y", "Body", Some("\n")),
+            (" description: |2+\n    ", "\n", None),
+            (" description: |2+\n   text", "text\n", None),
+            ("description: |2+\n ", "Body", None),
+            ("description: |2+\n  text\n    \nx: y", "text\n  \n", None),
+            ("é: x\ncode: &a >+2\n   \ndescription: *a", "\n", None),
+            ("description: 0123\nargument-hint: 1e999", "Body", None),
+            (
+                "description: '0123'\nargument-hint: !!str 1e999",
+                "0123",
+                Some("1e999"),
+            ),
+            ("code: &a !!str 0123\ndescription: *a", "0123", None),
+            (
+                "code: &a 0123\ndescription: *a\nargument-hint: \"0123\"",
+                "Body",
+                Some("0123"),
+            ),
+            ("a: &a '0123'\nb: &a 0123\ndescription: *a", "Body", None),
+            ("a: &a 0123\nb: &a '0123'\ndescription: *a", "0123", None),
+            (
+                "x: {description: 0123}\ndescription: \"0123\"",
+                "0123",
+                None,
+            ),
+            ("description: 0123a", "0123a", None),
+            ("key: &k description\n*k: 0123", "0123", None),
+            ("key: &k description\n*k: +01", "+01", None),
+            ("key: &k description\n*k: 1e999", "1e999", None),
+            ("key: &k argument-hint\n*k: 0123", "Body", Some("0123")),
+            ("key: &k description\nvalue: &v 0123\n*k: *v", "0123", None),
+        ] {
+            let input = format!("---\n{yaml}\n---\nBody\n").replace('\n', newline);
+            std::fs::write(&path, input).unwrap();
+            let template = &grants.load().unwrap()[0];
+            assert_eq!(template.description, description, "{yaml:?}");
+            assert_eq!(template.argument_hint.as_deref(), hint, "{yaml:?}");
+            assert_eq!(template.body, "Body", "{yaml:?}");
+        }
+    }
+
+    for yaml in [
+        "description: *missing",
+        "description: 0123\nx: [broken",
+        "description: 0123\nx: first\nx: second",
+        "description: |+\n\t",
+    ] {
+        std::fs::write(&path, format!("---\n{yaml}\n---\nBody\n")).unwrap();
+        assert!(grants.load().is_err(), "{yaml:?}");
+    }
+}
