@@ -11719,23 +11719,51 @@ impl CliFixtureGroup {
         Self(Some(child.id().unwrap() as libc::pid_t))
     }
 
-    fn kill(&mut self) {
-        if let Some(pid) = self.0.take() {
-            // The fixture starts the CLI in a new group with this ID.
-            unsafe { libc::kill(-pid, libc::SIGKILL) };
+    fn kill(&mut self) -> std::io::Result<()> {
+        let Some(pid) = self.0.take() else {
+            return Ok(());
+        };
+        // The fixture starts the CLI in a new group with this ID.
+        if unsafe { libc::kill(-pid, libc::SIGKILL) } == 0 {
+            return Ok(());
         }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(());
+        }
+        Err(error)
     }
 
-    async fn reap_after_failure(&mut self, child: &mut tokio::process::Child) {
-        self.kill();
-        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+    async fn reap_after_failure(&mut self, child: &mut tokio::process::Child) -> String {
+        let signal = match self.kill() {
+            Ok(()) => String::new(),
+            Err(error) => {
+                let fallback = child.start_kill();
+                format!("process group kill failed: {error}; direct child kill: {fallback:?}; ")
+            }
+        };
+        let wait = match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
+            Ok(Ok(status)) => format!("CLI exit status: {status}"),
+            Ok(Err(error)) => format!("CLI wait failed: {error}"),
+            Err(error) => format!("CLI reap timed out: {error}"),
+        };
+        format!("{signal}{wait}")
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
     }
 }
 
 #[cfg(unix)]
 impl Drop for CliFixtureGroup {
     fn drop(&mut self) {
-        self.kill();
+        if let Err(error) = self.kill() {
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "fixture process group kill failed: {error}"
+            );
+        }
     }
 }
 
@@ -11790,7 +11818,7 @@ else:
     std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
     let delayed_extension = root.path().join("delayed.py");
     std::fs::write(&delayed_extension, r##"#!/usr/bin/env python3
-import json, os, pathlib, select, sys
+import json, os, pathlib, select, sys, time
 if '--pi-rs-extension-v1' in sys.argv:
     request=json.load(sys.stdin)
     if request['type']=='describe': result={'id':'delayed','dependencies':['lifecycle'],'commands':[],'tools':[],'lifecycle_hook':True,'session_lifecycle_hook':True,'lifecycle_host_calls':True}
@@ -11804,9 +11832,14 @@ else:
     if event=='session_start':
         gate=pathlib.Path(os.environ['PI_TEST_STARTUP_GATE'])
         gate.with_suffix('.waiting').touch()
+        # Bound the gate independently in case an inherited descriptor keeps stdin open.
+        deadline=time.monotonic()+40
         while not gate.exists():
+            remaining=deadline-time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError('startup fixture gate was never released')
             # The host sends no input while this fixture holds the gate.
-            if select.select([sys.stdin], [], [], 0.01)[0]:
+            if select.select([sys.stdin], [], [], min(0.01, remaining))[0]:
                 assert not sys.stdin.buffer.read(1)
                 sys.exit(0)
         print(json.dumps({'type':'append_entry','entry':{'customType':'delayed','data':{'event':event}}}),flush=True)
@@ -11974,13 +12007,12 @@ else:
         Ok::<(), String>(())
     };
     if let Err(error) = exchange.await {
-        group.reap_after_failure(&mut child).await;
+        let cleanup = group.reap_after_failure(&mut child).await;
         panic!(
-            "{error}; {}",
+            "{error}; {cleanup}; {}",
             cli_fixture_diagnostics(&transcript, &stderr_path)
         );
     }
-    group.0 = None;
     let transcript = String::from_utf8(transcript).unwrap();
     let events: Vec<Value> = transcript
         .lines()
@@ -12033,6 +12065,7 @@ else:
             json!({"event":"session_shutdown"})
         ]
     );
+    group.disarm();
 }
 
 #[cfg(unix)]
@@ -12286,20 +12319,20 @@ else:
         Ok(())
     };
     if let Err(error) = exchange.await {
-        group.reap_after_failure(&mut child).await;
+        let cleanup = group.reap_after_failure(&mut child).await;
         panic!(
-            "{error}; last event: {:?}; {}",
+            "{error}; {cleanup}; last event: {:?}; {}",
             String::from_utf8_lossy(&last_event),
             cli_fixture_diagnostics(&shutdown_output, &stderr_path)
         );
     }
-    group.0 = None;
     let session = Session::open(session_path).unwrap();
     assert_eq!(session.queued_custom_messages().len(), 1);
     assert_eq!(
         session.queued_custom_messages()[0].1.message.custom_type,
         "stream-shell"
     );
+    group.disarm();
 }
 
 #[cfg(unix)]
@@ -12314,6 +12347,7 @@ async fn streamed_shell_fixture_request(
     use tokio::time::{Instant, timeout_at};
 
     let id = request["id"].as_str().unwrap();
+    let command = request["type"].as_str().unwrap();
     let deadline = Instant::now() + timeout;
     timeout_at(deadline, input.write_all(format!("{request}\n").as_bytes()))
         .await
@@ -12339,6 +12373,12 @@ async fn streamed_shell_fixture_request(
         let event: Value = serde_json::from_slice(last_event)
             .map_err(|error| format!("invalid RPC event while waiting for {id}: {error}"))?;
         if event["type"] == "response" && event["id"] == id {
+            if event["command"] != command {
+                return Err(format!(
+                    "RPC {id} expected command {command:?}, got {}",
+                    event["command"]
+                ));
+            }
             return Ok(event);
         }
     }
