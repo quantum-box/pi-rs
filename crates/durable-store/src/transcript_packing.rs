@@ -272,7 +272,9 @@ impl Store {
         let page = self.packing_candidates(
             PREFIX,
             &after,
-            since_version.map(|since| (since, cursor.through_version)),
+            Some((since_version.unwrap_or(0), cursor.through_version)),
+            // Explicit passes still surface malformed pre-capture keys as
+            // errors. A background sweep keeps its existing key-length filter.
             since_version.map(|_| PREFIX.len() + 16),
             limit,
         )?;
@@ -463,7 +465,7 @@ mod tests {
         let mut cursor = store.transcript_packing_start().unwrap();
         store.commit(&[], &[put(4, text)]).unwrap();
 
-        for (id, packed) in [(1, 0), (2, 0), (3, 1), (4, 0)] {
+        for (id, packed) in [(1, 0), (2, 0), (3, 1)] {
             let page = store.pack_transcript_history(&cursor, 1).unwrap();
             assert_eq!((page.examined, page.packed), (1, packed));
             cursor = page.next.unwrap();
@@ -472,6 +474,131 @@ mod tests {
         let end = store.pack_transcript_history(&cursor, 1).unwrap();
         assert_eq!(end.examined, 0);
         assert!(end.next.is_none());
+        assert!(!store
+            .get(&key_for(Uuid::from_u128(4)))
+            .unwrap()
+            .unwrap()
+            .value
+            .starts_with(MAGIC));
+        let mut next = store.transcript_packing_start().unwrap();
+        let mut packed = 0;
+        loop {
+            let page = store.pack_transcript_history(&next, 1).unwrap();
+            packed += page.packed;
+            match page.next {
+                Some(cursor) => next = cursor,
+                None => break,
+            }
+        }
+        assert_eq!(packed, 1, "a new pass includes the later entry");
+        assert!(store
+            .get(&key_for(Uuid::from_u128(4)))
+            .unwrap()
+            .unwrap()
+            .value
+            .starts_with(MAGIC));
+    }
+
+    #[test]
+    fn explicit_pass_ignores_new_keys_between_captured_keys_and_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("finite-pass.sqlite")).unwrap();
+        let text = b"captured transcript".repeat(200);
+        let put = |id| Mutation::Put {
+            key: key_for(Uuid::from_u128(id)),
+            value: text.clone(),
+        };
+        store.commit(&[], &[put(10), put(20)]).unwrap();
+        let mut cursor = store.transcript_packing_start().unwrap();
+        store.commit(&[], &[put(5), put(15), put(25)]).unwrap();
+        for id in [10, 20] {
+            let page = store.pack_transcript_history(&cursor, 1).unwrap();
+            assert_eq!((page.examined, page.packed), (1, 1));
+            cursor = page.next.expect("a full page has a continuation");
+            assert_eq!(cursor.after, Some(Uuid::from_u128(id)));
+        }
+        let end = store.pack_transcript_history(&cursor, 1).unwrap();
+        assert_eq!((end.examined, end.packed), (0, 0));
+        assert!(end.next.is_none());
+        for id in [5, 15, 25] {
+            assert_eq!(
+                store
+                    .get(&key_for(Uuid::from_u128(id)))
+                    .unwrap()
+                    .unwrap()
+                    .value,
+                text
+            );
+        }
+        let mut next = store.transcript_packing_start().unwrap();
+        let mut packed = 0;
+        loop {
+            let page = store.pack_transcript_history(&next, 1).unwrap();
+            packed += page.packed;
+            match page.next {
+                Some(cursor) => next = cursor,
+                None => break,
+            }
+        }
+        assert_eq!(packed, 3, "a new pass picks up all later entries");
+        for id in [5, 15, 25] {
+            assert!(store
+                .get(&key_for(Uuid::from_u128(id)))
+                .unwrap()
+                .unwrap()
+                .value
+                .starts_with(MAGIC));
+        }
+    }
+
+    #[test]
+    fn empty_captured_pass_finishes_despite_later_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("empty-pass.sqlite")).unwrap();
+        let captured = store.transcript_packing_start().unwrap();
+        let text = b"future transcript".repeat(200);
+        let writes: Vec<_> = (1..=32)
+            .map(|id| Mutation::Put {
+                key: key_for(Uuid::from_u128(id)),
+                value: text.clone(),
+            })
+            .collect();
+        store.commit(&[], &writes).unwrap();
+        let page = store.pack_transcript_history(&captured, 1).unwrap();
+        assert_eq!((page.examined, page.packed), (0, 0));
+        assert!(page.next.is_none());
+        let mut cursor = store.transcript_packing_start().unwrap();
+        let mut packed = 0;
+        loop {
+            let page = store.pack_transcript_history(&cursor, 1).unwrap();
+            packed += page.packed;
+            match page.next {
+                Some(next) => cursor = next,
+                None => break,
+            }
+        }
+        assert_eq!(packed, 32, "a later pass includes all new entries");
+    }
+
+    #[test]
+    fn explicit_pass_still_rejects_malformed_captured_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("malformed-pass.sqlite")).unwrap();
+        let malformed = [PREFIX, &[0_u8]].concat();
+        store
+            .commit(
+                &[],
+                &[Mutation::Put {
+                    key: malformed,
+                    value: b"bad".to_vec(),
+                }],
+            )
+            .unwrap();
+        let cursor = store.transcript_packing_start().unwrap();
+        assert!(matches!(
+            store.pack_transcript_history(&cursor, 1),
+            Err(Error::InvalidSnapshot)
+        ));
     }
 
     #[cfg(all(feature = "experimental-graph-revision", unix))]
