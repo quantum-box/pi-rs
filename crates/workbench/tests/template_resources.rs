@@ -364,3 +364,47 @@ fn untagged_noncore_radix_metadata_keeps_the_original_spelling() {
         assert!(grants.load().is_err(), "{yaml:?}");
     }
 }
+
+#[test]
+fn keep_chomp_metadata_uses_scalar_spans_with_properties_and_indentation() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("review.md");
+    let grants = TemplateReadGrants {
+        files: vec![path.clone()],
+    };
+    for newline in ["\n", "\r\n", "\r"] {
+        for (yaml, description, hint) in [
+            ("description: &a |2+\n\n ", "\n", None),
+            ("description: !!str |2+\n\n   \nx: y", "\n\n", None),
+            (
+                "argument-hint: !<tag:yaml.org,2002:str> |2+\n\n   \nx: y",
+                "Body",
+                Some("\n\n"),
+            ),
+            ("\"descript\\u0069on\": |+\n  a\n ", "a\n", None),
+            (" description: |+\n\n\n   ", "\n\n", None),
+            ("argument-hint: &a |2+\n  a\n ", "Body", Some("a\n")),
+            (
+                "source: &a !!str |2+\n\n   \nargument-hint: *a",
+                "Body",
+                Some("\n\n"),
+            ),
+            (" description: |1+\n  a\n   ", "a\n \n", None),
+        ] {
+            let input = format!("---\n{yaml}\n---\nBody\n").replace('\n', newline);
+            std::fs::write(&path, input).unwrap();
+            let template = &grants.load().unwrap()[0];
+            assert_eq!(template.description, description, "{yaml:?}");
+            assert_eq!(template.argument_hint.as_deref(), hint, "{yaml:?}");
+            assert_eq!(template.body, "Body", "{yaml:?}");
+        }
+    }
+    for yaml in [
+        "source: &a !!str |2+\n   \ndescription: *missing",
+        "description: |2+\n   \nx: one\nx: two",
+        "description: |+\n\t",
+    ] {
+        std::fs::write(&path, format!("---\n{yaml}\n---\nBody\n")).unwrap();
+        assert!(grants.load().is_err(), "{yaml:?}");
+    }
+}
