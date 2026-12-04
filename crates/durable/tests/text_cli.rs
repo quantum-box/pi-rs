@@ -1177,4 +1177,3 @@ fn rpc_session_name_is_sanitized_and_retained_on_reopen() {
         std::io::ErrorKind::WouldBlock
     );
 }
-
