@@ -474,6 +474,7 @@ async fn continuous_descendant_output_cannot_starve_post_exit_drain_deadline() {
         let mut seen = [false; 3];
         let mut unexpected = false;
         let mut pending = Vec::new();
+        let mut received = Vec::new();
         while let Some(chunk) = receiver.recv().await {
             pending.extend_from_slice(&chunk);
             while let Some(end) = pending.iter().position(|byte| *byte == b'\n') {
@@ -494,8 +495,11 @@ async fn continuous_descendant_output_cannot_starve_post_exit_drain_deadline() {
                     _ => None,
                 };
                 match (index, seconds, nanos, parent, fields.next()) {
-                    (Some(index), Some(_), Some(nanos), Some(_), None) if nanos < 1_000_000_000 => {
+                    (Some(index), Some(seconds), Some(nanos), Some(parent), None)
+                        if nanos < 1_000_000_000 =>
+                    {
                         seen[index] = true;
+                        received.push((seconds * 1_000_000_000 + nanos, parent));
                     }
                     _ => unexpected = true,
                 }
@@ -507,7 +511,7 @@ async fn continuous_descendant_output_cannot_starve_post_exit_drain_deadline() {
                 tokio::time::sleep(Duration::from_millis(reader_delay)).await;
             }
         }
-        unexpected || !pending.is_empty()
+        (received, unexpected || !pending.is_empty())
     });
     let cancellation = CancellationToken::new();
     let context = ShellSpawnContext {
@@ -558,7 +562,7 @@ async fn continuous_descendant_output_cannot_starve_post_exit_drain_deadline() {
     if result.is_err() {
         cancellation.cancel();
     }
-    let unexpected = tokio::time::timeout(Duration::from_secs(4), reader)
+    let (received, unexpected) = tokio::time::timeout(Duration::from_secs(4), reader)
         .await
         .expect("output reader did not finish")
         .unwrap();
@@ -587,19 +591,32 @@ async fn continuous_descendant_output_cannot_starve_post_exit_drain_deadline() {
             }
         }
     }
-    after_exit.sort_unstable();
-    let first = after_exit
-        .first()
-        .expect("no output was produced after shell exit");
-    let last = after_exit.last().unwrap();
-    assert!(
-        last - first >= 1_500_000_000
-            && after_exit.len() >= 30
-            && after_exit
-                .windows(2)
-                .all(|pair| pair[1] - pair[0] <= 250_000_000),
-        "writer output did not continue after shell exit"
-    );
+    fn assert_sustained(mut times: Vec<u64>, message: &str) {
+        times.sort_unstable();
+        let Some((&first, &last)) = times.first().zip(times.last()) else {
+            panic!("{message}: no output was produced after shell exit");
+        };
+        assert!(
+            last - first >= 1_500_000_000
+                && times.len() >= 30
+                && times
+                    .windows(2)
+                    .all(|pair| pair[1] - pair[0] <= 250_000_000),
+            "{message}: output did not continue after shell exit"
+        );
+    }
+
+    assert_sustained(after_exit, "writer source");
+    // A deliberately stalled receiver exercises the short-deadline control.
+    // With the normal active receiver, require sustained frames delivered by
+    // the backend, using their source timestamps rather than receive times.
+    if reader_delay == 0 {
+        let received_after_exit = received
+            .into_iter()
+            .filter_map(|(time, parent)| (parent != shell_pid).then_some(time))
+            .collect();
+        assert_sustained(received_after_exit, "backend output");
+    }
     let duration = finished.duration_since(released);
     assert!(
         duration < Duration::from_millis(2600),
