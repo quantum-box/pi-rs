@@ -2620,11 +2620,9 @@ impl Agent<'_> {
                     if registry.publish_tool_attempts
                         && let Some(event) = &start
                     {
-                        with_tool_attempt(
-                            invocation.operation_id,
-                            advertised.contains(&invocation.call.name),
-                            || observer(Notification::ToolProgress(event)),
-                        );
+                        with_tool_attempt(invocation.operation_id, || {
+                            observer(Notification::ToolProgress(event));
+                        });
                     }
                     futures.push(async move {
                         let mut errors = Vec::new();

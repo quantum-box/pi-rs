@@ -16,6 +16,7 @@ pub struct Runtime {
     pub(super) provider: super::image_policy::WorkbenchModel,
     operation_models: Option<super::operation_models::Operations>,
     pub registry: Registry,
+    edit_preview_enabled: Arc<std::sync::atomic::AtomicBool>,
     pub extension_sources: std::collections::BTreeMap<String, std::path::PathBuf>,
     pub(super) loaded_extension_packages: Vec<super::packages::ExtensionPackage>,
     shell: ShellConfig,
@@ -91,6 +92,14 @@ fn discovered_resource_source(item: &pi_rs::ExtensionResources, registry: &Regis
 }
 
 impl Runtime {
+    pub(super) fn update_edit_preview(&self) {
+        let enabled = self.registry.registered_tool("edit").is_some_and(|tool| {
+            tool.active && tool.extension_id == pi_rs_workbench::coding::LOCAL_CODING_TOOLS_ID
+        });
+        self.edit_preview_enabled
+            .store(enabled, std::sync::atomic::Ordering::Release);
+    }
+
     pub fn share_base(&self) -> super::sessions::ShareContext {
         super::sessions::ShareContext {
             system_prompt: self.system_prompt.clone(),
@@ -1581,6 +1590,75 @@ async fn load_configured_extensions(
     Ok(extensions)
 }
 
+struct EditPreview {
+    workspace: std::path::PathBuf,
+    enabled: Arc<std::sync::atomic::AtomicBool>,
+    slot: Arc<tokio::sync::Semaphore>,
+}
+
+async fn run_edit_preview(
+    slot: Arc<tokio::sync::Semaphore>,
+    cancellation: &CancellationToken,
+    compute: impl FnOnce() -> Option<std::result::Result<String, String>> + Send + 'static,
+) -> Option<std::result::Result<String, String>> {
+    let permit = slot.try_acquire_owned().ok()?;
+    let task = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        compute()
+    });
+    tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => None,
+        result = tokio::time::timeout(Duration::from_secs(1), task) => {
+            result.ok().and_then(|result| result.ok()).flatten()
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl pi_rs::Extension for EditPreview {
+    fn id(&self) -> &str {
+        "terminal-edit-preview"
+    }
+
+    fn source_is_builtin(&self) -> bool {
+        true
+    }
+
+    async fn before_tool(
+        &self,
+        name: &str,
+        args: &serde_json::Value,
+        context: &pi_rs::ToolContext,
+        _state: Option<&pi_rs::ExtensionState>,
+    ) -> pi_rs::ExtensionResult<pi_rs::Decision> {
+        if name != "edit" || !self.enabled.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(pi_rs::Decision::Allow);
+        }
+        let workspace = self.workspace.clone();
+        let args = args.clone();
+        let result = run_edit_preview(self.slot.clone(), &context.cancellation, move || {
+            pi_rs_workbench::coding::preview_local_edit(&workspace, &args)
+        })
+        .await;
+        if !context.cancellation.is_cancelled()
+            && let Some(preview) = result
+        {
+            let (text, is_error) = match preview {
+                Ok(diff) => (diff, false),
+                Err(error) => (error, true),
+            };
+            output(json!({
+                "type": "internal_edit_preview",
+                "operationId": context.operation_id,
+                "text": text,
+                "isError": is_error,
+            }));
+        }
+        Ok(pi_rs::Decision::Allow)
+    }
+}
+
 async fn configure_after(
     args: &Cli,
     interactive_mcp: bool,
@@ -1613,6 +1691,15 @@ async fn configure_after(
         };
         let enabled = |name: &str| super::resource_paths::builtin_enabled(args, name);
         let mut extensions: Vec<Arc<dyn pi_rs::Extension>> = Vec::new();
+        let edit_preview_enabled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if args.terminal_managed_worker {
+            extensions.push(Arc::new(EditPreview {
+                workspace: args.workspace.clone(),
+                enabled: edit_preview_enabled.clone(),
+                slot: Arc::new(tokio::sync::Semaphore::new(1)),
+            }));
+        }
+
         let builtin_tool_search = enabled("builtin:tool-search")?;
         if builtin_tool_search {
             extensions.push(Arc::new(pi_rs_extensions::tool_search::ToolSearch::new(
@@ -1838,6 +1925,7 @@ async fn configure_after(
             operation_models,
             read_image_model,
             registry,
+            edit_preview_enabled,
             extension_sources,
             loaded_extension_packages,
             shell,
@@ -2099,6 +2187,70 @@ mod session_lifecycle_tests {
             }
             Ok(())
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn edit_preview_does_not_block_cancellation_or_start_extra_workers() {
+        let slot = Arc::new(tokio::sync::Semaphore::new(1));
+        let cancellation = CancellationToken::new();
+        let (started, start) = tokio::sync::oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let task_slot = slot.clone();
+        let task_cancel = cancellation.clone();
+        let task = tokio::spawn(async move {
+            run_edit_preview(task_slot, &task_cancel, move || {
+                let _ = started.send(());
+                blocked.recv().unwrap();
+                Some(Ok("late".into()))
+            })
+            .await
+        });
+        start.await.unwrap();
+        let second = run_edit_preview(slot.clone(), &CancellationToken::new(), || {
+            panic!("a second blocking task must not start")
+        })
+        .await;
+        assert!(second.is_none());
+        cancellation.cancel();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), task)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(slot.available_permits(), 0);
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while slot.available_permits() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn edit_preview_timeout_keeps_the_worker_bounded() {
+        let slot = Arc::new(tokio::sync::Semaphore::new(1));
+        let (release, blocked) = std::sync::mpsc::channel();
+        let started = std::time::Instant::now();
+        let result = run_edit_preview(slot.clone(), &CancellationToken::new(), move || {
+            blocked.recv().unwrap();
+            Some(Ok("late".into()))
+        })
+        .await;
+        assert!(result.is_none());
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(slot.available_permits(), 0);
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while slot.available_permits() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test(flavor = "current_thread")]

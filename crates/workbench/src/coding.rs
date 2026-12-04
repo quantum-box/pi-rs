@@ -1898,14 +1898,7 @@ pub fn preview_local_edit(
     args: &Value,
 ) -> Option<std::result::Result<String, String>> {
     let display = args["path"].as_str().filter(|path| !path.is_empty())?;
-    let replacement = |edit: &Value| edit["oldText"].is_string() && edit["newText"].is_string();
-    if !args["edits"]
-        .as_array()
-        .is_some_and(|edits| !edits.is_empty() && edits.iter().all(replacement))
-        && !replacement(args)
-    {
-        return None;
-    }
+    let args = crate::text_edit::prepare_arguments(args.clone()).ok()?;
     let preview = || {
         let requested = crate::coding_paths::normalize(display)?;
         let path = crate::coding_paths::resolve(root, &requested);
@@ -1928,21 +1921,36 @@ pub fn preview_local_edit(
             use std::os::unix::fs::OpenOptionsExt;
             options.custom_flags(libc::O_NONBLOCK);
         }
-        let mut file = options.open(path).map_err(access_error)?;
+        let file = options.open(path).map_err(access_error)?;
         if !file.metadata()?.is_file() {
             return Err(Error::Config("expected a regular text file".into()));
         }
-        let mut original = String::new();
-        std::io::Read::read_to_string(&mut file, &mut original)?;
-        let (edited, count) = crate::text_edit::apply(&original, args)?;
+        const PREVIEW_MAX_BYTES: u64 = 4 * 1024 * 1024;
+        if file.metadata()?.len() > PREVIEW_MAX_BYTES {
+            return Ok(None);
+        }
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut file.take(PREVIEW_MAX_BYTES + 1), &mut bytes)?;
+        if bytes.len() as u64 > PREVIEW_MAX_BYTES {
+            return Ok(None);
+        }
+        let original =
+            String::from_utf8(bytes).map_err(|error| Error::Config(error.to_string()))?;
+        let (edited, count) = crate::text_edit::apply(&original, &args)?;
         let Outcome::SucceededWithDetails { details, .. } =
             edit_success(display, &original, &edited, count)
         else {
             unreachable!("edit_success always returns details");
         };
-        Ok(details["diff"].as_str().unwrap_or_default().to_owned())
+        Ok(Some(
+            details["diff"].as_str().unwrap_or_default().to_owned(),
+        ))
     };
-    Some(preview().map_err(|error| bounded(edit_error_text(error))))
+    match preview() {
+        Ok(Some(diff)) => Some(Ok(diff)),
+        Ok(None) => None,
+        Err(error) => Some(Err(bounded(edit_error_text(error)))),
+    }
 }
 
 /// Asynchronous streaming model-shell execution. The backend owns remote
@@ -7633,6 +7641,46 @@ mod tests {
                 .unwrap_err(),
             edit_error_text(tool.edit(&unmatched).unwrap_err())
         );
+    }
+
+    #[test]
+    fn edit_preview_accepts_all_edit_argument_shapes_and_reports_inserted_bom() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("sample.txt");
+        let tool = CodingTool {
+            root: root.path().to_owned(),
+            unrestricted: true,
+            shell: ShellConfig::default(),
+            kind: Kind::Edit,
+        };
+        for original in ["one\n", "\u{feff}one\n"] {
+            for edits in [
+                json!([{"oldText":"one","newText":"\u{feff}two"}]),
+                json!({"oldText":"one","newText":"\u{feff}two"}),
+                json!(r#"[{"oldText":"one","newText":"\uFEFFtwo"}]"#),
+                json!(r#"{"oldText":"one","newText":"\uFEFFtwo"}"#),
+            ] {
+                std::fs::write(&path, original).unwrap();
+                let args = json!({"path":"sample.txt","edits":edits});
+                let preview = preview_local_edit(root.path(), &args).unwrap().unwrap();
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+                let Outcome::SucceededWithDetails { details, .. } = tool.edit(&args).unwrap()
+                else {
+                    panic!("expected successful edit");
+                };
+                assert_eq!(preview, details["diff"]);
+                assert_eq!(preview, "-1 one\n+1 \u{feff}two");
+            }
+        }
+        std::fs::write(&path, "one\n").unwrap();
+        let args = json!({"path":"sample.txt","oldText":"one","newText":"two"});
+        assert!(preview_local_edit(root.path(), &args).unwrap().is_ok());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\n");
+
+        std::fs::write(&path, vec![b'x'; 4 * 1024 * 1024 + 1]).unwrap();
+        let oversized = json!({"path":"sample.txt","oldText":"x","newText":"y"});
+        assert!(preview_local_edit(root.path(), &oversized).is_none());
+        assert_eq!(std::fs::metadata(path).unwrap().len(), 4 * 1024 * 1024 + 1);
     }
 
     #[test]

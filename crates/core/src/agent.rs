@@ -8662,7 +8662,7 @@ fn notify_auto_compaction(
 }
 
 thread_local! {
-    static TOOL_ATTEMPT: std::cell::Cell<Option<(Uuid, bool)>> = const { std::cell::Cell::new(None) };
+    static TOOL_ATTEMPT_OPERATION_ID: std::cell::Cell<Option<Uuid>> = const { std::cell::Cell::new(None) };
     static ASSISTANT_CONTENT_REQUEST_ID: std::cell::Cell<Option<Uuid>> = const { std::cell::Cell::new(None) };
     static AUTO_COMPACTION_EVENT: std::cell::RefCell<Vec<(crate::CompactionTrigger, Arc<AutoCompactionUpdate>)>> = const { std::cell::RefCell::new(Vec::new()) };
     static TOOL_EVENT_METADATA: std::cell::RefCell<Vec<(Uuid, Option<serde_json::Value>)>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -8675,23 +8675,17 @@ thread_local! {
 /// Operation identity for the tool attempt being delivered to this observer.
 #[doc(hidden)]
 pub fn tool_attempt_operation_id() -> Option<Uuid> {
-    TOOL_ATTEMPT.get().map(|(id, _)| id)
+    TOOL_ATTEMPT_OPERATION_ID.get()
 }
 
-/// Whether the tool being attempted was available in this turn's tool scope.
-#[doc(hidden)]
-pub fn tool_attempt_advertised() -> bool {
-    TOOL_ATTEMPT.get().is_some_and(|(_, advertised)| advertised)
-}
-
-fn with_tool_attempt<T>(id: Uuid, advertised: bool, f: impl FnOnce() -> T) -> T {
-    struct Restore(Option<(Uuid, bool)>);
+fn with_tool_attempt<T>(id: Uuid, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Uuid>);
     impl Drop for Restore {
         fn drop(&mut self) {
-            TOOL_ATTEMPT.set(self.0);
+            TOOL_ATTEMPT_OPERATION_ID.set(self.0);
         }
     }
-    let _restore = Restore(TOOL_ATTEMPT.replace(Some((id, advertised))));
+    let _restore = Restore(TOOL_ATTEMPT_OPERATION_ID.replace(Some(id)));
     f()
 }
 

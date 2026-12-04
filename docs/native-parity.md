@@ -3363,10 +3363,12 @@ A PTY fixture runs an actual file edit and verifies numbered output and inverse
 word highlighting in fullscreen and regular mode.
 
 The local built-in `edit` also shows a pre-execution preview in the interactive
-terminal, following upstream 075bf722. pi-rs computes it when a complete call
-reaches the tool attempt, after preceding sequential tools have run. It reads the
-target without write access and uses the same replacements and numbered diff as
-execution. A readable, read-only file can therefore show a diff before execution
+terminal, following upstream 075bf722. pi-rs computes it after argument
+normalization and before pre-tool hooks and execution, after preceding sequential
+tools have run. It reads the target without write access and uses the same
+replacement and numbered diff logic as execution. Arrays, single objects,
+JSON-encoded edits and legacy oldText/newText arguments use the same normalization
+as execution. A readable, read-only file can therefore show a diff before execution
 reports the permissions error. Fully formed calls with match errors show the
 diagnostic in the call panel.
 
@@ -3375,8 +3377,15 @@ terminal mode. A successful execution supplies the definitive diff, and an
 identical preview and execution error appears once. Inactive or replaced tools,
 tools excluded from the current turn (including read-only plan mode), RPC,
 JSON and print modes, and resumed history do not compute live previews.
-The PTY regression holds the tool before execution and checks the numbered diff
-while the file still contains its original bytes.
+Preview computation runs on a blocking worker with one slot per terminal worker.
+Files above 4 MiB, an occupied slot, or computation exceeding one second omit
+the preview. Cancellation and the deadline release the turn immediately while
+an already-running blocking read or diff finishes in the background. The result
+is discarded, and its slot remains occupied until it finishes. Validation errors
+rejected before pre-tool hooks appear as execution diagnostics.
+
+The PTY regression holds successive edits before execution and checks each
+numbered diff against the latest file contents.
 
 ### Terminal input and redraw checkpoint
 

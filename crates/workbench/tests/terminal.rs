@@ -9292,9 +9292,10 @@ elif request["type"] == "before_request":
 elif request["type"] == "before_tool":
     if request["name"] == "edit":
         root = pathlib.Path(__file__).parent
-        (root / "waiting").touch()
+        count = 2 if (root / "waiting-1").exists() else 1
+        (root / f"waiting-{count}").touch()
         deadline = time.monotonic() + 30
-        while not (root / "release").exists() and time.monotonic() < deadline:
+        while not (root / f"release-{count}").exists() and time.monotonic() < deadline:
             time.sleep(0.01)
     result = {"allow":True,"reason":None}
 print(json.dumps({"version":1,"response":{"Ok":result}}), flush=True)
@@ -9313,10 +9314,16 @@ print(json.dumps({"version":1,"response":{"Ok":result}}), flush=True)
             let deadline = Instant::now() + Duration::from_secs(60);
             for (delta, finish) in [
                 (
-                    json!({"tool_calls":[{"index":0,"id":"edit-call","type":"function",
-                    "function":{"name":"edit","arguments":json!({"path":"sample.txt","edits":[
-                        {"oldText":"original-value","newText":"updated-value"}
-                    ]}).to_string()}}]}),
+                    json!({"tool_calls":[
+                        {"index":0,"id":"edit-call","type":"function",
+                         "function":{"name":"edit","arguments":json!({"path":"sample.txt","edits":[
+                            {"oldText":"original-value","newText":"updated-value"}
+                         ]}).to_string()}},
+                        {"index":1,"id":"edit-call-2","type":"function",
+                         "function":{"name":"edit","arguments":json!({"path":"sample.txt","edits":
+                            {"oldText":"updated-value","newText":"final-value"}
+                         }).to_string()}}
+                    ]}),
                     "tool_calls",
                 ),
                 (json!({"content":"Edit fixture finished"}), "stop"),
@@ -9427,14 +9434,24 @@ print(json.dumps({"version":1,"response":{"Ok":result}}), flush=True)
         master.write_all(b"edit sample file\r").unwrap();
         if edit_enabled {
             output_until_with_timeout(&mut master, Duration::from_secs(20), |text| {
-                has_diff(text) && root.path().join("waiting").exists()
+                has_diff(text) && root.path().join("waiting-1").exists()
             });
             assert_eq!(
                 std::fs::read_to_string(&target).unwrap(),
                 "original-value\n"
             );
         }
-        std::fs::write(root.path().join("release"), "").unwrap();
+        std::fs::write(root.path().join("release-1"), "").unwrap();
+        if edit_enabled {
+            output_until_with_timeout(&mut master, Duration::from_secs(20), |text| {
+                let plain = sgr.replace_all(text, "");
+                plain.contains("-1 updated-value")
+                    && plain.contains("+1 final-value")
+                    && root.path().join("waiting-2").exists()
+            });
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "updated-value\n");
+        }
+        std::fs::write(root.path().join("release-2"), "").unwrap();
         output_until_with_timeout(&mut master, Duration::from_secs(20), |text| {
             if !edit_enabled {
                 assert!(
@@ -9447,7 +9464,7 @@ print(json.dumps({"version":1,"response":{"Ok":result}}), flush=True)
         assert_eq!(
             std::fs::read_to_string(&target).unwrap(),
             if edit_enabled {
-                "updated-value\n"
+                "final-value\n"
             } else {
                 "original-value\n"
             },
