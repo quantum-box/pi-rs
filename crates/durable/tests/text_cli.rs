@@ -1365,6 +1365,97 @@ fn foreground_rpc_round_trip(kill_during_child: bool) {
     );
     assert!(String::from_utf8_lossy(&reopened.stdout).contains("resumed answer"));
     provider.join().unwrap();
+    if kill_during_child {
+        assert_recovered_foreground_session_history_and_forks(&db, &root, child.as_str().unwrap());
+    }
+}
+
+fn assert_recovered_foreground_session_history_and_forks(
+    db: &std::path::Path,
+    root: &str,
+    foreground_child: &str,
+) {
+    use pi_rs_core::{Message, Model, ModelRequest, ModelStream};
+    use pi_rs_durable::{
+        recovery::UncertainPolicy,
+        runtime::{Harness, Options},
+    };
+    use std::{num::NonZeroUsize, sync::Arc};
+    use uuid::Uuid;
+
+    struct UnusedModel;
+    #[async_trait::async_trait]
+    impl Model for UnusedModel {
+        async fn stream(&self, _: ModelRequest) -> pi_rs_core::Result<ModelStream> {
+            panic!("history and fork inspection must not invoke the provider")
+        }
+    }
+    let mut harness = Harness::open_paused(
+        db,
+        Options {
+            model: Arc::new(UnusedModel),
+            tools: Vec::new(),
+            restart_limit: 5,
+            max_turns: 5,
+            uncertain_policy: UncertainPolicy::RequireReconciliation,
+        },
+    )
+    .unwrap();
+    let root = Uuid::parse_str(root).unwrap();
+    let foreground_child = Uuid::parse_str(foreground_child).unwrap();
+    let messages = |h: &Harness, id| {
+        let mut cursor = Some(h.session_messages_start(id).unwrap());
+        let mut entries = Vec::new();
+        while let Some(current) = cursor {
+            let page = h
+                .session_messages(&current, NonZeroUsize::new(2).unwrap())
+                .unwrap();
+            entries.extend(page.entries);
+            cursor = page.older;
+        }
+        entries
+    };
+    let root_entries = messages(&harness, root);
+    let original = root_entries
+        .iter()
+        .find(|entry| {
+            matches!(&entry.message,
+                Message::User { content } if content == "delegate this"
+            )
+        })
+        .expect("original parent input retained after recovery");
+    let original_history = original.history.clone();
+    for expected in ["parent answer", "resumed answer"] {
+        assert!(
+            root_entries.iter().any(|entry| matches!(&entry.message,
+                Message::Assistant { content, .. } if content == expected
+            )),
+            "missing {expected} in recovered parent history"
+        );
+    }
+    let child_entries = messages(&harness, foreground_child);
+    assert!(child_entries.iter().any(|entry| matches!(&entry.message,
+        Message::User { content } if content == "delegated input"
+    )));
+    assert!(child_entries.iter().any(|entry| matches!(&entry.message,
+        Message::Assistant { content, .. } if content == "child answer"
+    )));
+    let fork = harness.fork(root).unwrap();
+    let fork_entries = messages(&harness, fork);
+    assert!(
+        fork_entries
+            .iter()
+            .any(|entry| entry.history == original_history)
+    );
+    assert!(fork_entries.iter().any(|entry| matches!(&entry.message,
+        Message::Assistant { content, .. } if content == "parent answer"
+    )));
+    let historical = harness.fork_by_entry_id(fork, original_history.id).unwrap();
+    let cut = messages(&harness, historical);
+    assert_eq!(cut.first().unwrap().history, original_history);
+    assert!(!cut.iter().any(|entry| matches!(&entry.message,
+        Message::Assistant { content, .. } if content == "parent answer" || content == "resumed answer"
+    )));
 }
 
 fn read_fixture_request(listener: &TcpListener, timeout: Duration) -> (std::net::TcpStream, Value) {
