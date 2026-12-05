@@ -1440,7 +1440,13 @@ corrections. Untagged core numeric scalars such as `0123` and `1e999` do not
 supply a string description or argument hint, including when used through a
 value alias. Untagged binary literals and signed octal or hexadecimal
 literals used as these fields or their value aliases retain their original
-string spelling. Alias keys retain SDK behavior. For literal and folded
+string spelling. Metadata keys may also be aliases, including explicit keys
+and aliases separated from the following colon. The SDK retains its earlier
+behavior for the ambiguous `*key:` spelling that Pi rejects. If an anchor is
+redefined anywhere in the document, alias-key corrections are disabled for the
+entire document. Duplicate keys after alias resolution, non-ASCII anchor names,
+tagged keys and keep-chomp scalars under alias keys can also differ from Pi.
+For literal and folded
 keep-chomp metadata, the SDK uses the original scalar span to count breaks
 in ASCII-space-only values. It also removes an extra fence newline when the
 validated value differs from the original decoded value by that newline
