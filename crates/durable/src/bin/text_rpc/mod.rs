@@ -290,7 +290,7 @@ fn answer_occurrence_id(
         .committed_view_at(&cursor)
         .map_err(io::Error::other)?;
     let messages: Vec<Message> = serde_json::from_value(frame.value["messages"].clone())?;
-    let Some((index, Message::Assistant { content, calls, .. })) = messages
+    let Some((index, Message::Assistant { content, .. })) = messages
         .iter()
         .enumerate()
         .rev()
@@ -298,7 +298,9 @@ fn answer_occurrence_id(
     else {
         return Ok(None);
     };
-    if !calls.is_empty() || content != answer {
+    // A tool round may itself terminate the run, making the assistant
+    // message containing those calls the committed final answer.
+    if content != answer {
         return Ok(None);
     }
     Ok(scheduler
@@ -1265,6 +1267,145 @@ fn text_message(role: &str, text: &str) -> Value {
 #[cfg(test)]
 mod occurrence_tests {
     use super::*;
+
+    // The public CLI currently does not expose custom keyed tools.
+    #[tokio::test]
+    async fn answer_occurrence_resolves_terminating_and_normal_tool_rounds() {
+        use futures_util::{StreamExt, stream};
+        use pi_rs_core::{
+            CancellationToken, ExtensionState, Model, ModelEvent, ModelRequest, ModelStream,
+            Outcome, ToolCall, ToolContext, ToolReply, ToolSpec,
+        };
+        use pi_rs_durable::{
+            keyed_tool::{KeyedHost, KeyedTool, KeyedToolAdapter},
+            recovery::{ReplayPolicy, UncertainPolicy},
+            reset::ToolControl,
+            runtime::{Config, Harness, Options},
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        struct ToolModel(AtomicUsize);
+        #[async_trait::async_trait]
+        impl Model for ToolModel {
+            async fn stream(&self, _: ModelRequest) -> pi_rs_core::Result<ModelStream> {
+                Ok(stream::iter(vec![
+                    Ok(ModelEvent::Text("answer before tool".into())),
+                    Ok(ModelEvent::Complete {
+                        calls: if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                            vec![ToolCall {
+                                id: "call".into(),
+                                name: "stop".into(),
+                                arguments: "{}".into(),
+                            }]
+                        } else {
+                            vec![]
+                        },
+                        usage: None,
+                    }),
+                ])
+                .boxed())
+            }
+        }
+        struct StopTool(bool);
+        #[async_trait::async_trait]
+        impl KeyedTool for StopTool {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec {
+                    name: "stop".into(),
+                    description: String::new(),
+                    parameters: json!({"type":"object"}),
+                }
+            }
+            async fn invoke(
+                &self,
+                _: Value,
+                _: ToolContext,
+                _: Option<&ExtensionState>,
+                _: KeyedHost,
+            ) -> ToolReply {
+                unreachable!()
+            }
+            async fn invoke_controlled(
+                &self,
+                _: Value,
+                _: ToolContext,
+                _: Option<&ExtensionState>,
+                _: KeyedHost,
+            ) -> (ToolReply, ToolControl) {
+                (
+                    Outcome::Succeeded("ok".into()).into(),
+                    ToolControl {
+                        terminate: self.0,
+                        ..Default::default()
+                    },
+                )
+            }
+        }
+        for terminate in [false, true] {
+            let options = || Options {
+                model: Arc::new(ToolModel(AtomicUsize::new(0))),
+                tools: vec![
+                    Arc::new(KeyedToolAdapter::new(StopTool(terminate)))
+                        .register(ReplayPolicy::Safe),
+                ],
+                restart_limit: 3,
+                max_turns: 5,
+                uncertain_policy: UncertainPolicy::RequireReconciliation,
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("db");
+            let mut harness = Harness::open_paused(&db, options()).unwrap();
+            let id = harness
+                .create_conversation(Config {
+                    model: "test".into(),
+                    system_prompt: String::new(),
+                    max_output_tokens: 32,
+                })
+                .unwrap();
+            let submission = harness
+                .submit_and_run(id, None, "prompt".into(), &CancellationToken::new())
+                .await
+                .unwrap();
+            let state = harness.conversation(id).unwrap();
+            assert!(state.submissions.iter().any(|input| input.id == submission
+            && matches!(&input.status, Status::Done { answer } if answer == "answer before tool")));
+            let ids = harness.message_render_ids(&state).unwrap();
+            let assistants: Vec<_> = state
+                .messages
+                .iter()
+                .enumerate()
+                .filter_map(|(index, message)| match message {
+                    Message::Assistant { content, calls, .. }
+                        if content == "answer before tool" =>
+                    {
+                        Some((ids[index].unwrap(), calls.is_empty()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(assistants.len(), if terminate { 1 } else { 2 });
+            assert!(!assistants[0].1);
+            if !terminate {
+                assert!(assistants[1].1);
+                assert_ne!(assistants[0].0, assistants[1].0);
+            }
+            let actual_id = assistants.last().unwrap().0;
+            drop(harness);
+            let scheduler = Scheduler::open_paused(&db, options()).unwrap();
+            assert_eq!(
+                answer_occurrence_id(&scheduler, id, submission, "answer before tool").unwrap(),
+                Some(actual_id),
+                "terminal occurrence for terminate={terminate}"
+            );
+            assert_eq!(
+                answer_occurrence_id(&scheduler, id, submission, "different text").unwrap(),
+                None
+            );
+            scheduler.shutdown().await.unwrap();
+        }
+    }
 
     #[test]
     fn tool_identity_follows_occurrence_across_compaction() {
