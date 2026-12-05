@@ -44,6 +44,30 @@ fn invalid_or_duplicate_files_fail_without_partial_snapshot() {
 }
 
 #[test]
+fn template_frontmatter_preserves_yaml_validation_boundaries() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("boundary.md");
+    let grants = TemplateReadGrants {
+        files: vec![file.clone()],
+    };
+    for depth in [127, 128] {
+        let nested = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+        std::fs::write(&file, format!("---\nx: {nested}\n---\nBody")).unwrap();
+        assert_eq!(grants.load().is_ok(), depth == 127, "depth {depth}");
+    }
+    for (source, accepted) in [
+        ("x: [&a 0, *a]", true),
+        ("x: &a [*a]", false),
+        ("x: \"\\0\"", true),
+        ("x: \0", false),
+        ("key: &k description\n*k: valid", true),
+    ] {
+        std::fs::write(&file, format!("---\n{source}\n---\nBody")).unwrap();
+        assert_eq!(grants.load().is_ok(), accepted, "source {source:?}");
+    }
+}
+
+#[test]
 fn fallback_description_truncates_in_utf16_units() {
     let root = tempfile::tempdir().unwrap();
     let file = root.path().join("long.md");
