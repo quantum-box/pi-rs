@@ -3119,6 +3119,18 @@ fn packing_keeps_a_runtime_message_cut_forkable_across_reset_and_reopen() {
     let position = message.position;
     let existing_fork = harness.fork_by_entry_id(id, history.id).unwrap();
     harness.reset(id, Some("new context".into())).unwrap();
+    let saved_session = harness.session_messages_start(id).unwrap();
+    let before = harness
+        .session_messages(&saved_session, std::num::NonZeroUsize::new(32).unwrap())
+        .unwrap();
+    assert!(before.older.is_none());
+    let expected_session = before.entries;
+    let fork_cursor = harness.session_messages_start(existing_fork).unwrap();
+    let before_fork = harness
+        .session_messages(&fork_cursor, std::num::NonZeroUsize::new(32).unwrap())
+        .unwrap();
+    assert!(before_fork.older.is_none());
+    let expected_fork = before_fork.entries;
 
     let capture = harness.transcript_packing_start().unwrap();
     let packed = harness
@@ -3132,8 +3144,42 @@ fn packing_keeps_a_runtime_message_cut_forkable_across_reset_and_reopen() {
         .view_positioned_page(id, position, std::num::NonZeroUsize::MIN)
         .unwrap();
     assert_eq!(from_saved.entries[0].history.as_ref(), Some(&history));
+    let saved_page = harness
+        .session_messages(&saved_session, std::num::NonZeroUsize::new(32).unwrap())
+        .unwrap();
+    assert!(saved_page.older.is_none());
+    assert_eq!(saved_page.entries, expected_session);
+    assert_eq!(
+        saved_page
+            .entries
+            .iter()
+            .filter(|entry| entry.history == history
+                && entry.message
+                    == Message::User {
+                        content: text.clone()
+                    })
+            .count(),
+        1
+    );
     let new_fork = harness.fork_by_entry_id(id, history.id).unwrap();
     for branch in [existing_fork, new_fork] {
+        let cursor = harness.session_messages_start(branch).unwrap();
+        let page = harness
+            .session_messages(&cursor, std::num::NonZeroUsize::new(32).unwrap())
+            .unwrap();
+        assert!(page.older.is_none());
+        assert_eq!(page.entries, expected_fork);
+        assert_eq!(
+            page.entries
+                .iter()
+                .filter(|entry| entry.history == history
+                    && entry.message
+                        == Message::User {
+                            content: text.clone()
+                        })
+                .count(),
+            1
+        );
         assert_eq!(
             harness.conversation(branch).unwrap().messages,
             vec![Message::User {
@@ -3255,6 +3301,29 @@ fn aged_fork_snapshot_packing_preserves_saved_forks_and_history_across_reopen() 
         .unwrap()
         .unwrap();
     let first_fork = harness.fork_at(id, observation).unwrap();
+    let captured = harness.session_messages_start(id).unwrap();
+    let before = harness
+        .session_messages(&captured, NonZeroUsize::new(32).unwrap())
+        .unwrap();
+    assert!(before.older.is_none());
+    let expected_session = before.entries;
+    let branch_cursor = harness.session_messages_start(first_fork).unwrap();
+    let before_branch = harness
+        .session_messages(&branch_cursor, NonZeroUsize::new(32).unwrap())
+        .unwrap();
+    assert!(before_branch.older.is_none());
+    let expected_branch = before_branch.entries;
+    let session_matches: Vec<_> = expected_session
+        .iter()
+        .filter(|entry| entry.message == message)
+        .collect();
+    let branch_matches: Vec<_> = expected_branch
+        .iter()
+        .filter(|entry| entry.message == message)
+        .collect();
+    assert_eq!(session_matches.len(), 1);
+    assert_eq!(branch_matches.len(), 1);
+    assert_eq!(session_matches[0].history, branch_matches[0].history);
     assert!(
         harness
             .owner
@@ -3341,8 +3410,19 @@ fn aged_fork_snapshot_packing_preserves_saved_forks_and_history_across_reopen() 
     drop(raw);
     drop(harness);
     let mut harness = Harness::open_paused(path, options()).unwrap();
+    let saved = harness
+        .session_messages(&captured, NonZeroUsize::new(32).unwrap())
+        .unwrap();
+    assert!(saved.older.is_none());
+    assert_eq!(saved.entries, expected_session);
     let replayed_fork = harness.fork_at(id, observation).unwrap();
     for fork in [first_fork, replayed_fork] {
+        let cursor = harness.session_messages_start(fork).unwrap();
+        let page = harness
+            .session_messages(&cursor, NonZeroUsize::new(32).unwrap())
+            .unwrap();
+        assert!(page.older.is_none());
+        assert_eq!(page.entries, expected_branch);
         let branch = harness.conversation(fork).unwrap();
         assert_eq!(branch.config.system_prompt, system_prompt);
         assert_eq!(branch.messages.as_slice(), std::slice::from_ref(&message));
