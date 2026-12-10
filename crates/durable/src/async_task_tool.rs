@@ -1118,7 +1118,7 @@ enum ToolHostRequest {
         tokio::sync::oneshot::Sender<pi_rs_core::ExtensionResult<()>>,
     ),
     Call {
-        index: usize,
+        key: String,
         name: String,
         arguments: serde_json::Value,
         cancellation: pi_rs_core::CancellationToken,
@@ -1131,6 +1131,7 @@ enum ToolHostRequest {
 struct CheckpointableToolHost {
     requests: tokio::sync::mpsc::Sender<ToolHostRequest>,
     tools: Vec<ToolSpec>,
+    has_foreground_subagent: bool,
     next_call: std::sync::atomic::AtomicUsize,
 }
 
@@ -1181,25 +1182,61 @@ impl pi_rs_core::ToolHost for CheckpointableToolHost {
         arguments: serde_json::Value,
         cancellation: pi_rs_core::CancellationToken,
     ) -> Outcome {
+        self.request_child(None, name, arguments, cancellation)
+            .await
+    }
+
+    async fn call_with_key(
+        &self,
+        key: &str,
+        name: &str,
+        arguments: serde_json::Value,
+        cancellation: pi_rs_core::CancellationToken,
+    ) -> Outcome {
+        self.request_child(Some(key), name, arguments, cancellation)
+            .await
+    }
+}
+
+impl CheckpointableToolHost {
+    async fn request_child(
+        &self,
+        key: Option<&str>,
+        name: &str,
+        arguments: serde_json::Value,
+        cancellation: pi_rs_core::CancellationToken,
+    ) -> Outcome {
         use std::sync::atomic::{AtomicBool, Ordering};
 
         if !self.tools.iter().any(|tool| tool.name == name) {
             return Outcome::Skipped("nested tool is not registered for this invocation".into());
         }
-        // A call consumes its replay position even if it is cancelled before
-        // it reaches the channel. Later calls must reconnect to the same keys.
-        let Ok(index) =
-            self.next_call
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |index| {
-                    index.checked_add(1)
-                })
-        else {
-            return Outcome::Failed("nested tool call sequence exhausted".into());
+        let key = match key {
+            Some(_) if self.has_foreground_subagent && name == FOREGROUND_SUBAGENT => {
+                return Outcome::Skipped(
+                    "foreground subagent takes its key in its arguments".into(),
+                );
+            }
+            Some(key) if crate::keyed_child::valid_key(key) => format!("ordinary-tool-key-{key}"),
+            Some(_) => return Outcome::Failed("invalid nested tool key".into()),
+            None => {
+                // An unkeyed call consumes its replay position even if it is
+                // cancelled before it reaches the channel.
+                let Ok(index) =
+                    self.next_call
+                        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |index| {
+                            index.checked_add(1)
+                        })
+                else {
+                    return Outcome::Failed("nested tool call sequence exhausted".into());
+                };
+                format!("ordinary-tool-call-{index}")
+            }
         };
         let (reply, result) = tokio::sync::oneshot::channel();
         let dispatch_claim = Arc::new(AtomicBool::new(false));
         let request = ToolHostRequest::Call {
-            index,
+            key,
             name: name.into(),
             arguments,
             cancellation: cancellation.clone(),
@@ -1268,7 +1305,8 @@ impl DurableAsyncTool for CheckpointableTool {
         let mut tools = self
             .child_timeout
             .map_or_else(Vec::new, |_| host.child_tools());
-        if self.foreground.is_some() {
+        let has_foreground_subagent = self.foreground.is_some();
+        if has_foreground_subagent {
             if tools.iter().any(|tool| tool.name == FOREGROUND_SUBAGENT) {
                 return Err("foreground_subagent conflicts with a registered child tool".into());
             }
@@ -1281,6 +1319,7 @@ impl DurableAsyncTool for CheckpointableTool {
             Arc::new(CheckpointableToolHost {
                 requests,
                 tools,
+                has_foreground_subagent,
                 next_call: std::sync::atomic::AtomicUsize::new(0),
             }),
         );
@@ -1296,12 +1335,11 @@ impl DurableAsyncTool for CheckpointableTool {
                     Some(ToolHostRequest::Progress(partial, reply)) => {
                         let _ = reply.send(host.report_progress(partial).await);
                     }
-                    Some(ToolHostRequest::Call { index, name, arguments, cancellation, dispatch_claim, reply }) => {
+                    Some(ToolHostRequest::Call { key, name, arguments, cancellation, dispatch_claim, reply }) => {
                         let Some(timeout) = self.child_timeout else {
                             let _ = reply.send(Outcome::Skipped("nested tool calls are unavailable".into()));
                             continue;
                         };
-                        let key = format!("ordinary-tool-call-{index}");
                         if reply.is_closed() || cancellation.is_cancelled()
                             || dispatch_claim.swap(true, std::sync::atomic::Ordering::AcqRel) {
                             let _ = reply.send(Outcome::Skipped("cancelled before nested dispatch".into()));
@@ -2844,6 +2882,7 @@ mod tests {
                 description: String::new(),
                 parameters: json!({}),
             }],
+            has_foreground_subagent: false,
             next_call: AtomicUsize::new(0),
         };
         let (progress_reply, _ack) = tokio::sync::oneshot::channel();
@@ -2879,13 +2918,35 @@ mod tests {
         ));
         assert!(incoming.try_recv().is_err());
 
+        let token = pi_rs_core::CancellationToken::new();
+        let named = host.call_with_key("child-key", "child", json!({}), token.clone());
+        tokio::pin!(named);
+        assert!(matches!(futures_util::poll!(&mut named), Poll::Pending));
+        let Ok(ToolHostRequest::Call {
+            key,
+            dispatch_claim,
+            reply,
+            ..
+        }) = incoming.try_recv()
+        else {
+            panic!("named nested call was not enqueued");
+        };
+        assert_eq!(key, "ordinary-tool-key-child-key");
+        token.cancel();
+        assert!(matches!(
+            futures_util::poll!(&mut named),
+            Poll::Ready(Outcome::Skipped(_))
+        ));
+        assert!(dispatch_claim.load(Ordering::Acquire));
+        assert!(reply.is_closed());
+
         for (index, admitted) in [(2, false), (3, true)] {
             let token = pi_rs_core::CancellationToken::new();
             let pending = host.call_with_cancellation("child", json!({}), token.clone());
             tokio::pin!(pending);
             assert!(matches!(futures_util::poll!(&mut pending), Poll::Pending));
             let Ok(ToolHostRequest::Call {
-                index: assigned,
+                key: assigned,
                 dispatch_claim,
                 reply,
                 ..
@@ -2893,7 +2954,7 @@ mod tests {
             else {
                 panic!("nested call was not enqueued");
             };
-            assert_eq!(assigned, index);
+            assert_eq!(assigned, format!("ordinary-tool-call-{index}"));
             if admitted {
                 assert!(!dispatch_claim.swap(true, Ordering::AcqRel));
             }

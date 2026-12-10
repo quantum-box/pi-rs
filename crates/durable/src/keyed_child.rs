@@ -192,6 +192,11 @@ fn record_key(parent: Uuid, key: &str) -> Vec<u8> {
     format!("durable/keyed-child/{parent}/{hex}").into_bytes()
 }
 
+pub(crate) fn valid_key(key: &str) -> bool {
+    let positive_integer = !key.starts_with('0') && key.bytes().all(|b| b.is_ascii_digit());
+    !(key.is_empty() || key.contains('/') || key == "__proto__" || positive_integer)
+}
+
 /// Child IDs supplied on duplicate requests are candidates, not identity. The
 /// original ID wins. A successful return is linearized against parent closure.
 pub(crate) fn admit(
@@ -215,15 +220,11 @@ pub(crate) fn prepare(
     arguments: &Value,
     child: &Task,
 ) -> Result<Prepared, Error> {
-    let positive_integer = !key.starts_with('0') && key.bytes().all(|b| b.is_ascii_digit());
     let kind = child
         .kind()
         .filter(|s| !s.is_empty())
         .ok_or(Error::Invalid)?;
-    if key.is_empty()
-        || key.contains('/')
-        || key == "__proto__"
-        || positive_integer
+    if !valid_key(key)
         || tool.is_empty()
         || child.owner() != &TaskOwner::Task(parent.task.id())
         || child.id().is_nil()
@@ -322,15 +323,11 @@ pub(crate) fn prepare_staged_parent(
     key: &str,
     child: &Task,
 ) -> Result<crate::task_store::OwnedBatch, Error> {
-    let positive_integer = !key.starts_with('0') && key.bytes().all(|b| b.is_ascii_digit());
     let kind = child
         .kind()
         .filter(|s| !s.is_empty())
         .ok_or(Error::Invalid)?;
-    if key.is_empty()
-        || key.contains('/')
-        || key == "__proto__"
-        || positive_integer
+    if !valid_key(key)
         || child.owner() != &TaskOwner::Task(parent.id())
         || child.id().is_nil()
         || child.id() == parent.id()

@@ -120,7 +120,11 @@ impl DurableAsyncTool for LiveChildrenTool {
     }
 }
 
-struct CrashOrdinaryRoot(std::path::PathBuf);
+struct CrashOrdinaryRoot {
+    journal: std::path::PathBuf,
+    keyed: bool,
+    hold_after_results: bool,
+}
 #[async_trait]
 impl Tool for CrashOrdinaryRoot {
     fn spec(&self) -> ToolSpec {
@@ -136,7 +140,7 @@ impl Tool for CrashOrdinaryRoot {
     async fn invoke_with_host(
         &self,
         _: Value,
-        _: ToolContext,
+        context: ToolContext,
         _: Option<&pi_rs_core::ExtensionState>,
         host: Arc<dyn pi_rs_core::ToolHost>,
     ) -> Outcome {
@@ -144,16 +148,31 @@ impl Tool for CrashOrdinaryRoot {
         std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(self.0.join("parent-effects"))
+            .open(self.journal.join("parent-effects"))
             .unwrap()
             .write_all(b"x")
             .unwrap();
-        let results = host
-            .call_batch(vec![
+        let results = if self.keyed {
+            let mut results = Vec::new();
+            for key in ["left", "right"] {
+                results.push(
+                    host.call_with_key(
+                        key,
+                        "leaf",
+                        json!({"value":key}),
+                        context.cancellation.child_token(),
+                    )
+                    .await,
+                );
+            }
+            results
+        } else {
+            host.call_batch(vec![
                 ("leaf".into(), json!({"value":"left"})),
                 ("leaf".into(), json!({"value":"right"})),
             ])
-            .await;
+            .await
+        };
         assert_eq!(
             results,
             [
@@ -161,13 +180,17 @@ impl Tool for CrashOrdinaryRoot {
                 Outcome::Succeeded("right".into())
             ]
         );
+        if self.hold_after_results {
+            std::fs::write(self.journal.join("results-observed"), b"ready").unwrap();
+            std::future::pending::<()>().await;
+        }
         Outcome::Succeeded("left+right".into())
     }
 }
 
 enum LiveChildrenParent {
     Checkpointable { unsafe_parent: bool },
-    OrdinaryUnsafe,
+    Ordinary { unsafe_parent: bool },
 }
 
 fn live_children_setup(
@@ -179,10 +202,10 @@ fn live_children_setup(
     parent: LiveChildrenParent,
     expect_uncertain_child: bool,
 ) -> (Options, Registry) {
-    let ordinary_root = matches!(parent, LiveChildrenParent::OrdinaryUnsafe);
+    let ordinary_root = matches!(parent, LiveChildrenParent::Ordinary { .. });
     let unsafe_parent = match parent {
-        LiveChildrenParent::Checkpointable { unsafe_parent } => unsafe_parent,
-        LiveChildrenParent::OrdinaryUnsafe => true,
+        LiveChildrenParent::Checkpointable { unsafe_parent }
+        | LiveChildrenParent::Ordinary { unsafe_parent } => unsafe_parent,
     };
     let mut registry = Registry::default();
     let mut adapters = Vec::new();
@@ -190,7 +213,11 @@ fn live_children_setup(
     for name in ["leaf", "root"] {
         let tool: Arc<dyn DurableAsyncTool> = if ordinary_root && name == "root" {
             pi_rs_durable::async_task_tool::checkpointable_tool(
-                Arc::new(CrashOrdinaryRoot(journal.clone().unwrap())),
+                Arc::new(CrashOrdinaryRoot {
+                    journal: journal.clone().unwrap(),
+                    keyed: !unsafe_parent,
+                    hold_after_results,
+                }),
                 Duration::from_secs(15),
             )
         } else {
@@ -400,7 +427,7 @@ async fn exercise_ordinary_tool_host(unsafe_parent: bool) {
         async fn invoke_with_host(
             &self,
             _: Value,
-            _: ToolContext,
+            context: ToolContext,
             _: Option<&pi_rs_core::ExtensionState>,
             host: Arc<dyn pi_rs_core::ToolHost>,
         ) -> Outcome {
@@ -415,6 +442,24 @@ async fn exercise_ordinary_tool_host(unsafe_parent: bool) {
                 host.call("other", json!({})).await,
                 Outcome::Skipped(_)
             ));
+            let key = "ordinary-tool-call-0";
+            let named = json!({"value":"named"});
+            let call = |key, arguments| {
+                host.call_with_key(key, "leaf", arguments, context.cancellation.child_token())
+            };
+            assert_eq!(
+                call(key, named.clone()).await,
+                Outcome::Succeeded("named".into())
+            );
+            assert_eq!(
+                call(key, named.clone()).await,
+                Outcome::Succeeded("named".into())
+            );
+            assert!(matches!(
+                call(key, json!({"value":"changed"})).await,
+                Outcome::Failed(reason) if reason.contains("different child identity")
+            ));
+            assert!(matches!(call("bad/key", named).await, Outcome::Failed(_)));
             let results = host
                 .call_batch(vec![
                     ("leaf".into(), json!({"value":"left"})),
@@ -433,12 +478,13 @@ async fn exercise_ordinary_tool_host(unsafe_parent: bool) {
     }
 
     let mut registry = Registry::default();
+    let entered = Arc::new(tokio::sync::Semaphore::new(0));
     let leaf = register_conversation_replay_safe_durable_tool(
         &mut registry,
         Arc::new(LiveChildrenTool {
             name: "leaf",
-            entered: Arc::new(tokio::sync::Semaphore::new(0)),
-            release: Arc::new(tokio::sync::Semaphore::new(2)),
+            entered: entered.clone(),
+            release: Arc::new(tokio::sync::Semaphore::new(3)),
             journal: None,
             hold_after_results: false,
             expect_uncertain_child: false,
@@ -463,6 +509,7 @@ async fn exercise_ordinary_tool_host(unsafe_parent: bool) {
         unsafe_parent,
     )
     .await;
+    assert_eq!(entered.available_permits(), 3);
 }
 
 async fn exercise_registered_leaf(
@@ -705,7 +752,7 @@ async fn immediately_admitted_siblings_crash_worker() {
         true,
         unsafe_children,
         if ordinary_root {
-            LiveChildrenParent::OrdinaryUnsafe
+            LiveChildrenParent::Ordinary { unsafe_parent }
         } else {
             LiveChildrenParent::Checkpointable { unsafe_parent }
         },
@@ -743,6 +790,11 @@ async fn interrupted_unsafe_parent_does_not_restart_its_immediate_children() {
 #[tokio::test]
 async fn interrupted_unsafe_ordinary_parent_does_not_replay_children_or_parent() {
     exercise_live_children_recovery(false, true, true).await;
+}
+
+#[tokio::test]
+async fn keyed_ordinary_parent_reuses_child_results_after_process_loss() {
+    exercise_live_children_recovery(false, false, true).await;
 }
 
 async fn exercise_live_children_recovery(
@@ -840,7 +892,7 @@ async fn exercise_live_children_recovery(
         false,
         unsafe_children,
         if ordinary_root {
-            LiveChildrenParent::OrdinaryUnsafe
+            LiveChildrenParent::Ordinary { unsafe_parent }
         } else {
             LiveChildrenParent::Checkpointable { unsafe_parent }
         },
@@ -907,22 +959,22 @@ async fn exercise_live_children_recovery(
     for key in ["left", "right"] {
         assert_eq!(std::fs::read(dir.path().join(key)).unwrap(), b"x");
     }
-    if ordinary_root {
-        assert_eq!(
-            std::fs::read(dir.path().join("parent-effects")).unwrap(),
-            b"x"
-        );
-    }
     driver.shutdown().unwrap();
     scheduler.shutdown().await.unwrap();
     for key in ["left", "right"] {
         assert_eq!(std::fs::read(dir.path().join(key)).unwrap(), b"x");
     }
     if ordinary_root {
+        let expected_attempts = if unsafe_parent { 1 } else { 2 };
         assert_eq!(
             std::fs::read(dir.path().join("parent-effects")).unwrap(),
-            b"x"
+            b"x".repeat(expected_attempts)
         );
+        let store = durable_store::Store::open(dir.path().join("db")).unwrap();
+        let records = pi_rs_durable::task_store::TaskStore::new(&store)
+            .list()
+            .unwrap();
+        assert_eq!(records.len(), 3);
     }
 }
 
