@@ -833,6 +833,32 @@ fn equal_indent_whitespace_tabs_match_nested_block_metadata() {
 }
 
 #[test]
+fn root_block_scalars_with_unindented_tab_content_load_the_template_body() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("root-block.md");
+    let grants = TemplateReadGrants {
+        files: vec![path.clone()],
+    };
+    for yaml in [
+        "|-\n\ttext",
+        ">+\n\n\ttext\n next",
+        "# header\n&root |\n\t # scalar content\n  more",
+        "|\n\ttext\n...",
+    ] {
+        std::fs::write(&path, format!("---\n{yaml}\n---\nBody")).unwrap();
+        let templates = grants
+            .load()
+            .unwrap_or_else(|err| panic!("{yaml:?}: {err}"));
+        assert_eq!(templates[0].description, "Body", "{yaml:?}");
+        assert_eq!(templates[0].argument_hint, None, "{yaml:?}");
+        assert_eq!(templates[0].body, "Body", "{yaml:?}");
+    }
+
+    std::fs::write(&path, "---\n|\n\ttext\n...\nsecond: document\n---\nBody").unwrap();
+    assert!(grants.load().is_err());
+}
+
+#[test]
 fn equal_indent_tab_recovery_rejects_invalid_tab_and_control_content() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("equal-tab.md");

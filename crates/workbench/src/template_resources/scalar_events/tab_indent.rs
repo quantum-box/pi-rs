@@ -31,6 +31,7 @@ pub(in crate::template_resources) fn repair_implicit_tab_indent(
     }
 
     repair_space_indented_tabs(input, source, error_index)
+        .or_else(|| repair_bare_root_tab(input, source, error_index))
         .or_else(|| repair_equal_indent_tab(input, source, error_index))
 }
 
@@ -474,4 +475,95 @@ fn lift_whitespace(
     let end = lifted.len();
     lifted.push_str(input.get(resume..)?);
     Some((lifted, end))
+}
+
+// Pi allows an implicit indentation of zero for a bare document-root block
+// scalar. libyaml always imposes at least one space. Validate the real header
+// as a root node before lifting the block, and leave any document boundary
+// visible to the ordinary whole-document parser.
+fn repair_bare_root_tab(
+    input: &str,
+    source: &str,
+    offending_tab: usize,
+) -> Option<(String, String)> {
+    if input.as_bytes().get(offending_tab.checked_sub(1)?) != Some(&b'\n') {
+        return None;
+    }
+    let Err(ScanFailure::BlockTab {
+        marker,
+        tab,
+        parent: 0,
+    }) = scan_block_scalars(input, |_, _| {})
+    else {
+        return None;
+    };
+    if tab != offending_tab {
+        return None;
+    }
+    let (header, content) = implicit_block(input.get(marker..)?)?;
+    let start = marker + header.len() + 1;
+    // With zero indentation, a leading blank line may not contain spaces.
+    if start + content.bytes().take_while(|byte| *byte == b'\n').count() != tab
+        || !is_bare_root_header(input.get(..start)?, marker)
+    {
+        return None;
+    }
+
+    let mut end = start;
+    for line in content.split_inclusive('\n') {
+        if document_boundary(line) {
+            break;
+        }
+        if line.contains(['\u{0085}', '\u{2028}', '\u{2029}']) {
+            return None;
+        }
+        end += line.len();
+    }
+
+    let shared = end.min(source.len());
+    if input.get(..shared)? != source.get(..shared)?
+        || !matches!(input.get(shared..end)?, "" | "\n")
+    {
+        return None;
+    }
+    Some((
+        lift_whitespace(input, marker, start..end, end, 0, None)?.0,
+        lift_whitespace(source, marker, start..shared, shared, 0, None)?.0,
+    ))
+}
+
+fn document_boundary(line: &str) -> bool {
+    line.strip_prefix("...")
+        .or_else(|| line.strip_prefix("---"))
+        .is_some_and(|tail| tail.is_empty() || tail.starts_with([' ', '\t', '\n']))
+}
+
+fn is_bare_root_header(input: &str, marker: usize) -> bool {
+    let Some(mut parser) = Parser::new(input) else {
+        return false;
+    };
+    let Some(stream) = parser.next_event() else {
+        return false;
+    };
+    let Some(document) = parser.next_event() else {
+        return false;
+    };
+    let Some(node) = parser.next_event() else {
+        return false;
+    };
+    if stream.0.type_ != YAML_STREAM_START_EVENT
+        || document.0.type_ != YAML_DOCUMENT_START_EVENT
+        || node.0.type_ != YAML_SCALAR_EVENT
+        || node.0.start_mark.index as usize > marker
+        || node.0.end_mark.index as usize != input.len()
+    {
+        return false;
+    }
+    // SAFETY: the event type was checked before accessing the scalar union.
+    unsafe {
+        matches!(
+            node.0.data.scalar.style,
+            YAML_LITERAL_SCALAR_STYLE | YAML_FOLDED_SCALAR_STYLE
+        )
+    }
 }

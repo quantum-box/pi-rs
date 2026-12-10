@@ -1464,7 +1464,10 @@ spaces under the original chomp mode. For a same-indent sibling, Pi consumes
 the spaces before its token and the SDK resumes scanning it at column zero.
 The SDK checks the rewritten scalar's
 complete span and validates the document. Recovery applies when that block
-accounts for the frontmatter's tab-indentation failure.
+accounts for the frontmatter's tab-indentation failure. A bare document-root
+scalar can start its content with an unindented tab. The SDK verifies the
+header's root scalar event and preserves document boundaries for the final
+parse.
 
 After validation, the SDK uses libyaml scalar events for two metadata
 corrections. Untagged core numeric scalars such as `0123` and `1e999` do not

@@ -82,6 +82,18 @@ impl<'input> Parser<'input> {
             Some(parser)
         }
     }
+
+    fn next_event(&mut self) -> Option<Event> {
+        let mut event = MaybeUninit::uninit();
+        // SAFETY: the parser and its borrowed input are live, and a
+        // successful parse initializes the event owned by the guard.
+        unsafe {
+            if unsafe_yaml::yaml_parser_parse(self.raw, event.as_mut_ptr()).fail {
+                return None;
+            }
+            Some(Event(event.assume_init()))
+        }
+    }
 }
 
 impl Drop for Parser<'_> {
@@ -123,15 +135,7 @@ fn inspect<'input>(
     let mut legacy_result = [None, None];
     let mut redefined_anchor = false;
     loop {
-        let mut event = MaybeUninit::uninit();
-        // SAFETY: the parser and its borrowed source are live, and success
-        // initializes the event. Union members below follow the event tag.
-        let event = unsafe {
-            if yaml_parser_parse(parser.raw, event.as_mut_ptr()).fail {
-                return None;
-            }
-            Event(event.assume_init())
-        };
+        let event = parser.next_event()?;
         let raw = &event.0;
         let (scalar, starts_collection) = unsafe {
             match raw.type_ {
