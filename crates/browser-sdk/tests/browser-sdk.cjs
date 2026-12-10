@@ -90,6 +90,10 @@ try {
     assertImageMessages(images);
     assert(await images.prompt('image history') === 'answer two', 'text prompt after restored images');
     await images.close(); images.free();
+    const child = await BrowserSession.open('fork-at', base + '/gateway', 'test-model', 'secret', 1500);
+    assert(child.tree() === sessionStorage.getItem('fork-tree'), 'fork IDs and history restored after page reload');
+    assert(JSON.parse(child.messages()).some(m => m.content === 'tree child continuation'), 'fork accepted its own prompt');
+    await child.close(); child.free();
     const crash = await BrowserSession.open('crash', base + '/gateway', 'test-model', 'secret', 1500);
     crash.prompt('resume me').catch(() => {});
     while (!(await (await fetch('/resume-started')).json())) await new Promise(r => setTimeout(r, 20));
@@ -129,6 +133,8 @@ try {
   while (!(await (await fetch('/cancel-started')).json())) await new Promise(r => setTimeout(r, 20));
   await reject(Promise.resolve().then(() => session.tree()), 'busy');
   await reject(session.navigate_tree(busyTarget), 'busy');
+  await reject(session.fork(busyTarget, 'fork-busy', 'at'), 'busy');
+  assert(localStorage.getItem('pi-rs:session:fork-busy') === null, 'busy fork created a destination');
   await reject(session.close(), 'busy');
   session.cancel();
   await reject(pending, 'cancel');
@@ -186,6 +192,47 @@ try {
   assert(returned.headId === originalAnswer.id && returned.entries.length === forked.entries.length, 'navigation restored the original branch without adding a tree node');
   const samePosition = branch.tree();
   assert(await branch.navigate_tree(originalAnswer.id) === undefined && branch.tree() === samePosition, 'active assistant navigation was a no-op');
+  const revisedAnswer = returned.entries.find(e => e.event.type === 'assistant' && e.event.content === 'revised branch answer');
+  assert(revisedAnswer, 'inactive answer is selectable');
+  await reject(branch.fork(revisedAnswer.id, 'fork-invalid'), 'requires a user entry');
+  await reject(branch.fork('18446744073709551615', 'fork-invalid', 'at'), 'invalid fork entry ID');
+  await reject(branch.fork(revisedAnswer.id, 'fork-invalid', 'invalid'), 'invalid fork position');
+  await reject(branch.fork(revisedAnswer.id, '', 'at'), 'invalid session key');
+  assert(localStorage.getItem('pi-rs:session:fork-invalid') === null, 'invalid fork created a destination');
+  const cancelledFork = branch.fork(revisedAnswer.id, 'fork-cancelled', 'at');
+  branch.cancel();
+  await reject(cancelledFork, 'cancel');
+  assert(localStorage.getItem('pi-rs:session:fork-cancelled') === null, 'cancelled fork created a destination');
+  const lockedDestination = await BrowserSession.open('fork-locked', base + '/gateway', 'test-model', 'secret', 1500);
+  const existing = localStorage.getItem('pi-rs:session:fork-locked');
+  await reject(branch.fork(revisedAnswer.id, 'fork-locked', 'at'), 'already open');
+  await lockedDestination.close(); lockedDestination.free();
+  await reject(branch.fork(revisedAnswer.id, 'fork-locked', 'at'), 'already exists');
+  assert(localStorage.getItem('pi-rs:session:fork-locked') === existing, 'fork overwrote an existing destination');
+  Storage.prototype.setItem = function(key, value) {
+    if (key === 'pi-rs:session:fork-at') throw new DOMException('quota', 'QuotaExceededError');
+    return originalSetItem.call(this, key, value);
+  };
+  try { await reject(branch.fork(revisedAnswer.id, 'fork-at', 'at'), 'storage write failed'); }
+  finally { Storage.prototype.setItem = originalSetItem; }
+  assert(localStorage.getItem('pi-rs:session:fork-at') === null, 'failed fork left a partial journal');
+  assert(await branch.fork(revisedAnswer.id, 'fork-at', 'at') === undefined, 'fork at an inactive assistant');
+  const child = await BrowserSession.open('fork-at', base + '/gateway', 'test-model', 'secret', 1500);
+  const childTree = JSON.parse(child.tree());
+  const sourceId = returned.entries.find(e => e.event.type === 'created').event.session_id;
+  const childId = childTree.entries.find(e => e.event.type === 'created').event.session_id;
+  assert(childId !== sourceId, 'fork must have its own session identity');
+  assert(!childTree.entries.some(e => e.event.content === 'tree original'), 'fork retained an unrelated sibling');
+  assert(JSON.parse(child.messages()).some(m => m.content === 'revised branch answer'), 'fork retained the selected assistant');
+  await child.prompt('tree child continuation');
+  sessionStorage.setItem('fork-tree', child.tree());
+  await child.close(); child.free();
+  assert(await branch.fork(originalUser.id, 'fork-before') === 'tree original', 'fork before a user returned draft text');
+  const earlier = await BrowserSession.open('fork-before', base + '/gateway', 'test-model', 'secret', 1500);
+  const earlierMessages = JSON.parse(earlier.messages());
+  assert(earlierMessages.some(m => m.content === 'tree first') && !earlierMessages.some(m => m.content === 'tree original'), 'fork before excludes the selected user entry');
+  await earlier.close(); earlier.free();
+  assert(branch.tree() === samePosition, 'fork operations changed the source journal');
   sessionStorage.setItem('tree-head', returned.headId);
   await branch.close(); branch.free();
   const imageSession = await BrowserSession.open('images', base + '/gateway', 'test-model', 'secret', 1500);
@@ -321,8 +368,10 @@ try {
     if (requests.length < 4 || !requests[1].messages.some(m => m.content === 'first') || !requests[1].messages.some(m => m.content === 'answer one')) throw Error('restored context was not sent to gateway');
     const revised = requests.find(r => r.messages.filter(m => m.role === 'user').at(-1)?.content === 'tree revised');
     if (!revised?.messages.some(m => m.content === 'tree first') || revised.messages.some(m => m.content === 'tree original' || m.content === 'original branch answer')) throw Error('gateway received the wrong branch context');
+    const continued = requests.find(r => r.messages.filter(m => m.role === 'user').at(-1)?.content === 'tree child continuation');
+    if (!continued?.messages.some(m => m.content === 'revised branch answer') || continued.messages.some(m => m.content === 'tree original')) throw Error('gateway received the wrong fork context');
     if (!aborted) throw Error('cancel did not abort network request');
-    console.log(`browser SDK ${manual ? 'manual-browser' : 'Chrome'} integration passed (restore, image prompts, lock, cancellation, Fetch, scoped adapters and tree navigation)`);
+    console.log(`browser SDK ${manual ? 'manual-browser' : 'Chrome'} integration passed (restore, image prompts, lock, cancellation, Fetch, scoped adapters, tree navigation and forks)`);
   } finally {
     clearTimeout(timer);
     if (child) {
