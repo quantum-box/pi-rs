@@ -320,7 +320,7 @@ fn template_metadata_uses_scalar_syntax_and_resolves_anchors() {
             ("key: &k description\n? *k\n: 0123", "Body", None),
             ("key: &k description\nvalue: &v 0123\n*k : *v", "Body", None),
             (
-                "d: &d description\na: &k other\nb: &k description\n*k : 0123\nc: &v unrelated\n*d: Keep me",
+                "d: &d description\na: &k other\nb: &k argument-hint\n*k : 0123\nc: &v unrelated\n*d: Keep me",
                 "Keep me",
                 None,
             ),
@@ -342,6 +342,120 @@ fn template_metadata_uses_scalar_syntax_and_resolves_anchors() {
     ] {
         std::fs::write(&path, format!("---\n{yaml}\n---\nBody\n")).unwrap();
         assert!(grants.load().is_err(), "{yaml:?}");
+    }
+}
+
+#[test]
+fn template_metadata_resolves_redefined_anchors_in_source_order() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("review.md");
+    let grants = TemplateReadGrants {
+        files: vec![path.clone()],
+    };
+    for (yaml, description, hint) in [
+        (
+            "one: &v before\ndescription: *v\ntwo: &v after\nthree: &w later\nargument-hint: *v",
+            "before",
+            Some("after"),
+        ),
+        (
+            "one: &v before\ntwo: &v after\nthree: &w later\ndescription: *w\nargument-hint: *v\nescaped: \"\\0\"",
+            "later",
+            Some("after"),
+        ),
+        (
+            "\u{feff}{one: &v before, description: *v, two: &v after, three: &0 later, argument-hint: *v}",
+            "before",
+            Some("after"),
+        ),
+        (
+            "key: &k description\n*k : 0123\nnext: &k argument-hint\nother: &v unrelated\n? *k\n: +0x10",
+            "Body",
+            Some("+0x10"),
+        ),
+        (
+            concat!(
+                "préface: &k description\n",
+                "é: [\"&k *k 🍰\", !!map # &k false\n",
+                "  &k { inner: !<tag:yaml.org,2002:str> &label \"snow 雪\" }]\n",
+                "after: &late \"new hint\"\ndescription: *label\nargument-hint: *late\ncollection: *k",
+            ),
+            "snow 雪",
+            Some("new hint"),
+        ),
+        (
+            "first: &value scalar\nsecond: &value [nested]\nlater: &w hint\ndescription: *value\nargument-hint: *w",
+            "Body",
+            Some("hint"),
+        ),
+        (
+            "one: &k other\ntwo: &k description\nthree: &v unrelated\n*k: 0123",
+            "0123",
+            None,
+        ),
+    ] {
+        std::fs::write(&path, format!("---\n{yaml}\n---\nBody\n")).unwrap();
+        let templates = grants
+            .load()
+            .unwrap_or_else(|error| panic!("{yaml:?}: {error}"));
+        assert_eq!(templates[0].description, description, "{yaml:?}");
+        assert_eq!(templates[0].argument_hint.as_deref(), hint, "{yaml:?}");
+        assert_eq!(templates[0].body, "Body", "{yaml:?}");
+    }
+}
+
+#[test]
+fn redefined_anchors_preserve_whole_document_validation() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("review.md");
+    let grants = TemplateReadGrants {
+        files: vec![path.clone()],
+    };
+    for suffix in [
+        "two: &v [*v]\nthree: &w later",
+        "two: &v after\nthree: &w later\nextra: *0",
+        "two: &v after\nthree: &w later\nextra: *w-missing",
+        "two: &v after\nthree: &w later\nextra: [broken",
+        "two: &v after\nthree: &w later\nextra: x\nextra: y",
+        "two: &v after\nthree: &w later\nkey: &k description\n*k : duplicate",
+        "two: &v after\nthree: &w later\nextra: \0",
+    ] {
+        std::fs::write(
+            &path,
+            format!("---\none: &v before\ndescription: *v\n{suffix}\n---\nBody"),
+        )
+        .unwrap();
+        assert!(grants.load().is_err(), "{suffix:?}");
+    }
+    for depth in [127, 128] {
+        let nested = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+        std::fs::write(
+            &path,
+            format!(
+                "---\none: &v before\ntwo: &v after\nthree: &w later\nextra: {nested}\n---\nBody"
+            ),
+        )
+        .unwrap();
+        assert_eq!(grants.load().is_ok(), depth == 127, "depth {depth}");
+    }
+    let reserved = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_-"
+        .chars()
+        .filter(|&name| name != 'k')
+        .map(|name| format!("&{name} unused"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    // The replacement for k is two bytes once all single-character names are
+    // reserved. The rewrite must still fit libyaml's implicit key limit.
+    for spaces in [1021, 1022, 1023] {
+        let padding = " ".repeat(spaces);
+        std::fs::write(
+            &path,
+            format!(
+                "---\none: &k other\ntwo: &k description\nreserved: [{reserved}]\n*k{padding}: 0123\n---\nBody"
+            ),
+        )
+        .unwrap();
+        assert_eq!(grants.load().is_ok(), spaces == 1021, "spaces {spaces}");
     }
 }
 
