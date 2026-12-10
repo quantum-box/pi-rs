@@ -5033,6 +5033,109 @@ elif event['type'] == 'session_start' and event['reason'] == 'reload':
     });
 }
 
+fn executable_custom_markdown_transforms_fallback_in_both_terminal_modes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let extension = root.path().join("custom-markdown.py");
+    std::fs::write(
+        &extension,
+        r#"#!/usr/bin/env python3
+import json, os, sys
+
+request = json.load(sys.stdin)
+kind = request["type"]
+result = None
+if kind == "describe":
+    result = {"id":"custom-markdown", "dependencies":[], "commands":[], "tools":[],
+              "custom_markdown_transform_hook":True, "custom_message_renderers":["typed", "declines"]}
+elif kind == "render_custom_message":
+    custom_type = request["message"]["customType"]
+    with open(os.environ["PI_RS_TEST_CUSTOM_MARKDOWN_TRACE"], "a") as trace:
+        trace.write(custom_type + "\n")
+    if custom_type == "typed":
+        result = {"lines":[[{"text":"typed renderer wins"}]]}
+elif kind == "transform_markdown":
+    markdown = request["markdown"]
+    with open(os.environ["PI_RS_TEST_CUSTOM_MARKDOWN_TRACE"], "a") as trace:
+        trace.write(json.dumps(markdown) + "\n")
+    context = request["context"]
+    assert context["messageType"] == "custom" and not context["isStreaming"]
+    assert context["messageId"] > 0 and context["timestamp"] and context["availableWidth"] > 0
+    assert set(context) == {"messageType", "isStreaming", "messageId", "timestamp", "availableWidth"}
+    result = {"raw fallback":"decorated fallback", "":"decorated empty", "retained fallback":None}[markdown]
+
+print(json.dumps({"version":1,"response":{"Ok":result}}))
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    for mode in ["regular", "fullscreen"] {
+        let home = root.path().join(format!("{mode}-home"));
+        let journal = root.path().join(format!("{mode}.jsonl"));
+        let trace = root.path().join(format!("{mode}-trace"));
+        let mut session = pi_rs::Session::open(&journal).unwrap();
+        for (custom_type, content, display) in [
+            ("declines", "raw fallback", true),
+            ("typed", "raw typed", true),
+            ("unregistered", "", true),
+            ("unchanged", "retained fallback", true),
+            ("hidden", "raw hidden", false),
+        ] {
+            session
+                .append_custom_message(pi_rs::CustomMessage {
+                    custom_type: custom_type.into(),
+                    content: pi_rs::ContextContent::Text(content.into()),
+                    display,
+                    details: None,
+                })
+                .unwrap();
+        }
+        drop(session);
+        let original_journal = std::fs::read(&journal).unwrap();
+
+        let (mut master, _process) = spawn_capability_test_terminal(
+            Command::new(env!("CARGO_BIN_EXE_pi"))
+                .current_dir(root.path())
+                .env("PI_RS_HOME", home)
+                .env("PI_RS_TEST_CUSTOM_MARKDOWN_TRACE", &trace)
+                .env("TERM", "xterm-256color")
+                .args([
+                    "--offline",
+                    "--no-mcp",
+                    "--no-trust",
+                    "--model",
+                    "fixture",
+                    "--tui-mode",
+                    mode,
+                    "--session",
+                ])
+                .arg(&journal)
+                .arg("--extension")
+                .arg(&extension),
+        );
+        output_until_with_timeout(&mut master, Duration::from_secs(15), |text| {
+            text.contains("typed renderer wins")
+                && text.contains("decorated fallback")
+                && text.contains("decorated empty")
+                && text.contains("retained fallback")
+        });
+
+        let trace = std::fs::read_to_string(trace).unwrap();
+        assert!(trace.find("declines").unwrap() < trace.find(r#""raw fallback""#).unwrap());
+        assert!(trace.contains(r#""retained fallback""#), "{mode}: {trace}");
+        assert!(!trace.contains("raw typed"), "{mode}: {trace}");
+        assert!(!trace.contains("raw hidden"), "{mode}: {trace}");
+        // Startup may append session and model metadata to the original records.
+        let saved = std::fs::read(&journal).unwrap();
+        assert!(
+            saved.starts_with(&original_journal),
+            "{mode}: journal records changed"
+        );
+    }
+}
+
 fn extension_tool_renderer_displays_resumed_result_and_updates_on_expand() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -9646,6 +9749,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         reload_discards_extension_palette_if_saved_theme_is_missing,
         reload_reads_saved_theme_after_named_extension_selection,
         named_theme_lookup_and_selection_share_snapshot_until_reload,
+        executable_custom_markdown_transforms_fallback_in_both_terminal_modes,
         extension_tool_renderer_displays_resumed_result_and_updates_on_expand,
         delayed_thinking_callback_preserves_the_next_selection,
         thinking_command_notifies_native_extension_from_terminal,
