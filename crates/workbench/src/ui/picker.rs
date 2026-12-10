@@ -24,8 +24,14 @@ pub enum Selection {
     LlamaStatus {
         id: String,
         description: String,
+        action: Option<crate::operation_models::LlamaRouterAction>,
     },
     RefreshLlamaStatus,
+    ConfirmLlamaChange {
+        action: crate::operation_models::LlamaRouterAction,
+        id: String,
+    },
+    CancelLlamaChange,
     Completion {
         range: std::ops::Range<usize>,
         label: Option<String>,

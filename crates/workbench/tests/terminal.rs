@@ -720,6 +720,33 @@ fn spawn_child_pty(command: &mut Command) -> (File, File, Process) {
     (master, slave, process)
 }
 
+fn spawn_llama_router_terminal(root: &std::path::Path) -> (File, File, Process) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+    command
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", root)
+        .env("PI_RS_HOME", root)
+        .env("TERM", "xterm-256color")
+        .env("LLAMA_BASE_URL", "http://127.0.0.1:1/other")
+        .env("LLAMA_API_KEY", "wrong-router-key")
+        .current_dir(root)
+        .args([
+            "--offline",
+            "--no-trust",
+            "--no-extensions",
+            "--no-mcp",
+            "--no-session",
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-4o",
+            "--tui-mode",
+            "regular",
+        ]);
+    spawn_child_pty(&mut command)
+}
+
 fn llama_status_picker_reads_configured_router_and_cancels_in_flight() {
     use serde_json::json;
     use std::net::TcpListener;
@@ -807,30 +834,7 @@ fn llama_status_picker_reads_configured_router_and_cancels_in_flight() {
         }
     });
 
-    let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
-    command
-        .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .env("HOME", root.path())
-        .env("PI_RS_HOME", root.path())
-        .env("TERM", "xterm-256color")
-        .env("LLAMA_BASE_URL", "http://127.0.0.1:1/other")
-        .env("LLAMA_API_KEY", "wrong-router-key")
-        .current_dir(root.path())
-        .args([
-            "--offline",
-            "--no-trust",
-            "--no-extensions",
-            "--no-mcp",
-            "--no-session",
-            "--provider",
-            "openai",
-            "--model",
-            "gpt-4o",
-            "--tui-mode",
-            "regular",
-        ]);
-    let (mut master, _slave, mut process) = spawn_child_pty(&mut command);
+    let (mut master, _slave, mut process) = spawn_llama_router_terminal(root.path());
     output_until(&mut master, |text| text.contains("Enter to send"));
 
     master.write_all(b"/lla").unwrap();
@@ -856,9 +860,9 @@ fn llama_status_picker_reads_configured_router_and_cancels_in_flight() {
             && sleeping < loaded
             && loaded < unloaded
     });
-    master.write_all(b"\r").unwrap();
+    master.write_all(b"remote-cache\r").unwrap();
     output_until(&mut master, |text| {
-        text.contains("chat-preset · sleeping · preset")
+        text.contains("remote-cache · loading · hf cache")
     });
 
     master.write_all(b"/llama\r").unwrap();
@@ -897,6 +901,197 @@ fn llama_status_picker_reads_configured_router_and_cancels_in_flight() {
         "terminal did not exit cleanly ({status:?}): {}",
         String::from_utf8_lossy(&output)
     );
+    server.join().unwrap();
+}
+
+fn llama_model_changes_require_confirmation_and_wait_for_the_selected_model() {
+    use serde_json::{Value, json};
+    use std::net::{TcpListener, TcpStream};
+
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/router", listener.local_addr().unwrap());
+    std::fs::write(
+        root.path().join("auth.json"),
+        json!({"llama.cpp": {
+            "type":"api_key", "key":"fixture-router-key", "endpoint":&url,
+            "env":{"LLAMA_BASE_URL":format!("{url}/v1/")},
+        }})
+        .to_string(),
+    )
+    .unwrap();
+
+    fn read_request(listener: &TcpListener) -> (TcpStream, String, Option<Value>) {
+        let (socket, _) = listener.accept().unwrap();
+        prepare_gate(&socket);
+        let mut socket = BufReader::new(socket);
+        let mut request = String::new();
+        socket.read_line(&mut request).unwrap();
+        let mut authorization = None;
+        let mut content_type = None;
+        let mut length = 0;
+        for line in (&mut socket)
+            .lines()
+            .map(Result::unwrap)
+            .take_while(|line| !line.is_empty())
+        {
+            let (name, value) = line.split_once(':').unwrap();
+            match name.to_ascii_lowercase().as_str() {
+                "authorization" => authorization = Some(value.trim().to_owned()),
+                "content-type" => content_type = Some(value.trim().to_owned()),
+                "content-length" => length = value.trim().parse::<usize>().unwrap(),
+                _ => {}
+            }
+        }
+        assert_eq!(authorization.as_deref(), Some("Bearer fixture-router-key"));
+        let body = if request.starts_with("POST ") {
+            assert_eq!(content_type.as_deref(), Some("application/json"));
+            let mut bytes = vec![0; length];
+            socket.read_exact(&mut bytes).unwrap();
+            Some(serde_json::from_slice(&bytes).unwrap())
+        } else {
+            assert_eq!(length, 0);
+            None
+        };
+        (socket.into_inner(), request.trim_end().to_owned(), body)
+    }
+
+    fn reply(mut socket: TcpStream, status: &str, content_type: &str, body: &str) {
+        write!(socket,
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ).unwrap();
+    }
+
+    let server = std::thread::spawn(move || {
+        let catalog = |target: &str, resident: bool, broken: bool, ghost: bool| {
+            let mut rows = vec![
+                json!({"id":"other-live","source":"models_dir","status":{"value":"loaded"}}),
+                json!({"id":"org/chat:q4","source":"cache","status":{"value":target}}),
+                json!({"id":"broken","source":"preset","status":{"value":"unloaded","failed":broken,"exit_code":17}}),
+            ];
+            if resident {
+                rows.push(json!({"id":"resident","source":"preset","status":{"value":"sleeping"}}));
+            }
+            if ghost {
+                rows.push(json!({"id":"ghost","source":"preset","status":{"value":"unloaded"}}));
+            }
+            json!({"data":rows}).to_string()
+        };
+        let get = "GET /router/models HTTP/1.1";
+        let load = "POST /router/models/load HTTP/1.1";
+        let unload = "POST /router/models/unload HTTP/1.1";
+        let ok = "200 OK";
+        let accepted = json!({"success":true}).to_string();
+        let sse = "GET /router/models/sse HTTP/1.1";
+        for (request, model, status, body) in [
+            (get, None, ok, catalog("unloaded", true, false, true)),
+            (load, Some("org/chat:q4"), ok, accepted.clone()),
+            (get, None, ok, catalog("sleeping", true, false, true)),
+            (get, None, ok, catalog("loading", true, false, true)),
+            (get, None, ok, catalog("loaded", true, false, true)),
+            (get, None, ok, catalog("loaded", true, false, true)),
+            (unload, Some("resident"), ok, accepted.clone()),
+            (get, None, ok, catalog("loaded", true, false, true)),
+            (get, None, ok, catalog("loaded", false, false, true)),
+            (get, None, ok, catalog("loaded", false, false, true)),
+            (load, Some("broken"), "409 Conflict", "{}".into()),
+            (get, None, ok, catalog("loaded", false, false, true)),
+            (load, Some("broken"), ok, accepted.clone()),
+            (get, None, ok, catalog("loaded", false, true, true)),
+            (get, None, ok, catalog("loaded", false, true, true)),
+            (load, Some("ghost"), ok, accepted),
+            (get, None, ok, catalog("loaded", false, true, false)),
+            (get, None, ok, catalog("loaded", false, true, false)),
+        ] {
+            let mut received = read_request(&listener);
+            if request == load {
+                // Either connection may arrive first. Send both responses before the first poll.
+                let mut watcher = read_request(&listener);
+                if received.1 == sse {
+                    std::mem::swap(&mut received, &mut watcher);
+                }
+                assert_eq!(watcher.1, sse);
+                assert!(watcher.2.is_none());
+                if model == Some("org/chat:q4") {
+                    reply(watcher.0, "404 Not Found", "application/json", "{}");
+                } else {
+                    reply(
+                        watcher.0,
+                        ok,
+                        "text/event-stream",
+                        concat!(
+                            "data: {\"model\":\"other-live\",\"event\":\"model_status\",\"data\":{\"status\":\"unloaded\"}}\n\n",
+                            "data: {\"model\":\"ghost\",\"event\":\"model_status\",\"data\":{\"status\":\"loaded\"}}\n\n",
+                        ),
+                    );
+                }
+            }
+            let (socket, actual, payload) = received;
+            assert_eq!(actual, request);
+            assert_eq!(payload, model.map(|model| json!({"model":model})));
+            reply(socket, status, "application/json", &body);
+        }
+    });
+
+    let (mut master, _slave, _process) = spawn_llama_router_terminal(root.path());
+    output_until(&mut master, |text| text.contains("Enter to send"));
+    master.write_all(b"/llama\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("llama.cpp router status") && frame.contains("unloaded")
+    });
+
+    master.write_all(b"org/chat:q4\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Load model? · org/chat:q4")
+            && frame.contains("router limits may evict other models")
+            && frame.contains("Cancel")
+    });
+    master.write_all(b"\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("llama.cpp router status") && frame.contains("org/chat:q4")
+    });
+    master.write_all(b"\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Load model? · org/chat:q4")
+    });
+    master.write_all(b"\x1b[B\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Loaded org/chat:q4") && frame.contains("other-live")
+    });
+
+    master.write_all(b"resident\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Unload model? · resident")
+    });
+    master.write_all(b"\x1b[27u").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("llama.cpp router status") && frame.contains("resident")
+    });
+    master.write_all(b"\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Unload model? · resident")
+    });
+    master.write_all(b"\x1b[B\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Unloaded resident") && frame.contains("other-live")
+    });
+
+    for message in ["HTTP 409", "model exited with code 17"] {
+        master.write_all(b"broken\r").unwrap();
+        wait_for_widget_frame(&mut master, |frame| frame.contains("Load model? · broken"));
+        master.write_all(b"\x1b[B\r").unwrap();
+        wait_for_widget_frame(&mut master, |frame| frame.contains(message));
+    }
+
+    master.write_all(b"ghost\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| frame.contains("Load model? · ghost"));
+    master.write_all(b"\x1b[B\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Load started for ghost")
+            && frame.contains("other-live")
+            && frame.contains("unloaded (failed)")
+    });
     server.join().unwrap();
 }
 
@@ -9774,6 +9969,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         hotkeys_keeps_active_bindings_until_reload,
         explicit_text_mode_opens_interactive_terminal,
         llama_status_picker_reads_configured_router_and_cancels_in_flight,
+        llama_model_changes_require_confirmation_and_wait_for_the_selected_model,
         auth_login_uses_a_hidden_prompt_and_saves_the_selected_endpoint,
         auth_login_sigint_exits_while_waiting_for_browser_authorization,
         bug_report_completion_consent_and_branch_export_in_both_modes,

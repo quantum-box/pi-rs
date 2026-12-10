@@ -1,6 +1,6 @@
 use super::{
-    Api, Configured, Cost, Entry, LlamaCachePolicy, LlamaRouterModelStatus, RESPONSE_LIMIT,
-    llama_cpp, operation_endpoints,
+    Api, Configured, Cost, Entry, LlamaCachePolicy, LlamaRouterAction, LlamaRouterModelStatus,
+    RESPONSE_LIMIT, llama_cpp, operation_endpoints,
 };
 use crate::model_auth::{Credential, Keys, valid_key};
 
@@ -10,8 +10,10 @@ use std::{
     time::Duration,
 };
 
+use eventsource_stream::Eventsource;
+use futures_util::StreamExt;
 use pi_rs::{Error, Result};
-use reqwest::{Client, Url};
+use reqwest::{Client, RequestBuilder, Response, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -39,6 +41,7 @@ struct Status {
     value: String,
     #[serde(default)]
     failed: bool,
+    exit_code: Option<i32>,
     #[serde(default)]
     args: Vec<String>,
 }
@@ -306,27 +309,160 @@ pub(super) fn configured_server(
     Some((environment_root?, environment_key()))
 }
 
-pub(super) async fn status(
-    client: &Client,
-    root: &Url,
-    key: Option<&str>,
-) -> Result<Vec<LlamaRouterModelStatus>> {
-    let models = get_json::<Models>(client, root, "models", key).await?;
-    let sources = classify_sources(&models.data);
-    let mut rows: Vec<_> = models.data.into_iter().zip(sources).collect();
-    sort_models(&mut rows);
-    Ok(rows
-        .into_iter()
-        .map(|(model, source)| LlamaRouterModelStatus {
-            id: model.id,
-            status: if model.status.failed {
-                format!("{} (failed)", model.status.value)
-            } else {
-                model.status.value
-            },
-            source: source.label,
-        })
-        .collect())
+pub(super) struct RouterModels<'a> {
+    client: &'a Client,
+    endpoint: Url,
+    key: Option<&'a str>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct LoadEvents {
+    loaded: bool,
+    failed: bool,
+}
+
+impl<'a> RouterModels<'a> {
+    pub(super) fn new(client: &'a Client, root: &Url, key: Option<&'a str>) -> Self {
+        Self {
+            client,
+            endpoint: llama_cpp::endpoint(root, "models"),
+            key,
+        }
+    }
+
+    async fn list(&self, timeout: Duration) -> Result<Models> {
+        let request = router_request(self.client.get(self.endpoint.clone()), self.key)?;
+        read_json(request.timeout(timeout)).await
+    }
+
+    pub(super) async fn status(&self) -> Result<Vec<LlamaRouterModelStatus>> {
+        let models = self.list(TIMEOUT).await?;
+        let sources = classify_sources(&models.data);
+        let mut rows: Vec<_> = models.data.into_iter().zip(sources).collect();
+        sort_models(&mut rows);
+        Ok(rows
+            .into_iter()
+            .map(|(model, source)| {
+                let action = if model.is_loaded() {
+                    Some(LlamaRouterAction::Unload)
+                } else if model.status.value == "unloaded" {
+                    Some(LlamaRouterAction::Load)
+                } else {
+                    None
+                };
+                LlamaRouterModelStatus {
+                    id: model.id,
+                    status: if model.status.failed {
+                        format!("{} (failed)", model.status.value)
+                    } else {
+                        model.status.value
+                    },
+                    source: source.label,
+                    action,
+                }
+            })
+            .collect())
+    }
+
+    pub(super) async fn change_and_wait(
+        &self,
+        action: LlamaRouterAction,
+        id: &str,
+        timeout: Duration,
+    ) -> Result<()> {
+        use LlamaRouterAction::{Load, Unload};
+
+        let route = match action {
+            Load => "load",
+            Unload => "unload",
+        };
+        let request = self.client.post(llama_cpp::endpoint(&self.endpoint, route));
+        let request = router_request(request, self.key)?
+            .timeout(timeout)
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(&json!({ "model": id }))?);
+        let (events, observed) = tokio::sync::watch::channel(LoadEvents::default());
+
+        let wait = async {
+            checked_response(request).await?;
+            loop {
+                let models = self.list(timeout).await?;
+                let target = models.data.iter().find(|model| model.id == id);
+                match action {
+                    Unload => {
+                        if target.is_none_or(|model| model.status.value == "unloaded") {
+                            return Ok(());
+                        }
+                    }
+                    Load => {
+                        let event = *observed.borrow();
+                        if target.is_some_and(|model| model.status.value == "loaded")
+                            || (target.is_none() && event.loaded)
+                        {
+                            return Ok(());
+                        }
+                        if target.is_some_and(|model| model.status.failed) || event.failed {
+                            let message =
+                                target.and_then(|model| model.status.exit_code).map_or_else(
+                                    || "llama.cpp model failed to load".into(),
+                                    |code| format!("llama.cpp model exited with code {code}"),
+                                );
+                            return Err(Error::Model(message));
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(if action == Load {
+                    250
+                } else {
+                    100
+                }))
+                .await;
+            }
+        };
+        tokio::pin!(wait);
+        tokio::select! {
+            biased;
+            _ = self.watch_load(id, &events), if action == Load => wait.await,
+            result = &mut wait => result,
+        }
+    }
+
+    async fn watch_load(
+        &self,
+        id: &str,
+        observed: &tokio::sync::watch::Sender<LoadEvents>,
+    ) -> Result<()> {
+        let endpoint = llama_cpp::endpoint(&self.endpoint, "sse");
+        let response =
+            checked_response(router_request(self.client.get(endpoint), self.key)?).await?;
+        let mut bytes = 0usize;
+        let mut events = response
+            .bytes_stream()
+            .take_while(|chunk| {
+                bytes += chunk.as_ref().map_or(0, |bytes| bytes.len());
+                std::future::ready(bytes <= RESPONSE_LIMIT)
+            })
+            .eventsource();
+        while let Some(Ok(event)) = events.next().await {
+            let Ok(payload) = serde_json::from_str::<Value>(&event.data) else {
+                continue;
+            };
+            if payload["model"].as_str() != Some(id)
+                || !matches!(
+                    payload["event"].as_str(),
+                    Some("model_status" | "status_change")
+                )
+            {
+                continue;
+            }
+            match payload["data"]["status"].as_str() {
+                Some("loaded") => observed.send_modify(|event| event.loaded = true),
+                Some("unloaded") => observed.send_modify(|event| event.failed = true),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(super) async fn catalogue(
@@ -489,29 +625,39 @@ async fn get_json<T: serde::de::DeserializeOwned>(
     route: &str,
     key: Option<&str>,
 ) -> Result<T> {
-    if key.is_some_and(|key| !valid_key(key)) {
-        return Err(Error::Config("Invalid llama.cpp credential".into()));
+    let request = router_request(client.get(llama_cpp::endpoint(root, route)), key)?;
+    read_json(request.timeout(TIMEOUT)).await
+}
+
+fn router_request(request: RequestBuilder, key: Option<&str>) -> Result<RequestBuilder> {
+    match key {
+        Some(key) if !valid_key(key) => Err(Error::Config("Invalid llama.cpp credential".into())),
+        Some(key) => Ok(request.bearer_auth(key)),
+        None => Ok(request),
     }
-    let mut request = client
-        .get(llama_cpp::endpoint(root, route))
-        .timeout(TIMEOUT);
-    if let Some(key) = key {
-        request = request.bearer_auth(key);
+}
+
+fn request_error(error: reqwest::Error) -> Error {
+    if error.is_timeout() {
+        Error::Model("llama.cpp router request timed out".into())
+    } else {
+        Error::Model("Could not read the llama.cpp router response".into())
     }
-    let request_error = |error: reqwest::Error| {
-        if error.is_timeout() {
-            Error::Model("llama.cpp router request timed out".into())
-        } else {
-            Error::Model("Could not read the llama.cpp router response".into())
-        }
-    };
-    let mut response = request.send().await.map_err(request_error)?;
+}
+
+async fn checked_response(request: RequestBuilder) -> Result<Response> {
+    let response = request.send().await.map_err(request_error)?;
     if !response.status().is_success() {
         return Err(Error::Model(format!(
             "llama.cpp router returned HTTP {}",
             response.status().as_u16()
         )));
     }
+    Ok(response)
+}
+
+async fn read_json<T: serde::de::DeserializeOwned>(request: RequestBuilder) -> Result<T> {
+    let mut response = checked_response(request).await?;
     let oversized = || Error::Model("llama.cpp router response exceeded the size limit".into());
     if response
         .content_length()

@@ -6856,24 +6856,33 @@ selection keeps the worker's controls responsive while it waits for discovery.
 Live refreshes read the shared cache and keep new metadata in memory.
 Offline selection uses the credential-scoped cache.
 
-#### Interactive router status
+#### Interactive router management
 
-`/llama` opens a searchable status picker for the router configured through
+`/llama` opens a searchable picker for the router configured through
 `LLAMA_BASE_URL` or the saved llama.cpp entry in `auth.json`. The picker uses
 the configured prefix and bound bearer credential when present. Loaded and
 sleeping models appear first, followed by other states in source rank and ID
-order. The list includes unloaded and failed entries, with the same preset,
-models-directory and Hugging Face cache labels as chat discovery. Select a row
-to print its details or choose **Refresh status** to fetch a new snapshot.
-Escape closes the picker and cancels a pending request. A failed request
-offers **Retry**.
+order. The list includes unloaded and failed entries with the same preset,
+models-directory and Hugging Face cache labels as chat discovery.
 
-Like Pi, this explicit command can read the router in offline mode. It uses
-a live `GET /models` with redirects disabled. This slice is read-only because
-the official `POST /models/load` can evict other models under the router's
-capacity and memory policy. Load and unload controls and Hugging Face
-downloads are outside this slice. Template-based thinking discovery remains
-separate.
+Selecting an unloaded row offers to load it. Selecting a loaded or sleeping
+row offers to unload it. Confirmation sends a single `POST /models/load` or
+`POST /models/unload` with the selected model ID. The router may evict models
+under its configured capacity or memory limits when loading the selected
+model. Workbench sends unload requests only for the explicitly confirmed model.
+
+As in Pi, a load completes when the catalog reports `loaded`, or when the
+router reports a loaded event for the selected model and the catalog omits
+it. An unload completes when the model is absent or `unloaded`. Router
+failure status and exit codes appear in the picker. **Refresh status** and
+**Retry** fetch a fresh catalog. Escape before confirmation returns to the
+catalog. During a request it stops waiting locally, and the router can finish
+an accepted operation. The native picker keeps its refresh, retry, and stop
+controls independent of the selected chat model. External download
+management and template-based thinking discovery remain separate.
+
+Like Pi, the explicit command can contact the router in offline mode.
+Requests use the configured transport with redirects disabled.
 
 [llama.cpp router API](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md#router-mode)
 
