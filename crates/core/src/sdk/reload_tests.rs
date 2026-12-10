@@ -539,6 +539,87 @@ async fn sdk_reload_finishes_old_shutdown_after_abort_or_drop() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn sdk_reload_swaps_host_state_at_acceptance_and_keeps_it_after_abort_or_drop() {
+    for drop_reload in [false, true] {
+        let log = LifecycleLog::default();
+        let pause = Arc::new(Pause::default());
+        let mut session = SessionBuilder::new(Arc::new(ReloadModel("primary")), "model")
+            .registry(registry(vec![Arc::new(ReloadExtension {
+                id: "old",
+                label: "old",
+                tool: None,
+                log: log.clone(),
+                pause_shutdown: Some(pause.clone()),
+                pause_start: None,
+            })]))
+            .system_prompt("old prompt")
+            .in_memory()
+            .unwrap();
+        session.start().await.unwrap();
+        let controls = session.controls();
+        let update = RegistryUpdate {
+            registry: registry(vec![extension(
+                &log,
+                "new",
+                "new",
+                Some(ReloadTool("job", "new tool")),
+            )]),
+            system_prompt: Some("new prompt".into()),
+        };
+        // Hosts on a single-threaded executor can supply non-Send state.
+        let mut current = std::rc::Rc::new("old resources");
+        let mut replacement = std::rc::Rc::new("new resources");
+
+        let busy = session.session.clone().lock_owned().await;
+        let error = session
+            .reload_with_host_state(&update, &mut current, &mut replacement)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("session journal is in use"));
+        assert_eq!((*current, *replacement), ("old resources", "new resources"));
+        assert_eq!(session.configured_system_prompt(), "old prompt");
+        assert_eq!(*log.lock().unwrap(), ["old:start:Startup"]);
+        drop(busy);
+
+        let mut reload =
+            Box::pin(session.reload_with_host_state(&update, &mut current, &mut replacement));
+        tokio::select! {
+            _ = pause.entered.notified() => {}
+            result = &mut reload => panic!("reload finished before shutdown paused: {result:?}"),
+        }
+        if drop_reload {
+            drop(reload);
+            // The old shutdown still holds admission when the swap is visible.
+            assert!(controls.input_order.try_acquire().is_err());
+        } else {
+            controls.abort();
+            pause.release.notify_one();
+            assert!(matches!(reload.await, Err(Error::Cancelled)));
+        }
+        assert_eq!((*current, *replacement), ("new resources", "old resources"));
+        assert_eq!(session.configured_system_prompt(), "new prompt");
+
+        pause.release.notify_one();
+        assert_eq!(
+            session.prompt("after reload").await.unwrap(),
+            "primary:new prompt:new tool"
+        );
+        session.close().await.unwrap();
+        assert_eq!(
+            *log.lock().unwrap(),
+            [
+                "old:start:Startup",
+                "old:end:Reload",
+                "old:dispose",
+                "new:start:Reload",
+                "new:end:Quit",
+                "new:dispose",
+            ]
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn sdk_reload_abort_while_waiting_for_startup_admission() {
     let log = LifecycleLog::default();
     let pause = Arc::new(Pause::default());

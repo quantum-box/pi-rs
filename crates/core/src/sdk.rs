@@ -3832,6 +3832,37 @@ impl AgentSession {
     /// The replacement remains installed. The next startup attempt resumes at
     /// the first unfinished hook.
     pub async fn reload(&mut self, update: &crate::RegistryUpdate) -> Result<()> {
+        self.reload_at_acceptance(update, || {}).await
+    }
+
+    /// Reload a prepared registry and optional base prompt with host-owned state.
+    ///
+    /// Prepare `replacement` before calling this method. It uses the same
+    /// admission and lifecycle rules as [`Self::reload`]. At acceptance, the
+    /// registry and prompt are installed and the two host values are swapped
+    /// while admission is still held. The old value is left in `replacement`
+    /// for the host to dispose of. The swap never calls host code or drops
+    /// either value.
+    ///
+    /// An error or a dropped future before acceptance leaves both values
+    /// untouched. After acceptance, both the update and the swap remain in
+    /// effect even if lifecycle work fails, the reload is cancelled, or the
+    /// future is dropped.
+    pub async fn reload_with_host_state<T>(
+        &mut self,
+        update: &crate::RegistryUpdate,
+        current: &mut T,
+        replacement: &mut T,
+    ) -> Result<()> {
+        self.reload_at_acceptance(update, || std::mem::swap(current, replacement))
+            .await
+    }
+
+    async fn reload_at_acceptance(
+        &mut self,
+        update: &crate::RegistryUpdate,
+        accept: impl FnOnce(),
+    ) -> Result<()> {
         self.ensure_open()?;
         if Arc::strong_count(&self.extension_registration_scope) != 1 {
             return Err(Error::Config(
@@ -3914,6 +3945,8 @@ impl AgentSession {
                 self.session_file.clone(),
             ));
         }
+
+        accept();
 
         // Once accepted, finish old shutdown even if the caller stops waiting.
         // Keep admission and the journal until old hooks and resource cleanup

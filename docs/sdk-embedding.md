@@ -346,6 +346,28 @@ Ordinary builders can reuse shared extension instances. An owned reload claims
 the active and replacement instances for that session and its forks. Use fresh
 instances for each independent session that will reload.
 
+When the app also displays templates, skills, themes, or package provenance,
+keep them with the session in managed state. Load and validate the authorized
+replacement resources on a blocking worker. Use
+`ResourceSnapshot::reload_update` to prepare the prompt and an already
+authorized extension registry. Before committing, acquire the same state lock
+used for prompts and recheck that the candidate matches the current session
+and settings revision.
+
+```rust,ignore
+let ActiveSession { session, resources, .. } = &mut *state;
+session
+    .reload_with_host_state(&update, resources, &mut prepared_resources)
+    .await?;
+```
+
+At acceptance the session installs the registry and prompt and swaps the two
+resource values. The old resource snapshot moves into `prepared_resources`.
+Admission failure leaves both values in place. A cancelled or failed shutdown
+or startup hook can be reported after acceptance, so read the installed state
+when refreshing the UI. Once accepted, dropping the reload future still
+leaves the session and host snapshot on the same revision.
+
 Closing requests SDK shutdown before waiting for the session lock. The SDK
 cancels the active run and makes later run tokens inherit cancellation; ordinary
 `abort` still affects only the current run. The fixture rejects queued prompts

@@ -8780,6 +8780,18 @@ and packages, loads extensions, and rebuilds the structured prompt during a
 session. Native hosts can explicitly apply a fresh prompt to an idle session
 with `AgentSession::set_system_prompt`.
 
+`ResourceSnapshot::reload_update` combines the snapshot's prompt with the
+host-prepared registry for an existing session.
+`AgentSession::reload_with_host_state` installs the update and switches the
+host-held resource snapshot at acceptance, before extension shutdown and
+startup finish. A rejected reload preserves the session and both snapshots.
+An accepted update retains the session identity and history, and its resource
+state stays consistent if lifecycle completion returns an error or cancellation.
+The host grants resource access, prepares the registry, validates the settings
+revision, and runs extension resource discovery when needed. The default Pi
+loader owns those settings and discovery steps.
+[Pinned Pi reload](https://github.com/earendil-works/pi/blob/0483b4a8b3fb5188731ffc6c953a319cb372638a/packages/coding-agent/src/core/agent-session.ts#L3897-L3938)
+
 ### Native SDK package resources
 
 `ResourceFactory::load_with_packages` adds skill metadata, prompt templates and
