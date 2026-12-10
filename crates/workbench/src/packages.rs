@@ -34,8 +34,6 @@ use indexmap::IndexMap;
 use pi_rs::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-#[cfg(test)]
-use tokio::io::AsyncReadExt;
 
 use super::{Cli, config, output};
 
