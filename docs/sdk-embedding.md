@@ -339,9 +339,10 @@ those settings. This constructor neither reloads resources nor switches sessions
 
 To offer live reload, a native host can expose a command that selects a
 host-prepared `RegistryUpdate` and calls `AgentSession::reload` under the same
-managed session lock used for prompts. The mock IPC fixture uses a command with
-no webview arguments. It verifies that the next prompt uses the host's
-replacement tools and base prompt while retaining the session and its history.
+managed session lock used for prompts. The mock IPC fixture calls
+`reload_with_host_state` from a command with no webview arguments. It verifies
+that the next prompt uses the host's replacement tools and base prompt while
+retaining the session and its history.
 Ordinary builders can reuse shared extension instances. An owned reload claims
 the active and replacement instances for that session and its forks. Use fresh
 instances for each independent session that will reload.
@@ -352,13 +353,19 @@ replacement resources on a blocking worker. Use
 `ResourceSnapshot::reload_update` to prepare the prompt and an already
 authorized extension registry. Before committing, acquire the same state lock
 used for prompts and recheck that the candidate matches the current session
-and settings revision.
+and settings revision. Use `try_lock` to report a busy session immediately.
 
 ```rust,ignore
-let ActiveSession { session, resources, .. } = &mut *state;
-session
-    .reload_with_host_state(&update, resources, &mut prepared_resources)
-    .await?;
+let (result, installed_resources) = {
+    let ActiveSession { session, resources, .. } = &mut *state;
+    let result = session
+        .reload_with_host_state(&update, resources, &mut prepared_resources)
+        .await;
+    (result, resources.clone())
+};
+drop(state);
+refresh_resources(&installed_resources);
+result?;
 ```
 
 At acceptance the session installs the registry and prompt and swaps the two
