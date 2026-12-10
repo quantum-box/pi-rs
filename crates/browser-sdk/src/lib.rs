@@ -1,12 +1,12 @@
 //! Browser host for the pi-rs agent. See the browser SDK documentation for its gateway protocol.
 #![cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use futures_util::{StreamExt, stream};
-use js_sys::{Array, Function, JsString, Object, Reflect, Uint8Array};
+use js_sys::{Array, Function, JsString, Object, Reflect};
 use pi_rs_browser_fetch::browser::BrowserFetch;
 use pi_rs_core::{
     AgentSession, Error, Event, Extension, ForkPosition, ImageContent, Limits, Model, ModelEvent,
     ModelRequest, ModelStream, Outcome, Record, Session, SessionBuilder, SessionControl,
-    SessionStore, Tool, ToolCall, ToolContext, ToolSpec,
+    SessionStore, Tool, ToolContext, ToolSpec,
 };
 use serde::Serialize;
 use std::{
@@ -17,6 +17,9 @@ use std::{
 use tokio::sync::mpsc;
 use wasm_bindgen::{JsCast, prelude::*};
 use wasm_bindgen_futures::{JsFuture, future_to_promise, spawn_local};
+
+mod events;
+mod gateway_protocol;
 
 // Web Locks holds an exclusive session owner across tabs and releases it on close.
 #[wasm_bindgen(inline_js = r#"
@@ -180,44 +183,12 @@ impl Model for Gateway {
                     None => fetch.open().await,
                 }
                 .map_err(|_| Error::Model("gateway request failed".into()))?;
-                let mut bytes = Vec::new();
-                loop {
-                    let chunk = fetch
-                        .read()
-                        .await
-                        .map_err(|_| Error::Model("gateway stream failed".into()))?;
-                    if chunk.is_undefined() {
-                        break;
-                    }
-                    bytes.extend_from_slice(&Uint8Array::new(&chunk).to_vec());
-                }
-                let response: serde_json::Value = serde_json::from_slice(&bytes)
-                    .map_err(|_| Error::Model("invalid gateway response".into()))?;
-                let text = response
-                    .get("text")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_owned();
-                let calls: Vec<ToolCall> = match response.get("calls") {
-                    Some(calls) => serde_json::from_value(calls.clone())
-                        .map_err(|_| Error::Model("invalid gateway tool calls".into()))?,
-                    None => vec![],
-                };
-                if response.get("text").and_then(|v| v.as_str()).is_none() && calls.is_empty() {
-                    return Err(Error::Model(
-                        "gateway response has no text or tool calls".into(),
-                    ));
-                }
-                Ok((text, calls))
+                gateway_protocol::read_response(&fetch, &tx).await
             };
             let result = tokio::select! { result = work => result, _ = tx.closed() => { fetch.cancel(); return; } };
             match result {
-                Ok((text, calls)) => {
-                    if tx.send(Ok(ModelEvent::Text(text))).await.is_ok() {
-                        let _ = tx
-                            .send(Ok(ModelEvent::Complete { calls, usage: None }))
-                            .await;
-                    }
+                Ok(complete) => {
+                    let _ = tx.send(Ok(complete)).await;
                 }
                 Err(error) => {
                     let _ = tx.send(Err(error)).await;
@@ -423,6 +394,16 @@ impl BrowserSession {
         *self.inner.close_promise.borrow_mut() = Some(promise.clone());
         promise
     }
+    /// Listen for future presentation events. Call the returned function to unsubscribe.
+    pub fn subscribe(&self, listener: &events::BrowserEventListener) -> Result<Function, JsValue> {
+        let slot = self.inner.session.borrow();
+        let session = slot
+            .as_ref()
+            .ok_or_else(|| js_error("session busy or closed"))?;
+        let listener: &Function = listener.unchecked_ref();
+        Ok(events::subscribe(session, listener.clone()))
+    }
+
     pub fn messages(&self) -> Result<String, JsValue> {
         let slot = self.inner.session.borrow();
         let session = slot.as_ref().ok_or_else(|| js_error("session busy"))?;

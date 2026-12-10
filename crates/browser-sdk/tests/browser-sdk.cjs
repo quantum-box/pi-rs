@@ -18,6 +18,8 @@ const { once } = require('node:events');
   ];
   let aborted = false;
   let resumeRequests = 0;
+  let finishStream;
+  let streamAborted = false;
   const api = http.createServer((req, res) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Headers', 'authorization,content-type');
@@ -28,6 +30,52 @@ const { once } = require('node:events');
       const user = request.messages.filter(m => ['user', 'user_with_images'].includes(m.role)).at(-1);
       const last = user?.content;
       if (last === 'test tool') { const tool = request.messages.find(m => m.role === 'tool'); res.end(JSON.stringify(tool ? {text:'result ' + tool.content} : {text:'',calls:[{id:'call-1',name:'add_numbers',arguments:'{\"a\":2,\"b\":3}'}]})); }
+      else if (last === 'stream me') {
+        res.setHeader('content-type', 'application/x-ndjson; charset=utf-8');
+        const deltas = Buffer.from(
+          JSON.stringify({type:'reasoning', delta:'thinking'}) + '\r\n' +
+          JSON.stringify({type:'text', delta:'Hello 🌅'}) + '\n'
+        );
+        const split = deltas.indexOf(Buffer.from('🌅')) + 1;
+        finishStream = () => res.end(
+          JSON.stringify({type:'text', delta:' world'}) + '\n' +
+          JSON.stringify({type:'complete', usage:{input_tokens:4, output_tokens:5}}) + '\n'
+        );
+        res.write(deltas.subarray(0, split));
+        setTimeout(() => { if (!res.destroyed) res.write(deltas.subarray(split)); }, 25);
+      }
+      else if (last === 'truncated stream') {
+        res.setHeader('content-type', 'application/x-ndjson');
+        res.end(JSON.stringify({type:'text', delta:'partial'}) + '\n');
+      }
+      else if (last === 'stream tool') {
+        const tool = request.messages.find(m => m.role === 'tool');
+        if (tool) res.end(JSON.stringify({text:'streamed result ' + tool.content}));
+        else {
+          res.setHeader('content-type', 'application/x-ndjson');
+          const call = {id:'streamed-call', name:'add_numbers', arguments:JSON.stringify({a:3, b:4})};
+          res.end(JSON.stringify({type:'complete', calls:[call]}) + '\n');
+        }
+      }
+      else if (last === 'unterminated stream') {
+        res.setHeader('content-type', 'application/x-ndjson');
+        const call = {id:'unframed-call', name:'add_numbers', arguments:JSON.stringify({a:2, b:3})};
+        res.end(JSON.stringify({type:'complete', calls:[call]}));
+      }
+      else if (last === 'cancel stream') {
+        res.setHeader('content-type', 'application/x-ndjson');
+        res.on('close', () => { if (!res.writableEnded) streamAborted = true; });
+        res.write(JSON.stringify({type:'text', delta:'waiting for cancellation'}) + '\n');
+      }
+      else if (last === 'invalid stream') {
+        res.setHeader('content-type', 'application/x-ndjson');
+        const call = {id:'invalid-call', name:'add_numbers', arguments:JSON.stringify({a:2, b:3})};
+        res.end(
+          JSON.stringify({type:'tool_call_delta', index:0, ...call}) + '\n' +
+          JSON.stringify({type:'complete', calls:[call]}) + '\n' +
+          JSON.stringify({type:'text', delta:'invalid trailer'}) + '\n'
+        );
+      }
       else if (last === 'resume me' && ++resumeRequests === 1) { setTimeout(() => { if (!res.destroyed) res.end(JSON.stringify({text:'too late'})); }, 5000); }
       else if (last === 'resume me') { res.end(JSON.stringify({text:'resumed'})); }
       else if (user?.role === 'user_with_images') { res.end(JSON.stringify({text:'images received'})); }
@@ -349,6 +397,52 @@ try {
   try { await throwing.prompt('fail'); } catch (error) { fetchError = String(error); }
   assert(fetchError?.includes('gateway request failed') && !fetchError.includes('private adapter detail'), 'scoped errors must be sanitized');
   await throwing.close(); throwing.free();
+  const streaming = await BrowserSession.open_demo('streaming', base + '/gateway', 'test-model', 'secret', 5000);
+  const events = [];
+  let callsBeforeUnsubscribing = 0;
+  const stopAfterFirst = streaming.subscribe(() => {
+    callsBeforeUnsubscribing++;
+    stopAfterFirst();
+    throw Error('test listener exception');
+  });
+  const stop = streaming.subscribe(event => events.push(event));
+  const pendingStream = streaming.prompt('stream me');
+  const streamDeadline = Date.now() + 3000;
+  while (!events.some(e => e.type === 'text_delta') && Date.now() < streamDeadline) {
+    await new Promise(r => setTimeout(r, 20));
+  }
+  assert(events.some(e => e.type === 'text_delta' && e.delta === 'Hello 🌅'), 'missing live split UTF-8 text delta: ' + JSON.stringify(events));
+  assert(events.some(e => e.type === 'reasoning_delta' && e.delta === 'thinking'), 'missing live reasoning delta');
+  assert(!events.some(e => e.type === 'run_ended'), 'run ended before server completion');
+  assert(callsBeforeUnsubscribing === 1, 'unsubscribe from listener did not stop delivery');
+  await fetch('/finish-stream', {method:'POST'});
+  assert(await pendingStream === 'Hello 🌅 world', 'wrong assembled streamed response');
+  await reject(streaming.prompt('truncated stream'), 'gateway stream ended without completion');
+  await reject(streaming.prompt('invalid stream'), 'gateway stream has data after completion');
+  await reject(streaming.prompt('unterminated stream'), 'gateway stream ended within a frame');
+  const cancellableStream = streaming.prompt('cancel stream');
+  const cancelStreamDeadline = Date.now() + 3000;
+  while (!events.some(e => e.type === 'text_delta' && e.delta === 'waiting for cancellation') && Date.now() < cancelStreamDeadline) {
+    await new Promise(r => setTimeout(r, 20));
+  }
+  assert(events.some(e => e.type === 'text_delta' && e.delta === 'waiting for cancellation'), 'missing delta before stream cancellation');
+  streaming.cancel();
+  await reject(cancellableStream, 'cancel');
+  assert(await streaming.prompt('stream tool') === 'streamed result 7', 'streamed completed call did not round trip');
+  assert(JSON.parse(streaming.messages()).every(m => !['invalid-call', 'unframed-call'].includes(m.call_id)), 'invalid stream stored a tool result');
+  assert(events.some(e => e.type === 'tool_call_delta' && e.call.id === 'invalid-call'), 'tool generation progress missing');
+  assert(events.some(e => e.type === 'entry_appended' && e.entry.event), 'committed records not observed');
+  assert(events.some(e => e.type === 'run_ended' && e.succeeded), 'successful settlement not observed');
+  stop();
+  stop();
+  const count = events.length;
+  assert(await streaming.prompt('after stream failures') === 'answer two', 'run after stream failure');
+  assert(events.length === count, 'events after unsubscribe');
+  let closed = false;
+  streaming.subscribe(event => { if (event.type === 'closed') closed = true; });
+  await streaming.close();
+  assert(closed, 'missing close event');
+  streaming.free();
   sessionStorage.setItem('reloaded', 'yes');
   location.reload();
   }
@@ -368,13 +462,19 @@ try {
       return;
     }
     if (req.url === '/contend') {
-      res.setHeader('content-type', 'text/html');
+      res.setHeader('content-type', 'text/html; charset=utf-8');
       res.end(`<!doctype html><script type="module">import init,{BrowserSession} from '/pkg/pi_rs_browser_sdk.js'; try { await init(); const session = await BrowserSession.open('test', ${JSON.stringify(origin)} + '/gateway', 'test-model', '', 1500); await session.close(); session.free(); parent.postMessage('unexpected', location.origin); } catch (e) { parent.postMessage(String(e).includes('already open') ? 'locked' : String(e), location.origin); }</script>`);
+      return;
+    }
+    if (req.url === '/finish-stream' && req.method === 'POST') {
+      finishStream();
+      finishStream = undefined;
+      res.writeHead(204).end();
       return;
     }
     if (req.url === '/resume-started') { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(resumeRequests > 0)); return; }
     if (req.url === '/cancel-started') { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(requests.some(r => r.messages.some(m => m.content === 'cancel me')))); return; }
-    if (req.url === '/') { res.setHeader('content-type', 'text/html'); res.end(html); return; }
+    if (req.url === '/') { res.setHeader('content-type', 'text/html; charset=utf-8'); res.end(html); return; }
     const name = path.basename(req.url);
     const file = req.url.includes('/snippets/') ? path.join(dir, req.url.slice('/pkg/'.length)) : path.join(dir, name);
     if (!['pi_rs_browser_sdk.js', 'pi_rs_browser_sdk_bg.wasm', 'inline0.js'].includes(name)) { res.writeHead(404).end(); return; }
@@ -404,6 +504,7 @@ try {
     const result = await outcome.promise;
     if (result !== 'PASS') throw Error(`browser failed: ${result}`);
     if (requests.some(r => r.messages.some(m => m.content === 'never sent'))) throw Error('pre-start cancellation dispatched a request');
+    if (requests.some(r => r.messages.some(m => m.role === 'tool' && ['invalid-call', 'unframed-call'].includes(m.call_id)))) throw Error('malformed stream dispatched an unauthorized tool call');
     const imageRequests = requests.filter(r => r.messages.some(m => m.role === 'user_with_images'));
     if (imageRequests.length !== 3) throw Error('unexpected number of image requests');
     const imageHistory = imageRequests[2].messages.filter(m => m.role === 'user_with_images');
@@ -423,7 +524,8 @@ try {
     const continued = requests.find(r => r.messages.filter(m => m.role === 'user').at(-1)?.content === 'tree child continuation');
     if (!continued?.messages.some(m => m.content === 'revised branch answer') || continued.messages.some(m => m.content === 'tree original')) throw Error('gateway received the wrong fork context');
     if (!aborted) throw Error('cancel did not abort network request');
-    console.log(`browser SDK ${manual ? 'manual-browser' : 'Chrome'} integration passed (restore, image prompts, lock, cancellation, Fetch, scoped adapters, tree navigation and forks)`);
+    if (!streamAborted) throw Error('cancel did not close the NDJSON stream');
+    console.log(`browser SDK ${manual ? 'manual-browser' : 'Chrome'} integration passed (restore, image prompts, lock, cancellation, Fetch, scoped adapters, live events, tree navigation and forks)`);
   } finally {
     clearTimeout(timer);
     if (child) {

@@ -38,6 +38,7 @@ pub mod browser {
         reading: bool,
         total: usize,
         pending: Option<(Uint8Array, u32)>,
+        content_type: Option<String>,
     }
 
     /// One POST with bounded streaming. The host owns endpoint and headers.
@@ -84,6 +85,7 @@ pub mod browser {
                     reading: false,
                     total: 0,
                     pending: None,
+                    content_type: None,
                 })),
             })
         }
@@ -126,6 +128,7 @@ pub mod browser {
                 if !response.ok() {
                     return Err(error(&format!("HTTP status {status}")));
                 }
+                let content_type = response.headers().get("content-type").ok().flatten();
                 let body = response
                     .body()
                     .ok_or_else(|| error("response has no stream"))?;
@@ -133,7 +136,7 @@ pub mod browser {
                     .get_reader()
                     .dyn_into::<ReadableStreamDefaultReader>()
                     .map_err(|_| error("response stream unavailable"))?;
-                Ok((status, reader))
+                Ok((status, content_type, reader))
             }
             .await;
             let mut state = self.state.borrow_mut();
@@ -141,8 +144,9 @@ pub mod browser {
                 return Err(error("request cancelled"));
             }
             match result {
-                Ok((status, reader)) => {
+                Ok((status, content_type, reader)) => {
                     state.reader = Some(reader);
+                    state.content_type = content_type;
                     state.phase = Phase::Streaming;
                     Ok(status)
                 }
@@ -230,6 +234,13 @@ pub mod browser {
             }
         }
     }
+    impl BrowserFetch {
+        /// Response media type, including parameters, after a successful open.
+        pub fn response_content_type(&self) -> Option<String> {
+            self.state.borrow().content_type.clone()
+        }
+    }
+
     impl Drop for BrowserFetch {
         fn drop(&mut self) {
             self.abort.abort();
