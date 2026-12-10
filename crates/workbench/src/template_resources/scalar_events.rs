@@ -174,8 +174,12 @@ fn inspect<'input>(
                     .ok()?;
                     let source =
                         input.get(raw.start_mark.index as usize..raw.end_mark.index as usize)?;
-                    let string_tag = data.tag.is_null()
-                        || CStr::from_ptr(data.tag.cast()).to_bytes() == b"tag:yaml.org,2002:str";
+                    let tag = if data.tag.is_null() {
+                        None
+                    } else {
+                        Some(CStr::from_ptr(data.tag.cast()).to_bytes())
+                    };
+                    let string_tag = matches!(tag, None | Some(b"tag:yaml.org,2002:str"));
                     let field = if string_tag {
                         match text {
                             "description" => Some(0),
@@ -185,9 +189,17 @@ fn inspect<'input>(
                     } else {
                         None
                     };
-                    let adjustment = if data.tag.is_null()
-                        && core_schema
-                        && data.style == YAML_PLAIN_SCALAR_STYLE
+                    let binary_tag = b"tag:yaml.org,2002:binary";
+                    // Pi percent-decodes a tag handle's suffix but keeps a
+                    // verbatim URI byte-for-byte. An escaped verbatim URI
+                    // must not become binary just because libyaml expands it.
+                    let is_binary = tag == Some(binary_tag)
+                        && verbatim_tag(source).is_none_or(|uri| uri == binary_tag);
+                    let adjustment = if is_binary {
+                        // Pi resolves this tag to binary data. Metadata only
+                        // uses strings, so no base64 decoding is needed here.
+                        Some(Adjustment::NonString)
+                    } else if tag.is_none() && core_schema && data.style == YAML_PLAIN_SCALAR_STYLE
                     {
                         plain_scalar_adjustment(source, text)
                     } else if string_tag
@@ -243,10 +255,7 @@ fn keep_block_scalar<'input>(
     decoded: &str,
     remaining_input: &str,
 ) -> Option<Adjustment<'input>> {
-    let (header, content) = source.split_once('\n')?;
-    let marker = header.split_ascii_whitespace().find(|token| {
-        !token.starts_with('&') && !matches!(*token, "!!str" | "!<tag:yaml.org,2002:str>")
-    })?;
+    let (marker, content) = block_scalar_header(source)?;
     let flags = marker.strip_prefix(['|', '>'])?;
     if !matches!(
         flags.as_bytes(),
@@ -276,6 +285,33 @@ fn keep_block_scalar<'input>(
         return Some(Adjustment::DropFenceNewline {
             decoded: decoded.to_owned(),
         });
+    }
+    None
+}
+
+fn verbatim_tag(source: &str) -> Option<&[u8]> {
+    let token = source
+        .lines()
+        .flat_map(|line| {
+            line.split_ascii_whitespace()
+                .take_while(|token| !token.starts_with('#'))
+        })
+        .find(|token| !token.starts_with('&'))?;
+    Some(token.strip_prefix("!<")?.strip_suffix('>')?.as_bytes())
+}
+
+// The event already identifies a literal or folded string scalar. Its source
+// span can start at an anchor or tag, possibly followed by intervening comments.
+fn block_scalar_header(mut source: &str) -> Option<(&str, &str)> {
+    while let Some((line, tail)) = source.split_once('\n') {
+        if let Some(token) = line
+            .split_ascii_whitespace()
+            .find(|token| !token.starts_with(['&', '!']))
+            && !token.starts_with('#')
+        {
+            return Some((token, tail));
+        }
+        source = tail;
     }
     None
 }
