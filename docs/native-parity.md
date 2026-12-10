@@ -6511,6 +6511,27 @@ both immediate and delivered queued messages appear live and on session reopen.
 Hidden messages and their details remain undisplayed. Native additionally keeps
 its existing inline-image display for image blocks when graphics are enabled.
 
+### Native system prompt model identity
+
+Print, RPC, and terminal runs use the model ID and provider bound to each
+request. The native prompt has a named `model` section before `cwd`, including
+when a custom preamble is configured. The section uses the catalog display name
+when present, includes the ID when it differs, and XML-escapes the metadata.
+Selection changes take effect at the next request boundary. A request hook that
+rewrites the model ID gets the new identity on the same provider route.
+
+Native sessions record changes to this section on the active branch. Providers
+with mid-conversation support receive a section update. Other providers receive
+the current identity in the leading system prompt. The base prompt and tool
+loadout continue to follow runtime configuration. Model checkpoints are
+internal journal metadata. Pi RPC snapshots and Pi JSONL exports omit them.
+Imported system transcripts receive request-time model updates.
+
+`before_agent_start` receives the selected model section and can replace it or
+return an exact full-prompt override. SDK adapters opt in to generated model
+identity. The native idle share preview and branch-summary instructions use
+their existing prompt sources.
+
 ### Native extension run preflight
 
 Native and executable `before_agent_start` handlers get the initial user

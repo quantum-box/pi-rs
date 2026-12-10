@@ -4849,6 +4849,24 @@ pub(crate) struct SystemPromptState {
 }
 
 impl SystemPromptState {
+    /// Insert the generated section in Pi's order or replace the previous value.
+    pub(crate) fn set_model_section(&mut self, text: String) -> bool {
+        if let Some((_, previous)) = self.sections.iter_mut().find(|(name, _)| name == "model") {
+            if *previous == text {
+                return false;
+            }
+            *previous = text;
+        } else {
+            let index = self
+                .sections
+                .iter()
+                .position(|(name, _)| name == "cwd")
+                .unwrap_or(self.sections.len());
+            self.sections.insert(index, ("model".into(), text));
+        }
+        true
+    }
+
     pub(crate) fn apply_sections(&mut self, changes: &[(String, Option<String>)]) {
         for (name, value) in changes {
             match (self.sections.iter().position(|(key, _)| key == name), value) {
@@ -4941,6 +4959,27 @@ pub(crate) fn resolve_system_context(
     (prompt, tools)
 }
 
+pub(crate) const MODEL_PROMPT_CHECKPOINT: &str = "pi-rs:model-prompt";
+
+pub(crate) fn model_prompt_checkpoints<'a>(
+    history: &[&'a Record],
+) -> impl Iterator<Item = (u64, &'a str)> {
+    history.windows(2).filter_map(|pair| {
+        let [checkpoint, request] = pair else {
+            unreachable!("two records per window");
+        };
+        // A crash before ModelRequested can leave a checkpoint without a request.
+        if checkpoint.run_id == request.run_id
+            && matches!(request.event, Event::ModelRequested { .. })
+            && let Event::SourceEntry { format, entry } = &checkpoint.event
+            && format == MODEL_PROMPT_CHECKPOINT
+        {
+            return entry.as_str().map(|text| (checkpoint.id, text));
+        }
+        None
+    })
+}
+
 /// System checkpoints projected onto the request before provider serialization.
 pub(crate) struct SystemTranscript {
     leading: String,
@@ -4955,6 +4994,34 @@ pub(crate) struct SystemTranscriptFallback {
 }
 
 impl SystemTranscript {
+    pub(crate) fn from_model_checkpoints(
+        checkpoints: &[(u64, &str)],
+        prompt: &SystemPromptState,
+        conversation: &[(u64, Message)],
+        conversation_start: usize,
+    ) -> Option<Self> {
+        let start = conversation.first().map_or(u64::MAX, |(id, _)| *id);
+        let baseline = checkpoints
+            .partition_point(|(source, _)| *source < start)
+            .saturating_sub(1);
+        let ((_, first), updates) = checkpoints.get(baseline..)?.split_first()?;
+        let mut leading = prompt.clone();
+        leading.set_model_section((*first).into());
+        let mut transcript = Self {
+            leading: leading.render(),
+            updates: Vec::new(),
+        };
+        for (source, text) in updates {
+            transcript.append_section_update(
+                *source,
+                &[("model".into(), Some((*text).into()))],
+                conversation,
+                conversation_start,
+            );
+        }
+        Some(transcript)
+    }
+
     pub(crate) fn append_section_update(
         &mut self,
         source: u64,
@@ -4999,7 +5066,7 @@ impl SystemTranscript {
     }
 }
 
-fn system_messages(messages: &[Message]) -> impl Iterator<Item = &str> {
+pub(crate) fn system_messages(messages: &[Message]) -> impl Iterator<Item = &str> {
     messages.iter().filter_map(|message| match message {
         Message::System { content } => Some(content.as_str()),
         _ => None,
@@ -5019,6 +5086,26 @@ fn system_checkpoint_text(content: &str, sections: &[(String, Option<String>)]) 
 }
 
 impl SystemTranscriptFallback {
+    pub(crate) fn append_model_update(
+        transcript: &mut Option<Self>,
+        messages: &mut Vec<Message>,
+        text: String,
+        collapsed: String,
+    ) {
+        let transcript = transcript.get_or_insert_with(|| Self {
+            collapsed: String::new(),
+            projected: system_messages(messages).map(str::to_owned).collect(),
+            insertions: Vec::new(),
+        });
+        let update = system_checkpoint_text("", &[("model".into(), Some(text))]);
+        transcript.collapsed = collapsed;
+        transcript.projected.push(update.clone());
+        transcript
+            .insertions
+            .push(messages.len() - transcript.insertions.len());
+        messages.push(Message::System { content: update });
+    }
+
     pub(crate) fn inserted_count(&self) -> usize {
         self.insertions.len()
     }

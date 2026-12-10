@@ -813,6 +813,13 @@ enum OpenAiRemovalReason {
     Prefix,
 }
 
+/// Display metadata for the model ID supplied in a request.
+#[derive(Clone, Debug)]
+pub struct SystemPromptIdentity {
+    pub name: String,
+    pub provider: String,
+}
+
 /// Canonical provider and model names reported by the host adapter.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ResolvedModelIdentity {
@@ -1218,6 +1225,12 @@ pub fn validate_prepared_tool_dispatch<'a>(
 
 #[async_trait::async_trait]
 pub trait Model: Send + Sync {
+    /// Opt into the coding harness's generated model prompt section for this model ID.
+    /// Return only display metadata, without credentials or routing details.
+    fn system_prompt_identity(&self, _model: &str) -> Option<SystemPromptIdentity> {
+        None
+    }
+
     /// Whether the effective route can represent system instructions in conversation order.
     fn supports_mid_conversation_system_messages(&self, _model: &str) -> bool {
         false

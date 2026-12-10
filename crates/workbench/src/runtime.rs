@@ -1919,6 +1919,10 @@ pub(super) fn model_client(
     });
     Ok(super::image_policy::WorkbenchModel {
         strict_policy,
+        prompt_models: Some(Arc::new(super::image_policy::PromptModels {
+            profiles: args.model_profiles.clone(),
+            provider: args.provider.clone(),
+        })),
         client: if observe { client.observe() } else { client },
         block_images: args.settings.block_model_images(),
         supports_images: args
@@ -2481,6 +2485,43 @@ mod standalone_share_tests {
 #[cfg(test)]
 mod resource_origin_tests {
     use super::*;
+
+    #[test]
+    fn native_model_prompt_uses_the_catalog_name_on_the_bound_provider() {
+        use clap::Parser;
+        use pi_rs::Model;
+
+        for (provider, api, path, name) in [
+            ("first", "openai-responses", "v1", "Catalog name"),
+            ("second", "anthropic-messages", "v1/messages", "Other name"),
+        ] {
+            let mut args = Cli::parse_from(["pi", "--offline"]);
+            let endpoint = format!("http://127.0.0.1:1234/{path}");
+            args.model_profiles = super::super::model_profiles::Profiles::parse(&json!({
+                "providers": {(provider): {
+                    "api": api,
+                    "baseUrl": endpoint,
+                    "models": [{"id": "same-id", "name": name}]
+                }}
+            }))
+            .unwrap();
+            args.provider = args.model_profiles.provider(provider).unwrap();
+            args.model = "same-id".into();
+            args.endpoint = endpoint;
+            args.api_key = Some("fixture".into());
+            let adapter = model_client(&args, false, false).unwrap();
+            let known = adapter.system_prompt_identity("same-id").unwrap();
+            assert_eq!(
+                (known.provider.as_str(), known.name.as_str()),
+                (provider, name)
+            );
+            let unknown = adapter.system_prompt_identity("unlisted").unwrap();
+            assert_eq!(
+                (unknown.provider.as_str(), unknown.name.as_str()),
+                (provider, "unlisted")
+            );
+        }
+    }
 
     #[test]
     fn runtime_final_strict_policy_tracks_adapter_support() {

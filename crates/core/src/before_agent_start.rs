@@ -275,12 +275,15 @@ pub(crate) async fn prepare<T: Into<AgentInput> + Send>(
     if !has_handlers && !attempted_compaction {
         return Ok(());
     }
-    let (base_prompt, _) = crate::journal::resolve_system_context(
+    let (mut base_prompt, _) = crate::journal::resolve_system_context(
         &session.branch(),
         agent.system_prompt,
         Vec::new(),
         agent.registry.host_system_prompt.as_deref(),
     );
+    if let Some(text) = agent.model_prompt_section(agent.model_name) {
+        base_prompt.set_model_section(text);
+    }
     let mut event = BeforeAgentStartEvent {
         trigger,
         system_prompt: base_prompt.render(),
@@ -2055,6 +2058,149 @@ mod tests {
             }
         );
         assert_eq!(requests[1][0], Message::System { content: prompt });
+    }
+
+    #[tokio::test]
+    async fn native_model_prompt_leaves_opaque_sdk_system_prompt_verbatim() {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let host_prompt = "host instructions\n\n<model>host text</model>";
+        let mut session = SessionBuilder::new(Arc::new(Capture(captured.clone())), "fixture")
+            .system_prompt(host_prompt)
+            .in_memory()
+            .unwrap();
+        session.prompt("question").await.unwrap();
+
+        assert_eq!(
+            captured.lock().unwrap()[0][0],
+            Message::System {
+                content: host_prompt.into(),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn native_model_prompt_follows_request_rewrites_and_preserves_extension_overrides() {
+        struct Identified(Capture);
+
+        #[async_trait::async_trait]
+        impl Model for Identified {
+            fn system_prompt_identity(&self, model: &str) -> Option<crate::SystemPromptIdentity> {
+                Some(crate::SystemPromptIdentity {
+                    name: if model == "selected" {
+                        model
+                    } else {
+                        "Name </model> & more"
+                    }
+                    .into(),
+                    provider: "provider<&".into(),
+                })
+            }
+
+            async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
+                self.0.stream(request).await
+            }
+        }
+
+        struct Rewrite;
+        #[async_trait::async_trait]
+        impl Extension for Rewrite {
+            fn id(&self) -> &str {
+                "rewrite"
+            }
+
+            fn handles_before_agent_start(&self) -> bool {
+                true
+            }
+
+            async fn before_agent_start_with_prompt_options(
+                &self,
+                event: &BeforeAgentStartEvent,
+                options: &BeforeAgentStartPromptOptions,
+                _: Option<&ExtensionState>,
+            ) -> ExtensionResult<BeforeAgentStartPromptResult> {
+                assert_eq!(
+                    options.sections["model"],
+                    "You are powered by the model selected (provider: provider&lt;&amp;)."
+                );
+                let AgentStartTrigger::User { prompt, .. } = &event.trigger else {
+                    unreachable!();
+                };
+                let mut result = BeforeAgentStartPromptResult::default();
+                match prompt.as_str() {
+                    "force" => result.result.system_prompt = Some("<model>verbatim</model>".into()),
+                    "section" => {
+                        result
+                            .system_prompt_options
+                            .sections
+                            .insert("model".into(), Some("extension supplied identity".into()));
+                    }
+                    _ => {}
+                }
+                Ok(result)
+            }
+
+            async fn before_request(
+                &self,
+                request: &mut crate::ContextRequest<'_>,
+                _: crate::RequestPurpose,
+                _: Option<&ExtensionState>,
+            ) -> ExtensionResult<crate::ContextChange> {
+                request.model = if matches!(
+                    request.messages.last(),
+                    Some(Message::User { content }) if content == "switch"
+                ) {
+                    "new-id"
+                } else {
+                    "id<'"
+                }
+                .into();
+                Ok(crate::ContextChange::Changed)
+            }
+        }
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let model = Identified(Capture(captured.clone()));
+        let mut registry = Registry::default();
+        let prompt = registry
+            .compose_system_prompt("native".into(), vec![("cwd".into(), "/fixture".into())]);
+        registry.register(Arc::new(Rewrite)).unwrap();
+        let agent = Agent {
+            model: &model,
+            model_name: "selected",
+            registry: &registry,
+            system_prompt: &prompt,
+            limits: crate::Limits::default(),
+        };
+        let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+        for input in ["rewrite", "section", "force", "rewrite", "switch"] {
+            let (_sender, mut followups) = mpsc::channel::<String>(1);
+            agent
+                .run(
+                    &mut session,
+                    Some(input.into()),
+                    &mut followups,
+                    &CancellationToken::new(),
+                    &mut |_| {},
+                )
+                .await
+                .unwrap();
+        }
+        let requests = captured.lock().unwrap();
+        let leading_prompt = |index: usize| match &requests[index][0] {
+            Message::System { content } => content.as_str(),
+            _ => panic!("missing system prompt"),
+        };
+        let escaped = "native\n\n<model>\nYou are powered by the model Name &lt;/model&gt; &amp; more (id: id&lt;&apos;, provider: provider&lt;&amp;).\n</model>\n\n<cwd>\n/fixture\n</cwd>";
+        assert_eq!(leading_prompt(0), escaped);
+        assert!(leading_prompt(1).contains("<model>\nextension supplied identity\n</model>"));
+        assert_eq!(leading_prompt(2), "<model>verbatim</model>");
+        assert_eq!(leading_prompt(3), escaped);
+        assert_eq!(leading_prompt(4), escaped.replace("id&lt;&apos;", "new-id"));
+        assert_eq!(crate::journal::system_messages(&requests[4]).count(), 1);
+        assert_eq!(
+            crate::journal::model_prompt_checkpoints(&session.branch()).count(),
+            2
+        );
     }
 
     #[tokio::test]

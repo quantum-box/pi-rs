@@ -7925,26 +7925,29 @@ fn resumed_pi_system_updates_follow_the_selected_provider_capability() {
                 .map(|message| message["role"].as_str().unwrap())
                 .collect();
             let update = "Additional\n\nUpdated system prompt section \"state\":\n\nNew state\n\nRemoved system prompt section \"keep\".";
+            let model = "<model>\nYou are powered by the model fixture-model (provider: fixture-provider).\n</model>";
+            let model_update = format!("Updated system prompt section \"model\":\n\n{model}");
+            let collapsed = format!("Original\n\nAdditional\n\nNew state\n\n{model}");
             if api == "anthropic-messages" && supports_updates {
-                assert_eq!(roles, ["user", "system"], "{body}");
+                assert_eq!(roles, ["user", "system", "system"], "{body}");
                 assert_eq!(body["system"][0]["text"], "Original\n\nKeep\n\nOld state");
                 assert_eq!(messages[1]["content"][0]["text"], update);
+                assert_eq!(messages[2]["content"][0]["text"], model_update);
             } else if api == "anthropic-messages" {
                 assert_eq!(roles, ["user"], "{body}");
-                assert_eq!(
-                    body["system"][0]["text"],
-                    "Original\n\nAdditional\n\nNew state"
-                );
+                assert_eq!(body["system"][0]["text"], collapsed);
             } else if supports_updates {
-                assert_eq!(roles, ["system", "user", "system", "user", "user"], "{api}");
+                assert_eq!(
+                    roles,
+                    ["system", "user", "system", "user", "user", "system"],
+                    "{api}"
+                );
                 assert_eq!(messages[0]["content"], "Original\n\nKeep\n\nOld state");
                 assert_eq!(messages[2]["content"], update);
+                assert_eq!(messages[5]["content"], model_update);
             } else {
                 assert_eq!(roles, ["system", "user", "user", "user"], "{api}");
-                assert_eq!(
-                    messages[0]["content"],
-                    "Original\n\nAdditional\n\nNew state"
-                );
+                assert_eq!(messages[0]["content"], collapsed);
             }
             assert_eq!(std::fs::read_to_string(&source).unwrap(), journal);
         }
