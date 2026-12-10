@@ -248,7 +248,12 @@ pub struct Snapshot {
     pub version: u64,
 }
 
+#[cfg(test)]
+thread_local! { static SCAN_DECODE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 pub(crate) fn decode_entry(key: &[u8], entry: durable_store::Entry) -> Result<Snapshot, Error> {
+    #[cfg(test)]
+    SCAN_DECODE_COUNT.with(|count| count.set(count.get() + 1));
     if entry.value.len() > MAX_DISCOVERY_RECORD_BYTES {
         return Err(Error::Limit);
     }
@@ -276,13 +281,31 @@ pub(crate) struct PlacementTicket {
     pub request_id: Uuid,
 }
 
+/// Per-Harness-family scan evidence; only unfinished identities are retained.
+#[derive(Default)]
+pub(crate) struct SummaryScanCache {
+    boundary: Option<u64>,
+    live: std::collections::BTreeMap<Uuid, u64>,
+}
+
 pub struct SummaryStore<'a> {
     store: &'a Store,
+    cache: Option<&'a std::sync::Mutex<SummaryScanCache>>,
 }
 impl<'a> SummaryStore<'a> {
     pub fn new(store: &'a Store) -> Self {
-        Self { store }
+        Self { store, cache: None }
     }
+    pub(crate) fn with_cache(
+        store: &'a Store,
+        cache: &'a std::sync::Mutex<SummaryScanCache>,
+    ) -> Self {
+        Self {
+            store,
+            cache: Some(cache),
+        }
+    }
+
     fn key(id: Uuid) -> Vec<u8> {
         [PREFIX, id.as_bytes()].concat()
     }
@@ -450,6 +473,9 @@ impl<'a> SummaryStore<'a> {
         &self,
         mut visit: impl FnMut(Snapshot) -> Result<(), Error>,
     ) -> Result<usize, Error> {
+        if let Some(cache) = self.cache {
+            return self.visit_unfinished_cached(cache, visit);
+        }
         let mut unfinished = 0usize;
         self.store
             .visit_prefixes_bounded(
@@ -471,6 +497,95 @@ impl<'a> SummaryStore<'a> {
                 other => other,
             })?;
         Ok(unfinished)
+    }
+
+    fn visit_unfinished_cached(
+        &self,
+        cache: &std::sync::Mutex<SummaryScanCache>,
+        mut visit: impl FnMut(Snapshot) -> Result<(), Error>,
+    ) -> Result<usize, Error> {
+        // Always acquire the cache before Store; do not call back into either.
+        let mut cache = cache
+            .lock()
+            .map_err(|_| Error::Store(durable_store::Error::LockPoisoned))?;
+        let (boundary, live, records) = self
+            .store
+            .with_read_snapshot(|snapshot| -> Result<_, Error> {
+                let mut live = std::collections::BTreeMap::new();
+                let mut full =
+                    cache.boundary.is_none() || cache.live.len() > MAX_DISCOVERY_OPERATIONS;
+                if !full {
+                    for (&id, &version) in &cache.live {
+                        let key = Self::key(id);
+                        if let Some(entry) =
+                            snapshot.get_bounded(&key, MAX_DISCOVERY_RECORD_BYTES)?
+                            && entry.version == version
+                        {
+                            live.insert(id, version);
+                        }
+                    }
+                    let result = snapshot.visit_current_prefix_puts_bounded(
+                        PREFIX,
+                        cache.boundary.unwrap(),
+                        PREFIX.len() + 16,
+                        MAX_DISCOVERY_RECORD_BYTES,
+                        |key, entry| -> Result<(), Error> {
+                            let record = decode_entry(&key, entry)?;
+                            if !record.operation.is_terminal_for_scan()? {
+                                live.insert(record.operation.id, record.version);
+                                if live.len() > MAX_DISCOVERY_OPERATIONS {
+                                    return Err(Error::Limit);
+                                }
+                            }
+                            Ok(())
+                        },
+                    )?;
+                    full = result.is_none();
+                }
+                if full {
+                    live.clear();
+                    snapshot.visit_prefixes_bounded(
+                        &[(PREFIX, PREFIX.len() + 16, MAX_DISCOVERY_RECORD_BYTES)],
+                        |key, entry| -> Result<(), Error> {
+                            let record = decode_entry(&key, entry)?;
+                            if !record.operation.is_terminal_for_scan()? {
+                                live.insert(record.operation.id, record.version);
+                                if live.len() > MAX_DISCOVERY_OPERATIONS {
+                                    return Err(Error::Limit);
+                                }
+                            }
+                            Ok(())
+                        },
+                    )?;
+                }
+                let mut records = Vec::with_capacity(live.len());
+                for (&id, &version) in &live {
+                    let key = Self::key(id);
+                    let entry = snapshot
+                        .get_bounded(&key, MAX_DISCOVERY_RECORD_BYTES)?
+                        .ok_or(Error::InvalidRecord)?;
+                    if entry.version != version {
+                        return Err(Error::InvalidRecord);
+                    }
+                    let record = decode_entry(&key, entry)?;
+                    if record.operation.is_terminal_for_scan()? {
+                        return Err(Error::InvalidRecord);
+                    }
+                    records.push(record);
+                }
+                Ok((snapshot.put_version()?, live, records))
+            })
+            .map_err(|error| match error {
+                Error::Store(durable_store::Error::InvalidSnapshot) => Error::Limit,
+                other => other,
+            })?;
+        let count = records.len();
+        for record in records {
+            visit(record)?;
+        }
+        cache.boundary = Some(boundary);
+        cache.live = live;
+        Ok(count)
     }
 
     /// List all unfinished records after validating the entire history.
@@ -1137,6 +1252,91 @@ mod tests {
     }
     fn snapshot(s: &SummaryStore<'_>, id: Uuid) -> Snapshot {
         s.get(id).unwrap().unwrap()
+    }
+
+    #[test]
+    fn cached_discovery_does_not_decode_unchanged_terminal_history() {
+        let store = Store::memory().unwrap();
+        let cache = std::sync::Mutex::new(SummaryScanCache::default());
+        let summaries = SummaryStore::with_cache(&store, &cache);
+        let session = Uuid::new_v4();
+        for n in 1..=129u128 {
+            let id = Uuid::from_u128(n);
+            summaries.create(id, session, preparation()).unwrap();
+            let record = summaries.get(id).unwrap().unwrap();
+            summaries.begin_abort(id, record.version).unwrap();
+            let record = summaries.get(id).unwrap().unwrap();
+            summaries.finish_abort(id, record.version, None).unwrap();
+        }
+        SCAN_DECODE_COUNT.with(|count| count.set(0));
+        assert!(summaries.list().unwrap().is_empty());
+        assert_eq!(SCAN_DECODE_COUNT.with(|count| count.get()), 129);
+        SCAN_DECODE_COUNT.with(|count| count.set(0));
+        assert!(summaries.list().unwrap().is_empty());
+        assert_eq!(SCAN_DECODE_COUNT.with(|count| count.get()), 0);
+    }
+
+    #[test]
+    fn cached_discovery_tracks_changes_and_keeps_previous_evidence_on_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let store = Store::open(&path).unwrap();
+        let other = Store::open(&path).unwrap();
+        let cache = std::sync::Mutex::new(SummaryScanCache::default());
+        let summaries = SummaryStore::with_cache(&store, &cache);
+        let session = Uuid::new_v4();
+        let id = Uuid::new_v4();
+        let writer = SummaryStore::new(&other);
+        writer.create(id, session, preparation()).unwrap();
+        assert_eq!(summaries.list().unwrap().len(), 1);
+        let initial = cache.lock().unwrap().boundary;
+        let record = writer.get(id).unwrap().unwrap();
+        writer.begin_abort(id, record.version).unwrap();
+        let record = writer.get(id).unwrap().unwrap();
+        writer.finish_abort(id, record.version, None).unwrap();
+        assert!(summaries.list().unwrap().is_empty());
+        assert!(cache.lock().unwrap().live.is_empty());
+        let prior = cache.lock().unwrap().boundary;
+        assert!(prior > initial);
+        let bad = SummaryStore::key(Uuid::new_v4());
+        other
+            .commit(
+                &[],
+                &[Mutation::Put {
+                    key: bad.clone(),
+                    value: b"not json".to_vec(),
+                }],
+            )
+            .unwrap();
+        assert!(summaries.list().is_err());
+        assert_eq!(cache.lock().unwrap().boundary, prior);
+        other.commit(&[], &[Mutation::Delete { key: bad }]).unwrap();
+        assert!(summaries.list().unwrap().is_empty());
+        let newer = Uuid::new_v4();
+        writer.create(newer, session, preparation()).unwrap();
+        assert_eq!(summaries.list().unwrap()[0].operation.id(), newer);
+        other
+            .commit(
+                &[],
+                &[Mutation::Delete {
+                    key: SummaryStore::key(newer),
+                }],
+            )
+            .unwrap();
+        assert!(summaries.list().unwrap().is_empty());
+        writer.create(newer, session, preparation()).unwrap();
+        assert_eq!(summaries.list().unwrap()[0].operation.id(), newer);
+        let gap_id = Uuid::new_v4();
+        writer.create(gap_id, session, preparation()).unwrap();
+        let gap = other.put_version().unwrap();
+        let raw = rusqlite::Connection::open(&path).unwrap();
+        raw.execute(
+            "DELETE FROM durable_commit_versions WHERE version=?1",
+            [gap],
+        )
+        .unwrap();
+        assert_eq!(summaries.list().unwrap().len(), 2);
+        assert_eq!(cache.lock().unwrap().boundary, Some(gap));
     }
 
     #[test]

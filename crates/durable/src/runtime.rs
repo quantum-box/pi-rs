@@ -4118,6 +4118,7 @@ pub struct Harness {
     // Shared only inside this Harness family; no identity or secret is persisted.
     provider_adapter_pin: Arc<std::sync::Mutex<Option<Arc<dyn crate::model::ProviderAdapter>>>>,
     summary_provider: Option<SummaryProviderIdentity>,
+    summary_scan_cache: Arc<std::sync::Mutex<crate::summary_store::SummaryScanCache>>,
     extensions: Arc<std::sync::RwLock<crate::extension::Registry>>,
     extension_selection_gate: Arc<std::sync::Mutex<()>>,
     extension_start_gates: Arc<crate::extension::SelectionStartGates>,
@@ -5721,6 +5722,7 @@ impl Harness {
             provider_adapter: None,
             provider_adapter_pin: Arc::new(std::sync::Mutex::new(None)),
             summary_provider: None,
+            summary_scan_cache: Arc::new(std::sync::Mutex::new(Default::default())),
             extensions: Arc::new(std::sync::RwLock::new(crate::extension::Registry::default())),
             extension_selection_gate: Arc::new(std::sync::Mutex::new(())),
             extension_start_gates: Arc::new(crate::extension::SelectionStartGates::default()),
@@ -5752,6 +5754,7 @@ impl Harness {
             provider_adapter: self.provider_adapter.clone(),
             provider_adapter_pin: self.provider_adapter_pin.clone(),
             summary_provider: self.summary_provider.clone(),
+            summary_scan_cache: self.summary_scan_cache.clone(),
             extensions: self.extensions.clone(),
             extension_selection_gate: self.extension_selection_gate.clone(),
             extension_start_gates: self.extension_start_gates.clone(),
@@ -17770,7 +17773,7 @@ impl Harness {
                 })
                 .collect();
             let (summary_checks, summary_mutations) =
-                crate::summary_store::SummaryStore::new(store)
+                crate::summary_store::SummaryStore::with_cache(store, &self.summary_scan_cache)
                     .prepare_owned_abort(&conversations, &pending_writes)
                     .map_err(|error| {
                         if matches!(error, crate::summary_store::Error::Store(_)) {
@@ -19311,7 +19314,10 @@ impl Harness {
             }
         }
         // Keep the conversation marked until all owned cleanup has finished.
-        let summaries = crate::summary_store::SummaryStore::new(self.owner.store())
+        let summaries = crate::summary_store::SummaryStore::with_cache(
+            self.owner.store(),
+            &self.summary_scan_cache,
+        )
             .list()
             .map_err(|e| Error::Invalid(format!("summary abort lookup: {e}")))?;
         if let Some(summary) = summaries.into_iter().find(|s| {
@@ -25011,7 +25017,10 @@ impl Scheduler {
         };
         let ids = harness.conversations()?;
         let (summaries, summary_blocked) = if let Some(identity) = &summary_provider {
-            crate::summary_store::SummaryStore::new(harness.owner.store())
+            crate::summary_store::SummaryStore::with_cache(
+                harness.owner.store(),
+                &harness.summary_scan_cache,
+            )
                 .discover(identity)
                 .map_err(|e| Error::Invalid(format!("summary discovery: {e}")))?
         } else {
@@ -26487,7 +26496,10 @@ impl Scheduler {
             .clone()
             .ok_or_else(|| Error::Invalid("summary provider identity is not configured".into()))?;
         if auto_place {
-            crate::summary_store::SummaryStore::new(self.harness.owner.store())
+            crate::summary_store::SummaryStore::with_cache(
+                self.harness.owner.store(),
+                &self.harness.summary_scan_cache,
+            )
                 .ensure_creation_capacity()
                 .map_err(|e| self.summary_store_error(e))?;
         }
