@@ -5924,8 +5924,9 @@ nonce. Google binds the refresh token to a DPoP key generated at sign-in.
 Workbench saves the credential in its private `auth.json` and refreshes it
 before expiry. A client ID change requires signing in again. For a remote
 terminal, use `pi auth login google-ai-ultra --no-browser` and paste the full
-redirect URL into the masked prompt. `pi auth logout google-ai-ultra`
-removes the local credential.
+redirect URL. The prompt masks the redirect to keep the authorization code
+out of terminal scrollback. `pi auth logout google-ai-ultra` removes the local
+credential.
 
 Model requests use the app's `app/version` User-Agent and send the access
 token directly to Google's per-user quota endpoint. Workbench reserves these

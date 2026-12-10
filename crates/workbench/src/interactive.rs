@@ -809,11 +809,17 @@ struct PendingThinking {
 
 enum RemoteEvent {
     Notice(String),
-    DeviceCode { url: String, code: String },
+    DeviceCode {
+        url: String,
+        code: String,
+    },
     OpenRouterCode(tokio::sync::oneshot::Sender<String>),
     AnthropicCode(tokio::sync::oneshot::Sender<String>),
     CodexCode(tokio::sync::oneshot::Sender<String>),
-    GoogleAiUltraRedirect(super::google_ai_ultra_auth::ManualRedirect),
+    GoogleAiUltraRedirect {
+        authorization_url: reqwest::Url,
+        input: super::google_ai_ultra_auth::ManualRedirect,
+    },
     ForgetModelKey(&'static str),
     RefreshModelKeys,
     Finished(Result<Vec<String>>),
@@ -8156,12 +8162,19 @@ pub(super) async fn run(
                     ));
                     dirty = true;
                 }
-                Ok(RemoteEvent::GoogleAiUltraRedirect(sender)) => {
+                Ok(RemoteEvent::GoogleAiUltraRedirect {
+                    authorization_url,
+                    input,
+                }) => {
                     view.local_editor = Some((
-                        LocalEditor::GoogleAiUltraRedirect(Some(sender)),
-                        crate::ui::dialog::Dialog::secret(
-                            "Paste the Google redirect URL if the browser is on another machine"
-                                .into(),
+                        LocalEditor::GoogleAiUltraRedirect(Some(input)),
+                        crate::ui::dialog::Dialog::masked_input(
+                            "Sign in with Google (AI Ultra)".into(),
+                            "Paste the final redirect URL if the browser is on another machine",
+                            Some(format!(
+                                "{}\nContinue with Google: {authorization_url}",
+                                super::google_ai_ultra_auth::SIGN_IN_TERMS,
+                            )),
                         ),
                     ));
                     dirty = true;
@@ -10731,11 +10744,11 @@ fn start_google_ai_ultra_login(view: &mut View, args: &Cli) -> Result<()> {
                 let _ = sender.send(RemoteEvent::Notice(format!(
                     "Continue with Google in your browser: {url}"
                 )));
-                let _ = sender.send(RemoteEvent::Notice(
-                    google_ai_ultra_auth::SIGN_IN_TERMS.into(),
-                ));
                 let (send, receive) = tokio::sync::oneshot::channel();
-                let _ = sender.send(RemoteEvent::GoogleAiUltraRedirect(send));
+                let _ = sender.send(RemoteEvent::GoogleAiUltraRedirect {
+                    authorization_url: url.clone(),
+                    input: send,
+                });
                 Some(receive)
             })
             .await?;
