@@ -86,6 +86,16 @@ pub struct OwnedStore {
     summary_fences: Mutex<HashMap<Uuid, Weak<tokio::sync::Mutex<()>>>>,
 }
 
+/// SQLite page counts observed before and after owned maintenance.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SqliteSpaceReclamation {
+    pub pages_before: u64,
+    pub pages_after: u64,
+    /// A pinned reader can prevent the WAL from being truncated after VACUUM.
+    pub wal_truncated: bool,
+}
+
 // Dropped after `store`: explicitly unlock the shared open file description so
 // a child temporarily between fork and exec cannot retain an abandoned lock.
 pub(crate) struct OwnerLock {
@@ -227,6 +237,35 @@ impl OwnedStore {
         }
     }
 
+    /// Rebuild the database if SQLite has freed pages left by committed retention
+    /// or packing, then checkpoint and truncate the WAL when readers allow it.
+    ///
+    /// This blocking maintenance call preserves keys, versions, commit evidence,
+    /// and document revisions. Run it with the scheduler stopped. SQLite may
+    /// need additional disk space for the rebuild. The ownership protocol still
+    /// excludes direct writers. If a reader pins the WAL, the rebuild may
+    /// succeed before truncation becomes possible; retry after the reader exits.
+    #[cfg(unix)]
+    pub fn reclaim_unused_sqlite_pages(&mut self) -> Result<SqliteSpaceReclamation, crate::Error> {
+        let conn = self
+            .store
+            .connection
+            .get_mut()
+            .map_err(|_| crate::Error::LockPoisoned)?;
+        let pages_before = conn.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+        let free_pages: u64 = conn.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
+        if free_pages != 0 {
+            conn.execute_batch("VACUUM")?;
+        }
+        let pages_after = conn.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+        let busy: u64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+        Ok(SqliteSpaceReclamation {
+            pages_before,
+            pages_after,
+            wal_truncated: busy == 0,
+        })
+    }
+
     pub fn store(&self) -> &Store {
         &self.store
     }
@@ -286,6 +325,156 @@ mod inherited_lock_tests {
             drop(reopened);
             drop(inherited);
         }
+    }
+
+    #[test]
+    fn reclaiming_freed_pages_preserves_historical_versions_and_cuts() {
+        use crate::Mutation;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.sqlite");
+        let mut owned = OwnedStore::open(&path).unwrap();
+        let id = Uuid::from_u128(1);
+        let doc = format!("durable/document/{id}/profile").into_bytes();
+        let root = format!("runtime/conversation/{id}").into_bytes();
+        let prefix = format!("runtime/fork/{id}/").into_bytes();
+        let cut = format!("runtime/fork/{id}/{:020}", 1).into_bytes();
+        let expired = b"maintenance-expired-payload".to_vec();
+        let put = |key: &[u8], value: &[u8]| Mutation::Put {
+            key: key.to_vec(),
+            value: value.to_vec(),
+        };
+
+        owned
+            .store()
+            .commit(&[], &[put(&doc, b"original")])
+            .unwrap();
+        let first_document = owned.store().get(&doc).unwrap().unwrap();
+        owned
+            .store()
+            .commit(
+                &[],
+                &[
+                    put(&root, br#"{"phase":"idle"}"#),
+                    put(&cut, br#"{"phase":"idle"}"#),
+                    put(&expired, &vec![b'x'; 1024 * 1024]),
+                ],
+            )
+            .unwrap();
+        let root_version = owned.store().get(&root).unwrap().unwrap().version;
+        let recorded_cut = owned.store().get(&cut).unwrap().unwrap();
+        let fork_commit = owned
+            .store()
+            .commit_for_version(&root, root_version)
+            .unwrap()
+            .unwrap();
+        let cut_revision = owned.store().document_cut(&cut).unwrap().unwrap();
+        owned
+            .store()
+            .commit(
+                &[],
+                &[
+                    put(&doc, b"updated"),
+                    Mutation::Delete {
+                        key: expired.clone(),
+                    },
+                ],
+            )
+            .unwrap();
+        let revision_before = owned.store().document_snapshot().unwrap();
+        let sequence_before = owned.store().commit_sequence().unwrap();
+        let version_before = owned.store().put_version().unwrap();
+        let mut next_updates = owned.store().subscribe_commits().unwrap();
+        assert_eq!(next_updates.current(), sequence_before);
+        owned
+            .store()
+            .connection
+            .lock()
+            .unwrap()
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+            .unwrap();
+        let file_before = std::fs::metadata(&path).unwrap().len();
+
+        let stats = owned.reclaim_unused_sqlite_pages().unwrap();
+        assert!(stats.pages_before > stats.pages_after, "{stats:?}");
+        assert!(stats.wal_truncated, "{stats:?}");
+        assert!(std::fs::metadata(&path).unwrap().len() < file_before);
+        assert_eq!(next_updates.current(), sequence_before);
+        drop(owned);
+
+        let reopened = OwnedStore::open(&path).unwrap();
+        let store = reopened.store();
+        assert_eq!(store.get(&cut).unwrap(), Some(recorded_cut));
+        assert!(store.get(&expired).unwrap().is_none());
+        assert_eq!(store.document_cut(&cut).unwrap(), Some(cut_revision));
+        assert_eq!(
+            store.document_at(&doc, cut_revision).unwrap(),
+            Some(first_document)
+        );
+        assert!(store
+            .runtime_snapshot_exact_at(&root, &prefix, &cut, fork_commit)
+            .unwrap());
+        assert_eq!(store.document_snapshot().unwrap(), revision_before);
+        assert_eq!(store.commit_sequence().unwrap(), sequence_before);
+        assert_eq!(store.put_version().unwrap(), version_before);
+        #[cfg(feature = "experimental-graph-revision")]
+        {
+            let legacy = rusqlite::Connection::open(&path).unwrap();
+            let e = legacy
+                .execute(
+                    "UPDATE durable_store_entries SET value=x'00' WHERE key=?1",
+                    [&root],
+                )
+                .unwrap_err();
+            assert!(e.to_string().contains("pi_graph_protocol_v4"));
+        }
+        store.commit(&[], &[put(b"after-vacuum", b"ok")]).unwrap();
+        assert_eq!(store.put_version().unwrap(), version_before + 1);
+    }
+
+    #[test]
+    fn reclamation_reports_when_a_reader_pins_the_wal() {
+        use crate::Mutation;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pinned.sqlite");
+        let mut owned = OwnedStore::open(&path).unwrap();
+        let key = b"maintenance-record";
+        let put = |value: &[u8]| Mutation::Put {
+            key: key.to_vec(),
+            value: value.to_vec(),
+        };
+        owned.store().commit(&[], &[put(b"before")]).unwrap();
+        let reader = rusqlite::Connection::open(&path).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        let read_value = || {
+            reader
+                .query_row(
+                    "SELECT value FROM durable_store_entries WHERE key=?1",
+                    [key],
+                    |r| r.get::<_, Vec<u8>>(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(read_value(), b"before");
+        owned.store().commit(&[], &[put(b"after")]).unwrap();
+        owned
+            .store()
+            .connection
+            .lock()
+            .unwrap()
+            .busy_timeout(std::time::Duration::ZERO)
+            .unwrap();
+
+        let first = owned.reclaim_unused_sqlite_pages().unwrap();
+        assert!(!first.wal_truncated, "{first:?}");
+        assert_eq!(read_value(), b"before");
+
+        reader.execute_batch("ROLLBACK").unwrap();
+        drop(reader);
+        let second = owned.reclaim_unused_sqlite_pages().unwrap();
+        assert!(second.wal_truncated, "{second:?}");
+        assert_eq!(owned.store().get(key).unwrap().unwrap().value, b"after");
     }
 
     #[test]

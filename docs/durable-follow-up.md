@@ -46,6 +46,8 @@ pi --durable --tui --db durable.sqlite \
 
 SDK の `Scheduler::start_published_checkpointable_progress_retention` は、以後の公開済みチェックポイント途中出力を別レコードに保存する形式をデータベースに記録する。同じ終了タスクと本文を指定期間観測した後に本文を回収し、履歴には期限切れの記録を残す。形式の有効化後は対応するバイナリを使用する。再起動後にスケジューラーの回収処理を再設定すると、保存済みの期限判定を引き継ぐ。
 
+Unix ではスケジューラーを閉じてから `durable_store::owner::OwnedStore` で DB を開き、`reclaim_unused_sqlite_pages` を呼び出せる。期限切れの回収で SQLite に空きページができていれば DB を再構築し、履歴のカーソル、コミット、文書リビジョン、フォークの参照を保つ。戻り値で前後のページ数と WAL を切り詰められたかを確認できる。WAL を保持中の読み取り接続がある場合は、接続の終了後に再試行できる。再構築の作業容量を確保してから実行する。
+
 ### マージ後のCI確認
 
 - 強制終了後の復旧テストの競合を [PR #734](https://github.com/quantum-box/pi-rs/pull/734) で修正して `main` に取り込んだ。対象 PR は Linux、macOS、Windows の [ネイティブ CI](https://github.com/quantum-box/pi-rs/actions/runs/45651834900) を通過した。
