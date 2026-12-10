@@ -409,7 +409,16 @@ impl Store {
                     match existing {
                         Some(sql) if sql == definition => (),
                         Some(_) => return Err(Error::InvalidSnapshot),
-                        None => tx.execute_batch(&definition)?,
+                        None => {
+                            tx.execute_batch(&definition)?;
+                            #[cfg(all(test, unix))]
+                            if let Some(path) = std::env::var_os("PI_INDEX_KILL_READY") {
+                                use std::io::Read;
+                                std::fs::write(path, name).unwrap();
+                                let mut input = [0];
+                                let _ = std::io::stdin().read_exact(&mut input);
+                            }
+                        }
                     }
                     tx
                 }
@@ -493,6 +502,215 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "child fixture: parent kills the open index transaction"]
+    fn index_kill_child() {
+        let path = std::env::var_os("PI_INDEX_KILL_DB").unwrap();
+        let scope = std::env::var("PI_INDEX_KILL_SCOPE").unwrap();
+        let store = Store::open(path).unwrap();
+        if scope == "transcript" {
+            let cursor = store.transcript_packing_start().unwrap();
+            store.pack_transcript_history(&cursor, 1).unwrap();
+        } else {
+            let cursor = store.fork_snapshot_packing_due(120, 20).unwrap().unwrap();
+            store.pack_fork_snapshot_history(&cursor, 1).unwrap();
+        }
+        panic!("parent did not kill during the index transaction");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn killed_initial_index_creation_reopens_and_preserves_history() {
+        use std::{
+            process::{Command, Stdio},
+            thread,
+            time::{Duration, Instant},
+        };
+        struct ChildGuard(std::process::Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while Instant::now() < deadline {
+                    match self.0.try_wait() {
+                        Ok(None) => thread::sleep(Duration::from_millis(10)),
+                        _ => break,
+                    }
+                }
+            }
+        }
+        for scope in ["transcript", "fork"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("store.sqlite");
+            let ready = dir.path().join("index-ready");
+            let transcript = key_for(Uuid::from_u128(1));
+            let fork = format!("runtime/fork/{}/{:020}", Uuid::from_u128(2), 1).into_bytes();
+            let bytes = vec![b'x'; 8192];
+            let store = Store::open(&path).unwrap();
+            store
+                .commit(
+                    &[],
+                    &[
+                        Mutation::Put {
+                            key: transcript.clone(),
+                            value: bytes.clone(),
+                        },
+                        Mutation::Put {
+                            key: fork.clone(),
+                            value: bytes.clone(),
+                        },
+                    ],
+                )
+                .unwrap();
+            let before_transcript = store
+                .get_transcript_entry(&transcript, None)
+                .unwrap()
+                .unwrap();
+            let before_fork = store.get(&fork).unwrap().unwrap();
+            let transcript_commit = store
+                .commit_for_version(&transcript, before_transcript.version)
+                .unwrap();
+            let fork_commit = store
+                .commit_for_version(&fork, before_fork.version)
+                .unwrap();
+            let fork_cut = store
+                .document_cut_for_version(&fork, before_fork.version)
+                .unwrap();
+            assert!(fork_cut.is_some());
+            assert!(store.fork_snapshot_packing_due(100, 20).unwrap().is_none());
+            assert!(store.fork_snapshot_packing_due(120, 20).unwrap().is_some());
+            drop(store);
+            let mut child = ChildGuard(
+                Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "transcript_packing::tests::index_kill_child",
+                        "--ignored",
+                        "--nocapture",
+                    ])
+                    .env("PI_INDEX_KILL_DB", &path)
+                    .env("PI_INDEX_KILL_READY", &ready)
+                    .env("PI_INDEX_KILL_SCOPE", scope)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .spawn()
+                    .unwrap(),
+            );
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !ready.exists() {
+                assert!(
+                    child.0.try_wait().unwrap().is_none(),
+                    "child exited before index boundary"
+                );
+                assert!(
+                    Instant::now() < deadline,
+                    "child never reached index boundary"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+            let index = if scope == "transcript" {
+                "pi_transcript_packing_version_v1"
+            } else {
+                "pi_fork_packing_version_v1"
+            };
+            assert_eq!(std::fs::read_to_string(&ready).unwrap(), index);
+            let contender = rusqlite::Connection::open(&path).unwrap();
+            contender.busy_timeout(Duration::ZERO).unwrap();
+            assert!(contender.execute_batch("BEGIN IMMEDIATE").is_err());
+            drop(contender);
+            child.0.kill().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                if let Some(status) = child.0.try_wait().unwrap() {
+                    assert!(!status.success());
+                    break;
+                }
+                assert!(Instant::now() < deadline, "killed child did not exit");
+                thread::sleep(Duration::from_millis(10));
+            }
+            let raw = rusqlite::Connection::open(&path).unwrap();
+            assert_eq!(
+                raw.query_row(
+                    "SELECT count(*) FROM sqlite_schema WHERE type='index' AND name=?1",
+                    [index],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+                0
+            );
+            assert_eq!(
+                raw.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
+                    .unwrap(),
+                "ok"
+            );
+            drop(raw);
+            let store = Store::open(&path).unwrap();
+            if scope == "transcript" {
+                let cursor = store.transcript_packing_start().unwrap();
+                assert_eq!(store.pack_transcript_history(&cursor, 8).unwrap().packed, 1);
+            } else {
+                let cursor = store.fork_snapshot_packing_due(120, 20).unwrap().unwrap();
+                assert_eq!(
+                    store.pack_fork_snapshot_history(&cursor, 8).unwrap().packed,
+                    1
+                );
+            }
+            assert_eq!(
+                store
+                    .get_transcript_entry(&transcript, None)
+                    .unwrap()
+                    .unwrap(),
+                before_transcript
+            );
+            assert_eq!(store.get(&fork).unwrap().unwrap(), before_fork);
+            assert_eq!(
+                store
+                    .commit_for_version(&transcript, before_transcript.version)
+                    .unwrap(),
+                transcript_commit
+            );
+            assert_eq!(
+                store
+                    .commit_for_version(&fork, before_fork.version)
+                    .unwrap(),
+                fork_commit
+            );
+            assert_eq!(
+                store
+                    .document_cut_for_version(&fork, before_fork.version)
+                    .unwrap(),
+                fork_cut
+            );
+            drop(store);
+            let reopened = Store::open(&path).unwrap();
+            assert_eq!(
+                reopened
+                    .get_transcript_entry(&transcript, None)
+                    .unwrap()
+                    .unwrap(),
+                before_transcript
+            );
+            assert_eq!(reopened.get(&fork).unwrap().unwrap(), before_fork);
+            assert_eq!(
+                reopened
+                    .document_cut_for_version(&fork, before_fork.version)
+                    .unwrap(),
+                fork_cut
+            );
+            let conn = reopened.connection.lock().unwrap();
+            assert_eq!(
+                conn.query_row(
+                    "SELECT count(*) FROM sqlite_schema WHERE type='index' AND name=?1",
+                    [index],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+                1
+            );
+        }
+    }
 
     #[test]
     fn indexed_scan_is_bounded_and_includes_untracked_rows() {
