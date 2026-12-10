@@ -2345,6 +2345,10 @@ click opens the existing Radius sign-in methods when Radius has no configured
 credential. With credentials, confirm dismisses the intro. The cancel and
 clear bindings play the rewind, and a second dismissal returns immediately.
 Regular terminal mode does not claim the first fullscreen introduction.
+Startup extension prompts take priority. If the settings file is locked, the
+terminal stays responsive and retries saving the marker while the session
+remains open. Native draws the morph in half-block cells over the current
+theme background. [Pinned Pi Radius intro](https://github.com/earendil-works/pi/commit/cc2a1db9)
 
 Confirming a theme from settings requests fresh terminal colors, including
 when reselecting a fixed theme. A preview uses the last reported colors.

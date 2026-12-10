@@ -702,9 +702,10 @@ fn read_terminal_until(
         }
         std::thread::sleep(Duration::from_millis(5));
     }
+    let tail = output.len().saturating_sub(8192);
     panic!(
-        "terminal did not render {expected}: {}{}",
-        String::from_utf8_lossy(&output),
+        "terminal did not render {expected}. Last output: {}{}",
+        String::from_utf8_lossy(&output[tail..]),
         diagnostic()
     );
 }
@@ -720,27 +721,28 @@ fn spawn_auth_login(root: &std::path::Path, args: &[&str]) -> (File, File, Proce
     spawn_child_pty(&mut command)
 }
 
-fn radius_intro_command(home: &std::path::Path, mode: &str) -> Command {
+fn radius_intro_pty_command(home: &std::path::Path, mode: &str) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
     command
         .current_dir(home)
         .env_clear()
         .env("PI_RS_HOME", home)
         .env("TERM", "xterm-256color")
-        .args([
-            "--tui-mode",
-            mode,
-            "--offline",
-            "--no-trust",
-            "--no-mcp",
-            "--no-extensions",
-            "--provider",
-            "ollama",
-            "--model",
-            "fixture",
-            "--endpoint",
-            "http://127.0.0.1:9",
-        ]);
+        .args(["--tui-mode", mode, "--offline", "--no-trust", "--no-mcp"]);
+    command
+}
+
+fn radius_intro_command(home: &std::path::Path, mode: &str) -> Command {
+    let mut command = radius_intro_pty_command(home, mode);
+    command.args([
+        "--no-extensions",
+        "--provider",
+        "ollama",
+        "--model",
+        "fixture",
+        "--endpoint",
+        "http://127.0.0.1:9",
+    ]);
     command
 }
 
@@ -757,9 +759,9 @@ fn fullscreen_radius_intro_plays_once_and_can_open_the_login_picker() {
         let mut command = radius_intro_command(home.path(), "regular");
         let (mut master, _slave, _child) = spawn_child_pty_with_initial_settings(&mut command);
         output_until(&mut master, |text| text.contains("Enter to send"));
-        master.write_all(b"/radius\r/help\r").unwrap();
+        master.write_all(b"/radius\r").unwrap();
         output_until(&mut master, |text| {
-            text.contains("Shift+Enter inserts a newline")
+            text.contains("Unknown command. Use /help.")
         });
         assert!(!fixture_radius_intro_seen(home.path()));
     }
@@ -792,6 +794,142 @@ fn radius_command_replays_the_intro_and_confirm_closes_it_for_a_configured_provi
     output_until(&mut master, |text| text.contains("extends your Pi"));
     master.write_all(b"\r").unwrap();
     output_until(&mut master, |text| text.contains("Enter to send"));
+}
+
+fn radius_intro_yields_to_a_draft_typed_during_startup() {
+    let home = tempfile::tempdir().unwrap();
+    let extension = write_ui_extension_script(
+        home.path(),
+        &ui_extension_fixture_script(
+            r#"
+if event['type'] == 'session_start':
+    import time
+    from pathlib import Path
+    Path('radius-startup-waiting').touch()
+    deadline = time.monotonic() + 15
+    while not Path('radius-startup-release').exists():
+        assert time.monotonic() < deadline, 'fixture did not release startup'
+        time.sleep(0.01)
+    notify('Radius draft fixture released startup')
+"#,
+            "",
+        ),
+    );
+    let mut command = radius_intro_command(home.path(), "fullscreen");
+    command
+        .env(
+            "PATH",
+            std::env::var_os("PATH").expect("PATH for the Python fixture"),
+        )
+        .arg("--extension")
+        .arg(extension);
+    let (mut master, _slave, _child) = spawn_child_pty_with_initial_settings(&mut command);
+    output_until(&mut master, |text| {
+        assert!(
+            !fixture_radius_intro_seen(home.path()),
+            "the intro was marked seen while the startup hook was still waiting"
+        );
+        text.contains("Enter to send") && home.path().join("radius-startup-waiting").is_file()
+    });
+    master.write_all(b"draft before readiness").unwrap();
+    output_until(&mut master, |text| text.contains("draft before readiness"));
+
+    std::fs::write(home.path().join("radius-startup-release"), b"release").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("Radius draft fixture released startup")
+    });
+    // Leave the draft alone while the worker publishes backend_ready and the
+    // terminal gets a chance to render the first-run intro.
+    let observe_until = Instant::now() + Duration::from_millis(750);
+    output_until(&mut master, |text| {
+        assert!(!text.contains("extends your Pi"));
+        assert!(
+            !fixture_radius_intro_seen(home.path()),
+            "the automatic intro claimed a fullscreen start with an active draft"
+        );
+        Instant::now() >= observe_until
+    });
+    master.write_all(b" still editable").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("draft before readiness still editable")
+    });
+    assert!(!fixture_radius_intro_seen(home.path()));
+}
+
+fn radius_intro_can_be_dismissed_with_settings_locked() {
+    let home = tempfile::tempdir().unwrap();
+    let lock = File::options()
+        .write(true)
+        .create_new(true)
+        .open(home.path().join("settings.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let mut command = radius_intro_command(home.path(), "fullscreen");
+    let (mut master, _slave, _child) = spawn_child_pty_with_initial_settings(&mut command);
+    output_until(&mut master, |text| text.contains("extends your Pi"));
+    master.write_all(b"\x1b").unwrap();
+    output_until(&mut master, |text| text.contains("Enter to send"));
+    master.write_all(b"/help\r").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("Shift+Enter inserts a newline")
+    });
+    assert!(!fixture_radius_intro_seen(home.path()));
+    drop(lock);
+    output_until(&mut master, |_| fixture_radius_intro_seen(home.path()));
+}
+
+fn radius_intro_scopes_runtime_key_to_the_radius_route() {
+    let gateway = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", gateway.local_addr().unwrap());
+    // Radius probes /v1/config at startup. Refuse the connection immediately
+    // so the fixture exercises route selection without waiting on an idle socket.
+    drop(gateway);
+    let endpoint = format!("{origin}/messages");
+    for (provider, empty_radius_key) in
+        [("radius", false), ("anthropic", false), ("anthropic", true)]
+    {
+        let home = tempfile::tempdir().unwrap();
+        if empty_radius_key {
+            std::fs::write(
+                home.path().join("auth.json"),
+                serde_json::json!({
+                    "radius": {"type": "api_key", "key": "", "endpoint": &endpoint}
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+        let mut command = radius_intro_pty_command(home.path(), "fullscreen");
+        command.env("PI_RADIUS_GATEWAY", &origin).args([
+            "--no-extensions",
+            "--provider",
+            provider,
+            "--model",
+            "fixture",
+            "--endpoint",
+            &endpoint,
+            "--api-key",
+            "fixture-runtime-key",
+        ]);
+        let (mut master, _slave, _child) = spawn_child_pty(&mut command);
+        output_until(&mut master, |text| text.contains("Enter to send"));
+        master.write_all(b"/radius\r").unwrap();
+        output_until(&mut master, |text| text.contains("extends your Pi"));
+        master.write_all(b"\r").unwrap();
+        if provider == "radius" {
+            output_until(&mut master, |text| {
+                assert!(
+                    !text.contains("Sign in to Radius"),
+                    "a runtime key bound to the Radius gateway still offered sign-in"
+                );
+                text.contains("Enter to send")
+            });
+        } else {
+            output_until(&mut master, |text| text.contains("Sign in to Radius"));
+            master.write_all(b"\x1b").unwrap();
+            output_until(&mut master, |text| text.contains("Enter to send"));
+        }
+    }
 }
 
 fn spawn_child_pty(command: &mut Command) -> (File, File, Process) {
@@ -4029,6 +4167,14 @@ fn start_ui_extension(
     handler: &str,
     autocomplete: &str,
 ) -> (File, Process) {
+    start_ui_extension_script(
+        root,
+        args,
+        &ui_extension_fixture_script(handler, autocomplete),
+    )
+}
+
+fn ui_extension_fixture_script(handler: &str, autocomplete: &str) -> String {
     let fixture = r#"import json, sys
 if '--pi-rs-extension-v1' in sys.argv:
     request = json.load(sys.stdin)
@@ -4057,10 +4203,9 @@ def active():
 def notify(message):
     assert ui('notify', message=message) is None
 "#;
-    let script = format!(
+    format!(
         "#!/usr/bin/env python3\n{autocomplete}\n{fixture}{handler}\nprint(json.dumps({{'type':'complete','response':{{'Ok':None}}}}), flush=True)\n"
-    );
-    start_ui_extension_script(root, args, &script)
+    )
 }
 
 fn start_ui_extension_script(
@@ -4068,12 +4213,17 @@ fn start_ui_extension_script(
     args: &[&str],
     script: &str,
 ) -> (File, Process) {
+    let extension = write_ui_extension_script(root, script);
+    start_ui_extension_executable(root, args, &extension, "success")
+}
+
+fn write_ui_extension_script(root: &std::path::Path, script: &str) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
 
     let extension = root.join("theme-extension.py");
     std::fs::write(&extension, script).unwrap();
     std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
-    start_ui_extension_executable(root, args, &extension, "success")
+    extension
 }
 
 fn start_ui_extension_executable(
@@ -9707,6 +9857,9 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         terminal_streams_live_output_after_rejecting_prestart_summary,
         fullscreen_radius_intro_plays_once_and_can_open_the_login_picker,
         radius_command_replays_the_intro_and_confirm_closes_it_for_a_configured_provider,
+        radius_intro_yields_to_a_draft_typed_during_startup,
+        radius_intro_can_be_dismissed_with_settings_locked,
+        radius_intro_scopes_runtime_key_to_the_radius_route,
         rpc_prestart_abort_during_agent_start_hook_reports_no_agent_lifecycle,
         agent_start_fixture_process,
         durable_delayed_history_preserves_messages_and_startup_warning,

@@ -49,10 +49,16 @@ const FEATURES: &[&str] = &[
 ];
 const RAINBOW: &str = "free usage";
 
+pub(super) struct Timing {
+    pub logo: Duration,
+    pub captions: Duration,
+    pub caption_alpha: f64,
+}
+
 pub(super) fn frame(
     width: usize,
     height: usize,
-    elapsed: Duration,
+    timing: Timing,
     offer_login: bool,
     confirm_label: &str,
     cancel_label: &str,
@@ -62,7 +68,8 @@ pub(super) fn frame(
         return Vec::new();
     }
 
-    let time = elapsed.as_secs_f64();
+    let caption_time = timing.captions.as_secs_f64();
+    let caption_alpha = timing.caption_alpha.clamp(0.0, 1.0);
     let background = theme.color("background");
     let mut lines = vec![
         Line {
@@ -76,29 +83,38 @@ pub(super) fn frame(
     } else {
         (5, [5, 4, 2, 1])
     };
-    let art_rows = if height <= reserved && time <= TITLE_START {
+    let art_rows = if height <= reserved && caption_time <= TITLE_START {
         height
     } else {
         height.saturating_sub(reserved).max(1)
     };
-    draw_logo(&mut lines[..art_rows], width, time);
+    draw_logo(&mut lines[..art_rows], width, timing.logo.as_secs_f64());
 
-    let mut place = |offset, text: &str, reveal, alpha, style: &dyn Fn(usize) -> (Color, bool)| {
-        if let Some(row) = height.checked_sub(offset) {
-            draw_caption(&mut lines[row], width, text, reveal, alpha, time, style);
-        }
-    };
+    let mut place =
+        |offset, text: &str, reveal, alpha: f64, style: &dyn Fn(usize) -> (Color, bool)| {
+            if let Some(row) = height.checked_sub(offset) {
+                draw_caption(
+                    &mut lines[row],
+                    width,
+                    text,
+                    reveal,
+                    alpha.min(1.0) * caption_alpha,
+                    caption_time,
+                    style,
+                );
+            }
+        };
 
     let role = |name| (theme.color(name), theme.is_dim(name));
     place(
         title,
         "Radius extends your Pi",
-        progress(time, TITLE_START, TITLE_START + REVEAL),
+        progress(caption_time, TITLE_START, TITLE_START + REVEAL),
         1.0,
         &|at| {
             if at < "Radius".len() {
                 let palette = [BLUE, TEAL, GOLD, CORAL];
-                let phase = (at as f64 / 1.5 - time * 1.6).rem_euclid(4.0);
+                let phase = (at as f64 / 1.5 - caption_time * 1.6).rem_euclid(4.0);
                 let band = phase as usize;
                 let color = mix(
                     palette[band],
@@ -112,7 +128,7 @@ pub(super) fn frame(
         },
     );
 
-    if let Some((text, phase, remaining)) = feature_at(time) {
+    if let Some((text, phase, remaining)) = feature_at(caption_time) {
         let max_width = width.saturating_sub(4).clamp(1, 72);
         let rainbow = text.find(RAINBOW).map(|start| start..start + RAINBOW.len());
         let rows = feature_rows(text, max_width);
@@ -132,7 +148,10 @@ pub(super) fn frame(
                     .as_ref()
                     .filter(|range| range.contains(&(start + at)))
                 {
-                    (rainbow_color(start + at - range.start, time, light), false)
+                    (
+                        rainbow_color(start + at - range.start, caption_time, light),
+                        false,
+                    )
                 } else {
                     role("muted")
                 }
@@ -145,7 +164,7 @@ pub(super) fn frame(
         place(
             signup,
             &format!("{key} to sign up"),
-            progress(time, SIGN_UP_START, SIGN_UP_START + 0.6),
+            progress(caption_time, SIGN_UP_START, SIGN_UP_START + 0.6),
             1.0,
             &|at| {
                 role(if at < key.len() {
@@ -163,7 +182,7 @@ pub(super) fn frame(
         hint,
         &format!("{key} to return"),
         1.0,
-        progress(time, HINT_START, HINT_START + FADE),
+        progress(caption_time, HINT_START, HINT_START + FADE),
         &|at| role(if at < key.len() { "muted" } else { "dim" }),
     );
     lines
@@ -611,6 +630,14 @@ fn rasterize(pixels: &mut [Option<Rgb>], width: usize, outline: &[Point], color:
 mod tests {
     use super::*;
 
+    fn running(elapsed: Duration) -> Timing {
+        Timing {
+            logo: elapsed,
+            captions: elapsed,
+            caption_alpha: 1.0,
+        }
+    }
+
     #[test]
     fn ten_pi_blocks_join_into_the_radius_bars_swoop_and_leg() {
         let start = blocks(0.0);
@@ -677,7 +704,7 @@ mod tests {
             frame(
                 100,
                 28,
-                Duration::from_secs_f64(time),
+                running(Duration::from_secs_f64(time)),
                 true,
                 "Enter",
                 "Esc",
@@ -695,6 +722,73 @@ mod tests {
         let first = colors_at(rendered(time - 0.2));
         assert!(first.len() >= 8);
         assert_ne!(first, colors_at(rendered(time - 0.3)));
+    }
+
+    #[test]
+    fn exit_rewinds_the_logo_and_fades_the_retained_caption() {
+        let theme = Theme::from_named_palette(
+            pi_rs::UiThemePalette {
+                name: "Exit test".into(),
+                path: None,
+                colors: [
+                    (
+                        "background".into(),
+                        pi_rs::UiThemeColor::Rgb { r: 0, g: 0, b: 0 },
+                    ),
+                    (
+                        "muted".into(),
+                        pi_rs::UiThemeColor::Rgb {
+                            r: 200,
+                            g: 200,
+                            b: 200,
+                        },
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+                dim: Default::default(),
+            },
+            None,
+        );
+        let captions = Duration::from_secs(17);
+        let draw = |logo, caption_alpha| {
+            frame(
+                100,
+                28,
+                Timing {
+                    logo,
+                    captions,
+                    caption_alpha,
+                },
+                true,
+                "Enter",
+                "Esc",
+                &theme,
+            )
+        };
+        let shown = draw(captions, 1.0);
+        let fading = draw(Duration::ZERO, 0.5);
+        assert!(
+            shown[..18]
+                .iter()
+                .zip(&fading[..18])
+                .any(|(a, b)| a.spans != b.spans)
+        );
+        for (lines, intensity) in [(&shown, 200), (&fading, 100)] {
+            let spans = &lines[22].spans;
+            let text: String = spans.iter().map(|span| span.text.as_str()).collect();
+            assert_eq!(text.trim(), FEATURES[1]);
+            assert_eq!(
+                spans
+                    .iter()
+                    .find(|span| span.text.contains("Memberships"))
+                    .unwrap()
+                    .color,
+                rgb([intensity; 3]),
+            );
+        }
+        let hidden = draw(Duration::ZERO, 0.0);
+        assert!(hidden[18..].iter().all(|line| line.spans.is_empty()));
     }
 
     #[test]
@@ -723,7 +817,7 @@ mod tests {
             frame(
                 width,
                 height,
-                Duration::from_secs_f64(time),
+                running(Duration::from_secs_f64(time)),
                 offer,
                 "Enter",
                 "Esc",
@@ -749,7 +843,7 @@ mod tests {
                 let lines = frame(
                     width,
                     height,
-                    Duration::from_secs(10),
+                    running(Duration::from_secs(10)),
                     true,
                     "👩‍💻\nEnter",
                     "界\x1b",
