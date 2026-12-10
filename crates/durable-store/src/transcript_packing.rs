@@ -414,7 +414,10 @@ impl Store {
                             #[cfg(all(test, unix))]
                             if let Some(path) = std::env::var_os("PI_INDEX_KILL_READY") {
                                 use std::io::Read;
-                                std::fs::write(path, name).unwrap();
+                                let path = std::path::PathBuf::from(path);
+                                let pending = path.with_extension("pending");
+                                std::fs::write(&pending, name).unwrap();
+                                std::fs::rename(pending, path).unwrap();
                                 let mut input = [0];
                                 let _ = std::io::stdin().read_exact(&mut input);
                             }
@@ -524,6 +527,7 @@ mod tests {
     #[test]
     fn killed_initial_index_creation_reopens_and_preserves_history() {
         use std::{
+            os::unix::process::ExitStatusExt,
             process::{Command, Stdio},
             thread,
             time::{Duration, Instant},
@@ -618,13 +622,17 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&ready).unwrap(), index);
             let contender = rusqlite::Connection::open(&path).unwrap();
             contender.busy_timeout(Duration::ZERO).unwrap();
-            assert!(contender.execute_batch("BEGIN IMMEDIATE").is_err());
+            let lock_error = contender.execute_batch("BEGIN IMMEDIATE").unwrap_err();
+            assert_eq!(
+                lock_error.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy)
+            );
             drop(contender);
             child.0.kill().unwrap();
             let deadline = Instant::now() + Duration::from_secs(15);
             loop {
                 if let Some(status) = child.0.try_wait().unwrap() {
-                    assert!(!status.success());
+                    assert_eq!(status.signal(), Some(libc::SIGKILL));
                     break;
                 }
                 assert!(Instant::now() < deadline, "killed child did not exit");
