@@ -93,8 +93,13 @@ pub(crate) fn sweep_orphaned_observations(
         CHECKPOINTABLE_PROGRESS_PREFIX.as_bytes(),
     ]
     .concat();
-    let page =
-        store.prefix_page_bounded(&prefix, after, PAGE_ROWS, prefix.len() + 73, MARKER_BYTES)?;
+    let page = store.prefix_page_skipping_oversized(
+        &prefix,
+        after,
+        PAGE_ROWS,
+        prefix.len() + 73,
+        MARKER_BYTES,
+    )?;
     let next = page
         .last()
         .filter(|_| page.len() == PAGE_ROWS)
@@ -383,6 +388,69 @@ mod tests {
             serde_json::json!({"event":"keep"})
         );
         assert_eq!(store.get(&expired).unwrap().unwrap().value, b"digest");
+    }
+
+    #[test]
+    fn oversized_observations_do_not_block_retention_or_later_orphans() {
+        for (bad_key, bad_value) in [(true, false), (false, true), (true, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(dir.path().join("durable.db")).unwrap();
+            let key_for = |n| durable_progress_key(Uuid::from_u128(n), Uuid::from_u128(1));
+            let mut oversized_key = observation_key(&key_for(0));
+            oversized_key.extend_from_slice(&[b'x'; 128]);
+            let oversized_value = observation_key(&key_for(1));
+            let orphan = observation_key(&key_for(2));
+            let live_id = Uuid::from_u128(3);
+            let progress = key_for(3);
+            let mut task = Task::new(
+                live_id,
+                TaskOwner::Conversation(Uuid::new_v4()),
+                Checkpoint {
+                    phase: "fixture".into(),
+                    data: serde_json::Value::Null,
+                },
+                3,
+            )
+            .unwrap()
+            .into_task_tool();
+            task.start().unwrap();
+            task.succeed(serde_json::Value::Null).unwrap();
+            let put = |key, value| Mutation::Put { key, value };
+            let mut mutations = vec![];
+            if bad_key {
+                mutations.push(put(oversized_key.clone(), b"unknown".to_vec()));
+            }
+            if bad_value {
+                mutations.push(put(oversized_value.clone(), vec![b'x'; MARKER_BYTES + 1]));
+            }
+            mutations.extend([
+                put(
+                    orphan.clone(),
+                    br#"{"task_version":1,"progress_version":1,"observed_ms":1}"#.to_vec(),
+                ),
+                put(task_key(live_id), serde_json::to_vec(&task).unwrap()),
+                put(progress.clone(), b"partial".to_vec()),
+            ]);
+            store.commit(&[], &mutations).unwrap();
+            assert!(oversized_key < oversized_value && oversized_value < orphan);
+            let mut after = Vec::new();
+            let mut after_orphans = Vec::new();
+            sweep(&store, &mut after, 100, 10).unwrap();
+            sweep_orphaned_observations(&store, &mut after_orphans, 100, 10).unwrap();
+            assert!(store.get(&orphan).unwrap().is_none());
+            assert!(store.get(&progress).unwrap().is_some());
+            sweep(&store, &mut after, 110, 10).unwrap();
+            sweep_orphaned_observations(&store, &mut after_orphans, 110, 10).unwrap();
+            assert!(store.get(&progress).unwrap().is_none());
+            assert_eq!(store.contains_key(&oversized_key).unwrap(), bad_key);
+            assert_eq!(store.contains_key(&oversized_value).unwrap(), bad_value);
+            if bad_value {
+                assert!(matches!(
+                    store.get_bounded(&oversized_value, MARKER_BYTES),
+                    Err(durable_store::Error::DocumentFrameTooLarge)
+                ));
+            }
+        }
     }
 
     #[test]

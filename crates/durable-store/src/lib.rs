@@ -2143,6 +2143,46 @@ impl Store {
         .collect()
     }
 
+    /// Read an ordered page, excluding rows whose key or value exceeds the
+    /// respective bound before applying the page limit. Excluded rows are not
+    /// returned or modified; storage errors still propagate to the caller.
+    pub fn prefix_page_skipping_oversized(
+        &self,
+        prefix: &[u8],
+        after: &[u8],
+        limit: usize,
+        max_key_bytes: usize,
+        max_value_bytes: usize,
+    ) -> Result<Vec<(Vec<u8>, Entry)>, Error> {
+        if limit == 0 || limit > 256 || max_key_bytes < prefix.len() || max_value_bytes == 0 {
+            return Err(Error::InvalidSnapshot);
+        }
+        let limit = i64::try_from(limit).map_err(|_| Error::InvalidSnapshot)?;
+        let key_cap = i64::try_from(max_key_bytes).map_err(|_| Error::InvalidSnapshot)?;
+        let value_cap = i64::try_from(max_value_bytes).map_err(|_| Error::InvalidSnapshot)?;
+        let end = prefix_end(prefix);
+        let conn = self.connection.lock().map_err(|_| Error::LockPoisoned)?;
+        let query = if end.is_some() {
+            "SELECT key,value,version FROM durable_store_entries WHERE key>=?1 AND key>?2 AND key<?3 AND length(key)<=?5 AND length(value)<=?6 ORDER BY key LIMIT ?4"
+        } else {
+            "SELECT key,value,version FROM durable_store_entries WHERE key>=?1 AND key>?2 AND ?3 IS NULL AND length(key)<=?5 AND length(value)<=?6 ORDER BY key LIMIT ?4"
+        };
+        let mut stmt = conn.prepare(query)?;
+        let rows = stmt.query_map(
+            params![prefix, after, end, limit, key_cap, value_cap],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    Entry {
+                        value: r.get(1)?,
+                        version: r.get(2)?,
+                    },
+                ))
+            },
+        )?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
     /// Read multiple key ranges from one SQLite snapshot.
     pub fn list_prefixes(&self, prefixes: &[&[u8]]) -> Result<Vec<(Vec<u8>, Entry)>, Error> {
         let mut conn = self.connection.lock().map_err(|_| Error::LockPoisoned)?;
