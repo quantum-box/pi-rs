@@ -2216,7 +2216,7 @@ fn custom_model_with_an_explicit_endpoint_survives_malformed_models_json() {
     server.join().unwrap();
 }
 
-fn catalog_fallback_command(root: &std::path::Path) -> Command {
+fn isolated_cli_command(root: &std::path::Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
     command
         .current_dir(root)
@@ -2234,7 +2234,7 @@ fn catalog_fallback_command(root: &std::path::Path) -> Command {
 }
 
 fn catalog_fallback_rpc(root: &std::path::Path, extra: &[&str]) -> std::process::Output {
-    let mut child = catalog_fallback_command(root)
+    let mut child = isolated_cli_command(root)
         .args([
             "--mode",
             "rpc",
@@ -2295,7 +2295,7 @@ fn catalog_fallback_requires_confirmation_for_a_shadowed_saved_model() {
         assert!(!rejected.status.success(), "{malformed}: {rejected:?}");
         assert!(String::from_utf8_lossy(&rejected.stderr).contains("confirm the custom route"));
         assert!(rejected.stdout.is_empty(), "{rejected:?}");
-        let auth = catalog_fallback_command(root.path())
+        let auth = isolated_cli_command(root.path())
             .args([
                 "--offline",
                 "--no-trust",
@@ -2451,7 +2451,7 @@ fn catalog_fallback_listing_uses_only_credentials_bound_to_the_explicit_endpoint
             write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
             listener
         });
-        let output = catalog_fallback_command(root.path())
+        let output = isolated_cli_command(root.path())
             .args([
                 "--offline",
                 "--no-trust",
@@ -2609,7 +2609,7 @@ fn catalog_fallback_uses_confirmed_scope_and_endpoint_credentials() {
             }
         });
 
-        let output = catalog_fallback_command(root.path())
+        let output = isolated_cli_command(root.path())
             .args([
                 "--offline",
                 "--no-trust",
@@ -2816,7 +2816,7 @@ fn model_profile_worker(root: &std::path::Path, revision: &str) -> std::process:
         "resource_layers":[[root, {}]]
     })
     .to_string();
-    let mut worker = catalog_fallback_command(root)
+    let mut worker = isolated_cli_command(root)
         .env("PI_RS_WORKER_MODEL_PROFILE_REVISION", revision)
         .arg("--session")
         .arg(root.join("worker.jsonl"))
@@ -10323,11 +10323,7 @@ fn qualified_model_uses_the_explicit_authorization_on_its_own_route() {
             ))
         })
     });
-    let output = Command::new(env!("CARGO_BIN_EXE_pi"))
-        .current_dir(root.path())
-        .env_clear()
-        .env("HOME", root.path())
-        .env("PI_RS_HOME", root.path())
+    let output = isolated_cli_command(root.path())
         .args([
             "--offline",
             "--no-session",
