@@ -143,12 +143,15 @@ fn classify_sources(models: &[Model]) -> Vec<Presentation> {
             .iter()
             .filter(|model| model.source.as_deref() == Some("preset"))
             .flat_map(|model| {
-                model.status.args.windows(2).filter_map(move |args| {
-                    (args[0] == flag).then(|| PresetRepo {
+                model
+                    .status
+                    .args
+                    .windows(2)
+                    .filter(move |args| args[0] == flag)
+                    .map(move |args| PresetRepo {
                         preset: &model.id,
                         repo: args[1].to_lowercase(),
                     })
-                })
             })
             .collect::<Vec<_>>()
     };
