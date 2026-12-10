@@ -18,6 +18,8 @@ const { once } = require('node:events');
   ];
   let aborted = false;
   let resumeRequests = 0;
+  let finishStream;
+  let streamAborted = false;
   const summaryRequests = [];
   let summaryAborted = false;
   const api = http.createServer((req, res) => {
@@ -41,6 +43,52 @@ const { once } = require('node:events');
         }
       }
       else if (last === 'test tool') { const tool = request.messages.find(m => m.role === 'tool'); res.end(JSON.stringify(tool ? {text:'result ' + tool.content} : {text:'',calls:[{id:'call-1',name:'add_numbers',arguments:'{\"a\":2,\"b\":3}'}]})); }
+      else if (last === 'stream me') {
+        res.setHeader('content-type', 'application/x-ndjson; charset=utf-8');
+        const deltas = Buffer.from(
+          JSON.stringify({type:'reasoning', delta:'thinking'}) + '\r\n' +
+          JSON.stringify({type:'text', delta:'Hello 🌅'}) + '\n'
+        );
+        const split = deltas.indexOf(Buffer.from('🌅')) + 1;
+        finishStream = () => res.end(
+          JSON.stringify({type:'text', delta:' world'}) + '\n' +
+          JSON.stringify({type:'complete', usage:{input_tokens:4, output_tokens:5}}) + '\n'
+        );
+        res.write(deltas.subarray(0, split));
+        setTimeout(() => { if (!res.destroyed) res.write(deltas.subarray(split)); }, 25);
+      }
+      else if (last === 'truncated stream') {
+        res.setHeader('content-type', 'application/x-ndjson');
+        res.end(JSON.stringify({type:'text', delta:'partial'}) + '\n');
+      }
+      else if (last === 'stream tool') {
+        const tool = request.messages.find(m => m.role === 'tool');
+        if (tool) res.end(JSON.stringify({text:'streamed result ' + tool.content}));
+        else {
+          res.setHeader('content-type', 'application/x-ndjson');
+          const call = {id:'streamed-call', name:'add_numbers', arguments:JSON.stringify({a:3, b:4})};
+          res.end(JSON.stringify({type:'complete', calls:[call]}) + '\n');
+        }
+      }
+      else if (last === 'unterminated stream') {
+        res.setHeader('content-type', 'application/x-ndjson');
+        const call = {id:'unframed-call', name:'add_numbers', arguments:JSON.stringify({a:2, b:3})};
+        res.end(JSON.stringify({type:'complete', calls:[call]}));
+      }
+      else if (last === 'cancel stream') {
+        res.setHeader('content-type', 'application/x-ndjson');
+        res.on('close', () => { if (!res.writableEnded) streamAborted = true; });
+        res.write(JSON.stringify({type:'text', delta:'waiting for cancellation'}) + '\n');
+      }
+      else if (last === 'invalid stream') {
+        res.setHeader('content-type', 'application/x-ndjson');
+        const call = {id:'invalid-call', name:'add_numbers', arguments:JSON.stringify({a:2, b:3})};
+        res.end(
+          JSON.stringify({type:'tool_call_delta', index:0, ...call}) + '\n' +
+          JSON.stringify({type:'complete', calls:[call]}) + '\n' +
+          JSON.stringify({type:'text', delta:'invalid trailer'}) + '\n'
+        );
+      }
       else if (last === 'resume me' && ++resumeRequests === 1) { setTimeout(() => { if (!res.destroyed) res.end(JSON.stringify({text:'too late'})); }, 5000); }
       else if (last === 'resume me') { res.end(JSON.stringify({text:'resumed'})); }
       else if (user?.role === 'user_with_images') { res.end(JSON.stringify({text:'images received'})); }
@@ -67,6 +115,14 @@ const report = async result => {
   await fetch('/outcome', { method: 'POST', body: result });
 };
 const reject = async (p, part) => { let err; try { await p; } catch(e) { err = e; } assert(err && String(err).includes(part), String(err)); };
+const promptImages = ${JSON.stringify(promptImages)};
+const imagesWithPiType = promptImages.map(image => ({ type: 'image', ...image }));
+const assertImageMessages = session => {
+  const images = JSON.parse(session.messages()).filter(m => m.role === 'user_with_images');
+  assert(images.length === 2, 'image messages missing');
+  assert(images[0].content === 'look at these' && JSON.stringify(images[0].images) === JSON.stringify(promptImages), 'mixed prompt did not retain image data and order');
+  assert(images[1].content === '' && JSON.stringify(images[1].images) === JSON.stringify(promptImages.slice(0, 1)), 'image-only prompt not retained');
+};
 const holdForkLock = key => {
   const originalRequest = LockManager.prototype.request;
   let acquired;
@@ -88,14 +144,6 @@ const holdForkLock = key => {
       resume();
     },
   };
-};
-const promptImages = ${JSON.stringify(promptImages)};
-const imagesWithPiType = promptImages.map(image => ({ type: 'image', ...image }));
-const assertImageMessages = session => {
-  const images = JSON.parse(session.messages()).filter(m => m.role === 'user_with_images');
-  assert(images.length === 2, 'image messages missing');
-  assert(images[0].content === 'look at these' && JSON.stringify(images[0].images) === JSON.stringify(promptImages), 'mixed prompt did not retain image data and order');
-  assert(images[1].content === '' && JSON.stringify(images[1].images) === JSON.stringify(promptImages.slice(0, 1)), 'image-only prompt not retained');
 };
 try {
   await init(); const base = ${JSON.stringify(origin)};
@@ -121,6 +169,10 @@ try {
     const restoredMessages = JSON.parse(branch.messages());
     assert(restoredMessages.some(m => m.content === 'original branch answer') && !restoredMessages.some(m => m.content === 'tree revised'), 'selected context restored after page reload');
     await branch.close(); branch.free();
+    const images = await BrowserSession.open('images', base + '/gateway', 'test-model', 'secret', 1500);
+    assertImageMessages(images);
+    assert(await images.prompt('image history') === 'answer two', 'text prompt after restored images');
+    await images.close(); images.free();
     const child = await BrowserSession.open('fork-at', base + '/gateway', 'test-model', 'secret', 1500);
     assert(child.tree() === sessionStorage.getItem('fork-tree'), 'fork IDs and history restored after page reload');
     assert(JSON.parse(child.messages()).some(m => m.content === 'tree child continuation'), 'fork accepted its own prompt');
@@ -129,10 +181,6 @@ try {
     assert(metadata.tree() === sessionStorage.getItem('tree-metadata'), 'labels, timestamps and summary restored after page reload');
     assert(await metadata.prompt('tree metadata after reload') === 'answer two', 'summary context supports a later prompt');
     await metadata.close(); metadata.free();
-    const images = await BrowserSession.open('images', base + '/gateway', 'test-model', 'secret', 1500);
-    assertImageMessages(images);
-    assert(await images.prompt('image history') === 'answer two', 'text prompt after restored images');
-    await images.close(); images.free();
     const crash = await BrowserSession.open('crash', base + '/gateway', 'test-model', 'secret', 1500);
     crash.prompt('resume me').catch(() => {});
     while (!(await (await fetch('/resume-started')).json())) await new Promise(r => setTimeout(r, 20));
@@ -306,53 +354,6 @@ try {
   assert(branch.tree() === samePosition, 'fork operations changed the source journal');
   sessionStorage.setItem('tree-head', returned.headId);
   await branch.close(); branch.free();
-  const metadata = await BrowserSession.open_demo('tree-metadata', base + '/gateway', 'test-model', 'secret', 5000);
-  await metadata.prompt('metadata shared history');
-  await metadata.prompt('metadata selected draft');
-  const target = JSON.parse(metadata.tree()).entries.find(e => e.event.type === 'user' && e.event.content === 'metadata selected draft');
-  await metadata.navigate_tree(target.id);
-  await metadata.prompt('metadata abandoned history');
-  const metadataEntry = id => JSON.parse(metadata.tree()).entries.find(e => e.id === id);
-  const originalMetadataMessages = metadata.messages();
-  const beforeLabel = metadata.tree();
-  await reject(metadata.set_label('none', 'bad'), 'invalid label target');
-  await reject(metadata.set_label('18446744073709551615', 'bad'), 'invalid label target');
-  assert(metadata.tree() === beforeLabel, 'invalid label changed the journal');
-  await metadata.set_label(target.id, '  ');
-  assert(metadataEntry(target.id).label === '  ', 'whitespace label was trimmed');
-  await metadata.set_label(target.id, '');
-  assert(!('label' in metadataEntry(target.id)) && !('labelTimestamp' in metadataEntry(target.id)), 'empty label did not clear the bookmark');
-  await metadata.set_label(target.id, 'remove');
-  await metadata.set_label(target.id);
-  assert(!('label' in metadataEntry(target.id)), 'omitting a label did not clear it');
-  await metadata.set_label(target.id, 'selected draft');
-  assert(metadataEntry(target.id).label === 'selected draft' && Number.isFinite(Date.parse(metadataEntry(target.id).labelTimestamp)), 'inactive label or timestamp missing');
-  assert(metadata.messages() === originalMetadataMessages, 'labeling an inactive entry changed the active conversation');
-
-  await reject(metadata.navigate_tree_with_summary(target.id, 'browser-summary-reject'), 'branch summary attempted a tool call');
-  const heldSummary = metadata.navigate_tree_with_summary(target.id, 'browser-summary-hold');
-  while (!(await (await fetch('/summary-started')).json())) await new Promise(r => setTimeout(r, 20));
-  await reject(metadata.close(), 'busy');
-  metadata.cancel();
-  await reject(heldSummary, 'cancel');
-  const afterCancelledSummary = JSON.parse(metadata.tree());
-  assert(metadata.messages() === originalMetadataMessages && !afterCancelledSummary.entries.some(e => e.event.type === 'branch_summary'), 'failed summary changed the active branch');
-  const summary = await metadata.navigate_tree_with_summary(target.id, 'browser-summary-focus', true);
-  assert(summary.editorText === 'metadata selected draft' && typeof summary.summaryEntryId === 'string', 'summary did not return the draft or entry ID');
-  const summaryEntry = metadataEntry(summary.summaryEntryId);
-  assert(summaryEntry.event.type === 'branch_summary' && summaryEntry.event.summary === 'Abandoned browser work summary' && summaryEntry.parentId === target.parentId, 'summary appeared at the wrong branch point');
-  assert(JSON.parse(metadata.tree()).headId === summary.summaryEntryId, 'summary is not the new active head');
-  const noChange = metadata.tree();
-  const noSummary = await metadata.navigate_tree_with_summary(summary.summaryEntryId, 'browser-summary-noop');
-  assert(Object.keys(noSummary).length === 0 && metadata.tree() === noChange, 'navigating to the active summary generated more text');
-  await metadata.set_label(summary.summaryEntryId, 'handoff');
-  const summaryLabel = metadataEntry(summary.summaryEntryId);
-  await metadata.fork(summary.summaryEntryId, 'tree-summary-fork', 'at');
-  const summaryFork = await BrowserSession.open('tree-summary-fork', base + '/gateway', 'test-model', 'secret', 5000);
-  assert(JSON.parse(summaryFork.tree()).entries.some(e => e.event.summary === summaryEntry.event.summary && e.label === 'handoff' && e.labelTimestamp === summaryLabel.labelTimestamp), 'fork did not retain summary label and timestamp');
-  await summaryFork.close(); summaryFork.free();
-  sessionStorage.setItem('tree-metadata', metadata.tree());
-  await metadata.close(); metadata.free();
   const imageSession = await BrowserSession.open('images', base + '/gateway', 'test-model', 'secret', 1500);
   const originalJournal = localStorage.getItem('pi-rs:session:images');
   await reject(imageSession.prompt_with_images('invalid shape', { images: promptImages }), 'invalid image attachments');
@@ -415,6 +416,99 @@ try {
   try { await throwing.prompt('fail'); } catch (error) { fetchError = String(error); }
   assert(fetchError?.includes('gateway request failed') && !fetchError.includes('private adapter detail'), 'scoped errors must be sanitized');
   await throwing.close(); throwing.free();
+  const streaming = await BrowserSession.open_demo('streaming', base + '/gateway', 'test-model', 'secret', 5000);
+  const events = [];
+  let callsBeforeUnsubscribing = 0;
+  const stopAfterFirst = streaming.subscribe(() => {
+    callsBeforeUnsubscribing++;
+    stopAfterFirst();
+    throw Error('test listener exception');
+  });
+  const stop = streaming.subscribe(event => events.push(event));
+  const pendingStream = streaming.prompt('stream me');
+  const streamDeadline = Date.now() + 3000;
+  while (!events.some(e => e.type === 'text_delta') && Date.now() < streamDeadline) {
+    await new Promise(r => setTimeout(r, 20));
+  }
+  assert(events.some(e => e.type === 'text_delta' && e.delta === 'Hello 🌅'), 'missing live split UTF-8 text delta: ' + JSON.stringify(events));
+  assert(events.some(e => e.type === 'reasoning_delta' && e.delta === 'thinking'), 'missing live reasoning delta');
+  assert(!events.some(e => e.type === 'run_ended'), 'run ended before server completion');
+  assert(callsBeforeUnsubscribing === 1, 'unsubscribe from listener did not stop delivery');
+  await fetch('/finish-stream', {method:'POST'});
+  assert(await pendingStream === 'Hello 🌅 world', 'wrong assembled streamed response');
+  await reject(streaming.prompt('truncated stream'), 'gateway stream ended without completion');
+  await reject(streaming.prompt('invalid stream'), 'gateway stream has data after completion');
+  await reject(streaming.prompt('unterminated stream'), 'gateway stream ended within a frame');
+  const cancellableStream = streaming.prompt('cancel stream');
+  const cancelStreamDeadline = Date.now() + 3000;
+  while (!events.some(e => e.type === 'text_delta' && e.delta === 'waiting for cancellation') && Date.now() < cancelStreamDeadline) {
+    await new Promise(r => setTimeout(r, 20));
+  }
+  assert(events.some(e => e.type === 'text_delta' && e.delta === 'waiting for cancellation'), 'missing delta before stream cancellation');
+  streaming.cancel();
+  await reject(cancellableStream, 'cancel');
+  assert(await streaming.prompt('stream tool') === 'streamed result 7', 'streamed completed call did not round trip');
+  assert(JSON.parse(streaming.messages()).every(m => !['invalid-call', 'unframed-call'].includes(m.call_id)), 'invalid stream stored a tool result');
+  assert(events.some(e => e.type === 'tool_call_delta' && e.call.id === 'invalid-call'), 'tool generation progress missing');
+  assert(events.some(e => e.type === 'entry_appended' && e.entry.event), 'committed records not observed');
+  assert(events.some(e => e.type === 'run_ended' && e.succeeded), 'successful settlement not observed');
+  stop();
+  stop();
+  const count = events.length;
+  assert(await streaming.prompt('after stream failures') === 'answer two', 'run after stream failure');
+  assert(events.length === count, 'events after unsubscribe');
+  let closed = false;
+  streaming.subscribe(event => { if (event.type === 'closed') closed = true; });
+  await streaming.close();
+  assert(closed, 'missing close event');
+  streaming.free();
+  const metadata = await BrowserSession.open_demo('tree-metadata', base + '/gateway', 'test-model', 'secret', 5000);
+  await metadata.prompt('metadata shared history');
+  await metadata.prompt('metadata selected draft');
+  const target = JSON.parse(metadata.tree()).entries.find(e => e.event.type === 'user' && e.event.content === 'metadata selected draft');
+  await metadata.navigate_tree(target.id);
+  await metadata.prompt('metadata abandoned history');
+  const metadataEntry = id => JSON.parse(metadata.tree()).entries.find(e => e.id === id);
+  const originalMetadataMessages = metadata.messages();
+  const beforeLabel = metadata.tree();
+  await reject(metadata.set_label('none', 'bad'), 'invalid label target');
+  await reject(metadata.set_label('18446744073709551615', 'bad'), 'invalid label target');
+  assert(metadata.tree() === beforeLabel, 'invalid label changed the journal');
+  await metadata.set_label(target.id, '  ');
+  assert(metadataEntry(target.id).label === '  ', 'whitespace label was trimmed');
+  await metadata.set_label(target.id, '');
+  assert(!('label' in metadataEntry(target.id)) && !('labelTimestamp' in metadataEntry(target.id)), 'empty label did not clear the bookmark');
+  await metadata.set_label(target.id, 'remove');
+  await metadata.set_label(target.id);
+  assert(!('label' in metadataEntry(target.id)), 'omitting a label did not clear it');
+  await metadata.set_label(target.id, 'selected draft');
+  assert(metadataEntry(target.id).label === 'selected draft' && Number.isFinite(Date.parse(metadataEntry(target.id).labelTimestamp)), 'inactive label or timestamp missing');
+  assert(metadata.messages() === originalMetadataMessages, 'labeling an inactive entry changed the active conversation');
+
+  await reject(metadata.navigate_tree_with_summary(target.id, 'browser-summary-reject'), 'branch summary attempted a tool call');
+  const heldSummary = metadata.navigate_tree_with_summary(target.id, 'browser-summary-hold');
+  while (!(await (await fetch('/summary-started')).json())) await new Promise(r => setTimeout(r, 20));
+  await reject(metadata.close(), 'busy');
+  metadata.cancel();
+  await reject(heldSummary, 'cancel');
+  const afterCancelledSummary = JSON.parse(metadata.tree());
+  assert(metadata.messages() === originalMetadataMessages && !afterCancelledSummary.entries.some(e => e.event.type === 'branch_summary'), 'failed summary changed the active branch');
+  const summary = await metadata.navigate_tree_with_summary(target.id, 'browser-summary-focus', true);
+  assert(summary.editorText === 'metadata selected draft' && typeof summary.summaryEntryId === 'string', 'summary did not return the draft or entry ID');
+  const summaryEntry = metadataEntry(summary.summaryEntryId);
+  assert(summaryEntry.event.type === 'branch_summary' && summaryEntry.event.summary === 'Abandoned browser work summary' && summaryEntry.parentId === target.parentId, 'summary appeared at the wrong branch point');
+  assert(JSON.parse(metadata.tree()).headId === summary.summaryEntryId, 'summary is not the new active head');
+  const noChange = metadata.tree();
+  const noSummary = await metadata.navigate_tree_with_summary(summary.summaryEntryId, 'browser-summary-noop');
+  assert(Object.keys(noSummary).length === 0 && metadata.tree() === noChange, 'navigating to the active summary generated more text');
+  await metadata.set_label(summary.summaryEntryId, 'handoff');
+  const summaryLabel = metadataEntry(summary.summaryEntryId);
+  await metadata.fork(summary.summaryEntryId, 'tree-summary-fork', 'at');
+  const summaryFork = await BrowserSession.open('tree-summary-fork', base + '/gateway', 'test-model', 'secret', 5000);
+  assert(JSON.parse(summaryFork.tree()).entries.some(e => e.event.summary === summaryEntry.event.summary && e.label === 'handoff' && e.labelTimestamp === summaryLabel.labelTimestamp), 'fork did not retain summary label and timestamp');
+  await summaryFork.close(); summaryFork.free();
+  sessionStorage.setItem('tree-metadata', metadata.tree());
+  await metadata.close(); metadata.free();
   sessionStorage.setItem('reloaded', 'yes');
   location.reload();
   }
@@ -434,14 +528,20 @@ try {
       return;
     }
     if (req.url === '/contend') {
-      res.setHeader('content-type', 'text/html');
+      res.setHeader('content-type', 'text/html; charset=utf-8');
       res.end(`<!doctype html><script type="module">import init,{BrowserSession} from '/pkg/pi_rs_browser_sdk.js'; try { await init(); const session = await BrowserSession.open('test', ${JSON.stringify(origin)} + '/gateway', 'test-model', '', 1500); await session.close(); session.free(); parent.postMessage('unexpected', location.origin); } catch (e) { parent.postMessage(String(e).includes('already open') ? 'locked' : String(e), location.origin); }</script>`);
+      return;
+    }
+    if (req.url === '/finish-stream' && req.method === 'POST') {
+      finishStream();
+      finishStream = undefined;
+      res.writeHead(204).end();
       return;
     }
     if (req.url === '/resume-started') { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(resumeRequests > 0)); return; }
     if (req.url === '/cancel-started') { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(requests.some(r => r.messages.some(m => m.content === 'cancel me')))); return; }
     if (req.url === '/summary-started') { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(summaryRequests.some(r => r.messages.some(m => m.content.endsWith('browser-summary-hold'))))); return; }
-    if (req.url === '/') { res.setHeader('content-type', 'text/html'); res.end(html); return; }
+    if (req.url === '/') { res.setHeader('content-type', 'text/html; charset=utf-8'); res.end(html); return; }
     const name = path.basename(req.url);
     const file = req.url.includes('/snippets/') ? path.join(dir, req.url.slice('/pkg/'.length)) : path.join(dir, name);
     if (!['pi_rs_browser_sdk.js', 'pi_rs_browser_sdk_bg.wasm', 'inline0.js'].includes(name)) { res.writeHead(404).end(); return; }
@@ -474,6 +574,7 @@ try {
     const result = await outcome.promise;
     if (result !== 'PASS') throw Error(`browser failed: ${result}`);
     if (requests.some(r => r.messages.some(m => m.content === 'never sent'))) throw Error('pre-start cancellation dispatched a request');
+    if (requests.some(r => r.messages.some(m => m.role === 'tool' && ['invalid-call', 'unframed-call'].includes(m.call_id)))) throw Error('malformed stream dispatched an unauthorized tool call');
     const imageRequests = requests.filter(r => r.messages.some(m => m.role === 'user_with_images'));
     if (imageRequests.length !== 3) throw Error('unexpected number of image requests');
     const imageHistory = imageRequests[2].messages.filter(m => m.role === 'user_with_images');
@@ -499,7 +600,8 @@ try {
     if (!afterSummary?.messages.some(m => m.content.includes('Abandoned browser work summary')) || afterSummary.messages.some(m => m.content === 'metadata abandoned history' || m.content === 'metadata selected draft')) throw Error('restored summary did not replace the abandoned branch context');
     if (requests.some(r => r.messages.some(m => m.call_id === 'unauthorized-summary-call'))) throw Error('summary executed a tool call');
     if (!aborted) throw Error('cancel did not abort network request');
-    console.log(`browser SDK ${manual ? 'manual-browser' : 'Chrome'} integration passed (restore, image prompts, lock, cancellation, Fetch, scoped adapters, tree navigation, forks, labels and summaries)`);
+    if (!streamAborted) throw Error('cancel did not close the NDJSON stream');
+    console.log(`browser SDK ${manual ? 'manual-browser' : 'Chrome'} integration passed (restore, image prompts, lock, cancellation, Fetch, scoped adapters, live events, tree navigation, forks, labels and summaries)`);
   } finally {
     clearTimeout(timer);
     if (child) {

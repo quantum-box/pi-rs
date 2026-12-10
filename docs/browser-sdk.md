@@ -56,6 +56,30 @@ is held in memory and is not written to the journal. The application controls
 the gateway URL and credentials and must arrange CORS; Fetch omits ambient
 cookies and rejects redirects.
 
+## Live session events
+
+Call `session.subscribe(listener)` while the session is idle and before
+starting the run. The synchronous callback receives future events, and the returned
+function unsubscribes:
+
+```js
+const unsubscribe = session.subscribe(event => {
+  if (event.type === 'text_delta') appendText(event.delta);
+});
+try {
+  await session.prompt('Hello');
+} finally {
+  unsubscribe();
+}
+```
+
+Events report run start, settlement and failure, committed journal entries,
+text and reasoning deltas, tool-call generation and session closure. Delivery
+is asynchronous and bounded. A `lagged` event reports the number of skipped
+updates. After a run settles, `messages()` provides the committed transcript.
+Listeners receive no replay, and their exceptions do not interrupt the run.
+Unsubscribe when a host view is removed or close the session to end delivery.
+
 ## Host-supplied provider connections
 
 Use `open_with_fetch` to give one session a provider adapter that implements its
@@ -166,19 +190,33 @@ The configured URL receives a JSON POST containing the serialized pi-rs
 `ModelRequest`: `model`, `messages`, `tools`, and `max_output_tokens`. When a
 nonempty token is provided the request includes `Authorization: Bearer …`.
 The gateway returns a successful JSON response `{ "text": "..." }`. It may also return `calls`, an array of `{ "id", "name", "arguments" }` objects, where `arguments` is a JSON string. The agent executes calls against the tools registered for the session. The
-transport reads its bounded response stream, but this adapter returns the text
-only after the whole JSON response arrives. The gateway is responsible for
-translating to a provider's API. Its errors are intentionally reported without
-response bodies or request URLs.
+gateway translates to a provider's API. Errors omit response bodies and
+request URLs. With a single JSON response, text is available once the whole
+response arrives.
+
+For live delivery the gateway can instead set
+`Content-Type: application/x-ndjson` and emit one JSON object per line:
+
+```json
+{"type":"reasoning","delta":"Thinking through the steps"}
+{"type":"text","delta":"Hello"}
+{"type":"text","delta":" there"}
+{"type":"complete"}
+```
+
+A stream can also emit `tool_call_delta` objects with a zero-based `index`
+and optional `id`, `name`, and `arguments` fragments. The terminal
+`complete` object may include `calls` in the same format as the JSON
+response and `usage` with `input_tokens` and `output_tokens`. The SDK
+delivers deltas as it reads them and accepts completed tool calls only after
+verifying the newline-terminated completion frame and the end of the stream.
 
 Normal sessions have no built-in tools. `BrowserSession.open_demo` registers
 the side-effect-free `add_numbers` demo tool. The browser host currently provides
-no custom tool execution, extensions, built-in provider clients, streaming UI
-events, image tool results, or native filesystem and process access. The browser
+no custom tool execution, extensions, built-in provider clients, image tool results, or native filesystem and process access. The browser
 Fetch adapter enforces an 8 MiB request body and a 16 MiB response limit.
 Integration tests use a local mock gateway and isolated session adapters. They cover page reload and resuming
-an interrupted run with `resume()`. Chrome tests also cover image prompts and
-branch navigation. The build flags select browser randomness for the
+an interrupted run with `resume()`. Chrome tests also cover image prompts, live events and branch navigation. The build flags select browser randomness for the
 single-threaded `wasm32-unknown-unknown` target.
 
 ## Browser-local model demo
