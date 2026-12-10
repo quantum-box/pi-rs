@@ -50,6 +50,212 @@ fn model_factory_builds_an_exact_catalog_with_host_metadata() {
     assert!(catalog.session_builder("example", "demo").is_ok());
 }
 
+#[tokio::test]
+async fn catalog_availability_uses_exact_bindings_without_dispatch() {
+    use pi_rs::{CatalogModelInfo, Error};
+    use pi_rs_workbench::model_factory::{MissingModelCredential, NativeModelDefinition};
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let ready_endpoint = format!("{origin}/ready/v1/chat/completions");
+    let missing_endpoint = format!("{origin}/missing/v1/chat/completions");
+    let mut auth = HostAuthBuilder::new();
+    auth.register(
+        "relay",
+        &ready_endpoint,
+        HostCredential::new(HostCredentialKind::ApiKey, "synthetic-key").unwrap(),
+    )
+    .unwrap();
+    let info = CatalogModelInfo {
+        display_name: Some("Ready model".into()),
+        context_window: Some(4096),
+        ..Default::default()
+    };
+    let ready = NativeModelDefinition {
+        api: NativeModelApi::OpenAiChat,
+        provider: "relay",
+        endpoint: &ready_endpoint,
+        model: "available",
+        info: Some(info.clone()),
+    };
+    let missing = NativeModelDefinition {
+        endpoint: &missing_endpoint,
+        model: "unbound",
+        ..ready.clone()
+    };
+    let factory = ModelClientFactory::new(auth.build());
+    let availability = factory
+        .catalog_availability([missing.clone(), ready.clone()])
+        .unwrap();
+
+    assert_eq!(
+        availability.ready.identities().collect::<Vec<_>>(),
+        [("relay", "available")]
+    );
+    assert_eq!(availability.ready.info("relay", "available"), Some(&info));
+    assert_eq!(
+        availability.missing_credentials,
+        [MissingModelCredential {
+            provider: "relay".into(),
+            model: "unbound".into()
+        }]
+    );
+    assert!(matches!(
+        factory.catalog([ready, missing]),
+        Err(Error::Config(message)) if message == "model credential is not registered"
+    ));
+
+    let client = availability.ready.get("relay", "available").unwrap();
+    let _ = tokio::time::timeout(
+        Duration::from_millis(200),
+        client.context_window("available"),
+    )
+    .await
+    .expect("reading context metadata should not need a request");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[test]
+fn catalog_availability_reports_only_missing_identities_in_input_order() {
+    use pi_rs_workbench::model_factory::{MissingModelCredential, NativeModelDefinition};
+
+    let first = NativeModelDefinition {
+        api: NativeModelApi::OpenAiChat,
+        provider: "relay",
+        endpoint: "not a URL with fixture-private-endpoint-data",
+        model: "z-first",
+        info: None,
+    };
+    let second = NativeModelDefinition {
+        endpoint: "https://other.example.test/v1/chat/completions",
+        model: "a-second",
+        ..first.clone()
+    };
+    let availability = ModelClientFactory::default()
+        .catalog_availability([first, second])
+        .unwrap();
+    assert_eq!(availability.ready.models().len(), 0);
+    assert_eq!(
+        availability.missing_credentials,
+        [
+            MissingModelCredential {
+                provider: "relay".into(),
+                model: "z-first".into()
+            },
+            MissingModelCredential {
+                provider: "relay".into(),
+                model: "a-second".into()
+            },
+        ]
+    );
+    assert!(
+        !format!("{:?}", availability.missing_credentials)
+            .contains("fixture-private-endpoint-data")
+    );
+}
+
+#[test]
+fn catalog_availability_validates_unbound_definitions_and_duplicate_identities() {
+    use pi_rs::Error;
+    use pi_rs_workbench::model_factory::NativeModelDefinition;
+
+    let first = NativeModelDefinition {
+        api: NativeModelApi::OpenAiChat,
+        provider: "relay",
+        endpoint: "https://api.example.test/v1/chat/completions",
+        model: "example",
+        info: None,
+    };
+    let factory = ModelClientFactory::default();
+    for (second, message) in [
+        (
+            NativeModelDefinition {
+                provider: "",
+                ..first.clone()
+            },
+            "provider or model name is empty",
+        ),
+        (
+            NativeModelDefinition {
+                model: "  ",
+                ..first.clone()
+            },
+            "provider or model name is empty",
+        ),
+        (
+            NativeModelDefinition {
+                endpoint: "\t",
+                ..first.clone()
+            },
+            "model endpoint is empty",
+        ),
+        (
+            NativeModelDefinition {
+                endpoint: "https://other.example.test/v1/chat/completions",
+                ..first.clone()
+            },
+            "duplicate provider and model identity",
+        ),
+    ] {
+        assert!(matches!(
+            factory.catalog_availability([first.clone(), second]),
+            Err(Error::Config(actual)) if actual == message
+        ));
+    }
+}
+
+#[test]
+fn catalog_availability_preserves_bound_client_validation_errors() {
+    use pi_rs_workbench::model_factory::NativeModelDefinition;
+
+    for (kind, fixture, endpoint) in [
+        (
+            HostCredentialKind::Bearer,
+            "fixture-wrong-kind",
+            "https://api.example.test/v1/responses",
+        ),
+        (
+            HostCredentialKind::ApiKey,
+            "fixture malformed key",
+            "https://api.example.test/v1/responses",
+        ),
+        (
+            HostCredentialKind::ApiKey,
+            "fixture-secret-for-invalid-endpoint",
+            "http://insecure.example.test/v1/responses",
+        ),
+    ] {
+        let mut auth = HostAuthBuilder::new();
+        auth.register(
+            "relay",
+            endpoint,
+            HostCredential::new(kind, fixture).unwrap(),
+        )
+        .unwrap();
+        let factory = ModelClientFactory::new(auth.build());
+        let definition = NativeModelDefinition {
+            api: NativeModelApi::OpenAiResponses,
+            provider: "relay",
+            endpoint,
+            model: "example",
+            info: None,
+        };
+        let error = factory
+            .catalog_availability([definition.clone()])
+            .err()
+            .expect("the exact binding must undergo adapter validation");
+        let strict_error = factory.catalog([definition]).err().unwrap();
+        assert_eq!(error.to_string(), strict_error.to_string());
+        assert!(!error.to_string().contains(fixture));
+    }
+}
+
 #[test]
 fn factory_uses_only_exact_host_authorized_routes_and_credential_kinds() {
     let mut auth = HostAuthBuilder::new();

@@ -142,6 +142,23 @@ cloned catalogs and existing sessions retain their original bindings. Hosts
 needing automatic fallback can provide their own `HistoricalModelResolver`.
 This provider-neutral API does not depend on Tauri or a desktop runtime.
 
+### Offline availability for a model picker
+
+For a host-supplied list of `NativeModelDefinition` values, use
+`ModelClientFactory::catalog_availability` to build an immutable picker snapshot.
+`ready` contains a `ModelCatalog` of clients constructed from the exact
+provider and endpoint bindings in the host's credential snapshot.
+`missing_credentials` lists provider and model IDs in input order for routes without
+an exact binding. Keep the original definitions to display the full list and
+its metadata. The missing status carries only the model identity.
+
+Every definition needs a nonempty provider, model and endpoint, and the
+provider/model pairs must be unique. Bound routes use the usual native
+client validation. A malformed bound route or unsupported credential kind
+returns an error. Construction performs no discovery, provider requests,
+environment configuration, credential fallback, or refresh.
+Use the strict `ModelClientFactory::catalog` method when every route must be bound.
+
 ### Reload saved keys and model routes
 
 Native hosts using the workspace's `pi-rs-workbench` crate can rebuild a live
