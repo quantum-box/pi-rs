@@ -317,6 +317,7 @@ mod tests {
             .unwrap();
         let start = harness.progress_history_from_now(id).unwrap();
         let merged_start = harness.merged_progress_from_now(id).unwrap();
+        let first_name = harness.set_session_name(id, "before progress").unwrap();
         let request_id = Uuid::new_v4();
         let store = harness.owner.store();
         let publish = |store: &Store, state: State, mut checkpoint: progress::Prepared| {
@@ -372,6 +373,10 @@ mod tests {
             .progress_history(&start, NonZeroUsize::new(2).unwrap())
             .unwrap();
         let published_frame = &partials.records[1];
+        let resume = partials.records[0].cursor.clone();
+        let renamed = harness.set_session_name(id, "after progress").unwrap();
+        let captured_entries = harness.session_entries_start(id).unwrap();
+        let store = harness.owner.store();
         let payload = payload_key(PREFIX, id, published_frame.cursor.position);
         let inline_key = Observer::progress_history(store, id)
             .record_key(Cursor(partials.records[0].cursor.position));
@@ -405,6 +410,7 @@ mod tests {
 
         let fork = harness.fork(id).unwrap();
         let capture = harness.unified_history_start(id, false).unwrap();
+        harness.set_session_name(id, "after fork").unwrap();
         drop(harness);
         let harness = Harness::open_paused(&path, options()).unwrap();
         let store = harness.owner.store();
@@ -429,6 +435,11 @@ mod tests {
             expired.changes,
             [ProgressHistoryChange::ExpiredGeneration { request_id }]
         );
+        let resumed = harness
+            .progress_history(&resume, NonZeroUsize::new(2).unwrap())
+            .unwrap();
+        assert_eq!(resumed.records[0], *expired);
+        assert_eq!(resumed.records[1], history.records[2]);
         assert!(matches!(&history.records[2].changes[0],
             ProgressHistoryChange::Generation { state, .. }
             if matches!(state.as_ref(), State::Aborted(partial) if partial.text == "legacy running")
@@ -460,7 +471,7 @@ mod tests {
         let terminal = history.records[2].clone();
         inline::sweep(store, &mut after_inline, 3_000, 20).unwrap();
         drop(harness);
-        let harness = Harness::open_paused(path, options()).unwrap();
+        let mut harness = Harness::open_paused(path, options()).unwrap();
         let store = harness.owner.store();
         inline::sweep(store, &mut after_inline, 3_019, 20).unwrap();
         assert_eq!(store.get(&inline_key).unwrap().unwrap(), original);
@@ -513,6 +524,25 @@ mod tests {
                 .iter()
                 .flat_map(|commit| &commit.progress)
                 .any(|frame| frame == retired)
+        );
+        assert_eq!(
+            harness.conversation(id).unwrap().session_name(),
+            Some("after fork")
+        );
+        assert_eq!(
+            harness.conversation(fork).unwrap().session_name(),
+            Some("after progress")
+        );
+        let entries = harness
+            .session_entries(&captured_entries, NonZeroUsize::new(32).unwrap())
+            .unwrap();
+        assert!(entries.older.is_none());
+        assert!(entries.entries.iter().any(|entry| entry.id() == first_name));
+        assert!(entries.entries.iter().any(|entry| entry.id() == renamed));
+        let historical = harness.fork_by_entry_id(fork, first_name).unwrap();
+        assert_eq!(
+            harness.conversation(historical).unwrap().session_name(),
+            Some("before progress")
         );
     }
 }

@@ -172,6 +172,12 @@ fn template_metadata(
         Some(scalar_events::Adjustment::BlankLines(count)) if value.is_string() => {
             Some("\n".repeat(count))
         }
+        Some(scalar_events::Adjustment::DropFenceNewline { decoded })
+            if value.as_str().and_then(|text| text.strip_suffix('\n'))
+                == Some(decoded.as_str()) =>
+        {
+            Some(decoded)
+        }
         _ => value
             .as_str()
             .filter(|text| !text.is_empty())
