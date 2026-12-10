@@ -36,6 +36,8 @@ pub(crate) struct PackingPosition {
     pub(crate) key: Option<Vec<u8>>,
 }
 
+type PackingCandidate = (Option<Vec<u8>>, u64);
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackingPage {
     /// Number of transcript keys visited, including skipped entries.
@@ -53,6 +55,7 @@ struct Sweep {
     cursor: Option<PackingCursor>,
 }
 
+#[cfg(test)]
 fn key_for(id: Uuid) -> Vec<u8> {
     [PREFIX, id.as_bytes()].concat()
 }
@@ -337,7 +340,7 @@ impl Store {
         through: u64,
         position: Option<&PackingPosition>,
         limit: usize,
-    ) -> Result<Vec<(Option<Vec<u8>>, u64)>, Error> {
+    ) -> Result<Vec<PackingCandidate>, Error> {
         if position.is_some_and(|p| {
             p.version <= since
                 || p.version > through
@@ -375,7 +378,7 @@ impl Store {
         let conn = self.connection.lock().map_err(|_| Error::LockPoisoned)?;
         // Existing indexes are checked and read within one SQLite snapshot.
         // Only the first explicit packing call acquires a writer transaction.
-        let tx = loop {
+        let tx = {
             let tx = rusqlite::Transaction::new_unchecked(
                 &conn,
                 rusqlite::TransactionBehavior::Deferred,
@@ -388,7 +391,7 @@ impl Store {
                 )
                 .optional()?;
             match existing {
-                Some(sql) if sql == definition => break tx,
+                Some(sql) if sql == definition => tx,
                 Some(_) => return Err(Error::InvalidSnapshot),
                 None => {
                     tx.commit()?;
@@ -408,7 +411,7 @@ impl Store {
                         Some(_) => return Err(Error::InvalidSnapshot),
                         None => tx.execute_batch(&definition)?,
                     }
-                    break tx;
+                    tx
                 }
             }
         };
