@@ -3894,11 +3894,8 @@ impl Agent<'_> {
             };
             let unsafe_access = access.assistant_accessed();
             hook(extension.as_ref(), result)?;
-            if !guarded.system_content_append_only()
-                && request.messages.first() != guarded.messages.first()
-            {
-                empty_leading_append_only = false;
-            }
+            empty_leading_append_only &= access.system_content_append_only()
+                || request.messages.first() == guarded.messages.first();
             if !unsafe_access {
                 retain_replay_after_safe_hook(&request, &mut portable, &access.user_edits());
             } else {
@@ -3906,15 +3903,6 @@ impl Agent<'_> {
             }
             request = portable;
         }
-        // An empty prefix provides no evidence that a hook appended text.
-        let empty_leading_append = match request.messages.first() {
-            Some(Message::System { content })
-                if empty_leading_append_only && !content.is_empty() =>
-            {
-                Some(content.clone())
-            }
-            _ => None,
-        };
         // Context hooks may rewrite the request model. Resolve its identity from the
         // adapter pinned at this request boundary, even if a new selection is queued.
         let mut model_prompt_update = None;
@@ -3922,7 +3910,7 @@ impl Agent<'_> {
             && let Some(addendum) = crate::journal::leading_system_addendum(
                 &request.messages,
                 crate::journal::system_messages(&original.messages),
-                empty_leading_append.as_deref(),
+                empty_leading_append_only,
             )
         {
             let text = if request.model == original.model {
@@ -4010,6 +3998,8 @@ impl Agent<'_> {
             };
             let unsafe_access = access.assistant_accessed();
             hook(extension.as_ref(), result)?;
+            empty_leading_append_only &=
+                access.system_content_append_only() || request.messages.first() == guarded.first();
             if !unsafe_access {
                 retain_replay_after_safe_hook(&request, &mut portable, &access.user_edits());
             } else {
@@ -4044,14 +4034,14 @@ impl Agent<'_> {
             && crate::journal::leading_system_addendum(
                 &request.messages,
                 crate::journal::system_messages(&original.messages),
-                empty_leading_append.as_deref(),
+                empty_leading_append_only,
             )
             .is_none()
         {
             model_prompt_update = None;
         }
         if let Some(transcript) = &mut transcript {
-            transcript.empty_leading_append = empty_leading_append;
+            transcript.empty_leading_append_only = empty_leading_append_only;
         }
         Ok((request, transformed, transcript, model_prompt_update))
     }

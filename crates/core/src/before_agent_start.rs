@@ -2060,7 +2060,7 @@ mod tests {
         assert_eq!(requests[1][0], Message::System { content: prompt });
     }
 
-    struct Identified(Capture);
+    struct Identified(Capture, bool);
 
     #[async_trait::async_trait]
     impl Model for Identified {
@@ -2076,6 +2076,10 @@ mod tests {
             })
         }
 
+        fn supports_mid_conversation_system_messages(&self, _: &str) -> bool {
+            self.1
+        }
+
         async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
             self.0.stream(request).await
         }
@@ -2085,11 +2089,13 @@ mod tests {
     async fn native_model_prompt_leaves_opaque_sdk_system_prompt_verbatim() {
         let captured = Arc::new(Mutex::new(Vec::new()));
         let host_prompt = "host instructions\n\n<model>host text</model>";
-        let mut session =
-            SessionBuilder::new(Arc::new(Identified(Capture(captured.clone()))), "fixture")
-                .system_prompt(host_prompt)
-                .in_memory()
-                .unwrap();
+        let mut session = SessionBuilder::new(
+            Arc::new(Identified(Capture(captured.clone()), false)),
+            "fixture",
+        )
+        .system_prompt(host_prompt)
+        .in_memory()
+        .unwrap();
         session.prompt("question").await.unwrap();
 
         assert_eq!(
@@ -2098,6 +2104,23 @@ mod tests {
                 content: host_prompt.into(),
             }
         );
+    }
+
+    fn tools_only_import() -> Session {
+        let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+        session
+            .append(Event::SystemCheckpoint {
+                content: String::new(),
+                sections: Vec::new(),
+                tools_added: vec![crate::ToolSpec {
+                    name: "read".into(),
+                    description: "Read a file".into(),
+                    parameters: serde_json::json!({"type": "object"}),
+                }],
+                tools_removed: Vec::new(),
+            })
+            .unwrap();
+        session
     }
 
     #[tokio::test]
@@ -2131,7 +2154,7 @@ mod tests {
 
         for append in [true, false] {
             let captured = Arc::new(Mutex::new(Vec::new()));
-            let model = Identified(Capture(captured.clone()));
+            let model = Identified(Capture(captured.clone()), false);
             let mut registry = Registry::default();
             let prompt = registry.compose_system_prompt("native fallback".into(), Vec::new());
             registry
@@ -2144,19 +2167,7 @@ mod tests {
                 system_prompt: &prompt,
                 limits: crate::Limits::default(),
             };
-            let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
-            session
-                .append(Event::SystemCheckpoint {
-                    content: String::new(),
-                    sections: Vec::new(),
-                    tools_added: vec![crate::ToolSpec {
-                        name: "read".into(),
-                        description: "Read a file".into(),
-                        parameters: serde_json::json!({"type": "object"}),
-                    }],
-                    tools_removed: Vec::new(),
-                })
-                .unwrap();
+            let mut session = tools_only_import();
             let (_sender, mut followups) = mpsc::channel::<String>(1);
             agent
                 .run(
@@ -2184,6 +2195,126 @@ mod tests {
                 crate::journal::model_prompt_checkpoints(&session.branch()).count(),
                 usize::from(append)
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn native_model_prompt_replays_late_append_on_empty_import() {
+        const GUIDANCE: &str = "\n\nLate guidance.\n ";
+        const MODEL: &str = "<model>\nYou are powered by the model selected (provider: provider&lt;&amp;).\n</model>";
+
+        struct LateSystemEdit;
+
+        #[async_trait::async_trait]
+        impl Extension for LateSystemEdit {
+            fn id(&self) -> &str {
+                "late-system-edit"
+            }
+
+            fn handles_context_with_system(&self) -> bool {
+                true
+            }
+
+            async fn context_with_system(
+                &self,
+                messages: &mut crate::ContextMessages<'_>,
+                _: Option<&ExtensionState>,
+            ) -> ExtensionResult<crate::ContextChange> {
+                let input = messages.iter().rev().find_map(|message| match message {
+                    Message::User { content } => Some(content.as_str()),
+                    _ => None,
+                });
+                match input {
+                    Some("append") => assert!(messages.append_system_content(GUIDANCE)),
+                    Some("replace") => {
+                        *messages.system_content_mut().unwrap() = GUIDANCE.to_owned();
+                    }
+                    _ => return Ok(crate::ContextChange::Unchanged),
+                }
+                Ok(crate::ContextChange::Changed)
+            }
+        }
+
+        let update = format!("Updated system prompt section \"model\":\n\n{MODEL}");
+        for inline in [false, true] {
+            let captured = Arc::new(Mutex::new(Vec::new()));
+            let model = Identified(Capture(captured.clone()), inline);
+            let mut registry = Registry::default();
+            let prompt = registry.compose_system_prompt("native fallback".into(), Vec::new());
+            registry.register(Arc::new(LateSystemEdit)).unwrap();
+            let agent = Agent {
+                model: &model,
+                model_name: "selected",
+                registry: &registry,
+                system_prompt: &prompt,
+                limits: crate::Limits::default(),
+            };
+            let mut session = tools_only_import();
+            let (_sender, mut followups) = mpsc::channel::<String>(1);
+            let cancel = CancellationToken::new();
+            agent
+                .run(
+                    &mut session,
+                    Some("append".to_owned()),
+                    &mut followups,
+                    &cancel,
+                    &mut |_| {},
+                )
+                .await
+                .unwrap();
+            let mut reopened = Session::from_records(session.records().to_vec()).unwrap();
+            assert_eq!(
+                crate::journal::model_prompt_checkpoints(&reopened.branch())
+                    .map(|(_, text)| text)
+                    .collect::<Vec<_>>(),
+                [MODEL]
+            );
+            agent
+                .run(
+                    &mut reopened,
+                    Some("reopen".to_owned()),
+                    &mut followups,
+                    &cancel,
+                    &mut |_| {},
+                )
+                .await
+                .unwrap();
+
+            let mut replaced = tools_only_import();
+            agent
+                .run(
+                    &mut replaced,
+                    Some("replace".to_owned()),
+                    &mut followups,
+                    &cancel,
+                    &mut |_| {},
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                crate::journal::model_prompt_checkpoints(&replaced.branch()).count(),
+                0
+            );
+
+            let requests = captured.lock().unwrap();
+            let systems = |index: usize| {
+                crate::journal::system_messages(&requests[index]).collect::<Vec<_>>()
+            };
+            if inline {
+                assert_eq!(systems(0), [GUIDANCE, update.as_str()]);
+                assert_eq!(systems(1), ["", update.as_str()]);
+                let replay = &requests[1];
+                assert!(matches!(&replay[1], Message::User { content } if content == "append"));
+                assert!(matches!(&replay[2], Message::System { content } if content == &update));
+                assert!(
+                    matches!(replay.last(), Some(Message::User { content }) if content == "reopen")
+                );
+                assert_eq!(systems(2), [GUIDANCE, update.as_str()]);
+            } else {
+                assert_eq!(systems(0), [format!("{MODEL}{GUIDANCE}")]);
+                assert_eq!(systems(1), [MODEL]);
+                assert_eq!(systems(2), [format!("{GUIDANCE}\n\n{update}")]);
+            }
         }
     }
 
@@ -2287,7 +2418,7 @@ mod tests {
         }
 
         let captured = Arc::new(Mutex::new(Vec::new()));
-        let model = Identified(Capture(captured.clone()));
+        let model = Identified(Capture(captured.clone()), false);
         let mut registry = Registry::default();
         let prompt = registry
             .compose_system_prompt("native".into(), vec![("cwd".into(), "/fixture".into())]);

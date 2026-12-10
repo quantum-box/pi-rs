@@ -7813,9 +7813,14 @@ fn scoped_thinking_applies_to_new_sessions_and_resumes_restore_branch_thinking()
 
 #[test]
 fn native_model_prompt_preserves_builtin_appends_on_empty_import() {
+    use sha2::{Digest, Sha256};
+
+    const PROJECT_GUIDANCE: &str = "Project guidance.";
+
     for supports_updates in [false, true] {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
+        std::fs::write(root.join("AGENTS.md"), PROJECT_GUIDANCE).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
         std::fs::write(root.join("models.json"), json!({"providers":{"fixture-provider":{
@@ -7897,6 +7902,8 @@ fn native_model_prompt_preserves_builtin_appends_on_empty_import() {
                 "fixture-provider",
                 "--model",
                 "fixture-model",
+                "--project",
+                ".",
                 "--instruction",
                 "CLI guidance.",
                 "--print",
@@ -7918,12 +7925,15 @@ fn native_model_prompt_preserves_builtin_appends_on_empty_import() {
             .map(|message| message["content"].as_str().unwrap())
             .collect::<Vec<_>>();
         let model = "<model>\nYou are powered by the model fixture-model (provider: fixture-provider).\n</model>";
-        let guidance = "\n\nCLI guidance.\n\nMCP server fixture: MCP guidance.";
+        let hash = Sha256::digest(PROJECT_GUIDANCE);
+        let guidance = format!(
+            "\n\n# Project resource: AGENTS.md (sha256:{hash:x})\n{PROJECT_GUIDANCE}\n\nCLI guidance.\n\nMCP server fixture: MCP guidance."
+        );
         if supports_updates {
             assert_eq!(
                 systems,
                 [
-                    guidance.to_owned(),
+                    guidance,
                     format!("Updated system prompt section \"model\":\n\n{model}")
                 ]
             );
