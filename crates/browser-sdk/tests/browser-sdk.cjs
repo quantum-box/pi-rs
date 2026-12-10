@@ -42,6 +42,28 @@ const { once } = require('node:events');
 import init, {BrowserSession} from '/pkg/pi_rs_browser_sdk.js';
 const assert = (x, msg) => { if (!x) throw Error(msg); };
 const reject = async (p, part) => { let err; try { await p; } catch(e) { err = e; } assert(err && String(err).includes(part), String(err)); };
+const holdForkLock = key => {
+  const originalRequest = LockManager.prototype.request;
+  let acquired;
+  let resume;
+  const entered = new Promise(resolve => { acquired = resolve; });
+  const paused = new Promise(resolve => { resume = resolve; });
+  LockManager.prototype.request = function(name, options, callback) {
+    if (name !== 'pi-rs:session:' + key) return originalRequest.apply(this, arguments);
+    return originalRequest.call(this, name, options, async lock => {
+      acquired();
+      await paused;
+      return callback(lock);
+    });
+  };
+  return {
+    entered,
+    release() {
+      LockManager.prototype.request = originalRequest;
+      resume();
+    },
+  };
+};
 try {
   await init(); const base = ${JSON.stringify(origin)};
   if (sessionStorage.getItem('reloaded') === 'resuming') {
@@ -179,6 +201,36 @@ try {
   branch.cancel();
   await reject(cancelledFork, 'cancel');
   assert(localStorage.getItem('pi-rs:session:fork-cancelled') === null, 'cancelled fork created a destination');
+  const cancelledGate = holdForkLock('fork-cancel-during-lock');
+  const cancelledInFlight = branch.fork(revisedAnswer.id, 'fork-cancel-during-lock', 'at');
+  await cancelledGate.entered;
+  try {
+    await reject(branch.close(), 'busy');
+    branch.cancel();
+  } finally { cancelledGate.release(); }
+  await reject(cancelledInFlight, 'cancel');
+  assert(branch.tree() === samePosition, 'cancelling a fork changed the source journal');
+  assert(localStorage.getItem('pi-rs:session:fork-cancel-during-lock') === null, 'cancelling during lock acquisition published a fork');
+  const cancelledDestination = await BrowserSession.open('fork-cancel-during-lock', base + '/gateway', 'test-model', 'secret', 1500);
+  await cancelledDestination.close(); cancelledDestination.free();
+  const disposedSource = await BrowserSession.open('fork-disposed-source', base + '/gateway', 'test-model', 'secret', 1500);
+  const disposedGate = holdForkLock('fork-disposed-destination');
+  const disposedInFlight = disposedSource.fork(JSON.parse(disposedSource.tree()).headId, 'fork-disposed-destination', 'at');
+  await disposedGate.entered;
+  try { disposedSource.free(); }
+  finally { disposedGate.release(); }
+  await reject(disposedInFlight, 'cancel');
+  assert(localStorage.getItem('pi-rs:session:fork-disposed-destination') === null, 'free during lock acquisition published a fork');
+  for (const key of ['fork-disposed-source', 'fork-disposed-destination']) {
+    let reopened;
+    const deadline = Date.now() + 3000;
+    while (!reopened && Date.now() < deadline) {
+      try { reopened = await BrowserSession.open(key, base + '/gateway', 'test-model', 'secret', 1500); }
+      catch (error) { if (!String(error).includes('already open')) throw error; await new Promise(resolve => setTimeout(resolve, 20)); }
+    }
+    assert(reopened, 'freeing an active fork did not release the lock for ' + key);
+    await reopened.close(); reopened.free();
+  }
   const lockedDestination = await BrowserSession.open('fork-locked', base + '/gateway', 'test-model', 'secret', 1500);
   const existing = localStorage.getItem('pi-rs:session:fork-locked');
   await reject(branch.fork(revisedAnswer.id, 'fork-locked', 'at'), 'already open');
