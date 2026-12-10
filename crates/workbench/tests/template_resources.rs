@@ -339,6 +339,53 @@ fn template_frontmatter_removes_one_bom_inside_the_opening_fence() {
 }
 
 #[test]
+fn bare_root_strings_accept_yaml12_unicode_nonbreaks() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("review.md");
+    let grants = TemplateReadGrants {
+        files: vec![path.clone()],
+    };
+    for separator in ['\u{0085}', '\u{2028}', '\u{2029}'] {
+        for header in ["|", ">-", "\u{feff}&root !!str # prior\n  |+"] {
+            let text = format!("---\n{header}\n\tword\n{separator}extra\n---\nBody\nNext");
+            std::fs::write(&path, text).unwrap();
+            let templates = grants.load().unwrap();
+            assert_eq!(templates[0].description, "Body");
+            assert_eq!(templates[0].argument_hint, None);
+            assert_eq!(templates[0].body, "Body\nNext");
+        }
+    }
+}
+
+#[test]
+fn bare_root_unicode_nonbreak_repair_keeps_yaml_validation() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("review.md");
+    let grants = TemplateReadGrants {
+        files: vec![path.clone()],
+    };
+    for separator in ['\u{0085}', '\u{2028}', '\u{2029}'] {
+        for yaml in [
+            format!("|\n\tword\n{separator}\0x"),
+            format!("|\n\tword\n{separator}\u{000b}x"),
+            format!("|\n\tword\n{separator}extra\n... # real end\nsecond: denied"),
+            format!("!!binary |\n\tword\n{separator}extra"),
+            format!("!example |\n\tword\n{separator}extra"),
+        ] {
+            std::fs::write(&path, format!("---\n{yaml}\n---\nBody")).unwrap();
+            assert!(grants.load().is_err(), "{yaml:?}");
+        }
+
+        let yaml = format!("description: \"A\\u{:04x}B\"", separator as u32);
+        std::fs::write(&path, format!("---\n{yaml}\n---\nBody")).unwrap();
+        assert_eq!(
+            grants.load().unwrap()[0].description,
+            format!("A{separator}B")
+        );
+    }
+}
+
+#[test]
 fn template_metadata_uses_scalar_syntax_and_resolves_anchors() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("review.md");
