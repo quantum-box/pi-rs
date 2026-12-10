@@ -1988,6 +1988,46 @@ mod tests {
     }
 
     #[test]
+    fn qualified_cli_model_checks_static_companion_headers_without_running_commands() {
+        use clap::Parser;
+        use serde_json::json;
+
+        let mut args = super::Cli::parse_from(["pi"]);
+        args.model_profiles = super::super::model_profiles::Profiles::parse(&json!({
+            "providers": {
+                "relay": {
+                    "api": "openai-completions", "baseUrl": "https://relay.example/v1",
+                    "models": [
+                        {"id": "query-invalid", "rank": -20,
+                            "baseUrl": "https://other-route.example/v1",
+                            "headers": {"Authorization": "Bearer fixture", "X-Route": "\n"}},
+                        {"id": "query-saved"},
+                        {"id": "alternate-deferred", "rank": -20,
+                            "baseUrl": "https://other-route.example/v1",
+                            "headers": {"Authorization": "Bearer fixture", "X-Route": "!exit 41"}},
+                        {"id": "alternate-saved"}
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+        args.model_keys = super::super::model_auth::Keys::parse(&json!({
+            "relay": {"type": "api_key", "key": "fixture",
+                "endpoint": "https://relay.example/v1/chat/completions"}
+        }));
+
+        for (query, expected) in [
+            ("relay/query", "relay/query-saved"),
+            ("relay/alternate", "relay/alternate-deferred"),
+        ] {
+            let selected = super::resolve_cli_catalog_model(&args, query, false, false)
+                .unwrap()
+                .unwrap();
+            assert_eq!(selected.qualified(), expected);
+        }
+    }
+
+    #[test]
     fn cli_counts_ambient_bedrock_auth_when_a_gateway_lists_the_same_model() {
         use clap::Parser;
         use serde_json::json;

@@ -9984,9 +9984,9 @@ fn finish_model_selector(
 
     let provider =
         super::model_selection::qualified_model(&query, &args.model_profiles).map(|(provider, _)| provider);
-    let picker = Picker::select_models(models, presentation, query.clone());
+    let mut picker = Picker::select_models(models, presentation, query.clone());
     if let Some(provider) = provider
-        && !picker.has_matching_model_for(provider.id())
+        && !picker.focus_model_provider(provider.id())
     {
         // A qualified ID outside the catalog can still target a native custom route.
         return select_model_input(args, view, worker, &query, false);
@@ -13060,6 +13060,42 @@ mod tests {
             super::exact_model_query(&args, "chat-model", &models).unwrap(),
             Some((super::super::Provider::Ollama, "chat-model".into()))
         );
+    }
+
+    #[test]
+    fn qualified_model_picker_initially_focuses_the_named_provider() {
+        use super::*;
+        use clap::Parser;
+
+        let mut args = Cli::parse_from(["pi", "--offline"]);
+        args.model_profiles = super::super::model_profiles::Profiles::parse(&json!({
+            "providers": {
+                "relay": {
+                    "api": "openai-completions", "baseUrl": "https://relay.example/v1",
+                    "models": [{"id": "query-v2"}]
+                },
+                "gateway": {
+                    "api": "openai-completions", "baseUrl": "https://gateway.example/v1",
+                    "models": [{"id": "relay/query", "rank": -20}]
+                }
+            }
+        }))
+        .unwrap();
+        let models = vec!["relay/query-v2".to_owned(), "gateway/relay/query".to_owned()];
+        let mut view = View::default();
+        let keys = Keys::default();
+
+        for (query, expected) in [
+            ("relay/query", "relay/query-v2"),
+            ("query", "gateway/relay/query"),
+        ] {
+            finish_model_selector(&mut args, &mut view, None, models.clone(), query.into()).unwrap();
+            let picker = view.picker.as_mut().unwrap();
+            assert!(matches!(
+                picker.input(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &keys),
+                Input::Select(Selection::Model(model)) if model == expected
+            ), "{query}");
+        }
     }
 
     #[test]

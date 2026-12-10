@@ -86,16 +86,17 @@ impl RequestHeaders {
     pub fn environment(&self) -> Option<&serde_json::Map<String, Value>> {
         self.env.as_ref()
     }
-    /// Check the explicit header without running a header command.
+    /// Check the static route headers without running a header command.
     pub(super) fn has_explicit_authorization(&self) -> bool {
         !self.auth_header
+            && self.values.contains_key(AUTHORIZATION.as_str())
             && self
-                .values
-                .get(AUTHORIZATION.as_str())
-                .filter(|value| !value.starts_with('!'))
-                .and_then(|value| expand_value_with_env(value, self.env.as_ref()))
-                .is_some_and(|value| {
-                    !value.trim().is_empty() && HeaderValue::from_str(&value).is_ok()
+                .static_values(self.values.iter().filter(|(_, value)| !value.starts_with('!')))
+                .is_ok_and(|headers| {
+                    headers
+                        .get(AUTHORIZATION)
+                        .and_then(|value| std::str::from_utf8(value.as_bytes()).ok())
+                        .is_some_and(|value| !value.trim().is_empty())
                 })
     }
 
@@ -110,13 +111,24 @@ impl RequestHeaders {
     }
 
     pub fn static_headers(&self, provider: &Provider, token: Option<&str>) -> Result<HeaderMap> {
+        self.authenticate(self.static_values(self.values.iter())?, provider, token)
+    }
+
+    fn static_values<'a>(
+        &self,
+        values: impl Iterator<Item = (&'a String, &'a String)>,
+    ) -> Result<HeaderMap> {
         let mut headers = HeaderMap::with_capacity(self.values.len());
-        for (name, value) in &self.values {
-            let value = expand_value_with_env(value, self.env.as_ref())
-                .ok_or_else(|| Error::Config(format!("could not resolve model header {name}")))?;
+        for (name, value) in values {
+            let value = self.static_value(name, value)?;
             Self::insert(&mut headers, name, &value)?;
         }
-        self.authenticate(headers, provider, token)
+        Ok(headers)
+    }
+
+    fn static_value(&self, name: &str, value: &str) -> Result<String> {
+        expand_value_with_env(value, self.env.as_ref())
+            .ok_or_else(|| Error::Config(format!("could not resolve model header {name}")))
     }
 
     pub async fn resolve(&self, provider: &Provider, token: Option<&str>) -> Result<HeaderMap> {
@@ -181,7 +193,7 @@ impl RequestHeaders {
                 .ok()
                 .filter(|value| !value.trim().is_empty())
         } else {
-            expand_value_with_env(value, self.env.as_ref())
+            return self.static_value(name, value);
         };
         resolved.ok_or_else(|| Error::Config(format!("could not resolve model header {name}")))
     }

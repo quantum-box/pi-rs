@@ -5643,8 +5643,9 @@ The terminal model picker searches the available Ollama, Anthropic, and Google c
 An exact, unambiguous `/model` reference selects that model. A qualified
 reference checks the named provider for the ID after the slash, then for the
 full literal ID. The exact lookup stays on that provider. Fuzzy queries
-open the model picker with the search field filled in. Explicit thinking
-suffixes and provider-qualified custom IDs with no match on the named
+open the model picker with the search field filled in. A qualified query
+initially highlights the best fuzzy match on that provider. Explicit
+thinking suffixes and provider-qualified custom IDs with no match on the named
 provider retain native direct selection. A newer model
 choice supersedes pending model selection from catalog discovery.
 RPC `set_model` accepts the provider and model ID. The worker reconnects for
@@ -8472,7 +8473,8 @@ preferences, after filtering for usable credentials where applicable. For
 qualified CLI fuzzy references, routes with usable credentials take precedence
 over routes without usable credentials on the named provider. An explicit
 Authorization header counts on its own Chat Completions route when the
-adapter accepts header-only authentication. A usable named fuzzy match
+adapter accepts header-only authentication and all static headers resolve
+to valid values. A usable named fuzzy match
 retains precedence over another provider's literal ID. Bare and literal
 matches use the existing credential rules. Rank also applies to non-glob
 model scope patterns. Display names participate in

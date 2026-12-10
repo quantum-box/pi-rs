@@ -795,10 +795,14 @@ impl Picker {
         }
         self.selected = visible.len().saturating_sub(1);
     }
-    pub(crate) fn has_matching_model_for(&self, provider: &str) -> bool {
-        self.matches().iter().any(|item| {
+    pub(crate) fn focus_model_provider(&mut self, provider: &str) -> bool {
+        let selected = self.matches().iter().position(|item| {
             matches!(&item.selection, Selection::Model(model) if self.model_parts(model).0 == provider)
-        })
+        });
+        if let Some(selected) = selected {
+            self.selected = selected;
+        }
+        selected.is_some()
     }
 
     fn model_parts<'a>(&'a self, model: &'a str) -> (&'a str, &'a str) {
