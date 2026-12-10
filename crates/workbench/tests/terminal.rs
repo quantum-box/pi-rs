@@ -45,6 +45,45 @@ fn gate_waits_for_delayed_bytes_even_if_accepted_socket_was_nonblocking() {
     reader.join().unwrap();
 }
 
+// Existing PTY scenarios start after the first-run experience. An explicit
+// setting in a fixture still controls what the application shows.
+trait TerminalFixtureCommand {
+    fn spawn_with_intro_seen(&mut self) -> std::io::Result<Child>;
+}
+
+impl TerminalFixtureCommand for Command {
+    fn spawn_with_intro_seen(&mut self) -> std::io::Result<Child> {
+        set_fixture_intro_seen(self)?;
+        self.spawn()
+    }
+}
+
+fn set_fixture_intro_seen(command: &Command) -> std::io::Result<()> {
+    let Some(home) = command
+        .get_envs()
+        .find_map(|(name, value)| (name == "PI_RS_HOME").then_some(value).flatten())
+    else {
+        return Ok(());
+    };
+    let home = std::path::Path::new(home);
+    let path = home.join("settings.json");
+    let mut settings: serde_json::Map<String, serde_json::Value> = match std::fs::read(&path) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(settings) => settings,
+            // A fixture may deliberately preconfigure an invalid settings file.
+            Err(_) => return Ok(()),
+        },
+        Err(error) if error.kind() == ErrorKind::NotFound => serde_json::Map::new(),
+        Err(error) => return Err(error),
+    };
+    if !settings.contains_key("radiusIntroShown") {
+        settings.insert("radiusIntroShown".into(), true.into());
+        std::fs::create_dir_all(home)?;
+        std::fs::write(path, serde_json::to_vec(&settings)?)?;
+    }
+    Ok(())
+}
+
 struct Process(Child);
 impl Drop for Process {
     fn drop(&mut self) {
@@ -425,7 +464,7 @@ fn terminal_streams_live_output_after_rejecting_prestart_summary() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
@@ -681,7 +720,86 @@ fn spawn_auth_login(root: &std::path::Path, args: &[&str]) -> (File, File, Proce
     spawn_child_pty(&mut command)
 }
 
+fn radius_intro_command(home: &std::path::Path, mode: &str) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+    command
+        .current_dir(home)
+        .env_clear()
+        .env("PI_RS_HOME", home)
+        .env("TERM", "xterm-256color")
+        .args([
+            "--tui-mode",
+            mode,
+            "--offline",
+            "--no-trust",
+            "--no-mcp",
+            "--no-extensions",
+            "--provider",
+            "ollama",
+            "--model",
+            "fixture",
+            "--endpoint",
+            "http://127.0.0.1:9",
+        ]);
+    command
+}
+
+fn fixture_radius_intro_seen(home: &std::path::Path) -> bool {
+    std::fs::read(home.join("settings.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .is_some_and(|settings| settings["radiusIntroShown"] == true)
+}
+
+fn fullscreen_radius_intro_plays_once_and_can_open_the_login_picker() {
+    let home = tempfile::tempdir().unwrap();
+    {
+        let mut command = radius_intro_command(home.path(), "regular");
+        let (mut master, _slave, _child) = spawn_child_pty_with_initial_settings(&mut command);
+        output_until(&mut master, |text| text.contains("Enter to send"));
+        master.write_all(b"/radius\r/help\r").unwrap();
+        output_until(&mut master, |text| {
+            text.contains("Shift+Enter inserts a newline")
+        });
+        assert!(!fixture_radius_intro_seen(home.path()));
+    }
+    {
+        let mut command = radius_intro_command(home.path(), "fullscreen");
+        let (mut master, _slave, _child) = spawn_child_pty_with_initial_settings(&mut command);
+        output_until(&mut master, |text| text.contains("extends your Pi"));
+        assert!(fixture_radius_intro_seen(home.path()));
+        master.write_all(b"\x1b[<0;20;20M\x1b[<0;20;20m").unwrap();
+        output_until(&mut master, |text| text.contains("Sign in to Radius"));
+        master.write_all(b"\x1b").unwrap();
+        output_until(&mut master, |text| text.contains("Enter to send"));
+    }
+    let mut command = radius_intro_command(home.path(), "fullscreen");
+    let (mut master, _slave, _child) = spawn_child_pty_with_initial_settings(&mut command);
+    output_until(&mut master, |text| text.contains("Enter to send"));
+    master.write_all(b"/help\r").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("Shift+Enter inserts a newline")
+    });
+}
+
+fn radius_command_replays_the_intro_and_confirm_closes_it_for_a_configured_provider() {
+    let home = tempfile::tempdir().unwrap();
+    let mut command = radius_intro_command(home.path(), "fullscreen");
+    command.env("RADIUS_API_KEY", "fixture");
+    let (mut master, _slave, _child) = spawn_child_pty(&mut command);
+    output_until(&mut master, |text| text.contains("Enter to send"));
+    master.write_all(b"/radius\r").unwrap();
+    output_until(&mut master, |text| text.contains("extends your Pi"));
+    master.write_all(b"\r").unwrap();
+    output_until(&mut master, |text| text.contains("Enter to send"));
+}
+
 fn spawn_child_pty(command: &mut Command) -> (File, File, Process) {
+    set_fixture_intro_seen(command).unwrap();
+    spawn_child_pty_with_initial_settings(command)
+}
+
+fn spawn_child_pty_with_initial_settings(command: &mut Command) -> (File, File, Process) {
     let mut master_fd = -1;
     let mut slave_fd = -1;
     let mut size = libc::winsize {
@@ -1149,7 +1267,7 @@ fn bug_report_completion_consent_and_branch_export_in_both_modes() {
                 .stdin(Stdio::from(slave.try_clone().unwrap()))
                 .stdout(Stdio::from(slave.try_clone().unwrap()))
                 .stderr(Stdio::from(slave))
-                .spawn()
+                .spawn_with_intro_seen()
                 .unwrap(),
         );
         let archives = || {
@@ -1295,7 +1413,7 @@ fn typing_redraws_in_a_synchronized_frame() {
                 .stdin(Stdio::from(slave.try_clone().unwrap()))
                 .stdout(Stdio::from(slave.try_clone().unwrap()))
                 .stderr(Stdio::from(slave))
-                .spawn()
+                .spawn_with_intro_seen()
                 .unwrap(),
         );
         output_until(&mut master, |text| text.contains("Enter to send"));
@@ -1833,7 +1951,7 @@ fn terminal_appearance_notifications_follow_the_saved_theme_selection() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| {
@@ -1914,7 +2032,7 @@ fn reload_applies_saved_theme_changes_without_overriding_cli_selection() {
                 .stdin(Stdio::from(slave.try_clone().unwrap()))
                 .stdout(Stdio::from(slave.try_clone().unwrap()))
                 .stderr(Stdio::from(slave))
-                .spawn()
+                .spawn_with_intro_seen()
                 .unwrap(),
         );
 
@@ -2040,7 +2158,7 @@ fn malformed_models_json_warns_at_terminal_startup_and_reload() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| {
@@ -2292,7 +2410,7 @@ fn spawn_capability_test_terminal(command: &mut Command) -> (File, Process) {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     (master, process)
@@ -2517,7 +2635,7 @@ fn terminal_reports_persistent_resume_command_and_keeps_token_out_of_children() 
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
 
@@ -2873,7 +2991,7 @@ fn spawn_image_terminal(
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave.try_clone().unwrap()))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     (master, slave, process, size)
@@ -3191,7 +3309,7 @@ fn initial_appearance_report_keeps_late_color_replies() {
         .stdin(Stdio::from(slave.try_clone().unwrap()))
         .stdout(Stdio::from(slave.try_clone().unwrap()))
         .stderr(Stdio::from(slave))
-        .spawn()
+        .spawn_with_intro_seen()
         .unwrap();
     // The command retains copies of the slave descriptors. Drop them and let
     // the PTY master close before the child guard waits, including on panic.
@@ -3295,7 +3413,7 @@ fn settings_picker_can_be_operated_with_the_mouse() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
@@ -3427,7 +3545,7 @@ fn project_settings_do_not_prevent_live_compaction_and_retry_toggles() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
@@ -3531,7 +3649,7 @@ else:
                 .stdin(Stdio::from(slave.try_clone().unwrap()))
                 .stdout(Stdio::from(slave.try_clone().unwrap()))
                 .stderr(Stdio::from(slave))
-                .spawn()
+                .spawn_with_intro_seen()
                 .unwrap(),
         );
         output_until(&mut master, |text| text.contains("component ready"));
@@ -3661,7 +3779,7 @@ fn delayed_color_reply_does_not_type_tail_or_open_editor() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
         master: Some(master),
     };
@@ -3717,7 +3835,7 @@ fn debug_command_and_global_shortcut_write_session_snapshots() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
@@ -3885,7 +4003,7 @@ else:
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| {
@@ -4035,7 +4153,7 @@ fn start_ui_extension_executable(
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave.try_clone().unwrap()))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     send_primary_device_attributes(&mut master, &slave, || {
@@ -5137,7 +5255,7 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until_with_timeout(&mut master, Duration::from_secs(15), |text| {
@@ -5234,7 +5352,7 @@ print(json.dumps({'version':1, 'response':{'Ok':result}}))
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
@@ -5370,7 +5488,7 @@ print(json.dumps({'version':1, 'response':{'Ok':result}}))
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
@@ -5948,7 +6066,7 @@ fn settings_stays_open_after_changes_and_editor_cancel() {
                 .stdin(Stdio::from(slave.try_clone().unwrap()))
                 .stdout(Stdio::from(slave.try_clone().unwrap()))
                 .stderr(Stdio::from(slave))
-                .spawn()
+                .spawn_with_intro_seen()
                 .unwrap(),
         );
         output_until(&mut master, |text| text.contains("Enter to send"));
@@ -6183,7 +6301,7 @@ fn exercise_terminal_suspend(mode: &str, trigger: SuspendTrigger) {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave.try_clone().unwrap()))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| {
@@ -6448,7 +6566,7 @@ fn resume_picker_and_runtime_skip_malformed_theme_before_journal_update() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| text.contains("Resume session"));
@@ -6823,7 +6941,7 @@ fn settings_switches_terminal_modes_and_restores_input() {
                 .stdin(Stdio::from(slave.try_clone().unwrap()))
                 .stdout(Stdio::from(slave.try_clone().unwrap()))
                 .stderr(Stdio::from(slave))
-                .spawn()
+                .spawn_with_intro_seen()
                 .unwrap(),
         );
         output_until(&mut master, |text| text.contains("Enter to send"));
@@ -6982,7 +7100,7 @@ fn settings_theme_preview_cancel_and_automatic_selection() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| {
@@ -7194,7 +7312,7 @@ print(json.dumps({'version':1, 'response':{'Ok':result}}))
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
@@ -7481,7 +7599,7 @@ fn thinking_model_discovery_can_be_cancelled_while_server_is_slow() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
@@ -7557,7 +7675,7 @@ fn save_default_model_persists_provider_and_extends_scope() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
@@ -7723,7 +7841,7 @@ fn exit_during_shell_restores_terminal_and_drains_late_key_release() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave.try_clone().unwrap()))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
@@ -7958,7 +8076,7 @@ fn reload_preserves_broken_settings_in_restarted_worker() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     fn wait_terminal(
@@ -8094,7 +8212,7 @@ fn reload_waits_for_auth_lock_without_closing_terminal() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
@@ -8197,7 +8315,7 @@ fn sigint_cancels_interactive_startup_model_discovery() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     started_rx.recv_timeout(Duration::from_secs(15)).unwrap();
@@ -8282,7 +8400,7 @@ print(json.dumps({'version':1, 'response':{'Ok':result}}))
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
@@ -8405,7 +8523,7 @@ fn sigint_restores_terminal_before_waiting_for_refresh_barrier() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave.try_clone().unwrap()))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
@@ -8527,7 +8645,7 @@ fn bedrock_login_selects_profile_chain_and_logout() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
@@ -8697,7 +8815,7 @@ fn check_streaming_tree_navigation(mode: &str) {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
 
@@ -8807,7 +8925,7 @@ fn vertex_login_saves_service_account_configuration() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
@@ -8936,7 +9054,7 @@ fn external_editor_ctrl_c_does_not_cancel_active_backend_shell() {
             Ok(())
         });
     }
-    process = Process(command.spawn().unwrap());
+    process = Process(command.spawn_with_intro_seen().unwrap());
     output_until(&mut master, |text| text.contains("Enter to send"));
     master
         .write_all(b"!echo WORKER_ACTIVE; while [ ! -f allow-worker ]; do sleep .1; done; echo survived > worker-marker\r")
@@ -9180,7 +9298,7 @@ pathlib.Path('editor-end').write_text(line if line else 'disconnected')
         });
     }
     let mut process = BoundedProcess {
-        child: command.spawn().unwrap(),
+        child: command.spawn_with_intro_seen().unwrap(),
         master: Some(master),
     };
     let master = process.master.as_mut().unwrap();
@@ -9319,7 +9437,7 @@ for line in sys.stdin:
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
@@ -9587,6 +9705,8 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         gate_waits_for_delayed_bytes_even_if_accepted_socket_was_nonblocking,
         rpc_prestart_compaction_finishes_before_agent_start_and_can_abort,
         terminal_streams_live_output_after_rejecting_prestart_summary,
+        fullscreen_radius_intro_plays_once_and_can_open_the_login_picker,
+        radius_command_replays_the_intro_and_confirm_closes_it_for_a_configured_provider,
         rpc_prestart_abort_during_agent_start_hook_reports_no_agent_lifecycle,
         agent_start_fixture_process,
         durable_delayed_history_preserves_messages_and_startup_warning,

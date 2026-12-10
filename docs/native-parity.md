@@ -2338,6 +2338,14 @@ Skill discovery keeps the selected symlink path for the skill name, displayed
 location and relative references. Canonical paths are still used to deduplicate
 aliases to the same file.
 
+The Radius introduction plays on the first unobstructed fullscreen start and
+remembers `radiusIntroShown` in user settings. Remove the setting to show the
+intro on a later fullscreen start. `/radius` replays it. The confirm key or a
+click opens the existing Radius sign-in methods when Radius has no configured
+credential. With credentials, confirm dismisses the intro. The cancel and
+clear bindings play the rewind, and a second dismissal returns immediately.
+Regular terminal mode does not claim the first fullscreen introduction.
+
 Confirming a theme from settings requests fresh terminal colors, including
 when reselecting a fixed theme. A preview uses the last reported colors.
 
@@ -5443,6 +5451,8 @@ packages. `pi update <source>` updates a single source. Upstream bare
 Its global `selfUpdateCommand` setting and `PI_SELF_UPDATE_COMMAND`
 environment variable customize the JavaScript installation step.
 Install or update the pi-rs binary through its original installation method.
+The upstream preservation of a Bun launcher shebang applies to its JavaScript
+install and has no native launcher to update.
 
 Shared settings can contain Pi's legacy `enableInstallTelemetry` and the
 analytics metadata keys `enableAnalytics` and `trackingId`. pi-rs preserves
