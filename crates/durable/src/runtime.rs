@@ -19318,8 +19318,8 @@ impl Harness {
             self.owner.store(),
             &self.summary_scan_cache,
         )
-            .list()
-            .map_err(|e| Error::Invalid(format!("summary abort lookup: {e}")))?;
+        .list()
+        .map_err(|e| Error::Invalid(format!("summary abort lookup: {e}")))?;
         if let Some(summary) = summaries.into_iter().find(|s| {
             s.operation.session_id() == c.id
                 && s.operation.is_live_owned()
@@ -25025,8 +25025,8 @@ impl Scheduler {
                 harness.owner.store(),
                 &harness.summary_scan_cache,
             )
-                .discover(identity)
-                .map_err(|e| Error::Invalid(format!("summary discovery: {e}")))?
+            .discover(identity)
+            .map_err(|e| Error::Invalid(format!("summary discovery: {e}")))?
         } else {
             (Vec::new(), Vec::new())
         };
@@ -26504,8 +26504,8 @@ impl Scheduler {
                 self.harness.owner.store(),
                 &self.harness.summary_scan_cache,
             )
-                .ensure_creation_capacity()
-                .map_err(|e| self.summary_store_error(e))?;
+            .ensure_creation_capacity()
+            .map_err(|e| self.summary_store_error(e))?;
         }
         let (state, version) = self.harness.load_for_summary_placement(conversation)?;
         let busy_ok = allow_busy
