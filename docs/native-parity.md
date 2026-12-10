@@ -6891,9 +6891,13 @@ controls independent of the selected chat model.
 and opens the selected repository in the same editable input. A separate
 confirmation starts the router download with `POST /models` and the exact
 model ID. The picker uses selected-model SSE progress and catalog polling,
-then reloads the catalog on completion. Escape opens a stop confirmation
-for the current download. Workbench checks the exact model ID in a fresh
-catalog and sends `POST /models/unload` only while that row is `downloading`.
+then reloads the catalog on completion. For a bare repository ID, Workbench
+records existing quantizations before starting the download. If the bare ID
+disappears, a single new completed cache row for that repository can confirm
+completion.
+Escape opens a stop confirmation for the current download. Workbench checks
+the exact model ID in a fresh catalog and sends `POST /models/unload` only
+while that row is `downloading`.
 The router retains partial files when it pauses a download. Workbench
 recognizes the stopped SSE result or the `incomplete` row after a confirmed
 stop. An `incomplete` row on its own is reported as incomplete.
