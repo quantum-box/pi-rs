@@ -150,6 +150,15 @@ impl Presentation {
             label: Some(label.into()),
         }
     }
+
+    fn related_preset(rank: u8, relation: &str, preset: &str, budget: &mut usize) -> Self {
+        let label_length = relation.len() + 1 + preset.len();
+        let Some(remaining) = budget.checked_sub(label_length) else {
+            return Self::named(rank, "hf cache");
+        };
+        *budget = remaining;
+        Self::named(rank, format!("{relation} {preset}"))
+    }
 }
 
 struct PresetRepo<'a> {
@@ -188,6 +197,9 @@ fn classify_sources(models: &[Model]) -> Vec<Presentation> {
     };
     let repos = preset_repos("--hf-repo");
     let drafts = preset_repos("--hf-repo-draft");
+    // A single preset can describe many cache rows. Keep the derived
+    // presentation strings within the same byte budget as the catalog.
+    let mut label_budget = RESPONSE_LIMIT;
     models
         .iter()
         .map(|model| match model.source.as_deref() {
@@ -196,9 +208,9 @@ fn classify_sources(models: &[Model]) -> Vec<Presentation> {
             Some("cache") => {
                 let id = model.id.to_lowercase();
                 if let Some(repo) = repos.iter().find(|repo| repo.contains(&id)) {
-                    Presentation::named(2, format!("hf cache · same repo as {}", repo.preset))
+                    Presentation::related_preset(2, "hf cache · same repo as", repo.preset, &mut label_budget)
                 } else if let Some(draft) = drafts.iter().find(|draft| draft.contains(&id)) {
-                    Presentation::named(3, format!("hf cache · draft for {}", draft.preset))
+                    Presentation::related_preset(3, "hf cache · draft for", draft.preset, &mut label_budget)
                 } else {
                     Presentation::named(1, "hf cache")
                 }
@@ -568,6 +580,22 @@ async fn get_json<T: serde::de::DeserializeOwned>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn repeated_preset_labels_use_the_source_label_budget() {
+        let preset = "example";
+        let relation = "hf cache · same repo as";
+        let label = format!("{relation} {preset}");
+        let mut budget = label.len();
+
+        let first = super::Presentation::related_preset(2, relation, preset, &mut budget);
+        assert_eq!(first.label.as_deref(), Some(label.as_str()));
+        assert_eq!(budget, 0);
+
+        let later = super::Presentation::related_preset(2, relation, preset, &mut budget);
+        assert_eq!(later.label.as_deref(), Some("hf cache"));
+        assert_eq!(later.rank, Some(2));
+    }
+
     use super::*;
     use serde_json::json;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};

@@ -844,6 +844,10 @@ impl Cli {
         direct: bool,
     ) -> Result<providers::Client> {
         let endpoint = self.model_endpoint_for(provider, model);
+        let llama_router = (provider.id() == "llama.cpp")
+            .then(|| self.model_profiles.llama_router(endpoint))
+            .flatten();
+        let direct = direct || llama_router.is_some_and(operation_models::plain_http_loopback);
         let adapter = model.map_or_else(
             || provider.adapter(),
             |model| self.model_profiles.model_adapter(provider, model),
@@ -870,14 +874,11 @@ impl Cli {
                 .with_http_settings_for_route(&self.settings, settings.environment(), direct)?
         };
         // A llama.cpp router does not serve Ollama's native capability endpoints.
-        Ok(
-            if provider.id() == "llama.cpp" && self.model_profiles.llama_router(endpoint).is_some()
-            {
-                client.with_context_probes(false)
-            } else {
-                client
-            },
-        )
+        Ok(if llama_router.is_some() {
+            client.with_context_probes(false)
+        } else {
+            client
+        })
     }
 
     fn activate_provider(&mut self, provider: Provider, model: Option<&str>) -> Result<()> {
