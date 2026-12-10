@@ -741,16 +741,17 @@ mod tests {
             let conn = store.connection.lock().unwrap();
             conn.execute("DELETE FROM durable_commit_versions WHERE key=?1", [&first])
                 .unwrap();
-            let tx = conn.unchecked_transaction().unwrap();
-            for i in 2..10002u128 {
-                tx.execute(
-                    "INSERT INTO durable_store_entries(key,value,version) VALUES(?1,?2,?3)",
-                    params![key_for(Uuid::from_u128(i)), vec![1u8], through + i as u64],
-                )
-                .unwrap();
-            }
-            tx.commit().unwrap();
         }
+        let later = (2..10002)
+            .map(|i| Mutation::Put {
+                key: key_for(Uuid::from_u128(i)),
+                value: vec![1],
+            })
+            .collect::<Vec<_>>();
+        store.commit(&[], &later).unwrap();
+        let latest = store.put_version().unwrap();
+        let cursor = key_for(Uuid::from_u128(9_500));
+        let cursor_version = store.get(&cursor).unwrap().unwrap().version;
         assert_eq!(
             store
                 .packing_candidates(PREFIX, 0, through, None, 1)
@@ -778,22 +779,17 @@ mod tests {
             indexed_steps < 1000 && full_steps > indexed_steps * 100,
             "indexed={indexed_steps} full={full_steps}"
         );
-        let cursor = key_for(Uuid::from_u128(9_500));
         let deep_sql = format!("SELECT key FROM durable_store_entries INDEXED BY pi_transcript_packing_version_v1 WHERE {predicate} AND version<=?1 AND (version,key)>(?2,?3) ORDER BY version,key LIMIT 1");
         let mut deep = conn.prepare(&deep_sql).unwrap();
         let found: Vec<u8> = deep
-            .query_row(params![through + 10001, through + 9500, &cursor], |r| {
-                r.get(0)
-            })
+            .query_row(params![latest, cursor_version, &cursor], |r| r.get(0))
             .unwrap();
         assert_eq!(found, key_for(Uuid::from_u128(9501)));
         let deep_steps = deep.get_status(StatementStatus::VmStep);
         let slow_sql = format!("SELECT key FROM durable_store_entries INDEXED BY pi_transcript_packing_version_v1 WHERE {predicate} AND version>0 AND version<=?1 AND (version,key)>(?2,?3) ORDER BY version,key LIMIT 1");
         let mut slow = conn.prepare(&slow_sql).unwrap();
         let slow_found: Vec<u8> = slow
-            .query_row(params![through + 10001, through + 9500, &cursor], |r| {
-                r.get(0)
-            })
+            .query_row(params![latest, cursor_version, &cursor], |r| r.get(0))
             .unwrap();
         assert_eq!(slow_found, found);
         let slow_steps = slow.get_status(StatementStatus::VmStep);
