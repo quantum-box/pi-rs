@@ -781,10 +781,47 @@ async fn exercise_live_children_recovery(
     .expect("children did not reach the expected crash boundary");
     worker.0.kill().unwrap();
     worker.0.wait().unwrap();
-    let conversation = std::fs::read_to_string(dir.path().join("conversation"))
+    let conversation: uuid::Uuid = std::fs::read_to_string(dir.path().join("conversation"))
         .unwrap()
         .parse()
         .unwrap();
+    let prior_ids = if unsafe_parent {
+        use pi_rs_durable::task::TaskOwner;
+        let store = durable_store::Store::open(dir.path().join("db")).unwrap();
+        let records = pi_rs_durable::task_store::TaskStore::new(&store)
+            .list()
+            .unwrap();
+        assert_eq!(records.len(), 3);
+        let roots: Vec<_> = records
+            .iter()
+            .filter(|record| record.task.owner() == &TaskOwner::Conversation(conversation))
+            .collect();
+        assert_eq!(roots.len(), 1);
+        let root = &roots[0].task;
+        assert!(!root.replay_safe());
+        assert_eq!(root.state(), &TaskState::Running);
+        let root_id = root.id();
+        let children: Vec<_> = records
+            .iter()
+            .filter(|record| record.task.owner() == &TaskOwner::Task(root_id))
+            .collect();
+        assert_eq!(children.len(), 2);
+        let mut values: Vec<_> = children
+            .iter()
+            .map(|record| {
+                assert!(record.task.replay_safe());
+                assert_eq!(record.task.state(), &TaskState::Running);
+                record.task.input()["value"].as_str().unwrap().to_owned()
+            })
+            .collect();
+        values.sort();
+        assert_eq!(values, ["left", "right"]);
+        let mut child_ids: Vec<_> = children.iter().map(|record| record.task.id()).collect();
+        child_ids.sort();
+        Some((root_id, child_ids))
+    } else {
+        None
+    };
     let (options, registry) = live_children_setup(
         Arc::new(tokio::sync::Semaphore::new(0)),
         Arc::new(tokio::sync::Semaphore::new(2)),
@@ -809,14 +846,30 @@ async fn exercise_live_children_recovery(
             .list()
             .unwrap();
         assert_eq!(records.len(), 3);
-        for record in records {
-            if record.task.replay_safe() {
-                assert_eq!(record.task.state(), &TaskState::Cancelled);
-            } else {
-                assert!(
-                    matches!(record.task.state(), TaskState::Failed(reason) if reason.contains("requires reconciliation"))
-                );
-            }
+        let (root_id, child_ids) = prior_ids.unwrap();
+        let root = records
+            .iter()
+            .find(|record| record.task.id() == root_id)
+            .unwrap();
+        assert_eq!(
+            root.task.owner(),
+            &pi_rs_durable::task::TaskOwner::Conversation(conversation)
+        );
+        assert!(!root.task.replay_safe());
+        assert!(
+            matches!(root.task.state(), TaskState::Failed(reason) if reason.contains("requires reconciliation"))
+        );
+        for id in child_ids {
+            let child = records
+                .iter()
+                .find(|record| record.task.id() == id)
+                .unwrap();
+            assert_eq!(
+                child.task.owner(),
+                &pi_rs_durable::task::TaskOwner::Task(root_id)
+            );
+            assert!(child.task.replay_safe());
+            assert_eq!(child.task.state(), &TaskState::Cancelled);
         }
         assert!(state.tool_results.is_empty());
     } else if unsafe_children {
@@ -848,6 +901,15 @@ async fn exercise_live_children_recovery(
     }
     driver.shutdown().unwrap();
     scheduler.shutdown().await.unwrap();
+    for key in ["left", "right"] {
+        assert_eq!(std::fs::read(dir.path().join(key)).unwrap(), b"x");
+    }
+    if ordinary_root {
+        assert_eq!(
+            std::fs::read(dir.path().join("parent-effects")).unwrap(),
+            b"x"
+        );
+    }
 }
 
 struct StreamingTool {
