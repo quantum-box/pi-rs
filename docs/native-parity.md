@@ -1559,6 +1559,11 @@ range from 1 ms to one hour. A legacy explicit zero keeps the one-second
 timeout, and an omitted timeout defaults to 60 seconds. Logout accepts the
 same fractional settings when it selects an HTTP server.
 
+The MCP context includes a one-line server summary. A nonblank configured
+description takes precedence over initialization instructions. Like Pi, the
+summary skips blank lines and headings ending in a colon when a descriptive
+line follows, and keeps the first heading if there is no descriptive line.
+
 `--timeout SECONDS` bounds discovery, sign-in, and preparation to save
 (default 300 seconds). Before publishing credentials, login locks the
 configuration files against concurrent pi-rs writers and rechecks the
