@@ -24449,7 +24449,8 @@ impl Scheduler {
             .with_cached_read(
                 &self.harness.summary_scan_cache,
                 |error| Error::Invalid(format!("summary idle lookup: {error}")),
-                |snapshot, mut summaries| -> Result<(bool, bool), Error> {
+                true,
+                |snapshot, mut summaries, _| -> Result<(bool, bool), Error> {
                     let mut records = Vec::new();
                     let mut edges = Vec::new();
                     let mut snapshots = HashMap::new();

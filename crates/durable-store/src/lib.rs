@@ -1143,6 +1143,18 @@ impl ReadSnapshot<'_> {
         )?)
     }
 
+    /// Read only the version for a fixed key from this snapshot.
+    pub fn key_version(&self, key: &[u8]) -> Result<Option<u64>, Error> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT version FROM durable_store_entries WHERE key=?1",
+                [key],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     /// Read a fixed key, checking the value length before allocation.
     pub fn get_bounded(&self, key: &[u8], max_bytes: usize) -> Result<Option<Entry>, Error> {
         let cap = i64::try_from(max_bytes).map_err(|_| Error::InvalidSnapshot)?;

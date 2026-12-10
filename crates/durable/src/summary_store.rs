@@ -507,8 +507,8 @@ impl<'a> SummaryStore<'a> {
         self.with_cached_read(
             cache,
             |error| error,
-            |_, records| {
-                let count = records.len();
+            true,
+            |_, records, count| {
                 for record in records {
                     visit(record)?;
                 }
@@ -523,7 +523,8 @@ impl<'a> SummaryStore<'a> {
         &self,
         cache: &std::sync::Mutex<SummaryScanCache>,
         map_error: impl Fn(Error) -> E,
-        read: impl FnOnce(&durable_store::ReadSnapshot<'_>, Vec<Snapshot>) -> Result<R, E>,
+        load_records: bool,
+        read: impl FnOnce(&durable_store::ReadSnapshot<'_>, Vec<Snapshot>, usize) -> Result<R, E>,
     ) -> Result<R, E>
     where
         E: From<durable_store::Error>,
@@ -540,10 +541,7 @@ impl<'a> SummaryStore<'a> {
                     if !full {
                         for (&id, &version) in &cache.live {
                             let key = Self::key(id);
-                            if let Some(entry) =
-                                snapshot.get_bounded(&key, MAX_DISCOVERY_RECORD_BYTES)?
-                                && entry.version == version
-                            {
+                            if snapshot.key_version(&key)? == Some(version) {
                                 live.insert(id, version);
                             }
                         }
@@ -581,8 +579,8 @@ impl<'a> SummaryStore<'a> {
                             },
                         )?;
                     }
-                    let mut records = Vec::with_capacity(live.len());
-                    for (&id, &version) in &live {
+                    let mut records = Vec::with_capacity(if load_records { live.len() } else { 0 });
+                    for (&id, &version) in live.iter().filter(|_| load_records) {
                         let key = Self::key(id);
                         let entry = snapshot
                             .get_bounded(&key, MAX_DISCOVERY_RECORD_BYTES)?
@@ -605,7 +603,7 @@ impl<'a> SummaryStore<'a> {
                     };
                     map_error(error)
                 })?;
-                let result = read(snapshot, records)?;
+                let result = read(snapshot, records, live.len())?;
                 Ok((boundary, live, result))
             })?;
         cache.boundary = Some(boundary);
@@ -718,7 +716,12 @@ impl<'a> SummaryStore<'a> {
     /// Admission remains serialized by the owning scheduler; unfinished
     /// operations alone consume capacity.
     pub(crate) fn ensure_creation_capacity(&self) -> Result<(), Error> {
-        if self.visit_unfinished(|_| Ok(()))? >= MAX_DISCOVERY_OPERATIONS {
+        let unfinished = if let Some(cache) = self.cache {
+            self.with_cached_read(cache, |error| error, false, |_, _, count| Ok(count))?
+        } else {
+            self.visit_unfinished(|_| Ok(()))?
+        };
+        if unfinished >= MAX_DISCOVERY_OPERATIONS {
             return Err(Error::Limit);
         }
         Ok(())
@@ -1302,6 +1305,30 @@ mod tests {
     }
 
     #[test]
+    fn capacity_reuses_128_live_records_without_loading_values_again() {
+        let store = Store::memory().unwrap();
+        let cache = std::sync::Mutex::new(SummaryScanCache::default());
+        let summaries = SummaryStore::with_cache(&store, &cache);
+        for n in 1..=128u128 {
+            summaries
+                .create(Uuid::from_u128(n), Uuid::new_v4(), preparation())
+                .unwrap();
+        }
+        SCAN_DECODE_COUNT.with(|count| count.set(0));
+        assert!(matches!(
+            summaries.ensure_creation_capacity(),
+            Err(Error::Limit)
+        ));
+        assert_eq!(SCAN_DECODE_COUNT.with(|count| count.get()), 128);
+        SCAN_DECODE_COUNT.with(|count| count.set(0));
+        assert!(matches!(
+            summaries.ensure_creation_capacity(),
+            Err(Error::Limit)
+        ));
+        assert_eq!(SCAN_DECODE_COUNT.with(|count| count.get()), 0);
+    }
+
+    #[test]
     fn cached_read_shares_snapshot_with_other_prefixes() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("db");
@@ -1324,7 +1351,8 @@ mod tests {
             .with_cached_read(
                 &cache,
                 |error| error,
-                |snapshot, records| -> Result<(), Error> {
+                true,
+                |snapshot, records, _| -> Result<(), Error> {
                     assert_eq!(records.len(), 1);
                     other.commit(
                         &[],
@@ -1368,7 +1396,8 @@ mod tests {
                 .with_cached_read(
                     &cache,
                     |error| error,
-                    |_, _| -> Result<(), Error> { Err(Error::InvalidRecord) }
+                    true,
+                    |_, _, _| -> Result<(), Error> { Err(Error::InvalidRecord) }
                 )
                 .is_err()
         );
