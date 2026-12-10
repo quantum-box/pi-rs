@@ -1451,6 +1451,15 @@ count as non-string metadata, including through value aliases. For binary
 classification, a verbatim tag URI must match without decoding percent escapes.
 The SDK applies these corrections after validation and does not decode binary data.
 Other explicit tags and some numeric spellings can still differ from Pi.
+
+The SDK preserves serde_yaml's recursion limit: deeply nested frontmatter and
+cyclic aliases are rejected even when Pi can load them. Unlike Pi, it also
+rejects raw NUL characters, which are outside YAML's permitted character set;
+escaped NUL in a double-quoted scalar remains valid. Unlike Pi's YAML parser,
+libyaml accepts `*k: value` as an implicit block mapping entry when `k` is a
+defined anchor.
+These limits and the existing alias-key behavior apply to the whole
+frontmatter, including fields other than the two metadata fields.
 Reads follow symlinks, are bounded, and fail atomically on unreadable, malformed,
 duplicate-name or missing files; Pi reports warnings and can continue. Expansion
 and automatic command registration remain the host's responsibility.
