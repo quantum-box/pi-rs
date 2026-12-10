@@ -115,6 +115,8 @@ struct Cli {
     #[arg(skip)]
     discovered_models: Vec<(String, String)>,
     #[arg(skip)]
+    llama_chat_catalog: Option<std::sync::Arc<operation_models::LlamaChatCatalog>>,
+    #[arg(skip)]
     rpc_model_images: RpcModelImages,
     #[arg(skip)]
     complete_catalogs: Vec<(String, String, Vec<String>)>,
@@ -489,6 +491,39 @@ impl Cli {
             )
     }
 
+    fn llama_chat_model(&self) -> Option<&operation_models::LlamaChatModel> {
+        let endpoint = self.model_endpoint_for(&self.provider, Some(&self.model));
+        let catalog = self.llama_chat_catalog.as_ref()?;
+        catalog
+            .matches(self, &self.provider, endpoint)
+            .then(|| catalog.models.get(&self.model))
+            .flatten()
+    }
+
+    async fn load_llama_chat_catalog(&mut self) {
+        let Some(provider) = self.model_profiles.provider("llama.cpp") else {
+            return;
+        };
+        let selected = provider == self.provider && !self.model.is_empty();
+        let endpoint = if selected {
+            self.model_endpoint_for(&provider, Some(&self.model))
+        } else {
+            self.endpoint_for(&provider)
+        };
+        if self.llama_chat_catalog.as_ref().is_some_and(|catalog| {
+            catalog.matches(self, &provider, endpoint)
+                && (!selected || catalog.models.contains_key(&self.model))
+        }) {
+            return;
+        }
+        let probe = selected && self.allow_model_probes();
+        if let Some(catalog) =
+            operation_models::llama_chat_models(self, &provider, endpoint, probe).await
+        {
+            self.llama_chat_catalog = Some(catalog);
+        }
+    }
+
     fn effective_context_window(&self) -> Option<u32> {
         self.context_window.or_else(|| {
             self.model_profiles
@@ -501,6 +536,7 @@ impl Cli {
         self.model_profiles
             .model(&self.provider, &self.model)
             .and_then(|model| model.max_tokens)
+            .or_else(|| self.llama_chat_model().map(|model| model.context_window))
             .map_or(self.max_output_tokens, |max| {
                 self.max_output_tokens.min(max)
             })
@@ -614,8 +650,20 @@ impl Cli {
         provider: &Provider,
         endpoint: &str,
     ) -> Option<model_auth::Credential> {
-        self.model_keys
-            .credential(provider, endpoint)
+        let saved = self.model_keys.credential(provider, endpoint);
+        if provider.id() == "llama.cpp"
+            && let Some(expected) = profiles.llama_router(endpoint)
+        {
+            // A generated route has no models.json authorization for an unbound key.
+            return saved.cloned().or_else(|| {
+                let (root, key) =
+                    operation_models::configured_llama_chat_router(&self.model_keys, |name| {
+                        std::env::var(name).ok()
+                    })?;
+                (root == *expected).then_some(key).flatten()
+            });
+        }
+        saved
             .or_else(|| {
                 self.model_keys
                     .custom_credential(provider, endpoint, profiles)
@@ -623,15 +671,6 @@ impl Cli {
             .cloned()
             .or_else(|| profiles.credential(provider, endpoint))
             .or_else(|| {
-                if provider.id() == "llama.cpp"
-                    && let Some(expected) = profiles.llama_router(endpoint)
-                {
-                    let (root, key) =
-                        operation_models::configured_llama_chat_router(&self.model_keys, |name| {
-                            std::env::var(name).ok()
-                        })?;
-                    return (root == *expected).then_some(key).flatten();
-                }
                 if provider == &Provider::Radius {
                     let gateway = radius_auth::Gateway::configured_origin().ok()?;
                     if radius_auth::model_endpoint(&gateway).as_str() == endpoint {
@@ -758,30 +797,34 @@ impl Cli {
         );
         let (credential, settings) =
             self.model_request_authorization(&self.model_profiles, provider, endpoint, model);
-        if model.is_some_and(str::is_empty)
+        let client = if model.is_some_and(str::is_empty)
             || settings.has_command()
             || credential
                 .as_ref()
                 .is_some_and(model_auth::Credential::requires_resolution)
         {
-            return providers::Client::deferred(
-                provider.clone(),
-                adapter,
-                endpoint,
-                credential,
-                settings,
-            )
-            .with_http_settings_for_route(&self.settings, None, direct);
-        }
-        let token = credential
-            .as_ref()
-            .and_then(model_auth::Credential::literal)
-            .map(str::to_owned);
-        let headers = settings.static_headers(provider, token.as_deref())?;
-        provider
-            .connect_for_credential(adapter, endpoint, token, credential.as_ref())?
-            .with_headers(headers)
-            .with_http_settings_for_route(&self.settings, settings.environment(), direct)
+            providers::Client::deferred(provider.clone(), adapter, endpoint, credential, settings)
+                .with_http_settings_for_route(&self.settings, None, direct)?
+        } else {
+            let token = credential
+                .as_ref()
+                .and_then(model_auth::Credential::literal)
+                .map(str::to_owned);
+            let headers = settings.static_headers(provider, token.as_deref())?;
+            provider
+                .connect_for_credential(adapter, endpoint, token, credential.as_ref())?
+                .with_headers(headers)
+                .with_http_settings_for_route(&self.settings, settings.environment(), direct)?
+        };
+        // A llama.cpp router does not serve Ollama's native capability endpoints.
+        Ok(
+            if provider.id() == "llama.cpp" && self.model_profiles.llama_router(endpoint).is_some()
+            {
+                client.with_context_probes(false)
+            } else {
+                client
+            },
+        )
     }
 
     fn activate_provider(&mut self, provider: Provider, model: Option<&str>) -> Result<()> {
@@ -1730,6 +1773,12 @@ impl Cli {
             }
         }
         self.selection_workspace = Some(self.workspace.clone());
+        if let Some(catalog) = catalogs
+            .iter()
+            .find_map(|catalog| catalog.llama_chat.clone())
+        {
+            self.llama_chat_catalog = Some(catalog);
+        }
         self.discovered_models = catalogs
             .iter()
             .flat_map(|catalog| {
@@ -2768,6 +2817,9 @@ async fn execute(
         .iter()
         .find(|catalog| catalog.provider == args.provider)
         .map_or(&[][..], |catalog| catalog.models.as_slice());
+    args.llama_chat_catalog = catalogs
+        .iter()
+        .find_map(|catalog| catalog.llama_chat.clone());
     args.discovered_models = catalogs
         .iter()
         .flat_map(|catalog| {
@@ -2916,6 +2968,7 @@ async fn execute(
             args.model_explicit = model_explicit;
             args.thinking_explicit = thinking_explicit;
         }
+        args.load_llama_chat_catalog().await;
         return backend::run(args, ready).await;
     }
     if let Some(Command::Mcp { command }) = args.command.as_ref() {
@@ -3335,6 +3388,7 @@ async fn execute(
         _ => {}
     }
     args.restore_session_model(&session)?;
+    args.load_llama_chat_catalog().await;
     if !args.model.is_empty() {
         thinking::adjust(&mut args);
         args.record_automatic_model_selection(&mut session)?;
@@ -3387,6 +3441,9 @@ async fn execute(
                 args.verify_default_provider_route()?;
                 let catalog = model_selection::catalog(&args, args.provider.clone(), args.allow_endpoint_probes(args.endpoint_for(&args.provider))).await?;
                 args.model = model_selection::default_for_provider(&args.provider, &catalog.models).cloned().ok_or_else(|| Error::Config("no model is available for the selected provider; pass --model".into()))?;
+                if let Some(catalog) = catalog.llama_chat {
+                    args.llama_chat_catalog = Some(catalog);
+                }
                 args.bind_initial_model_endpoint();
                 if !args.thinking_explicit { args.apply_model_thinking_defaults(); }
                 thinking::adjust(&mut args);

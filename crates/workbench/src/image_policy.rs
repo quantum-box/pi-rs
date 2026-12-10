@@ -168,6 +168,10 @@ impl Model for WorkbenchModel {
         self.client.supports_mid_conversation_system_messages(model)
     }
 
+    fn fit_output_to_context(&self, model: &str) -> bool {
+        self.client.fit_output_to_context(model)
+    }
+
     fn minimum_output_tokens(&self) -> u32 {
         self.client.minimum_output_tokens()
     }
@@ -568,6 +572,10 @@ impl Model for PreparedWorkbenchModel {
 
     fn supports_mid_conversation_system_messages(&self, model: &str) -> bool {
         self.inner.supports_mid_conversation_system_messages(model)
+    }
+
+    fn fit_output_to_context(&self, model: &str) -> bool {
+        self.inner.fit_output_to_context(model)
     }
 
     fn minimum_output_tokens(&self) -> u32 {

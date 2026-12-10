@@ -215,11 +215,48 @@ fn model_listing_reports_unknown_options_before_showing_results() {
     );
 }
 
+fn accept_llama_request(
+    listener: &std::net::TcpListener,
+    deadline: std::time::Instant,
+    expected: &str,
+) -> std::io::BufReader<std::net::TcpStream> {
+    use std::io::ErrorKind;
+    use std::time::{Duration, Instant};
+
+    loop {
+        assert!(Instant::now() < deadline, "did not receive {expected}");
+        let socket = match listener.accept() {
+            Ok((socket, _)) => socket,
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            Err(error) => panic!("could not accept {expected}: {error}"),
+        };
+        socket.set_nonblocking(false).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_millis(250)))
+            .unwrap();
+        // A client can open and abandon a connection before writing a request.
+        match socket.peek(&mut [0]) {
+            Ok(1) => {
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                return std::io::BufReader::new(socket);
+            }
+            Ok(_) => {}
+            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(error) => panic!("could not read {expected}: {error}"),
+        }
+    }
+}
+
 #[test]
 fn configured_llama_chat_router_uses_router_catalog_and_preserves_offline_metadata() {
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, Write};
     use std::net::TcpListener;
     use std::time::{Duration, Instant};
 
@@ -242,22 +279,7 @@ fn configured_llama_chat_router_uses_router_catalog_and_preserves_offline_metada
             ),
             ("/gateway/props", json!({"models_autoload":true})),
         ] {
-            let stream = loop {
-                match listener.accept() {
-                    Ok((stream, _)) => break stream,
-                    Err(error)
-                        if error.kind() == std::io::ErrorKind::WouldBlock
-                            && Instant::now() < deadline =>
-                    {
-                        std::thread::sleep(Duration::from_millis(20))
-                    }
-                    Err(error) => panic!("did not receive {endpoint}: {error}"),
-                }
-            };
-            stream
-                .set_read_timeout(Some(Duration::from_secs(3)))
-                .unwrap();
-            let mut stream = BufReader::new(stream);
+            let mut stream = accept_llama_request(&listener, deadline, endpoint);
             let mut line = String::new();
             stream.read_line(&mut line).unwrap();
             assert_eq!(line, format!("GET {endpoint} HTTP/1.1\r\n"));
@@ -282,6 +304,8 @@ fn configured_llama_chat_router_uses_router_catalog_and_preserves_offline_metada
     let list = |url: &str, extra: &[&str]| {
         let output = Command::new(env!("CARGO_BIN_EXE_pi"))
             .current_dir(home.path())
+            .env_clear()
+            .env("NO_PROXY", "127.0.0.1")
             .env("PI_RS_HOME", home.path())
             .env("LLAMA_BASE_URL", url)
             .env("LLAMA_API_KEY", "llama-fixture")
@@ -346,6 +370,145 @@ fn configured_llama_chat_router_uses_router_catalog_and_preserves_offline_metada
             .filter(|row| row["provider"] == "llama.cpp")
             .eq(rows.iter())
     );
+}
+
+#[test]
+fn llama_chat_dispatch_uses_the_bound_credential_and_model_limits() {
+    use serde_json::{Value, json};
+    use std::io::{BufRead, Read, Write};
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    let home = tempfile::tempdir().unwrap();
+    let auth = home.path().join("auth.json");
+    std::fs::write(
+        &auth,
+        json!({"llama.cpp":{"type":"api_key","key":"legacy-fixture"}}).to_string(),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&auth, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let server = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut outputs = Vec::new();
+        for expected in [
+            "GET /gateway/models HTTP/1.1",
+            "POST /gateway/v1/chat/completions HTTP/1.1",
+            "POST /gateway/v1/chat/completions HTTP/1.1",
+            "POST /gateway/v1/chat/completions HTTP/1.1",
+        ] {
+            let mut socket = accept_llama_request(&listener, deadline, expected);
+            let mut line = String::new();
+            socket.read_line(&mut line).unwrap();
+            assert_eq!(line.trim_end(), expected);
+            let mut length = 0;
+            let mut auth = None;
+            loop {
+                line.clear();
+                assert_ne!(socket.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("authorization") {
+                        auth = Some(value.trim().to_owned());
+                    } else if name.eq_ignore_ascii_case("content-length") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+            }
+            assert_eq!(auth.as_deref(), Some("Bearer router-fixture"));
+            let (mime, response) = if expected.starts_with("GET") {
+                (
+                    "application/json",
+                    json!({"data":[{
+                        "id":"fixture-chat", "context_length":1024, "status":{"value":"loaded"}
+                    }, {
+                        "id":"zz-other", "context_length":"unknown", "status":{"value":"loaded"}
+                    }]})
+                    .to_string(),
+                )
+            } else {
+                let mut body = vec![0; length];
+                socket.read_exact(&mut body).unwrap();
+                let body: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(body["model"], "fixture-chat");
+                outputs.push(body["max_tokens"].as_u64().unwrap());
+                (
+                    "text/event-stream",
+                    concat!(
+                        "data: {\"id\":\"fixture\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Fixture answer\"},\"finish_reason\":null}]}\n\n",
+                        "data: {\"id\":\"fixture\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    ).to_owned(),
+                )
+            };
+            write!(
+                socket.get_mut(),
+                "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                response.len()
+            )
+            .unwrap();
+        }
+        outputs
+    });
+
+    let endpoint = format!("http://{address}/gateway/v1");
+    let prompt = |extra: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(home.path())
+            .env_clear()
+            .env("NO_PROXY", "127.0.0.1")
+            .env("PI_RS_HOME", home.path())
+            .env("LLAMA_BASE_URL", &endpoint)
+            .env("LLAMA_API_KEY", "router-fixture")
+            .args([
+                "--provider",
+                "llama.cpp",
+                "--no-session",
+                "--no-approve",
+                "--no-tools",
+                "--no-extensions",
+                "--no-mcp",
+                "--print",
+                "--model-timeout-secs",
+                "5",
+            ])
+            .args(extra)
+            .arg("Say hello")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "Fixture answer"
+        );
+    };
+    prompt(&[]);
+    prompt(&[
+        "--offline",
+        "--model",
+        "fixture-chat",
+        "--max-output-tokens",
+        "123",
+    ]);
+    prompt(&[
+        "--offline",
+        "--model",
+        "fixture-chat",
+        "--context-window",
+        "4096",
+    ]);
+    let outputs = server.join().unwrap();
+    assert!((1..1024).contains(&outputs[0]), "{outputs:?}");
+    assert_eq!(outputs[1..], [123, 1024]);
 }
 
 #[test]

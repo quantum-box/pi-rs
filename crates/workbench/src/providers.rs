@@ -1458,6 +1458,19 @@ impl Client {
                 } else {
                     client
                 };
+                let endpoint = args.model_endpoint_for(&args.provider, Some(&args.model));
+                let client = if args.provider.id() == "llama.cpp"
+                    && args.model_profiles.llama_router(endpoint).is_some()
+                {
+                    let client = client.with_native_probes(false);
+                    if let Some(model) = args.llama_chat_model() {
+                        client.with_bound_context_window(&args.model, model.context_window)
+                    } else {
+                        client
+                    }
+                } else {
+                    client
+                };
                 let configured = args.model_profiles.model(&args.provider, &args.model);
                 let mistral = args
                     .model_profiles
@@ -2094,6 +2107,16 @@ impl Model for Client {
             Self::Deferred(client) => client
                 .estimation_client()
                 .is_some_and(|client| client.supports_mid_conversation_system_messages(model)),
+            _ => false,
+        }
+    }
+
+    fn fit_output_to_context(&self, model: &str) -> bool {
+        match self {
+            Self::Ollama(client) => client.fit_output_to_context(model),
+            Self::Deferred(client) => client
+                .estimation_client()
+                .is_some_and(|client| client.fit_output_to_context(model)),
             _ => false,
         }
     }

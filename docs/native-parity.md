@@ -6844,10 +6844,14 @@ resolving credential commands.
 The same configured router supplies the native chat provider when no explicit
 llama.cpp chat profile is present. Its OpenAI-compatible chat endpoint uses
 the same server prefix and the router's optional key. Router credentials are
-bound to the generated endpoint. Native discovery admits decision models
-with text output and filters decision-only models. The CLI lists router
-context limits, image input support, labels, and ranks. It can read the same
-credential-scoped catalog offline. Interactive router management and template-
+bound to the generated endpoint. Legacy credentials without a router or
+endpoint binding apply only to explicit provider profiles. Native discovery
+admits decision models with text output and filters decision-only models.
+The CLI lists router context limits, image input support, labels, and ranks.
+Chat uses the discovered context and output limits as defaults, with explicit
+context and output settings taking precedence. The output allowance fits the
+space remaining after the prompt. The CLI can read the same credential-scoped
+catalog offline. Interactive router management and template-
 based thinking discovery remain separate.
 
 A llama-server 1.0.0 router run discovered an unloaded preset and exercised

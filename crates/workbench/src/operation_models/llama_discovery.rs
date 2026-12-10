@@ -27,6 +27,7 @@ struct Model {
     source: Option<String>,
     architecture: Option<Architecture>,
     meta: Option<Meta>,
+    context_length: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -86,6 +87,13 @@ impl Model {
                     .as_ref()
                     .and_then(|meta| meta.n_ctx_train)
                     .filter(|window| *window > 0)
+                    .or_else(|| {
+                        self.context_length
+                            .as_ref()
+                            .and_then(Value::as_u64)
+                            .and_then(|window| u32::try_from(window).ok())
+                            .filter(|window| *window > 0)
+                    })
             })
             .or_else(|| {
                 cached

@@ -1380,35 +1380,61 @@ pub(super) struct LlamaChatModel {
     pub label: Option<String>,
 }
 
+pub(super) struct LlamaChatCatalog {
+    endpoint: String,
+    credential: Option<Credential>,
+    pub models: indexmap::IndexMap<String, LlamaChatModel>,
+}
+
+impl LlamaChatCatalog {
+    pub(super) fn matches(&self, args: &Cli, provider: &super::Provider, endpoint: &str) -> bool {
+        provider.id() == "llama.cpp"
+            && endpoint == self.endpoint
+            && args.model_profiles.llama_router(endpoint).is_some()
+            && args.model_credential_for(provider, endpoint) == self.credential
+    }
+}
+
 pub(super) async fn llama_chat_models(
     args: &Cli,
     provider: &super::Provider,
+    endpoint: &str,
     probe: bool,
-) -> Option<Vec<LlamaChatModel>> {
+) -> Option<Arc<LlamaChatCatalog>> {
     if provider.id() != "llama.cpp" {
         return None;
     }
-    let endpoint = args.endpoint_for(provider);
     let root = args.model_profiles.llama_router(endpoint)?;
     let live = probe && !args.offline;
-    let token = match args.model_credential_for(provider, endpoint) {
+    let credential = args.model_credential_for(provider, endpoint);
+    let token = match &credential {
         Some(credential) if live => {
             match tokio::time::timeout(Duration::from_secs(2), credential.resolve()).await {
-                Ok(Ok(token)) => Some(token),
-                _ => return Some(Vec::new()),
+                Ok(Ok(token)) => Some(Some(token)),
+                _ => None,
             }
         }
-        Some(credential) => match credential.literal() {
-            Some(token) => Some(token.to_owned()),
-            None => return Some(Vec::new()),
-        },
-        None => None,
+        Some(credential) => credential.literal().map(|token| Some(token.to_owned())),
+        None => Some(None),
     };
-    let client = live
-        .then(|| Operations::http_client(args, false).ok())
-        .flatten();
-    let cache = super::config::agent_dir().join("llama-classifier-models.json");
-    Some(llama_discovery::chat_catalogue(client.as_ref(), root, token.as_deref(), cache).await)
+    let models = if let Some(token) = token {
+        let client = live
+            .then(|| Operations::http_client(args, false).ok())
+            .flatten();
+        let cache = super::config::agent_dir().join("llama-classifier-models.json");
+        llama_discovery::chat_catalogue(client.as_ref(), root, token.as_deref(), cache)
+            .await
+            .into_iter()
+            .map(|model| (model.id.clone(), model))
+            .collect()
+    } else {
+        Default::default()
+    };
+    Some(Arc::new(LlamaChatCatalog {
+        endpoint: endpoint.to_owned(),
+        credential,
+        models,
+    }))
 }
 
 fn radius_entries(catalog: &radius_catalog::Catalog, kind: Kind) -> Vec<Entry> {
