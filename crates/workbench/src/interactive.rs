@@ -722,6 +722,7 @@ enum LocalEditor {
     OpenRouterCode(Option<tokio::sync::oneshot::Sender<String>>),
     AnthropicCode(Option<tokio::sync::oneshot::Sender<String>>),
     CodexCode(Option<tokio::sync::oneshot::Sender<String>>),
+    GoogleAiUltraRedirect(Option<super::google_ai_ultra_auth::ManualRedirect>),
 }
 
 enum VertexLoginField {
@@ -812,6 +813,7 @@ enum RemoteEvent {
     OpenRouterCode(tokio::sync::oneshot::Sender<String>),
     AnthropicCode(tokio::sync::oneshot::Sender<String>),
     CodexCode(tokio::sync::oneshot::Sender<String>),
+    GoogleAiUltraRedirect(super::google_ai_ultra_auth::ManualRedirect),
     ForgetModelKey(&'static str),
     RefreshModelKeys,
     Finished(Result<Vec<String>>),
@@ -6464,6 +6466,12 @@ fn slash(
             super::Provider::named("google-vertex").expect("Vertex provider"),
             view,
         ),
+        "/login" if rest.eq_ignore_ascii_case(pi_rs::google::AI_ULTRA_PROVIDER_ID) => {
+            start_google_ai_ultra_login(view, args)?;
+        }
+        "/logout" if rest.eq_ignore_ascii_case(pi_rs::google::AI_ULTRA_PROVIDER_ID) => {
+            remove_provider_key(super::Provider::google_ai_ultra(), args, view)?;
+        }
         "/login" if rest.eq_ignore_ascii_case("kimi-coding") => {
             start_kimi_login(view, &args.settings)
         }
@@ -6544,7 +6552,11 @@ fn slash(
                     .filter(|provider| provider.id() != "openai-chatgpt")
                     .filter(|provider| login || args.model_keys.has(provider))
                     .map(|provider| Item {
-                        label: provider.id().into(),
+                        label: if login && provider.is_google_ai_ultra() {
+                            "Sign in with Google (AI Ultra)".into()
+                        } else {
+                            provider.id().into()
+                        },
                         selection: if login {
                             Selection::LoginProvider(provider)
                         } else {
@@ -8144,6 +8156,16 @@ pub(super) async fn run(
                     ));
                     dirty = true;
                 }
+                Ok(RemoteEvent::GoogleAiUltraRedirect(sender)) => {
+                    view.local_editor = Some((
+                        LocalEditor::GoogleAiUltraRedirect(Some(sender)),
+                        crate::ui::dialog::Dialog::secret(
+                            "Paste the Google redirect URL if the browser is on another machine"
+                                .into(),
+                        ),
+                    ));
+                    dirty = true;
+                }
                 Ok(RemoteEvent::ForgetModelKey(provider)) => {
                     let mut keys = args.model_keys.clone();
                     keys.forget(provider);
@@ -8782,6 +8804,12 @@ pub(super) async fn run(
                                     if let Some(sender) = sender.take() { let _ = sender.send(text); }
                                     Ok(())
                                 }
+                                LocalEditor::GoogleAiUltraRedirect(sender) => {
+                                    if let Some(sender) = sender.take() {
+                                        let _ = sender.send(Ok(text));
+                                    }
+                                    Ok(())
+                                }
                                 LocalEditor::BedrockChain => super::model_auth::save_bedrock_profile(None)
                                     .and_then(|()| super::model_auth::Keys::load())
                                     .map(|keys| { args.model_keys = keys; view.invalidate_model_catalog(); view.append("Using existing AWS credential chain for amazon-bedrock"); }),
@@ -8834,7 +8862,9 @@ pub(super) async fn run(
                                 confirm_tree(&mut view, id);
                             } else if matches!(
                                 editor,
-                                LocalEditor::AnthropicCode(_) | LocalEditor::CodexCode(_)
+                                LocalEditor::AnthropicCode(_)
+                                    | LocalEditor::CodexCode(_)
+                                    | LocalEditor::GoogleAiUltraRedirect(_)
                             ) {
                                 interrupt_remote_task(&mut view);
                             }
@@ -10168,6 +10198,14 @@ fn remove_provider_key(provider: super::Provider, args: &mut Cli, view: &mut Vie
     keys.forget(provider.id());
     let result = args.replace_model_keys(keys);
     view.invalidate_model_catalog();
+    if provider.is_google_ai_ultra() {
+        view.append(if removed {
+            "Signed out of Google AI Ultra"
+        } else {
+            "No saved Google AI Ultra credentials"
+        });
+        return result;
+    }
     view.append(&format!(
         "{} for {}",
         if removed {
@@ -10679,6 +10717,37 @@ fn start_codex_login(
     view.remote_task = Some(task);
 }
 
+fn start_google_ai_ultra_login(view: &mut View, args: &Cli) -> Result<()> {
+    use super::google_ai_ultra_auth;
+
+    args.model_profiles.check_google_ai_ultra_configuration()?;
+    let control = super::meta_auth::LoginControl::default();
+    let task_control = control.clone();
+    let mut task = RemoteTask::start(
+        "Signing in to Google AI Ultra",
+        "Google AI Ultra sign-in cancelled",
+        move |sender| async move {
+            google_ai_ultra_auth::login(task_control, true, |url| {
+                let _ = sender.send(RemoteEvent::Notice(format!(
+                    "Continue with Google in your browser: {url}"
+                )));
+                let _ = sender.send(RemoteEvent::Notice(
+                    google_ai_ultra_auth::SIGN_IN_TERMS.into(),
+                ));
+                let (send, receive) = tokio::sync::oneshot::channel();
+                let _ = sender.send(RemoteEvent::GoogleAiUltraRedirect(send));
+                Some(receive)
+            })
+            .await?;
+            let _ = sender.send(RemoteEvent::RefreshModelKeys);
+            Ok(vec!["Google AI Ultra plan connected".into()])
+        },
+    );
+    task.meta_login_control = Some(control);
+    view.remote_task = Some(task);
+    Ok(())
+}
+
 fn edit_copilot_enterprise(view: &mut View) {
     let dialog = crate::ui::dialog::Dialog::new(
         uuid::Uuid::new_v4(),
@@ -10882,6 +10951,8 @@ fn interrupt_remote_task(view: &mut View) {
             "GitHub Copilot sign-in is completing; waiting for the result"
         } else if task.status == "Signing in to Anthropic" {
             "Anthropic sign-in is completing; waiting for the result"
+        } else if task.status == "Signing in to Google AI Ultra" {
+            "Google AI Ultra sign-in is completing; waiting for the result"
         } else {
             "Meta sign-in is completing; waiting for the result"
         });
@@ -10896,7 +10967,8 @@ fn clear_openrouter_editor(view: &mut View) {
         Some((
             LocalEditor::OpenRouterCode(_)
                 | LocalEditor::AnthropicCode(_)
-                | LocalEditor::CodexCode(_),
+                | LocalEditor::CodexCode(_)
+                | LocalEditor::GoogleAiUltraRedirect(_),
             _
         ))
     ) {
@@ -11918,6 +11990,9 @@ fn select(
         }
         Selection::LoginProvider(provider) if provider.id() == "google-vertex" => {
             show_vertex_methods(view)
+        }
+        Selection::LoginProvider(provider) if provider.is_google_ai_ultra() => {
+            start_google_ai_ultra_login(view, args)?;
         }
         Selection::LoginProvider(provider) if uses_cloudflare_login(&provider, args) => {
             edit_cloudflare_login(view, CloudflareLoginField::Key(provider));

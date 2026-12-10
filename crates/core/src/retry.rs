@@ -1222,27 +1222,35 @@ where
     S: futures_util::Stream<Item = std::result::Result<B, E>>,
     B: AsRef<[u8]>,
 {
+    read_provider_error_body(stream).await.is_some_and(|bytes| {
+        (bytes.is_empty() && empty_is_overflow)
+            || provider_context_overflow_from_bytes(&bytes, true, secrets)
+    })
+}
+
+/// Read a complete, bounded provider error body without logging it.
+#[doc(hidden)]
+pub async fn read_provider_error_body<S, B, E>(stream: S) -> Option<Vec<u8>>
+where
+    S: futures_util::Stream<Item = std::result::Result<B, E>>,
+    B: AsRef<[u8]>,
+{
     use futures_util::StreamExt;
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+    crate::runtime::time::timeout(std::time::Duration::from_secs(2), async {
         futures_util::pin_mut!(stream);
         let mut bytes = Vec::new();
         while let Some(chunk) = stream.next().await {
-            let chunk = match chunk {
-                Ok(chunk) => chunk,
-                Err(_) => return false,
-            };
+            let chunk = chunk.ok()?;
             if bytes.len().saturating_add(chunk.as_ref().len()) > 64 * 1024 {
-                return false;
+                return None;
             }
             bytes.extend_from_slice(chunk.as_ref());
         }
-        if bytes.is_empty() && empty_is_overflow {
-            return true;
-        }
-        provider_context_overflow_from_bytes(&bytes, true, secrets)
+        Some(bytes)
     })
     .await
-    .unwrap_or(false)
+    .ok()
+    .flatten()
 }
 
 #[cfg(test)]
