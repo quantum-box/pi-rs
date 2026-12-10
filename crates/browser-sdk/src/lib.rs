@@ -4,10 +4,11 @@ use futures_util::{StreamExt, stream};
 use js_sys::{Function, Object, Reflect, Uint8Array};
 use pi_rs_browser_fetch::browser::BrowserFetch;
 use pi_rs_core::{
-    AgentSession, Error, Extension, Limits, Model, ModelEvent, ModelRequest, ModelStream, Outcome,
-    Record, Session, SessionBuilder, SessionControl, SessionStore, Tool, ToolCall, ToolContext,
-    ToolSpec,
+    AgentSession, Error, Event, Extension, Limits, Model, ModelEvent, ModelRequest, ModelStream,
+    Outcome, Record, Session, SessionBuilder, SessionControl, SessionStore, Tool, ToolCall,
+    ToolContext, ToolSpec,
 };
+use serde::Serialize;
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -211,6 +212,29 @@ struct SessionInner {
     disposed: Cell<bool>,
     cancel_sequence: Cell<u64>,
 }
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionTree<'a> {
+    head_id: String,
+    entries: Vec<TreeEntry<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TreeEntry<'a> {
+    id: String,
+    parent_id: Option<String>,
+    timestamp: Option<&'a str>,
+    event: &'a Event,
+}
+
+enum SessionOperation {
+    Prompt(String),
+    Resume,
+    NavigateTree(u64),
+}
+
 #[wasm_bindgen]
 impl BrowserSession {
     /// Opens a persisted session. `key` identifies it within this origin.
@@ -234,11 +258,11 @@ impl BrowserSession {
         Self::open_inner(key, endpoint, model, bearer, timeout_ms, true).await
     }
     pub fn prompt(&self, input: String) -> js_sys::Promise {
-        self.run_input(Some(input))
+        self.run_operation(SessionOperation::Prompt(input))
     }
     /// Resume a previously interrupted or settled session without adding input.
     pub fn resume(&self) -> js_sys::Promise {
-        self.run_input(None)
+        self.run_operation(SessionOperation::Resume)
     }
     pub fn cancel(&self) {
         self.inner
@@ -275,6 +299,38 @@ impl BrowserSession {
         let session = slot.as_ref().ok_or_else(|| js_error("session busy"))?;
         let messages = session.messages().map_err(|e| js_error(&e.to_string()))?;
         serde_json::to_string(&messages).map_err(|_| js_error("message serialization failed"))
+    }
+
+    /// Serialize the committed session tree, including inactive branches.
+    pub fn tree(&self) -> Result<String, JsValue> {
+        let slot = self.inner.session.borrow();
+        let session = slot
+            .as_ref()
+            .ok_or_else(|| js_error("session busy or closed"))?;
+        let journal = session.journal().map_err(|e| js_error(&e.to_string()))?;
+        let tree = SessionTree {
+            head_id: journal.head().to_string(),
+            entries: journal
+                .records()
+                .iter()
+                .filter(|record| !matches!(record.event, Event::Checkout { .. }))
+                .map(|record| TreeEntry {
+                    id: record.id.to_string(),
+                    parent_id: record.parent.map(|id| id.to_string()),
+                    timestamp: record.timestamp.as_deref(),
+                    event: &record.event,
+                })
+                .collect(),
+        };
+        serde_json::to_string(&tree).map_err(|_| js_error("tree serialization failed"))
+    }
+
+    /// Switch branches within this session, resolving to draft text or undefined.
+    pub fn navigate_tree(&self, entry_id: String) -> js_sys::Promise {
+        let Ok(entry_id) = entry_id.parse() else {
+            return js_sys::Promise::reject(&js_error("invalid tree entry ID"));
+        };
+        self.run_operation(SessionOperation::NavigateTree(entry_id))
     }
 }
 impl BrowserSession {
@@ -338,7 +394,7 @@ impl BrowserSession {
     }
 }
 impl BrowserSession {
-    fn run_input(&self, input: Option<String>) -> js_sys::Promise {
+    fn run_operation(&self, operation: SessionOperation) -> js_sys::Promise {
         let inner = self.inner.clone();
         let sequence = inner.cancel_sequence.get();
         future_to_promise(async move {
@@ -350,11 +406,14 @@ impl BrowserSession {
                 .borrow_mut()
                 .take()
                 .ok_or_else(|| js_error("session busy or closed"))?;
-            let result = match input {
-                Some(input) => session.prompt(input).await,
-                None => session.resume().await,
+            let result = match operation {
+                SessionOperation::Prompt(input) => session.prompt(input).await.map(JsValue::from),
+                SessionOperation::Resume => session.resume().await.map(JsValue::from),
+                SessionOperation::NavigateTree(entry_id) => session
+                    .navigate_tree(entry_id, Default::default())
+                    .await
+                    .map(|result| result.editor_text.map_or(JsValue::UNDEFINED, JsValue::from)),
             }
-            .map(JsValue::from)
             .map_err(|e| js_error(&e.to_string()));
             *inner.session.borrow_mut() = Some(session);
             result
