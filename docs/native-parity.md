@@ -1452,9 +1452,11 @@ string spelling. Metadata keys may also be aliases, including explicit keys
 and aliases separated from the following colon. Each alias uses the latest
 preceding declaration of its anchor, including after a scalar or collection
 anchor is redefined. Before validation, the SDK gives redefinitions distinct
-local names to avoid serde_yaml alias ID collisions. It rewrites only verified
-libyaml anchor and alias tokens and rejects a rewrite that changes how libyaml
-parses the document, for example at its implicit key length limit. The SDK
+local names to avoid serde_yaml alias ID collisions. It preserves the original
+name width when an unused name of that width is available. It rewrites only
+verified libyaml anchor and alias tokens and rejects a rewrite that changes how
+libyaml parses the document, for example at its implicit key length limit.
+Malformed original YAML retains serde_yaml's syntax diagnostic. The SDK
 retains its earlier behavior for the ambiguous `*key:` spelling that Pi
 rejects. Duplicate keys after alias resolution, non-ASCII anchor names, tagged
 keys and keep-chomp scalars under alias keys can also differ from Pi.

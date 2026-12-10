@@ -26,7 +26,7 @@ pub(in crate::template_resources) fn normalize_anchors(
     };
     let reserved: HashSet<_> = tokens.iter().map(|token| token.name).collect();
     let mut bindings = HashMap::<_, Option<String>>::new();
-    let mut ids = 0..;
+    let mut next_ids = HashMap::new();
     let mut rewritten = String::new();
     let mut copied = 0;
     for token in tokens {
@@ -38,12 +38,7 @@ pub(in crate::template_resources) fn normalize_anchors(
                 Entry::Occupied(mut entry) => {
                     // Reserve aliases as well as declarations, so a generated
                     // name cannot make an undefined alias valid.
-                    let width = token.name.len();
-                    let name = ids
-                        .by_ref()
-                        .map(|id| anchor_name(id, width))
-                        .find(|name| !reserved.contains(name.as_str()))
-                        .expect("bounded template input cannot exhaust anchor IDs");
+                    let name = fresh_anchor_name(token.name.len(), &mut next_ids, &reserved);
                     entry.insert(Some(name));
                 }
             }
@@ -62,25 +57,40 @@ pub(in crate::template_resources) fn normalize_anchors(
     // A different name width can change indentation or cross libyaml's
     // implicit key length limit. Require the original and rewritten streams
     // to parse to the same nodes before handing the rewrite to serde_yaml.
-    if preserves_structure(input, &rewritten) != Some(true) {
-        return Err("cannot preserve YAML structure when renaming redefined anchors");
+    match preserves_structure(input, &rewritten) {
+        Some(true) => Ok(Cow::Owned(rewritten)),
+        Some(false) => Err("cannot preserve YAML structure when renaming redefined anchors"),
+        // Let serde_yaml report malformed original input at its source location.
+        None => Ok(Cow::Borrowed(input)),
     }
-    Ok(Cow::Owned(rewritten))
 }
 
-fn anchor_name(mut id: usize, width: usize) -> String {
-    let mut name = String::with_capacity(width);
-    // Emit the base-64 digits starting from the least significant one, and
-    // keep the source width where possible to preserve parser columns.
+fn fresh_anchor_name(
+    mut width: usize,
+    next_ids: &mut HashMap<usize, usize>,
+    reserved: &HashSet<&str>,
+) -> String {
+    // Each width has its own namespace. Advance to a wider name only when
+    // every name of this width is reserved or has already been generated.
     loop {
+        let next_id = next_ids.entry(width).or_default();
+        while let Some(name) = anchor_name(*next_id, width) {
+            *next_id += 1;
+            if !reserved.contains(name.as_str()) {
+                return name;
+            }
+        }
+        width += 1;
+    }
+}
+
+fn anchor_name(mut id: usize, width: usize) -> Option<String> {
+    let mut name = String::with_capacity(width);
+    for _ in 0..width {
         name.push(char::from(ANCHOR_CHARACTERS[id % ANCHOR_CHARACTERS.len()]));
         id /= ANCHOR_CHARACTERS.len();
-        if id == 0 {
-            break;
-        }
     }
-    name.extend(std::iter::repeat_n('0', width.saturating_sub(name.len())));
-    name
+    (id == 0).then_some(name)
 }
 
 struct AnchorToken<'input> {
@@ -141,17 +151,20 @@ fn anchor_tokens(input: &str) -> Result<Option<Vec<AnchorToken<'_>>>, &'static s
     }
 }
 
+/// Return None when the original stream fails to parse.
 fn preserves_structure(original: &str, rewritten: &str) -> Option<bool> {
     let mut original = Parser::new(original)?;
     let mut rewritten = Parser::new(rewritten)?;
+    let mut same_structure = true;
     loop {
+        // Finish parsing the original even if the rewrite diverges sooner.
         let original = original.next_event()?;
-        let rewritten = rewritten.next_event()?;
-        if !same_node(&original, &rewritten) {
-            return Some(false);
-        }
+        same_structure = same_structure
+            && rewritten
+                .next_event()
+                .is_some_and(|rewritten| same_node(&original, &rewritten));
         if original.0.type_ == YAML_STREAM_END_EVENT {
-            return Some(true);
+            return Some(same_structure);
         }
     }
 }

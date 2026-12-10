@@ -415,7 +415,6 @@ fn redefined_anchors_preserve_whole_document_validation() {
         "two: &v [*v]\nthree: &w later",
         "two: &v after\nthree: &w later\nextra: *0",
         "two: &v after\nthree: &w later\nextra: *w-missing",
-        "two: &v after\nthree: &w later\nextra: [broken",
         "two: &v after\nthree: &w later\nextra: x\nextra: y",
         "two: &v after\nthree: &w later\nkey: &k description\n*k : duplicate",
         "two: &v after\nthree: &w later\nextra: \0",
@@ -438,24 +437,77 @@ fn redefined_anchors_preserve_whole_document_validation() {
         .unwrap();
         assert_eq!(grants.load().is_ok(), depth == 127, "depth {depth}");
     }
+}
+
+#[test]
+fn redefined_anchors_preserve_key_length_boundaries() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("review.md");
+    let grants = TemplateReadGrants {
+        files: vec![path.clone()],
+    };
+    let wide = ["&wide unused"; 65].join(", ");
     let reserved = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_-"
         .chars()
         .filter(|&name| name != 'k')
         .map(|name| format!("&{name} unused"))
         .collect::<Vec<_>>()
         .join(", ");
-    // The replacement for k is two bytes once all single-character names are
-    // reserved. The rewrite must still fit libyaml's implicit key limit.
-    for spaces in [1021, 1022, 1023] {
-        let padding = " ".repeat(spaces);
+    for (anchors, growth) in [(&wide, 0), (&reserved, 1)] {
+        let prefix = format!("anchors: [{anchors}]\none: &k other\ntwo: &k description\n");
+        // Wider redefinitions leave the short namespace free. When all short
+        // names are reserved, the rewrite has to fit the same parser limit.
+        for key in ["*k", "&k description"] {
+            let limit = 1024 - key.len();
+            for spaces in [limit - 1, limit, limit + 1] {
+                let padding = " ".repeat(spaces);
+                std::fs::write(
+                    &path,
+                    format!("---\n{prefix}{key}{padding}: Example\n---\nBody"),
+                )
+                .unwrap();
+                let result = grants.load();
+                if spaces + growth <= limit {
+                    assert_eq!(result.unwrap()[0].description, "Example");
+                } else {
+                    assert!(result.is_err(), "{key}, {spaces} spaces, growth {growth}");
+                }
+            }
+        }
+
+        let padding = " ".repeat(1023);
         std::fs::write(
             &path,
-            format!(
-                "---\none: &k other\ntwo: &k description\nreserved: [{reserved}]\n*k{padding}: 0123\n---\nBody"
-            ),
+            format!("---\n{prefix}? *k{padding}\n: Example\n---\nBody"),
         )
         .unwrap();
-        assert_eq!(grants.load().is_ok(), spaces == 1021, "spaces {spaces}");
+        assert_eq!(grants.load().unwrap()[0].description, "Example");
+    }
+}
+
+#[test]
+fn redefined_anchors_preserve_original_syntax_diagnostics() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("review.md");
+    let grants = TemplateReadGrants {
+        files: vec![path.clone()],
+    };
+    let prefix = "one: &v before\ntwo: &v after\n";
+    let short_names = ["&v before"; 64].join(", ");
+    let padding = " ".repeat(1022);
+    for yaml in [
+        format!("{prefix}extra: [broken\n"),
+        format!("{prefix}extra: \"unterminated\n"),
+        // Widening v breaks the implicit key before the original syntax error.
+        format!("anchors: [{short_names}, &v description]\n*v{padding}: Example\nextra: [broken\n"),
+    ] {
+        std::fs::write(&path, format!("---\n{yaml}---\nBody")).unwrap();
+        let expected = serde_yaml::from_str::<serde_yaml::Value>(&yaml).unwrap_err();
+        let actual = grants.load().unwrap_err();
+        assert_eq!(
+            actual.to_string(),
+            format!("configuration: invalid template frontmatter: {expected}")
+        );
     }
 }
 
