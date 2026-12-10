@@ -1207,7 +1207,7 @@ for line in sys.stdin:
                     &mut slave,
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
-                    &mut size,
+                    std::ptr::addr_of_mut!(size),
                 )
             },
             0
@@ -1240,30 +1240,31 @@ for line in sys.stdin:
             libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK);
         }
         let mut output = Vec::new();
-        let mut wait_for = |needle: &[u8]| {
-            let deadline = Instant::now() + Duration::from_secs(15);
-            while Instant::now() < deadline {
-                let mut bytes = [0u8; 8192];
-                match master.read(&mut bytes) {
-                    Ok(n) => output.extend_from_slice(&bytes[..n]),
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(20));
+        {
+            let mut wait_for = |needle: &[u8]| {
+                let deadline = Instant::now() + Duration::from_secs(15);
+                while Instant::now() < deadline {
+                    let mut bytes = [0u8; 8192];
+                    match master.read(&mut bytes) {
+                        Ok(n) => output.extend_from_slice(&bytes[..n]),
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        Err(e) => panic!("PTY read: {e}"),
                     }
-                    Err(e) => panic!("PTY read: {e}"),
+                    if output.windows(needle.len()).any(|w| w == needle) {
+                        return;
+                    }
                 }
-                if output.windows(needle.len()).any(|w| w == needle) {
-                    return;
-                }
-            }
-            panic!("missing PTY output: {}", String::from_utf8_lossy(needle));
-        };
-        wait_for(b"startup-late");
-        std::thread::sleep(Duration::from_secs(2));
-        std::fs::write(dir.path().join("first"), b"go").unwrap();
-        wait_for(b"late-answer");
-        std::fs::write(dir.path().join("second"), b"go").unwrap();
-        wait_for(b"second-fork-history");
-        drop(wait_for);
+                panic!("missing PTY output: {}", String::from_utf8_lossy(needle));
+            };
+            wait_for(b"startup-late");
+            std::thread::sleep(Duration::from_secs(2));
+            std::fs::write(dir.path().join("first"), b"go").unwrap();
+            wait_for(b"late-answer");
+            std::fs::write(dir.path().join("second"), b"go").unwrap();
+            wait_for(b"second-fork-history");
+        }
         let _ = child.0.kill();
         let _ = child.0.wait();
         let text = String::from_utf8_lossy(&output);
@@ -1299,7 +1300,7 @@ for line in sys.stdin:
             "second-fork-history",
             "1 attached image(s)",
         ] {
-            if !fullscreen && !(system_theme && value == "old-unique-history") {
+            if !(fullscreen || system_theme && value == "old-unique-history") {
                 assert_eq!(text.matches(value).count(), 1, "duplicate {value}: {text}");
             }
         }
