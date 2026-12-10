@@ -8468,6 +8468,10 @@ preferences, after filtering for usable credentials where applicable. Rank
 also applies to non-glob model scope patterns. Display names participate in
 model reference resolution. Labels are searchable in the model list.
 
+The native model picker and model scope picker show configured labels. Their
+search tokenizes whitespace and slashes, applies rank as Pi's five-point score
+penalty per rank step, and preserves the existing order when the query is empty.
+
 ### Messages quota retry classification
 
 Anthropic-compatible Messages requests inspect bounded retryable HTTP error

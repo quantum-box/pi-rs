@@ -6,7 +6,7 @@ use super::{
     theme::Theme,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
-use std::path::PathBuf;
+use std::{collections::BTreeMap, path::PathBuf};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -192,6 +192,13 @@ pub struct Picker {
     session_documents: std::collections::BTreeMap<PathBuf, super::session_search::Document>,
     tree: Option<TreeState>,
     model_scope: Option<ModelScope>,
+    model_presentation: Option<BTreeMap<String, ModelPickerMetadata>>,
+}
+
+pub(crate) struct ModelPickerMetadata {
+    pub name: Option<String>,
+    pub label: Option<String>,
+    pub rank: f64,
 }
 
 struct ModelScope {
@@ -250,6 +257,7 @@ impl Picker {
             session_documents: Default::default(),
             tree: None,
             model_scope: None,
+            model_presentation: None,
         }
     }
     pub fn completion(
@@ -488,10 +496,41 @@ impl Picker {
             .unwrap_or(0);
     }
 
-    pub fn scoped_models(provider: &str, catalog: Vec<String>, mut enabled: Vec<String>) -> Self {
+    pub(crate) fn select_models(
+        models: Vec<String>,
+        presentation: BTreeMap<String, ModelPickerMetadata>,
+        query: String,
+    ) -> Self {
+        let items = models
+            .into_iter()
+            .map(|model| {
+                let metadata = presentation.get(&model);
+                let mut label = metadata
+                    .and_then(|metadata| metadata.name.as_deref())
+                    .map_or_else(|| model.clone(), |name| format!("{name} · {model}"));
+                append_model_label(&mut label, metadata);
+                Item {
+                    label,
+                    selection: Selection::Model(model),
+                }
+            })
+            .collect();
+        Self {
+            model_presentation: Some(presentation),
+            ..Self::new("Select model", items).with_input_query(query)
+        }
+    }
+
+    pub(crate) fn scoped_models(
+        provider: &str,
+        catalog: Vec<String>,
+        mut enabled: Vec<String>,
+        presentation: BTreeMap<String, ModelPickerMetadata>,
+    ) -> Self {
         let available: std::collections::HashSet<_> = catalog.iter().collect();
         enabled.retain(|model| available.contains(model));
         let mut picker = Self {
+            model_presentation: Some(presentation),
             model_scope: Some(ModelScope {
                 provider: provider.to_owned(),
                 catalog,
@@ -525,11 +564,15 @@ impl Picker {
                 let (provider, id) = model
                     .split_once('/')
                     .unwrap_or((&scope.provider, model.as_str()));
+                let mut label = format!("{} {id}", if enabled.contains(model) { "✓" } else { " " });
+                let metadata = self
+                    .model_presentation
+                    .as_ref()
+                    .and_then(|models| models.get(model));
+                append_model_label(&mut label, metadata);
+                label.push_str(&format!(" [{provider}]"));
                 Item {
-                    label: format!(
-                        "{} {id} [{provider}]",
-                        if enabled.contains(model) { "✓" } else { " " }
-                    ),
+                    label,
                     selection: Selection::Model(model.clone()),
                 }
             })
@@ -771,8 +814,62 @@ impl Picker {
         }
         self.selected = visible.len().saturating_sub(1);
     }
+    fn match_models(
+        &self,
+        query: &str,
+        presentation: &BTreeMap<String, ModelPickerMetadata>,
+    ) -> Vec<&Item> {
+        if query
+            .chars()
+            .all(|ch| ch == '/' || super::session_search::is_whitespace(ch))
+        {
+            return self.items.iter().collect();
+        }
+        let mut matches: Vec<_> = self
+            .items
+            .iter()
+            .filter_map(|item| {
+                let Selection::Model(model) = &item.selection else {
+                    return None;
+                };
+                let (provider, id) = model.split_once('/').unwrap_or_else(|| {
+                    (
+                        self.model_scope
+                            .as_ref()
+                            .map_or("", |scope| &scope.provider),
+                        model,
+                    )
+                });
+                let mut search = if self.model_scope.is_some() {
+                    format!("{id} {provider} {provider}/{id} {provider} {id}")
+                } else {
+                    format!("{provider} {provider}/{id} {provider} {id}")
+                };
+                let mut rank = 0.0;
+                if let Some(metadata) = presentation.get(model) {
+                    for word in [&metadata.name, &metadata.label].into_iter().flatten() {
+                        search.push(' ');
+                        search.push_str(word);
+                    }
+                    rank = metadata.rank;
+                }
+                // The shared fuzzy scorer uses tenths of Pi's score. Its
+                // five-point penalty per rank step therefore becomes fifty.
+                let score =
+                    settings_match_score(query, &search.to_lowercase())? as f64 + rank * 50.0;
+                Some((item, score))
+            })
+            .collect();
+        matches
+            .sort_by(|(_, left), (_, right)| crate::model_selection::compare_rank(*left, *right));
+        matches.into_iter().map(|(item, _)| item).collect()
+    }
+
     fn matches(&self) -> Vec<&Item> {
         let query = self.query.text.to_lowercase();
+        if let Some(presentation) = &self.model_presentation {
+            return self.match_models(&query, presentation);
+        }
         let tree_tokens: Vec<_> = if self.tree.is_some() {
             query.split_whitespace().collect()
         } else {
@@ -2485,6 +2582,15 @@ fn short_path(path: &std::path::Path) -> String {
     }
     path.display().to_string()
 }
+fn append_model_label(label: &mut String, metadata: Option<&ModelPickerMetadata>) {
+    if let Some(text) = metadata
+        .and_then(|metadata| metadata.label.as_deref())
+        .filter(|text| !text.is_empty())
+    {
+        label.push_str(" · ");
+        label.push_str(text);
+    }
+}
 fn settings_match_score(query: &str, label: &str) -> Option<i64> {
     query
         .split(|ch| ch == '/' || super::session_search::is_whitespace(ch))
@@ -2750,9 +2856,56 @@ mod tests {
     }
 
     #[test]
+    fn model_pickers_use_labels_and_rank_without_reordering_unfiltered_models() {
+        let catalog = vec!["fixture/beta".to_owned(), "fixture/zeta".to_owned()];
+        let presentation = || {
+            BTreeMap::from([
+                (
+                    "fixture/beta".to_owned(),
+                    ModelPickerMetadata {
+                        name: None,
+                        label: Some("remote lagoon".to_owned()),
+                        rank: 2.0,
+                    },
+                ),
+                (
+                    "fixture/zeta".to_owned(),
+                    ModelPickerMetadata {
+                        name: None,
+                        label: Some("remote lagoon".to_owned()),
+                        rank: -1.0,
+                    },
+                ),
+            ])
+        };
+        let normal = Picker::select_models(catalog.clone(), presentation(), String::new());
+        assert!(
+            matches!(&normal.matches()[0].selection, Selection::Model(id) if id == "fixture/beta")
+        );
+
+        let picker =
+            Picker::select_models(catalog.clone(), presentation(), "fixture lagn".to_owned());
+        let rows = picker.matches();
+        assert_eq!(rows.len(), 2);
+        assert!(matches!(&rows[0].selection, Selection::Model(id) if id == "fixture/zeta"));
+        assert!(rows[0].label.contains("remote lagoon"));
+
+        let mut scope = Picker::scoped_models("fixture", catalog.clone(), catalog, presentation());
+        scope.query.set_value("fixture/lagn".to_owned());
+        let rows = scope.matches();
+        assert_eq!(rows.len(), 2);
+        assert!(matches!(&rows[0].selection, Selection::Model(id) if id == "fixture/zeta"));
+        assert!(rows[0].label.contains("remote lagoon"));
+    }
+
+    #[test]
     fn mouse_activation_toggles_scoped_models() {
-        let mut picker =
-            Picker::scoped_models("ollama", vec!["alpha".into()], vec!["alpha".into()]);
+        let mut picker = Picker::scoped_models(
+            "ollama",
+            vec!["alpha".into()],
+            vec!["alpha".into()],
+            Default::default(),
+        );
         let keys = Keys::default();
         picker.render(&Theme::system(), 80, 8, &keys);
         picker.mouse(MouseEventKind::Down(MouseButton::Left), 1);
@@ -3660,8 +3813,12 @@ mod tests {
 
     #[test]
     fn scoped_model_clear_undo_restores_the_empty_query_before_the_old_query() {
-        let mut picker =
-            Picker::scoped_models("ollama", vec!["alpha".into(), "beta".into()], vec![]);
+        let mut picker = Picker::scoped_models(
+            "ollama",
+            vec!["alpha".into(), "beta".into()],
+            vec![],
+            Default::default(),
+        );
         let mut bindings = Keys::default();
         bindings.set_test_binding("tui.editor.undo", "ctrl+-");
         for character in "beta".chars() {
@@ -3772,7 +3929,8 @@ mod tests {
     #[test]
     fn scoped_models_reorder_and_filter_the_enabled_set() {
         let catalog = ["alpha", "beta", "gamma"].map(str::to_owned).to_vec();
-        let mut picker = Picker::scoped_models("ollama", catalog.clone(), catalog);
+        let mut picker =
+            Picker::scoped_models("ollama", catalog.clone(), catalog, Default::default());
         let keys = Keys::default();
         picker.input(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &keys);
         assert_eq!(picker.model_scope().unwrap().1, ["beta", "gamma"]);

@@ -15,7 +15,10 @@ use crate::ui::{
     keys::Keys,
     mermaid::Mermaid,
     mouse_selection::MouseSelection,
-    picker::{Input, Item, MouseInput, Picker, Selection, ThemeSettingsAction, TreeFilter},
+    picker::{
+        Input, Item, ModelPickerMetadata, MouseInput, Picker, Selection, ThemeSettingsAction,
+        TreeFilter,
+    },
     render::{
         CustomEntryPresentation, Entry, Line, SummaryKind, ToolPart, TranscriptMarkdown,
         TranscriptOptions,
@@ -7428,10 +7431,12 @@ pub(super) async fn run(
                                         .map(super::model_selection::ScopedChoice::qualified)
                                         .collect()
                                 };
+                                let presentation = model_picker_presentation(&args, &models);
                                 view.picker = Some(Picker::scoped_models(
                                     args.provider.id(),
                                     models,
                                     enabled,
+                                    presentation,
                                 ));
                             }
                             ModelListIntent::Cycle { reverse } => {
@@ -7469,27 +7474,8 @@ pub(super) async fn run(
                                     }
                                     Ok(None) => {}
                                 }
-                                let picker = Picker::new(
-                                    "Select model",
-                                    models
-                                        .into_iter()
-                                        .map(|model| Item {
-                                            label: super::model_selection::qualified_model(
-                                                &model,
-                                                &args.model_profiles,
-                                            )
-                                            .and_then(|(provider, id)| {
-                                                args.model_profiles.model(&provider, id)?.name
-                                            })
-                                            .map_or_else(
-                                                || model.clone(),
-                                                |name| format!("{name} · {model}"),
-                                            ),
-                                            selection: Selection::Model(model),
-                                        })
-                                        .collect(),
-                                )
-                                .with_input_query(query);
+                                let presentation = model_picker_presentation(&args, &models);
+                                let picker = Picker::select_models(models, presentation, query);
                                 view.picker = Some(picker);
                             }
                         }
@@ -9875,6 +9861,28 @@ fn remove_provider_key(provider: super::Provider, args: &mut Cli, view: &mut Vie
         provider.id()
     ));
     result
+}
+
+fn model_picker_presentation(
+    args: &Cli,
+    models: &[String],
+) -> std::collections::BTreeMap<String, ModelPickerMetadata> {
+    models
+        .iter()
+        .filter_map(|model| {
+            let (provider, id) =
+                super::model_selection::qualified_model(model, &args.model_profiles)?;
+            let metadata = args.model_profiles.model(&provider, id)?;
+            Some((
+                model.clone(),
+                ModelPickerMetadata {
+                    name: metadata.name,
+                    label: metadata.label,
+                    rank: metadata.rank.unwrap_or_default(),
+                },
+            ))
+        })
+        .collect()
 }
 
 fn exact_model_query(
