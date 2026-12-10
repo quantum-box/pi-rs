@@ -6849,6 +6849,8 @@ bound to the generated endpoint. Legacy credentials without a router or
 endpoint binding apply only to explicit provider profiles. Native discovery
 admits decision models with text output and filters decision-only models.
 The CLI lists router context limits, image input support, labels, and ranks.
+Generated router models use discovered image support when no model profile
+supplies a capability.
 Chat uses the discovered context and output limits as defaults, with explicit
 context and output settings taking precedence. The output allowance fits the
 space remaining after the prompt. When a worker switches models, it loads limits

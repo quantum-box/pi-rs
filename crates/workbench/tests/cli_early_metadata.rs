@@ -654,11 +654,17 @@ fn delayed_live_llama_discovery_keeps_the_newer_idle_cache() {
     check_llama_worker_switch(LlamaWorkerSwitch::DelayedLive);
 }
 
+#[test]
+fn llama_worker_filters_images_after_switching_to_a_text_only_router_model() {
+    check_llama_worker_switch(LlamaWorkerSwitch::Images);
+}
+
 enum LlamaWorkerSwitch {
     Idle,
     Live,
     Offline,
     DelayedLive,
+    Images,
 }
 
 fn check_llama_worker_switch(mode: LlamaWorkerSwitch) {
@@ -679,6 +685,9 @@ fn check_llama_worker_switch(mode: LlamaWorkerSwitch) {
     let cross_provider = matches!(mode, LlamaWorkerSwitch::Live);
     let offline = matches!(mode, LlamaWorkerSwitch::Offline);
     let delayed_live = matches!(mode, LlamaWorkerSwitch::DelayedLive);
+    let test_images = matches!(mode, LlamaWorkerSwitch::Images);
+    // Synthetic 1x1 RGB PNG.
+    let image = json!({"mimeType":"image/png","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNoaGgAAAMEAYFL09IQAAAAAElFTkSuQmCC"});
     let home = tempfile::tempdir().unwrap();
     let session = home.path().join("session.jsonl");
     let system = home.path().join("system.txt");
@@ -787,11 +796,19 @@ fn check_llama_worker_switch(mode: LlamaWorkerSwitch) {
         )
     };
     let catalog = |socket, model, window| {
+        let input = if test_images && model == "initial-model" {
+            json!(["text", "image"])
+        } else {
+            json!(["text"])
+        };
         reply_to_llama_request(
             socket,
             "application/json",
-            &json!({"data":[{"id":model,"context_length":window,"status":{"value":"loaded"}}]})
-                .to_string(),
+            &json!({"data":[{
+                "id":model, "context_length":window, "status":{"value":"loaded"},
+                "architecture":{"input_modalities":input}
+            }]})
+            .to_string(),
         );
     };
     let complete = |socket| {
@@ -805,6 +822,24 @@ fn check_llama_worker_switch(mode: LlamaWorkerSwitch) {
     wait("worker readiness", &|event| {
         event["type"] == "backend_ready"
     });
+
+    if test_images {
+        send(json!({"type":"prompt","content":"Vision prompt","images":[image.clone()]}));
+        let (socket, body) = request(
+            "POST /router/v1/chat/completions HTTP/1.1",
+            "router-fixture",
+        );
+        assert_eq!(body["model"], "initial-model");
+        assert!(
+            body.to_string().contains("data:image/png;base64,"),
+            "{body}"
+        );
+        complete(socket);
+        let event = wait("settled vision run", &|event| {
+            event["type"] == "agent_settled"
+        });
+        assert_eq!(event["success"], true, "{event}");
+    }
 
     let delayed = if cross_provider || delayed_live {
         send(json!({"type":"prompt","content":"First message"}));
@@ -867,10 +902,15 @@ fn check_llama_worker_switch(mode: LlamaWorkerSwitch) {
     };
     if !cross_provider {
         send(json!({"type":"configure","model":"router-small","session":session}));
-        send(json!({"type":"prompt","content":"First message on the new model"}));
+        let mut prompt = json!({"type":"prompt","content":"First message on the new model"});
+        if test_images {
+            prompt["images"] = json!([image]);
+        }
+        send(prompt);
         if !offline {
             let (discovery, _) = request("GET /router/models HTTP/1.1", "router-fixture");
-            catalog(discovery, "router-small", 1024);
+            let window = if test_images { 8192 } else { 1024 };
+            catalog(discovery, "router-small", window);
         }
     }
 
@@ -879,11 +919,31 @@ fn check_llama_worker_switch(mode: LlamaWorkerSwitch) {
         "router-fixture",
     );
     assert_eq!(body["model"], "router-small");
+    if test_images {
+        let messages = body["messages"].as_array().unwrap();
+        let user = messages
+            .iter()
+            .rev()
+            .find(|message| message["role"] == "user")
+            .unwrap();
+        assert_eq!(
+            user["content"],
+            "First message on the new model\n\n(image omitted: model does not support images)"
+        );
+        assert!(
+            !body.to_string().contains("data:image/png;base64,"),
+            "{body}"
+        );
+    }
     let output = body["max_tokens"].as_u64().unwrap();
-    assert!(
-        (1..1024).contains(&output),
-        "incorrect output allowance {output}"
-    );
+    if test_images {
+        assert_eq!(output, 2048);
+    } else {
+        assert!(
+            (1..1024).contains(&output),
+            "incorrect output allowance {output}"
+        );
+    }
     if let Some((selection, discovery)) = delayed {
         // The idle refresh has published and the newer run is now in flight.
         let cache = home.path().join("llama-classifier-models.json");
