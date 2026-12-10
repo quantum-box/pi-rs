@@ -165,16 +165,25 @@ impl Tool for CrashOrdinaryRoot {
     }
 }
 
+enum LiveChildrenParent {
+    Checkpointable { unsafe_parent: bool },
+    OrdinaryUnsafe,
+}
+
 fn live_children_setup(
     entered: Arc<tokio::sync::Semaphore>,
     release: Arc<tokio::sync::Semaphore>,
     journal: Option<std::path::PathBuf>,
     hold_after_results: bool,
     unsafe_children: bool,
-    unsafe_parent: bool,
+    parent: LiveChildrenParent,
     expect_uncertain_child: bool,
-    ordinary_root: bool,
 ) -> (Options, Registry) {
+    let ordinary_root = matches!(parent, LiveChildrenParent::OrdinaryUnsafe);
+    let unsafe_parent = match parent {
+        LiveChildrenParent::Checkpointable { unsafe_parent } => unsafe_parent,
+        LiveChildrenParent::OrdinaryUnsafe => true,
+    };
     let mut registry = Registry::default();
     let mut adapters = Vec::new();
     let mut children = Vec::new();
@@ -588,8 +597,7 @@ async fn exercise_immediately_admitted_siblings(
         None,
         false,
         unsafe_children,
-        unsafe_parent,
-        false,
+        LiveChildrenParent::Checkpointable { unsafe_parent },
         false,
     );
     let mut scheduler = Scheduler::open(&path, options).unwrap();
@@ -696,9 +704,12 @@ async fn immediately_admitted_siblings_crash_worker() {
         Some(dir.clone()),
         true,
         unsafe_children,
-        unsafe_parent,
+        if ordinary_root {
+            LiveChildrenParent::OrdinaryUnsafe
+        } else {
+            LiveChildrenParent::Checkpointable { unsafe_parent }
+        },
         false,
-        ordinary_root,
     );
     let mut scheduler = Scheduler::open(dir.join("db"), options).unwrap();
     let _driver = scheduler.start_tasks(registry).unwrap();
@@ -828,9 +839,12 @@ async fn exercise_live_children_recovery(
         Some(dir.path().to_owned()),
         false,
         unsafe_children,
-        unsafe_parent,
+        if ordinary_root {
+            LiveChildrenParent::OrdinaryUnsafe
+        } else {
+            LiveChildrenParent::Checkpointable { unsafe_parent }
+        },
         unsafe_children,
-        ordinary_root,
     );
     let mut scheduler = Scheduler::open(dir.path().join("db"), options).unwrap();
     let driver = scheduler.start_tasks(registry).unwrap();
