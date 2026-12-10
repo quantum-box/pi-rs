@@ -3580,6 +3580,11 @@ pub struct ProgressHistoryFrame {
     pub changes: Vec<ProgressHistoryChange>,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PROGRESS_PAGE_READ_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
+}
+
 fn decode_progress_history_frame(
     store: &durable_store::Store,
     record: serde_json::Value,
@@ -15576,26 +15581,25 @@ impl Harness {
         self.load(cursor.conversation)?;
         let observer =
             crate::observer::Observer::progress_history(self.owner.store(), cursor.conversation);
-        let page = observer.read(crate::observer::Cursor(cursor.position), limit)?;
+        let page = observer.read_entries(crate::observer::Cursor(cursor.position), limit)?;
+        #[cfg(test)]
+        PROGRESS_PAGE_READ_HOOK.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook();
+            }
+        });
         let records = page
             .records
             .into_iter()
             .map(|record| -> Result<_, Error> {
                 let key = observer.record_key(record.cursor);
-                let entry = self
-                    .owner
-                    .store()
-                    .get(&key)?
-                    .ok_or_else(|| Error::Invalid("missing progress history record".into()))?;
+                let entry = record.entry;
                 if entry.value.len() > MAX_PROGRESS_HISTORY_BYTES {
                     return Err(Error::Invalid(
                         "progress history event exceeds size limit".into(),
                     ));
                 }
                 let persisted: serde_json::Value = serde_json::from_slice(&entry.value)?;
-                if persisted != record.value {
-                    return Err(Error::Invalid("changed progress history record".into()));
-                }
                 let commit_sequence = self
                     .owner
                     .store()

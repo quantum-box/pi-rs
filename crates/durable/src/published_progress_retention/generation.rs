@@ -304,6 +304,125 @@ mod tests {
     }
 
     #[test]
+    fn inline_expiry_between_page_and_decode_keeps_progress_and_merged_cursors() {
+        for merged in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut harness = Harness::open_paused(dir.path().join("db"), options()).unwrap();
+            let id = harness
+                .create_conversation(Config {
+                    model: "test".into(),
+                    system_prompt: String::new(),
+                    max_output_tokens: 5,
+                })
+                .unwrap();
+            let start = harness.progress_history_from_now(id).unwrap();
+            let merged_start = harness.merged_progress_from_now(id).unwrap();
+            let request_id = Uuid::new_v4();
+            let store = harness.owner.store();
+            let mut snapshot = progress::Snapshot::load(store, request_id).unwrap();
+            snapshot
+                .push(&GenerationProgress::Text("race partial".into()))
+                .unwrap();
+            let mut checkpoint = snapshot.prepare_checkpoint().unwrap();
+            let append = prepare_progress_history(
+                store,
+                id,
+                vec![ProgressHistoryChange::Generation {
+                    request_id,
+                    state: Box::new(snapshot.state().clone()),
+                }],
+            )
+            .unwrap();
+            checkpoint.checks.extend(append.checks);
+            checkpoint.mutations.extend(append.mutations);
+            store
+                .commit(&checkpoint.checks, &checkpoint.mutations)
+                .unwrap();
+            let snapshot = progress::Snapshot::load(store, request_id).unwrap();
+            let mut terminal = snapshot.prepare_abort().unwrap();
+            let append = prepare_progress_history(
+                store,
+                id,
+                vec![ProgressHistoryChange::Generation {
+                    request_id,
+                    state: Box::new(State::Aborted(match snapshot.state() {
+                        State::Running(partial) => partial.clone(),
+                        _ => panic!("expected running"),
+                    })),
+                }],
+            )
+            .unwrap();
+            terminal.checks.extend(append.checks);
+            terminal.mutations.extend(append.mutations);
+            store.commit(&terminal.checks, &terminal.mutations).unwrap();
+
+            let original = harness
+                .progress_history(&start, NonZeroUsize::MIN)
+                .unwrap()
+                .records
+                .remove(0);
+            let key =
+                Observer::progress_history(store, id).record_key(Cursor(original.cursor.position));
+            let before = store.get(&key).unwrap().unwrap();
+            let commit = store
+                .commit_for_version(&key, before.version)
+                .unwrap()
+                .unwrap();
+            assert_eq!(commit, original.commit_sequence);
+            inline::sweep(store, &mut Vec::new(), 1_000, 1).unwrap(); // observe terminal
+            let owner = harness.owner.clone();
+            crate::runtime::PROGRESS_PAGE_READ_HOOK.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    inline::sweep(owner.store(), &mut Vec::new(), 1_001, 1).unwrap();
+                }));
+            });
+            let actual = if merged {
+                let page = harness
+                    .merged_progress(&merged_start, NonZeroUsize::new(16).unwrap())
+                    .unwrap();
+                let continued = harness
+                    .merged_progress(&page.next, NonZeroUsize::MIN)
+                    .unwrap();
+                assert!(continued.frames.is_empty());
+                assert!(!continued.has_more);
+                page.frames
+                    .into_iter()
+                    .find_map(|frame| frame.progress.filter(|p| p.cursor == original.cursor))
+                    .unwrap()
+            } else {
+                let page = harness.progress_history(&start, NonZeroUsize::MIN).unwrap();
+                assert_eq!(page.next, original.cursor);
+                assert!(page.has_more);
+                page.records.into_iter().next().unwrap()
+            };
+            assert_eq!(actual, original, "the page must use the captured value");
+            let after = store.get(&key).unwrap().unwrap();
+            assert_ne!(before.value, after.value);
+            assert_ne!(
+                serde_json::from_slice::<serde_json::Value>(&before.value).unwrap(),
+                serde_json::from_slice::<serde_json::Value>(&after.value).unwrap(),
+                "the former page/re-get comparison would reject this valid expiry"
+            );
+            assert_eq!(before.version, after.version);
+            assert_eq!(
+                store.commit_for_version(&key, after.version).unwrap(),
+                Some(commit)
+            );
+            let expired = harness
+                .progress_history(&start, NonZeroUsize::MIN)
+                .unwrap()
+                .records
+                .remove(0);
+            assert_eq!(expired.cursor, original.cursor);
+            assert_eq!(expired.commit_sequence, commit);
+            assert_eq!(
+                expired.changes,
+                [ProgressHistoryChange::ExpiredGeneration { request_id }]
+            );
+        }
+    }
+
+    #[test]
     fn expires_only_opted_in_running_partials_after_terminal_observation() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("durable.sqlite");

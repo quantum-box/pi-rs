@@ -67,6 +67,19 @@ pub struct Page {
     pub has_more: bool,
 }
 
+// Internal snapshot records retain the store version associated with their
+// bytes; callers must not re-read a mutable value to recover that version.
+pub(crate) struct EntryRecord {
+    pub cursor: Cursor,
+    pub entry: durable_store::Entry,
+}
+
+pub(crate) struct EntryPage {
+    pub records: Vec<EntryRecord>,
+    pub next: Cursor,
+    pub has_more: bool,
+}
+
 /// Result of a bounded polling wait. A timeout does not close the stream.
 #[derive(Clone, Debug, PartialEq)]
 pub enum WaitOutcome {
@@ -230,6 +243,28 @@ impl<'a> Observer<'a> {
 
     /// Read up to `limit` records strictly after `after` from one snapshot.
     pub fn read(&self, after: Cursor, limit: NonZeroUsize) -> Result<Page, Error> {
+        let page = self.read_entries(after, limit)?;
+        Ok(Page {
+            records: page
+                .records
+                .into_iter()
+                .map(|record| {
+                    Ok(Record {
+                        cursor: record.cursor,
+                        value: serde_json::from_slice(&record.entry.value)?,
+                    })
+                })
+                .collect::<Result<Vec<_>, Error>>()?,
+            next: page.next,
+            has_more: page.has_more,
+        })
+    }
+
+    pub(crate) fn read_entries(
+        &self,
+        after: Cursor,
+        limit: NonZeroUsize,
+    ) -> Result<EntryPage, Error> {
         // Display-fork validation may inspect an arbitrary number of records,
         // but should hold only one record and its lookahead at a time.
         let limit = if crate::transcript::bounded_fork_reads() {
@@ -267,9 +302,9 @@ impl<'a> Observer<'a> {
                 return Err(Error::Corrupt);
             }
             if records.len() < limit.get() {
-                records.push(Record {
+                records.push(EntryRecord {
                     cursor: Cursor(seq),
-                    value: serde_json::from_slice(&entry.value)?,
+                    entry,
                 });
             } else {
                 has_more = true;
@@ -279,7 +314,7 @@ impl<'a> Observer<'a> {
             return Err(Error::Corrupt);
         }
         let next = records.last().map_or(after, |r| r.cursor);
-        Ok(Page {
+        Ok(EntryPage {
             records,
             next,
             has_more,
