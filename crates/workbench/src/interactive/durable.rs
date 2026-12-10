@@ -203,6 +203,8 @@ impl Conversation {
                 match event["command"].as_str() {
                     Some("get_state") => {
                         self.active = event["data"]["isStreaming"] == true;
+                        view.durable_retry_deadline_ms =
+                            event["data"]["durableModelRetry"]["at"].as_u64();
                         if let Some(model) = event["data"]["model"]["id"].as_str() {
                             args.model = model.to_owned();
                         }
@@ -287,7 +289,13 @@ impl Conversation {
                 }
             }
             Some("agent_start") => self.active = true,
-            Some("agent_end") => self.active = false,
+            Some("agent_end") => {
+                self.active = false;
+                view.durable_retry_deadline_ms = None;
+            }
+            Some("durable_model_retry") => {
+                view.durable_retry_deadline_ms = event["window"]["at"].as_u64();
+            }
             Some("tool_execution_start") => {
                 show_tool(view, &event["durableInvocation"], &Value::Null);
             }
@@ -1128,6 +1136,54 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn retry_status_recovers_then_follows_live_events() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View::default();
+        let mut conversation = Conversation::default();
+        let keys = Keys::default();
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({
+                "type":"response", "command":"get_state", "success":true,
+                "data":{"isStreaming":true,"durableModelRetry":{"from":0,"at":1}}
+            }),
+        );
+        for mode in [TuiMode::Regular, TuiMode::Fullscreen] {
+            args.tui_mode = Some(mode);
+            let status = view.border_status(&args, conversation.busy(), Instant::now(), 80, &keys);
+            assert!(status.contains("再試行待ち 0s"), "{status}");
+            assert!(status.contains("Escで取消"), "{status}");
+            for palette in [
+                include_str!("../../assets/themes/dark.json"),
+                include_str!("../../assets/themes/light.json"),
+            ] {
+                let theme = Theme::parse(palette, None).unwrap();
+                let border = view.input_border(&status, 80, &theme);
+                assert_eq!(border.spans[0].color, theme.color("warning"));
+                assert_eq!(border.spans[1].color, theme.color("border"));
+            }
+        }
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"durable_model_retry","window":null}),
+        );
+        assert!(conversation.busy());
+        assert!(!view.working_phase().contains("再試行"));
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"durable_model_retry","window":{"from":2,"at":3}}),
+        );
+        assert_eq!(view.durable_retry_deadline_ms, Some(3));
+        conversation.event(&mut view, &mut args, json!({"type":"agent_end"}));
+        assert!(!conversation.busy());
+        assert_eq!(view.durable_retry_deadline_ms, None);
+        assert!(view.lines.is_empty());
     }
 
     #[test]

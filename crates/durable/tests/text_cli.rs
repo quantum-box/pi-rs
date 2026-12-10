@@ -650,6 +650,15 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
         entry["content"][0]["text"] == "deliver after base" && entry["content"][1] == image
     }));
     assert_eq!(image_frames[1]["data"]["disposition"], "started");
+    let retry_events: Vec<_> = image_frames
+        .iter()
+        .filter(|frame| frame["type"] == "durable_model_retry")
+        .collect();
+    assert_eq!(retry_events.len(), 2);
+    let from = retry_events[0]["window"]["from"].as_u64().unwrap();
+    let at = retry_events[0]["window"]["at"].as_u64().unwrap();
+    assert!(at > from);
+    assert!(retry_events[1]["window"].is_null());
     let end = image_frames.last().unwrap();
     assert_eq!(end["messages"][0]["content"][1], image);
     assert_eq!(
