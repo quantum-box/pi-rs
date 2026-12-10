@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 const PREFIX: &[u8] = b"runtime/fork/";
-const FORK_KEY_BYTES: usize = PREFIX.len() + 36 + 1 + 20;
+pub(crate) const FORK_KEY_BYTES: usize = PREFIX.len() + 36 + 1 + 20;
 const WINDOW: &[u8] = b"runtime/fork-snapshot-packing/window/v1";
 const SWEEP: &[u8] = b"runtime/fork-snapshot-packing/sweep/v1";
 
@@ -155,7 +155,7 @@ impl Store {
             .map(|(key, version)| ForkSnapshotPackingCursor {
                 since_version: cursor.since_version,
                 through_version: cursor.through_version,
-                after: key.as_ref().filter(|key| canonical_key(key)).cloned(),
+                after: None,
                 position: Some(crate::transcript_packing::PackingPosition {
                     version: *version,
                     key: key.clone(),
@@ -180,7 +180,7 @@ impl Store {
         if retain_ms == 0 || !(1..=MAX_LIMIT).contains(&limit) {
             return Err(Error::InvalidSnapshot);
         }
-        let checkpoint = self.get_bounded(SWEEP, 32 * 1024)?;
+        let checkpoint = self.get_bounded(SWEEP, 1024)?;
         let mut sweep: Sweep = checkpoint
             .as_ref()
             .map(|entry| serde_json::from_slice(&entry.value))
@@ -299,7 +299,20 @@ mod tests {
         // This key sorts before the progress cursor but belongs to the next window.
         put(&store, 1);
         store.sweep_fork_snapshot_history(120, 20, 1).unwrap();
-        assert_eq!(checkpoint(&store).cursor.unwrap().after, Some(key(2)));
+        assert_eq!(
+            checkpoint(&store).cursor.unwrap().position.unwrap().key,
+            Some(key(2))
+        );
+        #[derive(Deserialize)]
+        struct LegacyCursor {
+            through_version: u64,
+            after: Option<Vec<u8>>,
+        }
+        let encoded = serde_json::to_vec(&checkpoint(&store).cursor.unwrap()).unwrap();
+        assert!(encoded.len() < 1024);
+        let legacy: LegacyCursor = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(legacy.through_version, through);
+        assert!(legacy.after.is_none());
         assert!(is_packed(&store, 2));
         assert!(!is_packed(&store, 1));
         assert!(!is_packed(&store, 3));
@@ -317,7 +330,10 @@ mod tests {
 
         let store = Store::open(&path).unwrap();
         store.sweep_fork_snapshot_history(121, 20, 1).unwrap();
-        assert_eq!(checkpoint(&store).cursor.unwrap().after, Some(key(3)));
+        assert_eq!(
+            checkpoint(&store).cursor.unwrap().position.unwrap().key,
+            Some(key(3))
+        );
         assert!(is_packed(&store, 3));
         assert!(!is_packed(&store, 1));
         let entry = store.get(&key(3)).unwrap().unwrap();
@@ -346,7 +362,7 @@ mod tests {
         store.sweep_fork_snapshot_history(140, 20, 1).unwrap();
         let cursor = checkpoint(&store).cursor.unwrap();
         assert_eq!(cursor.since_version, through);
-        assert_eq!(cursor.after, Some(key(1)));
+        assert_eq!(cursor.position.unwrap().key, Some(key(1)));
         assert!(is_packed(&store, 1));
         store.sweep_fork_snapshot_history(141, 20, 1).unwrap();
         assert!(checkpoint(&store).cursor.is_none());

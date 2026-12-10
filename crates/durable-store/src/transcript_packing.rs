@@ -222,7 +222,7 @@ impl Store {
         if retain_ms == 0 || !(1..=MAX_LIMIT).contains(&limit) {
             return Err(Error::InvalidSnapshot);
         }
-        let checkpoint = self.get_bounded(SWEEP, 32 * 1024)?;
+        let checkpoint = self.get_bounded(SWEEP, 1024)?;
         let mut sweep: Sweep = checkpoint
             .as_ref()
             .map(|entry| serde_json::from_slice(&entry.value))
@@ -294,7 +294,7 @@ impl Store {
             .filter(|_| page.len() == limit)
             .map(|(key, version)| PackingCursor {
                 through_version: cursor.through_version,
-                after: key.as_ref().and_then(|key| entry_id(key).ok()),
+                after: None,
                 position: Some(PackingPosition {
                     version: *version,
                     key: key.clone(),
@@ -346,6 +346,9 @@ impl Store {
                     .is_some_and(|key| key.len() > 4096 || !key.starts_with(prefix))
         }) {
             return Err(Error::InvalidSnapshot);
+        }
+        if position.is_some_and(|p| p.key.is_none() && p.version == through) {
+            return Ok(Vec::new());
         }
         let end = prefix_end(prefix).ok_or(Error::InvalidSnapshot)?;
         let hex = |bytes: &[u8]| {
@@ -420,8 +423,13 @@ impl Store {
             ),
             None => (since, vec![0xff]),
         };
+        let key_length = if prefix == PREFIX {
+            PREFIX.len() + 16
+        } else {
+            crate::fork_snapshot_packing::FORK_KEY_BYTES
+        };
         let sql = format!(
-            "SELECT CASE WHEN length(key)<=4096 THEN key END,version FROM durable_store_entries INDEXED BY {name} WHERE {predicate} AND version<=?1 AND (version,key)>(?2,?3) ORDER BY version,key LIMIT ?4"
+            "SELECT CASE WHEN length(key)={key_length} THEN key END,version FROM durable_store_entries INDEXED BY {name} WHERE {predicate} AND version<=?1 AND (version,key)>(?2,?3) ORDER BY version,key LIMIT ?4"
         );
         let mut stmt = tx.prepare(&sql)?;
         let rows = stmt.query_map(params![through, version, key, limit as i64], |row| {
@@ -567,6 +575,44 @@ mod tests {
     }
 
     #[test]
+    fn old_cursor_reader_restarts_new_position_and_max_version_terminates() {
+        #[derive(Deserialize)]
+        struct LegacyCursor {
+            through_version: u64,
+            after: Option<Uuid>,
+        }
+        let store = Store::memory().unwrap();
+        store
+            .commit(
+                &[],
+                &[Mutation::Put {
+                    key: key_for(Uuid::from_u128(1)),
+                    value: vec![1],
+                }],
+            )
+            .unwrap();
+        let cursor = store.transcript_packing_start().unwrap();
+        let next = store
+            .pack_transcript_history(&cursor, 1)
+            .unwrap()
+            .next
+            .unwrap();
+        let encoded = serde_json::to_vec(&next).unwrap();
+        assert!(encoded.len() < 1024);
+        let legacy: LegacyCursor = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(legacy.through_version, cursor.through_version);
+        assert!(legacy.after.is_none());
+        let end = PackingPosition {
+            version: i64::MAX as u64,
+            key: None,
+        };
+        assert!(store
+            .packing_candidates(PREFIX, 0, i64::MAX as u64, Some(&end), 1)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
     fn explicit_scan_ignores_bare_prefix() {
         let store = Store::memory().unwrap();
         store
@@ -703,7 +749,7 @@ mod tests {
         store.sweep_transcript_history(120, 20, 1).unwrap();
         assert!(stored(&store, 2).value.starts_with(MAGIC));
         let saved = checkpoint(&store).cursor.unwrap();
-        assert_eq!(saved.after, Some(Uuid::from_u128(2)));
+        assert_eq!(saved.position.as_ref().unwrap().key, Some(key(2)));
         assert_eq!(saved.through_version, through);
         assert_eq!(stored(&store, 3), before);
         assert_eq!(stored(&store, 1).value, text);
@@ -720,8 +766,8 @@ mod tests {
         let store = Store::open(&path).unwrap();
         store.sweep_transcript_history(121, 20, 1).unwrap();
         assert_eq!(
-            checkpoint(&store).cursor.unwrap().after,
-            Some(Uuid::from_u128(3))
+            checkpoint(&store).cursor.unwrap().position.unwrap().key,
+            Some(key(3))
         );
         assert_eq!(
             store.get_transcript_entry(&key(3), None).unwrap().unwrap(),
@@ -765,7 +811,10 @@ mod tests {
             let page = store.pack_transcript_history(&cursor, 1).unwrap();
             assert_eq!((page.examined, page.packed), (1, packed));
             cursor = page.next.unwrap();
-            assert_eq!(cursor.after, Some(Uuid::from_u128(id)));
+            assert_eq!(
+                cursor.position.as_ref().unwrap().key,
+                Some(key_for(Uuid::from_u128(id)))
+            );
         }
         let end = store.pack_transcript_history(&cursor, 1).unwrap();
         assert_eq!(end.examined, 0);
@@ -811,7 +860,10 @@ mod tests {
             let page = store.pack_transcript_history(&cursor, 1).unwrap();
             assert_eq!((page.examined, page.packed), (1, 1));
             cursor = page.next.expect("a full page has a continuation");
-            assert_eq!(cursor.after, Some(Uuid::from_u128(id)));
+            assert_eq!(
+                cursor.position.as_ref().unwrap().key,
+                Some(key_for(Uuid::from_u128(id)))
+            );
         }
         let end = store.pack_transcript_history(&cursor, 1).unwrap();
         assert_eq!((end.examined, end.packed), (0, 0));
