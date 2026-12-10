@@ -2597,12 +2597,15 @@ appear as a named output type. Each answer emits one declaration for a title
 and inlines conflicting shapes. Native Codemode also inlines reserved titles
 and titles that would shadow `Promise`, `Record`, or `Array` in the generated
 declarations. Titled roots and titles with invalid identifier characters render
-inline. API signatures and discovery declarations use the exact registered
+inline. Request-time help and discovery signatures use the exact callable
 key, with bracket notation for names that cannot be written as a dot property.
-Exact tool and namespace names take precedence over normalized names.
+Signatures show the call syntax with TypeScript types for arguments and results.
+Exact tool and namespace names take precedence over normalized names. Selectors
+with an explicit `mcp__` prefix stay within MCP.
 `describeTool()` accepts aliases that identify exactly one callable. Native
 output declarations preserve representable sibling constraints in compositions
-and local references. When an object declares both fixed fields and a schema
+and local references. Object and array keywords constrain their own JSON kinds
+within a composition. When an object declares both fixed fields and a schema
 for additional keys, its string index also includes the fixed field types and
 `undefined`. MCP tools describe the result envelope, including `McpContent[]`
 and the server's optional
