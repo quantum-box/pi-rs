@@ -208,10 +208,11 @@ parsed schemas. The SDK validates arguments against those schemas and invokes a
 callback only for a completed tool call. A callback
 receives the validated JSON arguments, an `AbortSignal`, and the journal's
 stable operation ID. On cancellation or timeout the SDK aborts the signal and
-discards a late result. Callbacks should stop promptly on abort. Thrown errors
-and rejected promises produce a generic tool failure.
+discards a late result. Callbacks should stop promptly on abort.
 
-A dispatch interrupted after it started has an uncertain outcome. Once the
+An interruption, exception, rejected promise, or unusable result after
+dispatch leaves the outcome uncertain. The SDK records a generic diagnostic
+for callback errors. Once the
 application confirms what happened, call
 `session.reconcile_tool(operationId, succeeded, evidence)` while the session
 is idle and then call `resume()`. Use the operation ID passed to the callback
@@ -219,7 +220,8 @@ or recorded in `tree()`. Reconciliation requires a currently registered host
 tool on the selected branch and nonblank evidence of at most 16 KiB. The
 evidence is stored in the journal and becomes the tool result sent to the model.
 
-Each callback may return or resolve to `{ content, isError? }`. Supported content
+Each callback may return or resolve to `{ content, isError? }`. Set
+`isError: true` to report a known failure. Supported content
 blocks are `{ type: 'text', text }` and `{ type: 'image', mimeType, data }`.
 Images use the same MIME types and base64 encoding as image prompts. The SDK
 accepts up to 32 tools, 64 KiB of combined declaration text, and 1 MiB per

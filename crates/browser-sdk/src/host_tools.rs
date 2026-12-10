@@ -110,8 +110,11 @@ impl Tool for HostTool {
                 let _ = done.send(Outcome::Failed("browser tool signal unavailable".into()));
                 return;
             };
+            let Ok(args) = JSON::parse(&arguments) else {
+                let _ = done.send(Outcome::Failed("invalid browser tool arguments".into()));
+                return;
+            };
             let work = async {
-                let args = JSON::parse(&arguments).map_err(|_| "invalid browser tool arguments")?;
                 let operation_id = JsValue::from_str(&context.operation_id.to_string());
                 let returned = execute
                     .call3(
@@ -131,14 +134,15 @@ impl Tool for HostTool {
                 _ = context.cancellation.cancelled() => controller.abort(),
                 _ = done.closed() => controller.abort(),
                 outcome = work => {
-                    let outcome = outcome.unwrap_or_else(|message| Outcome::Failed(message.into()));
+                    // A callback may have performed an effect before losing its result.
+                    let outcome = outcome.unwrap_or_else(|message| Outcome::Unknown(message.into()));
                     let _ = done.send(outcome);
                 }
             }
         });
-        result
-            .await
-            .unwrap_or_else(|_| Outcome::Skipped("browser host tool cancelled".into()))
+        result.await.unwrap_or_else(|_| {
+            Outcome::Unknown("browser host tool did not report an outcome".into())
+        })
     }
 }
 
