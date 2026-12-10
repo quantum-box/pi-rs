@@ -15847,6 +15847,18 @@ mod tests {
     }
     #[test]
     fn actual_cross_version_park_cancel_stores_preserve_evidence() {
+        verify_cross_version_park_cancel_stores(None);
+    }
+
+    #[test]
+    #[ignore = "requires isolated migrated outputs from durable-graph-rehearsal"]
+    fn rehearsed_cross_version_park_cancel_stores_preserve_evidence() {
+        let directory = std::env::var_os("PI_GRAPH_REHEARSAL_CROSS_INPUTS")
+            .expect("isolated rehearsal inputs required");
+        verify_cross_version_park_cancel_stores(Some(std::path::Path::new(&directory)));
+    }
+
+    fn verify_cross_version_park_cancel_stores(migrated: Option<&std::path::Path>) {
         let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/park-cancel-cross-version");
         for generation in ["a587", "7f5"] {
@@ -15854,7 +15866,10 @@ mod tests {
                 let dir = tempfile::tempdir().unwrap();
                 let root = dir.path();
                 let name = format!("{generation}-{boundary}");
-                std::fs::copy(fixtures.join(format!("{name}.sqlite3")), root.join("db")).unwrap();
+                let source = migrated
+                    .unwrap_or(&fixtures)
+                    .join(format!("{name}.sqlite3"));
+                std::fs::copy(source, root.join("db")).unwrap();
                 let id: Uuid = std::fs::read_to_string(fixtures.join(format!("{name}.task-id")))
                     .unwrap()
                     .trim()

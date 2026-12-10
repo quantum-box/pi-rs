@@ -1011,12 +1011,22 @@ fn upgrade_216a_first_park_without_argument_evidence_requires_reconciliation() {
 
 #[test]
 fn upgrade_216a_second_park_uses_bound_prior_checkpoint() {
+    second_park_uses_bound_prior_checkpoint(include_bytes!(
+        "fixtures/unsafe_second_park_216a.sqlite"
+    ));
+}
+
+#[test]
+#[ignore = "requires an isolated output from durable-graph-rehearsal"]
+fn rehearsal_second_park_uses_bound_prior_checkpoint() {
+    let input = std::env::var_os("PI_GRAPH_REHEARSAL_UNSAFE_INPUT")
+        .expect("isolated rehearsal input required");
+    second_park_uses_bound_prior_checkpoint(&std::fs::read(input).unwrap());
+}
+
+fn second_park_uses_bound_prior_checkpoint(fixture: &[u8]) {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(
-        dir.path().join("db"),
-        include_bytes!("fixtures/unsafe_second_park_216a.sqlite"),
-    )
-    .unwrap();
+    std::fs::write(dir.path().join("db"), fixture).unwrap();
     let root: Uuid = "5d55f889-2b38-4ed4-98b2-3e5407c00e46".parse().unwrap();
     let gate_id: Uuid = "eb023929-9980-4e32-a28b-2d184563ac1a".parse().unwrap();
     {

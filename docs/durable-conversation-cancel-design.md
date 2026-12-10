@@ -618,6 +618,18 @@ fixture. Both experimental features remain opt-in because of the scan limits
 measured above and the requirement to have a pre-migration backup to restore
 a database for the standard build.
 
+A further isolated rehearsal on macOS used the checked-in synthetic stores
+from old `a587016` and `7f5fd45` binaries, at parked, cancel-claimed, and
+cancel-receipted boundaries. All six produced matching v4 and restored cuts;
+the rehearsal's simulated legacy SQL writer was rejected on v4. With both
+experimental features, the migrated copies preserved the original evidence,
+required reconciliation for these incompatible registrations, and did not
+invoke the old cancel or abort callbacks. A separate `216a7eb` second-park
+store completed its recorded continuation on the migrated v4 copy and on the
+restored standard copy. The manual tests consume only isolated copies.
+These small fixtures do not establish real-service recovery, compatibility
+with every old binary, Windows behavior, or production-scale performance.
+
 Run the ignored fixture against a new temporary directory on Unix.
 
 ```sh
