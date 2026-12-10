@@ -719,6 +719,11 @@ pub trait Tool: Send + Sync {
     fn tool_renderers(&self) -> Option<crate::ToolRenderers> {
         None
     }
+    /// Whether this tool may be declared and dispatched directly by the model.
+    /// Programmatic calls stay subject to the usual validation and authorization.
+    fn is_model_declarable(&self) -> bool {
+        true
+    }
     /// Requested model-side sampling constraint, captured when the tool is registered.
     /// The provider's effective decision may differ when fallback is allowed.
     /// Required JSON Schema constraints use prepared dispatch so the agent can
@@ -3541,11 +3546,7 @@ impl Registry {
     pub fn active_tool_specs(&self) -> Vec<ToolSpec> {
         self.tools
             .iter()
-            .filter(|(name, _)| {
-                self.active
-                    .as_ref()
-                    .is_none_or(|active| active.contains(*name))
-            })
+            .filter(|(name, tool)| self.tool_is_active(name, tool))
             .map(|(_, tool)| tool.spec.clone())
             .collect()
     }
@@ -3554,11 +3555,7 @@ impl Registry {
     pub fn active_tool_declarations(&self) -> Vec<crate::ToolDeclaration> {
         self.tools
             .iter()
-            .filter(|(name, _)| {
-                self.active
-                    .as_ref()
-                    .is_none_or(|active| active.contains(*name))
-            })
+            .filter(|(name, tool)| self.tool_is_active(name, tool))
             .map(|(_, tool)| crate::ToolDeclaration {
                 spec: tool.spec.clone(),
                 constrained_sampling: tool.constrained_sampling.clone(),
@@ -3599,6 +3596,20 @@ impl Registry {
         self.tools.get(name).map(|tool| self.tool_info(name, tool))
     }
 
+    fn tool_is_active(&self, name: &str, tool: &RegisteredTool) -> bool {
+        tool.tool.is_model_declarable()
+            && self
+                .active
+                .as_ref()
+                .is_none_or(|active| active.contains(name))
+    }
+
+    pub(crate) fn tool_is_model_declarable(&self, name: &str) -> bool {
+        self.tools
+            .get(name)
+            .is_some_and(|tool| tool.tool.is_model_declarable())
+    }
+
     fn tool_info(&self, name: &str, tool: &RegisteredTool) -> RegisteredToolInfo {
         let source = self
             .extensions
@@ -3610,10 +3621,7 @@ impl Registry {
             spec: tool.spec.clone(),
             extension_id: tool.owner.clone(),
             extension_source_path: source,
-            active: self
-                .active
-                .as_ref()
-                .is_none_or(|active| active.contains(name)),
+            active: self.tool_is_active(name, tool),
         }
     }
 

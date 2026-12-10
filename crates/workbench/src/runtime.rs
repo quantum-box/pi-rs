@@ -1955,6 +1955,7 @@ fn tool_discovery(
                 connection
                     .tools()
                     .into_iter()
+                    .filter(|tool| tool.is_model_declarable())
                     .map(|tool| tool.spec())
                     .collect()
             };

@@ -2484,6 +2484,19 @@ Selection state follows the journal branch and survives reopening.
 An exact `toolExposure` name takes precedence over wildcard patterns. Among
 matching patterns, the first in the configuration wins. CLI allowlists
 without MCP names keep MCP discovery available without declaring all schemas.
+
+As in Pi, native MCP checks property names throughout the server's input
+schema. Names in object-valued `properties` maps must be 1–64 ASCII letters,
+digits, underscores, dots or hyphens. Literal data under `const`, `enum`,
+`default` and `examples` is skipped. An ineligible direct tool remains
+callable through Codemode and participates in automatic Codemode activation.
+`tool_search` filters ineligible tools even when they were loaded earlier on
+the branch. Scripts retain the original schema and use the same validation,
+authorization and MCP connection. Hidden and excluded tools keep their
+existing restrictions.
+[Pinned Pi input-schema check](https://github.com/earendil-works/pi/blob/946bb7ae1558ce1fc7b2f9d85105254ea23b2beb/packages/mcp/src/input-schema.ts)
+· [Pinned Pi tool search](https://github.com/earendil-works/pi/blob/946bb7ae1558ce1fc7b2f9d85105254ea23b2beb/packages/coding-agent/src/extensions/tool-search/tool.ts#L63)
+
 Tools receive only their owning extension state through an optional invocation
 hook; existing implementations continue through the original hook.
 
@@ -4999,7 +5012,10 @@ also detects changes from servers that do not deliver list-change notifications.
 
 Added tools and changed schemas are available within the same run. Removed tools
 are rejected before dispatch, even when a model response was based on the older
-catalog. Read-only child profiles retain their fixed capability set and do not
+catalog. If a refreshed schema makes a previously advertised tool ineligible,
+dispatch skips stale direct calls from that response. The tool stays registered
+under its original name for Codemode and keeps its existing connection.
+Read-only child profiles retain their fixed capability set and do not
 inherit the refresher. Refresh waits obey model timeouts and cancellation.
 
 Core tests cover same-run advertising and dispatch updates, removal between

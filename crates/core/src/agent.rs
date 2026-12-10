@@ -3911,7 +3911,7 @@ impl Agent<'_> {
         }
         request
             .tools
-            .retain(|spec| self.registry.has_tool(&spec.name));
+            .retain(|spec| self.registry.tool_is_model_declarable(&spec.name));
         let transformed = section_edits.is_some()
             || request.model != original.model
             || request.messages != original.messages
