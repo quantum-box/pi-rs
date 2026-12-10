@@ -216,6 +216,69 @@ fn model_listing_reports_unknown_options_before_showing_results() {
 }
 
 #[test]
+fn model_listing_orders_by_rank_and_searches_labels() {
+    use serde_json::{Value, json};
+
+    let home = tempfile::tempdir().unwrap();
+    let profile = json!({
+        "providers": {"fixture-relay": {
+            "baseUrl": "https://example.invalid/v1",
+            "api": "openai-completions",
+            "models": [
+                {"id":"late-a", "rank":3},
+                {"id":"zero-b"},
+                {"id":"zero-a", "rank":-0.0},
+                {"id":"fast-z", "name":"Custom display name", "rank":1, "label":"Origami"},
+            ],
+            "modelOverrides": {"fast-z": {"rank":-1.5, "label":"Quetzal"}}
+        }}
+    });
+    std::fs::write(home.path().join("models.json"), profile.to_string()).unwrap();
+    let list = |extra: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(home.path())
+            .env("PI_RS_HOME", home.path())
+            .args([
+                "--offline",
+                "--no-approve",
+                "--no-mcp",
+                "--no-extensions",
+                "--provider",
+                "fixture-relay",
+            ])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("models.json error"));
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    let text = list(&["--list-models"]);
+    let names = text
+        .lines()
+        .skip(1)
+        .map(|line| line.split_whitespace().nth(1).unwrap());
+    assert!(names.eq(["fast-z", "zero-a", "zero-b", "late-a"]), "{text}");
+    let text = list(&["--list-models=fixture Quetzal"]);
+    assert!(text.contains("fast-z"), "{text}");
+    assert!(!text.contains("Quetzal"), "{text}");
+    for query in ["--list-models=Origami", "--list-models=Custom display"] {
+        assert!(list(&[query]).starts_with("No models matching"), "{query}");
+    }
+    let text = list(&["--mode", "json", "--list-models"]);
+    let rows: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows[0]["model"], "fast-z");
+    assert_eq!(rows[0]["rank"], -1.5);
+    assert_eq!(rows[0]["label"], "Quetzal");
+    assert!(rows[2].get("rank").is_none());
+    assert!(rows[2].get("label").is_none());
+}
+
+#[test]
 fn json_model_listing_exposes_nix_chat_catalog_delta_offline() {
     let home = tempfile::tempdir().unwrap();
     let list = |provider| {

@@ -439,6 +439,8 @@ impl PromptCache {
 #[serde(rename_all = "camelCase")]
 pub(super) struct ModelMetadata {
     pub name: Option<String>,
+    pub rank: Option<f64>,
+    pub label: Option<String>,
     pub context_window: Option<u32>,
     pub max_tokens: Option<u32>,
     pub reasoning: Option<bool>,
@@ -489,6 +491,8 @@ impl ModelMetadata {
         }
         Self {
             name: overrides.name.clone().or(self.name),
+            rank: overrides.rank.or(self.rank),
+            label: overrides.label.clone().or(self.label),
             context_window: overrides.context_window.or(self.context_window),
             max_tokens: overrides.max_tokens.or(self.max_tokens),
             reasoning: overrides.reasoning.or(self.reasoning),
@@ -587,6 +591,12 @@ impl ModelMetadata {
     }
 
     pub fn apply_catalog_metadata(&self, model: &mut Value) {
+        if let Some(rank) = self.rank {
+            model["rank"] = serde_json::json!(rank);
+        }
+        if let Some(label) = &self.label {
+            model["label"] = serde_json::json!(label);
+        }
         if let Some(limits) = self.input_limits {
             model["inputLimits"] = serde_json::json!(limits);
         }
@@ -2179,6 +2189,18 @@ impl Profiles {
             .and_then(|model| model.api.as_deref())
             .and_then(Adapter::named)
             .unwrap_or_else(|| provider.adapter())
+    }
+
+    pub(super) fn model_rank(&self, provider: &Provider, id: &str) -> f64 {
+        self.entries
+            .get(provider.id())
+            .and_then(|profile| profile.overrides.get(id))
+            .and_then(|metadata| metadata.rank)
+            .or_else(|| {
+                self.definition(provider, id)
+                    .and_then(|model| model.metadata.rank)
+            })
+            .unwrap_or_default()
     }
 
     pub fn model(&self, provider: &Provider, id: &str) -> Option<ModelMetadata> {

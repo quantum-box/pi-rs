@@ -8453,11 +8453,20 @@ conservative estimate. Other token-estimator differences remain open.
 
 ### Model listing search checkpoint
 
-`--list-models` searches provider and model IDs with Pi's tokenized fuzzy
-matching, including the ASCII letter/number swap (for example `p2` matches
-`nova-2p`). Display names alone do not match. The text table sorts provider
-names and model IDs using locale collation and uses Pi's UTF-16 padding and
-token-count rounding. The native JSON listing remains available.
+`--list-models` searches provider IDs, model IDs and configured labels with
+Pi's tokenized fuzzy matching, including the ASCII letter/number swap (for
+example `p2` matches `nova-2p`). The text table groups models by provider and
+orders each group by ascending rank, with locale collation for provider names
+and equal-ranked IDs. It uses Pi's UTF-16 padding and token-count rounding.
+The native JSON listing reports `rank` and `label` when configured, with its
+existing lexical ordering for providers and equal-ranked IDs.
+
+Native profiles accept numeric `rank` and string `label` on a model or its
+`modelOverrides` entry. Missing ranks are zero. Exact model IDs keep
+precedence. Fuzzy references apply rank before the existing alias and model ID
+preferences, after filtering for usable credentials where applicable. Rank
+also applies to non-glob model scope patterns. Display names participate in
+model reference resolution. Labels are searchable in the model list.
 
 ### Messages quota retry classification
 
