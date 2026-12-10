@@ -432,3 +432,89 @@ fn keep_chomp_metadata_uses_scalar_spans_with_properties_and_indentation() {
         assert!(grants.load().is_err(), "{yaml:?}");
     }
 }
+
+#[test]
+fn explicit_tags_preserve_metadata_types_and_allow_separate_block_headers() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("review.md");
+    let grants = TemplateReadGrants {
+        files: vec![path.clone()],
+    };
+    for newline in ["\n", "\r\n", "\r"] {
+        for (yaml, description, hint) in [
+            ("description: !!binary YQ==", "Body", None),
+            ("description: !!%62inary YQ==", "Body", None),
+            (
+                "description: !<tag:yaml.org,2002:%62inary> YQ==",
+                "YQ==",
+                None,
+            ),
+            (
+                "source: &v # !<tag:yaml.org,2002:binary>\n  !<tag:yaml.org,2002:%62inary> YQ==\nargument-hint: *v",
+                "Body",
+                Some("YQ=="),
+            ),
+            (
+                "description: !<tag:yaml.org,2002:%73tr>\n  |2+\n\n   ",
+                "\n",
+                None,
+            ),
+            (
+                "{description: !!binary YQ==, argument-hint: !!binary YQ==}",
+                "Body",
+                None,
+            ),
+            (
+                "source: {nested: &v !<tag:yaml.org,2002:binary> YQ==}\nargument-hint: *v",
+                "Body",
+                None,
+            ),
+            (
+                "description: !!binary \"not base64!\"\nargument-hint: !!str YQ==",
+                "Body",
+                Some("YQ=="),
+            ),
+            (
+                "source: &v !!binary YQ==\nrebind: &v !!str YQ==\ndescription: *v",
+                "YQ==",
+                None,
+            ),
+            ("key: &k description\n*k: !!binary YQ==", "YQ==", None),
+            ("description: !!str \n  |2+ # 日本語\n\n ", "\n", None),
+            (
+                "argument-hint: !!str # tag\n  # 日本語\n  >+2\n\n ",
+                "Body",
+                Some("\n"),
+            ),
+            (
+                "source: &a !!str\n  |2+\n\n   \nargument-hint: *a",
+                "Body",
+                Some("\n\n"),
+            ),
+            ("description: !!str\n  |2+\n  a\n ", "a\n", None),
+            (
+                "description: !<tag:yaml.org,2002:str>\n  |2+\n\n ",
+                "\n",
+                None,
+            ),
+            ("description: !custom\n  |2+\n\n   ", "\n \n", None),
+        ] {
+            let input = format!("---\n{yaml}\n---\nBody\n").replace('\n', newline);
+            std::fs::write(&path, input).unwrap();
+            let template = &grants.load().unwrap()[0];
+            assert_eq!(template.description, description, "{yaml:?}");
+            assert_eq!(template.argument_hint.as_deref(), hint, "{yaml:?}");
+            assert_eq!(template.body, "Body", "{yaml:?}");
+        }
+    }
+    for yaml in [
+        "description: !!int \"0123\"",
+        "x: {nested: &v !!int \"0123\"}\ndescription: *v",
+        "description: !!binary YQ==\nx: &a [*a]",
+        "description: !!binary YQ==\nx: one\nx: two",
+        "description: !!str\n  |2+\n\t",
+    ] {
+        std::fs::write(&path, format!("---\n{yaml}\n---\nBody\n")).unwrap();
+        assert!(grants.load().is_err(), "{yaml:?}");
+    }
+}
