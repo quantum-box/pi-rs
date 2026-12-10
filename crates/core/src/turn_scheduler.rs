@@ -2399,8 +2399,13 @@ impl Agent<'_> {
         } else {
             None
         };
+        let mut advertised = scope.advertised.clone();
+        if scope.depth == 0 {
+            // The current registry may have demoted a tool since the model saw it.
+            advertised.retain(|name| self.registry.tool_is_model_declarable(name));
+        }
         if let Some(decision) = turn_decision.as_deref() {
-            turn_preflight_decision_calls(self.registry, scope.advertised, invocations, decision)?;
+            turn_preflight_decision_calls(self.registry, &advertised, invocations, decision)?;
         }
         let observe_tools = self.registry.extensions.iter().any(|extension| {
             extension.handles_lifecycle() && extension.handles_tool_execution_lifecycle()
@@ -2591,7 +2596,7 @@ impl Agent<'_> {
                     let registry = self.registry.clone();
                     let state_snapshot = states.clone();
                     let advertised = if calls[index].depth == 0 {
-                        scope.advertised.clone()
+                        advertised.clone()
                     } else {
                         all_tools.clone()
                     };
