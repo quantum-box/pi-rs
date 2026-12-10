@@ -2472,7 +2472,7 @@ impl Agent<'_> {
                         &branch,
                         &sources,
                         start,
-                        &active.registry.tool_specs(),
+                        active.registry,
                         &active.registry.declarations_for_request(&request),
                     );
                     for tool in &mut tools {
@@ -4078,8 +4078,11 @@ impl Agent<'_> {
         if retain_reply
             && known_loadout
             && self.model.uses_tool_transcript(&request.model)
-            && let Some(loadout) =
-                crate::tool_transcript::changed_loadout(&session.branch(), &declarations)
+            && let Some(loadout) = crate::tool_transcript::changed_loadout(
+                &session.branch(),
+                &declarations,
+                self.registry,
+            )
         {
             commit(session, loadout, observer)?;
         }

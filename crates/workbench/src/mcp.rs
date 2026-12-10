@@ -2279,6 +2279,9 @@ impl Tool for McpTool {
     fn is_model_declarable(&self) -> bool {
         self.model_declarable
     }
+    fn is_mcp_tool(&self) -> bool {
+        !self.resource
+    }
     async fn invoke(&self, arguments: Value, context: ToolContext) -> Outcome {
         self.invoke_call(arguments, context, None).await
     }

@@ -724,6 +724,10 @@ pub trait Tool: Send + Sync {
     fn is_model_declarable(&self) -> bool {
         true
     }
+    /// Whether this tool's input schema comes from an MCP tool declaration.
+    fn is_mcp_tool(&self) -> bool {
+        false
+    }
     /// Whether this tool can reach other registered tools.
     fn reaches_tools(&self) -> bool {
         false
