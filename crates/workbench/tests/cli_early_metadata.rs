@@ -252,6 +252,20 @@ fn accept_llama_request(
     }
 }
 
+fn llama_fixture_proxy() -> (std::net::TcpListener, String) {
+    let proxy = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    proxy.set_nonblocking(true).unwrap();
+    let url = format!("http://{}", proxy.local_addr().unwrap());
+    (proxy, url)
+}
+
+fn assert_llama_proxy_unused(proxy: &std::net::TcpListener) {
+    assert_eq!(
+        proxy.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
 #[test]
 fn configured_llama_chat_router_uses_router_catalog_and_preserves_offline_metadata() {
     use serde_json::{Value, json};
@@ -264,6 +278,7 @@ fn configured_llama_chat_router_uses_router_catalog_and_preserves_offline_metada
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let address = listener.local_addr().unwrap();
     listener.set_nonblocking(true).unwrap();
+    let (proxy, proxy_url) = llama_fixture_proxy();
     let router = std::thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(12);
         for (endpoint, response) in [
@@ -305,7 +320,7 @@ fn configured_llama_chat_router_uses_router_catalog_and_preserves_offline_metada
         let output = Command::new(env!("CARGO_BIN_EXE_pi"))
             .current_dir(home.path())
             .env_clear()
-            .env("NO_PROXY", "127.0.0.1")
+            .env("HTTP_PROXY", &proxy_url)
             .env("PI_RS_HOME", home.path())
             .env("LLAMA_BASE_URL", url)
             .env("LLAMA_API_KEY", "llama-fixture")
@@ -329,6 +344,8 @@ fn configured_llama_chat_router_uses_router_catalog_and_preserves_offline_metada
     let endpoint = format!("http://{address}/gateway/v1");
     let rows = list(&endpoint, &["--provider", "llama.cpp", "--list-models"]);
     router.join().unwrap();
+    assert_llama_proxy_unused(&proxy);
+    drop(proxy);
     assert_eq!(rows.len(), 2, "{rows:?}");
     assert_eq!(rows[0]["model"], "zz-chat");
     assert_eq!(rows[0]["contextWindow"], 1024);
@@ -433,7 +450,7 @@ fn reply_to_llama_request(
 
 #[test]
 fn llama_chat_dispatch_uses_the_bound_credential_and_model_limits() {
-    use serde_json::{Value, json};
+    use serde_json::json;
     use std::net::TcpListener;
     use std::time::{Duration, Instant};
 
@@ -453,6 +470,7 @@ fn llama_chat_dispatch_uses_the_bound_credential_and_model_limits() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let address = listener.local_addr().unwrap();
     listener.set_nonblocking(true).unwrap();
+    let (proxy, proxy_url) = llama_fixture_proxy();
     let server = std::thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(30);
         let mut outputs = Vec::new();
@@ -489,7 +507,7 @@ fn llama_chat_dispatch_uses_the_bound_credential_and_model_limits() {
         let output = Command::new(env!("CARGO_BIN_EXE_pi"))
             .current_dir(home.path())
             .env_clear()
-            .env("NO_PROXY", "127.0.0.1")
+            .env("HTTP_PROXY", &proxy_url)
             .env("PI_RS_HOME", home.path())
             .env("LLAMA_BASE_URL", &endpoint)
             .env("LLAMA_API_KEY", "router-fixture")
@@ -533,6 +551,87 @@ fn llama_chat_dispatch_uses_the_bound_credential_and_model_limits() {
     let outputs = server.join().unwrap();
     assert!((1..1024).contains(&outputs[0]), "{outputs:?}");
     assert_eq!(outputs[1..], [123, 1024]);
+    assert_llama_proxy_unused(&proxy);
+}
+
+#[test]
+fn llama_proxy_still_receives_https_router_and_explicit_chat_routes() {
+    use serde_json::json;
+    use std::io::{BufRead, Write};
+    use std::time::{Duration, Instant};
+
+    for (scheme, explicit) in [("https", false), ("http", true)] {
+        let home = tempfile::tempdir().unwrap();
+        let (proxy, proxy_url) = llama_fixture_proxy();
+        let (origin, _) = llama_fixture_proxy();
+        let address = origin.local_addr().unwrap();
+        let endpoint = format!("{scheme}://{address}/gateway");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+        command
+            .current_dir(home.path())
+            .env_clear()
+            .env("HTTP_PROXY", &proxy_url)
+            .env("PI_RS_HOME", home.path())
+            .env("LLAMA_BASE_URL", &endpoint)
+            .args([
+                "--provider",
+                "llama.cpp",
+                "--no-approve",
+                "--no-extensions",
+                "--no-mcp",
+            ]);
+        if explicit {
+            std::fs::write(
+                home.path().join("models.json"),
+                json!({"providers":{"llama.cpp":{
+                    "api":"openai-completions",
+                    "apiKey":"explicit-fixture",
+                    "baseUrl":format!("{endpoint}/v1"),
+                    "models":[{"id":"explicit-model"}]
+                }}})
+                .to_string(),
+            )
+            .unwrap();
+            command.args([
+                "--offline",
+                "--no-tools",
+                "--no-session",
+                "--model",
+                "explicit-model",
+                "--model-timeout-secs",
+                "2",
+                "--print",
+                "Say hello",
+            ]);
+        } else {
+            command.arg("--list-models");
+        }
+
+        let proxy = std::thread::spawn(move || {
+            let mut socket = accept_llama_request(
+                &proxy,
+                Instant::now() + Duration::from_secs(5),
+                "proxy CONNECT",
+            );
+            let mut line = String::new();
+            socket.read_line(&mut line).unwrap();
+            assert_eq!(line, format!("CONNECT {address} HTTP/1.1\r\n"));
+            socket
+                .get_mut()
+                .write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+        });
+        let output = command.output().unwrap();
+        proxy.join().unwrap();
+        assert_llama_proxy_unused(&origin);
+        if explicit {
+            assert!(!output.status.success(), "{output:?}");
+        } else {
+            assert!(output.status.success(), "{output:?}");
+        }
+    }
 }
 
 #[test]
@@ -555,11 +654,17 @@ fn delayed_live_llama_discovery_keeps_the_newer_idle_cache() {
     check_llama_worker_switch(LlamaWorkerSwitch::DelayedLive);
 }
 
+#[test]
+fn llama_worker_filters_images_after_switching_to_a_text_only_router_model() {
+    check_llama_worker_switch(LlamaWorkerSwitch::Images);
+}
+
 enum LlamaWorkerSwitch {
     Idle,
     Live,
     Offline,
     DelayedLive,
+    Images,
 }
 
 fn check_llama_worker_switch(mode: LlamaWorkerSwitch) {
@@ -580,6 +685,9 @@ fn check_llama_worker_switch(mode: LlamaWorkerSwitch) {
     let cross_provider = matches!(mode, LlamaWorkerSwitch::Live);
     let offline = matches!(mode, LlamaWorkerSwitch::Offline);
     let delayed_live = matches!(mode, LlamaWorkerSwitch::DelayedLive);
+    let test_images = matches!(mode, LlamaWorkerSwitch::Images);
+    // Synthetic 1x1 RGB PNG.
+    let image = json!({"mimeType":"image/png","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNoaGgAAAMEAYFL09IQAAAAAElFTkSuQmCC"});
     let home = tempfile::tempdir().unwrap();
     let session = home.path().join("session.jsonl");
     let system = home.path().join("system.txt");
@@ -688,11 +796,19 @@ fn check_llama_worker_switch(mode: LlamaWorkerSwitch) {
         )
     };
     let catalog = |socket, model, window| {
+        let input = if test_images && model == "initial-model" {
+            json!(["text", "image"])
+        } else {
+            json!(["text"])
+        };
         reply_to_llama_request(
             socket,
             "application/json",
-            &json!({"data":[{"id":model,"context_length":window,"status":{"value":"loaded"}}]})
-                .to_string(),
+            &json!({"data":[{
+                "id":model, "context_length":window, "status":{"value":"loaded"},
+                "architecture":{"input_modalities":input}
+            }]})
+            .to_string(),
         );
     };
     let complete = |socket| {
@@ -706,6 +822,24 @@ fn check_llama_worker_switch(mode: LlamaWorkerSwitch) {
     wait("worker readiness", &|event| {
         event["type"] == "backend_ready"
     });
+
+    if test_images {
+        send(json!({"type":"prompt","content":"Vision prompt","images":[image.clone()]}));
+        let (socket, body) = request(
+            "POST /router/v1/chat/completions HTTP/1.1",
+            "router-fixture",
+        );
+        assert_eq!(body["model"], "initial-model");
+        assert!(
+            body.to_string().contains("data:image/png;base64,"),
+            "{body}"
+        );
+        complete(socket);
+        let event = wait("settled vision run", &|event| {
+            event["type"] == "agent_settled"
+        });
+        assert_eq!(event["success"], true, "{event}");
+    }
 
     let delayed = if cross_provider || delayed_live {
         send(json!({"type":"prompt","content":"First message"}));
@@ -768,10 +902,15 @@ fn check_llama_worker_switch(mode: LlamaWorkerSwitch) {
     };
     if !cross_provider {
         send(json!({"type":"configure","model":"router-small","session":session}));
-        send(json!({"type":"prompt","content":"First message on the new model"}));
+        let mut prompt = json!({"type":"prompt","content":"First message on the new model"});
+        if test_images {
+            prompt["images"] = json!([image]);
+        }
+        send(prompt);
         if !offline {
             let (discovery, _) = request("GET /router/models HTTP/1.1", "router-fixture");
-            catalog(discovery, "router-small", 1024);
+            let window = if test_images { 8192 } else { 1024 };
+            catalog(discovery, "router-small", window);
         }
     }
 
@@ -780,11 +919,31 @@ fn check_llama_worker_switch(mode: LlamaWorkerSwitch) {
         "router-fixture",
     );
     assert_eq!(body["model"], "router-small");
+    if test_images {
+        let messages = body["messages"].as_array().unwrap();
+        let user = messages
+            .iter()
+            .rev()
+            .find(|message| message["role"] == "user")
+            .unwrap();
+        assert_eq!(
+            user["content"],
+            "First message on the new model\n\n(image omitted: model does not support images)"
+        );
+        assert!(
+            !body.to_string().contains("data:image/png;base64,"),
+            "{body}"
+        );
+    }
     let output = body["max_tokens"].as_u64().unwrap();
-    assert!(
-        (1..1024).contains(&output),
-        "incorrect output allowance {output}"
-    );
+    if test_images {
+        assert_eq!(output, 2048);
+    } else {
+        assert!(
+            (1..1024).contains(&output),
+            "incorrect output allowance {output}"
+        );
+    }
     if let Some((selection, discovery)) = delayed {
         // The idle refresh has published and the newer run is now in flight.
         let cache = home.path().join("llama-classifier-models.json");

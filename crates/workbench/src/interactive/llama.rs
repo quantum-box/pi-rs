@@ -348,19 +348,14 @@ impl Manager {
                 let items = catalog
                     .rows
                     .into_iter()
-                    .map(|row| {
-                        let description = match row.source {
-                            Some(source) => format!("{} · {source}", row.status),
-                            None => row.status,
-                        };
-                        Item {
-                            label: row.id.clone(),
-                            selection: Selection::LlamaStatus {
-                                id: row.id,
-                                description,
-                                action: row.action,
-                            },
-                        }
+                    .map(|row| Item {
+                        label: row.id.clone(),
+                        selection: Selection::LlamaStatus {
+                            id: row.id,
+                            status: row.status,
+                            source: row.source,
+                            action: row.action,
+                        },
                     })
                     .collect::<Vec<_>>();
                 (items, feedback, "Refresh status")

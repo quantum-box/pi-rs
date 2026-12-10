@@ -6,7 +6,7 @@ use super::{
     theme::Theme,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -23,7 +23,8 @@ pub enum Selection {
     Model(String),
     LlamaStatus {
         id: String,
-        description: String,
+        status: String,
+        source: Option<Arc<str>>,
         action: Option<crate::operation_models::LlamaRouterAction>,
     },
     RefreshLlamaStatus,
@@ -1619,14 +1620,23 @@ impl Picker {
                 ));
                 continue;
             }
-            if let Selection::LlamaStatus { description, .. } = &item.selection {
+            if let Selection::LlamaStatus { status, source, .. } = &item.selection {
                 let selected = index == self.selected;
                 let role = if selected { "accent" } else { "text" };
                 let prefix = if selected { "› " } else { "  " };
                 let primary_width = width.saturating_sub(2).saturating_mul(2) / 3;
                 let primary = clip_completion(&item.label, primary_width);
-                let detail =
-                    clip_completion(description, width.saturating_sub(5 + primary.width()));
+                let detail_width = width.saturating_sub(5 + primary.width());
+                let mut detail = clip_completion(status, detail_width);
+                if let Some(source) = source
+                    && detail.len() == status.len()
+                {
+                    let remaining = detail_width.saturating_sub(detail.width());
+                    detail.push_str(&clip_completion(" · ", remaining));
+                    if remaining >= 3 {
+                        detail.push_str(&clip_completion(source, remaining - 3));
+                    }
+                }
                 lines.push(Line {
                     spans: vec![
                         Span::themed(prefix, theme, role),

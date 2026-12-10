@@ -6814,8 +6814,9 @@ the configured classifier through Codemode against the published Pi adapter.
 Native snapshots the router catalog at Codemode startup from the Pi-format
 `llama.cpp` API-key entry in `auth.json` or from `LLAMA_BASE_URL`. A saved URL
 takes precedence, and the optional key is scoped to its configured router.
-Native Codemode applies its existing transport policy to these endpoints.
-Use HTTPS for remote servers. Plain HTTP is supported on loopback.
+Discovery and requests to a configured plain HTTP loopback router connect
+directly for chat and classification. HTTPS router traffic and standalone
+model routes follow the configured proxy policy.
 Single-model servers can be registered explicitly. Automatic discovery
 requires the router catalog, as in Pi.
 Loaded and sleeping models appear first. When the router confirms autoload,
@@ -6825,7 +6826,8 @@ files, Hugging Face cache entries, and a preset's own repository or draft.
 The router's entire catalog establishes source relationships, including
 presets that cannot currently be selected. Models in the same loaded state
 sort by ascending source rank and then ID. Cached results keep their order
-and source metadata offline.
+and source metadata offline. A generated label that would exceed the catalog's
+byte budget uses the generic Hugging Face cache label and keeps its source rank.
 Models advertising `decisions` output use `/v1/systemone`; other models use
 next-token classification. Explicit model entries take precedence and inherit
 the router's credentials or keyless access only when their operation endpoint
@@ -6848,6 +6850,8 @@ bound to the generated endpoint. Legacy credentials without a router or
 endpoint binding apply only to explicit provider profiles. Native discovery
 admits decision models with text output and filters decision-only models.
 The CLI lists router context limits, image input support, labels, and ranks.
+Generated router models use discovered image support when no model profile
+supplies a capability.
 Chat uses the discovered context and output limits as defaults, with explicit
 context and output settings taking precedence. The output allowance fits the
 space remaining after the prompt. When a worker switches models, it loads limits
@@ -6871,9 +6875,9 @@ row offers to unload it. Confirmation sends a single `POST /models/load` or
 under its configured capacity or memory limits when loading the selected
 model. Workbench sends unload requests only for the explicitly confirmed model.
 
-As in Pi, a load completes when the catalog reports `loaded`, or when the
-router reports a loaded event for the selected model and the catalog omits
-it. An unload completes when the model is absent or `unloaded`. Router
+A load completes when the catalog reports `loaded`, or when the selected
+model is absent from the catalog and its latest router status event reports
+`loaded`. An unload completes when the model is absent or `unloaded`. Router
 failure status and exit codes appear in the picker. **Refresh status** and
 **Retry** fetch a fresh catalog. Escape before confirmation returns to the
 catalog. During a request it stops waiting locally, and the router can finish
@@ -6901,8 +6905,8 @@ Enter a known quantization in the repository field. Template-based thinking
 discovery also remains separate.
 
 Like Pi, the explicit command can contact the router in offline mode. Public
-Hub searches require online mode. Requests use the configured transport with
-redirects disabled.
+Hub searches require online mode. Plain HTTP loopback requests connect directly.
+HTTPS requests use the configured proxy settings. Redirects are disabled.
 
 [llama.cpp router API](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md#router-mode)
 

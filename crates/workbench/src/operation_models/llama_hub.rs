@@ -77,9 +77,14 @@ pub(crate) async fn search(args: &Cli, query: &str) -> Result<Vec<String>> {
         .append_pair("sort", "downloads")
         .append_pair("direction", "-1")
         .append_pair("limit", "20");
-    let mut request = Operations::http_client(args, false)?
-        .get(url)
-        .timeout(std::time::Duration::from_secs(15));
+    let mut request = Operations::route_http_client(
+        &args.settings,
+        args.model_timeout_secs,
+        false,
+        super::plain_http_loopback(&url),
+    )?
+    .get(url)
+    .timeout(std::time::Duration::from_secs(15));
     if use_hub_token
         && let Some(token) = std::env::var("HF_TOKEN")
             .ok()
