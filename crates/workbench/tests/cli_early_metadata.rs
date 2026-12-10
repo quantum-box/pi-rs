@@ -215,6 +215,23 @@ fn model_listing_reports_unknown_options_before_showing_results() {
     );
 }
 
+fn llama_fixture_command(program: &str, home: &std::path::Path) -> Command {
+    let mut command = Command::new(program);
+    command
+        .current_dir(home)
+        .env_clear()
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("PI_RS_HOME", home);
+    // Winsock needs SystemRoot to load its TCP provider in the isolated child.
+    #[cfg(windows)]
+    command.env(
+        "SystemRoot",
+        std::env::var_os("SystemRoot").expect("Windows fixture requires SystemRoot"),
+    );
+    command
+}
+
 fn accept_llama_request(
     listener: &std::net::TcpListener,
     deadline: std::time::Instant,
@@ -320,11 +337,8 @@ fn configured_llama_chat_router_uses_router_catalog_and_preserves_offline_metada
         listener
     });
     let list = |url: &str, key: &str, extra: &[&str]| {
-        let output = Command::new(env!("CARGO_BIN_EXE_pi"))
-            .current_dir(home.path())
-            .env_clear()
+        let output = llama_fixture_command(env!("CARGO_BIN_EXE_pi"), home.path())
             .env("HTTP_PROXY", &proxy_url)
-            .env("PI_RS_HOME", home.path())
             .env("LLAMA_BASE_URL", url)
             .env("LLAMA_API_KEY", key)
             .args([
@@ -443,12 +457,8 @@ fn failed_llama_template_probe_preserves_a_concurrent_successful_publication() {
     listener.set_nonblocking(true).unwrap();
     let endpoint = format!("http://{}/router/v1", listener.local_addr().unwrap());
     let start_listing = || {
-        Command::new(env!("CARGO_BIN_EXE_pi"))
-            .current_dir(home.path())
-            .env_clear()
-            .env("HOME", home.path())
+        llama_fixture_command(env!("CARGO_BIN_EXE_pi"), home.path())
             .env("NO_PROXY", "127.0.0.1")
-            .env("PI_RS_HOME", home.path())
             .env("LLAMA_BASE_URL", &endpoint)
             .env("LLAMA_API_KEY", "router-fixture")
             .args([
@@ -547,12 +557,8 @@ fn llama_rpc_levels_refresh_a_known_model_that_finishes_sleeping() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let endpoint = format!("http://{}/router/v1", listener.local_addr().unwrap());
-    let mut rpc = Command::new(env!("CARGO_BIN_EXE_pi"))
-        .current_dir(home.path())
-        .env_clear()
-        .env("HOME", home.path())
+    let mut rpc = llama_fixture_command(env!("CARGO_BIN_EXE_pi"), home.path())
         .env("NO_PROXY", "127.0.0.1")
-        .env("PI_RS_HOME", home.path())
         .env("LLAMA_BASE_URL", endpoint)
         .env("LLAMA_API_KEY", "router-fixture")
         .args([
@@ -765,11 +771,8 @@ fn llama_chat_dispatch_uses_the_bound_credential_and_model_limits() {
 
     let endpoint = format!("http://{address}/gateway/v1");
     let prompt = |extra: &[&str]| {
-        let output = Command::new(env!("CARGO_BIN_EXE_pi"))
-            .current_dir(home.path())
-            .env_clear()
+        let output = llama_fixture_command(env!("CARGO_BIN_EXE_pi"), home.path())
             .env("HTTP_PROXY", &proxy_url)
-            .env("PI_RS_HOME", home.path())
             .env("LLAMA_BASE_URL", &endpoint)
             .env("LLAMA_API_KEY", "router-fixture")
             .args([
@@ -818,11 +821,8 @@ fn llama_chat_dispatch_uses_the_bound_credential_and_model_limits() {
     assert!((1..1024).contains(&outputs[0]), "{outputs:?}");
     assert_eq!(outputs[1..3], [123, 1024]);
 
-    let mut rpc = Command::new(env!("CARGO_BIN_EXE_pi"))
-        .current_dir(home.path())
-        .env_clear()
+    let mut rpc = llama_fixture_command(env!("CARGO_BIN_EXE_pi"), home.path())
         .env("HTTP_PROXY", &proxy_url)
-        .env("PI_RS_HOME", home.path())
         .env("LLAMA_BASE_URL", &endpoint)
         .env("LLAMA_API_KEY", "router-fixture")
         .args([
@@ -889,12 +889,9 @@ fn llama_proxy_still_receives_https_router_and_explicit_chat_routes() {
         let (origin, _) = llama_fixture_proxy();
         let address = origin.local_addr().unwrap();
         let endpoint = format!("{scheme}://{address}/gateway");
-        let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+        let mut command = llama_fixture_command(env!("CARGO_BIN_EXE_pi"), home.path());
         command
-            .current_dir(home.path())
-            .env_clear()
             .env("HTTP_PROXY", &proxy_url)
-            .env("PI_RS_HOME", home.path())
             .env("LLAMA_BASE_URL", &endpoint)
             .args([
                 "--provider",
@@ -1049,13 +1046,9 @@ fn check_llama_worker_switch(mode: LlamaWorkerSwitch) {
         )
         .unwrap();
     }
-    let mut command = Command::new(env!("CARGO_BIN_EXE_pi-rs"));
+    let mut command = llama_fixture_command(env!("CARGO_BIN_EXE_pi-rs"), home.path());
     command
-        .current_dir(home.path())
-        .env_clear()
-        .env("HOME", home.path())
         .env("NO_PROXY", "127.0.0.1")
-        .env("PI_RS_HOME", home.path())
         .env("LLAMA_BASE_URL", format!("http://{address}/router/v1"))
         .env("LLAMA_API_KEY", "router-fixture")
         .args([
