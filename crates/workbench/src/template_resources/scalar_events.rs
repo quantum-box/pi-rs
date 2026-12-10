@@ -35,7 +35,7 @@ pub(super) enum Adjustment<'input> {
     DropFenceNewline { decoded: String },
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Scalar<'input> {
     field: Option<usize>,
     adjustment: Option<Adjustment<'input>>,
@@ -113,9 +113,12 @@ fn inspect<'input>(
     let mut root_mapping = false;
     let mut is_key = true;
     let mut field = None;
+    let mut legacy_field = None;
     let mut core_schema = true;
     let mut anchors = HashMap::new();
     let mut result = [None, None];
+    let mut legacy_result = [None, None];
+    let mut redefined_anchor = false;
     loop {
         let mut event = MaybeUninit::uninit();
         // SAFETY: the parser and its borrowed source are live, and success
@@ -133,7 +136,13 @@ fn inspect<'input>(
                     core_schema = raw.data.document_start.version_directive.is_null();
                     continue;
                 }
-                YAML_DOCUMENT_END_EVENT | YAML_STREAM_END_EVENT => return Some(result),
+                YAML_DOCUMENT_END_EVENT | YAML_STREAM_END_EVENT => {
+                    return Some(if redefined_anchor {
+                        legacy_result
+                    } else {
+                        result
+                    });
+                }
                 YAML_MAPPING_END_EVENT | YAML_SEQUENCE_END_EVENT => {
                     depth -= 1;
                     continue;
@@ -148,22 +157,30 @@ fn inspect<'input>(
                         raw.data.sequence_start.anchor
                     };
                     if !anchor.is_null() {
-                        anchors.insert(CStr::from_ptr(anchor.cast()).to_bytes().to_vec(), None);
+                        redefined_anchor |= anchors
+                            .insert(
+                                CStr::from_ptr(anchor.cast()).to_bytes().to_vec(),
+                                Scalar::default(),
+                            )
+                            .is_some();
                     }
                     (Scalar::default(), true)
                 }
                 YAML_ALIAS_EVENT => {
                     let name = CStr::from_ptr(raw.data.alias.anchor.cast()).to_bytes();
-                    // Keep SDK behavior for alias keys. Only direct metadata
-                    // keys opt in to correction, but their values may be aliases.
-                    let adjustment = anchors.get(name).cloned().flatten();
-                    (
-                        Scalar {
-                            field: None,
-                            adjustment,
-                        },
-                        false,
-                    )
+                    let mut scalar = anchors.get(name).cloned().unwrap_or_default();
+                    // Preserve the SDK's existing interpretation of `*k:`;
+                    // Pi rejects that ambiguous spelling. A separated colon
+                    // or explicit key is valid in both parsers.
+                    // unsafe-libyaml advances mark.index by UTF-8 byte widths.
+                    if root_mapping
+                        && depth == 1
+                        && is_key
+                        && input.as_bytes().get(raw.end_mark.index as usize) == Some(&b':')
+                    {
+                        scalar.field = None;
+                    }
+                    (scalar, false)
                 }
                 YAML_SCALAR_EVENT => {
                     let data = raw.data.scalar;
@@ -213,10 +230,15 @@ fn inspect<'input>(
                         None
                     };
                     if !data.anchor.is_null() {
-                        anchors.insert(
-                            CStr::from_ptr(data.anchor.cast()).to_bytes().to_vec(),
-                            adjustment.clone(),
-                        );
+                        redefined_anchor |= anchors
+                            .insert(
+                                CStr::from_ptr(data.anchor.cast()).to_bytes().to_vec(),
+                                Scalar {
+                                    field,
+                                    adjustment: adjustment.clone(),
+                                },
+                            )
+                            .is_some();
                     }
                     (Scalar { field, adjustment }, false)
                 }
@@ -226,8 +248,18 @@ fn inspect<'input>(
         if root_mapping && depth == 1 {
             if is_key {
                 field = scalar.field;
-            } else if let Some(index) = field.take() {
-                result[index] = scalar.adjustment;
+                legacy_field = if raw.type_ == YAML_ALIAS_EVENT {
+                    None
+                } else {
+                    field
+                };
+            } else {
+                if let Some(index) = field.take() {
+                    result[index] = scalar.adjustment.clone();
+                }
+                if let Some(index) = legacy_field.take() {
+                    legacy_result[index] = scalar.adjustment;
+                }
             }
             is_key = !is_key;
         }

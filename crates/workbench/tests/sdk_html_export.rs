@@ -54,6 +54,7 @@ async fn in_memory_sdk_export_uses_the_selected_branch_and_native_html() {
     assert!(document.contains("selected <strong>branch</strong>"));
     assert!(document.contains("&lt;script&gt;unsafe literal&lt;/script&gt;"));
     assert!(document.contains("fixture answer"));
+    assert!(document.contains("Cost: Unknown"));
     assert!(document.contains("Hidden in terminal"));
     assert!(document.contains("hidden native note"));
     assert!(!document.contains("<script>"));
