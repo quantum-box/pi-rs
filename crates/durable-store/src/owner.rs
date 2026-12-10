@@ -252,23 +252,93 @@ impl OwnedStore {
             .connection
             .get_mut()
             .map_err(|_| crate::Error::LockPoisoned)?;
-        let pages_before = conn.query_row("PRAGMA page_count", [], |row| row.get(0))?;
-        let free_pages: u64 = conn.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
-        if free_pages != 0 {
-            conn.execute_batch("VACUUM")?;
-        }
-        let pages_after = conn.query_row("PRAGMA page_count", [], |row| row.get(0))?;
-        let busy: u64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
-        Ok(SqliteSpaceReclamation {
-            pages_before,
-            pages_after,
-            wal_truncated: busy == 0,
-        })
+        reclaim_sqlite_pages(conn)
     }
 
     pub fn store(&self) -> &Store {
         &self.store
     }
+}
+
+/// Reclaim free pages in an existing on-disk Durable database without opening
+/// a scheduler, creating a database, or running a schema migration.
+///
+/// Stop the scheduler and all other writers first. This uses the same owner
+/// lock as the scheduler. SQLite may need additional disk space to rebuild
+/// the database. Pinned readers can defer WAL truncation.
+#[cfg(unix)]
+pub fn reclaim_existing_sqlite_pages(
+    path: impl AsRef<Path>,
+) -> Result<SqliteSpaceReclamation, OwnerError> {
+    use rusqlite::{Connection, OpenFlags};
+
+    fn reclaim(db: &Path) -> Result<SqliteSpaceReclamation, crate::Error> {
+        let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        let is_durable: bool = conn.query_row(
+            "SELECT COUNT(*) = 4 FROM sqlite_schema WHERE type='table' AND name IN
+             ('durable_store_entries', 'durable_store_meta', 'durable_commit_meta',
+              'durable_document_history')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !is_durable {
+            return Err(crate::Error::InvalidSnapshot);
+        }
+
+        let protected: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table'
+             AND name='durable_graph_protocol')",
+            [],
+            |row| row.get(0),
+        )?;
+        if protected {
+            #[cfg(not(feature = "experimental-graph-revision"))]
+            return Err(crate::Error::IncompatibleGraphProtocol);
+            #[cfg(feature = "experimental-graph-revision")]
+            {
+                let version: i64 = conn.query_row(
+                    "SELECT version FROM durable_graph_protocol WHERE id=1",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if version != 4 {
+                    return Err(crate::Error::IncompatibleGraphProtocol);
+                }
+            }
+        }
+        let mode: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            return Err(crate::Error::InvalidSnapshot);
+        }
+
+        conn.execute_batch("PRAGMA synchronous=FULL")?;
+        reclaim_sqlite_pages(&conn)
+    }
+
+    let path = path.as_ref();
+    validate_file(path, false)?;
+    let (db, _lock) = acquire_owner_lock(path)?;
+    validate_file(&db, false)?;
+    Ok(reclaim(&db)?)
+}
+
+#[cfg(unix)]
+fn reclaim_sqlite_pages(
+    conn: &rusqlite::Connection,
+) -> Result<SqliteSpaceReclamation, crate::Error> {
+    let pages_before = conn.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+    let free_pages: u64 = conn.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
+    if free_pages != 0 {
+        conn.execute_batch("VACUUM")?;
+    }
+    let pages_after = conn.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+    let busy: u64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+    Ok(SqliteSpaceReclamation {
+        pages_before,
+        pages_after,
+        wal_truncated: busy == 0,
+    })
 }
 
 #[cfg(unix)]
@@ -283,7 +353,7 @@ fn validate_metadata(metadata: &fs::Metadata) -> Result<(), OwnerError> {
 }
 
 #[cfg(unix)]
-fn validate_file(path: &PathBuf, may_be_missing: bool) -> Result<(), OwnerError> {
+fn validate_file(path: &Path, may_be_missing: bool) -> Result<(), OwnerError> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => validate_metadata(&metadata),
         Err(e) if may_be_missing && e.kind() == io::ErrorKind::NotFound => Ok(()),
