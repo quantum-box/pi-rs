@@ -487,6 +487,7 @@ try {
   let child;
   let childClosed;
   let timer;
+  let stderr = '';
   try {
     if (manual) {
       console.log(`Open the SDK test in your browser: ${siteUrl}`);
@@ -494,13 +495,15 @@ try {
       const args = ['--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check', `--user-data-dir=${profile}`, siteUrl];
       // GitHub-hosted Ubuntu runners cannot create Chrome's user namespace sandbox.
       if (process.env.PI_FETCH_CHROME_NO_SANDBOX === '1') args.unshift('--no-sandbox');
-      child = spawn(chrome, args, {stdio:['ignore', 'ignore', 'inherit']});
+      child = spawn(chrome, args, {stdio:['ignore', 'ignore', 'pipe']});
+      child.stderr.setEncoding('utf8');
+      child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-4096); });
       childClosed = new Promise(resolve => child.once('close', resolve));
       child.once('error', outcome.reject);
-      child.once('exit', (code, signal) => outcome.reject(Error(`Chrome exited: ${code ?? signal}`)));
+      child.once('exit', (code, signal) => outcome.reject(Error(`Chrome exited: ${code ?? signal}\n${stderr}`)));
     }
     const timeout = manual ? 120000 : 45000;
-    timer = setTimeout(() => outcome.reject(Error('browser test did not report a result')), timeout);
+    timer = setTimeout(() => outcome.reject(Error(`browser test did not report a result\n${stderr}`)), timeout);
     const result = await outcome.promise;
     if (result !== 'PASS') throw Error(`browser failed: ${result}`);
     if (requests.some(r => r.messages.some(m => m.content === 'never sent'))) throw Error('pre-start cancellation dispatched a request');
@@ -529,13 +532,20 @@ try {
   } finally {
     clearTimeout(timer);
     if (child) {
-      child.kill('SIGKILL');
-      await childClosed;
+      const killTimer = setTimeout(() => child.kill('SIGKILL'), 2000);
+      child.kill('SIGTERM');
+      try {
+        await childClosed;
+      } finally {
+        clearTimeout(killTimer);
+      }
     }
     api.closeAllConnections();
     site.closeAllConnections();
     api.close();
     site.close();
-    if (profile) fs.rmSync(profile, {recursive:true, force:true});
+    if (profile) {
+      await fs.promises.rm(profile, {recursive:true, force:true, maxRetries:5, retryDelay:100});
+    }
   }
 })().catch(e => { console.error(e); process.exitCode = 1; });
