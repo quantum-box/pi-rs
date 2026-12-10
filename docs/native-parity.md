@@ -6141,6 +6141,11 @@ Successful empty catalogs remain authoritative. Live authenticated Radius
 discovery for this release was unverified.
 [Pi AI 1.6.0 distribution](https://www.npmjs.com/package/@earendil-works/pi-ai/v/1.6.0)
 
+When selecting a default model, the native client prefers `deepseek-v4.1-flash`
+when it appears in the effective Radius catalog. Otherwise it selects the first
+available model from that catalog. Explicit model selections take precedence.
+[Pi's provider default](https://github.com/earendil-works/pi/blob/19c74a4721814d4e125d0bc8511e5df250456e0c/packages/coding-agent/src/core/model-resolver.ts#L26)
+
 The bundled and account-scoped Radius catalogs retain advertised prices and
 image input limits. JSON model listings and RPC model discovery expose those
 fields when available. Partial explicit settings override matching fields.
