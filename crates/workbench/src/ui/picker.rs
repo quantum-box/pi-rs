@@ -2604,8 +2604,8 @@ fn distinct_model_name<'a>(id: &str, name: &'a str) -> Option<&'a str> {
         .split(&name.to_lowercase())
         .filter(|word| !word.is_empty())
         .any(|word| {
-            !id_words.contains(&word)
-                && !(word.encode_utf16().nth(1).is_some() && compact_id.contains(word))
+            !(id_words.contains(&word)
+                || word.encode_utf16().nth(1).is_some() && compact_id.contains(word))
         })
         .then_some(name)
 }
