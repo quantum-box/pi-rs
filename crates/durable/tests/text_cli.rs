@@ -198,13 +198,14 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
     let mut pending_stdin = Some(stdin);
     let stdout = BufReader::new(rpc.stdout.take().unwrap());
     let mut saw_rpc_progress = false;
+    let mut copied_rpc_progress = false;
     let rpc_frames: Vec<Value> = stdout
         .lines()
         .map(|line| {
             let frame: Value = serde_json::from_str(&line.unwrap()).unwrap();
             if frame["type"] == "message_start"
                 && frame["message"]["role"] == "user"
-                && let Some(mut stdin) = pending_stdin.take()
+                && let Some(stdin) = pending_stdin.as_mut()
             {
                 writeln!(
                     stdin,
@@ -215,7 +216,18 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
             if frame["assistantMessageEvent"]["type"] == "text_delta" && !saw_rpc_progress {
                 assert_eq!(frame["assistantMessageEvent"]["delta"], "third answer");
                 saw_rpc_progress = true;
+                writeln!(
+                    pending_stdin.as_mut().unwrap(),
+                    r#"{{"type":"get_last_assistant_text","id":"copy-live"}}"#
+                )
+                .unwrap();
+            }
+            if frame["id"] == "copy-live" {
+                assert_eq!(frame["success"], true);
+                assert_eq!(frame["data"]["text"], "third answer");
+                copied_rpc_progress = true;
                 finish_first_tx.send(()).unwrap();
+                drop(pending_stdin.take());
             }
             frame
         })
@@ -227,6 +239,7 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(saw_rpc_progress);
+    assert!(copied_rpc_progress);
     assert!(rpc_frames.iter().any(|frame| {
         frame["type"] == "message_end"
             && frame["message"]["role"] == "assistant"

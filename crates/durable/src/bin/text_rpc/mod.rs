@@ -517,7 +517,15 @@ async fn respond(
         }).map_err(|error| error.to_string()),
         "get_foreground_subagent" => foreground_subagent_view(scheduler, id, &request).map(Some),
         "get_last_assistant_text" => scheduler.conversation(id).map(|state| {
-            Some(state.latest_proven_interrupted_text().or_else(|| last_assistant_text(&state.messages))
+            // The last partial was already emitted on this RPC stream. Check that
+            // its request still owns the active attempt before returning it.
+            let live = active.as_ref()
+                .filter(|turn| turn.assistant_open && turn.attempt.is_some()
+                    && state.model_request_id(turn.submission) == turn.attempt)
+                .map(|turn| pi_rs_core::trim_ecmascript_whitespace(&turn.partial))
+                .filter(|text| !text.is_empty());
+            Some(live.or_else(|| state.latest_proven_interrupted_text())
+                .or_else(|| last_assistant_text(&state.messages))
                 .map_or_else(|| json!({}), |text| json!({"text": text})))
         }).map_err(|error| error.to_string()),
         "get_messages" => scheduler.conversation(id).and_then(|state| {
