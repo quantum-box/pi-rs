@@ -405,7 +405,7 @@ impl Store {
                         Some(_) => return Err(Error::InvalidSnapshot),
                         None => tx.execute_batch(&definition)?,
                     }
-                    tx.commit()?;
+                    break tx;
                 }
             }
         };
