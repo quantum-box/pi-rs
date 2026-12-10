@@ -8765,7 +8765,8 @@ their extension IDs and source paths. Discovery uses the session's extension
 state, supports startup and reload reasons, and records custom messages and
 entries using the existing lifecycle journal. The Workbench SDK resolves
 proposals against the event workspace and an explicit home path, with an
-individual diagnostic for a malformed path. This step performs no filesystem
+individual diagnostic for a malformed path. Native path proposals retain
+significant whitespace before approval. Resolution performs no filesystem
 reads. The host selects file or directory grants and combines them with its
 direct and package resources. An identical path found through more than one
 grant is loaded at its first position. Separate files with the same name

@@ -40,7 +40,7 @@ fn resolves_candidates_before_existing_files_and_keeps_path_diagnostics() {
             Some(source.clone()),
             DiscoveredResources {
                 skill_paths: vec!["sub/../skills".into()],
-                prompt_paths: vec![" ".into(), "~/notes.md".into()],
+                prompt_paths: vec!["".into(), "~/notes.md".into()],
                 theme_paths: vec![url.as_str().into()],
             },
         ),
@@ -56,7 +56,7 @@ fn resolves_candidates_before_existing_files_and_keeps_path_diagnostics() {
     let resolution = resolve_extension_resources(&event, &results, Some(&home)).unwrap();
     assert_eq!(resolution.diagnostics.len(), 1);
     assert_eq!(resolution.diagnostics[0].extension_id, "first");
-    assert_eq!(resolution.diagnostics[0].reported_path, Path::new(" "));
+    assert_eq!(resolution.diagnostics[0].reported_path, Path::new(""));
     assert_eq!(
         resolution
             .candidates
@@ -88,6 +88,49 @@ fn resolves_candidates_before_existing_files_and_keeps_path_diagnostics() {
         without_home.diagnostics[1].reported_path,
         Path::new("~/notes.md")
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn approvals_preserve_significant_whitespace_in_resource_names() {
+    let temp = tempfile::tempdir().unwrap();
+    let event = ResourceDiscoveryEvent {
+        cwd: temp.path().to_owned(),
+        reason: ResourceDiscoveryReason::Startup,
+    };
+    let reported_name = " notes ";
+    for (name, body) in [(reported_name, "approved"), ("notes", "another directory")] {
+        let directory = temp.path().join(name);
+        fs::create_dir(&directory).unwrap();
+        fs::write(directory.join("review.md"), body).unwrap();
+    }
+    let mut resolved = resolve_extension_resources(
+        &event,
+        &[discovered(
+            "fixture",
+            None,
+            DiscoveredResources {
+                prompt_paths: vec![reported_name.into()],
+                ..Default::default()
+            },
+        )],
+        None,
+    )
+    .unwrap();
+    assert!(resolved.diagnostics.is_empty());
+    let candidate = resolved.candidates.pop().unwrap();
+    assert_eq!(candidate.path, temp.path().join(reported_name));
+    let (grants, theme_directories) = ResourceReadGrants::default().with_extension_grants(
+        &[],
+        &[ExtensionResourceGrant {
+            candidate,
+            access: ExtensionResourceAccess::Directory,
+        }],
+    );
+    let snapshot = ResourceFactory::default()
+        .load_with_theme_directories(&grants, &theme_directories)
+        .unwrap();
+    assert_eq!(snapshot.templates[0].body, "approved");
 }
 
 #[cfg(windows)]
