@@ -52,17 +52,38 @@ fn safe_unc_component(name: &str) -> bool {
     !device && !port
 }
 
+fn strip_resource_prefix<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
+    let relative = path.strip_prefix(root).ok()?;
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+
+        // A bare verbatim UNC share has no RootDir component. Consume the
+        // child's separator in its original verbatim component iterator.
+        if let Some(Component::Prefix(prefix)) = root.components().next()
+            && root.as_os_str() == prefix.as_os_str()
+            && matches!(prefix.kind(), Prefix::VerbatimUNC(server, share) if !server.is_empty() && !share.is_empty())
+        {
+            let mut components = path.components();
+            if components.nth(1) == Some(Component::RootDir) {
+                return Some(components.as_path());
+            }
+        }
+    }
+    Some(relative)
+}
+
 fn relative_path<'a>(
     path: &'a Path,
     root: &Path,
     comparison: &'a Path,
     comparison_root: &Path,
 ) -> Option<&'a Path> {
-    comparison.strip_prefix(comparison_root).ok().or_else(|| {
+    strip_resource_prefix(comparison, comparison_root).or_else(|| {
         // An unsafe child may need its verbatim prefix even when its root can
         // be simplified. It is still relative to the original verbatim root.
         if cfg!(windows) {
-            path.strip_prefix(root).ok()
+            strip_resource_prefix(path, root)
         } else {
             None
         }
@@ -610,10 +631,20 @@ mod unc_tests {
             let path = PathBuf::from(format!(r"{}\{suffix}", root.display()));
             assert!(matches!(comparable_path(&path), Cow::Borrowed(original) if original == path));
         }
-        let unsafe_child = root.join(r"prompts\review.md.");
-        assert!(
-            ResourceMatcher::new("prompts/review.md.", true, false).matches(&unsafe_child, root)
-        );
+        let child = Path::new(r"\\?\UNC\server\share\prompts\review.md.");
+        let dotted_child = Path::new(r"\\?\UNC\server\share\.\prompts\review.md.");
+        let exact = ResourceMatcher::new("prompts/review.md.", true, false);
+        let glob = ResourceMatcher::new("prompts/*.md.", false, true);
+        for root in [root, Path::new(r"\\?\UNC\server\share\")] {
+            assert!(exact.matches(child, root));
+            assert!(glob.matches_relative_glob(child, root));
+            assert!(!exact.matches(dotted_child, root));
+        }
+        for spelling in [r"\\server\share", r"\\?\UNC\server\other_share"] {
+            let other_root = Path::new(spelling);
+            assert!(!exact.matches(child, other_root));
+            assert!(!glob.matches_relative_glob(child, other_root));
+        }
     }
 
     #[test]
