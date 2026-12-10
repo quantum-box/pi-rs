@@ -1,6 +1,6 @@
 //! The terminal view over the Durable companion's line-delimited RPC.
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     ffi::OsString,
     io::{BufRead, BufReader, Read},
     process::{Child, ChildStdin, Command, Stdio},
@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use super::*;
 use crate::ui::input::{InputEvent, Reader};
+use crate::ui::picker::TreeEntryKind;
 
 // The companion counts the whole UTF-8 RPC line, including its newline.
 const MAX_RPC_REQUEST_BYTES: usize = 4 * 1024 * 1024;
@@ -108,21 +109,136 @@ impl Drop for Companion {
 struct Conversation {
     active: bool,
     submissions: BTreeMap<Uuid, pi_rs::QueuedMessage>,
+    tree: Option<TerminalTree>,
+    tree_request: Option<Uuid>,
+    fork_pending: bool,
+    keybindings_warning: Option<String>,
+    awaiting_history: bool,
+    pending_events: Vec<Value>,
+    history_pending_inputs: HashSet<Uuid>,
+    history_pending_answers: HashSet<Uuid>,
+    history_assistant_messages: HashSet<Uuid>,
+    history_tool_invocations: HashSet<Uuid>,
 }
 
 impl Conversation {
     fn busy(&self) -> bool {
-        self.active || !self.submissions.is_empty()
+        self.active || self.fork_pending || !self.submissions.is_empty()
     }
 
     fn event(&mut self, view: &mut View, args: &mut Cli, event: Value) {
-        match event["type"].as_str() {
-            Some("response") => {
-                let pending = event["id"]
+        if self.awaiting_history
+            && matches!(
+                event["type"].as_str(),
+                Some(
+                    "message_start"
+                        | "message_update"
+                        | "message_end"
+                        | "tool_execution_start"
+                        | "tool_execution_update"
+                        | "tool_execution_end"
+                )
+            )
+        {
+            self.pending_events.push(event);
+            return;
+        }
+        if event["type"] == "message_start"
+            && event["message"]["role"] == "user"
+            && let Some(id) = event["durableSubmissionId"]
+                .as_str()
+                .and_then(|value| Uuid::parse_str(value).ok())
+            && self.history_pending_inputs.remove(&id)
+        {
+            return;
+        }
+        if event["type"] == "message_end"
+            && event["message"]["role"] == "assistant"
+            && let Some(id) = event["durableAnswerId"]
+                .as_str()
+                .and_then(|value| Uuid::parse_str(value).ok())
+            && self.history_pending_answers.remove(&id)
+        {
+            view.streaming.clear();
+            return;
+        }
+        if event["type"] == "message_end"
+            && event["message"]["role"] == "assistant"
+            && event["durableCommitted"] == true
+            && let Some(id) = event["message"]["durableMessageId"]
+                .as_str()
+                .and_then(|value| Uuid::parse_str(value).ok())
+            && self.history_assistant_messages.remove(&id)
+        {
+            view.streaming.clear();
+            return;
+        }
+        if event["type"] == "message_end"
+            && event["message"]["role"] == "assistant"
+            && event["durableCommitted"] == true
+            && let Some(invocations) = event["message"]["durableInvocations"].as_array()
+            && !invocations.is_empty()
+            && invocations.iter().all(|item| {
+                item["operation_id"]
                     .as_str()
                     .and_then(|id| Uuid::parse_str(id).ok())
-                    .and_then(|id| self.submissions.remove(&id));
+                    .is_some_and(|id| self.history_tool_invocations.contains(&id))
+            })
+        {
+            view.streaming.clear();
+            return;
+        }
+        match event["type"].as_str() {
+            Some("response") => {
+                let id = entry_id(&event["id"]);
+                let command = event["command"].as_str();
+                if command == Some("get_entries") {
+                    if id.is_some() && id == self.tree_request {
+                        self.tree_request = None;
+                        self.show_tree(view, args, &event, None);
+                    }
+                    return;
+                }
+                if command == Some("set_session_label") {
+                    let focus = id.and_then(|id| view.picker.as_mut()?.take_tree_label(id));
+                    if let Some(focus) = focus {
+                        self.show_tree(view, args, &event, Some(focus));
+                    }
+                    return;
+                }
+                if command == Some("fork_at_entry") {
+                    self.fork_pending = false;
+                    if event["success"] == true {
+                        self.tree = None;
+                        view.picker = None;
+                        view.streaming.clear();
+                        view.session_name = event["data"]["sessionId"].as_str().map(str::to_owned);
+                        if let Some(model) = event["data"]["model"]["id"].as_str() {
+                            args.model = model.to_owned();
+                        }
+                        // Start a new transcript after the already printed scrollback.
+                        // A full redraw purges regular-mode scrollback.
+                        view.regular.committed = 0;
+                        view.regular.committed_rows = 0;
+                        view.regular.max_rows = 0;
+                        restore_messages(view, &event["data"]);
+                        view.append("Forked to new session");
+                        view.viewport.follow();
+                        return;
+                    }
+                    if let Some(picker) = view.picker.as_mut() {
+                        picker.show_feedback(Err(event["error"]
+                            .as_str()
+                            .unwrap_or("Durable fork failed")
+                            .into()));
+                        return;
+                    }
+                }
+                let pending = id.and_then(|id| self.submissions.remove(&id));
                 if event["success"] != true {
+                    if event["command"] == "get_messages" {
+                        self.finish_history(view, args, None, None);
+                    }
                     if let Some(pending) = pending {
                         restore_draft(view, pending);
                     }
@@ -144,11 +260,68 @@ impl Conversation {
                     }
                     Some("get_messages") => {
                         if let Some(messages) = event["data"]["messages"].as_array() {
-                            view.lines.clear();
-                            append_session_reference(view);
+                            self.history_pending_inputs =
+                                event["data"]["durablePendingVisibleInputIds"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(|id| {
+                                        id.as_str().and_then(|id| Uuid::parse_str(id).ok())
+                                    })
+                                    .collect();
+                            self.history_pending_answers =
+                                event["data"]["durablePendingVisibleAnswerIds"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(|id| {
+                                        id.as_str().and_then(|id| Uuid::parse_str(id).ok())
+                                    })
+                                    .collect();
+                            self.history_assistant_messages = messages
+                                .iter()
+                                .filter(|message| message["role"] == "assistant")
+                                .filter_map(|message| message["durableMessageId"].as_str())
+                                .filter_map(|id| Uuid::parse_str(id).ok())
+                                .collect();
+                            self.history_tool_invocations = messages
+                                .iter()
+                                .flat_map(|message| {
+                                    message["durableInvocations"]
+                                        .as_array()
+                                        .into_iter()
+                                        .flatten()
+                                })
+                                .filter_map(|item| {
+                                    item["operation_id"]
+                                        .as_str()
+                                        .and_then(|id| Uuid::parse_str(id).ok())
+                                })
+                                .collect();
+                            // Already committed regular-screen lines are part of the
+                            // terminal scrollback. Append the restored history after
+                            // them instead of clearing and repainting that scrollback.
+                            let preserve_scrollback = args.tui_mode == Some(TuiMode::Regular)
+                                && view.regular.committed > 0;
+                            if !preserve_scrollback {
+                                view.lines.clear();
+                                append_session_reference(view);
+                            }
                             for message in messages {
                                 append_message(view, message);
                             }
+                            if !preserve_scrollback && let Some(warning) = &self.keybindings_warning
+                            {
+                                view.append(&format!("Warning: {warning}"));
+                            }
+                            self.finish_history(
+                                view,
+                                args,
+                                event["data"]["durableUserEventWatermark"].as_u64(),
+                                event["data"]["durableAssistantEventWatermark"].as_u64(),
+                            );
+                        } else {
+                            self.finish_history(view, args, None, None);
                         }
                     }
                     Some("prompt") if event["data"]["disposition"] == "started" => {
@@ -185,13 +358,48 @@ impl Conversation {
         }
     }
 
+    fn finish_history(
+        &mut self,
+        view: &mut View,
+        args: &mut Cli,
+        user_watermark: Option<u64>,
+        assistant_watermark: Option<u64>,
+    ) {
+        self.awaiting_history = false;
+        for event in std::mem::take(&mut self.pending_events) {
+            if event["type"] == "message_start"
+                && event["message"]["role"] == "user"
+                && let (Some(sequence), Some(watermark)) =
+                    (event["durableUserEventSequence"].as_u64(), user_watermark)
+                && sequence <= watermark
+            {
+                continue;
+            }
+            if event["type"] == "message_end"
+                && event["message"]["role"] == "assistant"
+                && event["durableCommitted"] == true
+                && let (Some(sequence), Some(watermark)) = (
+                    event["durableAssistantEventSequence"].as_u64(),
+                    assistant_watermark,
+                )
+                && sequence <= watermark
+            {
+                view.streaming.clear();
+                continue;
+            }
+            // Legacy frames lack a reliable history boundary. Keep them rather
+            // than discard a distinct message with the same contents.
+            self.event(view, args, event);
+        }
+    }
+
     fn submit(
         &mut self,
         view: &mut View,
         follow_up: bool,
         send: impl FnOnce(&[u8]) -> Result<()>,
     ) -> Result<()> {
-        if view.clipboard.is_some() {
+        if view.clipboard.is_some() || self.fork_pending {
             return Ok(());
         }
         let text = &view.editor.text;
@@ -221,6 +429,245 @@ impl Conversation {
         view.draft_images.clear();
         self.submissions.insert(id, input);
         Ok(())
+    }
+
+    fn request_tree(&mut self, worker: &mut Companion) -> Result<()> {
+        if self.tree_request.is_none() && !self.fork_pending {
+            let id = Uuid::new_v4();
+            worker.send(json!({"type":"get_entries","id":id}))?;
+            self.tree_request = Some(id);
+        }
+        Ok(())
+    }
+
+    fn show_tree(&mut self, view: &mut View, args: &Cli, response: &Value, focus: Option<u64>) {
+        let filter = TreeFilter::parse(args.settings.string("treeFilterMode").unwrap_or("default"));
+        let result = if response["success"] == true {
+            TerminalTree::from_rpc(&response["data"], filter)
+        } else {
+            Err(Error::Config(
+                response["error"]
+                    .as_str()
+                    .unwrap_or("Session tree unavailable")
+                    .into(),
+            ))
+        };
+        match result {
+            Ok(Some((picker, tree))) => {
+                self.tree = Some(tree);
+                if let (Some(focus), Some(old_picker)) = (focus, view.picker.as_mut()) {
+                    old_picker.refresh_tree(picker, focus);
+                } else {
+                    view.picker = Some(picker);
+                }
+            }
+            Ok(None) => view.append("No entries in session"),
+            Err(error) => {
+                if let Some(picker) = view.picker.as_mut() {
+                    picker.show_feedback(Err(error.to_string()));
+                } else {
+                    view.append(&error.to_string());
+                }
+            }
+        }
+    }
+
+    fn pick_tree(
+        &mut self,
+        view: &mut View,
+        worker: &mut Companion,
+        key: Option<KeyEvent>,
+        keys: &Keys,
+    ) -> Result<bool> {
+        let Some(tree) = &self.tree else {
+            return Ok(false);
+        };
+        let Some(mut picker) = view.picker.take() else {
+            return Ok(false);
+        };
+        if self.fork_pending {
+            view.picker = Some(picker);
+            return Ok(true);
+        }
+        let input = match key {
+            Some(key) => picker.input(key, keys),
+            None => picker.activate_mouse_selection(keys),
+        };
+        match input {
+            Input::Cancel => {
+                self.tree = None;
+                return Ok(true);
+            }
+            Input::Select(Selection::Checkout(record)) => {
+                if let Some(row) = tree.row(record) {
+                    if Some(row.id) == tree.leaf {
+                        self.tree = None;
+                        view.append("Already at this point");
+                        return Ok(true);
+                    } else if self.busy() {
+                        picker
+                            .show_feedback(Err("Wait for the current turn before forking".into()));
+                    } else {
+                        worker.send(json!({"type":"fork_at_entry","entryId":row.id}))?;
+                        self.fork_pending = true;
+                    }
+                }
+            }
+            Input::CopyTreeRecord(record) => {
+                if let Some(row) = tree.row(record) {
+                    picker.show_feedback(
+                        sessions::copy_text(&row.text)
+                            .map(|()| "Copied entry".into())
+                            .map_err(|error| error.to_string()),
+                    );
+                }
+            }
+            Input::SetTreeLabel(record, label) => {
+                if let Some(row) = tree.row(record) {
+                    let request = Uuid::new_v4();
+                    worker.send(json!({
+                        "type":"set_session_label","target":row.id,"label":label,"id":request
+                    }))?;
+                    picker.track_tree_label(request, record);
+                }
+            }
+            _ => {}
+        }
+        view.picker = Some(picker);
+        Ok(true)
+    }
+}
+
+fn entry_id(value: &Value) -> Option<Uuid> {
+    Uuid::parse_str(value.as_str()?).ok()
+}
+
+fn restore_messages(view: &mut View, data: &Value) {
+    if let Some(messages) = data["messages"].as_array() {
+        view.lines.clear();
+        append_session_reference(view);
+        for message in messages {
+            append_message(view, message);
+        }
+    }
+}
+
+struct TerminalTree {
+    rows: Vec<TreeRow>,
+    leaf: Option<Uuid>,
+}
+
+struct TreeRow {
+    id: Uuid,
+    text: String,
+}
+
+impl TerminalTree {
+    fn row(&self, record: u64) -> Option<&TreeRow> {
+        self.rows.get(usize::try_from(record.checked_sub(1)?).ok()?)
+    }
+
+    fn from_rpc(data: &Value, filter: TreeFilter) -> Result<Option<(Picker, Self)>> {
+        use session_tree::{tree_description, tree_preview};
+
+        let invalid = || Error::Config("Invalid Durable session history".into());
+        let entries = data["entries"].as_array().ok_or_else(invalid)?;
+        if entries.is_empty() {
+            return Ok(None);
+        }
+        let mut ids = BTreeMap::new();
+        let mut rows = Vec::with_capacity(entries.len());
+        let mut parents = BTreeMap::new();
+        let mut labels = BTreeMap::new();
+        let mut timestamps = BTreeMap::new();
+        let mut descriptions = BTreeMap::new();
+        let mut items = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let id = entry_id(&entry["id"]).ok_or_else(invalid)?;
+            let record = rows.len() as u64 + 1;
+            let parent = entry_id(&entry["parentId"]).and_then(|id| ids.get(&id).copied());
+            if ids.insert(id, record).is_some() {
+                return Err(invalid());
+            }
+            let message = &entry["message"];
+            let (kind, heading, role, text) = match entry["type"].as_str() {
+                Some("message") => {
+                    let (kind, heading, role) = match message["role"].as_str() {
+                        Some("user") => (TreeEntryKind::User, "user: ", "accent"),
+                        Some("assistant") => (TreeEntryKind::Message, "assistant: ", "success"),
+                        Some("toolResult") => (TreeEntryKind::Tool, "[tool]: ", "muted"),
+                        _ => (TreeEntryKind::Message, "[system]: ", "dim"),
+                    };
+                    (kind, heading.to_owned(), role, message_text(message))
+                }
+                Some("compaction") => (
+                    TreeEntryKind::Message,
+                    "[compaction]: ".into(),
+                    "borderAccent",
+                    entry["summary"].as_str().unwrap_or_default().to_owned(),
+                ),
+                Some("session_info") => (
+                    TreeEntryKind::Bookkeeping,
+                    "[title]: ".into(),
+                    "dim",
+                    entry["name"].as_str().unwrap_or_default().to_owned(),
+                ),
+                Some("label") => {
+                    let value = entry["label"].as_str();
+                    if let Some(target) =
+                        entry_id(&entry["targetId"]).and_then(|id| ids.get(&id).copied())
+                    {
+                        if let Some(label) = value {
+                            labels.insert(target, label.to_owned());
+                            if let Some(timestamp) = entry["timestamp"].as_str() {
+                                timestamps.insert(target, timestamp.to_owned());
+                            }
+                        } else {
+                            labels.remove(&target);
+                            timestamps.remove(&target);
+                        }
+                    }
+                    (
+                        TreeEntryKind::Bookkeeping,
+                        "[label]: ".into(),
+                        "dim",
+                        value.unwrap_or_default().to_owned(),
+                    )
+                }
+                Some("custom") => (
+                    TreeEntryKind::Bookkeeping,
+                    format!(
+                        "[custom: {}]: ",
+                        entry["customType"].as_str().unwrap_or_default()
+                    ),
+                    "dim",
+                    entry.get("data").map(Value::to_string).unwrap_or_default(),
+                ),
+                _ => (
+                    TreeEntryKind::Bookkeeping,
+                    "[entry]".into(),
+                    "dim",
+                    String::new(),
+                ),
+            };
+            let description = tree_description(heading, role, tree_preview(&text, 200));
+            items.push(Item {
+                label: format!("{id} {}{}", description.heading, description.body),
+                selection: Selection::Checkout(record),
+            });
+            parents.insert(record, (parent, kind));
+            descriptions.insert(record, description);
+            rows.push(TreeRow { id, text });
+        }
+        let leaf = entry_id(&data["leafId"]);
+        let head = leaf
+            .and_then(|id| ids.get(&id).copied())
+            .unwrap_or_default();
+        let mut picker = Picker::tree(items, parents, labels, head, filter);
+        picker.title = "Session tree (Enter to fork)".into();
+        picker.set_tree_descriptions(descriptions);
+        picker.set_label_timestamps(timestamps);
+        Ok(Some((picker, Self { rows, leaf })))
     }
 }
 
@@ -468,7 +915,10 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
     worker.send(json!({"type":"get_state"}))?;
     worker.send(json!({"type":"get_messages"}))?;
     let mut view = prepare_view(&mut args)?;
-    let mut conversation = Conversation::default();
+    let mut conversation = Conversation {
+        awaiting_history: true,
+        ..Default::default()
+    };
     #[cfg(any(unix, windows))]
     let _pending_colors = crate::ui::theme::PendingTerminalColors::new();
     let mut theme = load_resolved_theme(
@@ -478,7 +928,11 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
         false,
     )
     .unwrap_or_else(|_| Theme::system());
-    let keys = Keys::load()?;
+    let (keys, keybindings_warning) = Keys::load_with_warning()?;
+    if let Some(warning) = keybindings_warning {
+        view.append(&format!("Warning: {warning}"));
+        conversation.keybindings_warning = Some(warning);
+    }
     let mut watcher = ThemeWatcher::new(&theme);
     let mut terminal = Terminal::enter(
         args.tui_mode,
@@ -532,6 +986,12 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
             dirty = true;
             match input.next(Duration::from_millis(32))? {
                 Some(InputEvent::Event(Event::Key(key))) if key.kind != KeyEventKind::Release => {
+                    if key.code == KeyCode::Esc && conversation.tree_request.take().is_some() {
+                        continue;
+                    }
+                    if conversation.pick_tree(&mut view, &mut worker, Some(key), &keys)? {
+                        continue;
+                    }
                     if let Some(action) = viewport_action(&keys, key, args.tui_mode) {
                         view.viewport.navigate(action);
                         view.scrollbar_activity = Some(Instant::now());
@@ -562,6 +1022,7 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                             view.draft_images.clear();
                         }
                         "app.tools.expand" => view.set_expand_tools(!view.expand_tools),
+                        "app.session.tree" => conversation.request_tree(&mut worker)?,
                         "app.clipboard.pasteImage" => view.paste_clipboard(&args),
                         "app.message.dequeue" => {
                             worker.send(json!({"type":"clear_queue","includeContent":true}))?
@@ -571,6 +1032,13 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                             worker.send(json!({"type":"abort"}))?;
                         }
                         "tui.input.submit" if view.editor.continued_line() => {}
+                        "tui.input.submit"
+                            if view.editor.text.trim() == "/tree"
+                                && view.draft_images.is_empty() =>
+                        {
+                            view.editor.take();
+                            conversation.request_tree(&mut worker)?;
+                        }
                         "tui.input.submit" | "app.message.followUp" => {
                             conversation.submit(
                                 &mut view,
@@ -590,11 +1058,32 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                     }
                 }
                 Some(InputEvent::Event(Event::Mouse(mouse)))
+                    if args.tui_mode != Some(TuiMode::Regular) && view.picker.is_some() =>
+                {
+                    let picker = view.picker.as_mut().expect("checked above");
+                    if usize::from(mouse.column) < view.fullscreen_width
+                        && let Some(row) =
+                            usize::from(mouse.row).checked_sub(view.fullscreen_header_rows)
+                    {
+                        if matches!(picker.mouse(mouse.kind, row), MouseInput::Activate) {
+                            conversation.pick_tree(&mut view, &mut worker, None, &keys)?;
+                        }
+                    } else {
+                        picker.clear_mouse_press();
+                    }
+                }
+                Some(InputEvent::Event(Event::Mouse(mouse)))
                     if args.tui_mode != Some(TuiMode::Regular) =>
                 {
                     dirty = view.fullscreen_mouse(mouse, &args);
                 }
-                Some(InputEvent::Event(Event::Paste(text))) => view.paste_editor_text(&text),
+                Some(InputEvent::Event(Event::Paste(text))) => {
+                    if let Some(picker) = &mut view.picker {
+                        picker.paste(&text);
+                    } else {
+                        view.paste_editor_text(&text);
+                    }
+                }
                 Some(InputEvent::Event(Event::Resize(_, _))) => {
                     view.mouse.clear();
                     if view.graphics.enabled() {
@@ -655,6 +1144,588 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn fork_regular_pty_preserves_scrollback() {
+        use std::io::Read;
+        use std::os::fd::{FromRawFd, RawFd};
+        use std::os::unix::fs::PermissionsExt;
+
+        const CHILD: &str = "PI_FORK_REGULAR_PTY_CHILD";
+        if let Some(companion) = std::env::var_os(CHILD) {
+            let _ = run(Path::new(&companion), &[]);
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("companion.py");
+        std::fs::write(&script, r##"#!/usr/bin/env python3
+import json,sys,time,os
+from pathlib import Path
+gate=Path(os.environ["PI_FORK_GATE"])
+for line in sys.stdin:
+    req=json.loads(line)
+    if req['type']=='get_state':
+        print(json.dumps({'type':'response','command':'get_state','success':True,'data':{'sessionId':'old-session','isStreaming':False}}),flush=True)
+    if req['type']=='get_messages':
+        def msg(text):
+            content=[{'type':'text','text':text}]
+            if text=='first-fork-history': content.append({'type':'image','mimeType':'image/png','data':'aW1hZ2U='})
+            return {'role':'user','content':content}
+        def send(session, texts):
+            print(json.dumps({'type':'response','command':'fork_at_entry','success':True,'data':{'sessionId':session,'messages':[msg(t) for t in texts]}}),flush=True)
+        print(json.dumps({'type':'message_start','message':msg('old-unique-history'),'durableUserEventSequence':1}),flush=True)
+        time.sleep(.2)
+        print(json.dumps({'type':'response','command':'get_messages','success':True,'data':{'messages':[msg('common-ancestor'),msg('old-unique-history')],'durableUserEventWatermark':1,'durableAssistantEventWatermark':0}}),flush=True)
+        print(json.dumps({'type':'message_start','message':msg('startup-late'),'durableUserEventSequence':2}),flush=True)
+        while not (gate/'first').exists(): time.sleep(.01)
+        print(json.dumps({'type':'response','command':'get_state','success':True,'data':{'sessionId':'GATE-ONE','isStreaming':False}}),flush=True)
+        time.sleep(.3)
+        send('fork-one',['common-ancestor','first-fork-history'])
+        time.sleep(.3)
+        print(json.dumps({'type':'message_end','message':{'role':'assistant','content':[{'type':'text','text':'late-answer'}]}}),flush=True)
+        while not (gate/'second').exists(): time.sleep(.01)
+        send('fork-two',['common-ancestor','second-fork-history'])
+        time.sleep(10)
+"##).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let system_theme = std::env::var_os("PI_FORK_TEST_SYSTEM_THEME").is_some();
+        let fullscreen = std::env::var_os("PI_FORK_TEST_FULLSCREEN").is_some();
+        let settings = json!({"tuiMode": if fullscreen { "fullscreen" } else { "regular" }, "theme": if system_theme { "system" } else { "dark" }, "terminal": {"images":false}});
+        std::fs::write(dir.path().join("settings.json"), settings.to_string()).unwrap();
+        let (mut master, mut slave): (RawFd, RawFd) = (-1, -1);
+        let mut size = libc::winsize {
+            ws_row: 30,
+            ws_col: 100,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::addr_of_mut!(size),
+                )
+            },
+            0
+        );
+        let mut master = unsafe { std::fs::File::from_raw_fd(master) };
+        let slave = unsafe { std::fs::File::from_raw_fd(slave) };
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "interactive::durable::tests::fork_regular_pty_preserves_scrollback",
+            "--nocapture",
+        ])
+        .env(CHILD, &script)
+        .env("PI_FORK_GATE", dir.path())
+        .env("PI_RS_HOME", dir.path())
+        .env("TERM", "xterm-256color")
+        .stdin(Stdio::from(slave.try_clone().unwrap()))
+        .stdout(Stdio::from(slave.try_clone().unwrap()))
+        .stderr(Stdio::from(slave));
+        struct ChildGuard(std::process::Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut child = ChildGuard(cmd.spawn().unwrap());
+        use std::os::fd::AsRawFd;
+        unsafe {
+            libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK);
+        }
+        let mut output = Vec::new();
+        {
+            let mut wait_for = |needle: &[u8]| {
+                let deadline = Instant::now() + Duration::from_secs(15);
+                while Instant::now() < deadline {
+                    let mut bytes = [0u8; 8192];
+                    match master.read(&mut bytes) {
+                        Ok(n) => output.extend_from_slice(&bytes[..n]),
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        Err(e) => panic!("PTY read: {e}"),
+                    }
+                    if output.windows(needle.len()).any(|w| w == needle) {
+                        return;
+                    }
+                }
+                panic!("missing PTY output: {}", String::from_utf8_lossy(needle));
+            };
+            wait_for(b"startup-late");
+            std::thread::sleep(Duration::from_secs(2));
+            std::fs::write(dir.path().join("first"), b"go").unwrap();
+            wait_for(b"late-answer");
+            std::fs::write(dir.path().join("second"), b"go").unwrap();
+            wait_for(b"second-fork-history");
+        }
+        let _ = child.0.kill();
+        let _ = child.0.wait();
+        let text = String::from_utf8_lossy(&output);
+        let old = text
+            .find("old-unique-history")
+            .expect("old transcript not rendered");
+        let first = text
+            .find("first-fork-history")
+            .expect("first fork not rendered");
+        let second = text
+            .find("second-fork-history")
+            .expect("second fork not rendered");
+        let late = text.find("late-answer").expect("late event not rendered");
+        let startup_late = text
+            .find("startup-late")
+            .expect("startup late input not rendered");
+        assert!(
+            old < startup_late && startup_late < first && first < late && late < second,
+            "{text}"
+        );
+        if !fullscreen && !system_theme {
+            assert_eq!(
+                text.matches("common-ancestor").count(),
+                3,
+                "ancestor must appear once per session: {text}"
+            );
+        }
+        for value in [
+            "old-unique-history",
+            "startup-late",
+            "first-fork-history",
+            "late-answer",
+            "second-fork-history",
+            "1 attached image(s)",
+        ] {
+            if !(fullscreen || system_theme && value == "old-unique-history") {
+                assert_eq!(text.matches(value).count(), 1, "duplicate {value}: {text}");
+            }
+        }
+        let boundary = text.find("GATE-ONE").expect("fork gate not rendered");
+        if fullscreen {
+            assert!(text.contains("\x1b[?1049h"), "fullscreen was not entered");
+        } else if system_theme {
+            eprintln!(
+                "system theme startup purge: {}",
+                text[..boundary].contains("\x1b[3J")
+            );
+            assert!(
+                !text[boundary..].contains("\x1b[3J"),
+                "scrollback purged after fork gate: {text}"
+            );
+        } else {
+            assert!(!text.contains("\x1b[3J"), "scrollback purged: {text}");
+        }
+    }
+
+    #[test]
+    fn fork_restarts_regular_commit_without_purging_scrollback() {
+        let mut view = View::default();
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut conversation = Conversation::default();
+        view.append("old transcript");
+        view.regular.started = true;
+        view.regular.committed = view.lines.len();
+        view.regular.committed_rows = 3;
+        view.regular.max_rows = 8;
+        for session in ["first", "second"] {
+            conversation.event(&mut view, &mut args, json!({
+                "type":"response", "command":"fork_at_entry", "success":true,
+                "data":{"sessionId":session,"messages":[{"role":"user","content":[{"type":"text","text":"fork prompt"}]}]}
+            }));
+            assert_eq!(view.regular.committed, 0);
+            assert_eq!(view.regular.committed_rows, 0);
+            assert_eq!(view.regular.max_rows, 0);
+            assert!(!view.regular.redraw);
+            assert_eq!(view.session_name.as_deref(), Some(session));
+            view.regular.committed = view.lines.len();
+            view.regular.committed_rows = 3;
+            view.regular.max_rows = 8;
+        }
+    }
+
+    #[test]
+    fn legacy_identical_history_and_live_input_are_both_retained() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View::default();
+        let mut conversation = Conversation {
+            awaiting_history: true,
+            ..Default::default()
+        };
+        let message =
+            json!({"role":"user","content":[{"type":"text","text":"same"}],"timestamp":0});
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"message_start","message":message}),
+        );
+        conversation.event(&mut view, &mut args, json!({"type":"response","command":"get_messages","success":true,"data":{"messages":[message]}}));
+        assert_eq!(
+            view.lines
+                .iter()
+                .filter(|row| matches!(row, Entry::User(_)))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn assistant_after_snapshot_is_retained_even_if_frame_arrives_first() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View::default();
+        let mut conversation = Conversation {
+            awaiting_history: true,
+            ..Default::default()
+        };
+        let message = json!({"role":"assistant","content":[{"type":"text","text":"answer"}],"timestamp":0,"stopReason":"stop"});
+        conversation.event(&mut view, &mut args, json!({"type":"message_end","message":message,"durableCommitted":true,"durableAssistantEventSequence":1}));
+        conversation.event(&mut view, &mut args, json!({"type":"response","command":"get_messages","success":true,"data":{"messages":[],"durableUserEventWatermark":0,"durableAssistantEventWatermark":0}}));
+        assert_eq!(
+            view.lines
+                .iter()
+                .filter(|row| matches!(row, Entry::Assistant(_)))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn snapshot_tool_call_suppresses_later_assistant_by_operation_identity() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View::default();
+        let mut conversation = Conversation {
+            awaiting_history: true,
+            ..Default::default()
+        };
+        let invocation = pi_rs::Invocation {
+            operation_id: Uuid::new_v4(),
+            call: pi_rs::ToolCall {
+                id: "call".into(),
+                name: "edit".into(),
+                arguments: "{}".into(),
+            },
+        };
+        let message = json!({"role":"assistant","content":[{"type":"text","text":"same"}],"durableInvocations":[invocation]});
+        conversation.event(&mut view, &mut args, json!({"type":"response","command":"get_messages","success":true,"data":{"messages":[message],"durableUserEventWatermark":0}}));
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"message_end","message":message,"durableCommitted":true,"durableAssistantEventSequence":1}),
+        );
+        let distinct = pi_rs::Invocation {
+            operation_id: Uuid::new_v4(),
+            ..invocation
+        };
+        let other = json!({"role":"assistant","content":[{"type":"text","text":"same"}],"durableInvocations":[distinct]});
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"message_end","message":other,"durableCommitted":true}),
+        );
+        assert_eq!(
+            view.lines
+                .iter()
+                .filter(|row| matches!(row, Entry::Assistant(_)))
+                .count(),
+            2
+        );
+        assert_eq!(
+            view.lines
+                .iter()
+                .filter(|row| matches!(row, Entry::Tool { .. }))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn snapshot_answer_suppresses_later_event_by_answer_identity() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View::default();
+        let mut conversation = Conversation {
+            awaiting_history: true,
+            ..Default::default()
+        };
+        let message = json!({"role":"assistant","content":[{"type":"text","text":"same"}],"timestamp":0,"stopReason":"stop"});
+        let covered = Uuid::new_v4();
+        let distinct = Uuid::new_v4();
+        conversation.event(&mut view, &mut args, json!({"type":"response","command":"get_messages","success":true,"data":{"messages":[message],"durableUserEventWatermark":0,"durablePendingVisibleAnswerIds":[covered]}}));
+        conversation.event(&mut view, &mut args, json!({"type":"message_end","message":message,"durableCommitted":true,"durableAnswerId":covered}));
+        conversation.event(&mut view, &mut args, json!({"type":"message_end","message":message,"durableCommitted":true,"durableAnswerId":distinct}));
+        assert_eq!(
+            view.lines
+                .iter()
+                .filter(|row| matches!(row, Entry::Assistant(_)))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn snapshot_occurrence_suppresses_late_committed_answer_but_not_distinct_equal_answer() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View::default();
+        let mut conversation = Conversation {
+            awaiting_history: true,
+            ..Default::default()
+        };
+        let id = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let message = json!({"role":"assistant","content":[{"type":"text","text":"same"}],"durableMessageId":id});
+        conversation.event(&mut view, &mut args, json!({"type":"response","command":"get_messages","success":true,"data":{"messages":[message],"durableAssistantEventWatermark":0}}));
+        conversation.event(&mut view, &mut args, json!({"type":"message_end","message":message,"durableCommitted":true,"durableAssistantEventSequence":1}));
+        let distinct = json!({"role":"assistant","content":[{"type":"text","text":"same"}],"durableMessageId":other});
+        conversation.event(&mut view, &mut args, json!({"type":"message_end","message":distinct,"durableCommitted":true,"durableAssistantEventSequence":2}));
+        assert_eq!(
+            view.lines
+                .iter()
+                .filter(|row| matches!(row, Entry::Assistant(_)))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn transient_assistant_is_not_deduplicated_against_equal_history() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View::default();
+        let mut conversation = Conversation {
+            awaiting_history: true,
+            ..Default::default()
+        };
+        let message = json!({"role":"assistant","content":[{"type":"text","text":"same"}],"timestamp":0,"stopReason":"error"});
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"message_end","message":message,"durableCommitted":false}),
+        );
+        conversation.event(&mut view, &mut args, json!({"type":"response","command":"get_messages","success":true,"data":{"messages":[message],"durableUserEventWatermark":0,"durableAssistantEventWatermark":1}}));
+        assert_eq!(
+            view.lines
+                .iter()
+                .filter(|row| matches!(row, Entry::Assistant(_)))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn committed_assistant_is_not_replayed_after_history() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View::default();
+        let mut conversation = Conversation {
+            awaiting_history: true,
+            ..Default::default()
+        };
+        let message = json!({"role":"assistant","content":[{"type":"text","text":"done"}],"timestamp":0,"stopReason":"stop"});
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"message_end","message":message,"durableCommitted":true,"durableAssistantEventSequence":1}),
+        );
+        conversation.event(&mut view, &mut args, json!({"type":"response","command":"get_messages","success":true,"data":{"messages":[message],"durableUserEventWatermark":0,"durableAssistantEventWatermark":1}}));
+        assert_eq!(
+            view.lines
+                .iter()
+                .filter(|row| matches!(row, Entry::Assistant(_)))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn snapshot_input_suppresses_later_event_by_submission_identity() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        args.tui_mode = Some(TuiMode::Regular);
+        let mut view = View::default();
+        let mut conversation = Conversation {
+            awaiting_history: true,
+            ..Default::default()
+        };
+        let message =
+            json!({"role":"user","content":[{"type":"text","text":"same"}],"timestamp":0});
+        let covered = Uuid::new_v4();
+        let distinct = Uuid::new_v4();
+        conversation.event(&mut view, &mut args, json!({"type":"response","command":"get_messages","success":true,"data":{"messages":[message],"durableUserEventWatermark":0,"durablePendingVisibleInputIds":[covered]}}));
+        conversation.event(&mut view, &mut args, json!({"type":"message_start","message":message,"durableUserEventSequence":1,"durableSubmissionId":covered}));
+        conversation.event(&mut view, &mut args, json!({"type":"message_start","message":message,"durableUserEventSequence":2,"durableSubmissionId":distinct}));
+        assert_eq!(
+            view.lines
+                .iter()
+                .filter(|row| matches!(row, Entry::User(_)))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn history_overlap_preserves_user_assistant_user_order() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        args.tui_mode = Some(TuiMode::Regular);
+        let mut view = View::default();
+        let mut conversation = Conversation {
+            awaiting_history: true,
+            ..Default::default()
+        };
+        let first = json!({"role":"user","content":[{"type":"text","text":"first"}],"timestamp":0});
+        let answer = json!({"role":"assistant","content":[{"type":"text","text":"answer"}],"timestamp":0,"stopReason":"stop"});
+        let last = json!({"role":"user","content":[{"type":"text","text":"last"}],"timestamp":0});
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"message_start","message":first,"durableUserEventSequence":1}),
+        );
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"message_end","message":answer,"durableCommitted":true,"durableAssistantEventSequence":1}),
+        );
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"message_start","message":last,"durableUserEventSequence":2}),
+        );
+        let later = json!({"role":"user","content":[{"type":"text","text":"later"}],"timestamp":0});
+        conversation.event(&mut view, &mut args, json!({"type":"response","command":"get_messages","success":true,"data":{"messages":[first,answer,last,later],"durableUserEventWatermark":2,"durableAssistantEventWatermark":1}}));
+        assert_eq!(view.lines.len(), 4);
+        assert!(matches!(view.lines[0], Entry::User(_)));
+        assert!(matches!(view.lines[1], Entry::Assistant(_)));
+        assert!(matches!(view.lines[2], Entry::User(_)));
+    }
+
+    #[test]
+    fn history_overlap_includes_watermarked_user_after_assistant() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        args.tui_mode = Some(TuiMode::Regular);
+        let mut view = View::default();
+        let mut conversation = Conversation {
+            awaiting_history: true,
+            ..Default::default()
+        };
+        let assistant = json!({"role":"assistant","content":[{"type":"text","text":"answer"}],"timestamp":0,"stopReason":"stop"});
+        let user = json!({"role":"user","content":[{"type":"text","text":"next"}],"timestamp":0});
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"message_end","message":assistant,"durableCommitted":true,"durableAssistantEventSequence":1}),
+        );
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"message_start","message":user,"durableUserEventSequence":1}),
+        );
+        conversation.event(&mut view, &mut args, json!({"type":"response","command":"get_messages","success":true,"data":{"messages":[assistant,{"role":"toolResult"},user],"durableUserEventWatermark":1,"durableAssistantEventWatermark":1}}));
+        assert_eq!(view.lines.len(), 2);
+    }
+
+    #[test]
+    fn history_watermark_distinguishes_identical_user_messages() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        args.tui_mode = Some(TuiMode::Regular);
+        let mut view = View::default();
+        let mut conversation = Conversation {
+            awaiting_history: true,
+            ..Default::default()
+        };
+        let message =
+            json!({"role":"user","content":[{"type":"text","text":"same"}],"timestamp":0});
+        for sequence in [1, 2] {
+            conversation.event(&mut view, &mut args, json!({"type":"message_start", "message":message, "durableUserEventSequence":sequence}));
+        }
+        assert!(view.lines.is_empty());
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"response", "command":"get_messages", "success":true,
+            "data":{"messages":[message],"durableUserEventWatermark":1}}),
+        );
+        assert_eq!(
+            view.lines
+                .iter()
+                .filter(|entry| matches!(entry, Entry::User(_)))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn keybinding_warning_survives_history_loading() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        args.tui_mode = Some(TuiMode::Regular);
+        let mut view = View::default();
+        let mut conversation = Conversation {
+            keybindings_warning: Some("Invalid keybindings file fixture".into()),
+            ..Default::default()
+        };
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({
+                "type":"response", "command":"get_state", "success":true,
+                "data":{"sessionId":"00000000-0000-0000-0000-000000000001"}
+            }),
+        );
+        view.append("Warning: Invalid keybindings file fixture");
+        assert_eq!(view.lines.len(), 2); // session and warning are visible before history
+        // Simulate an earlier regular-screen draw before the delayed history reply.
+        view.regular.started = true;
+        view.regular.committed = view.lines.len();
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({
+                "type":"response", "command":"get_messages", "success":true,
+                "data":{"messages":[
+                    {"role":"user","content":[{"type":"text","text":"first saved message"}]},
+                    {"role":"user","content":[{"type":"text","text":"second saved message"}]},
+                    {"role":"user","content":[{"type":"text","text":"third saved message"}]}
+                ]}
+            }),
+        );
+        assert_eq!(view.regular.committed, 2);
+        assert!(!view.regular.redraw);
+        assert_eq!(
+            view.lines
+                .iter()
+                .filter(|entry| matches!(entry, Entry::User(_)))
+                .count(),
+            3
+        );
+        assert_eq!(
+            view.lines
+                .iter()
+                .filter(|entry| matches!(entry,
+            Entry::Notice(text) if text.contains("Warning: Invalid keybindings file fixture")))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn history_error_releases_buffered_events() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View::default();
+        let mut conversation = Conversation {
+            awaiting_history: true,
+            ..Default::default()
+        };
+        conversation.event(&mut view, &mut args, json!({"type":"message_start", "message":{"role":"user","content":[{"type":"text","text":"pending input"}]}}));
+        assert!(view.lines.is_empty());
+        conversation.event(&mut view, &mut args, json!({"type":"response", "command":"get_messages", "success":false, "error":"history unavailable"}));
+        assert!(!conversation.awaiting_history);
+        assert!(conversation.pending_events.is_empty());
+        assert!(
+            view.lines
+                .iter()
+                .any(|entry| matches!(entry, Entry::User(_)))
+        );
+        assert!(view.lines.iter().any(
+            |entry| matches!(entry, Entry::Notice(text) if text.contains("history unavailable"))
+        ));
+    }
 
     #[test]
     fn runtime_drives_spawned_terminal_tasks() {
@@ -988,6 +2059,28 @@ mod tests {
             &view.lines[..],
             [Entry::Notice(text), Entry::User(_)] if text == &format!("Durable session ID {session}")
         ));
+    }
+
+    #[test]
+    fn durable_tree_projects_stable_entries_into_the_native_picker() {
+        let first = Uuid::from_u128(1);
+        let last = Uuid::from_u128(2);
+        let response = json!({
+            "leafId":last,
+            "entries":[
+                {"id":first,"parentId":null,"type":"message","message":{
+                    "role":"user","content":[{"type":"text","text":"Earlier prompt"}]
+                }},
+                {"id":last,"parentId":first,"type":"label","targetId":first,"label":"bookmark"}
+            ]
+        });
+        let (picker, tree) = TerminalTree::from_rpc(&response, TreeFilter::LabeledOnly)
+            .unwrap()
+            .unwrap();
+        assert_eq!(tree.leaf, Some(last));
+        assert_eq!(tree.row(1).unwrap().id, first);
+        assert_eq!(tree.row(1).unwrap().text, "Earlier prompt");
+        assert!(matches!(picker.selected(), Some(Selection::Checkout(1))));
     }
 
     #[test]
