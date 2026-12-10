@@ -8,7 +8,9 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-use pi_rs::{Error, Extension, Outcome, Result, Tool, ToolContext, ToolSpec};
+use pi_rs::{
+    Error, Extension, Outcome, Result, Tool, ToolContext, ToolSpec, is_mcp_input_schema_declarable,
+};
 use rmcp::{
     RoleClient,
     model::{
@@ -39,6 +41,8 @@ use crate::mcp_provider_auth::ProviderClient;
 pub use crate::mcp_provider_auth::TokenResolver;
 use crate::mcp_resource_compat::ResourceCompatibility;
 use crate::process_cleanup::Children;
+
+mod server_summary;
 
 /// Validate the URL before storing or connecting to a streamable HTTP server.
 pub fn validate_server_url(url: &str) -> Result<()> {
@@ -591,6 +595,7 @@ pub struct McpExtension {
     server_tool_names: Vec<String>,
     deferred: BTreeSet<String>,
     has_codemode: bool,
+    demoted_direct_tools: BTreeSet<String>,
     has_deferred: bool,
     pub server_name: String,
     pub description: String,
@@ -1039,6 +1044,7 @@ impl McpExtension {
         let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
         let mut deferred = BTreeSet::new();
         let mut has_codemode = false;
+        let mut demoted_direct_tools = BTreeSet::new();
         let mut has_deferred = false;
         for definition in &catalog.definitions {
             if !tool_enabled(&config, &definition.name) {
@@ -1059,12 +1065,15 @@ impl McpExtension {
                     .unwrap_or_else(|| definition.name.to_string()),
                 parameters: Value::Object((*definition.input_schema).clone()),
             };
-            if is_deferred(&config, &definition.name) {
-                has_deferred |= tool_exposure(&config, &definition.name) == "deferred";
-                has_codemode |= matches!(
-                    tool_exposure(&config, &definition.name),
-                    "codemode" | "codemode-deferred"
-                );
+            let exposure = tool_exposure(&config, &definition.name);
+            let model_declarable = is_mcp_input_schema_declarable(&spec.parameters);
+            has_deferred |= exposure == "deferred";
+            has_codemode |= matches!(exposure, "codemode" | "codemode-deferred");
+            if exposure == "direct" && !model_declarable {
+                demoted_direct_tools.insert(definition.name.to_string());
+            }
+            if model_declarable && matches!(exposure, "deferred" | "codemode" | "codemode-deferred")
+            {
                 deferred.insert(spec.name.clone());
             }
             tools.push(Arc::new(McpTool {
@@ -1074,6 +1083,7 @@ impl McpExtension {
                 script_output_schema: Some(Arc::new(mcp_script_output_schema(
                     definition.output_schema.as_deref(),
                 ))),
+                model_declarable,
                 resource: false,
             }));
         }
@@ -1134,6 +1144,7 @@ impl McpExtension {
                         parameters,
                     },
                     script_output_schema: None,
+                    model_declarable: true,
                     resource: true,
                 }));
             }
@@ -1175,27 +1186,23 @@ impl McpExtension {
                         parameters,
                     },
                     script_output_schema: None,
+                    model_declarable: true,
                     resource: true,
                 }));
             }
         }
-        let description = config
-            .description
-            .or_else(|| {
-                catalog.instructions.as_deref().and_then(|instructions| {
-                    instructions
-                        .lines()
-                        .find(|line| !line.trim().is_empty())
-                        .map(str::to_owned)
-                })
-            })
-            .unwrap_or_default();
+        let description = server_summary::summarize(
+            config.description.as_deref(),
+            catalog.instructions.as_deref(),
+        )
+        .to_owned();
         Self {
             id: format!("mcp-{}", normalize(&name)),
             tools,
             server_tool_names,
             deferred,
-            has_codemode,
+            has_codemode: has_codemode || !demoted_direct_tools.is_empty(),
+            demoted_direct_tools,
             has_deferred,
             server_name: name,
             description,
@@ -1228,6 +1235,10 @@ impl McpExtension {
     }
     pub fn has_codemode(&self) -> bool {
         self.has_codemode
+    }
+    /// Remote tool names configured for direct exposure that require Codemode.
+    pub fn demoted_direct_tools(&self) -> &BTreeSet<String> {
+        &self.demoted_direct_tools
     }
     pub fn deferred_tools(&self) -> Vec<ToolSpec> {
         self.tools
@@ -1299,6 +1310,7 @@ struct McpTool {
     remote_name: String,
     spec: ToolSpec,
     script_output_schema: Option<Arc<Value>>,
+    model_declarable: bool,
     resource: bool,
 }
 enum PreparedPage {
@@ -2338,6 +2350,13 @@ impl Tool for McpTool {
     fn script_output_schema(&self) -> Option<Arc<Value>> {
         self.script_output_schema.clone()
     }
+
+    fn is_model_declarable(&self) -> bool {
+        self.model_declarable
+    }
+    fn is_mcp_tool(&self) -> bool {
+        !self.resource
+    }
     async fn invoke(&self, arguments: Value, context: ToolContext) -> Outcome {
         self.invoke_call(arguments, context, None).await
     }
@@ -2711,6 +2730,41 @@ for line in sys.stdin:
         mcp.close().await;
     }
 
+    #[test]
+    fn schema_declaration_checks_property_names_but_skips_literal_data() {
+        for (name, expected) in [
+            ("a_.-09".into(), true),
+            ("a".repeat(64), true),
+            ("a".repeat(65), false),
+            (String::new(), false),
+            ("$vectorSearch".into(), false),
+            ("StartTime<".into(), false),
+            ("名前".into(), false),
+            ("end\n".into(), false),
+        ] {
+            let schema = json!({"properties": {(name): {"type": "string"}}});
+            assert_eq!(
+                is_mcp_input_schema_declarable(&schema),
+                expected,
+                "{schema}"
+            );
+        }
+        let invalid = json!({"properties": {"$field": {"type": "string"}}});
+        assert!(!is_mcp_input_schema_declarable(&json!({
+            "items": {"anyOf": [true, {"$defs": {"nested": invalid}}]}
+        })));
+        assert!(!is_mcp_input_schema_declarable(
+            &json!({"properties": [invalid]})
+        ));
+        assert!(!is_mcp_input_schema_declarable(
+            &json!({"properties": {"default": invalid}})
+        ));
+        assert!(is_mcp_input_schema_declarable(&json!({
+            "const": invalid, "enum": [invalid], "default": invalid, "examples": [invalid]
+        })));
+        assert!(is_mcp_input_schema_declarable(&json!({"properties": null})));
+    }
+
     #[derive(Default)]
     struct ProgressHost(std::sync::Mutex<Vec<Value>>);
 
@@ -2846,6 +2900,7 @@ for line in sys.stdin:
                 parameters: json!({"type":"object"}),
             },
             script_output_schema: None,
+            model_declarable: true,
             resource: false,
         };
         let host = Arc::new(ProgressHost::default());
@@ -3484,6 +3539,7 @@ for line in sys.stdin:
                 parameters: json!({"type":"object"}),
             },
             script_output_schema: None,
+            model_declarable: true,
             resource: false,
         };
         let cancellation = pi_rs::CancellationToken::new();
