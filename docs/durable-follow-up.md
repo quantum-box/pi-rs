@@ -142,11 +142,17 @@ SDK の `Scheduler::start_published_checkpointable_progress_retention` は、以
 - 上流 main `cd7e67b6e86d5a7ffc90b0806a9be37c0ede3fc0` は、前回確認した `41ceb4da736e18d7df8b5c0eef7479a23b2cd629` から p4 の文書 2 ファイルのみが変更されており、Durable・TUI の実装差分はない。
 - 実運用を代表する DB の移行・復元時間、SQLite の電源断復旧、Windows 実機は未検証。Linux の画像付き強制終了復旧テストは実行中で結果未確認。過去の別条件の CI 成功を、これらの実環境検証の完了とは扱わない。
 
-### 2026-12-10 再開時の現況
+### 2026-12-10 の現況
 
-- #772・#949・#782 は main に統合済み。#798 は session name・圧縮・reopen・フォークの回帰を追加した `266de6b3c` を公開し、CI を確認中。保存済み本文の圧縮は参照関係を考慮した履歴・フォーク本体の削除ではない。
-- #943 は履歴と後着イベントの識別を修正し、#782 の session name を取り込んだ `7b9081f68` を公開。旧 companion に ID や連番がない場合は、別入力の欠落を避けるため重複する可能性がある。新ヘッドの CI とマージは未完了。
-- main の Ubuntu CI で発生した after-tools 復旧テスト失敗について、原因候補である ready ファイル読取り競合を防ぐ修正を [#951](https://github.com/quantum-box/pi-rs/pull/951) で公開し、macOS の回帰は成功。Ubuntu を含む公開 CI は確認中。
-- 独立 summary は、完了済み128件で新規受付が拒否されることを公開 API・reopen で再現した。記録の単純削除は同一 ID や状態照会を壊すため、旧 writer と履歴・精算証拠を保つ回収方法を試作中で、修正は未完成。
-- 旧 Linux コンテナ環境には再接続できず、画像付き強制終了後復旧テストの成功は未確認。Windows 実機、代表的な実データの移行・復元と SQLite 電源断の検証も未完了。
-- 上流 main `7f3e4fa79fa9bfd1432c0b98b0d6d87e2330c4b9` の Durable には code mode の namespace・API 探索、prompt の差分順序、retry backoff 開始記録などが追加されている。pi-rs との対応状況は未照合。
+確認時の main は `d1413212ca28990737f300e17c1d53ea8ce27914`。上の各記録には確認当時の CI とマージ状況が含まれる。現行 main の [Rust parity](https://github.com/quantum-box/pi-rs/actions/runs/48523672215) は実行中。
+
+| 優先順 | 残りの統合と検証 |
+| --- | --- |
+| 1. 強制終了からの復旧 | [#951](https://github.com/quantum-box/pi-rs/pull/951) を main に統合。[Ubuntu のログ](https://github.com/quantum-box/pi-rs/actions/runs/48506190809/job/149012569856) で after-tools の強制終了後にツールやフックを繰り返さず回復するテストの成功を確認した。画像付きタスクの安全な再実行と照合が必要な中断は、[#947](https://github.com/quantum-box/pi-rs/pull/947) の更新ヘッドで macOS の試験41件が成功し、[Linux CI](https://github.com/quantum-box/pi-rs/actions/runs/48524429555) と親 #945 の統合待ち。 |
+| 2. 子ツール・サブエージェント | [#850](https://github.com/quantum-box/pi-rs/pull/850) の前景 CLI・RPC と、[#842](https://github.com/quantum-box/pi-rs/pull/842) の TUI から子を開く操作の統合が残る。後者は #811 の後に検証する。 |
+| 3. セッション・文書・フォーク | #772 の継承履歴と #782 のセッション名は main に統合済み。#786 → #800 → #803 → #807 でブックマーク、カスタムエントリとツリー RPC を依存順に統合する。統合履歴で現在値文書を監視する [#852](https://github.com/quantum-box/pi-rs/pull/852) の公開 CI と統合も残る。 |
+| 4. TUI・RPC | [#943](https://github.com/quantum-box/pi-rs/pull/943) の無効なキー設定からの起動と履歴識別、および [#861](https://github.com/quantum-box/pi-rs/pull/861) の入力キュー復元順は各公開 CI 10件成功。#943 の後に #861 と [#811](https://github.com/quantum-box/pi-rs/pull/811) の競合を解消したヘッドを検証する。#811 の実 companion と tree picker のローカル PTY は履歴順と scrollback 消去命令を出さないことを確認した。端末の画像プロトコルと長い履歴は未検証。 [#948](https://github.com/quantum-box/pi-rs/pull/948) の最後の回答取得は、失敗・中断した部分回答の上流互換が残る。 |
+| 5. 履歴の回収 | [#798](https://github.com/quantum-box/pi-rs/pull/798) の本文圧縮は公開 CI 10件成功。#826 → #828 → #829 は公開済み途中出力の保存期限を扱う。履歴本体とフォークの参照を保った回収は未完了。独立 summary の129件目を受け付けるローカル候補は再オープンも通過したが、終了済み全件の走査による遅延があり、差分読み取りを検証中。 |
+| 6. 運用検証 | 実運用を代表する DB の移行・復元時間、SQLite の電源断復旧、実サービス接続、Windows 実機は未検証。実験機能の明示有効化を継続する。 |
+
+上流 main は `946bb7ae1558ce1fc7b2f9d85105254ea23b2beb` まで確認した。直前に確認した `36e32454fe77d01d894f70eda74c50e2a1943e03` 以降は対象の Durable・TUI に実装差分がない。以前の code mode の namespace・API 探索、prompt の差分順序、retry backoff 開始記録については、pi-rs との照合が残る。
