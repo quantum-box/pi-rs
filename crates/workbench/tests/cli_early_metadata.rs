@@ -537,20 +537,32 @@ fn llama_chat_dispatch_uses_the_bound_credential_and_model_limits() {
 
 #[test]
 fn llama_worker_refreshes_context_on_idle_model_switch() {
-    check_llama_worker_switch(false, false);
+    check_llama_worker_switch(LlamaWorkerSwitch::Idle);
 }
 
 #[test]
 fn llama_worker_refreshes_context_on_live_model_switch() {
-    check_llama_worker_switch(true, false);
+    check_llama_worker_switch(LlamaWorkerSwitch::Live);
 }
 
 #[test]
 fn offline_llama_worker_fits_output_using_explicit_context_on_switch() {
-    check_llama_worker_switch(false, true);
+    check_llama_worker_switch(LlamaWorkerSwitch::Offline);
 }
 
-fn check_llama_worker_switch(live: bool, offline: bool) {
+#[test]
+fn delayed_live_llama_discovery_keeps_the_newer_idle_cache() {
+    check_llama_worker_switch(LlamaWorkerSwitch::DelayedLive);
+}
+
+enum LlamaWorkerSwitch {
+    Idle,
+    Live,
+    Offline,
+    DelayedLive,
+}
+
+fn check_llama_worker_switch(mode: LlamaWorkerSwitch) {
     use serde_json::{Value, json};
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
@@ -565,6 +577,9 @@ fn check_llama_worker_switch(live: bool, offline: bool) {
         }
     }
 
+    let cross_provider = matches!(mode, LlamaWorkerSwitch::Live);
+    let offline = matches!(mode, LlamaWorkerSwitch::Offline);
+    let delayed_live = matches!(mode, LlamaWorkerSwitch::DelayedLive);
     let home = tempfile::tempdir().unwrap();
     let session = home.path().join("session.jsonl");
     let system = home.path().join("system.txt");
@@ -583,7 +598,7 @@ fn check_llama_worker_switch(live: bool, offline: bool) {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&auth, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
-    if live {
+    if cross_provider {
         std::fs::write(
             home.path().join("models.json"),
             json!({"providers":{"fixture-origin":{
@@ -607,7 +622,11 @@ fn check_llama_worker_switch(live: bool, offline: bool) {
         .env("LLAMA_API_KEY", "router-fixture")
         .args([
             "--provider",
-            if live { "fixture-origin" } else { "llama.cpp" },
+            if cross_provider {
+                "fixture-origin"
+            } else {
+                "llama.cpp"
+            },
         ])
         .args([
             "--model",
@@ -680,7 +699,7 @@ fn check_llama_worker_switch(live: bool, offline: bool) {
         reply_to_llama_request(socket, "text/event-stream", LLAMA_FIXTURE_COMPLETION);
     };
 
-    if !live && !offline {
+    if !cross_provider && !offline {
         let (socket, _) = request("GET /router/models HTTP/1.1", "router-fixture");
         catalog(socket, "initial-model", 8192);
     }
@@ -688,40 +707,66 @@ fn check_llama_worker_switch(live: bool, offline: bool) {
         event["type"] == "backend_ready"
     });
 
-    if live {
+    let delayed = if cross_provider || delayed_live {
         send(json!({"type":"prompt","content":"First message"}));
-        let (initial, body) = request(
-            "POST /origin/v1/chat/completions HTTP/1.1",
-            "origin-fixture",
-        );
+        let (initial, body) = if cross_provider {
+            request(
+                "POST /origin/v1/chat/completions HTTP/1.1",
+                "origin-fixture",
+            )
+        } else {
+            request(
+                "POST /router/v1/chat/completions HTTP/1.1",
+                "router-fixture",
+            )
+        };
         assert_eq!(body["model"], "initial-model");
         assert_eq!(body["max_tokens"], 2048);
 
         let selection = uuid::Uuid::new_v4();
+        let target = if delayed_live {
+            "obsolete-model"
+        } else {
+            "router-small"
+        };
         send(json!({
             "type":"select_live_model", "id":selection, "provider":"llama.cpp",
-            "model":"router-small", "reported_thinking":false
+            "model":target, "reported_thinking":false
         }));
         let (discovery, _) = request("GET /router/models HTTP/1.1", "router-fixture");
-        send(json!({"type":"set_auto_retry","enabled":false,"id":"while-discovering"}));
-        let event = wait("control response during model discovery", &|event| {
-            assert_ne!(event["id"], json!(selection), "{event}");
-            event["id"] == "while-discovering"
-        });
-        assert_eq!(event["success"], true, "{event}");
-        catalog(discovery, "router-small", 1024);
-        let event = wait("live model selection", &|event| {
-            event["id"] == json!(selection)
-        });
-        assert_eq!(event["success"], true, "{event}");
+        if delayed_live {
+            complete(initial);
+            let event = wait("settled original run", &|event| {
+                assert_ne!(event["id"], json!(selection), "{event}");
+                event["type"] == "agent_settled"
+            });
+            assert_eq!(event["success"], true, "{event}");
+            Some((selection, discovery))
+        } else {
+            send(json!({"type":"set_auto_retry","enabled":false,"id":"while-discovering"}));
+            let event = wait("control response during model discovery", &|event| {
+                assert_ne!(event["id"], json!(selection), "{event}");
+                event["id"] == "while-discovering"
+            });
+            assert_eq!(event["success"], true, "{event}");
+            catalog(discovery, "router-small", 1024);
+            let event = wait("live model selection", &|event| {
+                event["id"] == json!(selection)
+            });
+            assert_eq!(event["success"], true, "{event}");
 
-        send(json!({"type":"followup","content":"Follow-up on the new model"}));
-        wait("queued follow-up", &|event| {
-            event["type"] == "queue_update"
-                && event["followUp"] == json!(["Follow-up on the new model"])
-        });
-        complete(initial);
+            send(json!({"type":"followup","content":"Follow-up on the new model"}));
+            wait("queued follow-up", &|event| {
+                event["type"] == "queue_update"
+                    && event["followUp"] == json!(["Follow-up on the new model"])
+            });
+            complete(initial);
+            None
+        }
     } else {
+        None
+    };
+    if !cross_provider {
         send(json!({"type":"configure","model":"router-small","session":session}));
         send(json!({"type":"prompt","content":"First message on the new model"}));
         if !offline {
@@ -740,6 +785,22 @@ fn check_llama_worker_switch(live: bool, offline: bool) {
         (1..1024).contains(&output),
         "incorrect output allowance {output}"
     );
+    if let Some((selection, discovery)) = delayed {
+        // The idle refresh has published and the newer run is now in flight.
+        let cache = home.path().join("llama-classifier-models.json");
+        let newest: Value = serde_json::from_slice(&std::fs::read(&cache).unwrap()).unwrap();
+        assert_eq!(newest["models"][0]["id"], "router-small");
+        assert_eq!(newest["models"][0]["context_window"], 1024);
+
+        catalog(discovery, "obsolete-model", 4096);
+        let event = wait("stale selection rejected", &|event| {
+            event["id"] == json!(selection)
+        });
+        assert_eq!(event["success"], false, "{event}");
+        assert_eq!(event["retryWhenIdle"], true, "{event}");
+        let after_stale: Value = serde_json::from_slice(&std::fs::read(&cache).unwrap()).unwrap();
+        assert_eq!(after_stale, newest, "stale discovery overwrote the cache");
+    }
     complete(socket);
     let event = wait("settled worker run", &|event| {
         event["type"] == "agent_settled"

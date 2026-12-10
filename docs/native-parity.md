@@ -6853,6 +6853,7 @@ context and output settings taking precedence. The output allowance fits the
 space remaining after the prompt. When a worker switches models, it loads limits
 for the selected router and model if they are missing from its catalog. Live
 selection keeps the worker's controls responsive while it waits for discovery.
+Live refreshes read the shared cache and keep new metadata in memory.
 Offline selection uses the credential-scoped cache. Interactive router
 management and template-based thinking discovery remain separate.
 

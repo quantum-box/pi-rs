@@ -1,4 +1,6 @@
-use super::{Api, Configured, Cost, Entry, RESPONSE_LIMIT, llama_cpp, operation_endpoints};
+use super::{
+    Api, Configured, Cost, Entry, LlamaCachePolicy, RESPONSE_LIMIT, llama_cpp, operation_endpoints,
+};
 use crate::model_auth::{Credential, Keys, valid_key};
 
 use std::{
@@ -308,7 +310,7 @@ pub(super) async fn catalogue(
     key: Option<&str>,
     cache: PathBuf,
 ) -> Vec<Entry> {
-    router_models(client, root, key, cache)
+    router_models(client, root, key, cache, LlamaCachePolicy::ReadWrite)
         .await
         .into_iter()
         .filter_map(|model| model.entry(root))
@@ -320,8 +322,9 @@ pub(super) async fn chat_catalogue(
     root: &Url,
     key: Option<&str>,
     cache: PathBuf,
+    cache_policy: LlamaCachePolicy,
 ) -> Vec<super::LlamaChatModel> {
-    router_models(client, root, key, cache)
+    router_models(client, root, key, cache, cache_policy)
         .await
         .into_iter()
         .filter(|model| !model.decisions || model.text_output)
@@ -340,6 +343,7 @@ async fn router_models(
     root: &Url,
     key: Option<&str>,
     cache: PathBuf,
+    cache_policy: LlamaCachePolicy,
 ) -> Vec<Classifier> {
     if key.is_some_and(|key| !valid_key(key)) {
         return Vec::new();
@@ -357,9 +361,12 @@ async fn router_models(
     };
     let classifiers = match refreshed {
         Some(classifiers) => {
-            let value = json!({ "scope": scope, "models": classifiers });
-            let _ = tokio::task::spawn_blocking(move || crate::config::write_json(&cache, &value))
-                .await;
+            if matches!(cache_policy, LlamaCachePolicy::ReadWrite) {
+                let value = json!({ "scope": scope, "models": classifiers });
+                let _ =
+                    tokio::task::spawn_blocking(move || crate::config::write_json(&cache, &value))
+                        .await;
+            }
             classifiers
         }
         None => stored,

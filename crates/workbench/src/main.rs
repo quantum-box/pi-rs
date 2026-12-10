@@ -500,7 +500,7 @@ impl Cli {
             .flatten()
     }
 
-    async fn load_llama_chat_catalog(&mut self) {
+    async fn load_llama_chat_catalog(&mut self, cache_policy: operation_models::LlamaCachePolicy) {
         let Some(provider) = self.model_profiles.provider("llama.cpp") else {
             return;
         };
@@ -518,7 +518,8 @@ impl Cli {
         }
         let probe = selected && self.allow_model_probes();
         if let Some(catalog) =
-            operation_models::llama_chat_models(self, &provider, endpoint, probe).await
+            operation_models::llama_chat_models(self, &provider, endpoint, probe, cache_policy)
+                .await
         {
             self.llama_chat_catalog = Some(catalog);
         }
@@ -2968,7 +2969,8 @@ async fn execute(
             args.model_explicit = model_explicit;
             args.thinking_explicit = thinking_explicit;
         }
-        args.load_llama_chat_catalog().await;
+        args.load_llama_chat_catalog(operation_models::LlamaCachePolicy::ReadWrite)
+            .await;
         return backend::run(args, ready).await;
     }
     if let Some(Command::Mcp { command }) = args.command.as_ref() {
@@ -3388,7 +3390,8 @@ async fn execute(
         _ => {}
     }
     args.restore_session_model(&session)?;
-    args.load_llama_chat_catalog().await;
+    args.load_llama_chat_catalog(operation_models::LlamaCachePolicy::ReadWrite)
+        .await;
     if !args.model.is_empty() {
         thinking::adjust(&mut args);
         args.record_automatic_model_selection(&mut session)?;

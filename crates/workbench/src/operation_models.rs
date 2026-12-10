@@ -1395,11 +1395,18 @@ impl LlamaChatCatalog {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum LlamaCachePolicy {
+    ReadWrite,
+    ReadOnly,
+}
+
 pub(super) async fn llama_chat_models(
     args: &Cli,
     provider: &super::Provider,
     endpoint: &str,
     probe: bool,
+    cache_policy: LlamaCachePolicy,
 ) -> Option<Arc<LlamaChatCatalog>> {
     if provider.id() != "llama.cpp" {
         return None;
@@ -1422,11 +1429,17 @@ pub(super) async fn llama_chat_models(
             .then(|| Operations::http_client(args, false).ok())
             .flatten();
         let cache = super::config::agent_dir().join("llama-classifier-models.json");
-        llama_discovery::chat_catalogue(client.as_ref(), root, token.as_deref(), cache)
-            .await
-            .into_iter()
-            .map(|model| (model.id.clone(), model))
-            .collect()
+        llama_discovery::chat_catalogue(
+            client.as_ref(),
+            root,
+            token.as_deref(),
+            cache,
+            cache_policy,
+        )
+        .await
+        .into_iter()
+        .map(|model| (model.id.clone(), model))
+        .collect()
     } else {
         Default::default()
     };

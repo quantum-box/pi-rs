@@ -16,7 +16,9 @@ use serde_json::json;
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
-use super::{Cli, observe, output, rpc_messages::MetadataSource, runtime};
+use super::{
+    Cli, observe, operation_models::LlamaCachePolicy, output, rpc_messages::MetadataSource, runtime,
+};
 
 mod queue;
 
@@ -1448,7 +1450,8 @@ async fn run_worker(
             let model_changed = args.model != model;
             args.model = model;
             if model_changed && args.provider.id() == "llama.cpp" {
-                args.load_llama_chat_catalog().await;
+                args.load_llama_chat_catalog(LlamaCachePolicy::ReadWrite)
+                    .await;
             }
             args.thinking_profile = (reported_thinking || reported_reasoning.is_some())
                 .then(|| (args.model.clone(), Vec::new(), reported_reasoning));
@@ -3286,7 +3289,10 @@ async fn select_live_model(
     args.activate_provider(provider, Some(&model))?;
     args.model = model;
     if model_changed && args.provider.id() == "llama.cpp" {
-        args.load_llama_chat_catalog().await;
+        // The originating run can settle during discovery. Keep the result
+        // local until its run ID is checked and leave the shared file alone.
+        args.load_llama_chat_catalog(LlamaCachePolicy::ReadOnly)
+            .await;
     }
     args.thinking_profile = (reported_thinking || reported_reasoning.is_some())
         .then(|| (args.model.clone(), Vec::new(), reported_reasoning));

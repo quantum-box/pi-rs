@@ -422,6 +422,7 @@ async fn catalog_with_client(
         &provider,
         args.endpoint_for(&provider),
         probe,
+        super::operation_models::LlamaCachePolicy::ReadWrite,
     )
     .await;
     if let Some(discovered) = &llama_chat {
