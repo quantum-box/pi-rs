@@ -2590,6 +2590,23 @@ filters and positive integer search limits after the same JSON conversion.
 The default limit is eight. Higher limits can return the whole matching
 catalogue.
 
+`api("name")` looks up a tool or namespace in the script's callable catalog.
+It also accepts several names or `{ namespace: "name" }`. As in Pi, a
+nested object with fields and a TypeScript identifier as its schema title can
+appear as a named output type. Each answer emits one declaration for a title
+and inlines conflicting shapes. Titled roots and invalid titles render
+inline. MCP tools describe the result envelope, including `McpContent[]` and
+the server's optional `structuredContent` schema. Local references in that
+schema resolve within `structuredContent`. Native Codemode reuses identical
+rendered bodies across copied schemas. Pi's `api()` also supports search
+selectors and compact summaries. Native scripts use `searchTools()` for
+ranked discovery. `describeTool()` and `describeNamespace()` retain their
+existing response shapes and render known result schemas inline. Tools
+without output metadata and request-time inline declarations still use
+`Promise<unknown>`.
+[Pinned Codemode discovery](https://github.com/earendil-works/pi/blob/946bb7ae1558ce1fc7b2f9d85105254ea23b2beb/packages/codemode/src/discovery.ts)
+· [Pinned MCP result schema](https://github.com/earendil-works/pi/blob/946bb7ae1558ce1fc7b2f9d85105254ea23b2beb/packages/mcp/src/result-schema.ts)
+
 The native `codemode` tool accepts `{ "code": "..." }` and runs JavaScript in a
 fresh QuickJS context. Scripts can call registered tools through `tools`, use
 `searchTools`, `describeTool` and `describeNamespace`, emit `text` or `image`,
