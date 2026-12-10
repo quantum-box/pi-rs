@@ -179,8 +179,8 @@ impl BindingEntry {
             let overrides = ModelSampling::deserialize(value).map_err(|_| invalid)?;
             sampling.overlay(&overrides);
         }
-        // Chat applies sampling after encoding thinking. Keep these fields
-        // under the SDK binding's control for every level and layer.
+        // Chat applies sampling after encoding thinking and routing. Gateway
+        // fallbacks and routing plugins can also change the selected route.
         sampling
             .validate_chat(&[
                 "enable_thinking",
@@ -188,6 +188,11 @@ impl BindingEntry {
                 "reasoning",
                 "chat_template_args",
                 "chat_template_kwargs",
+                "provider",
+                "providerOptions",
+                "models",
+                "route",
+                "plugins",
             ])
             .map_err(|_| invalid)?;
         Ok(sampling)

@@ -5959,7 +5959,8 @@ Native SDK hosts can opt into the same validated sampling merge for exact
 file-granted OpenAI Chat Completions bindings with
 `ModelFileSnapshot::bind_thinking_with_sampling`. Binding uses the selected
 Pi level as the sampling key and the separate mapped effort for the wire.
-The host retains authority over the endpoint and credentials.
+The host retains authority over the endpoint and credentials. SDK sampling
+rejects gateway routing and fallback controls before dispatch.
 
 ### Named model providers
 

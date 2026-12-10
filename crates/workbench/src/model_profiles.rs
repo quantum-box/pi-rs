@@ -5165,13 +5165,18 @@ mod tests {
     }
 
     #[test]
-    fn cli_chat_sampling_keeps_existing_thinking_field_overrides() {
+    fn cli_chat_sampling_keeps_existing_thinking_and_gateway_overrides() {
         let sampling = json!({
             "enable_thinking": true,
             "thinking": {"type": "enabled"},
             "reasoning": {"effort": "high"},
             "chat_template_args": {"enable_thinking": true},
-            "chat_template_kwargs": {"enable_thinking": true}
+            "chat_template_kwargs": {"enable_thinking": true},
+            "provider": {"order": ["fixture"]},
+            "providerOptions": {"gateway": {"order": ["fixture"]}},
+            "models": ["fixture/fallback"],
+            "route": "fallback",
+            "plugins": [{"id": "auto-router"}]
         });
         let profiles = Profiles::parse(&json!({"providers":{"ollama":{
             "models":[{"id":"fixture","samplingParams":sampling}]

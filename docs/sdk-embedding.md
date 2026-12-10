@@ -99,9 +99,9 @@ For an exact OpenAI Chat Completions route, use
 Model overrides merge per field and per level. The selected Pi level's
 parameters overlay the base parameters even when the route maps that level to
 a different wire effort. Invalid sampling or managed request fields, including
-the binding's thinking and chat template fields, cause binding to fail before
-a request starts. The ordinary `bind_thinking`
-keeps its existing behavior, and other adapters use their ordinary binding.
+thinking, chat templates, gateway routing, and model fallbacks, cause binding
+to fail before a request starts. The ordinary `bind_thinking` keeps its
+existing behavior, and other adapters use their ordinary binding.
 
 The host can provide this client in the binding callbacks for
 [model cycling](https://github.com/quantum-box/pi-rs/pull/833) and

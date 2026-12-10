@@ -2043,7 +2043,12 @@ async fn file_thinking_chat_sampling_respects_the_pi_level_and_protects_requests
     let factory = ModelClientFactory::new(auth.build());
     let qwen = json!({
         "id":"qwen-off", "reasoning":true, "thinkingLevelMap":{"high":"high"},
-        "compat":{"thinkingFormat":"qwen"}, "samplingParams":{"temperature":0.4}
+        "compat":{"thinkingFormat":"qwen"},
+        "samplingParams":{
+            "temperature":0.4,
+            "prompt_cache_key":"fixture-cache",
+            "cache_control":{"type":"ephemeral"}
+        }
     });
     let mut config = json!({"providers":{"relay":{
         "api":"openai-completions", "baseUrl":base,
@@ -2067,19 +2072,24 @@ async fn file_thinking_chat_sampling_respects_the_pi_level_and_protects_requests
     }}});
     let mut protected_models = vec!["protected-base".to_string(), "protected-level".to_string()];
     let relay = &mut config["providers"]["relay"];
-    for field in [
-        "enable_thinking",
-        "thinking",
-        "reasoning",
-        "chat_template_args",
-        "chat_template_kwargs",
+    for (field, value) in [
+        ("enable_thinking", json!(true)),
+        ("thinking", json!({"type":"enabled"})),
+        ("reasoning", json!({"effort":"high"})),
+        ("chat_template_args", json!({"enable_thinking":true})),
+        ("chat_template_kwargs", json!({"enable_thinking":true})),
+        ("provider", json!({"order":["fixture"]})),
+        ("providerOptions", json!({"gateway":{"order":["fixture"]}})),
+        ("models", json!(["fixture/fallback"])),
+        ("route", json!("fallback")),
+        ("plugins", json!([{"id":"auto-router"}])),
     ] {
         for (in_override, per_level) in [(false, false), (false, true), (true, false), (true, true)]
         {
             let id = format!("{field}-override-{in_override}-per-level-{per_level}");
             let mut model = qwen.clone();
             model["id"] = json!(id);
-            let sampling = json!({(field): true});
+            let sampling = json!({(field): value});
             let settings = if per_level {
                 json!({"samplingParamsByThinkingLevel":{"off":sampling}})
             } else {
@@ -2123,6 +2133,8 @@ async fn file_thinking_chat_sampling_respects_the_pi_level_and_protects_requests
     let (_, body) = capture_thinking_request(&listener, off, "qwen-off").await;
     assert_eq!(body["enable_thinking"], false);
     assert_eq!(body["temperature"], 0.4);
+    assert_eq!(body["prompt_cache_key"], "fixture-cache");
+    assert_eq!(body["cache_control"], json!({"type":"ephemeral"}));
 
     let high = snapshot
         .bind_thinking_with_sampling("relay", "reasoning", "high")
