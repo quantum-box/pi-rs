@@ -1445,9 +1445,12 @@ keep-chomp metadata, the SDK uses the original scalar span to count breaks
 in ASCII-space-only values. It also removes an extra fence newline when the
 validated value differs from the original decoded value by that newline
 alone. These corrections cover escaped metadata keys, indentation and value
-aliases. Explicit string tags are covered when the tag and the block scalar
-marker appear on the same line. String tags on a separate line, other explicit
-tags, and some numeric spellings can still differ from Pi.
+aliases. Explicit string tags may precede the block marker on the same line
+or on an earlier line, with comments between them. Explicit binary scalars
+count as non-string metadata, including through value aliases. For binary
+classification, a verbatim tag URI must match without decoding percent escapes.
+The SDK applies these corrections after validation and does not decode binary data.
+Other explicit tags and some numeric spellings can still differ from Pi.
 Reads follow symlinks, are bounded, and fail atomically on unreadable, malformed,
 duplicate-name or missing files; Pi reports warnings and can continue. Expansion
 and automatic command registration remain the host's responsibility.
