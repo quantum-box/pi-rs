@@ -225,7 +225,7 @@ fn inspect<'input>(
                             YAML_LITERAL_SCALAR_STYLE | YAML_FOLDED_SCALAR_STYLE
                         )
                     {
-                        keep_block_scalar(source, text, &input[raw.end_mark.index as usize..])
+                        block_scalar_adjustment(source, text, &input[raw.end_mark.index as usize..])
                     } else {
                         None
                     };
@@ -282,24 +282,32 @@ fn plain_scalar_adjustment<'input>(source: &'input str, text: &str) -> Option<Ad
     None
 }
 
-fn keep_block_scalar<'input>(
+fn block_scalar_adjustment<'input>(
     source: &'input str,
     decoded: &str,
     remaining_input: &str,
 ) -> Option<Adjustment<'input>> {
     let (marker, content) = block_scalar_header(source)?;
     let flags = marker.strip_prefix(['|', '>'])?;
-    if !matches!(
-        flags.as_bytes(),
-        [b'+'] | [b'+', b'1'..=b'9'] | [b'1'..=b'9', b'+']
-    ) || content.is_empty()
-    {
+    if content.is_empty() {
         return None;
     }
+    let keep = matches!(
+        flags.as_bytes(),
+        [b'+'] | [b'+', b'1'..=b'9'] | [b'1'..=b'9', b'+']
+    );
     if content.bytes().all(|byte| matches!(byte, b' ' | b'\n')) {
-        // Pi keeps line breaks from a nonempty all-space scalar span.
-        let count = content.bytes().filter(|&byte| byte == b'\n').count();
-        return Some(Adjustment::BlankLines(count.max(1)));
+        // Pi keeps line breaks from a nonempty all-space scalar span
+        // only for keep-chomp. Clip and strip yield an empty string.
+        let count = if keep {
+            content.bytes().filter(|&byte| byte == b'\n').count().max(1)
+        } else {
+            0
+        };
+        return Some(Adjustment::BlankLines(count));
+    }
+    if !keep {
+        return None;
     }
 
     let final_line = if remaining_input.is_empty() {
