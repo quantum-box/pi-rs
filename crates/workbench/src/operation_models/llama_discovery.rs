@@ -149,6 +149,16 @@ impl<L> Presentation<L> {
     }
 }
 
+impl Presentation<Arc<str>> {
+    fn related_preset(rank: u8, label: &Arc<str>, budget: &mut usize) -> Self {
+        let Some(remaining) = budget.checked_sub(label.len()) else {
+            return Self::named(rank, "hf cache".into());
+        };
+        *budget = remaining;
+        Self::named(rank, Arc::clone(label))
+    }
+}
+
 struct PresetRepo {
     label: Arc<str>,
     repo: String,
@@ -188,6 +198,9 @@ fn classify_sources(models: &[Model]) -> Vec<Presentation<Arc<str>>> {
     };
     let repos = preset_repos("--hf-repo", "hf cache · same repo as");
     let drafts = preset_repos("--hf-repo-draft", "hf cache · draft for");
+    // A single preset can describe many cache rows. Keep the derived
+    // presentation strings within the same byte budget as the catalog.
+    let mut label_budget = RESPONSE_LIMIT;
     models
         .iter()
         .map(|model| match model.source.as_deref() {
@@ -196,9 +209,9 @@ fn classify_sources(models: &[Model]) -> Vec<Presentation<Arc<str>>> {
             Some("cache") => {
                 let id = model.id.to_lowercase();
                 if let Some(repo) = repos.iter().find(|repo| repo.contains(&id)) {
-                    Presentation::named(2, Arc::clone(&repo.label))
+                    Presentation::related_preset(2, &repo.label, &mut label_budget)
                 } else if let Some(draft) = drafts.iter().find(|draft| draft.contains(&id)) {
-                    Presentation::named(3, Arc::clone(&draft.label))
+                    Presentation::related_preset(3, &draft.label, &mut label_budget)
                 } else {
                     Presentation::named(1, "hf cache".into())
                 }
@@ -693,6 +706,20 @@ async fn read_json<T: serde::de::DeserializeOwned>(request: RequestBuilder) -> R
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn repeated_preset_labels_use_the_source_label_budget() {
+        let label: Arc<str> = "hf cache · same repo as example".into();
+        let mut budget = label.len();
+
+        let first = super::Presentation::related_preset(2, &label, &mut budget);
+        assert_eq!(first.label.as_deref(), Some(label.as_ref()));
+        assert_eq!(budget, 0);
+
+        let later = super::Presentation::related_preset(2, &label, &mut budget);
+        assert_eq!(later.label.as_deref(), Some("hf cache"));
+        assert_eq!(later.rank, Some(2));
+    }
+
     use super::*;
     use serde_json::json;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
