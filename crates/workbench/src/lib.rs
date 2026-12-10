@@ -51,6 +51,7 @@ mod models_json;
 pub mod native_pi_messages;
 #[doc(hidden)]
 pub mod oauth_callback;
+pub mod package_install;
 #[doc(hidden)]
 pub mod package_manifest;
 #[doc(hidden)]

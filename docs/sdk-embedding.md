@@ -6,6 +6,57 @@ the webview does not need to compile pi-rs to WebAssembly. The SDK does not
 automatically install the workbench's tools, load its configuration, or manage
 credentials for an embedding host.
 
+## Installing native packages
+
+`pi_rs_workbench::package_install::install_or_reuse` prepares an exact
+host-approved source in an existing private cache directory. Call it before
+resource discovery with a local directory, a Git URL and full commit, or a
+Cargo crate and exact version from the crates.io source. Use a separate cache
+if the host changes its registry source configuration.
+
+```rust,ignore
+use pi_rs_workbench::package_install::{
+    PackageInstallPermissions, PackageSource, PackageTool, install_or_reuse,
+};
+
+let installed = install_or_reuse(
+    PackageSource::Local(host_approved_directory),
+    &host_package_cache,
+    &PackageInstallPermissions {
+        cargo: Some(PackageTool {
+            program: host_cargo_path,
+            environment: host_tool_environment,
+        }),
+        ..Default::default()
+    },
+).await?;
+```
+
+Git and registry misses require `allow_fetch` and the corresponding approved
+tool. Local Cargo packages use an up-to-date lockfile and remain offline by
+default. Tool programs must use absolute paths. The environment is cleared
+before applying host overrides. Cargo configuration in cache or source
+ancestors requires its exact path in `cargo_ancestor_configs`. Cargo opens
+configuration and build inputs itself after the SDK checks approval. From
+the start of installation until all Cargo processes have stopped, the host
+must use trusted, stable cache and source directories and ancestors. Keep
+other writers from adding or replacing configuration there, and keep
+approved configs and their included files unchanged. Use an isolated
+filesystem environment if the host cannot guarantee this stability.
+
+Hosts can also supply an explicit Cargo home and tool environment, including
+credentials or an SSH command when needed. Build targets and temporary files
+created through the installer use the staged generation. Build scripts and
+tools run with the host's OS permissions. Use OS isolation to impose
+filesystem or network restrictions.
+
+A valid cache receipt is reusable without either tool or fetch approval. Local
+resources stay in their original directory. Choose a new cache to rebuild a
+changed local package. The result exposes the resource root and executable
+candidates for separate host approval. Candidate discovery stays inside the
+approved resource root and staged generation. Installation never runs a candidate,
+writes Pi settings, or reloads a session.
+
 ## Classifier calls
 
 Install a host-owned `Arc<dyn Classifier>` with `SessionBuilder::classifier`
