@@ -1,7 +1,7 @@
 //! Browser Fetch transport prototype. This is not a browser SDK or agent.
 #[cfg(target_arch = "wasm32")]
 pub mod browser {
-    use js_sys::{Object, Reflect, Uint8Array};
+    use js_sys::{Function, Object, Promise, Reflect, Uint8Array};
     use std::{cell::RefCell, rc::Rc};
     use wasm_bindgen::{JsCast, prelude::*};
     use wasm_bindgen_futures::JsFuture;
@@ -90,6 +90,24 @@ pub mod browser {
 
         /// Resolves after response headers; errors never include response bodies or credentials.
         pub async fn open(&self) -> Result<u16, JsValue> {
+            self.open_inner(fetch).await
+        }
+    }
+
+    impl BrowserFetch {
+        /// Open one request with a host-supplied fetch implementation.
+        pub async fn open_with_fetch(&self, fetch: &Function) -> Result<u16, JsValue> {
+            self.open_inner(|request| {
+                let response = fetch.call1(&JsValue::UNDEFINED, request)?;
+                Ok(Promise::resolve(&response))
+            })
+            .await
+        }
+
+        async fn open_inner(
+            &self,
+            fetch: impl FnOnce(&Request) -> Result<Promise, JsValue>,
+        ) -> Result<u16, JsValue> {
             {
                 let mut state = self.state.borrow_mut();
                 if state.phase != Phase::Ready {
@@ -135,7 +153,10 @@ pub mod browser {
                 }
             }
         }
+    }
 
+    #[wasm_bindgen]
+    impl BrowserFetch {
         /// Returns one byte chunk, or undefined at EOF. Only one read may be pending.
         pub async fn read(&self) -> Result<JsValue, JsValue> {
             let reader = {

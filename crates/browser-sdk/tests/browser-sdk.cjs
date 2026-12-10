@@ -204,6 +204,52 @@ try {
   assert(await imageSession.prompt_with_images('', imagesWithPiType.slice(0, 1)) === 'images received', 'image-only answer');
   assertImageMessages(imageSession);
   await imageSession.close(); imageSession.free();
+  const standardFetch = globalThis.fetch;
+  const scopedEndpoint = base + '/scoped-gateway';
+  let scopedRequests = 0, startScopedRequest, abortScopedRequest;
+  const scopedRequestStarted = new Promise(resolve => { startScopedRequest = resolve; });
+  const scopedRequestAborted = new Promise(resolve => { abortScopedRequest = resolve; });
+  const withDemo = await BrowserSession.open_demo_with_fetch('scoped-a', scopedEndpoint, 'provider-a', 'scoped-secret', 3000, async request => {
+    scopedRequests++;
+    assert(request instanceof Request && request.url === scopedEndpoint && request.method === 'POST', 'scoped fetch receives a POST Request');
+    assert(request.credentials === 'omit' && request.redirect === 'error', 'scoped fetch request safety');
+    assert(request.headers.get('Authorization') === 'Bearer scoped-secret', 'scoped fetch request authentication');
+    const body = await request.json();
+    assert(body.model === 'provider-a' && body.tools.some(tool => tool.name === 'add_numbers'), 'scoped model request');
+    const lastUser = body.messages.filter(message => message.role === 'user').at(-1);
+    if (lastUser.content === 'abort scoped fetch') {
+      return new Promise((resolve, reject) => {
+        request.signal.addEventListener('abort', () => {
+          abortScopedRequest();
+          reject(new DOMException('Aborted', 'AbortError'));
+        }, {once:true});
+        startScopedRequest();
+      });
+    }
+    const tool = body.messages.find(message => message.role === 'tool');
+    return Response.json(tool ? {text:'scoped tool result ' + tool.content} : {calls:[{id:'scoped-call', name:'add_numbers', arguments:'{\"a\":4,\"b\":6}'}]});
+  });
+  const withoutDemo = await BrowserSession.open_with_fetch('scoped-b', scopedEndpoint, 'provider-b', '', 3000, async request => {
+    assert(!request.headers.has('Authorization'), 'scoped fetch leaked another session credential');
+    const body = await request.json();
+    assert(body.model === 'provider-b' && body.tools.length === 0, 'scoped sessions use separate fetch functions');
+    return Response.json({text:'provider b'});
+  });
+  const scopedAnswers = await Promise.all([withDemo.prompt('use scoped tool'), withoutDemo.prompt('other scoped model')]);
+  assert(scopedAnswers[0] === 'scoped tool result 10' && scopedAnswers[1] === 'provider b' && scopedRequests === 2, 'scoped fetch round trips');
+  assert(!localStorage.getItem('pi-rs:session:scoped-a').includes('scoped-secret'), 'scoped token persisted');
+  const scopedPending = withDemo.prompt('abort scoped fetch');
+  await Promise.race([scopedRequestStarted, scopedPending]);
+  withDemo.cancel();
+  await reject(scopedPending, 'cancel');
+  await Promise.race([scopedRequestAborted, new Promise((_, reject) => setTimeout(() => reject(Error('scoped fetch was not aborted')), 2000))]);
+  await Promise.all([withDemo.close(), withoutDemo.close()]); withDemo.free(); withoutDemo.free();
+  assert(globalThis.fetch === standardFetch, 'session fetch changed global Fetch');
+  const throwing = await BrowserSession.open_with_fetch('scoped-c', scopedEndpoint, 'provider-c', '', 3000, () => { throw Error('private adapter detail'); });
+  let fetchError;
+  try { await throwing.prompt('fail'); } catch (error) { fetchError = String(error); }
+  assert(fetchError?.includes('gateway request failed') && !fetchError.includes('private adapter detail'), 'scoped errors must be sanitized');
+  await throwing.close(); throwing.free();
   sessionStorage.setItem('reloaded', 'yes');
   location.reload();
   }
@@ -269,13 +315,14 @@ try {
     }
     const rejectedImageInputs = ['invalid shape', 'invalid image entry', 'invalid MIME', 'invalid base64', 'oversized image batch', 'never sent image'];
     if (requests.some(r => r.messages.some(m => rejectedImageInputs.includes(m.content)))) throw Error('invalid or cancelled image dispatched a request');
+    if (requests.some(r => r.model.startsWith('provider-'))) throw Error('scoped fetch reached the network gateway');
     if (resumeRequests !== 2) throw Error('interrupted request was not resumed exactly once');
     if (requests.some(r => r._auth !== 'Bearer secret')) throw Error('gateway authorization header missing');
     if (requests.length < 4 || !requests[1].messages.some(m => m.content === 'first') || !requests[1].messages.some(m => m.content === 'answer one')) throw Error('restored context was not sent to gateway');
     const revised = requests.find(r => r.messages.filter(m => m.role === 'user').at(-1)?.content === 'tree revised');
     if (!revised?.messages.some(m => m.content === 'tree first') || revised.messages.some(m => m.content === 'tree original' || m.content === 'original branch answer')) throw Error('gateway received the wrong branch context');
     if (!aborted) throw Error('cancel did not abort network request');
-    console.log(`browser SDK ${manual ? 'manual-browser' : 'Chrome'} integration passed (restore, image prompts, lock, cancellation, Fetch and tree navigation)`);
+    console.log(`browser SDK ${manual ? 'manual-browser' : 'Chrome'} integration passed (restore, image prompts, lock, cancellation, Fetch, scoped adapters and tree navigation)`);
   } finally {
     clearTimeout(timer);
     if (child) {

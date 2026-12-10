@@ -105,6 +105,7 @@ impl Tool for AddTool {
 struct Gateway {
     endpoint: String,
     bearer: String,
+    fetch: Option<Function>,
 }
 #[async_trait::async_trait]
 impl Model for Gateway {
@@ -112,6 +113,7 @@ impl Model for Gateway {
         let body = serde_json::to_string(&request)?;
         let endpoint = self.endpoint.clone();
         let bearer = self.bearer.clone();
+        let fetch_impl = self.fetch.clone();
         let (tx, rx) = mpsc::channel::<pi_rs_core::Result<ModelEvent>>(8);
         spawn_local(async move {
             let headers = Object::new();
@@ -144,10 +146,11 @@ impl Model for Gateway {
                 }
             };
             let work = async {
-                fetch
-                    .open()
-                    .await
-                    .map_err(|_| Error::Model("gateway request failed".into()))?;
+                match &fetch_impl {
+                    Some(fetch_impl) => fetch.open_with_fetch(fetch_impl).await,
+                    None => fetch.open().await,
+                }
+                .map_err(|_| Error::Model("gateway request failed".into()))?;
                 let mut bytes = Vec::new();
                 loop {
                     let chunk = fetch
@@ -306,7 +309,18 @@ impl BrowserSession {
         bearer: String,
         timeout_ms: u32,
     ) -> Result<BrowserSession, JsValue> {
-        Self::open_inner(key, endpoint, model, bearer, timeout_ms, false).await
+        Self::open_inner(key, endpoint, model, bearer, timeout_ms, false, None).await
+    }
+    /// Opens a persisted session using a Fetch implementation scoped to this session.
+    pub async fn open_with_fetch(
+        key: String,
+        endpoint: String,
+        model: String,
+        bearer: String,
+        timeout_ms: u32,
+        fetch: Function,
+    ) -> Result<BrowserSession, JsValue> {
+        Self::open_inner(key, endpoint, model, bearer, timeout_ms, false, Some(fetch)).await
     }
     /// Opens a demonstration session with a built-in, side-effect-free addition tool.
     pub async fn open_demo(
@@ -316,7 +330,18 @@ impl BrowserSession {
         bearer: String,
         timeout_ms: u32,
     ) -> Result<BrowserSession, JsValue> {
-        Self::open_inner(key, endpoint, model, bearer, timeout_ms, true).await
+        Self::open_inner(key, endpoint, model, bearer, timeout_ms, true, None).await
+    }
+    /// Opens a demonstration session using a Fetch implementation scoped to this session.
+    pub async fn open_demo_with_fetch(
+        key: String,
+        endpoint: String,
+        model: String,
+        bearer: String,
+        timeout_ms: u32,
+        fetch: Function,
+    ) -> Result<BrowserSession, JsValue> {
+        Self::open_inner(key, endpoint, model, bearer, timeout_ms, true, Some(fetch)).await
     }
     pub fn prompt(&self, input: String) -> js_sys::Promise {
         self.run_operation(SessionOperation::Prompt(input))
@@ -411,6 +436,7 @@ impl BrowserSession {
         bearer: String,
         timeout_ms: u32,
         demo_tool: bool,
+        fetch: Option<Function>,
     ) -> Result<BrowserSession, JsValue> {
         if key.is_empty() || key.len() > 256 {
             return Err(js_error("invalid session key"));
@@ -430,9 +456,15 @@ impl BrowserSession {
             if timeout_ms != 0 {
                 limits.model_timeout = std::time::Duration::from_millis(timeout_ms.into());
             }
-            let mut builder =
-                SessionBuilder::new(Arc::new(Gateway { endpoint, bearer }), model.clone())
-                    .limits(limits);
+            let mut builder = SessionBuilder::new(
+                Arc::new(Gateway {
+                    endpoint,
+                    bearer,
+                    fetch,
+                }),
+                model,
+            )
+            .limits(limits);
             if demo_tool {
                 builder = builder.system_prompt("You are a browser demo assistant. The only available tool adds two numbers. You cannot access files, a shell, or the network.");
                 builder = builder
