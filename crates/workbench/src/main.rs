@@ -518,6 +518,15 @@ impl Cli {
     }
 
     async fn load_llama_chat_catalog(&mut self, cache_policy: operation_models::LlamaCachePolicy) {
+        if self.llama_chat_model().is_none() {
+            self.refresh_llama_chat_catalog(cache_policy).await;
+        }
+    }
+
+    async fn refresh_llama_chat_catalog(
+        &mut self,
+        cache_policy: operation_models::LlamaCachePolicy,
+    ) {
         let Some(provider) = self.model_profiles.provider("llama.cpp") else {
             return;
         };
@@ -527,10 +536,12 @@ impl Cli {
         } else {
             self.endpoint_for(&provider)
         };
-        if self.llama_chat_catalog.as_ref().is_some_and(|catalog| {
-            catalog.matches(self, &provider, endpoint)
-                && (!selected || catalog.models.contains_key(&self.model))
-        }) {
+        if !selected
+            && self
+                .llama_chat_catalog
+                .as_ref()
+                .is_some_and(|catalog| catalog.matches(self, &provider, endpoint))
+        {
             return;
         }
         let probe = selected && self.allow_model_probes();
@@ -546,10 +557,19 @@ impl Cli {
         &mut self,
         cache_policy: operation_models::LlamaCachePolicy,
     ) {
-        if self.uses_llama_chat_router() && self.llama_chat_model().is_none() {
+        if self.llama_chat_model().is_none() {
+            self.refresh_selected_llama_chat_catalog(cache_policy);
+        }
+    }
+
+    fn refresh_selected_llama_chat_catalog(
+        &mut self,
+        cache_policy: operation_models::LlamaCachePolicy,
+    ) {
+        if self.uses_llama_chat_router() {
             let mut selected = self.clone();
             if let Ok(catalog) = model_selection::discover_models(move || async move {
-                selected.load_llama_chat_catalog(cache_policy).await;
+                selected.refresh_llama_chat_catalog(cache_policy).await;
                 Ok(selected.llama_chat_catalog)
             }) {
                 self.llama_chat_catalog = catalog;

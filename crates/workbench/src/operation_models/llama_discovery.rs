@@ -6,7 +6,8 @@ use crate::model_auth::{Credential, Keys, valid_key};
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
+    io::Read,
+    path::{Path, PathBuf},
     time::Duration,
 };
 
@@ -15,7 +16,6 @@ use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncReadExt;
 
 const TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -131,13 +131,13 @@ impl Model {
             decisions,
             text_output,
             image_input,
-            template_reasoning: cached.and_then(|model| model.template_reasoning),
+            template_reasoning: None,
             presentation,
         }
     }
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Default, Deserialize, Serialize, PartialEq)]
 struct Presentation {
     rank: Option<u8>,
     label: Option<String>,
@@ -211,7 +211,7 @@ fn classify_sources(models: &[Model]) -> Vec<Presentation> {
         .collect()
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, PartialEq)]
 struct Classifier {
     id: String,
     context_window: u32,
@@ -378,22 +378,58 @@ async fn router_models(
     fingerprint.update([0]);
     fingerprint.update(key.unwrap_or_default());
     let scope = format!("{:x}", fingerprint.finalize());
-    let stored = cached(&cache, &scope).await.unwrap_or_default();
-    let refreshed = match client {
-        Some(client) => discover(client, root, key, &stored, kind).await,
-        None => None,
-    };
-    let classifiers = match refreshed {
-        Some(classifiers) => {
-            if matches!(cache_policy, LlamaCachePolicy::ReadWrite) {
-                let value = json!({ "scope": scope, "models": classifiers });
-                let _ =
-                    tokio::task::spawn_blocking(move || crate::config::write_json(&cache, &value))
-                        .await;
+    let stored = tokio::task::spawn_blocking({
+        let cache = cache.clone();
+        let scope = scope.clone();
+        move || cached(&cache, &scope)
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_default();
+    let classifiers = if let Some(client) = client {
+        let refreshed = discover(client, root, key, &stored, kind).await;
+        tokio::task::spawn_blocking(move || {
+            let lock = if refreshed.is_some() && matches!(cache_policy, LlamaCachePolicy::ReadWrite)
+            {
+                cache.parent().and_then(|parent| {
+                    std::fs::create_dir_all(parent).ok()?;
+                    crate::config::lock_json_writer(&cache.with_extension("lock")).ok()
+                })
+            } else {
+                None
+            };
+            // A failed props request carries no observation. Read under the
+            // publication lock so it cannot replace a successful concurrent probe.
+            let latest = cached(&cache, &scope);
+            let Some(refreshed) = refreshed else {
+                return latest.unwrap_or(stored);
+            };
+            let known: BTreeMap<_, _> = latest
+                .as_deref()
+                .unwrap_or(&stored)
+                .iter()
+                .map(|model| (model.id.as_str(), model.template_reasoning))
+                .collect();
+            let models: Vec<_> = refreshed
+                .into_iter()
+                .map(|(loaded_chat, mut model)| {
+                    if loaded_chat && model.template_reasoning.is_none() {
+                        model.template_reasoning = known.get(model.id.as_str()).copied().flatten();
+                    }
+                    model
+                })
+                .collect();
+            if lock.is_some() && latest.as_deref() != Some(models.as_slice()) {
+                let value = json!({ "scope": scope, "models": models });
+                let _ = crate::config::write_json(&cache, &value);
             }
-            classifiers
-        }
-        None => stored,
+            models
+        })
+        .await
+        .unwrap_or_default()
+    } else {
+        stored
     };
     let mut seen = BTreeSet::new();
     classifiers
@@ -404,17 +440,16 @@ async fn router_models(
         .collect()
 }
 
-async fn cached(cache: &std::path::Path, scope: &str) -> Option<Vec<Classifier>> {
+fn cached(cache: &Path, scope: &str) -> Option<Vec<Classifier>> {
     #[derive(Deserialize)]
     struct Snapshot {
         scope: String,
         models: Vec<Classifier>,
     }
-    let file = tokio::fs::File::open(cache).await.ok()?;
+    let file = std::fs::File::open(cache).ok()?;
     let mut bytes = Vec::new();
     file.take((RESPONSE_LIMIT + 1) as u64)
         .read_to_end(&mut bytes)
-        .await
         .ok()?;
     if bytes.len() > RESPONSE_LIMIT {
         return None;
@@ -429,7 +464,7 @@ async fn discover(
     key: Option<&str>,
     stored: &[Classifier],
     kind: Kind,
-) -> Option<Vec<Classifier>> {
+) -> Option<Vec<(bool, Classifier)>> {
     let models = get_json::<Models>(client, llama_cpp::endpoint(root, "models"), key).await?;
     let autoload = if models
         .data
@@ -474,17 +509,13 @@ async fn discover(
         }
         let loaded = model.status.value == "loaded";
         let cached = cached_models.get(model.id.as_str()).copied();
-        let mut model = model.classifier(cached, presentation);
-        let probe = loaded && model.is_chat();
-        if !probe {
-            model.template_reasoning = None;
-        }
-        Some((probe, model))
+        let model = model.classifier(cached, presentation);
+        Some((loaded && model.is_chat(), model))
     });
-    if !matches!(kind, Kind::Chat) {
-        return Some(models.map(|(_, model)| model).collect());
-    }
     let mut models: Vec<_> = models.collect();
+    if !matches!(kind, Kind::Chat) {
+        return Some(models);
+    }
     // Keep both concurrency and the time spent on the optional probes bounded.
     let probes = stream::iter(models.iter_mut().filter(|(probe, _)| *probe)).for_each_concurrent(
         4,
@@ -505,7 +536,7 @@ async fn discover(
         },
     );
     let _ = tokio::time::timeout(TIMEOUT, probes).await;
-    Some(models.into_iter().map(|(_, model)| model).collect())
+    Some(models)
 }
 
 async fn get_json<T: serde::de::DeserializeOwned>(

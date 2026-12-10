@@ -6862,8 +6862,12 @@ same-router `GET /props?model=…&autoload=false` probe. A chat template contain
 decision-only models skip this probe. Native discovery caps the template probe
 batch at two seconds and still publishes available model metadata when a probe
 fails or exceeds the time limit. It retains any previously known capability for
-that loaded model from the same credential scope.
-Offline selection uses that credential-scoped cache without probing.
+that loaded model from the latest matching snapshot at publication. A failed
+probe cannot overwrite a concurrent successful observation for the same model.
+Worker configuration and thinking level queries refresh known models as well,
+so a loaded model can gain thinking support after starting in sleep. Routine
+refreshes keep the result in memory. Offline selection uses the
+credential-scoped cache without probing.
 Interactive router management remains separate.
 
 A llama-server 1.0.0 router run discovered an unloaded preset and exercised

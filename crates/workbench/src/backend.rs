@@ -1449,9 +1449,13 @@ async fn run_worker(
             }
             let model_changed = args.model != model;
             args.model = model;
-            if model_changed && args.provider.id() == "llama.cpp" {
-                args.load_llama_chat_catalog(LlamaCachePolicy::ReadWrite)
-                    .await;
+            if args.uses_llama_chat_router() {
+                let cache_policy = if model_changed && args.llama_chat_model().is_none() {
+                    LlamaCachePolicy::ReadWrite
+                } else {
+                    LlamaCachePolicy::ReadOnly
+                };
+                args.refresh_llama_chat_catalog(cache_policy).await;
             }
             args.thinking_profile = (reported_thinking || reported_reasoning.is_some())
                 .then(|| (args.model.clone(), Vec::new(), reported_reasoning));
@@ -3288,13 +3292,12 @@ async fn select_live_model(
         .model_profiles
         .provider(&provider)
         .ok_or_else(|| Error::Config("Unknown model provider".into()))?;
-    let model_changed = args.provider != provider || args.model != model;
     args.activate_provider(provider, Some(&model))?;
     args.model = model;
-    if model_changed && args.provider.id() == "llama.cpp" {
+    if args.uses_llama_chat_router() {
         // The originating run can settle during discovery. Keep the result
         // local until its run ID is checked and leave the shared file alone.
-        args.load_llama_chat_catalog(LlamaCachePolicy::ReadOnly)
+        args.refresh_llama_chat_catalog(LlamaCachePolicy::ReadOnly)
             .await;
     }
     args.thinking_profile = (reported_thinking || reported_reasoning.is_some())

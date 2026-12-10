@@ -27,14 +27,20 @@ pub(super) fn adopted_reasoning(args: &Cli) -> Option<bool> {
         })
 }
 
+fn llama_levels(args: &Cli) -> Vec<String> {
+    if adopted_reasoning(args) == Some(true) {
+        ["off", "medium"].map(str::to_owned).to_vec()
+    } else {
+        vec!["off".into()]
+    }
+}
+
 pub(super) fn available(args: &mut Cli) -> Vec<String> {
     if args.uses_llama_chat_router() {
-        args.load_selected_llama_chat_catalog(super::operation_models::LlamaCachePolicy::ReadOnly);
-        return if adopted_reasoning(args) == Some(true) {
-            ["off", "medium"].map(str::to_owned).to_vec()
-        } else {
-            vec!["off".into()]
-        };
+        args.refresh_selected_llama_chat_catalog(
+            super::operation_models::LlamaCachePolicy::ReadOnly,
+        );
+        return llama_levels(args);
     }
     let adapter = args
         .model_profiles
@@ -188,13 +194,14 @@ pub(super) fn ant_ling_default(args: &Cli) -> Option<String> {
 
 pub(super) fn adjust(args: &mut Cli) {
     if let Some(requested) = args.thinking.clone() {
-        let llama_router = args.uses_llama_chat_router();
-        if llama_router && args.llama_chat_model().is_none() {
+        if args.uses_llama_chat_router() {
+            if args.llama_chat_model().is_some() {
+                args.thinking = Some(clamp(&requested, &llama_levels(args)).into());
+            }
             return;
         }
         let levels = available(args);
-        if llama_router
-            || reported(args).is_some()
+        if reported(args).is_some()
             || args
                 .model_profiles
                 .model_adapter(&args.provider, &args.model)

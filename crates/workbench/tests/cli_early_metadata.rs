@@ -401,6 +401,195 @@ fn configured_llama_chat_router_uses_router_catalog_and_preserves_offline_metada
     );
 }
 
+#[test]
+fn failed_llama_template_probe_preserves_a_concurrent_successful_publication() {
+    use serde_json::{Value, json};
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let home = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}/router/v1", listener.local_addr().unwrap());
+    let start_listing = || {
+        Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(home.path())
+            .env_clear()
+            .env("HOME", home.path())
+            .env("NO_PROXY", "127.0.0.1")
+            .env("PI_RS_HOME", home.path())
+            .env("LLAMA_BASE_URL", &endpoint)
+            .env("LLAMA_API_KEY", "router-fixture")
+            .args([
+                "--provider",
+                "llama.cpp",
+                "--mode",
+                "json",
+                "--list-models",
+                "--no-approve",
+                "--no-extensions",
+                "--no-mcp",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let props_request = || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let (socket, _) = read_llama_request(
+            &listener,
+            deadline,
+            "GET /router/models HTTP/1.1",
+            "router-fixture",
+        );
+        reply_to_llama_request(
+            socket,
+            "application/json",
+            &json!({"data":[{"id":"chat","status":{"value":"loaded"}}]}).to_string(),
+        );
+        read_llama_request(
+            &listener,
+            deadline,
+            "GET /router/props?model=chat&autoload=false HTTP/1.1",
+            "router-fixture",
+        )
+        .0
+    };
+    let reasoning = |output: Output| {
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()["reasoning"].clone()
+    };
+    let initial = start_listing();
+    reply_to_llama_request(
+        props_request(),
+        "application/json",
+        r#"{"chat_template":"plain"}"#,
+    );
+    assert_eq!(reasoning(initial.wait_with_output().unwrap()), false);
+
+    let slow = start_listing();
+    let mut slow_props = props_request();
+    let fast = start_listing();
+    reply_to_llama_request(
+        props_request(),
+        "application/json",
+        r#"{"chat_template":"enable_thinking"}"#,
+    );
+    assert_eq!(reasoning(fast.wait_with_output().unwrap()), true);
+
+    let cache = home.path().join("llama-classifier-models.json");
+    let saved = std::fs::read(&cache).unwrap();
+    #[cfg(unix)]
+    let identity = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(&cache).unwrap().ino()
+    };
+    write!(
+        slow_props.get_mut(),
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    assert_eq!(reasoning(slow.wait_with_output().unwrap()), true);
+    assert_eq!(std::fs::read(&cache).unwrap(), saved);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(
+            std::fs::metadata(&cache).unwrap().ino(),
+            identity,
+            "rewrote unchanged cache"
+        );
+    }
+}
+
+#[test]
+fn llama_rpc_levels_refresh_a_known_model_that_finishes_sleeping() {
+    use serde_json::{Value, json};
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let home = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}/router/v1", listener.local_addr().unwrap());
+    let mut rpc = Command::new(env!("CARGO_BIN_EXE_pi"))
+        .current_dir(home.path())
+        .env_clear()
+        .env("HOME", home.path())
+        .env("NO_PROXY", "127.0.0.1")
+        .env("PI_RS_HOME", home.path())
+        .env("LLAMA_BASE_URL", endpoint)
+        .env("LLAMA_API_KEY", "router-fixture")
+        .args([
+            "--provider",
+            "llama.cpp",
+            "--model",
+            "chat",
+            "--mode",
+            "rpc",
+            "--no-session",
+            "--no-approve",
+            "--no-extensions",
+            "--no-mcp",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let request = |line| {
+        read_llama_request(
+            &listener,
+            Instant::now() + Duration::from_secs(10),
+            line,
+            "router-fixture",
+        )
+        .0
+    };
+    let catalog = |state| {
+        reply_to_llama_request(
+            request("GET /router/models HTTP/1.1"),
+            "application/json",
+            &json!({"data":[{"id":"chat","status":{"value":state}}]}).to_string(),
+        )
+    };
+    catalog("sleeping");
+
+    let mut stdin = rpc.stdin.take().unwrap();
+    writeln!(
+        stdin,
+        r#"{{"type":"get_available_thinking_levels","id":"levels"}}"#
+    )
+    .unwrap();
+    writeln!(stdin, r#"{{"type":"shutdown"}}"#).unwrap();
+    drop(stdin);
+    catalog("loaded");
+    let cache = home.path().join("llama-classifier-models.json");
+    let sleeping = std::fs::read(&cache).unwrap();
+    reply_to_llama_request(
+        request("GET /router/props?model=chat&autoload=false HTTP/1.1"),
+        "application/json",
+        r#"{"chat_template":"enable_thinking"}"#,
+    );
+    let output = rpc.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let response = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|row| row["id"] == "levels")
+        .unwrap();
+    assert_eq!(response["success"], true, "{response}");
+    assert_eq!(response["data"]["levels"], json!(["off", "medium"]));
+    assert_eq!(std::fs::read(&cache).unwrap(), sleeping);
+}
+
 const LLAMA_FIXTURE_COMPLETION: &str = concat!(
     "data: {\"id\":\"fixture\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Fixture answer\"},\"finish_reason\":null}]}\n\n",
     "data: {\"id\":\"fixture\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
@@ -663,6 +852,11 @@ fn llama_worker_refreshes_context_on_idle_model_switch() {
 }
 
 #[test]
+fn llama_worker_refreshes_a_known_model_that_finishes_sleeping() {
+    check_llama_worker_switch(LlamaWorkerSwitch::KnownLoaded);
+}
+
+#[test]
 fn llama_worker_refreshes_context_on_live_model_switch() {
     check_llama_worker_switch(LlamaWorkerSwitch::Live);
 }
@@ -679,6 +873,7 @@ fn delayed_live_llama_discovery_keeps_the_newer_idle_cache() {
 
 enum LlamaWorkerSwitch {
     Idle,
+    KnownLoaded,
     Live,
     Offline,
     DelayedLive,
@@ -700,6 +895,7 @@ fn check_llama_worker_switch(mode: LlamaWorkerSwitch) {
     }
 
     let cross_provider = matches!(mode, LlamaWorkerSwitch::Live);
+    let known_loaded = matches!(mode, LlamaWorkerSwitch::KnownLoaded);
     let offline = matches!(mode, LlamaWorkerSwitch::Offline);
     let delayed_live = matches!(mode, LlamaWorkerSwitch::DelayedLive);
     let home = tempfile::tempdir().unwrap();
@@ -809,11 +1005,11 @@ fn check_llama_worker_switch(mode: LlamaWorkerSwitch) {
             key,
         )
     };
-    let catalog = |socket, model, window| {
+    let catalog = |socket, model, window, status| {
         reply_to_llama_request(
             socket,
             "application/json",
-            &json!({"data":[{"id":model,"context_length":window,"status":{"value":"loaded"}}]})
+            &json!({"data":[{"id":model,"context_length":window,"status":{"value":status}}]})
                 .to_string(),
         );
     };
@@ -840,13 +1036,19 @@ fn check_llama_worker_switch(mode: LlamaWorkerSwitch) {
 
     if !cross_provider && !offline {
         let (socket, _) = request("GET /router/models HTTP/1.1", "router-fixture");
-        catalog(socket, "initial-model", 8192);
-        reply_props(request_props("initial-model"), "plain");
+        if known_loaded {
+            catalog(socket, "initial-model", 1024, "sleeping");
+        } else {
+            catalog(socket, "initial-model", 8192, "loaded");
+            reply_props(request_props("initial-model"), "plain");
+        }
     }
     wait("worker readiness", &|event| {
         event["type"] == "backend_ready"
     });
 
+    let cache = home.path().join("llama-classifier-models.json");
+    let sleeping = known_loaded.then(|| std::fs::read(&cache).unwrap());
     let delayed = if cross_provider || delayed_live {
         send(json!({"type":"prompt","content":"First message"}));
         let (initial, body) = if cross_provider {
@@ -875,7 +1077,7 @@ fn check_llama_worker_switch(mode: LlamaWorkerSwitch) {
         }));
         let (discovery, _) = request("GET /router/models HTTP/1.1", "router-fixture");
         if delayed_live {
-            catalog(discovery, "obsolete-model", 4096);
+            catalog(discovery, "obsolete-model", 4096, "loaded");
             let pending_props = request_props("obsolete-model");
             complete(initial);
             let event = wait("settled original run", &|event| {
@@ -891,7 +1093,7 @@ fn check_llama_worker_switch(mode: LlamaWorkerSwitch) {
                 event["id"] == "while-discovering"
             });
             assert_eq!(event["success"], true, "{event}");
-            catalog(discovery, "router-small", 1024);
+            catalog(discovery, "router-small", 1024, "loaded");
             reply_props(request_props("router-small"), "enable_thinking");
             let event = wait("live model selection", &|event| {
                 event["id"] == json!(selection)
@@ -909,16 +1111,21 @@ fn check_llama_worker_switch(mode: LlamaWorkerSwitch) {
     } else {
         None
     };
+    let target = if known_loaded {
+        "initial-model"
+    } else {
+        "router-small"
+    };
     if !cross_provider {
         send(json!({
-            "type":"configure", "model":"router-small", "thinking":"medium",
+            "type":"configure", "model":target, "thinking":"medium",
             "reported_reasoning":false, "session":session,
         }));
         send(json!({"type":"prompt","content":"First message on the new model"}));
         if !offline {
             let (discovery, _) = request("GET /router/models HTTP/1.1", "router-fixture");
-            catalog(discovery, "router-small", 1024);
-            reply_props(request_props("router-small"), "enable_thinking");
+            catalog(discovery, target, 1024, "loaded");
+            reply_props(request_props(target), "enable_thinking");
         }
     }
 
@@ -926,7 +1133,7 @@ fn check_llama_worker_switch(mode: LlamaWorkerSwitch) {
         "POST /router/v1/chat/completions HTTP/1.1",
         "router-fixture",
     );
-    assert_eq!(body["model"], "router-small");
+    assert_eq!(body["model"], target);
     assert!(body.get("reasoning_effort").is_none(), "{body}");
     if offline {
         assert!(body.get("chat_template_kwargs").is_none(), "{body}");
@@ -941,9 +1148,11 @@ fn check_llama_worker_switch(mode: LlamaWorkerSwitch) {
         (1..1024).contains(&output),
         "incorrect output allowance {output}"
     );
+    if let Some(sleeping) = sleeping {
+        assert_eq!(std::fs::read(&cache).unwrap(), sleeping);
+    }
     if let Some((selection, pending_props)) = delayed {
         // The idle refresh has published and the newer run is now in flight.
-        let cache = home.path().join("llama-classifier-models.json");
         let newest: Value = serde_json::from_slice(&std::fs::read(&cache).unwrap()).unwrap();
         assert_eq!(newest["models"][0]["id"], "router-small");
         assert_eq!(newest["models"][0]["context_window"], 1024);
