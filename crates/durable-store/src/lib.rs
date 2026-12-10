@@ -2066,6 +2066,16 @@ impl Store {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
+    /// Check a key without allocating its value. This does not fence a later write.
+    pub fn contains_key(&self, key: &[u8]) -> Result<bool, Error> {
+        let conn = self.connection.lock().map_err(|_| Error::LockPoisoned)?;
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM durable_store_entries WHERE key=?1)",
+            [key],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Read at most `limit` keys without allocating their values. Oversized
     /// keys fail closed instead of being copied out of SQLite.
     pub fn prefix_keys_bounded(
