@@ -169,6 +169,17 @@ returns an error. Construction performs no discovery, provider requests,
 environment configuration, credential fallback, or refresh.
 Use the strict `ModelClientFactory::catalog` method when every route must be bound.
 
+For a granted `models.json` file, use `ModelFileReadGrants::snapshot_availability_with_api_keys`
+with the same route grants and explicit lookup as `snapshot_with_api_keys`.
+Pass an empty key-grant list when using only the factory's host credentials,
+which can include keys supplied by `AuthFileReadGrants`. An exact host binding takes
+precedence over an opted-in file key. The result's `ready` is the ordinary
+`ModelFileSnapshot`, so the catalog retains file metadata, overrides, and
+thinking bindings for ready models. `missing_credentials` contains provider/model IDs
+with no credential after the granted lookup. The status describes local
+configuration. For callers requiring every binding, use the strict
+file load and snapshot methods.
+
 ### Reload saved keys and model routes
 
 Native hosts using the workspace's `pi-rs-workbench` crate can rebuild a live
