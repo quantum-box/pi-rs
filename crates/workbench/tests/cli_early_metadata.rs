@@ -401,6 +401,51 @@ fn export_runs_before_help_but_version_runs_before_export() {
 }
 
 #[test]
+fn export_reports_all_usage_on_the_selected_branch() {
+    use serde_json::json;
+    let home = tempfile::tempdir().unwrap();
+    let input = home.path().join("session.jsonl");
+    let usage = |input, output, total| {
+        json!({"input":input,"output":output,"cacheRead":3,"cacheWrite":4,
+            "cost":{"input":0.01,"output":0.01,"total":total}})
+    };
+    let entries = [
+        json!({"type":"session","version":3}),
+        json!({"type":"message","id":"u","parentId":null,"message":{"role":"user","content":"Start"}}),
+        json!({"type":"usage","id":"other","parentId":"u","usage":usage(999, 999, 42.0)}),
+        json!({"type":"message","id":"a","parentId":"u","message":{"role":"assistant",
+            "stopReason":"toolUse","content":[{"type":"toolCall","id":"call","name":"read","arguments":{}}],
+            "usage":usage(100, 10, 0.1)}}),
+        json!({"type":"message","id":"t","parentId":"a","message":{"role":"toolResult",
+            "toolCallId":"call","content":[{"type":"text","text":"Tool output"}],
+            "isError":false,"usage":usage(30, 3, 0.01)}}),
+        json!({"type":"usage","id":"warm","parentId":"t",
+            "usage":{"input":200,"output":1,"cacheRead":3,"cacheWrite":4,"cost":{"input":0.01,"output":0.01}}}),
+        json!({"type":"compaction","id":"c","parentId":"warm","firstKeptEntryId":"t",
+            "summary":"Compaction","tokensBefore":2000,"usage":usage(400, 40, 0.05)}),
+        json!({"type":"branch_summary","id":"b","parentId":"c","fromId":"other",
+            "summary":"Branch summary","usage":usage(50, 5, 0.004)}),
+    ];
+    let contents = entries.map(|entry| entry.to_string()).join("\n") + "\n";
+    std::fs::write(&input, &contents).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_pi"))
+        .current_dir(home.path())
+        .env("PI_RS_HOME", home.path())
+        .arg("--export")
+        .arg(&input)
+        .arg("report.html")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let html = std::fs::read_to_string(home.path().join("report.html")).unwrap();
+    assert!(
+        html.contains("Input: 780 · Output: 59 · Cache read: 15 · Cache write: 20 · Cost: $0.184"),
+        "{html}"
+    );
+    assert_eq!(std::fs::read_to_string(input).unwrap(), contents);
+}
+
+#[test]
 fn export_with_help_preserves_explicit_output_even_when_it_names_a_subcommand() {
     let home = tempfile::tempdir().unwrap();
     let input = home.path().join("session.jsonl");
