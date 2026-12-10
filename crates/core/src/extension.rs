@@ -1048,12 +1048,14 @@ fn remove_context_user(
 pub struct ContextRequest<'a> {
     request: &'a mut ModelRequest,
     access: ContextAccess,
+    system_content_append_only: bool,
 }
 impl<'a> ContextRequest<'a> {
     pub fn new(request: &'a mut ModelRequest) -> Self {
         Self {
             request,
             access: ContextAccess::default(),
+            system_content_append_only: true,
         }
     }
     pub fn access(&self) -> ContextAccess {
@@ -1069,7 +1071,24 @@ impl<'a> ContextRequest<'a> {
         self.access.mark_safe();
         &mut self.request.tools
     }
+
+    /// Append text to the leading system message, if present.
+    #[doc(hidden)]
+    pub fn append_system_content(&mut self, text: &str) -> bool {
+        let Some(crate::Message::System { content }) = self.request.messages.first_mut() else {
+            return false;
+        };
+        self.access.mark_safe();
+        content.push_str(text);
+        true
+    }
+
+    pub(crate) fn system_content_append_only(&self) -> bool {
+        self.system_content_append_only
+    }
+
     pub fn system_content_mut(&mut self) -> Option<&mut String> {
+        self.system_content_append_only = false;
         self.access.mark_safe();
         match self.request.messages.first_mut() {
             Some(crate::Message::System { content }) => Some(content),
@@ -1085,6 +1104,7 @@ impl std::ops::Deref for ContextRequest<'_> {
 }
 impl std::ops::DerefMut for ContextRequest<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
+        self.system_content_append_only = false;
         self.access.mark_assistant();
         self.request
     }

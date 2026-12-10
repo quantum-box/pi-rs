@@ -2101,6 +2101,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn native_model_prompt_distinguishes_append_and_replacement_on_empty_import() {
+        const TEXT: &str = "\n\nGuide the next request.\n ";
+
+        struct EmptySystemEdit {
+            append: bool,
+        }
+
+        #[async_trait::async_trait]
+        impl Extension for EmptySystemEdit {
+            fn id(&self) -> &str {
+                "empty-system-edit"
+            }
+
+            async fn before_request(
+                &self,
+                request: &mut crate::ContextRequest<'_>,
+                _: crate::RequestPurpose,
+                _: Option<&ExtensionState>,
+            ) -> ExtensionResult<crate::ContextChange> {
+                if self.append {
+                    assert!(request.append_system_content(TEXT));
+                } else {
+                    *request.system_content_mut().unwrap() = TEXT.to_owned();
+                }
+                Ok(crate::ContextChange::Changed)
+            }
+        }
+
+        for append in [true, false] {
+            let captured = Arc::new(Mutex::new(Vec::new()));
+            let model = Identified(Capture(captured.clone()));
+            let mut registry = Registry::default();
+            let prompt = registry.compose_system_prompt("native fallback".into(), Vec::new());
+            registry
+                .register(Arc::new(EmptySystemEdit { append }))
+                .unwrap();
+            let agent = Agent {
+                model: &model,
+                model_name: "selected",
+                registry: &registry,
+                system_prompt: &prompt,
+                limits: crate::Limits::default(),
+            };
+            let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+            session
+                .append(Event::SystemCheckpoint {
+                    content: String::new(),
+                    sections: Vec::new(),
+                    tools_added: vec![crate::ToolSpec {
+                        name: "read".into(),
+                        description: "Read a file".into(),
+                        parameters: serde_json::json!({"type": "object"}),
+                    }],
+                    tools_removed: Vec::new(),
+                })
+                .unwrap();
+            let (_sender, mut followups) = mpsc::channel::<String>(1);
+            agent
+                .run(
+                    &mut session,
+                    Some("question".into()),
+                    &mut followups,
+                    &CancellationToken::new(),
+                    &mut |_| {},
+                )
+                .await
+                .unwrap();
+            let expected = if append {
+                format!(
+                    "<model>\nYou are powered by the model selected (provider: provider&lt;&amp;).\n</model>{TEXT}"
+                )
+            } else {
+                TEXT.to_owned()
+            };
+            let requests = captured.lock().unwrap();
+            assert_eq!(
+                crate::journal::system_messages(&requests[0]).collect::<Vec<_>>(),
+                [expected]
+            );
+            assert_eq!(
+                crate::journal::model_prompt_checkpoints(&session.branch()).count(),
+                usize::from(append)
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn native_model_prompt_follows_request_rewrites_and_preserves_extension_overrides() {
         struct Rewrite;
         #[async_trait::async_trait]

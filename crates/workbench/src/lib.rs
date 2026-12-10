@@ -220,11 +220,9 @@ impl Extension for WorkbenchContext {
         _: Option<&ExtensionState>,
     ) -> ExtensionResult<pi_rs::ContextChange> {
         if let Some(instruction) = &self.instruction {
-            let Some(content) = request.system_content_mut() else {
+            if !request.append_system_content(&format!("\n\n{instruction}")) {
                 return Err("system message missing".into());
-            };
-            content.push_str("\n\n");
-            content.push_str(instruction);
+            }
             return Ok(pi_rs::ContextChange::Changed);
         }
         Ok(pi_rs::ContextChange::Unchanged)

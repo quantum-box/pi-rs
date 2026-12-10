@@ -7812,6 +7812,128 @@ fn scoped_thinking_applies_to_new_sessions_and_resumes_restore_branch_thinking()
 }
 
 #[test]
+fn native_model_prompt_preserves_builtin_appends_on_empty_import() {
+    for supports_updates in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        std::fs::write(root.join("models.json"), json!({"providers":{"fixture-provider":{
+            "api":"openai-completions", "baseUrl":endpoint, "apiKey":"fixture",
+            "models":[{"id":"fixture-model","compat":{"supportsMidConvoSystemMessages":supports_updates}}]
+        }}}).to_string()).unwrap();
+        std::fs::write(
+            root.join("mcp.json"),
+            json!({"mcpServers":{"fixture":{
+                "command": if cfg!(windows) { "python" } else { "python3" },
+                "args": [
+                    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mcp_protocol_parity.py"),
+                    "--stdio", "legacy", root.join("mcp-trace").to_str().unwrap()
+                ],
+                "description":"MCP guidance."
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        let source = root.join("source.jsonl");
+        std::fs::write(&source, format!("{}\n{}\n",
+            json!({"type":"session","version":3}),
+            json!({"type":"message","id":"base","parentId":null,"message":{
+                "role":"system","content":"",
+                "toolsAdded":[{"name":"read","description":"Read a file","parameters":{"type":"object"}}]
+            }})
+        )).unwrap();
+        let command = || {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_pi-rs"));
+            command
+                .current_dir(root)
+                .env("PI_RS_HOME", root)
+                .arg("--session")
+                .arg(root.join("native.jsonl"))
+                .args(["--offline", "--no-trust", "--no-tools"]);
+            command
+        };
+        let imported = command().arg("import").arg(&source).output().unwrap();
+        assert!(
+            imported.status.success(),
+            "{}",
+            String::from_utf8_lossy(&imported.stderr)
+        );
+
+        let server = std::thread::spawn(move || {
+            handle_proxy_requests(listener, |mut socket, mut reader, first| {
+                assert!(first.starts_with("POST /v1/chat/completions "), "{first}");
+                let mut headers = String::new();
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    headers.push_str(&line);
+                }
+                let length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse().unwrap())
+                    })
+                    .unwrap();
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let events = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}",
+                    events.len()
+                ).unwrap();
+                Some(serde_json::from_slice::<Value>(&body).unwrap())
+            })
+        });
+        let output = command()
+            .args([
+                "--provider",
+                "fixture-provider",
+                "--model",
+                "fixture-model",
+                "--instruction",
+                "CLI guidance.",
+                "--print",
+                "Continue",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let body = server.join().unwrap();
+        let systems = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["role"] == "system")
+            .map(|message| message["content"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        let model = "<model>\nYou are powered by the model fixture-model (provider: fixture-provider).\n</model>";
+        let guidance = "\n\nCLI guidance.\n\nMCP server fixture: MCP guidance.";
+        if supports_updates {
+            assert_eq!(
+                systems,
+                [
+                    guidance.to_owned(),
+                    format!("Updated system prompt section \"model\":\n\n{model}")
+                ]
+            );
+        } else {
+            assert_eq!(systems, [format!("{model}{guidance}")]);
+        }
+    }
+}
+
+#[test]
 fn native_model_prompt_replays_imported_updates_on_the_selected_provider() {
     for (api, input, path, events) in [
         (

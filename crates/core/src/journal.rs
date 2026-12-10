@@ -5003,6 +5003,7 @@ pub(crate) struct SystemTranscriptFallback {
     collapsed: String,
     projected: Vec<String>,
     insertions: Vec<usize>,
+    pub(crate) empty_leading_append: Option<String>,
 }
 
 impl SystemTranscript {
@@ -5074,6 +5075,7 @@ impl SystemTranscript {
             collapsed,
             projected: system_messages(messages).map(str::to_owned).collect(),
             insertions,
+            empty_leading_append: None,
         })
     }
 }
@@ -5089,12 +5091,16 @@ pub(crate) fn system_messages(messages: &[Message]) -> impl Iterator<Item = &str
 pub(crate) fn leading_system_addendum<'a, 'b>(
     messages: &'a [Message],
     mut projected: impl Iterator<Item = &'b str>,
+    empty_leading_append: Option<&str>,
 ) -> Option<&'a str> {
     let Some(Message::System { content }) = messages.first() else {
         return None;
     };
     let leading = projected.next()?;
-    if leading.is_empty() && !content.is_empty() {
+    if leading.is_empty()
+        && !content.is_empty()
+        && !empty_leading_append.is_some_and(|append| content.starts_with(append))
+    {
         return None;
     }
     let suffix = content.strip_prefix(leading)?;
@@ -5126,6 +5132,7 @@ impl SystemTranscriptFallback {
             collapsed: String::new(),
             projected: system_messages(messages).map(str::to_owned).collect(),
             insertions: Vec::new(),
+            empty_leading_append: None,
         });
         let update = system_checkpoint_text("", &[("model".into(), Some(text))]);
         transcript.collapsed = collapsed;
@@ -5156,8 +5163,11 @@ impl SystemTranscriptFallback {
         if model.supports_mid_conversation_system_messages(&request.model) {
             return true;
         }
-        let addendum =
-            leading_system_addendum(&request.messages, self.projected.iter().map(String::as_str));
+        let addendum = leading_system_addendum(
+            &request.messages,
+            self.projected.iter().map(String::as_str),
+            self.empty_leading_append.as_deref(),
+        );
         let append_only = addendum.is_some();
         let content = if let Some(suffix) = addendum {
             self.collapsed + suffix

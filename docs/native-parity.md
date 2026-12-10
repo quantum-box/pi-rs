@@ -6521,7 +6521,8 @@ Selection changes take effect at the next request boundary. A request hook that
 rewrites the model ID gets the new identity on the same provider route. Hooks
 that append to the leading system message preserve the generated identity and
 their added instructions, including when the provider needs a single system
-message.
+message. Built-in CLI instructions and MCP guidance also preserve identity
+when the imported leading system entry contains only tool declarations.
 
 Native sessions record generated model section changes on the active branch,
 including sessions resumed from imported Pi system transcripts. Providers
