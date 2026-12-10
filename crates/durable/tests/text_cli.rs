@@ -1709,3 +1709,243 @@ fn rpc_session_name_is_sanitized_and_retained_on_reopen() {
         std::io::ErrorKind::WouldBlock
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn foreground_child_tool_opt_in_exposes_running_and_finished_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::write(workspace.join("secret.txt"), "SECRET_NOT_ALLOWED").unwrap();
+    let gate = workspace.join("release");
+    let db = dir.path().join("child-tools.sqlite");
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}/v1/responses", listener.local_addr().unwrap());
+    let provider = thread::spawn(move || {
+        for index in 0..5 {
+            let (mut socket, request) = read_fixture_request(&listener, Duration::from_secs(30));
+            let names = request["tools"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|tool| tool["name"].as_str())
+                .collect::<Vec<_>>();
+            if (1..=3).contains(&index) {
+                assert_eq!(names, ["bash"], "{request}");
+            } else {
+                assert!(names.contains(&"subagent"), "{request}");
+            }
+            let output = match index {
+                0 => {
+                    json!({"type":"function_call","id":"fc_parent","call_id":"call_parent","name":"subagent","arguments":"{\"task\":\"run child\"}"})
+                }
+                1 => {
+                    json!({"type":"function_call","id":"fc_forbidden","call_id":"call_forbidden","name":"read","arguments":"{\"path\":\"secret.txt\"}"})
+                }
+                2 => {
+                    let input = request["input"].to_string();
+                    assert!(input.contains("unavailable"), "{request}");
+                    assert!(!input.contains("SECRET_NOT_ALLOWED"), "{request}");
+                    json!({"type":"function_call","id":"fc_child","call_id":"call_child","name":"bash","arguments":"{\"command\":\"printf CHILD_RUNNING; n=0; while [ ! -f release ] && [ $n -lt 600 ]; do n=$((n+1)); sleep 0.05; done; test -f release && printf CHILD_FINISHED\"}"})
+                }
+                3 => {
+                    json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"child answer"}]})
+                }
+                _ => {
+                    json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"parent answer"}]})
+                }
+            };
+            let mut events = Vec::new();
+            if index < 3 {
+                let mut added = output.clone();
+                added["arguments"] = json!("");
+                events.push(
+                    json!({"type":"response.output_item.added","output_index":0,"item":added}),
+                );
+                events.push(json!({"type":"response.function_call_arguments.delta","output_index":0,"item_id":output["id"],"delta":output["arguments"]}));
+            } else {
+                let text = if index == 3 {
+                    "child answer"
+                } else {
+                    "parent answer"
+                };
+                events.push(
+                    json!({"type":"response.output_text.delta","output_index":0,"delta":text}),
+                );
+            }
+            events.push(json!({"type":"response.completed","response":{"status":"completed","output":[output]}}));
+            let body: String = events
+                .into_iter()
+                .map(|event| format!("data: {event}\n\n"))
+                .collect();
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
+    let mut rpc = Command::new(env!("CARGO_BIN_EXE_pi-rs-durable"))
+        .env("OPENAI_API_KEY", "fixture-key")
+        .arg("--db")
+        .arg(&db)
+        .args([
+            "--endpoint",
+            &endpoint,
+            "--model",
+            "fixture",
+            "--rpc",
+            "--foreground-child-tool",
+            "bash",
+            "--coding-tools",
+        ])
+        .arg(&workspace)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = rpc.stdin.take().unwrap();
+    let stdout = BufReader::new(rpc.stdout.take().unwrap());
+    let (send, receive) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        for line in stdout.lines() {
+            let frame: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            if send.send(frame).is_err() {
+                break;
+            }
+        }
+    });
+    let next = |rpc: &mut std::process::Child| {
+        receive
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap_or_else(|error| {
+                let _ = rpc.kill();
+                let _ = rpc.wait();
+                panic!("RPC timed out: {error}")
+            })
+    };
+    writeln!(stdin, "{}", json!({"type":"get_state","id":"root"})).unwrap();
+    let root = next(&mut rpc)["data"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    writeln!(stdin, "{}", json!({"type":"prompt","message":"delegate"})).unwrap();
+    let child = loop {
+        let frame = next(&mut rpc);
+        assert_ne!(frame["type"], "agent_end", "{frame}");
+        if frame["type"] == "durable_foreground_subagents" {
+            break frame["conversationIds"][0].clone();
+        }
+    };
+    let deadline = Instant::now() + Duration::from_secs(25);
+    let mut count = 0;
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "child tool progress not observed"
+        );
+        count += 1;
+        let id = format!("poll-{count}");
+        writeln!(
+            stdin,
+            "{}",
+            json!({"type":"get_foreground_subagent","conversationId":child,"id":id})
+        )
+        .unwrap();
+        let frame = loop {
+            let frame = next(&mut rpc);
+            if frame["id"] == id {
+                break frame;
+            }
+        };
+        assert_eq!(frame["success"], true, "{frame}");
+        if frame["data"]["toolProgress"]["state"] == "running"
+            && frame["data"]["toolProgress"]["partial"]["content"]
+                .to_string()
+                .contains("CHILD_RUNNING")
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    std::fs::write(&gate, b"go").unwrap();
+    loop {
+        let frame = next(&mut rpc);
+        if frame["type"] == "agent_end" {
+            assert_eq!(frame["success"], true, "{frame}");
+            break;
+        }
+    }
+    writeln!(
+        stdin,
+        "{}",
+        json!({"type":"get_foreground_subagent","conversationId":child,"id":"done"})
+    )
+    .unwrap();
+    let frame = loop {
+        let frame = next(&mut rpc);
+        if frame["id"] == "done" {
+            break frame;
+        }
+    };
+    assert!(
+        frame["data"]["messages"]
+            .to_string()
+            .contains("CHILD_FINISHED"),
+        "{frame}"
+    );
+    assert!(
+        frame["data"]["messages"]
+            .to_string()
+            .contains("child answer"),
+        "{frame}"
+    );
+    drop(stdin);
+    let output = rpc.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    reader.join().unwrap();
+    provider.join().unwrap();
+    let mismatch = Command::new(env!("CARGO_BIN_EXE_pi-rs-durable"))
+        .env("OPENAI_API_KEY", "fixture-key")
+        .arg("--db")
+        .arg(&db)
+        .args([
+            "--endpoint",
+            &endpoint,
+            "--conversation",
+            &root,
+            "--rpc",
+            "--coding-tools",
+        ])
+        .arg(&workspace)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!mismatch.status.success());
+    assert!(String::from_utf8_lossy(&mismatch.stderr).contains("different provider route"));
+    let resumed = Command::new(env!("CARGO_BIN_EXE_pi-rs-durable"))
+        .env("OPENAI_API_KEY", "fixture-key")
+        .arg("--db")
+        .arg(&db)
+        .args([
+            "--endpoint",
+            &endpoint,
+            "--conversation",
+            &root,
+            "--rpc",
+            "--foreground-child-tool",
+            "bash",
+            "--coding-tools",
+        ])
+        .arg(&workspace)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        resumed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+}

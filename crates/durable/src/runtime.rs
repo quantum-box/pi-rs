@@ -5706,6 +5706,14 @@ impl Harness {
     /// Acquire ownership and recover persisted phases without executing them.
     /// This lets an operator inspect blocked or failing conversations.
     pub fn open_paused(path: impl AsRef<Path>, options: Options) -> Result<Self, Error> {
+        Self::open_paused_checked(path, options, |_| Ok(()))
+    }
+
+    fn open_paused_checked(
+        path: impl AsRef<Path>,
+        options: Options,
+        check: impl FnOnce(&Self) -> Result<(), Error>,
+    ) -> Result<Self, Error> {
         if options.restart_limit == 0 || options.max_turns == 0 {
             return Err(Error::Invalid("limits must be positive".into()));
         }
@@ -5761,6 +5769,7 @@ impl Harness {
             activity: Default::default(),
             clock: Arc::new(wall_time_millis),
         };
+        check(&harness)?;
         harness.recover()?;
         Ok(harness)
     }
@@ -24721,6 +24730,28 @@ impl Scheduler {
         adapter: Arc<dyn crate::model::ProviderAdapter>,
     ) -> Result<Self, Error> {
         Self::open_paused_configured(path, options, Some(adapter))
+    }
+
+    /// Validate the selected saved conversation after acquiring ownership and
+    /// before recovering any conversations or scheduling work.
+    pub fn open_paused_validating_conversation(
+        path: impl AsRef<Path>,
+        options: Options,
+        adapter: Option<Arc<dyn crate::model::ProviderAdapter>>,
+        id: Uuid,
+        check: impl FnOnce(&Conversation) -> Result<(), Error>,
+    ) -> Result<Self, Error> {
+        tokio::runtime::Handle::try_current()
+            .map_err(|_| Error::Invalid("scheduler requires a Tokio runtime".into()))?;
+        let mut harness = Harness::open_paused_checked(path, options, |harness| {
+            check(&harness.conversation(id)?)
+        })?;
+        if let Some(adapter) = adapter {
+            harness.install_provider_adapter(adapter)?;
+        }
+        let mut scheduler = Self::with_harness(harness, None, Vec::new());
+        scheduler.start_reporter();
+        Ok(scheduler)
     }
 
     fn open_paused_configured(

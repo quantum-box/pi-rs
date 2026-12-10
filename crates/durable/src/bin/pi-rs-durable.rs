@@ -56,6 +56,9 @@ struct Args {
     /// Enable foreground subagents using the conversation's model.
     #[arg(long)]
     foreground_subagent: bool,
+    /// Allow this coding tool in foreground children; repeat for each tool.
+    #[arg(long, value_parser = ["read", "write", "edit", "bash"], requires = "coding_tools")]
+    foreground_child_tool: Vec<String>,
     #[arg(required_unless_present = "rpc")]
     prompt: Option<String>,
 }
@@ -124,6 +127,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         Vec::new()
     };
+    if !args.foreground_child_tool.is_empty() {
+        suffix.push_str(&format!(
+            "|foreground-child-tools-v1:{:x}",
+            Sha256::digest(serde_json::to_vec(&args.foreground_child_tool)?)
+        ));
+    }
     let adapter = OpenAiResponsesAdapter::new(&args.endpoint, key)
         .ok()
         .map(|adapter| Arc::new(adapter.with_model_route_suffix(suffix.clone())));
@@ -141,9 +150,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         max_turns: if model.has_coding_tools { 32 } else { 4 },
         uncertain_policy: UncertainPolicy::RequireReconciliation,
     };
-    let mut scheduler = match adapter {
-        Some(adapter) => Scheduler::open_paused_with_provider_adapter(&args.db, options, adapter)?,
-        None => Scheduler::open_paused(&args.db, options)?,
+    let mut scheduler = match (args.conversation, adapter) {
+        (Some(id), adapter) => Scheduler::open_paused_validating_conversation(
+            &args.db,
+            options,
+            adapter.map(|adapter| adapter as Arc<dyn pi_rs_durable::model::ProviderAdapter>),
+            id,
+            |state| {
+                model
+                    .provider_model(&state.config.model)
+                    .map(|_| ())
+                    .map_err(|error| pi_rs_durable::runtime::Error::Invalid(error.to_string()))
+            },
+        )?,
+        (None, Some(adapter)) => {
+            Scheduler::open_paused_with_provider_adapter(&args.db, options, adapter)?
+        }
+        (None, None) => Scheduler::open_paused(&args.db, options)?,
     };
 
     let id = match args.conversation {
@@ -165,17 +188,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     model.provider_model(&state.config.model)?;
     let foreground = pi_rs_durable::foreground_subagent::extension_name(id);
     let already_selected = state.extensions.contains(&foreground);
-    let driver = if args.foreground_subagent || already_selected {
-        let driver = scheduler.start_foreground_subagent(id, state.config, Some(Vec::new()))?;
-        if !already_selected {
-            let mut extensions = state.extensions;
-            extensions.push(foreground);
-            scheduler.select_extensions(id, extensions)?;
-        }
-        Some(driver)
-    } else {
-        None
-    };
+    let driver =
+        if args.foreground_subagent || already_selected || !args.foreground_child_tool.is_empty() {
+            let driver = scheduler.start_foreground_subagent(
+                id,
+                state.config,
+                Some(args.foreground_child_tool.clone()),
+            )?;
+            if !already_selected {
+                let mut extensions = state.extensions;
+                extensions.push(foreground);
+                scheduler.select_extensions(id, extensions)?;
+            }
+            Some(driver)
+        } else {
+            None
+        };
 
     let result = run(&mut scheduler, id, &model, args).await;
     let shutdown = scheduler.shutdown().await;
