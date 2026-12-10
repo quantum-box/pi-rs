@@ -3582,7 +3582,7 @@ pub struct ProgressHistoryFrame {
 
 #[cfg(test)]
 thread_local! {
-    pub(crate) static PROGRESS_PAGE_READ_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
+    pub(crate) static PROGRESS_PAGE_READ_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
 fn decode_progress_history_frame(
