@@ -723,11 +723,12 @@ fn spawn_child_pty(command: &mut Command) -> (File, File, Process) {
 fn durable_delayed_history_preserves_messages_and_startup_warning() {
     use std::os::unix::fs::PermissionsExt;
 
-    for (mode, invalid_keys, legacy) in [
-        ("regular", true, false),
-        ("regular", false, false),
-        ("fullscreen", true, false),
-        ("regular", true, true),
+    for (mode, theme, invalid_keys, legacy) in [
+        ("regular", "dark", true, false),
+        ("regular", "dark", false, false),
+        ("fullscreen", "dark", true, false),
+        ("regular", "dark", true, true),
+        ("regular", "system", true, false),
     ] {
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("home");
@@ -739,7 +740,7 @@ fn durable_delayed_history_preserves_messages_and_startup_warning() {
         .unwrap();
         std::fs::write(
             home.join("settings.json"),
-            serde_json::json!({"tuiMode": mode, "quietStartup": true, "theme": "dark"}).to_string(),
+            serde_json::json!({"tuiMode": mode, "quietStartup": true, "theme": theme}).to_string(),
         )
         .unwrap();
         let binary = root.path().join("pi");
@@ -818,6 +819,11 @@ for line in sys.stdin:
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(ready.exists(), "mock companion did not return state");
+        if theme == "system" {
+            // This PTY sends no color replies. Keep history gated past the
+            // startup color timeout so any fallback repaint is observable.
+            std::thread::sleep(Duration::from_millis(150));
+        }
         std::fs::write(&gate, b"go").unwrap();
         output_until(&mut master, |text| {
             if mode == "regular" {
