@@ -130,8 +130,8 @@ the message as `{ role: 'user_with_images', content: text, images }`.
 The gateway must map it to an image-capable provider request. Image data
 counts toward browser storage quotas and the 8 MiB Fetch request limit,
 including when the history is sent again. Use a gateway that can apply any
-model-specific image resizing. The interactive browser preview currently
-accepts text.
+model-specific image resizing. The [browser preview](../examples/browser-preview/README.md)
+offers image attachments for its OpenAI Responses connection.
 
 ## Session tree
 
