@@ -66,6 +66,13 @@ impl Model {
         matches!(self.status.value.as_str(), "loaded" | "sleeping")
     }
 
+    fn download_complete(&self) -> bool {
+        matches!(
+            self.status.value.as_str(),
+            "unloaded" | "loaded" | "sleeping"
+        )
+    }
+
     fn selectable(&self, autoload: bool) -> bool {
         self.is_loaded() || (autoload && self.status.value == "unloaded" && !self.status.failed)
     }
@@ -457,14 +464,21 @@ impl<'a> RouterModels<'a> {
         progress: &tokio::sync::watch::Sender<String>,
     ) -> Result<DownloadOutcome> {
         let (events, observed) = tokio::sync::watch::channel(DownloadEvents::default());
-        let watcher = self.watch_model(id, |payload| match payload["event"].as_str() {
-            Some("download_finished") => events.send_modify(|event| event.finished = true),
-            Some("download_failed") => events.send_modify(|event| event.failed = true),
-            Some("download_progress") => {
-                events.send_modify(|event| event.started = true);
-                download_progress(&payload["data"], progress);
-            }
-            _ => {}
+        let watcher = self.watch_model(id, |payload| {
+            let terminal = match payload["event"].as_str() {
+                Some("download_finished") => DownloadEvent::Finished,
+                Some("download_failed") if payload["data"]["stopped"].as_bool() == Some(true) => {
+                    DownloadEvent::Stopped
+                }
+                Some("download_failed") => DownloadEvent::Failed,
+                Some("download_progress") => {
+                    events.send_modify(|event| event.started = true);
+                    download_progress(&payload["data"], progress);
+                    return;
+                }
+                _ => return,
+            };
+            events.send_modify(|event| event.terminal = Some(terminal));
         });
 
         let wait = async {
@@ -477,19 +491,30 @@ impl<'a> RouterModels<'a> {
                     polls += 1;
                     let target = models.data.iter().find(|model| model.id == id);
                     let event = *observed.borrow();
-                    if event.failed || target.is_some_and(|model| model.status.failed) {
-                        return Err(Error::Model("llama.cpp download failed".into()));
+                    let downloading =
+                        target.is_some_and(|model| model.status.value == "downloading");
+                    if let Some(outcome) = event.outcome(target)?
+                        && (outcome != DownloadOutcome::Downloaded || !downloading)
+                    {
+                        return Ok(outcome);
                     }
-                    if let Some(model) = target.filter(|model| model.status.value == "downloading")
-                    {
-                        saw_downloading = true;
-                        if let Some(value) = &model.status.progress {
-                            download_progress(value, progress);
+                    if let Some(model) = target {
+                        let observed_download = event.started || saw_downloading || polls >= 2;
+                        match model.status.value.as_str() {
+                            "downloading" => {
+                                saw_downloading = true;
+                                if let Some(value) = &model.status.progress {
+                                    download_progress(value, progress);
+                                }
+                            }
+                            "incomplete" if observed_download => {
+                                return Ok(DownloadOutcome::Incomplete);
+                            }
+                            _ if observed_download && model.download_complete() => {
+                                return Ok(DownloadOutcome::Downloaded);
+                            }
+                            _ => {}
                         }
-                    } else if event.finished
-                        || (target.is_some() && (event.started || saw_downloading || polls >= 2))
-                    {
-                        return Ok(DownloadOutcome::Downloaded);
                     }
                     tokio::time::sleep(Duration::from_millis(500)).await;
                 }
@@ -502,22 +527,9 @@ impl<'a> RouterModels<'a> {
                     if result.is_err() {
                         return polling.await;
                     }
-                    let models = self.list(timeout, false).await?;
-                    let target = models.data.iter().find(|model| model.id == id);
-                    if observed.borrow().failed || target.is_some_and(|model| model.status.failed) {
-                        return Err(Error::Model("llama.cpp download failed".into()));
-                    }
-                    // A completed model may already be in use. Unload only the
-                    // admitted download while pending or actively downloading.
-                    if observed.borrow().finished
-                        || target.is_some_and(|model| model.status.value != "downloading")
-                    {
-                        return Ok(DownloadOutcome::Downloaded);
-                    }
-                    tokio::time::timeout(timeout, self.change_and_wait(LlamaRouterAction::Unload, id, timeout))
+                    tokio::time::timeout(timeout, self.pause_download(id, timeout, &observed))
                         .await
-                        .map_err(|_| Error::Model("Timed out stopping the llama.cpp download".into()))??;
-                    Ok(DownloadOutcome::Stopped)
+                        .map_err(|_| Error::Model("Timed out stopping the llama.cpp download".into()))?
                 }
             }
         };
@@ -526,6 +538,51 @@ impl<'a> RouterModels<'a> {
             biased;
             _ = watcher => wait.await,
             result = &mut wait => result,
+        }
+    }
+
+    async fn pause_download(
+        &self,
+        id: &str,
+        timeout: Duration,
+        events: &tokio::sync::watch::Receiver<DownloadEvents>,
+    ) -> Result<DownloadOutcome> {
+        let models = self.list(timeout, false).await?;
+        let target = models.data.iter().find(|model| model.id == id);
+        if let Some(outcome) = events.borrow().outcome(target)? {
+            return Ok(outcome);
+        }
+        match target.map(|model| model.status.value.as_str()) {
+            Some("downloading") => {}
+            Some("incomplete") => return Ok(DownloadOutcome::Incomplete),
+            _ if target.is_some_and(Model::download_complete) => {
+                return Ok(DownloadOutcome::Downloaded);
+            }
+            _ => {
+                return Err(Error::Model(
+                    "No active download for the exact model ID".into(),
+                ));
+            }
+        }
+        // The unload endpoint can resolve aliases. Send this POST only for an
+        // exact catalog ID that a fresh read still reports as downloading.
+        self.post(llama_cpp::endpoint(&self.endpoint, "unload"), id, timeout)
+            .await?;
+        loop {
+            let models = self.list(timeout, false).await?;
+            let target = models.data.iter().find(|model| model.id == id);
+            if let Some(outcome) = events.borrow().outcome(target)? {
+                return Ok(outcome);
+            }
+            if let Some(model) = target {
+                if model.status.value == "incomplete" {
+                    return Ok(DownloadOutcome::Stopped);
+                }
+                if model.download_complete() {
+                    return Ok(DownloadOutcome::Downloaded);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
 
@@ -553,16 +610,39 @@ impl<'a> RouterModels<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum DownloadEvent {
+    Finished,
+    Failed,
+    Stopped,
+}
+
 #[derive(Clone, Copy, Default)]
 struct DownloadEvents {
     started: bool,
-    finished: bool,
-    failed: bool,
+    terminal: Option<DownloadEvent>,
 }
 
+impl DownloadEvents {
+    fn outcome(self, target: Option<&Model>) -> Result<Option<DownloadOutcome>> {
+        if matches!(self.terminal, Some(DownloadEvent::Stopped)) {
+            return Ok(Some(DownloadOutcome::Stopped));
+        }
+        if matches!(self.terminal, Some(DownloadEvent::Failed))
+            || target.is_some_and(|model| model.status.failed)
+        {
+            return Err(Error::Model("llama.cpp download failed".into()));
+        }
+        Ok(matches!(self.terminal, Some(DownloadEvent::Finished))
+            .then_some(DownloadOutcome::Downloaded))
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub(super) enum DownloadOutcome {
     Downloaded,
     Stopped,
+    Incomplete,
 }
 
 fn download_progress(data: &Value, progress: &tokio::sync::watch::Sender<String>) {
@@ -808,6 +888,165 @@ mod tests {
     use super::*;
     use serde_json::json;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    async fn download_request(
+        listener: &tokio::net::TcpListener,
+    ) -> (BufReader<tokio::net::TcpStream>, String, Option<Value>) {
+        let (socket, _) = tokio::time::timeout(TIMEOUT, listener.accept())
+            .await
+            .expect("expected a router request")
+            .unwrap();
+        let mut stream = BufReader::new(socket);
+        let mut request = String::new();
+        stream.read_line(&mut request).await.unwrap();
+        let mut line = String::new();
+        let mut length = 0;
+        let mut authorized = false;
+        loop {
+            line.clear();
+            assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            authorized |= line
+                .trim_end()
+                .eq_ignore_ascii_case("authorization: Bearer fixture");
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        assert!(authorized);
+        let mut body = vec![0; length];
+        stream.read_exact(&mut body).await.unwrap();
+        let body = (!body.is_empty()).then(|| serde_json::from_slice(&body).unwrap());
+        (stream, request.trim_end().to_owned(), body)
+    }
+
+    async fn download_reply(
+        mut stream: BufReader<tokio::net::TcpStream>,
+        status: &str,
+        body: &Value,
+    ) {
+        let body = body.to_string();
+        stream
+            .write_all(
+                format!(
+                    "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len(),
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn pauses_only_an_exact_downloading_id_and_accepts_incomplete_after_the_stop() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let root =
+            Url::parse(&format!("http://{}/router", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move {
+            let get = "GET /router/models HTTP/1.1";
+            let alias = json!({
+                "id":"org/other", "aliases":["org/selected"], "status":{"value":"loaded"}
+            });
+            let row = |status| json!({"id":"org/selected","status":{"value":status}});
+            for (expected, expected_body, response) in [
+                (get, None, json!({"data":[alias]})),
+                (get, None, json!({"data":[row("loaded")]})),
+                (get, None, json!({"data":[row("incomplete")]})),
+                (get, None, json!({"data":[row("downloading")]})),
+                (
+                    "POST /router/models/unload HTTP/1.1",
+                    Some(json!({"model":"org/selected"})),
+                    json!({}),
+                ),
+                (get, None, json!({"data":[row("incomplete")]})),
+            ] {
+                let (stream, request, body) = download_request(&listener).await;
+                assert_eq!((request.as_str(), body), (expected, expected_body));
+                download_reply(stream, "200 OK", &response).await;
+            }
+        });
+        let client = Client::builder().no_proxy().build().unwrap();
+        let router = RouterModels::new(&client, &root, Some("fixture"));
+        let (_events, observed) = tokio::sync::watch::channel(DownloadEvents::default());
+
+        let result = router
+            .pause_download("org/selected", TIMEOUT, &observed)
+            .await;
+        assert!(matches!(result, Err(Error::Model(message)) if message.contains("exact model ID")));
+        for expected in [
+            DownloadOutcome::Downloaded,
+            DownloadOutcome::Incomplete,
+            DownloadOutcome::Stopped,
+        ] {
+            let result = router
+                .pause_download("org/selected", TIMEOUT, &observed)
+                .await
+                .unwrap();
+            assert_eq!(result, expected);
+        }
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn incomplete_download_without_sse_never_completes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let root =
+            Url::parse(&format!("http://{}/router", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move {
+            let mut watch = download_request(&listener).await;
+            let mut start = download_request(&listener).await;
+            if watch.1.starts_with("POST ") {
+                std::mem::swap(&mut watch, &mut start);
+            }
+            assert_eq!(
+                (watch.1.as_str(), watch.2),
+                ("GET /router/models/sse HTTP/1.1", None)
+            );
+            assert_eq!(
+                (start.1.as_str(), start.2),
+                (
+                    "POST /router/models HTTP/1.1",
+                    Some(json!({"model":"org/selected"}))
+                )
+            );
+            download_reply(watch.0, "404 Not Found", &json!({})).await;
+            download_reply(start.0, "200 OK", &json!({})).await;
+            for _ in 0..2 {
+                let (stream, request, body) = download_request(&listener).await;
+                assert_eq!(
+                    (request.as_str(), body),
+                    ("GET /router/models HTTP/1.1", None)
+                );
+                download_reply(
+                    stream,
+                    "200 OK",
+                    &json!({"data":[
+                        {"id":"org/selected","status":{"value":"incomplete"}},
+                        {"id":"org/other","status":{"value":"loaded"}}
+                    ]}),
+                )
+                .await;
+            }
+        });
+        let client = Client::builder().no_proxy().build().unwrap();
+        let router = RouterModels::new(&client, &root, Some("fixture"));
+        let (_stop, stopped) = tokio::sync::oneshot::channel();
+        let (progress, _updates) = tokio::sync::watch::channel(String::new());
+        let result = tokio::time::timeout(
+            TIMEOUT,
+            router.download_and_wait("org/selected", TIMEOUT, stopped, &progress),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result, DownloadOutcome::Incomplete);
+        server.await.unwrap();
+    }
 
     #[test]
     fn saved_router_credential_overrides_environment_without_crossing_endpoints() {

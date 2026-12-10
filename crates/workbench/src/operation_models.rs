@@ -1504,7 +1504,8 @@ impl LlamaRouter {
         let feedback = result
             .map(|outcome| match outcome {
                 DownloadOutcome::Downloaded => format!("Downloaded {id}"),
-                DownloadOutcome::Stopped => format!("Stopped download of {id}"),
+                DownloadOutcome::Stopped => format!("Paused download of {id}"),
+                DownloadOutcome::Incomplete => format!("Download incomplete for {id}"),
             })
             .map_err(|error| Error::Model(format!("Download {id} · {error}")));
         let rows = router.status(reload).await.map_err(|error| {

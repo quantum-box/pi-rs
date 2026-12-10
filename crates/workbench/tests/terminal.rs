@@ -1258,11 +1258,17 @@ fn llama_hub_download_confirms_start_and_stop_and_refreshes_the_selected_target(
                     }
                     path if path == stop && !complete => {
                         assert_eq!(body, Some(json!({"model":model})));
+                        write!(
+                            stream,
+                            "data: {}\n\n",
+                            json!({"event":"download_failed","model":model,"data":{"stopped":true}})
+                        )
+                        .unwrap();
                         reply(socket, "application/json", "{}");
-                        for _ in 0..2 {
+                        for status in ["downloading", "incomplete"] {
                             let (socket, route, body) = next(&listener);
                             assert_eq!((route.as_str(), body), (get, None));
-                            catalog(socket, None);
+                            catalog(socket, Some((model, status)));
                         }
                         break;
                     }
@@ -1362,7 +1368,9 @@ fn llama_hub_download_confirms_start_and_stop_and_refreshes_the_selected_target(
     });
     master.write_all(b"\x1b[B\r").unwrap();
     wait_for_widget_frame(&mut master, |frame| {
-        frame.contains("Stopped download of org/stop-model") && frame.contains("other-live")
+        frame.contains("Paused download of org/stop-model")
+            && frame.contains("incomplete")
+            && frame.contains("other-live")
     });
     server.join().unwrap();
 }

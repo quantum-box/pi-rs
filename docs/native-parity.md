@@ -6886,8 +6886,11 @@ and opens the selected repository in the same editable input. A separate
 confirmation starts the router download with `POST /models` and the exact
 model ID. The picker uses selected-model SSE progress and catalog polling,
 then reloads the catalog on completion. Escape opens a stop confirmation
-for the current download. Confirming sends `POST /models/unload` for that
-target while its download is pending or active.
+for the current download. Workbench checks the exact model ID in a fresh
+catalog and sends `POST /models/unload` only while that row is `downloading`.
+The router retains partial files when it pauses a download. Workbench
+recognizes the stopped SSE result or the `incomplete` row after a confirmed
+stop. An `incomplete` row on its own is reported as incomplete.
 
 The router uses its own Hub access to fetch files. The optional `HF_TOKEN`
 environment value authenticates search on `https://huggingface.co` and stays
