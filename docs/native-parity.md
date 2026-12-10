@@ -5765,8 +5765,10 @@ and the final answer. [Generate Content API](https://ai.google.dev/api/generate-
 A custom `models.json` provider can set `api` to `google-interactions`,
 `baseUrl` to `https://generativelanguage.googleapis.com/v1beta`, and list
 its models explicitly. Workbench uses the existing key configuration for
-that provider. Set `thinkingLevelMap` on a model to advertise its supported
-levels in Workbench. An omitted level uses the API's model default.
+that provider. Hydrogen and Neon support low through xhigh, Carbon supports
+low through high, and Gemini 3.5 Flash-Lite supports minimal through high.
+An omitted or out-of-range level for these models clamps as in Pi. Other
+models can declare their levels through `thinkingLevelMap`.
 
 The Rust Google adapter also accepts a caller-supplied bearer access token
 through `Google::new(base_url, token)?.with_interactions(true)?` for Pi's
@@ -5777,8 +5779,10 @@ Both auth routes were exercised against loopback with synthetic credentials.
 Google account access, entitlement, and live model behavior remain unverified.
 
 Requests use `store: false` and replay text, image inputs, local function
-calls and results, and same-model, same-route thought signatures. The adapter
-streams text output, thought summaries, and local tool calls with usage.
+calls and results, and thought signatures scoped to the same model and
+canonical POST URL. Unsigned history inserts Google's sentinel before the
+first unsigned call in each assistant message. Workbench subscribers receive
+tool-call positions and end events at the provider's step boundary.
 Background or stored interactions, server-side tool output, generated media,
 and constrained sampling are outside this slice. Block-level context edits
 fall back to text and local calls without signed Interactions steps.

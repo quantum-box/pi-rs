@@ -2184,9 +2184,17 @@ impl Profiles {
 
     pub fn model(&self, provider: &Provider, id: &str) -> Option<ModelMetadata> {
         let profile = self.entries.get(provider.id());
-        let mut model = self
-            .definition(provider, id)
-            .map(|model| model.metadata.clone().with_model_defaults());
+        let adapter = self.model_adapter(provider, id);
+        let interactions_levels = (adapter == Adapter::GoogleInteractions)
+            .then(|| pi_rs::google::interactions_thinking_levels(id))
+            .flatten();
+        let mut model = self.definition(provider, id).map(|model| {
+            let mut metadata = model.metadata.clone();
+            if interactions_levels.is_some() {
+                metadata.reasoning.get_or_insert(true);
+            }
+            metadata.with_model_defaults()
+        });
         // Pi applies provider compatibility over bundled model defaults, while
         // explicitly configured models and modelOverrides take precedence.
         if let (Some(profile), Some(model)) = (profile, &mut model)
@@ -2200,7 +2208,7 @@ impl Profiles {
         };
         // A named Azure relay may declare only reasoning capability. Keep a
         // model-specific map when the same ID has one in the Azure catalog.
-        if self.model_adapter(provider, id) == Adapter::AzureResponses
+        if adapter == Adapter::AzureResponses
             && model.thinking_level_map.is_empty()
             && let Some(configured) = BUILTIN_MODELS
                 .get("azure")
@@ -2209,6 +2217,19 @@ impl Profiles {
             model
                 .thinking_level_map
                 .clone_from(&configured.metadata.thinking_level_map);
+        }
+        if let Some(levels) = interactions_levels {
+            model.reasoning.get_or_insert(true);
+            for &level in super::model_thinking_levels::LEVELS {
+                if levels.contains(&level) {
+                    model
+                        .thinking_level_map
+                        .entry(level.into())
+                        .or_insert_with(|| Some(level.into()));
+                } else {
+                    model.thinking_level_map.insert(level.into(), None);
+                }
+            }
         }
         Some(model)
     }

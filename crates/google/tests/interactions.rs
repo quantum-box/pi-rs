@@ -169,14 +169,20 @@ async fn quota_stream_replays_signed_steps_and_tool_results_on_the_next_request(
         stop(0),
         complete("completed"),
     ]);
-    let (endpoint, server) = serve(vec![(200, initial), (200, terminal)]);
+    let (endpoint, server) = serve(vec![
+        (200, initial),
+        (200, terminal.clone()),
+        (200, terminal.clone()),
+        (200, terminal.clone()),
+        (200, terminal),
+    ]);
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert("x-goog-api-key", "ignored-fixture-key".parse().unwrap());
-    let model = Google::new(&endpoint, FIXTURE_CREDENTIAL)
+    let model = Google::new(&format!("{endpoint}//"), FIXTURE_CREDENTIAL)
         .unwrap()
         .with_interactions(true)
         .unwrap()
-        .with_headers(headers)
+        .with_headers(headers.clone())
         .with_thinking(Some("xhigh"));
     assert!(model.models().await.unwrap().is_empty());
     let mut request = request();
@@ -280,8 +286,15 @@ async fn quota_stream_replays_signed_steps_and_tool_results_on_the_next_request(
             is_structured: Some(true),
         },
     ]);
-    let events: Vec<_> = model
-        .stream(request)
+    // Equivalent base URLs must share replay, even when the first request used three slashes.
+    let canonical = Google::new(endpoint.trim_end_matches('/'), FIXTURE_CREDENTIAL)
+        .unwrap()
+        .with_interactions(true)
+        .unwrap()
+        .with_headers(headers)
+        .with_thinking(Some("xhigh"));
+    let events: Vec<_> = canonical
+        .stream(request.clone())
         .await
         .unwrap()
         .try_collect()
@@ -292,8 +305,33 @@ async fn quota_stream_replays_signed_steps_and_tool_results_on_the_next_request(
             .iter()
             .any(|event| matches!(event, ModelEvent::Text(text) if text == "Done."))
     );
+
+    let mut other_model = request.clone();
+    other_model.model = "gemini-4-neon".into();
+    let other_endpoint = Google::new(&format!("{endpoint}team%2Fblue///"), FIXTURE_CREDENTIAL)
+        .unwrap()
+        .with_interactions(true)
+        .unwrap();
+    let other_auth = Google::new(&endpoint, FIXTURE_CREDENTIAL)
+        .unwrap()
+        .with_interactions(false)
+        .unwrap();
+    for (client, request) in [
+        (&canonical, other_model),
+        (&other_endpoint, request.clone()),
+        (&other_auth, request),
+    ] {
+        client
+            .stream(request)
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+    }
+
     let sent = server.join().unwrap();
-    for request in &sent {
+    for request in &sent[..2] {
         assert_eq!(
             request.line.trim(),
             "POST /v1beta/interactions:createPerUserQuota HTTP/1.1"
@@ -351,6 +389,137 @@ async fn quota_stream_replays_signed_steps_and_tool_results_on_the_next_request(
         json!({"type":"image","mime_type":"image/png","data":"YQ=="})
     );
     assert!(replay[6].get("is_error").is_none());
+    assert_eq!(sent[2].body["model"], "gemini-4-neon");
+    assert_eq!(
+        sent[3].line.trim(),
+        "POST /v1beta/team%2Fblue/interactions:createPerUserQuota HTTP/1.1"
+    );
+    assert_eq!(sent[4].line.trim(), "POST /v1beta/interactions HTTP/1.1");
+    assert!(sent[4].header("authorization").is_none());
+    for request in &sent[2..] {
+        let input = request.body["input"].as_array().unwrap();
+        assert_eq!(
+            input[2],
+            json!({"type":"thought","signature":"skip_thought_signature_validator"})
+        );
+        assert!(!input.iter().any(|step| step["signature"] == "part-two"));
+        assert_eq!(input[3]["id"], "fixture_call");
+        assert_eq!(input[4]["id"], "second_call");
+    }
+}
+
+#[tokio::test]
+async fn native_unsigned_replay_inserts_one_sentinel_before_the_first_call() {
+    let reply = frames(vec![
+        start(
+            0,
+            json!({"type":"thought","summary":[{"type":"text","text":"Inspect."}]}),
+        ),
+        stop(0),
+        start(
+            1,
+            json!({"type":"function_call","id":"first","name":"read","arguments":{}}),
+        ),
+        stop(1),
+        start(
+            2,
+            json!({"type":"function_call","id":"second","name":"read","arguments":{}}),
+        ),
+        stop(2),
+        complete("requires_action"),
+    ]);
+    let (endpoint, server) = serve(vec![
+        (200, reply),
+        (200, frames(vec![complete("completed")])),
+    ]);
+    let model = Google::new(&endpoint, FIXTURE_CREDENTIAL)
+        .unwrap()
+        .with_interactions(false)
+        .unwrap()
+        .with_thinking(Some("minimal"));
+    let mut request = request();
+    let events: Vec<_> = model
+        .stream(request.clone())
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let ModelEvent::Metadata(metadata) = &events[events.len() - 2] else {
+        panic!("expected metadata")
+    };
+    let ModelEvent::Complete { calls, .. } = &events[events.len() - 1] else {
+        panic!("expected completion")
+    };
+    request.messages.push(Message::Assistant {
+        content: String::new(),
+        calls: calls.clone(),
+        replay: metadata.replay.clone(),
+    });
+    request
+        .messages
+        .extend(calls.iter().map(|call| Message::Tool {
+            call_id: call.id.clone(),
+            content: "ok".into(),
+            is_error: false,
+            is_structured: None,
+        }));
+    model
+        .stream(request)
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let sent = server.join().unwrap();
+    assert_eq!(sent[0].body["generation_config"]["thinking_level"], "low");
+    let input = sent[1].body["input"].as_array().unwrap();
+    assert_eq!(
+        input[1],
+        json!({"type":"thought","summary":[{"type":"text","text":"Inspect."}]})
+    );
+    assert_eq!(
+        input[2],
+        json!({"type":"thought","signature":"skip_thought_signature_validator"})
+    );
+    assert_eq!(input[3]["id"], "first");
+    assert_eq!(input[4]["id"], "second");
+    assert_eq!(input[5]["call_id"], "first");
+}
+
+#[tokio::test]
+async fn pinned_models_clamp_thinking_to_their_wire_levels() {
+    let cases = [
+        ("gemini-4-hydrogen", None, "low"),
+        ("gemini-4-neon", Some("max"), "xhigh"),
+        ("gemini-4-carbon", Some("xhigh"), "high"),
+        ("gemini-3.5-flash-lite", Some("off"), "minimal"),
+    ];
+    let reply = frames(vec![complete("completed")]);
+    let (endpoint, server) = serve(vec![(200, reply); cases.len()]);
+    for (id, selected, _) in cases {
+        let client = Google::new(&endpoint, FIXTURE_CREDENTIAL)
+            .unwrap()
+            .with_interactions(false)
+            .unwrap()
+            .with_thinking(selected);
+        let mut request = request();
+        request.model = id.into();
+        client
+            .stream(request)
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+    }
+    for (request, (_, _, level)) in server.join().unwrap().iter().zip(cases) {
+        assert_eq!(request.body["generation_config"]["thinking_level"], level);
+        assert_eq!(
+            request.body["generation_config"]["thinking_summaries"],
+            "auto"
+        );
+    }
 }
 
 #[tokio::test]
@@ -422,7 +591,7 @@ async fn api_key_route_discards_foreign_signatures_and_incomplete_calls() {
     assert_eq!(request.body["input"][3]["call_id"], "old");
     assert_eq!(
         request.body["generation_config"],
-        json!({"max_output_tokens":321})
+        json!({"max_output_tokens":321,"thinking_level":"low","thinking_summaries":"auto"})
     );
 }
 

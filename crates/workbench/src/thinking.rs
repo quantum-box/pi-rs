@@ -43,6 +43,18 @@ pub(super) fn available(args: &mut Cli) -> Vec<String> {
         }
         levels
     };
+    if adapter == super::providers::Adapter::GoogleInteractions {
+        return metadata
+            .as_ref()
+            .and_then(|model| model.levels(adapter))
+            .unwrap_or_else(|| {
+                pi_rs::google::interactions_thinking_levels(&args.model)
+                    .unwrap_or(&["off"])
+                    .iter()
+                    .map(|level| (*level).into())
+                    .collect()
+            });
+    }
     if let Some(levels) = reported(args) {
         return filter_levels(levels.to_vec());
     }

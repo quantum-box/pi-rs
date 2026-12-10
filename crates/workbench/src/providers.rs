@@ -370,9 +370,12 @@ impl Provider {
                             "Workbench Google Interactions requires a Gemini API key".into(),
                         ));
                     }
-                    client = client.with_interactions(false)?;
+                    // Interactions binds replay to the canonical POST URL in the adapter.
+                    client = client
+                        .with_interactions(false)?
+                        .with_provider(self.id(), self.id());
                 }
-                if self != &Self::Google {
+                if self != &Self::Google && adapter != Adapter::GoogleInteractions {
                     client = client.with_provider(self.id(), self.replay_scope(adapter, endpoint));
                 }
                 Ok(Client::Google(client))
@@ -1212,6 +1215,18 @@ impl Client {
                         )
                         .await
                 }
+            }
+            Self::Google(client) if client.uses_interactions() => {
+                client
+                    .clone()
+                    .with_default_headers(defaults)
+                    .stream_detailed_in_session_with_identity(
+                        uuid::Uuid::nil(),
+                        uuid::Uuid::nil(),
+                        session_cache_key.unwrap_or_default(),
+                        request,
+                    )
+                    .await
             }
             Self::Deferred(client) => {
                 if client.observed {
@@ -5460,6 +5475,141 @@ mod estimation_tests {
                 .connect(adapter, endpoint, Some("fixture-token".into()), true)
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn google_interactions_workbench_emits_tool_end_before_completion() {
+        use pi_rs::{ModelToolCallUpdate, SessionBuilder};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1beta///", listener.local_addr().unwrap());
+        let (allow_completion, completion_allowed) = tokio::sync::oneshot::channel();
+        let server = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).await.unwrap();
+            assert_eq!(line.trim(), "POST /v1beta/interactions HTTP/1.1");
+            let mut length = None;
+            loop {
+                line.clear();
+                assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = Some(value.trim().parse().unwrap());
+                }
+            }
+            let mut body = vec![0; length.unwrap()];
+            socket.read_exact(&mut body).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["generation_config"]["thinking_level"], "low");
+            let steps = [
+                json!({"event_type":"step.start","index":3,"step":{"type":"thought"}}),
+                json!({"event_type":"step.stop","index":3}),
+                json!({"event_type":"step.start","index":8,"step":{"type":"model_output"}}),
+                json!({"event_type":"step.delta","index":8,"delta":{"type":"text","text":"Ready."}}),
+                json!({"event_type":"step.stop","index":8}),
+                json!({"event_type":"step.start","index":15,"step":{"type":"function_call","id":"fixture-call","name":"read","arguments":{}}}),
+                json!({"event_type":"step.delta","index":15,"delta":{"type":"arguments_delta","arguments":r#"{"path":"a"}"#}}),
+                json!({"event_type":"step.stop","index":15}),
+            ].into_iter().map(|step| format!("data: {step}\n\n")).collect::<String>();
+            let terminal = format!(
+                "data: {}\n\n",
+                json!({
+                    "event_type":"interaction.completed","interaction":{"status":"incomplete"}
+                })
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{steps}",
+                steps.len() + terminal.len()
+            );
+            socket
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
+            completion_allowed.await.unwrap();
+            socket
+                .get_mut()
+                .write_all(terminal.as_bytes())
+                .await
+                .unwrap();
+        };
+
+        let mut args = super::super::Cli::parse_from(["pi"]);
+        args.model_profiles = super::super::model_profiles::Profiles::parse(&json!({
+            "providers":{"interactions-fixture":{"api":"google-interactions","baseUrl":base,
+                "models":[{"id":"gemini-4-hydrogen","thinkingLevelMap":{"low":"low","high":"high"}}]
+            }}
+        }))
+        .unwrap();
+        args.provider = args
+            .model_profiles
+            .provider("interactions-fixture")
+            .unwrap();
+        args.model = "gemini-4-hydrogen".into();
+        // A partial map inherits the pinned bounds. A stale cached level must not escape them.
+        args.thinking_profile = Some((args.model.clone(), vec!["minimal".into()], Some(true)));
+        assert_eq!(
+            super::super::thinking::available(&mut args),
+            ["low", "medium", "high", "xhigh"]
+        );
+        args.thinking = Some("minimal".into());
+        let endpoint = args.model_profiles.endpoint(&args.provider);
+        let client = args
+            .provider
+            .connect(
+                Adapter::GoogleInteractions,
+                endpoint,
+                Some("fixture-key".into()),
+                false,
+            )
+            .unwrap()
+            .with_model_options(&args, false)
+            .unwrap();
+        let model = super::super::image_policy::WorkbenchModel {
+            strict_policy: None,
+            client,
+            block_images: false,
+            supports_images: None,
+            session_affinity: &[],
+            price: None,
+        };
+        let mut session = SessionBuilder::new(Arc::new(model), &args.model)
+            .in_memory()
+            .unwrap();
+        let mut events = session.subscribe_model_tool_calls();
+        let observe = async {
+            let start = events.recv().await.unwrap();
+            let delta = events.recv().await.unwrap();
+            let end = events.recv().await.unwrap();
+            for event in [&start, &delta, &end] {
+                assert_eq!(event.request_id, start.request_id);
+                assert_eq!((event.index, event.content_index), (0, 2));
+            }
+            assert!(
+                matches!(&start.update, ModelToolCallUpdate::Start { id, name }
+                if id == "fixture-call" && name == "read")
+            );
+            assert!(
+                matches!(&delta.update, ModelToolCallUpdate::Delta { arguments, .. }
+                if arguments == r#"{"path":"a"}"#)
+            );
+            assert!(matches!(&end.update, ModelToolCallUpdate::End { call }
+                if call.id == "fixture-call" && call.arguments == r#"{"path":"a"}"#));
+            allow_completion.send(()).unwrap();
+        };
+        let (answer, _, _) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(session.prompt("Test"), server, observe)
+        })
+        .await
+        .unwrap();
+        assert_eq!(answer.unwrap(), "Ready.");
     }
 
     #[tokio::test]

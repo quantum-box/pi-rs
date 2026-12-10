@@ -1,6 +1,8 @@
 //! Native Google Gemini Generate Content, Interactions and model catalog support.
 
 mod interactions;
+
+pub use interactions::interactions_thinking_levels;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;

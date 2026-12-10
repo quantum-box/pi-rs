@@ -17,22 +17,23 @@ const REPLAY_ORIGIN: &str = "pi-rs:google-interactions-origin";
 const SKIP_THOUGHT_SIGNATURE: &str = "skip_thought_signature_validator";
 
 impl Google {
-    fn interactions_resource(&self) -> &'static str {
-        if self.bearer.is_some() {
+    fn interactions_url(&self) -> reqwest::Url {
+        let resource = if self.bearer.is_some() {
             "interactions:createPerUserQuota"
         } else {
             "interactions"
-        }
+        };
+        let mut url = self.endpoint.clone();
+        let path = format!("{}/{}", url.path().trim_end_matches('/'), resource);
+        url.set_path(&path);
+        url
     }
 
-    fn interactions_identity(&self, model: &str) -> ResolvedModelIdentity {
+    fn interactions_identity(&self, model: &str, url: &reqwest::Url) -> ResolvedModelIdentity {
         let scope = pi_rs_core::endpoint_replay_scope(
-            &format!("google-interactions:{}", self.replay_scope),
-            &format!(
-                "{}/{}",
-                self.endpoint.as_str().trim_end_matches('/'),
-                self.interactions_resource()
-            ),
+            // Earlier draft identities could hash a different path from the one sent.
+            &format!("google-interactions-v2:{}", self.replay_scope),
+            url.as_str(),
         );
         identity(&scope, model)
     }
@@ -47,7 +48,9 @@ impl Google {
             Message::Assistant {
                 replay: Some(replay),
                 ..
-            } if replay.identity == self.interactions_identity(model_id(&request.model))
+            } if replay.identity
+                == self
+                    .interactions_identity(model_id(&request.model), &self.interactions_url())
                 && replay.supports_api(API) =>
             {
                 visible.max(pi_rs_core::estimate_replay_tokens(&replay.blocks))
@@ -65,21 +68,19 @@ impl Google {
         if !valid_model_id(model) {
             return Err(Error::Config("invalid Google Gemini model ID".into()));
         }
-        let replay_identity = self.interactions_identity(model);
+        let url = self.interactions_url();
+        let replay_identity = self.interactions_identity(model, &url);
         let thinking = (self.reasoning_supported != Some(false))
             .then(|| {
-                self.thinking
-                    .as_deref()
-                    .filter(|level| *level != "off")
-                    .or(self.disabled_thinking_fallback.as_deref())
+                resolve_thinking_level(
+                    model,
+                    self.thinking
+                        .as_deref()
+                        .or(self.disabled_thinking_fallback.as_deref()),
+                )
             })
             .flatten();
         let body = request_body(&request, &replay_identity, thinking)?;
-        let mut url = self.endpoint.clone();
-        url.path_segments_mut()
-            .expect("HTTP base URL")
-            .pop_if_empty()
-            .push(self.interactions_resource());
         let mut last_progress = None;
         report_progress(
             &self.progress,
@@ -222,6 +223,58 @@ fn function_call(call: &ToolCall, arguments: Value) -> Value {
     json!({"type":"function_call","id":call.id,"name":call.name,"arguments":arguments})
 }
 
+// Pi's Google AI Ultra models share these wire limits with the public route.
+pub fn interactions_thinking_levels(model: &str) -> Option<&'static [&'static str]> {
+    match model_id(model) {
+        "gemini-4-hydrogen" | "gemini-4-neon" => Some(&["low", "medium", "high", "xhigh"]),
+        "gemini-4-carbon" => Some(&["low", "medium", "high"]),
+        "gemini-3.5-flash-lite" => Some(&["minimal", "low", "medium", "high"]),
+        _ => None,
+    }
+}
+
+fn resolve_thinking_level(model: &str, requested: Option<&str>) -> Option<&'static str> {
+    const LEVELS: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+    let requested = requested.unwrap_or("off");
+    let index = LEVELS
+        .iter()
+        .position(|level| level.eq_ignore_ascii_case(requested));
+    if let Some(supported) = interactions_thinking_levels(model) {
+        let index = index.unwrap_or_default();
+        LEVELS[index..]
+            .iter()
+            .chain(LEVELS[..index].iter().rev())
+            .copied()
+            .find(|level| supported.contains(level))
+    } else {
+        index
+            .filter(|index| (1..LEVELS.len() - 1).contains(index))
+            .map(|index| LEVELS[index])
+    }
+}
+
+fn append_assistant_steps(
+    steps: &mut Vec<Value>,
+    assistant_steps: impl IntoIterator<Item = Value>,
+) {
+    let mut signed = false;
+    for step in assistant_steps {
+        match step["type"].as_str() {
+            Some("thought") => {
+                signed |= step["signature"]
+                    .as_str()
+                    .is_some_and(|signature| !signature.is_empty());
+            }
+            Some("function_call") if !signed => {
+                steps.push(thought("", SKIP_THOUGHT_SIGNATURE));
+                signed = true;
+            }
+            _ => {}
+        }
+        steps.push(step);
+    }
+}
+
 fn request_body(
     request: &ModelRequest,
     target: &ResolvedModelIdentity,
@@ -268,21 +321,17 @@ fn request_body(
                         && replay.supports_api(API)
                         && !replay.is_context_edit()
                 }) {
-                    steps.extend(replay.blocks.iter().skip(1).cloned());
-                    continue;
-                }
-                if !content.is_empty() {
-                    steps.push(model_output(content));
-                }
-                if !calls.is_empty() {
-                    steps.push(thought("", SKIP_THOUGHT_SIGNATURE));
-                }
-                for call in calls {
-                    let args = serde_json::from_str::<Value>(&call.arguments)
-                        .ok()
-                        .filter(Value::is_object)
-                        .unwrap_or_else(|| json!({}));
-                    steps.push(function_call(call, args));
+                    append_assistant_steps(&mut steps, replay.blocks.iter().skip(1).cloned());
+                } else {
+                    let output = (!content.is_empty()).then(|| model_output(content));
+                    let invocations = calls.iter().map(|call| {
+                        let args = serde_json::from_str::<Value>(&call.arguments)
+                            .ok()
+                            .filter(Value::is_object)
+                            .unwrap_or_else(|| json!({}));
+                        function_call(call, args)
+                    });
+                    append_assistant_steps(&mut steps, output.into_iter().chain(invocations));
                 }
             }
             Message::Tool {
