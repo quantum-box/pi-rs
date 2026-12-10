@@ -218,6 +218,7 @@ fn model_listing_reports_unknown_options_before_showing_results() {
 #[test]
 fn configured_llama_chat_router_uses_router_catalog_and_preserves_offline_metadata() {
     use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
     use std::time::{Duration, Instant};
@@ -278,18 +279,16 @@ fn configured_llama_chat_router_uses_router_catalog_and_preserves_offline_metada
                 response.len()).unwrap();
         }
     });
-    let list = |extra: &[&str]| {
+    let list = |url: &str, extra: &[&str]| {
         let output = Command::new(env!("CARGO_BIN_EXE_pi"))
             .current_dir(home.path())
             .env("PI_RS_HOME", home.path())
-            .env("LLAMA_BASE_URL", format!("http://{address}/gateway/v1"))
+            .env("LLAMA_BASE_URL", url)
             .env("LLAMA_API_KEY", "llama-fixture")
             .args([
                 "--no-approve",
                 "--no-extensions",
                 "--no-mcp",
-                "--provider",
-                "llama.cpp",
                 "--mode",
                 "json",
             ])
@@ -303,7 +302,8 @@ fn configured_llama_chat_router_uses_router_catalog_and_preserves_offline_metada
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
             .collect::<Vec<_>>()
     };
-    let rows = list(&["--list-models"]);
+    let endpoint = format!("http://{address}/gateway/v1");
+    let rows = list(&endpoint, &["--provider", "llama.cpp", "--list-models"]);
     router.join().unwrap();
     assert_eq!(rows.len(), 2, "{rows:?}");
     assert_eq!(rows[0]["model"], "zz-chat");
@@ -312,7 +312,40 @@ fn configured_llama_chat_router_uses_router_catalog_and_preserves_offline_metada
     assert_eq!(rows[0]["label"], "preset");
     assert_eq!(rows[1]["model"], "aa-cached");
     assert_eq!(rows[1]["rank"], 1);
-    assert_eq!(list(&["--offline", "--list-models=preset"]), rows[..1]);
+    assert_eq!(
+        list(
+            &endpoint,
+            &[
+                "--offline",
+                "--provider",
+                "llama.cpp",
+                "--list-models=preset"
+            ]
+        ),
+        rows[..1],
+    );
+
+    let remote = "https://llama.invalid/gateway";
+    let cache = home.path().join("llama-classifier-models.json");
+    let mut snapshot: Value = serde_json::from_slice(&std::fs::read(&cache).unwrap()).unwrap();
+    let scope = Sha256::digest(
+        [
+            b"pi-rs llama classifier catalog v1\0".as_slice(),
+            remote.as_bytes(),
+            &[0],
+            b"llama-fixture",
+        ]
+        .concat(),
+    );
+    snapshot["scope"] = json!(format!("{scope:x}"));
+    std::fs::write(cache, snapshot.to_string()).unwrap();
+    let all_models = list(remote, &["--offline", "--list-models"]);
+    assert!(
+        all_models
+            .iter()
+            .filter(|row| row["provider"] == "llama.cpp")
+            .eq(rows.iter())
+    );
 }
 
 #[test]

@@ -490,9 +490,12 @@ pub async fn catalogs(args: &Cli, automatic: bool) -> Result<Vec<Catalog>> {
             .filter(|provider| *provider != args.provider),
     );
     let discovered = futures_util::future::join_all(providers.filter_map(|provider| {
-        let probe = !automatic || args.allow_endpoint_probes(args.endpoint_for(&provider));
+        let endpoint = args.endpoint_for(&provider);
+        let probe = !automatic || args.allow_endpoint_probes(endpoint);
         (probe
             || provider == Provider::Radius
+            || (provider.id() == "llama.cpp"
+                && args.model_profiles.llama_router(endpoint).is_some())
             || !args.model_profiles.model_ids(&provider).is_empty())
         .then_some(catalog(args, provider, probe))
     }))
