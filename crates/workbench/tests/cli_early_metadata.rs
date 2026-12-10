@@ -433,7 +433,7 @@ fn reply_to_llama_request(
 
 #[test]
 fn llama_chat_dispatch_uses_the_bound_credential_and_model_limits() {
-    use serde_json::{Value, json};
+    use serde_json::json;
     use std::net::TcpListener;
     use std::time::{Duration, Instant};
 
