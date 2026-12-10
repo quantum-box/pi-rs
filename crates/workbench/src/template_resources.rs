@@ -125,8 +125,14 @@ fn parse_template(path: &Path, name: &str, text: &str) -> Result<PromptTemplate>
         .and_then(|rest| rest.find("\n---"))
         .map(|index| index + 3)
     {
-        let source = normalized.get(4..end).unwrap_or_default();
-        let yaml = yaml_at_fence(normalized.get(4..=end).unwrap_or_default());
+        let fenced = normalized.get(4..=end).unwrap_or_default();
+        // Use the same UTF-8 stream for parser input and scalar source marks.
+        let fenced = match fenced.strip_prefix('\u{feff}') {
+            Some(rest) if !rest.starts_with('\u{feff}') => rest,
+            _ => fenced,
+        };
+        let source = fenced.strip_suffix('\n').unwrap_or(fenced);
+        let yaml = yaml_at_fence(fenced);
         let invalid = |error| Error::Config(format!("invalid template frontmatter: {error}"));
         let (value, source) = match serde_yaml::from_str::<serde_yaml::Value>(&yaml) {
             Ok(value) => (value, Cow::Borrowed(source)),

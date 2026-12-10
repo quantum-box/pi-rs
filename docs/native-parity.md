@@ -1438,7 +1438,9 @@ settings, or packages are discovered implicitly. Directory scans are bounded,
 non-recursive and sorted, including hidden `.md` files and symlinks to files. The
 snapshot retains source paths, frontmatter description and argument hint, and
 Pi-style fallback descriptions. The SDK strips a leading BOM before detecting
-frontmatter. The SDK validates frontmatter with serde_yaml. For supported
+frontmatter. It also strips a single BOM at the start of the fenced YAML stream
+before validating with serde_yaml and locating scalar spans. A BOM inside a
+quoted value remains part of that value. For supported
 unindented `description` and `argument-hint` keep-chomp scalars at the closing
 fence, its newline adjustment covers trailing ASCII-space-only lines. That
 adjustment has limited support for escaped keys and tags before the scalar marker.
