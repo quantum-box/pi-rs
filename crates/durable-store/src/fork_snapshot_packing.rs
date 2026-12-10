@@ -17,6 +17,8 @@ pub struct ForkSnapshotPackingCursor {
     since_version: u64,
     through_version: u64,
     after: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    position: Option<crate::transcript_packing::PackingPosition>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -117,23 +119,28 @@ impl Store {
             || cursor.since_version >= cursor.through_version
             || cursor.through_version > eligible
             || cursor.through_version > self.put_version()?
-            || cursor
-                .after
-                .as_ref()
-                .is_some_and(|key| key.len() != FORK_KEY_BYTES || !key.starts_with(PREFIX))
+            || (cursor.position.is_none()
+                && cursor
+                    .after
+                    .as_ref()
+                    .is_some_and(|key| key.len() != FORK_KEY_BYTES || !key.starts_with(PREFIX)))
         {
             return Err(Error::InvalidSnapshot);
         }
+        // Old key-order cursors restart the fixed version range; packing is idempotent.
         let page = self.packing_candidates(
             PREFIX,
-            cursor.after.as_deref().unwrap_or(PREFIX),
-            Some((cursor.since_version, cursor.through_version)),
-            Some(FORK_KEY_BYTES),
+            cursor.since_version,
+            cursor.through_version,
+            cursor.position.as_ref(),
             limit,
         )?;
         let mut packed = 0;
         let mut reclaimed_bytes = 0;
         for (key, version) in &page {
+            let Some(key) = key else {
+                continue;
+            };
             if !canonical_key(key) || self.document_cut_for_version(key, *version)?.is_none() {
                 continue;
             }
@@ -142,14 +149,18 @@ impl Store {
                 reclaimed_bytes += saved;
             }
         }
-        let next =
-            page.last()
-                .filter(|_| page.len() == limit)
-                .map(|(key, _)| ForkSnapshotPackingCursor {
-                    since_version: cursor.since_version,
-                    through_version: cursor.through_version,
-                    after: Some(key.clone()),
-                });
+        let next = page
+            .last()
+            .filter(|_| page.len() == limit)
+            .map(|(key, version)| ForkSnapshotPackingCursor {
+                since_version: cursor.since_version,
+                through_version: cursor.through_version,
+                after: key.as_ref().filter(|key| canonical_key(key)).cloned(),
+                position: Some(crate::transcript_packing::PackingPosition {
+                    version: *version,
+                    key: key.clone(),
+                }),
+            });
         Ok(ForkSnapshotPackingPage {
             examined: page.len(),
             packed,
@@ -169,7 +180,7 @@ impl Store {
         if retain_ms == 0 || !(1..=MAX_LIMIT).contains(&limit) {
             return Err(Error::InvalidSnapshot);
         }
-        let checkpoint = self.get_bounded(SWEEP, 1024)?;
+        let checkpoint = self.get_bounded(SWEEP, 32 * 1024)?;
         let mut sweep: Sweep = checkpoint
             .as_ref()
             .map(|entry| serde_json::from_slice(&entry.value))
@@ -221,6 +232,7 @@ fn packing_cursor(through_version: u64) -> Option<ForkSnapshotPackingCursor> {
         since_version: 0,
         through_version,
         after: None,
+        position: None,
     })
 }
 
@@ -319,10 +331,13 @@ mod tests {
         );
 
         store.sweep_fork_snapshot_history(122, 20, 1).unwrap();
+        // The malformed row counts toward the bounded page in version order.
+        assert!(checkpoint(&store).cursor.is_some());
+        store.sweep_fork_snapshot_history(123, 20, 1).unwrap();
         assert_eq!(checkpoint(&store).completed, through);
         assert!(checkpoint(&store).cursor.is_none());
         let checkpoint_version = store.get(SWEEP).unwrap().unwrap().version;
-        store.sweep_fork_snapshot_history(123, 20, 1).unwrap();
+        store.sweep_fork_snapshot_history(124, 20, 1).unwrap();
         assert_eq!(
             store.get(SWEEP).unwrap().unwrap().version,
             checkpoint_version

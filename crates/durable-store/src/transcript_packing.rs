@@ -25,6 +25,15 @@ const SWEEP: &[u8] = b"runtime/transcript-packing/sweep/v1";
 pub struct PackingCursor {
     through_version: u64,
     after: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    position: Option<PackingPosition>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PackingPosition {
+    pub(crate) version: u64,
+    // None denotes one oversized key; duplicate versions fail closed.
+    pub(crate) key: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -187,6 +196,7 @@ impl Store {
         Ok(PackingCursor {
             through_version: self.put_version()?,
             after: None,
+            position: None,
         })
     }
 
@@ -212,7 +222,7 @@ impl Store {
         if retain_ms == 0 || !(1..=MAX_LIMIT).contains(&limit) {
             return Err(Error::InvalidSnapshot);
         }
-        let checkpoint = self.get_bounded(SWEEP, 1024)?;
+        let checkpoint = self.get_bounded(SWEEP, 32 * 1024)?;
         let mut sweep: Sweep = checkpoint
             .as_ref()
             .map(|entry| serde_json::from_slice(&entry.value))
@@ -235,6 +245,7 @@ impl Store {
             None => PackingCursor {
                 through_version: through,
                 after: None,
+                position: None,
             },
         };
         let page = self.pack_transcript_page(&cursor, Some(sweep.completed), limit)?;
@@ -268,31 +279,40 @@ impl Store {
         if !(1..=MAX_LIMIT).contains(&limit) || cursor.through_version > self.put_version()? {
             return Err(Error::InvalidSnapshot);
         }
-        let after = cursor.after.map_or_else(|| PREFIX.to_vec(), key_for);
+        // Legacy key-order cursors restart the same fixed version range. Packing
+        // is idempotent, so no previously captured entry can be omitted.
+        let since = since_version.unwrap_or(0);
         let page = self.packing_candidates(
             PREFIX,
-            &after,
-            Some((since_version.unwrap_or(0), cursor.through_version)),
-            // Explicit passes still surface malformed pre-capture keys as
-            // errors. A background sweep keeps its existing key-length filter.
-            since_version.map(|_| PREFIX.len() + 16),
+            since,
+            cursor.through_version,
+            cursor.position.as_ref(),
             limit,
         )?;
         let next = page
             .last()
             .filter(|_| page.len() == limit)
-            .map(|(key, _)| -> Result<PackingCursor, Error> {
-                Ok(PackingCursor {
-                    through_version: cursor.through_version,
-                    after: Some(entry_id(key)?),
-                })
-            })
-            .transpose()?;
+            .map(|(key, version)| PackingCursor {
+                through_version: cursor.through_version,
+                after: key.as_ref().and_then(|key| entry_id(key).ok()),
+                position: Some(PackingPosition {
+                    version: *version,
+                    key: key.clone(),
+                }),
+            });
         let mut packed = 0;
         let mut reclaimed_bytes = 0;
         for (key, version) in &page {
-            entry_id(key)?;
-            if *version > cursor.through_version {
+            let Some(key) = key else {
+                if since_version.is_none() {
+                    return Err(Error::InvalidSnapshot);
+                }
+                continue;
+            };
+            if entry_id(key).is_err() {
+                if since_version.is_none() {
+                    return Err(Error::InvalidSnapshot);
+                }
                 continue;
             }
             if let Some(saved) = self.pack_stored_entry(key, *version)? {
@@ -308,27 +328,93 @@ impl Store {
         })
     }
 
+    // Opt-in only: include legacy, untracked Store rows in the same finite
+    // version-ordered index. SQLite updates this index for old Store writers too.
     pub(crate) fn packing_candidates(
         &self,
         prefix: &[u8],
-        after: &[u8],
-        versions: Option<(u64, u64)>,
-        exact_key_bytes: Option<usize>,
+        since: u64,
+        through: u64,
+        position: Option<&PackingPosition>,
         limit: usize,
-    ) -> Result<Vec<(Vec<u8>, u64)>, Error> {
+    ) -> Result<Vec<(Option<Vec<u8>>, u64)>, Error> {
+        if position.is_some_and(|p| {
+            p.version <= since
+                || p.version > through
+                || p.key
+                    .as_ref()
+                    .is_some_and(|key| key.len() > 4096 || !key.starts_with(prefix))
+        }) {
+            return Err(Error::InvalidSnapshot);
+        }
         let end = prefix_end(prefix).ok_or(Error::InvalidSnapshot)?;
-        let conn = self.connection.lock().map_err(|_| Error::LockPoisoned)?;
-        let mut stmt = conn.prepare(
-            "SELECT key, version FROM durable_store_entries
-             WHERE key>?1 AND key<?2 AND (?3 IS NULL OR (version>?3 AND version<=?4))
-               AND (?5 IS NULL OR length(key)=?5) ORDER BY key LIMIT ?6",
-        )?;
-        let (since, through) = versions.unzip();
-        let rows = stmt.query_map(
-            params![after, end, since, through, exact_key_bytes, limit],
-            |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, u64>(1)?)),
-        )?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        let hex = |bytes: &[u8]| {
+            bytes
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        };
+        let (name, predicate) = if prefix == b"durable/transcript/entry/" {
+            (
+                "pi_transcript_packing_version_v1",
+                format!("key>=X'{}' AND key<X'{}'", hex(prefix), hex(&end)),
+            )
+        } else if prefix == b"runtime/fork/" {
+            (
+                "pi_fork_packing_version_v1",
+                format!("key>=X'{}' AND key<X'{}'", hex(prefix), hex(&end)),
+            )
+        } else {
+            return Err(Error::InvalidSnapshot);
+        };
+        let definition =
+            format!("CREATE INDEX {name} ON durable_store_entries(version,key) WHERE {predicate}");
+        let mut conn = self.connection.lock().map_err(|_| Error::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT sql FROM sqlite_schema WHERE type='index' AND name=?1",
+                [name],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match existing {
+            Some(sql) if sql == definition => (),
+            Some(_) => return Err(Error::InvalidSnapshot),
+            None => {
+                tx.execute_batch(&definition)?;
+            }
+        }
+        tx.commit()?;
+        let (version, key) = match position {
+            Some(PackingPosition {
+                version,
+                key: Some(key),
+            }) => (*version, key.clone()),
+            Some(PackingPosition { version, key: None }) => (
+                version.checked_add(1).ok_or(Error::InvalidSnapshot)?,
+                Vec::new(),
+            ),
+            None => (since, vec![0xff]),
+        };
+        let sql = format!(
+            "SELECT CASE WHEN length(key)<=4096 THEN key END,version FROM durable_store_entries INDEXED BY {name} WHERE {predicate} AND version>?1 AND version<=?2 AND (version,key)>(?3,?4) ORDER BY version,key LIMIT ?5"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![since, through, version, key, limit as i64], |row| {
+            Ok((row.get::<_, Option<Vec<u8>>>(0)?, row.get::<_, u64>(1)?))
+        })?;
+        let page = rows.collect::<Result<Vec<_>, _>>()?;
+        if let Some((None, version)) = page.last() {
+            let sql = format!(
+                "SELECT count(*) FROM (SELECT 1 FROM durable_store_entries INDEXED BY {name} WHERE {predicate} AND version=?1 LIMIT 2)"
+            );
+            let count: u64 = conn.query_row(&sql, [version], |r| r.get(0))?;
+            if count != 1 {
+                return Err(Error::InvalidSnapshot);
+            }
+        }
+        Ok(page)
     }
 
     pub(crate) fn pack_stored_entry(
@@ -371,6 +457,146 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexed_scan_is_bounded_and_includes_untracked_rows() {
+        use rusqlite::StatementStatus;
+        let store = Store::memory().unwrap();
+        let first = key_for(Uuid::from_u128(20_000));
+        store
+            .commit(
+                &[],
+                &[Mutation::Put {
+                    key: first.clone(),
+                    value: vec![1],
+                }],
+            )
+            .unwrap();
+        let through = store.put_version().unwrap();
+        // Simulate a legacy row: the entries table is authoritative even if
+        // the later commit-versions index has no record of this put.
+        {
+            let conn = store.connection.lock().unwrap();
+            conn.execute("DELETE FROM durable_commit_versions WHERE key=?1", [&first])
+                .unwrap();
+            let tx = conn.unchecked_transaction().unwrap();
+            for i in 2..10002u128 {
+                tx.execute(
+                    "INSERT INTO durable_store_entries(key,value,version) VALUES(?1,?2,?3)",
+                    params![key_for(Uuid::from_u128(i)), vec![1u8], through + i as u64],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        assert_eq!(
+            store
+                .packing_candidates(PREFIX, 0, through, None, 1)
+                .unwrap(),
+            vec![(Some(first.clone()), through)]
+        );
+        let conn = store.connection.lock().unwrap();
+        let end = prefix_end(PREFIX).unwrap();
+        let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let predicate = format!("key>=X'{}' AND key<X'{}'", hex(PREFIX), hex(&end));
+        let sql = format!("SELECT key FROM durable_store_entries INDEXED BY pi_transcript_packing_version_v1 WHERE {predicate} AND version>0 AND version<={through} ORDER BY version,key LIMIT 1");
+        let plan: String = conn
+            .query_row(&format!("EXPLAIN QUERY PLAN {sql}"), [], |row| row.get(3))
+            .unwrap();
+        assert!(plan.contains("pi_transcript_packing_version_v1"), "{plan}");
+        let mut indexed = conn.prepare(&sql).unwrap();
+        let found: Vec<u8> = indexed.query_row([], |row| row.get(0)).unwrap();
+        assert_eq!(found, first);
+        let indexed_steps = indexed.get_status(StatementStatus::VmStep);
+        let baseline = format!("SELECT key FROM durable_store_entries NOT INDEXED WHERE {predicate} AND version>0 AND version<={through} ORDER BY key LIMIT 1");
+        let mut full = conn.prepare(&baseline).unwrap();
+        let _: Vec<u8> = full.query_row([], |row| row.get(0)).unwrap();
+        let full_steps = full.get_status(StatementStatus::VmStep);
+        assert!(
+            indexed_steps < 1000 && full_steps > indexed_steps * 100,
+            "indexed={indexed_steps} full={full_steps}"
+        );
+    }
+
+    #[test]
+    fn legacy_cursor_restart_skips_updates_beyond_cut_without_losing_other_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy-cursor.sqlite");
+        let store = Store::open(&path).unwrap();
+        let first = key_for(Uuid::from_u128(1));
+        let second = key_for(Uuid::from_u128(2));
+        for key in [&first, &second] {
+            store
+                .commit(
+                    &[],
+                    &[Mutation::Put {
+                        key: key.clone(),
+                        value: vec![b'x'; 8192],
+                    }],
+                )
+                .unwrap();
+        }
+        let through = store.put_version().unwrap();
+        let legacy: PackingCursor = serde_json::from_value(
+            serde_json::json!({"through_version": through, "after": Uuid::from_u128(1)}),
+        )
+        .unwrap();
+        store
+            .commit(
+                &[],
+                &[Mutation::Put {
+                    key: first.clone(),
+                    value: vec![b'y'; 8192],
+                }],
+            )
+            .unwrap();
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        let page = store.pack_transcript_history(&legacy, 1).unwrap();
+        assert_eq!(page.examined, 1);
+        assert_eq!(page.packed, 1);
+        assert_eq!(
+            store
+                .get_transcript_entry(&first, None)
+                .unwrap()
+                .unwrap()
+                .value,
+            vec![b'y'; 8192]
+        );
+        assert_eq!(
+            store
+                .get_transcript_entry(&second, None)
+                .unwrap()
+                .unwrap()
+                .value,
+            vec![b'x'; 8192]
+        );
+        assert_eq!(
+            store
+                .pack_transcript_history(&page.next.unwrap(), 1)
+                .unwrap()
+                .examined,
+            0
+        );
+    }
+
+    #[test]
+    fn packing_index_is_opt_in_and_failure_reopens() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.sqlite");
+        let store = Store::open(&path).unwrap();
+        let cursor = store.transcript_packing_start().unwrap();
+        let lock = rusqlite::Connection::open(&path).unwrap();
+        lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(store.pack_transcript_history(&cursor, 1).is_err());
+        lock.execute_batch("ROLLBACK").unwrap();
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        store.pack_transcript_history(&cursor, 1).unwrap();
+        let conn = store.connection.lock().unwrap();
+        let count: u64 = conn.query_row("SELECT count(*) FROM sqlite_schema WHERE type='index' AND name='pi_transcript_packing_version_v1'", [], |row| row.get(0)).unwrap();
+        assert_eq!(count, 1);
+    }
 
     #[test]
     fn aged_transcript_sweep_resumes_and_preserves_logical_entries() {
