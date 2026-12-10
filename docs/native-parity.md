@@ -5640,12 +5640,14 @@ Live account verification remains separate work.
 ### Live provider selection checkpoint
 
 The terminal model picker searches the available Ollama, Anthropic, and Google catalogs.
-An exact, unambiguous `/model` reference selects that model. Fuzzy queries,
-including provider-qualified queries, open the model picker with the search
-field filled in. Explicit thinking suffixes and unmatched provider-qualified
-custom IDs retain native direct selection. RPC `set_model` accepts the
-provider and model ID. The worker reconnects for the next prompt and keeps
-the current session. Reopening a session
+An exact, unambiguous `/model` reference selects that model. A qualified
+reference checks the named provider for the ID after the slash, then for the
+full literal ID. Fuzzy queries open the model picker with the search field
+filled in. Explicit thinking suffixes and provider-qualified custom IDs with
+no match on the named provider retain native direct selection. A newer model
+choice supersedes pending model selection from catalog discovery.
+RPC `set_model` accepts the provider and model ID. The worker reconnects for
+the next prompt and keeps the current session. Reopening a session
 restores the recorded provider when its connection is available and the CLI
 has no explicit provider, model, or endpoint override.
 
@@ -8465,8 +8467,10 @@ existing lexical ordering for providers and equal-ranked IDs.
 Native profiles accept numeric `rank` and string `label` on a model or its
 `modelOverrides` entry. Missing ranks are zero. Exact model IDs keep
 precedence. Fuzzy references apply rank before the existing alias and model ID
-preferences, after filtering for usable credentials where applicable. Rank
-also applies to non-glob model scope patterns. Display names participate in
+preferences, after filtering for usable credentials where applicable. For
+qualified CLI fuzzy references, routes with usable credentials take precedence
+over routes without usable credentials on the named provider. Rank also
+applies to non-glob model scope patterns. Display names participate in
 model reference resolution. Native whole-name shortcuts still apply where
 all matching models have the default rank.
 

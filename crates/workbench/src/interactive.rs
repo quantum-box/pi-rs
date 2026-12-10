@@ -1668,6 +1668,17 @@ impl View {
         true
     }
 
+    fn supersede_model_selection(&mut self) {
+        if self.model_list.as_ref().is_some_and(|discovery| {
+            matches!(
+                discovery.intent,
+                ModelListIntent::Select { .. } | ModelListIntent::Cycle { .. }
+            )
+        }) {
+            self.model_list = None;
+        }
+    }
+
     fn invalidate_model_catalog(&mut self) {
         self.available_models.clear();
         self.footer_data.catalog_provider_count = None;
@@ -9893,22 +9904,23 @@ fn exact_model_query(
     if let Some((provider, id)) =
         super::model_selection::qualified_model(query, &args.model_profiles)
     {
-        let id = id.trim();
-        let exact = catalog
-            .iter()
-            .filter_map(|reference| {
-                super::model_selection::qualified_model(reference, &args.model_profiles)
-            })
-            .find_map(|(candidate, model)| {
-                (candidate == provider && model.eq_ignore_ascii_case(id)).then_some(model)
-            })
-            .map(str::to_owned)
-            .or_else(|| {
-                args.model_profiles
-                    .model_ids(&provider)
-                    .into_iter()
-                    .find(|model| model.eq_ignore_ascii_case(id))
-            });
+        let exact = [id.trim(), query].into_iter().find_map(|id| {
+            catalog
+                .iter()
+                .filter_map(|reference| {
+                    super::model_selection::qualified_model(reference, &args.model_profiles)
+                })
+                .find_map(|(candidate, model)| {
+                    (candidate == provider && model.eq_ignore_ascii_case(id)).then_some(model)
+                })
+                .map(str::to_owned)
+                .or_else(|| {
+                    args.model_profiles
+                        .model_ids(&provider)
+                        .into_iter()
+                        .find(|model| model.eq_ignore_ascii_case(id))
+                })
+        });
         if let Some(model) = exact {
             return Ok(Some((provider, model)));
         }
@@ -9970,9 +9982,12 @@ fn finish_model_selector(
         );
     }
 
-    let qualified = super::model_selection::qualified_model(&query, &args.model_profiles).is_some();
+    let provider =
+        super::model_selection::qualified_model(&query, &args.model_profiles).map(|(provider, _)| provider);
     let picker = Picker::select_models(models, presentation, query.clone());
-    if qualified && !picker.has_matches() {
+    if let Some(provider) = provider
+        && !picker.has_matching_model_for(provider.id())
+    {
         // A qualified ID outside the catalog can still target a native custom route.
         return select_model_input(args, view, worker, &query, false);
     }
@@ -10014,6 +10029,7 @@ fn select_model(
     selection: super::model_selection::Choice,
     save_default: bool,
 ) -> Result<()> {
+    view.supersede_model_selection();
     let status = if save_default {
         format!("Default model: {}/{}", provider.id(), selection.model)
     } else {
@@ -10086,6 +10102,7 @@ fn cycle_model(
     reverse: bool,
 ) -> Result<()> {
     use super::model_selection::{ScopedChoice, next_model, qualified_model};
+    view.supersede_model_selection();
     let current = view.model_choice(args);
     let discovered;
     let choices = if args.model_scope.is_empty() {
@@ -10617,6 +10634,9 @@ fn start_radius_logout(view: &mut View, settings: &crate::config::Settings) -> R
 }
 
 fn start_model_picker(args: &Cli, view: &mut View, intent: ModelListIntent) {
+    if matches!(intent, ModelListIntent::Select { .. }) {
+        view.supersede_model_selection();
+    }
     if view.model_list.is_some() {
         return;
     }
@@ -13040,6 +13060,56 @@ mod tests {
             super::exact_model_query(&args, "chat-model", &models).unwrap(),
             Some((super::super::Provider::Ollama, "chat-model".into()))
         );
+    }
+
+    #[test]
+    fn newer_model_selection_discards_pending_model_discovery() {
+        use clap::Parser;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut args = super::Cli::parse_from(["pi", "--offline", "--model", "before"]);
+        args.session = directory.path().join("session.jsonl");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut view = super::View {
+            model_list: Some(super::ModelDiscovery {
+                receiver,
+                intent: super::ModelListIntent::Select {
+                    query: "ollama/unlisted".into(),
+                },
+            }),
+            available_models: vec!["ollama/after".into()],
+            ..Default::default()
+        };
+
+        let provider = args.provider.clone();
+        super::select_model(
+            &mut args,
+            &mut view,
+            None,
+            provider,
+            super::super::model_selection::Choice {
+                model: "after".into(),
+                thinking: None,
+            },
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(args.model, "after");
+        assert_eq!(view.available_models, ["ollama/after"]);
+        assert!(view.model_list.is_none());
+        assert!(
+            sender
+                .send(Ok(super::DiscoveredModelNames {
+                    models: Vec::new(),
+                    provider_count: Some(0),
+                }))
+                .is_err()
+        );
+        assert!(matches!(
+            args.selection_events.as_slice(),
+            [pi_rs::LifecycleEvent::ModelSelect { model, .. }] if model["id"] == "after"
+        ));
     }
 
     #[test]

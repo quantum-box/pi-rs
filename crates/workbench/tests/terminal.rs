@@ -3953,6 +3953,58 @@ fn model_command_ranks_qualified_label_queries_and_keeps_literal_ids() {
     output_until(&mut master, |text| text.contains("Model: uncatalogued"));
 }
 
+fn model_command_preserves_qualified_literal_and_unlisted_routes() {
+    let home = tempfile::tempdir().unwrap();
+    let session_path = home.path().join("session.jsonl");
+    let profiles = serde_json::json!({"providers":{
+        "fixture":{
+            "api":"openai-completions", "baseUrl":"https://example.invalid/v1", "apiKey":"fixture",
+            "models":[{"id":"beta"}, {"id":"fixture/free"}, {"id":"fixture/free:high"}]
+        },
+        "fixture-alt":{
+            "api":"openai-completions", "baseUrl":"https://other.invalid/v1", "apiKey":"fixture",
+            "models":[{"id":"fixture/free"}, {"id":"fixture/free:high"}, {"id":"new-model"}]
+        }
+    }});
+    std::fs::write(home.path().join("models.json"), profiles.to_string()).unwrap();
+    let (mut master, _slave, _process) = spawn_child_pty(
+        Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(home.path())
+            .env("PI_RS_HOME", home.path())
+            .env("TERM", "xterm-256color")
+            .env_remove("PI_RS_MODEL_TOKEN")
+            .args([
+                "--offline",
+                "--no-trust",
+                "--no-mcp",
+                "--no-extensions",
+                "--tui-mode",
+                "regular",
+                "--provider",
+                "fixture",
+                "--model",
+                "beta",
+                "--session",
+            ])
+            .arg(&session_path),
+    );
+    output_until(&mut master, |text| text.contains("Enter to send"));
+
+    for (query, id) in [
+        ("fixture/free", "fixture/free"),
+        ("fixture/free:high", "fixture/free:high"),
+        ("fixture/new-model", "new-model"),
+    ] {
+        master
+            .write_all(format!("/model {query}\r").as_bytes())
+            .unwrap();
+        output_until(&mut master, |text| text.contains(&format!("Model: {id}")));
+        let session = pi_rs::Session::snapshot(&session_path).unwrap();
+        assert_eq!(session.model_provider(), Some("fixture"), "{query}");
+        assert_eq!(session.model_selection().unwrap().0, id, "{query}");
+    }
+}
+
 fn start_theme_extension(root: &std::path::Path, args: &[&str], handler: &str) -> (File, Process) {
     start_ui_extension(root, args, handler, "")
 }
@@ -9657,6 +9709,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         reload_applies_saved_theme_changes_without_overriding_cli_selection,
         malformed_models_json_warns_at_terminal_startup_and_reload,
         model_command_ranks_qualified_label_queries_and_keeps_literal_ids,
+        model_command_preserves_qualified_literal_and_unlisted_routes,
         terminal_color_and_hyperlink_capabilities_apply_at_startup_and_reload_in_both_modes,
         terminal_hyperlink_capabilities_reprobe_tmux_after_override,
         terminal_reports_persistent_resume_command_and_keeps_token_out_of_children,

@@ -898,14 +898,14 @@ fn resolve_cli_catalog_model(
         .collect();
     for (reference, thinking) in std::iter::once((value, None)).chain(suffix) {
         let named = qualified_model(reference, profiles);
-        let candidate = |provider: &Provider, id: String, named: bool| {
+        let route_auth = |provider: &Provider, id: &str| {
             let endpoint = profiles
-                .model_endpoint(provider, &id)
+                .model_endpoint(provider, id)
                 .unwrap_or_else(|| profiles.endpoint(provider));
             let credential = args.configured_model_credential(provider, endpoint);
             let bedrock_chain = *provider == Provider::Bedrock
                 && endpoint.is_empty()
-                && profiles.model_adapter(provider, &id) == super::providers::Adapter::Bedrock
+                && profiles.model_adapter(provider, id) == super::providers::Adapter::Bedrock
                 && credential.is_none();
             let authenticated = !inline
                 && match credential {
@@ -914,6 +914,10 @@ fn resolve_cli_catalog_model(
                     }
                     None => *provider == Provider::Ollama || (bedrock_chain && ambient_bedrock),
                 };
+            (authenticated, bedrock_chain)
+        };
+        let candidate = |provider: &Provider, id: String, named: bool| {
+            let (authenticated, bedrock_chain) = route_auth(provider, &id);
             let rank = profiles.model_rank(provider, &id);
             Match {
                 choice: ScopedChoice {
@@ -945,9 +949,14 @@ fn resolve_cli_catalog_model(
             let id = known.map(str::to_owned).or_else(|| {
                 let (_, id) = explicit?;
                 let names = aliases(profiles, provider, models);
-                provider_fuzzy_match(id, models, &names, provider.id(), |id| {
-                    profiles.model_rank(provider, id)
-                })
+                provider_fuzzy_match(
+                    id,
+                    models,
+                    &names,
+                    provider.id(),
+                    |id| profiles.model_rank(provider, id),
+                    |id| route_auth(provider, id).0,
+                )
                 .cloned()
             });
             if let Some(id) = id {
@@ -1196,6 +1205,7 @@ fn provider_fuzzy_match<'a>(
     names: &'a [(String, String)],
     provider: &str,
     rank: impl Fn(&str) -> f64,
+    usable: impl Fn(&str) -> bool,
 ) -> Option<&'a String> {
     let unqualified = unqualified(value, provider);
     let query = unqualified.to_lowercase();
@@ -1203,7 +1213,7 @@ fn provider_fuzzy_match<'a>(
         return None;
     }
 
-    let matches: Vec<_> = ids
+    let mut matches: Vec<_> = ids
         .iter()
         .filter(|id| fuzzy_model_matches(id, None, &query))
         .chain(
@@ -1211,26 +1221,31 @@ fn provider_fuzzy_match<'a>(
                 .iter()
                 .filter_map(|(id, name)| name.to_lowercase().contains(&query).then_some(id)),
         )
-        .map(|id| (rank(id), id))
+        .map(|id| (usable(id), rank(id), id))
         .collect();
-    if matches.iter().all(|(rank, _)| *rank == 0.0)
+    if matches.is_empty() {
+        return None;
+    }
+    // Models from the same provider can use different credential-bound routes.
+    let has_usable = matches.iter().any(|(usable, _, _)| *usable);
+    if has_usable {
+        matches.retain(|(usable, _, _)| *usable);
+    }
+    if matches.iter().all(|(_, rank, _)| *rank == 0.0)
         && let Some(id) = [unqualified, value.trim()].into_iter().find_map(|text| {
-            names
-                .iter()
-                .find_map(|(id, name)| name.eq_ignore_ascii_case(text).then_some(id))
+            names.iter().find_map(|(id, name)| {
+                (name.eq_ignore_ascii_case(text) && (!has_usable || usable(id))).then_some(id)
+            })
         })
     {
         return Some(id);
-    }
-    if matches.is_empty() {
-        return None;
     }
 
     let locale = super::locale::select(|name| std::env::var(name).ok());
     let collator = super::locale::collator(&locale).ok();
     matches
         .into_iter()
-        .max_by(|(left_rank, left), (right_rank, right)| {
+        .max_by(|(_, left_rank, left), (_, right_rank, right)| {
             compare_rank(*right_rank, *left_rank).then_with(|| {
                 compare_fuzzy_ids(left, right, |left, right| {
                     collator
@@ -1239,7 +1254,7 @@ fn provider_fuzzy_match<'a>(
                 })
             })
         })
-        .map(|(_, id)| id)
+        .map(|(_, _, id)| id)
 }
 
 fn catalog_choice(
@@ -1255,7 +1270,7 @@ fn catalog_choice(
     let mut warning = None;
     loop {
         if let Some(model) = exact(text, available, provider)
-            .or_else(|| provider_fuzzy_match(text, available, names, provider, &rank))
+            .or_else(|| provider_fuzzy_match(text, available, names, provider, &rank, |_| true))
         {
             return Some((
                 Choice {
@@ -1901,6 +1916,50 @@ mod tests {
                 .map(|choice| choice.pattern())
                 .eq(["direct/fixture-20261130:high", "direct/fixture-draft",])
         );
+    }
+
+    #[test]
+    fn qualified_cli_model_ranks_authenticated_routes_before_unusable_routes() {
+        use clap::Parser;
+        use serde_json::json;
+
+        let mut args = super::Cli::parse_from(["pi"]);
+        args.model_profiles = super::super::model_profiles::Profiles::parse(&json!({
+            "providers": {
+                "relay": {
+                    "api":"openai-completions", "baseUrl":"https://relay.example/v1",
+                    "models":[
+                        {"id":"query-a", "name":"Query", "rank":-20,
+                            "baseUrl":"https://other-route.example/v1"},
+                        {"id":"query-z", "name":"Query"}
+                    ]
+                },
+                "gateway": {
+                    "api":"openai-completions", "baseUrl":"https://gateway.example/v1",
+                    "apiKey":"fixture", "models":[{"id":"relay/query"}]
+                }
+            }
+        }))
+        .unwrap();
+        args.model_keys = super::super::model_auth::Keys::parse(&json!({
+            "relay":{"type":"api_key","key":"fixture","endpoint":"https://relay.example/v1/chat/completions"}
+        }));
+        let select = |args: &super::Cli, query: &str, inline| {
+            super::resolve_cli_catalog_model(args, query, inline, false)
+                .unwrap()
+                .unwrap()
+                .pattern()
+        };
+        for (query, inline, expected) in [
+            ("relay/query", false, "relay/query-z"),
+            ("relay/query:low", false, "relay/query-z:low"),
+            ("relay/query-a", false, "relay/query-a"),
+            ("relay/query", true, "relay/query-a"),
+        ] {
+            assert_eq!(select(&args, query, inline), expected, "{query}");
+        }
+        args.model_keys = Default::default();
+        assert_eq!(select(&args, "relay/query", false), "gateway/relay/query");
     }
 
     #[test]
