@@ -445,7 +445,10 @@ struct CostTier {
 struct Configured {
     id: String,
     name: Option<String>,
+    // Router discovery attaches presentation metadata at runtime.
+    #[serde(skip_deserializing)]
     rank: Option<f64>,
+    #[serde(skip_deserializing)]
     label: Option<String>,
     api: Option<Api>,
     base_url: Option<String>,
@@ -2079,7 +2082,8 @@ mod tests {
             "llama.cpp": {
                 "models": [
                     {"id":"chat","type":"classifier","api":"llama-cpp-classify",
-                     "baseUrl":"https://router.example/prefix/v1/v1"},
+                     "baseUrl":"https://router.example/prefix/v1/v1",
+                     "rank":"legacy extra", "label":{"en":"old metadata"}},
                     {"id":"decisions","type":"classifier","api":"typesafe-system-one",
                      "baseUrl":"https://router.example/prefix/v1/v1"},
                     {"id":"other-path","type":"classifier","api":"llama-cpp-classify",
@@ -2101,6 +2105,9 @@ mod tests {
             .iter()
             .filter(|entry| entry.provider == "llama.cpp")
         {
+            let descriptor = entry.descriptor();
+            assert!(descriptor.get("rank").is_none());
+            assert!(descriptor.get("label").is_none());
             let credential = entry.credential_with_env(&keys, env);
             match entry.model.id.as_str() {
                 "chat" | "decisions" => {
