@@ -13,6 +13,29 @@ use serde_json::Value;
 
 use crate::{Error, Result};
 
+/// Whether an MCP input schema uses property names accepted by model APIs.
+pub fn is_mcp_input_schema_declarable(schema: &Value) -> bool {
+    match schema {
+        Value::Array(items) => items.iter().all(is_mcp_input_schema_declarable),
+        Value::Object(fields) => fields
+            .iter()
+            .all(|(key, value)| match (key.as_str(), value) {
+                ("properties", Value::Object(properties)) => {
+                    properties.iter().all(|(name, property)| {
+                        (1..=64).contains(&name.len())
+                            && name.bytes().all(|byte| {
+                                byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-')
+                            })
+                            && is_mcp_input_schema_declarable(property)
+                    })
+                }
+                ("const" | "enum" | "default" | "examples", _) => true,
+                _ => is_mcp_input_schema_declarable(value),
+            }),
+        _ => true,
+    }
+}
+
 /// MCP configuration supplied by an extension. An embedding host decides how to connect it.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct McpServerDeclaration {

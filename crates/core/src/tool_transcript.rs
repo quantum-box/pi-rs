@@ -104,7 +104,7 @@ pub(crate) fn replay(
             .collect();
         // Pi uses the last compaction's snapshot as the leading declaration,
         // including for messages retained from before the compaction record.
-        snapshots.insert(0, loadout.clone());
+        snapshots.insert(0, replayable_loadout(&loadout));
         history = &branch[index + 1..];
     }
 
@@ -165,14 +165,17 @@ pub(crate) fn replay(
                 )
         };
         // Changes with no model-visible item between them share one boundary.
-        snapshots.insert(index, loadout.clone());
+        snapshots.insert(index, replayable_loadout(&loadout));
     }
     let final_index = if snapshots.is_empty() {
         0
     } else {
         first_conversation_index + message_sources.len()
     };
-    if loadout != active || snapshots.is_empty() {
+    if snapshots
+        .last_key_value()
+        .is_none_or(|(_, last)| last != active)
+    {
         snapshots.insert(final_index, active.to_vec());
     }
 
@@ -202,6 +205,23 @@ pub(crate) fn replay(
                 removed,
             })
         })
+        .collect()
+}
+
+fn replayable_loadout(loadout: &[ToolDeclaration]) -> Vec<ToolDeclaration> {
+    loadout
+        .iter()
+        .filter(|tool| {
+            // Older transcript entries store tool declarations without owner information.
+            let mcp = tool
+                .spec
+                .name
+                .strip_prefix("mcp__")
+                .and_then(|name| name.split_once("__"))
+                .is_some();
+            !mcp || crate::is_mcp_input_schema_declarable(&tool.spec.parameters)
+        })
+        .cloned()
         .collect()
 }
 
@@ -383,13 +403,63 @@ mod tests {
     }
 
     #[test]
+    fn replay_filters_old_mcp_schemas_and_keeps_eligible_replacements() {
+        let invalid_parameters = serde_json::json!({
+            "type": "object",
+            "properties": {"query": {"properties": {"$field": {"type": "string"}}}}
+        });
+        let mut obsolete = tool("mcp__docs__lookup", "old MCP schema");
+        obsolete.spec.parameters = invalid_parameters.clone();
+
+        let mut historical = tool("mcp__docs__read", "historical description");
+        historical.spec.parameters = serde_json::json!({
+            "type": "object",
+            "properties": {"query": {"type": "object", "default": {"properties": {"$field": 1}}}}
+        });
+        historical.constrained_sampling = Some(crate::ToolConstraint::JsonSchema {
+            strict: crate::StrictToolPolicy::Prefer,
+        });
+
+        let mut ordinary = tool("custom_lookup", "ordinary extension");
+        ordinary.spec.parameters = invalid_parameters;
+        let replacement = tool("mcp__docs__lookup", "replacement MCP schema");
+        let saved = [obsolete, historical.clone(), ordinary.clone()];
+        let active = [ordinary.clone(), replacement.clone()];
+        let registered: Vec<_> = active.iter().map(|tool| tool.spec.clone()).collect();
+
+        let mut session = Session::with_store(MemoryStore::default()).unwrap();
+        let loadout = changed_loadout(&session.branch(), &saved).unwrap();
+        session.append(loadout).unwrap();
+        let user = session
+            .append(Event::User {
+                content: "use a tool".into(),
+                input_id: None,
+            })
+            .unwrap()
+            .id;
+        let changes = replay(&session.branch(), &[user], 1, &registered, &active);
+
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes[0].message_index, 0);
+        assert_eq!(changes[0].added, [historical.clone(), ordinary]);
+        assert_eq!(changes[1].message_index, 2);
+        assert_eq!(changes[1].added, [replacement]);
+        assert_eq!(changes[1].removed, [historical.spec.name]);
+    }
+
+    #[test]
     fn imported_tool_constraint_comes_from_the_paired_source_entry() {
         let mut declaration = tool("read", "read a file");
         declaration.constrained_sampling = Some(crate::ToolConstraint::JsonSchema {
             strict: crate::StrictToolPolicy::Prefer,
         });
+        let mut ineligible = tool("mcp__docs__old", "imported MCP schema");
+        ineligible.spec.parameters = serde_json::json!({
+            "type": "object",
+            "properties": {"StartTime<": {"type": "integer"}}
+        });
         let entry = serde_json::json!({
-            "type":"message", "message":{"role":"system","toolsAdded":[declaration.clone()]}
+            "type":"message", "message":{"role":"system","toolsAdded":[declaration.clone(), ineligible]}
         });
         let mut events = crate::pi_import::convert(
             &entry,
@@ -418,7 +488,10 @@ mod tests {
             &[&source, &checkpoint],
             &[],
             1,
-            std::slice::from_ref(&declaration.spec),
+            &[
+                declaration.spec.clone(),
+                tool("mcp__docs__old", "replacement").spec,
+            ],
             std::slice::from_ref(&declaration),
         );
         assert_eq!(changes.len(), 1);

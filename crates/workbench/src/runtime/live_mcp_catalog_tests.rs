@@ -362,7 +362,7 @@ async fn live_mcp_catalog_demotes_ineligible_schemas_before_dispatch() {
         for options in [None, Some("codemode,tool_search")] {
             let mut args = Cli::try_parse_from(["pi", "--offline", "--no-trust"]).unwrap();
             args.tools = options.map(str::to_owned);
-            let (_, documents, _) = tool_discovery(&args, &servers).unwrap();
+            let (_, documents, _) = tool_discovery(&args, &Registry::default(), &servers).unwrap();
             assert!(
                 documents
                     .iter()
@@ -377,4 +377,93 @@ async fn live_mcp_catalog_demotes_ineligible_schemas_before_dispatch() {
     let result = tokio::time::timeout(Duration::from_secs(15), scenario).await;
     peer.abort();
     result.unwrap();
+}
+
+#[tokio::test]
+async fn mcp_demotion_auto_activates_only_a_tool_that_reaches_mcp() {
+    struct NameOnly;
+    #[async_trait::async_trait]
+    impl pi_rs::Tool for NameOnly {
+        fn spec(&self) -> pi_rs::ToolSpec {
+            pi_rs::ToolSpec {
+                name: "codemode".into(),
+                description: "An unrelated extension tool".into(),
+                parameters: json!({"type": "object"}),
+            }
+        }
+
+        async fn invoke(&self, _: serde_json::Value, _: pi_rs::ToolContext) -> pi_rs::Outcome {
+            pi_rs::Outcome::Succeeded("unrelated tool".into())
+        }
+    }
+    impl Extension for NameOnly {
+        fn id(&self) -> &str {
+            "name-only"
+        }
+        fn tools(&self) -> Vec<Arc<dyn pi_rs::Tool>> {
+            vec![Arc::new(NameOnly)]
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/old", listener.local_addr().unwrap());
+    let changes = Arc::new(FixtureChanges::default());
+    changes.ineligible.store(true, Ordering::SeqCst);
+    let peer = serve_mcp_fixture(listener, Default::default(), changes);
+    let workspace = tempfile::tempdir().unwrap();
+    let project = workspace.path().join(".pi");
+    std::fs::create_dir(&project).unwrap();
+    let mcp_config = project.join("mcp.json");
+    let set_auto = |enabled| {
+        std::fs::write(
+            &mcp_config,
+            json!({"autoEnableCodemode": enabled}).to_string(),
+        )
+        .unwrap();
+    };
+    set_auto(true);
+
+    let config = serde_json::from_value(json!({
+        "url": url, "oauth": false, "exposure": "direct"
+    }))
+    .unwrap();
+    let server = Arc::new(
+        pi_rs_workbench::mcp::McpExtension::connect("sample", &config, workspace.path())
+            .await
+            .unwrap(),
+    );
+    let mut args = Cli::try_parse_from(["pi", "--offline", "--trust"]).unwrap();
+    args.workspace = workspace.path().into();
+    args.trusted = true;
+    let servers = [server.clone()];
+    let selected = |registry: &Registry, tools: Option<&str>| {
+        let mut args = args.clone();
+        args.tools = tools.map(str::to_owned);
+        let (selection, _, _) = tool_discovery(&args, registry, &servers).unwrap();
+        selection.includes("codemode")
+    };
+
+    assert_eq!(server.demoted_direct_tools().len(), 1);
+    assert!(server.demoted_direct_tools().contains("shared"));
+    let mut registry = Registry::default();
+    registry.register(server.clone()).unwrap();
+    assert!(!selected(&registry, None));
+
+    // Simulate a disabled built-in with another extension using its name.
+    registry.register(Arc::new(NameOnly)).unwrap();
+    assert!(!selected(&registry, None));
+    assert!(selected(&registry, Some("+codemode")));
+
+    registry.try_unregister("name-only").unwrap();
+    registry
+        .register(Arc::new(pi_rs_extensions::codemode::Codemode::default()))
+        .unwrap();
+    assert!(selected(&registry, None));
+    assert!(!selected(&registry, Some("-codemode")));
+    set_auto(false);
+    assert!(!selected(&registry, None));
+    assert!(selected(&registry, Some("+codemode")));
+
+    server.close().await;
+    peer.abort();
 }

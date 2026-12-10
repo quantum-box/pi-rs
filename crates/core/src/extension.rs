@@ -724,6 +724,10 @@ pub trait Tool: Send + Sync {
     fn is_model_declarable(&self) -> bool {
         true
     }
+    /// Whether this tool can reach other registered tools.
+    fn reaches_tools(&self) -> bool {
+        false
+    }
     /// Requested model-side sampling constraint, captured when the tool is registered.
     /// The provider's effective decision may differ when fallback is allowed.
     /// Required JSON Schema constraints use prepared dispatch so the agent can
@@ -3602,6 +3606,13 @@ impl Registry {
                 .active
                 .as_ref()
                 .is_none_or(|active| active.contains(name))
+    }
+
+    /// Whether the registered implementation can reach other tools.
+    pub fn tool_reaches_tools(&self, name: &str) -> bool {
+        self.tools
+            .get(name)
+            .is_some_and(|tool| tool.tool.reaches_tools())
     }
 
     pub(crate) fn tool_is_model_declarable(&self, name: &str) -> bool {

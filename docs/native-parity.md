@@ -2489,9 +2489,12 @@ As in Pi, native MCP checks property names throughout the server's input
 schema. Names in object-valued `properties` maps must be 1–64 ASCII letters,
 digits, underscores, dots or hyphens. Literal data under `const`, `enum`,
 `default` and `examples` is skipped. An ineligible direct tool remains
-callable through Codemode and participates in automatic Codemode activation.
-`tool_search` filters ineligible tools even when they were loaded earlier on
-the branch. Scripts retain the original schema and use the same validation,
+callable through Codemode and can activate a registered tool that supports
+Codemode calls. The workbench reports newly demoted direct tools and labels
+them in the MCP manager. `tool_search` filters ineligible tools even when they
+were loaded earlier on the branch. Inline tool history applies the same
+eligibility check to saved MCP schemas and preserves eligible historical
+declarations. Scripts retain the original schema and use the same validation,
 authorization and MCP connection. Hidden and excluded tools keep their
 existing restrictions.
 [Pinned Pi input-schema check](https://github.com/earendil-works/pi/blob/946bb7ae1558ce1fc7b2f9d85105254ea23b2beb/packages/mcp/src/input-schema.ts)

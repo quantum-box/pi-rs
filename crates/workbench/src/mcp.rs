@@ -8,7 +8,9 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-use pi_rs::{Error, Extension, Outcome, Result, Tool, ToolContext, ToolSpec};
+use pi_rs::{
+    Error, Extension, Outcome, Result, Tool, ToolContext, ToolSpec, is_mcp_input_schema_declarable,
+};
 use rmcp::{
     RoleClient,
     model::{
@@ -591,6 +593,7 @@ pub struct McpExtension {
     server_tool_names: Vec<String>,
     deferred: BTreeSet<String>,
     has_codemode: bool,
+    demoted_direct_tools: BTreeSet<String>,
     has_deferred: bool,
     pub server_name: String,
     pub description: String,
@@ -1039,6 +1042,7 @@ impl McpExtension {
         let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
         let mut deferred = BTreeSet::new();
         let mut has_codemode = false;
+        let mut demoted_direct_tools = BTreeSet::new();
         let mut has_deferred = false;
         for definition in &catalog.definitions {
             if !tool_enabled(&config, &definition.name) {
@@ -1062,8 +1066,10 @@ impl McpExtension {
             let exposure = tool_exposure(&config, &definition.name);
             let model_declarable = is_mcp_input_schema_declarable(&spec.parameters);
             has_deferred |= exposure == "deferred";
-            has_codemode |= matches!(exposure, "codemode" | "codemode-deferred")
-                || (exposure == "direct" && !model_declarable);
+            has_codemode |= matches!(exposure, "codemode" | "codemode-deferred");
+            if exposure == "direct" && !model_declarable {
+                demoted_direct_tools.insert(definition.name.to_string());
+            }
             if model_declarable && matches!(exposure, "deferred" | "codemode" | "codemode-deferred")
             {
                 deferred.insert(spec.name.clone());
@@ -1194,7 +1200,8 @@ impl McpExtension {
             tools,
             server_tool_names,
             deferred,
-            has_codemode,
+            has_codemode: has_codemode || !demoted_direct_tools.is_empty(),
+            demoted_direct_tools,
             has_deferred,
             server_name: name,
             description,
@@ -1227,6 +1234,10 @@ impl McpExtension {
     }
     pub fn has_codemode(&self) -> bool {
         self.has_codemode
+    }
+    /// Remote tool names configured for direct exposure that require Codemode.
+    pub fn demoted_direct_tools(&self) -> &BTreeSet<String> {
+        &self.demoted_direct_tools
     }
     pub fn deferred_tools(&self) -> Vec<ToolSpec> {
         self.tools
@@ -2255,29 +2266,6 @@ fn is_deferred(config: &ServerConfig, name: &str) -> bool {
         tool_exposure(config, name),
         "deferred" | "codemode" | "codemode-deferred"
     )
-}
-
-// Match Pi's provider declaration check over the server's original JSON schema.
-fn is_mcp_input_schema_declarable(schema: &Value) -> bool {
-    match schema {
-        Value::Array(items) => items.iter().all(is_mcp_input_schema_declarable),
-        Value::Object(fields) => fields
-            .iter()
-            .all(|(key, value)| match (key.as_str(), value) {
-                ("properties", Value::Object(properties)) => {
-                    properties.iter().all(|(name, property)| {
-                        (1..=64).contains(&name.len())
-                            && name.bytes().all(|byte| {
-                                byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-')
-                            })
-                            && is_mcp_input_schema_declarable(property)
-                    })
-                }
-                ("const" | "enum" | "default" | "examples", _) => true,
-                _ => is_mcp_input_schema_declarable(value),
-            }),
-        _ => true,
-    }
 }
 
 #[async_trait::async_trait]
