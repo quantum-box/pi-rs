@@ -172,6 +172,7 @@ fn inspect<'input>(
                     // Preserve the SDK's existing interpretation of `*k:`;
                     // Pi rejects that ambiguous spelling. A separated colon
                     // or explicit key is valid in both parsers.
+                    // unsafe-libyaml advances mark.index by UTF-8 byte widths.
                     if root_mapping
                         && depth == 1
                         && is_key
