@@ -1412,13 +1412,16 @@ fn relocate_mcp_output_refs(schema: &mut Value) {
             for (key, value) in fields {
                 match key.as_str() {
                     "$ref" => {
-                        if let Some(reference) = value.as_str()
-                            && (reference == "#" || reference.starts_with("#/"))
-                        {
-                            *value = Value::String(format!(
-                                "#/properties/structuredContent{}",
-                                &reference[1..]
-                            ));
+                        if let Some(fragment) = value.as_str().and_then(|r| r.strip_prefix('#')) {
+                            let prefix = "#/properties/structuredContent";
+                            if fragment.is_empty() || fragment.starts_with('/') {
+                                *value = Value::String(format!("{prefix}{fragment}"));
+                            } else if let Some(rest) = fragment
+                                .strip_prefix("%2F")
+                                .or_else(|| fragment.strip_prefix("%2f"))
+                            {
+                                *value = Value::String(format!("{prefix}/{rest}"));
+                            }
                         }
                     }
                     "const" | "enum" | "default" | "examples" => {}
@@ -2648,17 +2651,17 @@ mod tests {
             }
         }
 
-        let output_schema = |title: &str, properties: Value, required: Value| {
+        let output_schema = |title: &str, properties: Value, required: Value, reference: &str| {
             json!({
                 "type": "object",
-                "properties": {"entries": {"type": "array", "items": {"$ref": "#/$defs/Entry"}}},
+                "properties": {"entries": {"type": "array", "items": {"$ref": reference}}},
                 "$defs": {"Entry": {"title": title, "type": "object", "properties": properties, "required": required}},
             })
         };
         let definitions: Vec<_> = [
-            ("read", output_schema("Entry", json!({"value":{"type":"string"}}), json!(["value"]))),
-            ("scan", output_schema("Entry", json!({"count":{"type":"integer"}}), json!([]))),
-            ("verify", output_schema("Bad title", json!({"valid":{"type":"boolean"}}), json!([]))),
+            ("read", output_schema("Entry", json!({"value":{"type":"string"}}), json!(["value"]), "#%2F$defs%2FEntry")),
+            ("scan", output_schema("Entry", json!({"count":{"type":"integer"}}), json!([]), "#%2f$defs/Entry")),
+            ("verify", output_schema("Bad title", json!({"valid":{"type":"boolean"}}), json!([]), "#/$defs/Entry")),
         ]
         .into_iter()
         .map(|(name, output)| json!({"name": name, "inputSchema": {"type":"object"}, "outputSchema": output}))
