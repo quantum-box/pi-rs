@@ -960,6 +960,14 @@ Native SDK HTML export requires a host-selected destination and atomically
 creates a new file. Both the owned SDK session and shared journal exporters
 return `AlreadyExists` if the destination exists at publication.
 
+Native HTML exports show token counts and cost using the journal's usage
+accounting, including recorded cache warming, tool and summary usage. The
+header covers the selected branch, including its compacted history. Pi's
+export can display all branches and reports session-wide totals. If the native
+journal lacks pricing for any usage on the exported branch, the cost is unknown.
+Pi imports retain the recorded total and sum priced components from older
+records that omit it.
+
 Cancelled model turns with streamed text remain visible in RPC `get_messages`
 after settlement and session reopen. Marked partials have stable entries in
 `get_entries` and `get_tree`; `edit_context` can replace or omit their displayed
