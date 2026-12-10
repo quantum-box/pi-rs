@@ -1667,11 +1667,15 @@ pending placement after reopen. Discovery validates one SQLite snapshot before
 starting workers and admits at most 128 unfinished operations. Applied, stale,
 aborted, and declined records remain addressable and do not consume that limit.
 Each summary key and value is checked before allocation, with a 4 MiB record
-limit. There is no history retention policy: discovery and admission scan all
-historical records, so time grows with history and a long read snapshot can
-increase SQLite WAL retention. Earlier schedulers that count terminal records
-reject reopening a database containing more than 128 summary records; operation
-storage itself has not changed. Busy compaction admission is not exposed. Usage
+limit. The first scan validates the full history. Later scans verify live keys
+and use recorded put versions to validate changed records in one read snapshot.
+A gap in the version history triggers a complete scan. Admission counts
+validated live keys without rereading their values. Historical records have no
+retention policy, so the first or fallback scan grows with history, and later
+scans grow with the recorded put range. Long read snapshots can retain SQLite
+WAL pages. An earlier scheduler's summary recovery constructor rejects
+databases with more than 128 total summary records; existing operation storage
+uses the same format. Busy compaction admission is not exposed. Usage
 settlement requires request-ID idempotence; interrupted attempts are reported
 unconfirmed.
 Hook errors are retained in the extension report log and available through the
