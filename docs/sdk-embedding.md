@@ -93,6 +93,16 @@ unmapped extended level returns `MissingMapping`. The exact model and level
 lookup returns `UnknownModel` or `UnknownLevel`, and a wire format that cannot
 represent the mapping returns `UnsupportedMapping`.
 
+For an exact OpenAI Chat Completions route, use
+`snapshot.bind_thinking_with_sampling(provider, model, level)` to opt into
+`samplingParams` and `samplingParamsByThinkingLevel` from the granted file.
+Model overrides merge per field and per level. The selected Pi level's
+parameters overlay the base parameters even when the route maps that level to
+a different wire effort. Invalid sampling or managed request fields, including
+the binding's thinking and chat template fields, cause binding to fail before
+a request starts. The ordinary `bind_thinking`
+keeps its existing behavior, and other adapters use their ordinary binding.
+
 The host can provide this client in the binding callbacks for
 [model cycling](https://github.com/quantum-box/pi-rs/pull/833) and
 [thinking selection](https://github.com/quantum-box/pi-rs/pull/846). Pass the

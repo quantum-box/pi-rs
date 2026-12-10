@@ -11,7 +11,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::{Provider, builtin_chat, config, model_auth::Credential, providers::Adapter};
+use super::{
+    Provider, builtin_chat, config, model_auth::Credential, model_sampling::ModelSampling,
+    providers::Adapter,
+};
 
 #[derive(Clone, Default)]
 pub(super) struct Profiles {
@@ -450,10 +453,8 @@ pub(super) struct ModelMetadata {
     input: Option<Vec<Modality>>,
     #[serde(default)]
     thinking_level_map: BTreeMap<String, Option<String>>,
-    #[serde(default)]
-    sampling_params: BTreeMap<String, Value>,
-    #[serde(default)]
-    sampling_params_by_thinking_level: BTreeMap<String, BTreeMap<String, Value>>,
+    #[serde(flatten)]
+    sampling: ModelSampling,
     #[serde(default)]
     headers: BTreeMap<String, String>,
 }
@@ -477,16 +478,9 @@ impl ModelMetadata {
     fn overlay(mut self, overrides: &Self) -> Self {
         self.thinking_level_map
             .extend(overrides.thinking_level_map.clone());
-        self.sampling_params
-            .extend(overrides.sampling_params.clone());
+        self.sampling.overlay(&overrides.sampling);
         self.headers.extend(overrides.headers.clone());
         self.compat = self.compat.overlay(overrides.compat.clone());
-        for (level, parameters) in &overrides.sampling_params_by_thinking_level {
-            self.sampling_params_by_thinking_level
-                .entry(level.clone())
-                .or_default()
-                .extend(parameters.clone());
-        }
         Self {
             name: overrides.name.clone().or(self.name),
             context_window: overrides.context_window.or(self.context_window),
@@ -528,15 +522,7 @@ impl ModelMetadata {
             )));
         }
         if adapter == Adapter::ChatCompletions {
-            pi_rs::ollama::validate_sampling(&self.sampling_params)?;
-            for (level, parameters) in &self.sampling_params_by_thinking_level {
-                if !super::thinking::LEVELS.contains(&level.as_str()) {
-                    return Err(Error::Config(format!(
-                        "unknown sampling thinking level {level:?}"
-                    )));
-                }
-                pi_rs::ollama::validate_sampling(parameters)?;
-            }
+            self.sampling.validate_chat(&[])?;
             for (level, value) in &self.thinking_level_map {
                 if !super::thinking::LEVELS.contains(&level.as_str())
                     || value.as_ref().is_some_and(|value| value.trim().is_empty())
@@ -657,11 +643,7 @@ impl ModelMetadata {
     }
 
     pub fn sampling(&self, level: &str) -> BTreeMap<String, Value> {
-        let mut sampling = self.sampling_params.clone();
-        if let Some(overrides) = self.sampling_params_by_thinking_level.get(level) {
-            sampling.extend(overrides.clone());
-        }
-        sampling
+        self.sampling.for_level(level)
     }
 
     pub fn apply(&self, adapter: Adapter, details: &mut pi_rs::ollama::ModelDetails) {
@@ -5180,6 +5162,23 @@ mod tests {
             }}}))
             .is_err()
         );
+    }
+
+    #[test]
+    fn cli_chat_sampling_keeps_existing_thinking_field_overrides() {
+        let sampling = json!({
+            "enable_thinking": true,
+            "thinking": {"type": "enabled"},
+            "reasoning": {"effort": "high"},
+            "chat_template_args": {"enable_thinking": true},
+            "chat_template_kwargs": {"enable_thinking": true}
+        });
+        let profiles = Profiles::parse(&json!({"providers":{"ollama":{
+            "models":[{"id":"fixture","samplingParams":sampling}]
+        }}}))
+        .unwrap();
+        let model = profiles.model(&Provider::Ollama, "fixture").unwrap();
+        assert_eq!(json!(model.sampling("off")), sampling);
     }
 
     #[test]

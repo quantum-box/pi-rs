@@ -5955,6 +5955,12 @@ The loopback fixture exercised level clamping, the actual request payload,
 and clearing the previous model's sampling configuration when switching
 models on the same connection.
 
+Native SDK hosts can opt into the same validated sampling merge for exact
+file-granted OpenAI Chat Completions bindings with
+`ModelFileSnapshot::bind_thinking_with_sampling`. Binding uses the selected
+Pi level as the sampling key and the separate mapped effort for the wire.
+The host retains authority over the endpoint and credentials.
+
 ### Named model providers
 
 A custom provider in `models.json` uses its own ID, base URL, models and

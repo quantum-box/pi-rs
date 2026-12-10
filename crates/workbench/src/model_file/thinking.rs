@@ -3,11 +3,12 @@ use std::fmt;
 use std::sync::Arc;
 
 use pi_rs::{Error, Model, ModelCatalog};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::bound_model::BoundModel;
 use super::{DisplayMetadata, ModelFileRoute, NativeModelApi, NativeRouteClient};
-use crate::model_thinking_levels::LEVELS;
+use crate::{model_sampling::ModelSampling, model_thinking_levels::LEVELS};
 
 /// A rejected selection from a granted model file snapshot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,6 +18,7 @@ pub enum ModelFileBindingError {
     UnknownLevel,
     DisabledLevel,
     MissingMapping,
+    InvalidSampling,
     UnsupportedMapping { api: NativeModelApi },
 }
 
@@ -27,6 +29,9 @@ impl fmt::Display for ModelFileBindingError {
             Self::UnknownLevel => f.write_str("unknown Pi thinking level"),
             Self::DisabledLevel => f.write_str("thinking level is disabled for this model"),
             Self::MissingMapping => f.write_str("thinking level requires an explicit map entry"),
+            Self::InvalidSampling => {
+                f.write_str("invalid or protected model file sampling parameters")
+            }
             Self::UnsupportedMapping { api } => {
                 write!(f, "{api:?} cannot represent this thinking selection")
             }
@@ -68,12 +73,34 @@ impl ModelFileSnapshot {
         model: &str,
         level: &str,
     ) -> Result<Arc<dyn Model>, ModelFileBindingError> {
+        self.bind(provider, model, level, false)
+    }
+
+    /// Bind thinking and opt into model file sampling for OpenAI Chat Completions.
+    /// Other adapters use the ordinary thinking binding. The exact route and
+    /// credentials are selected by the host before the snapshot is read.
+    pub fn bind_thinking_with_sampling(
+        &self,
+        provider: &str,
+        model: &str,
+        level: &str,
+    ) -> Result<Arc<dyn Model>, ModelFileBindingError> {
+        self.bind(provider, model, level, true)
+    }
+
+    fn bind(
+        &self,
+        provider: &str,
+        model: &str,
+        level: &str,
+        with_sampling: bool,
+    ) -> Result<Arc<dyn Model>, ModelFileBindingError> {
         let client = self
             .entries
             .get(provider)
             .and_then(|models| models.get(model))
             .ok_or(ModelFileBindingError::UnknownModel)?
-            .bind(model, level)?;
+            .bind(model, level, with_sampling)?;
         Ok(Arc::new(BoundModel::new(model, client)))
     }
 }
@@ -88,6 +115,7 @@ pub(super) struct BindingEntry {
     reasoning: bool,
     map: Option<BTreeMap<String, Option<String>>>,
     compat: BTreeMap<&'static str, Value>,
+    sampling: Result<ModelSampling, ModelFileBindingError>,
 }
 
 impl BindingEntry {
@@ -126,6 +154,10 @@ impl BindingEntry {
             value.map(|value| (key, value))
         })
         .collect();
+        let sampling = match route.api {
+            NativeModelApi::OpenAiChat => Self::read_sampling(declaration, model_override),
+            _ => Ok(ModelSampling::default()),
+        };
         Self {
             route: route.clone(),
             client,
@@ -133,7 +165,47 @@ impl BindingEntry {
             reasoning: metadata.reasoning.unwrap_or(false),
             map: metadata.thinking_level_map.clone(),
             compat,
+            sampling,
         }
+    }
+
+    fn read_sampling(
+        declaration: &Value,
+        model_override: Option<&Value>,
+    ) -> Result<ModelSampling, ModelFileBindingError> {
+        let invalid = ModelFileBindingError::InvalidSampling;
+        let mut sampling = ModelSampling::deserialize(declaration).map_err(|_| invalid)?;
+        if let Some(value) = model_override {
+            let overrides = ModelSampling::deserialize(value).map_err(|_| invalid)?;
+            sampling.overlay(&overrides);
+        }
+        // Chat applies sampling after encoding thinking. Keep these fields
+        // under the SDK binding's control for every level and layer.
+        sampling
+            .validate_chat(&[
+                "enable_thinking",
+                "thinking",
+                "reasoning",
+                "chat_template_args",
+                "chat_template_kwargs",
+            ])
+            .map_err(|_| invalid)?;
+        Ok(sampling)
+    }
+
+    fn apply_sampling(
+        &self,
+        client: pi_rs::ollama::Ollama,
+        level: &str,
+        enabled: bool,
+    ) -> Result<pi_rs::ollama::Ollama, ModelFileBindingError> {
+        if !enabled {
+            return Ok(client);
+        }
+        let sampling = self.sampling.as_ref().map_err(|error| *error)?;
+        client
+            .with_sampling(sampling.for_level(level))
+            .map_err(|_| ModelFileBindingError::InvalidSampling)
     }
 
     fn unsupported(&self) -> ModelFileBindingError {
@@ -142,7 +214,12 @@ impl BindingEntry {
         }
     }
 
-    fn bind(&self, model: &str, level: &str) -> Result<Arc<dyn Model>, ModelFileBindingError> {
+    fn bind(
+        &self,
+        model: &str,
+        level: &str,
+        with_sampling: bool,
+    ) -> Result<Arc<dyn Model>, ModelFileBindingError> {
         use ModelFileBindingError::{DisabledLevel, MissingMapping, UnknownLevel};
         use NativeRouteClient as Client;
 
@@ -163,6 +240,9 @@ impl BindingEntry {
                 return Err(self.unsupported());
             }
             return Ok(match &self.client {
+                Client::Chat(client) if with_sampling => {
+                    Arc::new(self.apply_sampling((**client).clone(), level, true)?)
+                }
                 Client::Responses(client) => {
                     Arc::new((**client).clone().with_exact_reasoning_effort(false, None))
                 }
@@ -184,7 +264,8 @@ impl BindingEntry {
         let effort = explicit.unwrap_or(level);
         Ok(match &self.client {
             Client::Chat(client) => {
-                Arc::new(self.chat((**client).clone(), enabled, explicit, effort)?)
+                let client = self.chat((**client).clone(), enabled, explicit, effort)?;
+                Arc::new(self.apply_sampling(client, level, with_sampling)?)
             }
             Client::Responses(client) => {
                 let effort = if enabled {
