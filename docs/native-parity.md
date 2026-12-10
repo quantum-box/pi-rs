@@ -1471,7 +1471,8 @@ Each transition checks the repaired token spans and the next scanner error.
 
 A bare document-root block scalar can start at column zero with text or a
 tab. The SDK verifies the root scalar event and scanner marks before lifting
-the content and keeps document boundaries visible to the final parse.
+the content and keeps document boundaries visible to the final parse. Block scalar headers require whitespace before a trailing comment.
+The SDK checks the separator in the scalar event pass.
 
 After validation, the SDK uses libyaml scalar events for two metadata
 corrections. Untagged core numeric scalars such as `0123` and `1e999` do not

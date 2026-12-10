@@ -940,3 +940,38 @@ fn equal_indent_tab_recovery_rejects_invalid_tab_and_control_content() {
         assert!(grants.load().is_err(), "{yaml:?}");
     }
 }
+
+#[test]
+fn block_scalar_header_comments_require_a_separator() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("block-comment.md");
+    let grants = TemplateReadGrants {
+        files: vec![path.clone()],
+    };
+    for yaml in [
+        "|1#no-space\n \tword",
+        "description: >-1#no-space\n text",
+        "description: &a !!str |+1#no-space\n text",
+        "description: |#no-space",
+        "\u{feff}|1#hello |1#comment\n \tword",
+    ] {
+        std::fs::write(&path, format!("---\n{yaml}\n---\nBody")).unwrap();
+        let error = grants.load().unwrap_err().to_string();
+        assert!(
+            error.contains("block scalar header comment requires whitespace"),
+            "{yaml:?}: {error}"
+        );
+    }
+    for (yaml, expected) in [
+        ("description: &a !!str |-1 # note\n text", "text"),
+        ("description: >-1\t# note\n text", "text"),
+        ("description: |-\n  |1#literal", "|1#literal"),
+        ("description: \"|1#quoted\"", "|1#quoted"),
+    ] {
+        std::fs::write(&path, format!("---\n{yaml}\n---\nBody")).unwrap();
+        let templates = grants
+            .load()
+            .unwrap_or_else(|error| panic!("{yaml:?}: {error}"));
+        assert_eq!(templates[0].description, expected, "{yaml:?}");
+    }
+}

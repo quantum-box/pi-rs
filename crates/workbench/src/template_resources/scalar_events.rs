@@ -6,6 +6,7 @@ use std::mem::MaybeUninit;
 use std::slice;
 use std::sync::LazyLock;
 
+use pi_rs::{Error, Result};
 use regex::Regex;
 use unsafe_libyaml as unsafe_yaml;
 
@@ -46,14 +47,14 @@ struct Scalar<'input> {
 
 /// Inspect the original fence-free source, without the compatibility newline
 /// supplied to serde_yaml. Missing syntax information leaves its values intact.
-pub(super) fn adjustments(input: &str) -> [Option<Adjustment<'_>>; 2] {
+pub(super) fn adjustments(input: &str) -> Result<[Option<Adjustment<'_>>; 2]> {
     if input.is_empty() {
-        return [None, None];
+        return Ok([None, None]);
     }
     let Some(mut parser) = Parser::new(input) else {
-        return [None, None];
+        return Ok([None, None]);
     };
-    inspect(&mut parser, input).unwrap_or_default()
+    Ok(inspect(&mut parser, input)?.unwrap_or_default())
 }
 
 struct Parser<'input> {
@@ -122,8 +123,11 @@ impl Drop for Event {
 fn inspect<'input>(
     parser: &mut Parser<'input>,
     input: &'input str,
-) -> Option<[Option<Adjustment<'input>>; 2]> {
+) -> Result<Option<[Option<Adjustment<'input>>; 2]>> {
     use unsafe_yaml::*;
+    // Autodetection omits an initial BOM from libyaml's byte marks.
+    let syntax = input.strip_prefix('\u{feff}').unwrap_or(input);
+    let mut incomplete = false;
     let mut depth = 0;
     let mut root_mapping = false;
     let mut is_key = true;
@@ -135,7 +139,9 @@ fn inspect<'input>(
     let mut legacy_result = [None, None];
     let mut redefined_anchor = false;
     loop {
-        let event = parser.next_event()?;
+        let Some(event) = parser.next_event() else {
+            return Ok(None);
+        };
         let raw = &event.0;
         let (scalar, starts_collection) = unsafe {
             match raw.type_ {
@@ -144,11 +150,11 @@ fn inspect<'input>(
                     continue;
                 }
                 YAML_DOCUMENT_END_EVENT | YAML_STREAM_END_EVENT => {
-                    return Some(if redefined_anchor {
+                    return Ok((!incomplete).then_some(if redefined_anchor {
                         legacy_result
                     } else {
                         result
-                    });
+                    }));
                 }
                 YAML_MAPPING_END_EVENT | YAML_SEQUENCE_END_EVENT => {
                     depth -= 1;
@@ -191,13 +197,34 @@ fn inspect<'input>(
                 }
                 YAML_SCALAR_EVENT => {
                     let data = raw.data.scalar;
-                    let text = std::str::from_utf8(slice::from_raw_parts(
+                    let span = raw.start_mark.index as usize..raw.end_mark.index as usize;
+                    let block = matches!(
+                        data.style,
+                        YAML_LITERAL_SCALAR_STYLE | YAML_FOLDED_SCALAR_STYLE
+                    );
+                    let header = block
+                        .then(|| syntax.get(span.clone()).and_then(block_scalar_header))
+                        .flatten();
+                    if let Some((marker, _)) = header
+                        && has_unseparated_header_comment(marker)
+                    {
+                        return Err(Error::Config(
+                            "invalid template frontmatter: block scalar header comment requires whitespace"
+                                .into(),
+                        ));
+                    }
+                    let Ok(text) = std::str::from_utf8(slice::from_raw_parts(
                         data.value,
                         data.length as usize,
-                    ))
-                    .ok()?;
-                    let source =
-                        input.get(raw.start_mark.index as usize..raw.end_mark.index as usize)?;
+                    )) else {
+                        return Ok(None);
+                    };
+                    let source = input.get(span).unwrap_or_else(|| {
+                        // Keep the old adjustment fallback, but finish checking
+                        // block syntax using the BOM-aware token coordinates.
+                        incomplete = true;
+                        ""
+                    });
                     let tag = if data.tag.is_null() {
                         None
                     } else {
@@ -226,13 +253,20 @@ fn inspect<'input>(
                     } else if tag.is_none() && core_schema && data.style == YAML_PLAIN_SCALAR_STYLE
                     {
                         plain_scalar_adjustment(source, text)
-                    } else if string_tag
-                        && matches!(
-                            data.style,
-                            YAML_LITERAL_SCALAR_STYLE | YAML_FOLDED_SCALAR_STYLE
-                        )
-                    {
-                        block_scalar_adjustment(source, text, &input[raw.end_mark.index as usize..])
+                    } else if string_tag && block {
+                        let header = if syntax.len() == input.len() {
+                            header
+                        } else {
+                            block_scalar_header(source)
+                        };
+                        header.and_then(|(marker, content)| {
+                            block_scalar_adjustment(
+                                marker,
+                                content,
+                                text,
+                                input.get(raw.end_mark.index as usize..)?,
+                            )
+                        })
                     } else {
                         None
                     };
@@ -290,11 +324,11 @@ fn plain_scalar_adjustment<'input>(source: &'input str, text: &str) -> Option<Ad
 }
 
 fn block_scalar_adjustment<'input>(
-    source: &'input str,
+    marker: &'input str,
+    content: &'input str,
     decoded: &str,
     remaining_input: &str,
 ) -> Option<Adjustment<'input>> {
-    let (marker, content) = block_scalar_header(source)?;
     let flags = marker.strip_prefix(['|', '>'])?;
     if content.is_empty() {
         return None;
@@ -350,7 +384,8 @@ fn verbatim_tag(source: &str) -> Option<&[u8]> {
 // The event already identifies a literal or folded string scalar. Its source
 // span can start at an anchor or tag, possibly followed by intervening comments.
 fn block_scalar_header(mut source: &str) -> Option<(&str, &str)> {
-    while let Some((line, tail)) = source.split_once('\n') {
+    while !source.is_empty() {
+        let (line, tail) = source.split_once('\n').unwrap_or((source, ""));
         if let Some(token) = line
             .split_ascii_whitespace()
             .find(|token| !token.starts_with(['&', '!']))
@@ -361,4 +396,18 @@ fn block_scalar_header(mut source: &str) -> Option<(&str, &str)> {
         source = tail;
     }
     None
+}
+
+fn has_unseparated_header_comment(marker: &str) -> bool {
+    let Some((marker, _)) = marker.split_once('#') else {
+        return false;
+    };
+    let Some(flags) = marker.strip_prefix(['|', '>']) else {
+        return false;
+    };
+    // Only the legal indicator and chomp flags can touch the comment.
+    matches!(
+        flags.as_bytes(),
+        [] | [b'+' | b'-' | b'1'..=b'9'] | [b'+' | b'-', b'1'..=b'9'] | [b'1'..=b'9', b'+' | b'-']
+    )
 }
