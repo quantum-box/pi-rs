@@ -309,6 +309,21 @@ fn template_metadata_uses_scalar_syntax_and_resolves_anchors() {
             ("key: &k description\n*k: 1e999", "1e999", None),
             ("key: &k argument-hint\n*k: 0123", "Body", Some("0123")),
             ("key: &k description\nvalue: &v 0123\n*k: *v", "0123", None),
+            ("key: &k description\n*k : 0123", "Body", None),
+            ("# é\nkey: &k description\n*k: 0123", "0123", None),
+            ("# é 🍰\nkey: &k description\n*k : 0123", "Body", None),
+            ("key: &k description\n*k : 0b10", "0b10", None),
+            ("key: &k description\n*k : !!binary YQ==", "Body", None),
+            ("key: &k description\n*k : !!str 0123", "0123", None),
+            ("key: &k argument-hint\n*k : 0123", "Body", None),
+            ("key: &k argument-hint\n*k : +0x10", "Body", Some("+0x10")),
+            ("key: &k description\n? *k\n: 0123", "Body", None),
+            ("key: &k description\nvalue: &v 0123\n*k : *v", "Body", None),
+            (
+                "d: &d description\na: &k other\nb: &k description\n*k : 0123\nc: &v unrelated\n*d: Keep me",
+                "Keep me",
+                None,
+            ),
         ] {
             let input = format!("---\n{yaml}\n---\nBody\n").replace('\n', newline);
             std::fs::write(&path, input).unwrap();
