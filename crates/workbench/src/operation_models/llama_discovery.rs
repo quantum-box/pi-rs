@@ -473,8 +473,10 @@ async fn router_models(
                 .collect();
             let models: Vec<_> = refreshed
                 .into_iter()
-                .map(|(loaded_chat, mut model)| {
-                    if loaded_chat && model.template_reasoning.is_none() {
+                .map(|(template, mut model)| {
+                    if !matches!(template, TemplateProbe::Skip)
+                        && model.template_reasoning.is_none()
+                    {
                         // Read-only observations belong to this catalog and
                         // can be newer than anything in the shared snapshot.
                         model.template_reasoning = previous
@@ -557,13 +559,19 @@ fn cached(cache: &Path, scope: &str) -> Option<CachedCatalog> {
     })
 }
 
+enum TemplateProbe {
+    Skip,
+    Sleeping,
+    Loaded,
+}
+
 async fn discover(
     client: &Client,
     root: &Url,
     key: Option<&str>,
     stored: &[Classifier],
     kind: Kind,
-) -> Option<Vec<(bool, Classifier)>> {
+) -> Option<Vec<(TemplateProbe, Classifier)>> {
     let models = get_json::<Models>(client, llama_cpp::endpoint(root, "models"), key).await?;
     let autoload = if models
         .data
@@ -606,34 +614,45 @@ async fn discover(
         if model.id.trim().is_empty() || model.id.len() > 256 || !seen.insert(model.id.clone()) {
             return None;
         }
-        let loaded = model.status.value == "loaded";
         let cached = cached_models.get(model.id.as_str()).copied();
+        let status = match model.status.value.as_str() {
+            "loaded" => TemplateProbe::Loaded,
+            "sleeping" => TemplateProbe::Sleeping,
+            _ => TemplateProbe::Skip,
+        };
         let model = model.classifier(cached, presentation);
-        Some((loaded && model.is_chat(), model))
+        let template = if model.is_chat() {
+            status
+        } else {
+            TemplateProbe::Skip
+        };
+        Some((template, model))
     });
     let mut models: Vec<_> = models.collect();
     if !matches!(kind, Kind::Chat) {
         return Some(models);
     }
     // Keep both concurrency and the time spent on the optional probes bounded.
-    let probes = stream::iter(models.iter_mut().filter(|(probe, _)| *probe)).for_each_concurrent(
-        4,
-        |(_, model)| async {
-            let mut endpoint = llama_cpp::endpoint(root, "props");
-            endpoint
-                .query_pairs_mut()
-                .append_pair("model", &model.id)
-                .append_pair("autoload", "false");
-            if let Some(props) = get_json::<ModelProps>(client, endpoint, key).await {
-                model.template_reasoning = Some(
-                    props
-                        .chat_template
-                        .as_str()
-                        .is_some_and(|template| template.contains("enable_thinking")),
-                );
-            }
-        },
-    );
+    let probes = stream::iter(
+        models
+            .iter_mut()
+            .filter(|(template, _)| matches!(template, TemplateProbe::Loaded)),
+    )
+    .for_each_concurrent(4, |(_, model)| async {
+        let mut endpoint = llama_cpp::endpoint(root, "props");
+        endpoint
+            .query_pairs_mut()
+            .append_pair("model", &model.id)
+            .append_pair("autoload", "false");
+        if let Some(props) = get_json::<ModelProps>(client, endpoint, key).await {
+            model.template_reasoning = Some(
+                props
+                    .chat_template
+                    .as_str()
+                    .is_some_and(|template| template.contains("enable_thinking")),
+            );
+        }
+    });
     let _ = tokio::time::timeout(TIMEOUT, probes).await;
     Some(models)
 }
@@ -726,6 +745,7 @@ mod tests {
     enum TemplateFixture {
         Template(&'static str, u32),
         PropsFailure(u32),
+        Sleeping(u32),
         ModelsFailure,
         InvalidCatalog,
         EmptyCatalog,
@@ -750,6 +770,11 @@ mod tests {
                         "200 OK",
                         json!({"data":[{"id":id,"status":{"value":"loaded"},"meta":{"n_ctx":context}}]}),
                         Some(("503 Unavailable", json!({}))),
+                    ),
+                    TemplateFixture::Sleeping(context) => (
+                        "200 OK",
+                        json!({"data":[{"id":id,"status":{"value":"sleeping"},"meta":{"n_ctx":context}}]}),
+                        None,
                     ),
                     TemplateFixture::ModelsFailure => ("503 Unavailable", json!({}), None),
                     TemplateFixture::InvalidCatalog => ("200 OK", json!({"data":null}), None),
@@ -803,13 +828,14 @@ mod tests {
         const CASES: &[TemplateCase] = &[
             ("first", "key-a", "chat", Template("enable_thinking", 1024)),
             ("first", "key-a", "chat", PropsFailure(1024)),
+            ("first", "key-a", "chat", Sleeping(1024)),
             ("first", "key-a", "chat", ModelsFailure),
             ("first", "key-a", "chat", InvalidCatalog),
             ("second", "key-a", "chat", ModelsFailure),
             ("first", "key-b", "chat", ModelsFailure),
             ("second", "key-a", "chat", PropsFailure(1024)),
-            ("first", "key-b", "chat", PropsFailure(1024)),
-            ("first", "key-a", "other-model", PropsFailure(1024)),
+            ("first", "key-b", "chat", Sleeping(1024)),
+            ("first", "key-a", "other-model", Sleeping(1024)),
             ("first", "key-a", "chat", EmptyCatalog),
         ];
         let (address, fixture) = template_router(CASES).await;
@@ -818,6 +844,7 @@ mod tests {
         let client = Client::builder().no_proxy().build().unwrap();
         let mut previous = None;
         let expected = [
+            Some(true),
             Some(true),
             Some(true),
             Some(true),
@@ -866,6 +893,167 @@ mod tests {
         }
         assert!(!cache.exists());
         assert!(!cache.with_extension("lock").exists());
+        fixture.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sleeping_chat_retains_published_thinking_until_a_probe_clears_it() {
+        use TemplateFixture::*;
+
+        const CASES: &[TemplateCase] = &[
+            (
+                "router",
+                "fixture",
+                "chat",
+                Template("enable_thinking", 1024),
+            ),
+            ("router", "fixture", "chat", Sleeping(2048)),
+            ("router", "fixture", "chat", Template("plain", 2048)),
+            ("router", "fixture", "chat", Sleeping(2048)),
+        ];
+        let (address, fixture) = template_router(CASES).await;
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join("catalog.json");
+        let root = server_root(&format!("http://{address}/router")).unwrap();
+        let client = Client::builder().no_proxy().build().unwrap();
+        for (index, expected) in [true, true, false, false].into_iter().enumerate() {
+            let (_, _, live) = chat_catalogue(
+                Some(&client),
+                &root,
+                Some("fixture"),
+                cache.clone(),
+                LlamaCachePolicy::ReadWrite,
+                None,
+            )
+            .await;
+            let (_, _, offline) = chat_catalogue(
+                None,
+                &root,
+                Some("fixture"),
+                cache.clone(),
+                LlamaCachePolicy::ReadOnly,
+                None,
+            )
+            .await;
+            let context = if index == 0 { 1024 } else { 2048 };
+            for catalog in [live, offline] {
+                assert_eq!(catalog["chat"].template_reasoning, Some(expected));
+                assert_eq!(catalog["chat"].context_window, context);
+            }
+        }
+        fixture.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn live_model_preparation_preserves_router_thinking_until_fresh_discovery() {
+        use crate::{Cli, model_profiles::Profiles, thinking};
+        use TemplateFixture::*;
+        use clap::Parser;
+
+        const CASES: &[TemplateCase] = &[
+            ("router", "fixture", "chat", Sleeping(1024)),
+            (
+                "router",
+                "fixture",
+                "chat",
+                Template("enable_thinking", 1024),
+            ),
+        ];
+        let (address, fixture) = template_router(CASES).await;
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join("catalog.json");
+        let root = server_root(&format!("http://{address}/router")).unwrap();
+        let client = Client::builder().no_proxy().build().unwrap();
+        let mut args =
+            Cli::parse_from(["pi", "--offline", "--model", "before", "--thinking", "off"]);
+        args.model_profiles = Profiles::parse(&json!({
+            "providers": {"fixture-origin": {
+                "api": "openai-completions",
+                "baseUrl": format!("http://{address}/other/v1"),
+                "apiKey": "other-fixture",
+                "models": [{"id": "plain", "reasoning": false}]
+            }}
+        }))
+        .unwrap();
+        args.model_profiles
+            .add_llama_router(Some((root.clone(), None)))
+            .unwrap();
+        let provider = args.model_profiles.provider("llama.cpp").unwrap();
+        let endpoint = args.model_profiles.endpoint(&provider).to_owned();
+        args.provider = provider.clone();
+        args.endpoint.clone_from(&endpoint);
+        args.initial_connection = Some((provider.clone(), endpoint.clone()));
+        args.api_key = Some("fixture".into());
+
+        let catalog = |scope, cache_revision, models| {
+            Arc::new(LlamaChatCatalog {
+                endpoint: endpoint.clone(),
+                credential: Some(Credential::Literal("fixture".into())),
+                scope,
+                cache_revision,
+                models,
+            })
+        };
+        let refresh = |previous| {
+            chat_catalogue(
+                Some(&client),
+                &root,
+                Some("fixture"),
+                cache.clone(),
+                LlamaCachePolicy::ReadOnly,
+                previous,
+            )
+        };
+        let (scope, revision, models) = refresh(None).await;
+        assert_eq!(models["chat"].template_reasoning, None);
+        args.llama_chat_catalog = Some(catalog(scope, revision, models));
+        let select = |provider, model: &str, requested: &str, live| {
+            args.prepare_model_change(
+                provider,
+                model.into(),
+                Some(requested.into()),
+                pi_rs::ModelSelectSource::Set,
+                live,
+            )
+            .unwrap()
+        };
+        let idle = select(provider.clone(), "chat", "high", false);
+        assert_eq!(idle.thinking.as_deref(), Some("off"));
+        let mut live = select(provider.clone(), "chat", "high", true);
+        let mut off = select(provider.clone(), "chat", "off", true);
+        assert_eq!(live.thinking.as_deref(), Some("high"));
+        for selected in [&live, &off] {
+            assert_eq!(
+                selected.model_endpoint_for(&provider, Some("chat")),
+                endpoint
+            );
+            assert!(matches!(
+                selected.model_credential_for(&provider, &endpoint),
+                Some(Credential::Literal(key)) if key == "fixture"
+            ));
+        }
+
+        let (scope, revision, models) = refresh(live.llama_chat_catalog.clone()).await;
+        let loaded = catalog(scope, revision, models);
+        live.llama_chat_catalog = Some(loaded.clone());
+        off.llama_chat_catalog = Some(loaded);
+        thinking::adjust(&mut live);
+        thinking::adjust(&mut off);
+        assert_eq!(live.thinking.as_deref(), Some("medium"));
+        assert_eq!(off.thinking.as_deref(), Some("off"));
+
+        let other = args.model_profiles.provider("fixture-origin").unwrap();
+        let selected = select(other.clone(), "plain", "high", true);
+        assert_eq!(selected.thinking.as_deref(), Some("off"));
+        let other_endpoint = selected.model_endpoint_for(&other, Some("plain"));
+        assert_eq!(
+            other_endpoint,
+            format!("http://{address}/other/v1/chat/completions")
+        );
+        assert!(matches!(
+            selected.model_credential_for(&other, other_endpoint),
+            Some(Credential::Literal(key)) if key == "other-fixture"
+        ));
         fixture.await.unwrap();
     }
 

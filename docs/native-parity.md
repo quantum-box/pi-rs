@@ -6863,9 +6863,11 @@ Loaded chat models, including models that also output decisions, get a bounded
 same-router `GET /props?model=…&autoload=false` probe. A chat template containing
 `enable_thinking` offers `off` and `medium` and sends `enable_thinking` and
 `preserve_thinking` in `chat_template_kwargs`. Sleeping, unloaded, and
-decision-only models skip this probe. Native discovery caps the template probe
-batch at two seconds and still publishes available model metadata when a probe
-fails or exceeds the time limit. Read-only refreshes retain the last known
+decision-only models skip this probe. Sleeping chat models retain a previously
+observed capability for the same router, credential, and model. Native discovery
+caps the template probe batch at two seconds and still publishes available
+model metadata when a probe fails or exceeds the time limit. Read-only
+refreshes retain the last known
 capability in memory for the same router, resolved credential, and model, with
 the matching shared snapshot as a fallback. If the model list request fails,
 the matching in-memory catalog remains available. A newer matching shared
@@ -6873,7 +6875,9 @@ snapshot takes precedence. A successful plain-template probe clears thinking
 support. Writable refreshes reconcile failures with the latest
 matching snapshot at publication, preserving concurrent successful observations.
 Worker configuration and thinking level queries refresh known models as well,
-so a loaded model can gain thinking support after starting in sleep. Routine
+so a loaded model can gain thinking support after starting in sleep. During a
+live TUI switch, the worker applies the requested level after refreshing the
+selected router and reports the effective level back to the TUI. Routine
 refreshes keep the result in memory. Offline selection uses the
 credential-scoped cache without probing.
 Interactive router management remains separate.

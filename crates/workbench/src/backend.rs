@@ -3367,15 +3367,19 @@ async fn select_live_model(
         })?;
         return Ok(true);
     }
+    let response = if args.uses_llama_chat_router() {
+        json!({
+            "thinking": args.thinking,
+            "reasoning": super::thinking::adopted_reasoning(&args),
+        })
+    } else {
+        serde_json::Value::Null
+    };
     live.control.select(selection.clone());
     live.latest = Some((selection, adapter, reported_thinking));
     live.args = args;
     // Keep the acknowledgement ordered before the run's settlement event.
-    control_response(
-        "select_live_model",
-        Some(json!(request_id)),
-        Ok(serde_json::Value::Null),
-    );
+    control_response("select_live_model", Some(json!(request_id)), Ok(response));
     Ok(true)
 }
 

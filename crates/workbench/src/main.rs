@@ -1180,15 +1180,18 @@ impl Cli {
             }
             selected.apply_model_thinking_defaults();
         }
-        thinking::adjust(&mut selected);
-        let level = selected.thinking.as_deref().unwrap_or("off");
-        if previous_level != level {
-            selected
-                .selection_events
-                .push(pi_rs::LifecycleEvent::ThinkingLevelSelect {
-                    level: level.to_owned(),
-                    previous_level,
-                });
+        // The live worker refreshes router capability on the selected route.
+        if !(live && selected.uses_llama_chat_router()) {
+            thinking::adjust(&mut selected);
+            let level = selected.thinking.as_deref().unwrap_or("off");
+            if previous_level != level {
+                selected
+                    .selection_events
+                    .push(pi_rs::LifecycleEvent::ThinkingLevelSelect {
+                        level: level.to_owned(),
+                        previous_level,
+                    });
+            }
         }
         if self.provider != selected.provider || self.model != selected.model {
             selected

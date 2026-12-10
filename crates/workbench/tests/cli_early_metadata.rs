@@ -970,6 +970,11 @@ fn llama_worker_refreshes_context_on_live_model_switch() {
 }
 
 #[test]
+fn llama_worker_preserves_explicit_thinking_off_on_live_model_switch() {
+    check_llama_worker_switch(LlamaWorkerSwitch::LiveOff);
+}
+
+#[test]
 fn offline_llama_worker_fits_output_using_explicit_context_on_switch() {
     check_llama_worker_switch(LlamaWorkerSwitch::Offline);
 }
@@ -988,6 +993,7 @@ enum LlamaWorkerSwitch {
     Idle,
     KnownLoaded,
     Live,
+    LiveOff,
     Offline,
     DelayedLive,
     Images,
@@ -1008,7 +1014,8 @@ fn check_llama_worker_switch(mode: LlamaWorkerSwitch) {
         }
     }
 
-    let cross_provider = matches!(mode, LlamaWorkerSwitch::Live);
+    let thinking_off = matches!(mode, LlamaWorkerSwitch::LiveOff);
+    let cross_provider = matches!(mode, LlamaWorkerSwitch::Live | LlamaWorkerSwitch::LiveOff);
     let known_loaded = matches!(mode, LlamaWorkerSwitch::KnownLoaded);
     let offline = matches!(mode, LlamaWorkerSwitch::Offline);
     let delayed_live = matches!(mode, LlamaWorkerSwitch::DelayedLive);
@@ -1210,9 +1217,10 @@ fn check_llama_worker_switch(mode: LlamaWorkerSwitch) {
         } else {
             "router-small"
         };
+        let thinking = if thinking_off { "off" } else { "high" };
         send(json!({
             "type":"select_live_model", "id":selection, "provider":"llama.cpp",
-            "model":target, "thinking":"high", "reported_reasoning":false, "reported_thinking":false
+            "model":target, "thinking":thinking, "reported_reasoning":false, "reported_thinking":false
         }));
         let (discovery, _) = request("GET /router/models HTTP/1.1", "router-fixture");
         if delayed_live {
@@ -1238,6 +1246,8 @@ fn check_llama_worker_switch(mode: LlamaWorkerSwitch) {
                 event["id"] == json!(selection)
             });
             assert_eq!(event["success"], true, "{event}");
+            let effective = if thinking_off { "off" } else { "medium" };
+            assert_eq!(event["data"]["thinking"], effective, "{event}");
 
             send(json!({"type":"followup","content":"Follow-up on the new model"}));
             wait("queued follow-up", &|event| {
@@ -1284,7 +1294,7 @@ fn check_llama_worker_switch(mode: LlamaWorkerSwitch) {
     } else {
         assert_eq!(
             body["chat_template_kwargs"],
-            json!({"enable_thinking":true,"preserve_thinking":true})
+            json!({"enable_thinking":!thinking_off,"preserve_thinking":true})
         );
     }
     if test_images {
@@ -1338,24 +1348,30 @@ fn check_llama_worker_switch(mode: LlamaWorkerSwitch) {
     assert_eq!(event["success"], true, "{event}");
 
     if let Some(sleeping) = sleeping {
-        // The first read-only probe found a thinking template. Either request
-        // can fail without losing it. A plain template clears that observation.
-        for (models_available, template, thinking, expected) in [
+        // The first read-only probe found a thinking template. Sleep and
+        // request failures retain it. A plain template clears the observation.
+        for (state, template, thinking, expected) in [
             (
-                false,
+                Some("sleeping"),
+                None,
+                "medium",
+                Some(json!({"enable_thinking":true,"preserve_thinking":true})),
+            ),
+            (
+                None,
                 None,
                 "off",
                 Some(json!({"enable_thinking":false,"preserve_thinking":true})),
             ),
             (
-                true,
+                Some("loaded"),
                 None,
                 "medium",
                 Some(json!({"enable_thinking":true,"preserve_thinking":true})),
             ),
-            (true, Some("plain"), "medium", None),
-            (false, None, "medium", None),
-            (true, None, "medium", None),
+            (Some("loaded"), Some("plain"), "medium", None),
+            (None, None, "medium", None),
+            (Some("loaded"), None, "medium", None),
         ] {
             send(json!({
                 "type":"configure", "model":target, "thinking":thinking, "session":session,
@@ -1363,13 +1379,15 @@ fn check_llama_worker_switch(mode: LlamaWorkerSwitch) {
             send(json!({"type":"prompt","content":"Check the current template"}));
             let (mut discovery, _) = request("GET /router/models HTTP/1.1", "router-fixture");
             let unavailable = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-            if models_available {
-                catalog(discovery, target, 1024, "loaded");
-                let mut props = request_props(target);
-                if let Some(template) = template {
-                    reply_props(props, template);
-                } else {
-                    props.get_mut().write_all(unavailable).unwrap();
+            if let Some(state) = state {
+                catalog(discovery, target, 1024, state);
+                if state == "loaded" {
+                    let mut props = request_props(target);
+                    if let Some(template) = template {
+                        reply_props(props, template);
+                    } else {
+                        props.get_mut().write_all(unavailable).unwrap();
+                    }
                 }
             } else {
                 discovery.get_mut().write_all(unavailable).unwrap();

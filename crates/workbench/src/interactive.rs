@@ -3820,6 +3820,41 @@ impl View {
             return;
         };
         if value["success"] == true {
+            if let Some(thinking) = value["data"].get("thinking") {
+                let previous_level = self
+                    .accepted_model(args)
+                    .thinking
+                    .as_deref()
+                    .unwrap_or("off");
+                let level = thinking.as_str().unwrap_or("off");
+                let events = &mut choice.selected.selection_events;
+                events.retain(|event| {
+                    !matches!(event, pi_rs::LifecycleEvent::ThinkingLevelSelect { .. })
+                });
+                if level != previous_level {
+                    events.insert(
+                        0,
+                        pi_rs::LifecycleEvent::ThinkingLevelSelect {
+                            level: level.to_owned(),
+                            previous_level: previous_level.to_owned(),
+                        },
+                    );
+                }
+                let cycled = events.iter().any(|event| {
+                    matches!(
+                        event,
+                        pi_rs::LifecycleEvent::ModelSelect {
+                            source: pi_rs::ModelSelectSource::Cycle,
+                            ..
+                        }
+                    )
+                });
+                choice.selected.thinking = thinking.as_str().map(str::to_owned);
+                if cycled {
+                    choice.status =
+                        model_cycle_status(&choice.selected, value["data"]["reasoning"].as_bool());
+                }
+            }
             if let Some(previous) = self.live_model_applied.take() {
                 choice
                     .selected
@@ -10071,7 +10106,7 @@ fn cycle_model(
             pi_rs::ModelSelectSource::Cycle,
             true,
         )?;
-        let status = model_cycle_status(&selected);
+        let status = model_cycle_status(&selected, None);
         return view.stage_model_choice(worker, selected, status, None);
     }
     args.change_model(
@@ -10080,11 +10115,11 @@ fn cycle_model(
         choice.thinking,
         pi_rs::ModelSelectSource::Cycle,
     )?;
-    view.show_status(args.tui_mode, model_cycle_status(args));
+    view.show_status(args.tui_mode, model_cycle_status(args, None));
     Ok(())
 }
 
-fn model_cycle_status(args: &Cli) -> String {
+fn model_cycle_status(args: &Cli, reasoning: Option<bool>) -> String {
     let name = args
         .model_profiles
         .model(&args.provider, &args.model)
@@ -10093,7 +10128,7 @@ fn model_cycle_status(args: &Cli) -> String {
         .unwrap_or_else(|| args.model.clone());
     let mut status = format!("Switched to {name}");
     if let Some(level) = args.thinking.as_deref().filter(|level| *level != "off")
-        && super::thinking::adopted_reasoning(args) == Some(true)
+        && reasoning.or_else(|| super::thinking::adopted_reasoning(args)) == Some(true)
     {
         status.push_str(&format!(" (thinking: {level})"));
     }
@@ -13040,6 +13075,60 @@ mod tests {
         assert_eq!(args.model, "after");
         assert!(view.live_model_choices.is_empty());
     }
+    #[test]
+    fn live_router_acknowledgement_adopts_the_worker_level_and_events() {
+        use super::*;
+        use clap::Parser;
+
+        let mut args = Cli::parse_from(["pi", "--offline", "--thinking", "off"]);
+        let mut view = View::default();
+        for (requested, effective) in [("high", "medium"), ("off", "off")] {
+            let mut selected = view.prepare_live_choice(&args);
+            selected.thinking = Some(requested.into());
+            if requested == "high" {
+                selected.model = "chat".into();
+                selected
+                    .selection_events
+                    .push(pi_rs::LifecycleEvent::ModelSelect {
+                        model: json!({"id":"chat"}),
+                        previous_model: None,
+                        source: pi_rs::ModelSelectSource::Cycle,
+                    });
+            }
+            let id = uuid::Uuid::new_v4();
+            view.live_model_choices.push_back(LiveModelChoice {
+                id,
+                selected,
+                status: "Model: chat".into(),
+                persist: None,
+            });
+            view.accept_model_choice(
+                &json!({"id":id, "success":true, "data":{"thinking":effective,"reasoning":true}}),
+                &mut args,
+            );
+            assert_eq!(
+                view.accepted_model(&args).thinking.as_deref(),
+                Some(effective)
+            );
+            if requested == "high" {
+                assert!(matches!(
+                    view.lines.last(),
+                    Some(Entry::Status(status)) if status == "Switched to chat (thinking: medium)"
+                ));
+            }
+        }
+        assert!(view.finish_model_choice(&mut args));
+        assert_eq!(args.thinking.as_deref(), Some("off"));
+        assert!(matches!(
+            args.selection_events.as_slice(),
+            [
+                pi_rs::LifecycleEvent::ThinkingLevelSelect { level: medium, previous_level: off },
+                pi_rs::LifecycleEvent::ModelSelect { .. },
+                pi_rs::LifecycleEvent::ThinkingLevelSelect { level, previous_level },
+            ] if medium == "medium" && off == "off" && level == "off" && previous_level == "medium"
+        ));
+    }
+
     #[test]
     fn extension_controls_tool_expansion_without_opening_a_dialog() {
         use pi_rs::{UiRequest, UiResponse};
