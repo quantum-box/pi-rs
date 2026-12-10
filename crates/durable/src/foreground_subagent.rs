@@ -375,6 +375,127 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn paused_foreground_dispatch_skips_other_owner_until_selected() {
+        use crate::task_store::Save;
+        let dir = tempfile::tempdir().unwrap();
+        let opts = || Options {
+            model: Arc::new(ModelStub {
+                parent_dispatches: Arc::new(AtomicUsize::new(0)),
+                child_dispatches: Arc::new(AtomicUsize::new(0)),
+            }),
+            tools: vec![],
+            restart_limit: 3,
+            max_turns: 3,
+            uncertain_policy: UncertainPolicy::RequireReconciliation,
+        };
+        let mut harness = Harness::open_paused(dir.path().join("db"), opts()).unwrap();
+        let parent_a = harness.create_conversation(config()).unwrap();
+        let parent_b = harness.create_conversation(config()).unwrap();
+        // B sorts before A in the task store, so an unscoped driver would
+        // attempt B before the positive-control A.
+        let task = |parent, sequence| {
+            Task::new(
+                Uuid::from_u128(sequence),
+                TaskOwner::Conversation(parent),
+                Checkpoint {
+                    phase: "start".into(),
+                    data: Value::Null,
+                },
+                3,
+            )
+            .unwrap()
+            .registered_versioned(KIND.into(), true, 1, json!({"task":"work"}))
+            .unwrap()
+        };
+        let task_a = task(parent_a, 2);
+        let task_b = task(parent_b, 1);
+        let store = TaskStore::new(harness.subagent_store().unwrap());
+        store
+            .save(&[Save::Create(&task_a), Save::Create(&task_b)])
+            .unwrap();
+        let before_b = store.load(task_b.id()).unwrap().unwrap();
+        let bindings = HashMap::from([parent_a, parent_b].map(|parent| {
+            (
+                parent,
+                Binding {
+                    parent,
+                    config: config(),
+                    allowed_tools: Some(vec![]),
+                },
+            )
+        }));
+        let (send_a, mut receive_a) = tokio::sync::mpsc::unbounded_channel();
+        let mut registry = Registry::default();
+        assert!(registry.register_shared(
+            KIND,
+            true,
+            handler(harness.worker(), bindings.clone(), Some(parent_a), send_a)
+        ));
+        let mut scheduler = harness.attach_tasks(registry).unwrap();
+        scheduler.restrict_foreground_dispatch(parent_a).unwrap();
+        let driver = crate::task_driver::Driver::start(scheduler);
+        let child_a = tokio::time::timeout(std::time::Duration::from_secs(5), receive_a.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(harness.conversation(child_a).unwrap().submissions.len(), 1);
+        until(|| {
+            matches!(
+                driver.get(task_a.id()).unwrap().unwrap().state(),
+                crate::task::TaskState::Waiting(_)
+            )
+        })
+        .await;
+        assert!(
+            !driver
+                .wake_snapshot(crate::runtime::wall_time_millis())
+                .unwrap()
+                .active
+        );
+        driver.shutdown().unwrap();
+        let after_b = store.load(task_b.id()).unwrap().unwrap();
+        assert_eq!(after_b.version, before_b.version);
+        assert_eq!(after_b.task, before_b.task);
+        assert_eq!(
+            harness
+                .subagent_store()
+                .unwrap()
+                .list(b"runtime/conversation/")
+                .unwrap()
+                .len(),
+            3
+        );
+
+        drop(store);
+        drop(harness);
+        let harness = Harness::open_paused(dir.path().join("db"), opts()).unwrap();
+        let (send_b, mut receive_b) = tokio::sync::mpsc::unbounded_channel();
+        let mut registry = Registry::default();
+        assert!(registry.register_shared(
+            KIND,
+            true,
+            handler(harness.worker(), bindings, Some(parent_b), send_b)
+        ));
+        let mut scheduler = harness.attach_tasks(registry).unwrap();
+        scheduler.restrict_foreground_dispatch(parent_b).unwrap();
+        let driver = crate::task_driver::Driver::start(scheduler);
+        let child_b = tokio::time::timeout(std::time::Duration::from_secs(5), receive_b.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(child_b, child_a);
+        assert_eq!(harness.conversation(child_b).unwrap().submissions.len(), 1);
+        until(|| {
+            matches!(
+                driver.get(task_b.id()).unwrap().unwrap().state(),
+                crate::task::TaskState::Waiting(_)
+            )
+        })
+        .await;
+        driver.shutdown().unwrap();
+    }
+
+    #[tokio::test]
     async fn invalid_child_config_is_rejected_before_runtime_start() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("db");

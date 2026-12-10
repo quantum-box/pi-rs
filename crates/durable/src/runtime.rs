@@ -14544,10 +14544,18 @@ impl Harness {
         &self,
         registry: crate::task_scheduler::Registry,
     ) -> Result<crate::task_driver::Driver, Error> {
-        let driver = crate::task_driver::Driver::start_with_harness(
-            self.attach_tasks(registry)?,
-            self.worker(),
-        );
+        self.start_tasks_with_foreground_parent(registry, None)
+    }
+    fn start_tasks_with_foreground_parent(
+        &self,
+        registry: crate::task_scheduler::Registry,
+        parent: Option<Uuid>,
+    ) -> Result<crate::task_driver::Driver, Error> {
+        let mut scheduler = self.attach_tasks(registry)?;
+        if let Some(parent) = parent {
+            scheduler.restrict_foreground_dispatch(parent)?;
+        }
+        let driver = crate::task_driver::Driver::start_with_harness(scheduler, self.worker());
         *self.task_driver.lock().map_err(|_| Error::Failed)? = Some(driver.weak());
         Ok(driver)
     }
@@ -25227,7 +25235,9 @@ impl Scheduler {
             allowed_tools,
             true,
         )?;
-        let driver = self.start_tasks(tasks)?;
+        let driver = self
+            .harness
+            .start_tasks_with_foreground_parent(tasks, Some(parent))?;
         self.start_foreground_worker(receiver);
         if let Some(child) = child {
             self.schedule(child);
