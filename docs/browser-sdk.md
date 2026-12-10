@@ -72,8 +72,25 @@ branch while the old branch remains available in the tree. The selected head
 and all branches persist when the session reopens.
 
 Navigate while the session is idle. A call rejects if the session is busy or
-closed, or if the journal cannot navigate to the chosen entry. Branch summaries
-and labels are outside the browser API.
+closed, or if the journal cannot navigate to the chosen entry.
+
+`await session.set_label(id, 'checkpoint')` bookmarks a tree entry, including an
+entry on an inactive branch. A labeled entry includes `label` and, when known,
+`labelTimestamp` in `tree()`. Pass an empty string or omit the second argument
+to clear the label. Labels are session-wide and survive reopening. Setting a
+label leaves the active conversation on the same branch.
+
+Use `await session.navigate_tree_with_summary(id, instructions?, replaceInstructions?)`
+to ask the current model to summarize the branch being left before switching.
+The result has `editorText` when an earlier user message was selected and
+`summaryEntryId` when a summary was created. Look up that entry in `tree()` to
+read the summary or label it. Instructions supplement the default prompt unless
+the third argument is `true`. Ordinary `navigate_tree(id)` performs no summary.
+Summarization sends the abandoned conversation to the session's gateway and
+may incur provider charges. Call `cancel()` to abort the request. Failure or
+cancellation leaves the conversation on its original branch, and model-attempt
+records may remain in the journal. Gateways must report incomplete upstream
+responses as errors.
 
 `await session.fork(id, newKey)` creates a separate session from the path
 before a selected user entry and returns its text for editing. Pass `'at'` as

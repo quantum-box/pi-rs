@@ -12,6 +12,8 @@ const { once } = require('node:events');
   const requests = [];
   let aborted = false;
   let resumeRequests = 0;
+  const summaryRequests = [];
+  let summaryAborted = false;
   const api = http.createServer((req, res) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Headers', 'authorization,content-type');
@@ -20,7 +22,18 @@ const { once } = require('node:events');
     let body = ''; req.on('data', b => body += b); req.on('end', () => {
       const request = JSON.parse(body); request._auth = req.headers.authorization; requests.push(request);
       const last = request.messages.filter(m => m.role === 'user').at(-1)?.content;
-      if (last === 'test tool') { const tool = request.messages.find(m => m.role === 'tool'); res.end(JSON.stringify(tool ? {text:'result ' + tool.content} : {text:'',calls:[{id:'call-1',name:'add_numbers',arguments:'{\"a\":2,\"b\":3}'}]})); }
+      if (last?.startsWith('<conversation>') && last.includes('browser-summary-')) {
+        summaryRequests.push(request);
+        if (last.endsWith('browser-summary-hold')) {
+          res.on('close', () => { if (!res.writableEnded) summaryAborted = true; });
+          res.writeHead(200, {'content-type': 'application/json'}).flushHeaders();
+        } else if (last.endsWith('browser-summary-reject')) {
+          res.end(JSON.stringify({calls:[{id:'unauthorized-summary-call', name:'add_numbers', arguments:'{}'}]}));
+        } else {
+          res.end(JSON.stringify({text:'Abandoned browser work summary'}));
+        }
+      }
+      else if (last === 'test tool') { const tool = request.messages.find(m => m.role === 'tool'); res.end(JSON.stringify(tool ? {text:'result ' + tool.content} : {text:'',calls:[{id:'call-1',name:'add_numbers',arguments:'{\"a\":2,\"b\":3}'}]})); }
       else if (last === 'resume me' && ++resumeRequests === 1) { setTimeout(() => { if (!res.destroyed) res.end(JSON.stringify({text:'too late'})); }, 5000); }
       else if (last === 'resume me') { res.end(JSON.stringify({text:'resumed'})); }
       else if (last === 'malformed') { res.end('{}'); }
@@ -92,6 +105,10 @@ try {
     assert(child.tree() === sessionStorage.getItem('fork-tree'), 'fork IDs and history restored after page reload');
     assert(JSON.parse(child.messages()).some(m => m.content === 'tree child continuation'), 'fork accepted its own prompt');
     await child.close(); child.free();
+    const metadata = await BrowserSession.open('tree-metadata', base + '/gateway', 'test-model', 'secret', 5000);
+    assert(metadata.tree() === sessionStorage.getItem('tree-metadata'), 'labels, timestamps and summary restored after page reload');
+    assert(await metadata.prompt('tree metadata after reload') === 'answer two', 'summary context supports a later prompt');
+    await metadata.close(); metadata.free();
     const crash = await BrowserSession.open('crash', base + '/gateway', 'test-model', 'secret', 1500);
     crash.prompt('resume me').catch(() => {});
     while (!(await (await fetch('/resume-started')).json())) await new Promise(r => setTimeout(r, 20));
@@ -131,6 +148,8 @@ try {
   while (!(await (await fetch('/cancel-started')).json())) await new Promise(r => setTimeout(r, 20));
   await reject(Promise.resolve().then(() => session.tree()), 'busy');
   await reject(session.navigate_tree(busyTarget), 'busy');
+  await reject(session.set_label(busyTarget, 'busy'), 'busy');
+  await reject(session.navigate_tree_with_summary(busyTarget), 'busy');
   await reject(session.fork(busyTarget, 'fork-busy', 'at'), 'busy');
   assert(localStorage.getItem('pi-rs:session:fork-busy') === null, 'busy fork created a destination');
   await reject(session.close(), 'busy');
@@ -263,6 +282,53 @@ try {
   assert(branch.tree() === samePosition, 'fork operations changed the source journal');
   sessionStorage.setItem('tree-head', returned.headId);
   await branch.close(); branch.free();
+  const metadata = await BrowserSession.open_demo('tree-metadata', base + '/gateway', 'test-model', 'secret', 5000);
+  await metadata.prompt('metadata shared history');
+  await metadata.prompt('metadata selected draft');
+  const target = JSON.parse(metadata.tree()).entries.find(e => e.event.type === 'user' && e.event.content === 'metadata selected draft');
+  await metadata.navigate_tree(target.id);
+  await metadata.prompt('metadata abandoned history');
+  const metadataEntry = id => JSON.parse(metadata.tree()).entries.find(e => e.id === id);
+  const originalMetadataMessages = metadata.messages();
+  const beforeLabel = metadata.tree();
+  await reject(metadata.set_label('none', 'bad'), 'invalid label target');
+  await reject(metadata.set_label('18446744073709551615', 'bad'), 'invalid label target');
+  assert(metadata.tree() === beforeLabel, 'invalid label changed the journal');
+  await metadata.set_label(target.id, '  ');
+  assert(metadataEntry(target.id).label === '  ', 'whitespace label was trimmed');
+  await metadata.set_label(target.id, '');
+  assert(!('label' in metadataEntry(target.id)) && !('labelTimestamp' in metadataEntry(target.id)), 'empty label did not clear the bookmark');
+  await metadata.set_label(target.id, 'remove');
+  await metadata.set_label(target.id);
+  assert(!('label' in metadataEntry(target.id)), 'omitting a label did not clear it');
+  await metadata.set_label(target.id, 'selected draft');
+  assert(metadataEntry(target.id).label === 'selected draft' && Number.isFinite(Date.parse(metadataEntry(target.id).labelTimestamp)), 'inactive label or timestamp missing');
+  assert(metadata.messages() === originalMetadataMessages, 'labeling an inactive entry changed the active conversation');
+
+  await reject(metadata.navigate_tree_with_summary(target.id, 'browser-summary-reject'), 'branch summary attempted a tool call');
+  const heldSummary = metadata.navigate_tree_with_summary(target.id, 'browser-summary-hold');
+  while (!(await (await fetch('/summary-started')).json())) await new Promise(r => setTimeout(r, 20));
+  await reject(metadata.close(), 'busy');
+  metadata.cancel();
+  await reject(heldSummary, 'cancel');
+  const afterCancelledSummary = JSON.parse(metadata.tree());
+  assert(metadata.messages() === originalMetadataMessages && !afterCancelledSummary.entries.some(e => e.event.type === 'branch_summary'), 'failed summary changed the active branch');
+  const summary = await metadata.navigate_tree_with_summary(target.id, 'browser-summary-focus', true);
+  assert(summary.editorText === 'metadata selected draft' && typeof summary.summaryEntryId === 'string', 'summary did not return the draft or entry ID');
+  const summaryEntry = metadataEntry(summary.summaryEntryId);
+  assert(summaryEntry.event.type === 'branch_summary' && summaryEntry.event.summary === 'Abandoned browser work summary' && summaryEntry.parentId === target.parentId, 'summary appeared at the wrong branch point');
+  assert(JSON.parse(metadata.tree()).headId === summary.summaryEntryId, 'summary is not the new active head');
+  const noChange = metadata.tree();
+  const noSummary = await metadata.navigate_tree_with_summary(summary.summaryEntryId, 'browser-summary-noop');
+  assert(Object.keys(noSummary).length === 0 && metadata.tree() === noChange, 'navigating to the active summary generated more text');
+  await metadata.set_label(summary.summaryEntryId, 'handoff');
+  const summaryLabel = metadataEntry(summary.summaryEntryId);
+  await metadata.fork(summary.summaryEntryId, 'tree-summary-fork', 'at');
+  const summaryFork = await BrowserSession.open('tree-summary-fork', base + '/gateway', 'test-model', 'secret', 5000);
+  assert(JSON.parse(summaryFork.tree()).entries.some(e => e.event.summary === summaryEntry.event.summary && e.label === 'handoff' && e.labelTimestamp === summaryLabel.labelTimestamp), 'fork did not retain summary label and timestamp');
+  await summaryFork.close(); summaryFork.free();
+  sessionStorage.setItem('tree-metadata', metadata.tree());
+  await metadata.close(); metadata.free();
   sessionStorage.setItem('reloaded', 'yes');
   location.reload();
   }
@@ -276,6 +342,7 @@ try {
     }
     if (req.url === '/resume-started') { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(resumeRequests > 0)); return; }
     if (req.url === '/cancel-started') { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(requests.some(r => r.messages.some(m => m.content === 'cancel me')))); return; }
+    if (req.url === '/summary-started') { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(summaryRequests.some(r => r.messages.some(m => m.content.endsWith('browser-summary-hold'))))); return; }
     if (req.url === '/') { res.setHeader('content-type', 'text/html'); res.end(html); return; }
     const name = path.basename(req.url);
     const file = req.url.includes('/snippets/') ? path.join(dir, req.url.slice('/pkg/'.length)) : path.join(dir, name);
@@ -324,8 +391,14 @@ try {
       if (!revised?.messages.some(m => m.content === 'tree first') || revised.messages.some(m => m.content === 'tree original' || m.content === 'original branch answer')) throw Error('gateway received the wrong branch context');
       const continued = requests.find(r => r.messages.filter(m => m.role === 'user').at(-1)?.content === 'tree child continuation');
       if (!continued?.messages.some(m => m.content === 'revised branch answer') || continued.messages.some(m => m.content === 'tree original')) throw Error('gateway received the wrong fork context');
+      if (summaryRequests.length !== 3 || !summaryAborted || summaryRequests.some(r => r.tools.length !== 0)) throw Error('unexpected summary calls, cancellation, or tool declarations');
+      const summaryPrompt = summaryRequests[2].messages.filter(m => m.role === 'user').at(-1).content;
+      if (!summaryPrompt.includes('metadata abandoned history') || summaryPrompt.includes('metadata shared history') || summaryPrompt.includes('metadata selected draft') || summaryPrompt.includes('Additional focus')) throw Error('summary request included the wrong context or instructions');
+      const afterSummary = requests.find(r => r.messages.some(m => m.content === 'tree metadata after reload'));
+      if (!afterSummary?.messages.some(m => m.content.includes('Abandoned browser work summary')) || afterSummary.messages.some(m => m.content === 'metadata abandoned history' || m.content === 'metadata selected draft')) throw Error('restored summary did not replace the abandoned branch context');
+      if (requests.some(r => r.messages.some(m => m.call_id === 'unauthorized-summary-call'))) throw Error('summary executed a tool call');
       if (!aborted) throw Error('cancel did not abort network request');
     } finally { child.kill('SIGKILL'); await once(child, 'close'); }
-    console.log('browser SDK Chrome integration passed (restore, lock, cancellation, Fetch, tree navigation and forks)');
+    console.log('browser SDK Chrome integration passed (restore, lock, cancellation, Fetch, tree navigation, forks, labels and summaries)');
   } finally { api.closeAllConnections(); site.closeAllConnections(); api.close(); site.close(); fs.rmSync(profile, {recursive:true, force:true}); }
 })().catch(e => { console.error(e); process.exitCode = 1; });
