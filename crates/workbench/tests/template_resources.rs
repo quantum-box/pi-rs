@@ -711,3 +711,64 @@ fn deep_tab_recovery_preserves_the_block_end_and_invalid_indent() {
         assert!(error.contains(diagnostic), "{yaml:?}: {error}");
     }
 }
+
+#[test]
+fn equal_indent_whitespace_tabs_match_nested_block_metadata() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("equal-tab.md");
+    let grants = TemplateReadGrants {
+        files: vec![path.clone()],
+    };
+    for newline in ["\n", "\r\n", "\r"] {
+        for (yaml, description, hint) in [
+            ("outer:\n  value: &a |\n  \t\ndescription: *a", "\t\n", None),
+            (
+                "outer:\n  - &a >-\n  \t\n  \t \nargument-hint: *a",
+                "Body",
+                Some("\t\n\t "),
+            ),
+            (
+                "outer:\n  - value: &a !!str >+\n    \t\n      \ndescription: *a",
+                "\t\n  \n",
+                None,
+            ),
+            (
+                "outer:\n  value: &a !!binary |-\n  \t\ndescription: *a",
+                "Body",
+                None,
+            ),
+        ] {
+            let input = format!("---\n{yaml}\n---\nBody").replace('\n', newline);
+            std::fs::write(&path, input).unwrap();
+            let template = &grants
+                .load()
+                .unwrap_or_else(|err| panic!("{yaml:?}: {err}"))[0];
+            assert_eq!(template.description, description, "{yaml:?}");
+            assert_eq!(template.argument_hint.as_deref(), hint, "{yaml:?}");
+        }
+    }
+}
+
+#[test]
+fn equal_indent_tab_recovery_rejects_invalid_tab_and_control_content() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("equal-tab.md");
+    let grants = TemplateReadGrants {
+        files: vec![path.clone()],
+    };
+    for yaml in [
+        "description: |\n\t",
+        "outer:\n  value: &a |\n \t\ndescription: *a",
+        "outer:\n  value: &a |\n  \tword\ndescription: *a",
+        "outer:\n  value: &a |\n   \n  \t\ndescription: *a",
+        "outer:\n  value: &a |\n  \t\0\ndescription: *a",
+        "outer:\n  value: &a |\n  \t\u{0008}\ndescription: *a",
+        "outer:\n  value: &a |\n  \t\u{0085}\ndescription: *a",
+        "outer:\n  value: &a |\n  \t\n\tbad: indented",
+        "outer:\n  value: &a |\n  \t\nx: &r [*r]",
+        "outer:\n  value: &a |\n  \t\nx: one\nx: two",
+    ] {
+        std::fs::write(&path, format!("---\n{yaml}\n---\nBody")).unwrap();
+        assert!(grants.load().is_err(), "{yaml:?}");
+    }
+}

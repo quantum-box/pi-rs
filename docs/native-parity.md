@@ -1452,6 +1452,13 @@ scalar's verified source span while preserving its content and end boundary.
 Tabs in indentation and over-indented leading blank lines remain errors. The
 SDK validates the complete repaired frontmatter with serde_yaml.
 
+The SDK can also recover a whitespace-only block that starts with a tab at
+its nonzero parent indent. It verifies libyaml's failure position and lifts
+the whitespace under an explicit indent of one when the run ends at
+unindented input or the fence. It checks the rewritten scalar's complete span
+and validates the document. This path applies when that block accounts for
+the frontmatter's tab-indentation failure.
+
 After validation, the SDK uses libyaml scalar events for two metadata
 corrections. Untagged core numeric scalars such as `0123` and `1e999` do not
 supply a string description or argument hint, including when used through a

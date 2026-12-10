@@ -1,3 +1,4 @@
+use std::ffi::CStr;
 use std::mem::MaybeUninit;
 use std::ops::Range;
 
@@ -29,6 +30,15 @@ pub(in crate::template_resources) fn repair_implicit_tab_indent(
         return None;
     }
 
+    repair_space_indented_tabs(input, source, error_index)
+        .or_else(|| repair_equal_indent_tab(input, source, error_index))
+}
+
+fn repair_space_indented_tabs(
+    input: &str,
+    source: &str,
+    error_index: usize,
+) -> Option<(String, String)> {
     // The scanner fails before emitting a scalar token for a leading content
     // tab. Substitute a non-space byte for the scratch scan to retain offsets.
     let mut probe = input.as_bytes().to_vec();
@@ -40,7 +50,8 @@ pub(in crate::template_resources) fn repair_implicit_tab_indent(
     let mut edits = Vec::new();
     scan_block_scalars(std::str::from_utf8(&probe).ok()?, |span, parent| {
         edits.extend(tab_indent(input, span, parent));
-    })?;
+    })
+    .ok()?;
     if edits.first()?.tab != error_index {
         return None;
     }
@@ -60,7 +71,8 @@ pub(in crate::template_resources) fn repair_implicit_tab_indent(
         {
             pending.next();
         }
-    })?;
+    })
+    .ok()?;
     if pending.peek().is_some() {
         return None;
     }
@@ -88,12 +100,17 @@ pub(in crate::template_resources) fn repair_implicit_tab_indent(
     Some((repaired, rewrite(source, &edits, extend_last, |_| {})?))
 }
 
+fn implicit_block(source: &str) -> Option<(&str, &str)> {
+    let (header, content) = source.split_once('\n')?;
+    matches!(
+        header.split_ascii_whitespace().next()?,
+        "|" | "|-" | "|+" | ">" | ">-" | ">+"
+    )
+    .then_some((header, content))
+}
+
 fn tab_indent(input: &str, span: Range<usize>, parent: usize) -> Option<TabIndent> {
-    let (header, content) = input.get(span.clone())?.split_once('\n')?;
-    let marker = header.split_ascii_whitespace().next()?;
-    if !matches!(marker, "|" | "|-" | "|+" | ">" | ">-" | ">+") {
-        return None;
-    }
+    let (header, content) = implicit_block(input.get(span.clone())?)?;
     let mut line_start = span.start + header.len() + 1;
     let mut blank_indent = 0;
     for line in content.split_inclusive('\n') {
@@ -185,8 +202,45 @@ fn rewrite(
     Some(output)
 }
 
-fn scan_block_scalars(input: &str, mut visit: impl FnMut(Range<usize>, usize)) -> Option<()> {
-    let parser = Parser::new(input)?;
+enum ScanFailure {
+    Other,
+    BlockTab {
+        marker: usize,
+        tab: usize,
+        parent: usize,
+    },
+}
+
+impl ScanFailure {
+    fn read(parser: &Parser<'_>, parent: usize) -> Self {
+        // SAFETY: the scanner has failed on this live parser. For the matching
+        // scanner error, problem and context point to static C strings.
+        unsafe {
+            let raw = &*parser.raw;
+            if raw.error == YAML_SCANNER_ERROR
+                && !raw.context.is_null()
+                && !raw.problem.is_null()
+                && CStr::from_ptr(raw.context).to_bytes() == b"while scanning a block scalar"
+                && CStr::from_ptr(raw.problem).to_bytes()
+                    == b"found a tab character where an indentation space is expected"
+            {
+                Self::BlockTab {
+                    marker: raw.context_mark.index as usize,
+                    tab: raw.problem_mark.index as usize,
+                    parent,
+                }
+            } else {
+                Self::Other
+            }
+        }
+    }
+}
+
+fn scan_block_scalars(
+    input: &str,
+    mut visit: impl FnMut(Range<usize>, usize),
+) -> Result<(), ScanFailure> {
+    let parser = Parser::new(input).ok_or(ScanFailure::Other)?;
     let mut indents = Vec::new();
     loop {
         let mut token = MaybeUninit::uninit();
@@ -194,7 +248,10 @@ fn scan_block_scalars(input: &str, mut visit: impl FnMut(Range<usize>, usize)) -
         // the token. Read the scalar union only for a scalar, then free it.
         let (kind, start, end, block_scalar) = unsafe {
             if yaml_parser_scan(parser.raw, token.as_mut_ptr()).fail {
-                return None;
+                return Err(ScanFailure::read(
+                    &parser,
+                    indents.last().copied().unwrap_or_default(),
+                ));
             }
             let mut token = token.assume_init();
             let kind = token.type_;
@@ -213,14 +270,106 @@ fn scan_block_scalars(input: &str, mut visit: impl FnMut(Range<usize>, usize)) -
                 indents.push(start.column as usize);
             }
             YAML_BLOCK_END_TOKEN => {
-                indents.pop()?;
+                indents.pop().ok_or(ScanFailure::Other)?;
             }
             YAML_SCALAR_TOKEN if block_scalar => visit(
                 start.index as usize..end.index as usize,
                 indents.last().copied().unwrap_or_default(),
             ),
-            YAML_STREAM_END_TOKEN => return Some(()),
+            YAML_STREAM_END_TOKEN => return Ok(()),
             _ => {}
         }
     }
+}
+
+fn repair_equal_indent_tab(
+    input: &str,
+    source: &str,
+    offending_tab: usize,
+) -> Option<(String, String)> {
+    let Err(ScanFailure::BlockTab {
+        marker,
+        tab,
+        parent,
+    }) = scan_block_scalars(input, |_, _| {})
+    else {
+        return None;
+    };
+    if tab != offending_tab || parent == 0 {
+        return None;
+    }
+    let (header, content) = implicit_block(input.get(marker..)?)?;
+    let content_start = marker + header.len() + 1;
+    let mut end = content_start;
+    let mut seen_tab = false;
+    for line in content.split_inclusive('\n') {
+        let line_body = line.strip_suffix('\n').unwrap_or(line);
+        let after_spaces = line_body.trim_start_matches(' ');
+        let spaces = line_body.len() - after_spaces.len();
+        if after_spaces.starts_with('\t') {
+            if !after_spaces
+                .bytes()
+                .all(|byte| matches!(byte, b'\t' | b' '))
+                || spaces < parent
+                || (!seen_tab && (spaces != parent || end + spaces != offending_tab))
+            {
+                return None;
+            }
+            seen_tab = true;
+        } else if !after_spaces.is_empty() {
+            // Pi captures the whitespace run up to the next real token. Keep
+            // the boundary at the start of the following source line.
+            if spaces != 0 {
+                return None;
+            }
+            break;
+        } else if !seen_tab && spaces > parent {
+            return None;
+        }
+        end += line.len();
+    }
+    if !seen_tab {
+        return None;
+    }
+    let (repaired, repaired_end) = lift_whitespace(input, marker, content_start..end, parent)?;
+    let mut verified = false;
+    scan_block_scalars(&repaired, |span, indent| {
+        verified |= span.start == marker && span.end == repaired_end && indent == parent;
+    })
+    .ok()?;
+    if !verified {
+        return None;
+    }
+    let shared = end.min(source.len());
+    if source.get(..shared)? != input.get(..shared)?
+        || !matches!(input.get(shared..end)?, "" | "\n")
+    {
+        return None;
+    }
+    Some((
+        repaired,
+        lift_whitespace(source, marker, content_start..shared, parent)?.0,
+    ))
+}
+
+fn lift_whitespace(
+    input: &str,
+    marker: usize,
+    content: Range<usize>,
+    parent: usize,
+) -> Option<(String, usize)> {
+    let mut lifted = String::with_capacity(input.len());
+    lifted.push_str(input.get(..marker + 1)?);
+    lifted.push('1');
+    lifted.push_str(input.get(marker + 1..content.start)?);
+    for line in input.get(content.clone())?.split_inclusive('\n') {
+        let spaces = line.len() - line.trim_start_matches(' ').len();
+        if spaces >= parent {
+            lifted.push(' ');
+        }
+        lifted.push_str(line);
+    }
+    let end = lifted.len();
+    lifted.push_str(input.get(content.end..)?);
+    Some((lifted, end))
 }
