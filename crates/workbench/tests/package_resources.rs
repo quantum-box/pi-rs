@@ -2,10 +2,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use pi_rs_workbench::package_resources::{
-    PackageResourcePaths, ResourcePathOrigin, ResourcePathSelection,
+    PackageReadGrant, PackageResourceFilters, PackageResourcePaths, ResourcePathOrigin,
+    ResourcePathSelection,
 };
 use pi_rs_workbench::resource_factory::{ResourceFactory, ResourceReadGrants};
-use serde_json::json;
+use serde_json::{Value, json};
 
 fn write(root: &Path, path: &str, content: &str) -> PathBuf {
     let path = root.join(path);
@@ -30,6 +31,363 @@ fn direct_selection(path: &Path) -> ResourcePathSelection {
         path: path.to_owned(),
         origin: ResourcePathOrigin::DirectFile,
     }
+}
+
+fn package_settings_grant(root: &Path, declaration: Value) -> PackageReadGrant {
+    PackageReadGrant {
+        directory: root.to_owned(),
+        filters: PackageResourceFilters::from_settings(&declaration).unwrap(),
+    }
+}
+
+#[test]
+fn omitted_empty_and_ignore_only_package_settings_cast_distinct_votes() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let prompt = write(root, "prompts/keep.md", "keep");
+    let ignored = write(root, "prompts/nested/ignore.md", "ignore");
+    let skill = write(root, "skills/example/SKILL.md", "");
+    let theme = write(root, "themes/dark.json", THEME);
+    #[cfg(any(unix, windows))]
+    let executable = write(root, "extensions/fixture.exe", "metadata-only fixture");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let inherited = package_settings_grant(root, json!("the host resolves this separately"));
+    assert!(inherited.filters.autoload);
+    assert!(inherited.filters.prompts.is_none());
+    assert!(inherited.filters.themes.is_none());
+    let default_paths = PackageResourcePaths::discover_filtered_with_provenance(
+        std::slice::from_ref(&inherited),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        default_paths.prompts,
+        [
+            package_selection(&prompt, root),
+            package_selection(&ignored, root),
+        ]
+    );
+    assert_eq!(default_paths.themes, [package_selection(&theme, root)]);
+    #[cfg(any(unix, windows))]
+    assert_eq!(
+        default_paths.extension_candidates,
+        [package_selection(&executable, root)]
+    );
+
+    let masked = package_settings_grant(
+        root,
+        json!({"extensions": [], "prompts": ["!ignore.md"], "themes": []}),
+    );
+    assert!(masked.filters.themes.as_ref().is_some_and(Vec::is_empty));
+    assert!(masked.filters.skills.is_none());
+    let filtered =
+        PackageResourcePaths::discover_filtered_with_provenance(&[masked, inherited], None)
+            .unwrap();
+    assert_eq!(filtered.prompts, [package_selection(&prompt, root)]);
+    assert_eq!(filtered.skills, [package_selection(&skill, root)]);
+    assert!(filtered.themes.is_empty());
+    assert!(filtered.extension_candidates.is_empty());
+}
+
+#[test]
+fn package_settings_apply_include_ignore_and_exact_overrides_to_manifest_candidates() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    write(
+        root,
+        "pi-package.json",
+        r#"{"pi":{"prompts":["prompts","!manifest-ignored.md"]}}"#,
+    );
+    let forced = write(root, "prompts/forced.md", "forced");
+    let kept = write(root, "prompts/included/keep.md", "keep");
+    let restored = write(root, "prompts/included/restore.md", "restore");
+    write(root, "prompts/included/ignored.md", "ignored");
+    write(root, "prompts/included/removed.md", "removed");
+    write(root, "prompts/not-included.md", "outside the include rule");
+    write(
+        root,
+        "prompts/manifest-ignored.md",
+        "outside the manifest selection",
+    );
+
+    let grant = package_settings_grant(
+        root,
+        json!({"prompts": [
+            "-prompts/included/removed.md",
+            "+prompts/included/removed.md",
+            "+prompts/included/restore.md",
+            "!restore.md",
+            "!ignored.md",
+            "prompts/included/*.md",
+            "+prompts/forced.md",
+            "+prompts/manifest-ignored.md"
+        ]}),
+    );
+    let selected = PackageResourcePaths::discover_filtered_with_provenance(&[grant], None).unwrap();
+    assert_eq!(
+        selected.prompts,
+        [
+            package_selection(&forced, root),
+            package_selection(&kept, root),
+            package_selection(&restored, root),
+        ]
+    );
+}
+
+#[test]
+fn package_deltas_keep_first_match_order_and_mask_later_defaults_for_the_same_root() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let alpha = write(root, "prompts/alpha.md", "alpha");
+    let zeta = write(root, "prompts/zeta.md", "zeta");
+    let untouched = write(root, "prompts/untouched.md", "later default");
+    write(root, "prompts/nested/ignored.md", "masked by the delta");
+    write(root, "prompts/removed.md", "removed by the delta");
+
+    let delta = package_settings_grant(
+        root,
+        json!({"autoload": false, "prompts": [
+            "-prompts/zeta.md",
+            "prompts/alpha*.md",
+            "+prompts/zeta.md",
+            "!ignored.md",
+            "+prompts/removed.md",
+            "-prompts/removed.md"
+        ]}),
+    );
+    assert!(!delta.filters.autoload);
+    let selected =
+        PackageResourcePaths::discover_filtered_with_provenance(std::slice::from_ref(&delta), None)
+            .unwrap();
+    assert_eq!(
+        selected.prompts,
+        [
+            package_selection(&zeta, root),
+            package_selection(&alpha, root)
+        ]
+    );
+
+    let selected = PackageResourcePaths::discover_filtered_with_provenance(
+        &[
+            package_settings_grant(root, json!({"autoload": false})),
+            package_settings_grant(root, json!({"autoload": false, "prompts": []})),
+            delta,
+            package_settings_grant(root, json!({})),
+        ],
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        selected.prompts,
+        [
+            package_selection(&zeta, root),
+            package_selection(&alpha, root),
+            package_selection(&untouched, root),
+        ]
+    );
+}
+
+#[test]
+fn malformed_package_filter_file_url_returns_a_configuration_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    write(root, "prompts/example.md", "candidate for the file URL");
+    let grant = PackageReadGrant {
+        directory: root.to_owned(),
+        filters: PackageResourceFilters {
+            prompts: Some(vec!["!*".into(), "+./file:///bad%2Fpath.md".into()]),
+            ..PackageResourceFilters::default()
+        },
+    };
+    let error =
+        PackageResourcePaths::discover_filtered_with_provenance(&[grant], None).unwrap_err();
+    assert!(matches!(error, pi_rs::Error::Config(_)), "{error}");
+}
+
+#[test]
+fn package_filters_match_host_paths_without_reading_unrelated_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("granted");
+    let ungranted = temp.path().join("ungranted");
+    let kept = write(&root, "themes/keep.json", THEME);
+    write(&root, "themes/filtered-out.json", "{");
+    write(&ungranted, "pi-package.json", "{");
+    let outside = write(&ungranted, "themes/outside.json", "{");
+    let outside_url = reqwest::Url::from_file_path(&outside).unwrap();
+
+    let grant = package_settings_grant(
+        &root,
+        json!({
+            "source": ungranted,
+            "themes": ["~/granted/themes/keep.json", format!("+{outside_url}")]
+        }),
+    );
+    let (snapshot, provenance) = ResourceFactory::default()
+        .load_with_package_filters(
+            &ResourceReadGrants::default(),
+            &[],
+            &[grant],
+            Some(temp.path()),
+        )
+        .unwrap();
+    assert_eq!(provenance.themes, [package_selection(&kept, &root)]);
+    assert_eq!(snapshot.resources.themes.themes().len(), 1);
+    assert_eq!(snapshot.resources.themes.themes()[0].path(), kept);
+}
+
+#[test]
+fn direct_file_grants_stay_first_and_independent_of_layered_package_filters() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("package");
+    let standalone = write(temp.path(), "host/standalone.md", "host");
+    let overlapping = write(
+        &root,
+        "prompts/overlap.md",
+        "direct and selected by package",
+    );
+    let masked = write(
+        &root,
+        "prompts/direct-only.md",
+        "direct despite the package mask",
+    );
+    let fallback = write(&root, "prompts/fallback.md", "later package default");
+    write(
+        &root,
+        "prompts/disabled.md",
+        "package mask with no direct grant",
+    );
+
+    let packages = [
+        package_settings_grant(
+            &root,
+            json!({"autoload": false, "prompts": [
+                "+prompts/overlap.md",
+                "-prompts/direct-only.md",
+                "-prompts/disabled.md"
+            ]}),
+        ),
+        package_settings_grant(&root, json!({})),
+    ];
+    let mut grants = ResourceReadGrants::default();
+    grants.templates.files = vec![standalone.clone(), overlapping.clone(), masked.clone()];
+    let (snapshot, provenance) = ResourceFactory::default()
+        .load_with_package_filters(&grants, &[], &packages, None)
+        .unwrap();
+    assert_eq!(
+        provenance.prompts,
+        [
+            direct_selection(&standalone),
+            direct_selection(&overlapping),
+            direct_selection(&masked),
+            package_selection(&fallback, &root),
+        ]
+    );
+    assert_eq!(
+        snapshot
+            .resources
+            .templates
+            .iter()
+            .map(|template| &template.path)
+            .collect::<Vec<_>>(),
+        [&standalone, &overlapping, &masked, &fallback]
+    );
+}
+
+#[test]
+fn inert_package_deltas_skip_missing_roots_and_malformed_manifests() {
+    let temp = tempfile::tempdir().unwrap();
+    let missing = temp.path().join("missing");
+    let malformed = temp.path().join("malformed");
+    write(&malformed, "pi-package.json", "{");
+    let active = temp.path().join("active");
+    let kept = write(&active, "prompts/keep.md", "active package");
+
+    let selected = PackageResourcePaths::discover_filtered_with_provenance(
+        &[
+            package_settings_grant(&missing, json!({"autoload": false})),
+            package_settings_grant(
+                &malformed,
+                json!({"autoload": false, "extensions": [], "skills": [], "prompts": [], "themes": []}),
+            ),
+            package_settings_grant(&active, json!({})),
+        ],
+        None,
+    )
+    .unwrap();
+    assert_eq!(selected.prompts, [package_selection(&kept, &active)]);
+}
+
+#[test]
+fn repeated_package_grants_share_one_candidate_scan_budget() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let kept = write(root, "prompts/keep.md", "selected by the default grant");
+    let prompts = root.join("prompts");
+    // One listing fits the 10,000-entry limit. A second listing would exceed it.
+    for index in 0..5_001 {
+        fs::write(prompts.join(format!("{index}.txt")), b"").unwrap();
+    }
+
+    let selected = PackageResourcePaths::discover_filtered_with_provenance(
+        &[
+            package_settings_grant(
+                root,
+                json!({"autoload": false, "prompts": ["-prompts/not-present.md"]}),
+            ),
+            package_settings_grant(root, json!({})),
+        ],
+        None,
+    )
+    .unwrap();
+    assert_eq!(selected.prompts, [package_selection(&kept, root)]);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_package_masks_and_direct_grants_share_equivalent_path_keys() {
+    let temp = tempfile::tempdir().unwrap();
+    let verbatim = fs::canonicalize(temp.path()).unwrap();
+    let root = dunce::simplified(&verbatim);
+    assert_ne!(verbatim, root, "expected a local Windows drive path");
+    write(root, "prompts/masked.md", "masked by the verbatim grant");
+    write(root, "prompts/overlap.md", "available to both grants");
+    let fallback = write(root, "prompts/fallback.md", "package only");
+    let direct = verbatim.join("prompts").join("overlap.md");
+
+    let packages = [
+        package_settings_grant(
+            &verbatim,
+            json!({"autoload": false, "prompts": ["-prompts/masked.md"]}),
+        ),
+        package_settings_grant(root, json!({})),
+    ];
+    let mut grants = ResourceReadGrants::default();
+    grants.templates.files.push(direct.clone());
+    let (snapshot, provenance) = ResourceFactory::default()
+        .load_with_package_filters(&grants, &[], &packages, None)
+        .unwrap();
+
+    assert_eq!(
+        provenance.prompts,
+        [
+            direct_selection(&direct),
+            package_selection(&fallback, root)
+        ]
+    );
+    assert_eq!(
+        snapshot
+            .resources
+            .templates
+            .iter()
+            .map(|template| &template.path)
+            .collect::<Vec<_>>(),
+        [&direct, &fallback]
+    );
 }
 
 #[test]

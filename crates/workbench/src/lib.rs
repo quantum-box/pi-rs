@@ -52,6 +52,8 @@ pub mod native_pi_messages;
 #[doc(hidden)]
 pub mod oauth_callback;
 #[doc(hidden)]
+pub mod package_filter;
+#[doc(hidden)]
 pub mod package_manifest;
 #[doc(hidden)]
 pub mod package_pattern;

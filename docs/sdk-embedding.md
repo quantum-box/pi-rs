@@ -300,6 +300,43 @@ and reopen callbacks as model cycling. Capability policy, client authorization,
 and any application-wide default persistence belong to the host.
 [Pinned Pi thinking-level implementation](https://github.com/earendil-works/pi/blob/db79712854e5154f48f10564c3f235abadfcefdc/packages/coding-agent/src/core/agent-session.ts#L2782-L2857)
 
+## Package settings and resource snapshots
+
+A native host can apply the package selection from one Pi settings declaration
+to a local directory it authorizes. Supply the resolved package root and pass
+the declaration as a JSON string or object. The resource factory combines the
+selected files with directly granted resources.
+
+```rust,ignore
+use pi_rs_workbench::{
+    package_resources::{PackageReadGrant, PackageResourceFilters},
+    resource_factory::{ResourceFactory, ResourceReadGrants},
+};
+
+let package = PackageReadGrant {
+    directory: approved_package_root,
+    filters: PackageResourceFilters::from_settings(&package_declaration)?,
+};
+let (snapshot, selected) = ResourceFactory::default().load_with_package_filters(
+    &ResourceReadGrants::default(),
+    &[],
+    &[package],
+    approved_home.as_deref(),
+)?;
+```
+
+An omitted resource kind follows the package manifest when autoload is enabled.
+An empty filter array disables that kind. A declaration with
+`autoload: false` applies only its matching entries, so a project delta can
+precede a user declaration for the same root. An explicit disable masks the
+same package path in later grants. Direct file grants are independent of
+those filters. The optional home directory makes `~/` patterns available.
+
+Use the Tauri Rust backend's blocking worker for file discovery. The host
+resolves or installs package sources and chooses which extension candidates
+to authorize. The returned snapshot and its provenance can be offered to the
+host's reload flow once they have both been validated.
+
 ## Native state and Tauri
 
 The [native host example](../examples/native_sdk_host.rs) demonstrates shared

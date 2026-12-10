@@ -8795,6 +8795,21 @@ collisions follow the existing loader rules. Pi associates resource paths with
 package-manager source and settings scope. Native provenance records the
 explicit host grants. [Pi package manager](https://github.com/earendil-works/pi/blob/524f015b3c951abc4b853ffe4ebd879a9aedd43f/packages/coding-agent/src/core/package-manager.ts)
 
+`ResourceFactory::load_with_package_filters` applies the native CLI's settings
+selection to the manifest-selected paths in each authorized local package
+root. It distinguishes omitted and empty resource lists and uses the same
+include, exclude and exact-override precedence as CLI package settings.
+An `autoload: false` delta contributes only its matching votes. The first
+vote for an equal path wins when the host supplies overlapping grants.
+Repeated grants for one root reuse its discovered candidates. On Windows,
+ordinary and verbatim drive paths compare equivalently while provenance
+retains the original spelling. Package filters leave direct file grants
+independent. Home-relative filters
+use the optional directory the host provides. Matching filters is lexical.
+The host resolves declarations to approved local roots and authorizes
+extension execution independently.
+[Pi package filter implementation](https://github.com/earendil-works/pi/blob/574ed1e87e07c7a5ac7d2ab08b50f0c6da4cbb94/packages/coding-agent/src/core/package-manager.ts)
+
 Discovery shares the native CLI's manifest
 precedence of `pi-package.json`, Cargo metadata and Pi `package.json`. Explicit
 Pi `package.json` resource lists contribute themes only, as in the native CLI.
