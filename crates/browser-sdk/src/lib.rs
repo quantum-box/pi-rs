@@ -473,17 +473,21 @@ impl BrowserSession {
             .ok_or_else(|| {
                 js_error("reconciliation requires authoritative evidence of at most 16 KiB")
             })?;
-        let slot = self.inner.session.borrow();
+        let mut slot = self.inner.session.borrow_mut();
         let session = slot
-            .as_ref()
+            .as_mut()
             .ok_or_else(|| js_error("session busy or closed"))?;
-        let mut journal = session.journal().map_err(js_core_error)?;
-        let host_operation = journal.operations().iter().any(|(invocation, _)| {
-            invocation.operation_id == operation_id
-                && session
-                    .registered_tool(&invocation.call.name)
-                    .is_some_and(|tool| tool.extension_id == host_tools::EXTENSION_ID)
-        });
+        let host_operation = session
+            .journal()
+            .map_err(js_core_error)?
+            .operations()
+            .iter()
+            .any(|(invocation, _)| {
+                invocation.operation_id == operation_id
+                    && session
+                        .registered_tool(&invocation.call.name)
+                        .is_some_and(|tool| tool.extension_id == host_tools::EXTENSION_ID)
+            });
         if !host_operation {
             return Err(js_error(
                 "no matching browser host tool operation on the active branch",
@@ -494,8 +498,8 @@ impl BrowserSession {
         } else {
             Outcome::Failed(evidence)
         };
-        journal
-            .reconcile(operation_id, outcome)
+        session
+            .reconcile_tool(operation_id, outcome)
             .map_err(js_core_error)
     }
 

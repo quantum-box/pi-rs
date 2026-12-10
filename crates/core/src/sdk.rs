@@ -4817,6 +4817,15 @@ impl AgentSession {
         self.emit_last()?;
         Ok(())
     }
+    /// Commit an authoritative tool outcome and notify subscribers.
+    pub fn reconcile_tool(&mut self, operation_id: Uuid, outcome: crate::Outcome) -> Result<()> {
+        self.ensure_open()?;
+        let mut journal = self.journal()?;
+        journal.reconcile(operation_id, outcome)?;
+        self.emit_last_record(&journal);
+        Ok(())
+    }
+
     /// Record a user shell result and notify subscribers without requesting a model turn.
     pub fn append_bash_execution(&mut self, execution: crate::BashExecution) -> Result<()> {
         self.ensure_open()?;
@@ -5904,10 +5913,13 @@ impl AgentSession {
     }
     fn emit_last(&self) -> Result<()> {
         let journal = self.journal()?;
+        self.emit_last_record(&journal);
+        Ok(())
+    }
+    fn emit_last_record(&self, journal: &Session) {
         if let (Some(events), Some(record)) = (&self.events, journal.records().last()) {
             emit(events, &Notification::Committed(record));
         }
-        Ok(())
     }
     fn refresh_input_hooks(&self) -> Result<()> {
         let journal = self.journal()?;

@@ -513,11 +513,32 @@ try {
   assert(sameImageResult(finished?.entry.event.outcome.detail.data.content), 'committed tool image was missing from browser event');
   const attemptedReconcile = (session, id, evidence) =>
     Promise.resolve().then(() => session.reconcile_tool(id, false, evidence));
+  const drainEvents = () => new Promise(resolve => setTimeout(resolve, 0));
+  const rejectReconcile = async (session, id, evidence, reason, events = hostEvents) => {
+    await drainEvents();
+    const before = events.length;
+    await reject(attemptedReconcile(session, id, evidence), reason);
+    await drainEvents();
+    assert(events.length === before, 'rejected reconciliation emitted a session event');
+  };
+  const reconcileWithEvent = async operationId => {
+    await drainEvents();
+    const before = hostEvents.length;
+    hostToolSession.reconcile_tool(operationId, false, confirmedFailure);
+    const committed = JSON.parse(hostToolSession.tree()).entries.at(-1);
+    assert(committed?.event.type === 'tool_reconciled' && committed.event.operation_id === operationId,
+      'missing committed reconciliation');
+    await drainEvents();
+    const events = hostEvents.slice(before);
+    assert(events.length === 1 && events[0].type === 'entry_appended' &&
+      JSON.stringify(events[0].entry) === JSON.stringify(committed),
+      'subscriber did not receive exactly the committed reconciliation');
+  };
   const recordedOutcome = operationId => JSON.parse(hostToolSession.tree()).entries.find(e =>
     e.event.type === 'tool_finished' && e.event.operation_id === operationId)?.event.outcome;
   const uncertainOperations = [];
   const knownFailureId = hostInvocations.find(call => call.mode === 'known-failure').operationId;
-  await reject(attemptedReconcile(hostToolSession, knownFailureId, confirmedFailure), 'needs an uncertain operation');
+  await rejectReconcile(hostToolSession, knownFailureId, confirmedFailure, 'needs an uncertain operation');
   for (const [mode, reason] of Object.entries(unusableResults)) {
     const requestCount = hostRequests.length;
     await reject(hostToolSession.prompt(mode), 'requires reconciliation');
@@ -529,7 +550,7 @@ try {
     await reject(hostToolSession.resume(), 'requires reconciliation');
     assert(hostRequests.length === requestCount + 1, 'gateway continued with an uncertain tool result');
     uncertainOperations.push(call.operationId);
-    hostToolSession.reconcile_tool(call.operationId, false, confirmedFailure);
+    await reconcileWithEvent(call.operationId);
     assert(await hostToolSession.resume() === 'observed ' + mode, 'failed to resume after reconciling callback result');
   }
   for (const mode of interruptedModes) {
@@ -561,12 +582,12 @@ try {
     outcome.resolve({content:[{type:'text', text:'late host result must be discarded'}]});
     await reject(hostToolSession.prompt('unconfirmed host operation'), 'requires reconciliation');
     await reject(hostToolSession.resume(), 'requires reconciliation');
-    await reject(attemptedReconcile(hostToolSession, 'bad ID', confirmedFailure), 'invalid tool operation ID');
-    await reject(attemptedReconcile(hostToolSession, crypto.randomUUID(), confirmedFailure), 'no matching browser host tool');
-    await reject(attemptedReconcile(hostToolSession, operationId, '   '), 'requires authoritative evidence');
-    await reject(attemptedReconcile(hostToolSession, operationId, 'x'.repeat(16385)), 'requires authoritative evidence');
-    hostToolSession.reconcile_tool(operationId, false, confirmedFailure);
-    await reject(attemptedReconcile(hostToolSession, operationId, confirmedFailure), 'needs an uncertain operation');
+    await rejectReconcile(hostToolSession, 'bad ID', confirmedFailure, 'invalid tool operation ID');
+    await rejectReconcile(hostToolSession, crypto.randomUUID(), confirmedFailure, 'no matching browser host tool');
+    await rejectReconcile(hostToolSession, operationId, '   ', 'requires authoritative evidence');
+    await rejectReconcile(hostToolSession, operationId, 'x'.repeat(16385), 'requires authoritative evidence');
+    await reconcileWithEvent(operationId);
+    await rejectReconcile(hostToolSession, operationId, confirmedFailure, 'needs an uncertain operation');
     assert(await hostToolSession.resume() === 'observed ' + mode, 'failed to resume after host-confirmed failure');
   }
   assert(await hostToolSession.prompt('after-recovery') === 'observed after-recovery', 'next prompt stalled after reconciliation');
@@ -584,7 +605,11 @@ try {
   assert(!restoredToolMessages.includes('private') && !restoredToolMessages.includes('late host result'), 'discarded host result was persisted');
   await restoredToolSession.close(); restoredToolSession.free();
   const separateHostSession = await BrowserSession.open_with_tools('separate-host-key', scopedEndpoint, 'host-tool-fixture', '', 3000, [hostTool]);
-  await reject(attemptedReconcile(separateHostSession, uncertainOperations[0], confirmedFailure), 'no matching browser host tool');
+  const separateEvents = [];
+  const stopSeparateEvents = separateHostSession.subscribe(event => separateEvents.push(event));
+  await rejectReconcile(separateHostSession, uncertainOperations[0], confirmedFailure,
+    'no matching browser host tool', separateEvents);
+  stopSeparateEvents();
   await separateHostSession.close(); separateHostSession.free();
 
   const streaming = await BrowserSession.open_demo('streaming', base + '/gateway', 'test-model', 'secret', 5000);

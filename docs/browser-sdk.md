@@ -219,6 +219,8 @@ is idle and then call `resume()`. Use the operation ID passed to the callback
 or recorded in `tree()`. Reconciliation requires a currently registered host
 tool on the selected branch and nonblank evidence of at most 16 KiB. The
 evidence is stored in the journal and becomes the tool result sent to the model.
+Subscribers receive the committed `tool_reconciled` entry through
+`entry_appended`.
 
 Each callback may return or resolve to `{ content, isError? }`. Set
 `isError: true` to report a known failure. Supported content
