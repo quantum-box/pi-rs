@@ -1458,9 +1458,13 @@ remain errors. The SDK validates the complete repaired frontmatter with serde_ya
 The SDK can also recover a whitespace-only block that starts with a tab at
 its nonzero parent indent. It verifies libyaml's failure position and lifts
 the whitespace under an explicit indent of one when the run ends at
-unindented input or the fence. It checks the rewritten scalar's complete span
-and validates the document. This path applies when that block accounts for
-the frontmatter's tab-indentation failure.
+unindented input, a comment after the tab run, or the fence. A comment
+ends the run at its marker and the scalar retains the preceding tab and
+spaces under the original chomp mode. For a same-indent sibling, Pi consumes
+the spaces before its token and the SDK resumes scanning it at column zero.
+The SDK checks the rewritten scalar's
+complete span and validates the document. Recovery applies when that block
+accounts for the frontmatter's tab-indentation failure.
 
 After validation, the SDK uses libyaml scalar events for two metadata
 corrections. Untagged core numeric scalars such as `0123` and `1e999` do not

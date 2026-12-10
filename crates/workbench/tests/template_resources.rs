@@ -771,6 +771,36 @@ fn equal_indent_whitespace_tabs_match_nested_block_metadata() {
         for (yaml, description, hint) in [
             ("outer:\n  value: &a |\n  \t\ndescription: *a", "\t\n", None),
             (
+                "outer:\n  value: &a |-\n  \t\n  description: *a",
+                "\t",
+                None,
+            ),
+            (
+                "outer:\n  value: &a |+\n  \t# note\n  sibling: yes\ndescription: *a",
+                "\t\n",
+                None,
+            ),
+            (
+                "outer:\n  value: &a |\n  \t# note\ndescription: *a",
+                "\t\n",
+                None,
+            ),
+            (
+                "outer:\n  - &a >-\n  \t \t# colon: [fold] é\nargument-hint: *a",
+                "Body",
+                Some("\t \t"),
+            ),
+            (
+                "outer:\n  value: &a |+\n  \t\n  \t  # finish\ndescription: *a",
+                "\t\n\t  \n",
+                None,
+            ),
+            (
+                "outer:\n  value: &a |-\n    \t# literal\ndescription: *a",
+                "\t# literal",
+                None,
+            ),
+            (
                 "flow: [\n \t\"literal, @\"\n]\nouter:\n  value: &a |\n  \t\ndescription: *a",
                 "\t\n",
                 None,
@@ -820,6 +850,8 @@ fn equal_indent_tab_recovery_rejects_invalid_tab_and_control_content() {
         "outer:\n  value: &a |\n  \t\n\tbad: indented",
         "outer:\n  value: &a |\n  \t\nx: &r [*r]",
         "outer:\n  value: &a |\n  \t\nx: one\nx: two",
+        "description: old\nouter:\n  value: &a |-\n  \t\n  description: *a",
+        "outer:\n  value: &a |-\n  \t\n  sibling: yes\n  later: no\ndescription: *a",
     ] {
         std::fs::write(&path, format!("---\n{yaml}\n---\nBody")).unwrap();
         assert!(grants.load().is_err(), "{yaml:?}");

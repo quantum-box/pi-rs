@@ -371,36 +371,52 @@ fn repair_equal_indent_tab(
     let content_start = marker + header.len() + 1;
     let mut end = content_start;
     let mut seen_tab = false;
+    let mut comment_start = None;
+    let mut following_indent = 0;
     for line in content.split_inclusive('\n') {
         let line_body = line.strip_suffix('\n').unwrap_or(line);
         let after_spaces = line_body.trim_start_matches(' ');
         let spaces = line_body.len() - after_spaces.len();
         if after_spaces.starts_with('\t') {
-            if !after_spaces
-                .bytes()
-                .all(|byte| matches!(byte, b'\t' | b' '))
+            let next_token = after_spaces.trim_start_matches([' ', '\t']);
+            if (!next_token.is_empty() && !next_token.starts_with('#'))
                 || spaces < parent
                 || (!seen_tab && (spaces != parent || end + spaces != offending_tab))
             {
                 return None;
             }
             seen_tab = true;
+            if !next_token.is_empty() {
+                comment_start = Some(end + line_body.len() - next_token.len());
+            }
         } else if !after_spaces.is_empty() {
-            // Pi captures the whitespace run up to the next real token. Keep
-            // the boundary at the start of the following source line.
-            if spaces != 0 {
+            // Pi consumes a sibling's same-indent spaces with the tab run.
+            // It lexes the sibling token from column zero.
+            if spaces != 0 && (spaces != parent || after_spaces.starts_with('#')) {
                 return None;
             }
+            following_indent = spaces;
             break;
         } else if !seen_tab && spaces > parent {
             return None;
         }
         end += line.len();
+        if comment_start.is_some() {
+            break;
+        }
     }
     if !seen_tab {
         return None;
     }
-    let (repaired, repaired_end) = lift_whitespace(input, marker, content_start..end, parent)?;
+    let resume = end + following_indent;
+    let (repaired, repaired_end) = lift_whitespace(
+        input,
+        marker,
+        content_start..end,
+        resume,
+        parent,
+        comment_start,
+    )?;
     let mut verified = false;
     scan_block_scalars(&repaired, |span, indent| {
         verified |= span.start == marker && span.end == repaired_end && indent == parent;
@@ -409,15 +425,23 @@ fn repair_equal_indent_tab(
     if !verified {
         return None;
     }
-    let shared = end.min(source.len());
-    if source.get(..shared)? != input.get(..shared)?
-        || !matches!(input.get(shared..end)?, "" | "\n")
+    let shared_resume = resume.min(source.len());
+    if source.get(..shared_resume)? != input.get(..shared_resume)?
+        || !matches!(input.get(shared_resume..resume)?, "" | "\n")
     {
         return None;
     }
     Some((
         repaired,
-        lift_whitespace(source, marker, content_start..shared, parent)?.0,
+        lift_whitespace(
+            source,
+            marker,
+            content_start..end.min(source.len()),
+            shared_resume,
+            parent,
+            comment_start,
+        )?
+        .0,
     ))
 }
 
@@ -425,20 +449,29 @@ fn lift_whitespace(
     input: &str,
     marker: usize,
     content: Range<usize>,
+    resume: usize,
     parent: usize,
+    comment_start: Option<usize>,
 ) -> Option<(String, usize)> {
     let mut lifted = String::with_capacity(input.len());
     lifted.push_str(input.get(..marker + 1)?);
     lifted.push('1');
     lifted.push_str(input.get(marker + 1..content.start)?);
-    for line in input.get(content.clone())?.split_inclusive('\n') {
+    let whitespace_end = comment_start.unwrap_or(content.end);
+    for line in input
+        .get(content.start..whitespace_end)?
+        .split_inclusive('\n')
+    {
         let spaces = line.len() - line.trim_start_matches(' ').len();
         if spaces >= parent {
             lifted.push(' ');
         }
         lifted.push_str(line);
     }
+    if comment_start.is_some() && input.get(content.clone())?.ends_with('\n') {
+        lifted.push('\n');
+    }
     let end = lifted.len();
-    lifted.push_str(input.get(content.end..)?);
+    lifted.push_str(input.get(resume..)?);
     Some((lifted, end))
 }
