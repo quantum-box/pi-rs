@@ -3656,6 +3656,10 @@ impl Agent<'_> {
     }
 
     pub(crate) fn model_prompt_section(&self, id: &str) -> Option<String> {
+        self.registry
+            .host_system_prompt
+            .as_deref()
+            .filter(|host| host.rendered == self.system_prompt)?;
         let crate::SystemPromptIdentity { name, provider } =
             self.model.system_prompt_identity(id)?;
         let escape = |text: &str| {
@@ -3725,35 +3729,68 @@ impl Agent<'_> {
         let model_section_edited = section_edits
             .as_ref()
             .is_some_and(|(_, edits)| edits.iter().any(|(name, _)| name == "model"));
-        if let Some((_, sections)) = &section_edits {
-            if model_section_edited && let Some(text) = &initial_model_prompt {
-                system_prompt.set_model_section(text.clone());
-            }
-            system_prompt.apply_sections(sections);
-        }
         let preserve_system_transcript = run_override.is_none();
+        let replay_system_transcript =
+            preserve_system_transcript && purpose == RequestPurpose::Turn;
         let generate_model_section = preserve_system_transcript && !model_section_edited;
-        // A native model checkpoint is an overlay. Keep rebuilding the host's
-        // other sections and tool loadout, including after a resource reload.
-        let track_model_section = generate_model_section
-            && purpose == RequestPurpose::Turn
-            && !history.iter().any(|record| {
-                matches!(
-                    record.event,
-                    Event::SystemCheckpoint { .. }
-                        | Event::Compacted {
-                            system_prompt: Some(_),
-                            ..
-                        }
-                )
-            });
-        let checkpoints: Vec<_> = if track_model_section && initial_model_prompt.is_some() {
+        let imported_system_history = history.iter().any(|record| {
+            matches!(
+                record.event,
+                Event::SystemCheckpoint { .. }
+                    | Event::Compacted {
+                        system_prompt: Some(_),
+                        ..
+                    }
+            )
+        });
+        // Model checkpoints overlay the host or imported prompt and tool loadout.
+        let checkpoints: Vec<_> = if replay_system_transcript && initial_model_prompt.is_some() {
             crate::journal::model_prompt_checkpoints(history).collect()
         } else {
             Vec::new()
         };
         if let Some((_, text)) = checkpoints.last() {
             system_prompt.set_model_section((*text).into());
+        } else if model_section_edited && let Some(text) = &initial_model_prompt {
+            system_prompt.set_model_section(text.clone());
+        }
+        let conversation_start = 1 + usize::from(summary.is_some());
+        let mut conversation = model_conversation_entries(&branch, session.operations());
+        if let Some(boundary) = before {
+            let mut keep_group = false;
+            conversation.retain(|(source, message)| {
+                if !matches!(message, Message::Tool { .. }) {
+                    keep_group = *source < boundary;
+                }
+                keep_group
+            });
+        }
+        let mut transcript = if replay_system_transcript && imported_system_history {
+            crate::journal::system_transcript(
+                history,
+                &conversation,
+                conversation_start,
+                self.system_prompt,
+                &checkpoints,
+            )
+        } else {
+            crate::journal::SystemTranscript::from_model_checkpoints(
+                &checkpoints,
+                &system_prompt,
+                &conversation,
+                conversation_start,
+            )
+        };
+        if let Some((source, sections)) = &section_edits {
+            system_prompt.apply_sections(sections);
+            if let Some(transcript) = &mut transcript {
+                transcript.append_section_update(
+                    *source,
+                    sections,
+                    &conversation,
+                    conversation_start,
+                );
+            }
         }
         let mut messages = vec![Message::System {
             content: run_override
@@ -3765,37 +3802,6 @@ impl Agent<'_> {
             messages.push(Message::User {
                 content: format!("Prior conversation summary (context only):\n{summary}"),
             });
-        }
-        let mut conversation = model_conversation_entries(&branch, session.operations());
-        if let Some(boundary) = before {
-            let mut keep_group = false;
-            conversation.retain(|(source, message)| {
-                if !matches!(message, Message::Tool { .. }) {
-                    keep_group = *source < boundary;
-                }
-                keep_group
-            });
-        }
-        let mut transcript = if purpose == RequestPurpose::Turn && preserve_system_transcript {
-            crate::journal::system_transcript(
-                history,
-                &conversation,
-                messages.len(),
-                self.system_prompt,
-            )
-        } else {
-            None
-        };
-        if let (Some(transcript), Some((source, sections))) = (&mut transcript, &section_edits) {
-            transcript.append_section_update(*source, sections, &conversation, messages.len());
-        }
-        if transcript.is_none() && !checkpoints.is_empty() {
-            transcript = crate::journal::SystemTranscript::from_model_checkpoints(
-                &checkpoints,
-                &system_prompt,
-                &conversation,
-                messages.len(),
-            );
         }
         messages.extend(conversation.into_iter().map(|(_, message)| message));
         if messages.len() == 1 {
@@ -3898,9 +3904,10 @@ impl Agent<'_> {
         // adapter pinned at this request boundary, even if a new selection is queued.
         let mut model_prompt_update = None;
         if generate_model_section
-            && matches!(request.messages.first(), Some(Message::System { .. }))
-            && crate::journal::system_messages(&request.messages)
-                .eq(crate::journal::system_messages(&original.messages))
+            && let Some(addendum) = crate::journal::leading_system_addendum(
+                &request.messages,
+                crate::journal::system_messages(&original.messages),
+            )
         {
             let text = if request.model == original.model {
                 initial_model_prompt
@@ -3911,21 +3918,22 @@ impl Agent<'_> {
                 && system_prompt.set_model_section(text.clone())
             {
                 let collapsed = system_prompt.render();
-                if track_model_section {
+                if replay_system_transcript {
                     model_prompt_update = Some(text.clone());
                 }
                 if has_system_transcript {
                     crate::journal::SystemTranscriptFallback::append_model_update(
                         &mut transcript,
-                        &mut request.messages,
+                        &mut original.messages,
                         text,
                         collapsed,
                     );
-                    original.messages.extend(request.messages.last().cloned());
+                    request.messages.extend(original.messages.last().cloned());
                 } else {
-                    let message = Message::System { content: collapsed };
-                    request.messages[0] = message.clone();
-                    original.messages[0] = message;
+                    request.messages[0] = Message::System {
+                        content: collapsed.clone() + addendum,
+                    };
+                    original.messages[0] = Message::System { content: collapsed };
                 }
             }
         }
@@ -4017,8 +4025,11 @@ impl Agent<'_> {
             || request.messages != original.messages
             || request.tools != original.tools;
         if model_prompt_update.is_some()
-            && !crate::journal::system_messages(&request.messages)
-                .eq(crate::journal::system_messages(&original.messages))
+            && crate::journal::leading_system_addendum(
+                &request.messages,
+                crate::journal::system_messages(&original.messages),
+            )
+            .is_none()
         {
             model_prompt_update = None;
         }

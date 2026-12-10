@@ -1225,7 +1225,7 @@ pub fn validate_prepared_tool_dispatch<'a>(
 
 #[async_trait::async_trait]
 pub trait Model: Send + Sync {
-    /// Opt into the coding harness's generated model prompt section for this model ID.
+    /// Name this model ID in a structured prompt built with Registry::compose_system_prompt.
     /// Return only display metadata, without credentials or routing details.
     fn system_prompt_identity(&self, _model: &str) -> Option<SystemPromptIdentity> {
         None

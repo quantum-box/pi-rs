@@ -2060,14 +2060,36 @@ mod tests {
         assert_eq!(requests[1][0], Message::System { content: prompt });
     }
 
+    struct Identified(Capture);
+
+    #[async_trait::async_trait]
+    impl Model for Identified {
+        fn system_prompt_identity(&self, model: &str) -> Option<crate::SystemPromptIdentity> {
+            Some(crate::SystemPromptIdentity {
+                name: if model == "selected" {
+                    model
+                } else {
+                    "Name </model> & more"
+                }
+                .into(),
+                provider: "provider<&".into(),
+            })
+        }
+
+        async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
+            self.0.stream(request).await
+        }
+    }
+
     #[tokio::test]
     async fn native_model_prompt_leaves_opaque_sdk_system_prompt_verbatim() {
         let captured = Arc::new(Mutex::new(Vec::new()));
         let host_prompt = "host instructions\n\n<model>host text</model>";
-        let mut session = SessionBuilder::new(Arc::new(Capture(captured.clone())), "fixture")
-            .system_prompt(host_prompt)
-            .in_memory()
-            .unwrap();
+        let mut session =
+            SessionBuilder::new(Arc::new(Identified(Capture(captured.clone()))), "fixture")
+                .system_prompt(host_prompt)
+                .in_memory()
+                .unwrap();
         session.prompt("question").await.unwrap();
 
         assert_eq!(
@@ -2080,27 +2102,6 @@ mod tests {
 
     #[tokio::test]
     async fn native_model_prompt_follows_request_rewrites_and_preserves_extension_overrides() {
-        struct Identified(Capture);
-
-        #[async_trait::async_trait]
-        impl Model for Identified {
-            fn system_prompt_identity(&self, model: &str) -> Option<crate::SystemPromptIdentity> {
-                Some(crate::SystemPromptIdentity {
-                    name: if model == "selected" {
-                        model
-                    } else {
-                        "Name </model> & more"
-                    }
-                    .into(),
-                    provider: "provider<&".into(),
-                })
-            }
-
-            async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
-                self.0.stream(request).await
-            }
-        }
-
         struct Rewrite;
         #[async_trait::async_trait]
         impl Extension for Rewrite {
@@ -2145,6 +2146,25 @@ mod tests {
                 _: crate::RequestPurpose,
                 _: Option<&ExtensionState>,
             ) -> ExtensionResult<crate::ContextChange> {
+                const MCP_INSTRUCTIONS: &str =
+                    "\n\nMCP server example: Use the configured repository.";
+                match request.messages.last() {
+                    Some(Message::User { content }) if content == "replace" => {
+                        request
+                            .messages
+                            .retain(|message| !matches!(message, Message::System { .. }));
+                        request.messages.insert(
+                            0,
+                            Message::System {
+                                content: "explicit request prompt".into(),
+                            },
+                        );
+                    }
+                    _ => request
+                        .system_content_mut()
+                        .unwrap()
+                        .push_str(MCP_INSTRUCTIONS),
+                }
                 request.model = if matches!(
                     request.messages.last(),
                     Some(Message::User { content }) if content == "switch"
@@ -2155,6 +2175,27 @@ mod tests {
                 }
                 .into();
                 Ok(crate::ContextChange::Changed)
+            }
+
+            fn handles_context_with_system(&self) -> bool {
+                true
+            }
+
+            async fn context_with_system(
+                &self,
+                messages: &mut crate::ContextMessages<'_>,
+                _: Option<&ExtensionState>,
+            ) -> ExtensionResult<crate::ContextChange> {
+                if crate::journal::system_messages(messages)
+                    .any(|content| content.contains("id: new-id"))
+                {
+                    messages
+                        .system_content_mut()
+                        .unwrap()
+                        .push_str("\n\nLate guidance.");
+                    return Ok(crate::ContextChange::Changed);
+                }
+                Ok(crate::ContextChange::Unchanged)
             }
         }
 
@@ -2172,7 +2213,9 @@ mod tests {
             limits: crate::Limits::default(),
         };
         let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
-        for input in ["rewrite", "section", "force", "rewrite", "switch"] {
+        for input in [
+            "rewrite", "section", "force", "rewrite", "switch", "replace",
+        ] {
             let (_sender, mut followups) = mpsc::channel::<String>(1);
             agent
                 .run(
@@ -2191,16 +2234,26 @@ mod tests {
             _ => panic!("missing system prompt"),
         };
         let escaped = "native\n\n<model>\nYou are powered by the model Name &lt;/model&gt; &amp; more (id: id&lt;&apos;, provider: provider&lt;&amp;).\n</model>\n\n<cwd>\n/fixture\n</cwd>";
-        assert_eq!(leading_prompt(0), escaped);
+        let appended = format!("{escaped}\n\nMCP server example: Use the configured repository.");
+        assert_eq!(leading_prompt(0), appended);
         assert!(leading_prompt(1).contains("<model>\nextension supplied identity\n</model>"));
+        assert_eq!(leading_prompt(1).matches("<model>").count(), 1);
         assert_eq!(leading_prompt(2), "<model>verbatim</model>");
-        assert_eq!(leading_prompt(3), escaped);
-        assert_eq!(leading_prompt(4), escaped.replace("id&lt;&apos;", "new-id"));
-        assert_eq!(crate::journal::system_messages(&requests[4]).count(), 1);
+        assert_eq!(leading_prompt(3), appended);
         assert_eq!(
-            crate::journal::model_prompt_checkpoints(&session.branch()).count(),
-            2
+            leading_prompt(4),
+            appended.replace("id&lt;&apos;", "new-id") + "\n\nLate guidance."
         );
+        assert_eq!(crate::journal::system_messages(&requests[4]).count(), 1);
+        assert_eq!(leading_prompt(5), "explicit request prompt");
+        assert_eq!(crate::journal::system_messages(&requests[5]).count(), 1);
+        let branch = session.branch();
+        let checkpoints: Vec<_> = crate::journal::model_prompt_checkpoints(&branch)
+            .map(|(_, text)| text)
+            .collect();
+        assert_eq!(checkpoints.len(), 2);
+        assert!(checkpoints[1].contains("id: new-id"));
+        assert!(!checkpoints[1].contains("guidance"));
     }
 
     #[tokio::test]

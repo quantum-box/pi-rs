@@ -4964,7 +4964,19 @@ pub(crate) const MODEL_PROMPT_CHECKPOINT: &str = "pi-rs:model-prompt";
 pub(crate) fn model_prompt_checkpoints<'a>(
     history: &[&'a Record],
 ) -> impl Iterator<Item = (u64, &'a str)> {
-    history.windows(2).filter_map(|pair| {
+    let start = history
+        .iter()
+        .rposition(|record| {
+            matches!(
+                record.event,
+                Event::Compacted {
+                    system_prompt: Some(_),
+                    ..
+                }
+            )
+        })
+        .map_or(0, |index| index + 1);
+    history[start..].windows(2).filter_map(|pair| {
         let [checkpoint, request] = pair else {
             unreachable!("two records per window");
         };
@@ -5073,6 +5085,24 @@ pub(crate) fn system_messages(messages: &[Message]) -> impl Iterator<Item = &str
     })
 }
 
+/// A hook may retain the projected system messages and append to the leading one.
+pub(crate) fn leading_system_addendum<'a, 'b>(
+    messages: &'a [Message],
+    mut projected: impl Iterator<Item = &'b str>,
+) -> Option<&'a str> {
+    let Some(Message::System { content }) = messages.first() else {
+        return None;
+    };
+    let leading = projected.next()?;
+    if leading.is_empty() && !content.is_empty() {
+        return None;
+    }
+    let suffix = content.strip_prefix(leading)?;
+    system_messages(&messages[1..])
+        .eq(projected)
+        .then_some(suffix)
+}
+
 fn system_checkpoint_text(content: &str, sections: &[(String, Option<String>)]) -> String {
     let mut parts = Vec::with_capacity(sections.len() + 1);
     if !content.is_empty() {
@@ -5126,10 +5156,11 @@ impl SystemTranscriptFallback {
         if model.supports_mid_conversation_system_messages(&request.model) {
             return true;
         }
-        let unchanged =
-            system_messages(&request.messages).eq(self.projected.iter().map(String::as_str));
-        let content = if unchanged {
-            self.collapsed
+        let addendum =
+            leading_system_addendum(&request.messages, self.projected.iter().map(String::as_str));
+        let append_only = addendum.is_some();
+        let content = if let Some(suffix) = addendum {
+            self.collapsed + suffix
         } else {
             // Explicit hook edits replace the journal's resolved instructions.
             system_messages(&request.messages)
@@ -5140,7 +5171,7 @@ impl SystemTranscriptFallback {
         request
             .messages
             .retain(|message| !matches!(message, Message::System { .. }));
-        if unchanged || !content.is_empty() {
+        if append_only || !content.is_empty() {
             request.messages.insert(0, Message::System { content });
         }
         false
@@ -5152,6 +5183,7 @@ pub(crate) fn system_transcript(
     conversation: &[(u64, Message)],
     conversation_start: usize,
     fallback: &str,
+    model_checkpoints: &[(u64, &str)],
 ) -> Option<SystemTranscript> {
     let compacted = path
         .iter()
@@ -5196,18 +5228,29 @@ pub(crate) fn system_transcript(
             _ => None,
         })
         .peekable();
-    let (first_source, _, _) = *checkpoints.peek()?;
+    if checkpoints.peek().is_none() && model_checkpoints.is_empty() && compacted.is_none() {
+        return None;
+    }
+    let retained_start = retained.first().map_or(u64::MAX, |record| record.id);
+    let (earlier_models, retained_models) = model_checkpoints
+        .split_at(model_checkpoints.partition_point(|(id, _)| *id < retained_start));
     let mut boundaries = conversation
         .iter()
         .enumerate()
         .filter(|(_, (_, message))| !matches!(message, Message::Tool { .. }))
         .peekable();
     let leading = if compacted.is_some() {
-        system_context(&path[..start], fallback, Vec::new()).0
+        let (mut leading, _) = resolve_system_context(&path[..start], fallback, Vec::new(), None);
+        if let Some((_, text)) = earlier_models.last() {
+            leading.set_model_section((*text).into());
+        }
+        leading.render()
     } else if conversation_start == 1
-        && boundaries
-            .peek()
-            .is_none_or(|(_, (source, _))| first_source < *source)
+        && checkpoints.peek().is_some_and(|(first, _, _)| {
+            boundaries
+                .peek()
+                .is_none_or(|(_, (source, _))| first < source)
+        })
     {
         let (_, content, sections) = checkpoints.next().expect("first checkpoint");
         std::iter::once(content.as_str())
@@ -5218,14 +5261,24 @@ pub(crate) fn system_transcript(
     } else {
         fallback.to_owned()
     };
-    let updates = checkpoints
-        .filter_map(|(source, content, sections)| {
+    let mut updates: Vec<_> = checkpoints
+        .map(|(source, content, sections)| (source, system_checkpoint_text(content, sections)))
+        .chain(retained_models.iter().map(|(source, text)| {
+            (
+                *source,
+                system_checkpoint_text("", &[("model".into(), Some((*text).into()))]),
+            )
+        }))
+        .collect();
+    updates.sort_by_key(|(source, _)| *source);
+    let updates = updates
+        .into_iter()
+        .filter_map(|(source, content)| {
             // A checkpoint in the middle of a tool batch follows its results.
             while boundaries.next_if(|(_, (id, _))| *id < source).is_some() {}
             let position = boundaries
                 .peek()
                 .map_or(conversation.len(), |(index, _)| *index);
-            let content = system_checkpoint_text(content, sections);
             (!content.is_empty())
                 .then_some((conversation_start + position, Message::System { content }))
         })
@@ -7167,7 +7220,7 @@ mod system_checkpoint_tests {
         ];
         messages.extend(conversation.iter().map(|(_, message)| message.clone()));
         assert!(
-            system_transcript(&path, &conversation, 2, "fallback")
+            system_transcript(&path, &conversation, 2, "fallback", &[])
                 .unwrap()
                 .apply(&mut messages)
                 .is_some()
@@ -7219,7 +7272,8 @@ mod system_checkpoint_tests {
                 content: "first".into(),
             },
         )];
-        let transcript = system_transcript(&[&checkpoint], &conversation, 1, "fallback").unwrap();
+        let transcript =
+            system_transcript(&[&checkpoint], &conversation, 1, "fallback", &[]).unwrap();
         assert_eq!(transcript.leading, "fallback");
         assert_eq!(
             transcript.updates,
@@ -7282,7 +7336,7 @@ mod system_checkpoint_tests {
         ];
         messages.extend(conversation.iter().map(|(_, message)| message.clone()));
         assert!(
-            system_transcript(&path, &conversation, 2, "fallback")
+            system_transcript(&path, &conversation, 2, "fallback", &[])
                 .unwrap()
                 .apply(&mut messages)
                 .is_some()

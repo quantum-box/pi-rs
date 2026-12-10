@@ -7812,7 +7812,7 @@ fn scoped_thinking_applies_to_new_sessions_and_resumes_restore_branch_thinking()
 }
 
 #[test]
-fn resumed_pi_system_updates_follow_the_selected_provider_capability() {
+fn native_model_prompt_replays_imported_updates_on_the_selected_provider() {
     for (api, input, path, events) in [
         (
             "openai-responses",
@@ -7824,7 +7824,7 @@ fn resumed_pi_system_updates_follow_the_selected_provider_capability() {
             "openai-completions",
             "messages",
             "/v1/chat/completions",
-            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"fixture answer\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
         ),
         (
             "anthropic-messages",
@@ -7845,10 +7845,11 @@ fn resumed_pi_system_updates_follow_the_selected_provider_capability() {
             }}});
             std::fs::write(root.join("models.json"), profile.to_string()).unwrap();
             let source = root.join("source.jsonl");
+            let previous_model = "<model>\nYou are powered by the model imported-model.\n</model>";
             let entries = [
                 json!({"type":"session","version":3}),
                 json!({"type":"message","id":"base","parentId":null,"message":{
-                    "role":"system","content":"Original","sections":{"keep":"Keep","state":"Old state"}
+                    "role":"system","content":"Original","sections":{"keep":"Keep","state":"Old state","model":previous_model}
                 }}),
                 json!({"type":"message","id":"before","parentId":"base","message":{
                     "role":"user","content":"Before update"
@@ -7879,46 +7880,57 @@ fn resumed_pi_system_updates_follow_the_selected_provider_capability() {
                 "{}",
                 String::from_utf8_lossy(&imported.stderr)
             );
+            let check_reopen = api == "openai-completions" && supports_updates;
             let server = std::thread::spawn(move || {
-                let (mut socket, mut reader, first) = accept_proxy_request(listener);
-                assert!(first.starts_with(&format!("POST {path} ")), "{first}");
-                let mut length = None;
-                loop {
-                    let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    if line == "\r\n" || line.is_empty() {
-                        break;
+                let mut received = Vec::new();
+                let request_count = if check_reopen { 2 } else { 1 };
+                for _ in 0..request_count {
+                    let (mut socket, mut reader, first) =
+                        accept_proxy_request(listener.try_clone().unwrap());
+                    assert!(first.starts_with(&format!("POST {path} ")), "{first}");
+                    let mut length = None;
+                    loop {
+                        let mut line = String::new();
+                        reader.read_line(&mut line).unwrap();
+                        if line == "\r\n" || line.is_empty() {
+                            break;
+                        }
+                        if let Some(value) =
+                            line.to_ascii_lowercase().strip_prefix("content-length:")
+                        {
+                            length = Some(value.trim().parse::<usize>().unwrap());
+                        }
                     }
-                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                        length = Some(value.trim().parse::<usize>().unwrap());
-                    }
-                }
-                let mut body = vec![0; length.unwrap()];
-                reader.read_exact(&mut body).unwrap();
-                write!(
+                    let mut body = vec![0; length.unwrap()];
+                    reader.read_exact(&mut body).unwrap();
+                    write!(
                     socket,
                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}",
                     events.len()
                 ).unwrap();
-                serde_json::from_slice::<Value>(&body).unwrap()
+                    received.push(serde_json::from_slice::<Value>(&body).unwrap());
+                }
+                received
             });
-            let output = command()
-                .args([
-                    "--provider",
-                    "fixture-provider",
-                    "--model",
-                    "fixture-model",
-                    "--print",
-                    "Continue",
-                ])
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{api}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            let body = server.join().unwrap();
+            let run = |prompt, extra: &[&str]| {
+                let output = command()
+                    .args(["--provider", "fixture-provider", "--model", "fixture-model"])
+                    .args(extra)
+                    .args(["--print", prompt])
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{api}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            };
+            run("Continue", &["--instruction", "First request only."]);
+            if check_reopen {
+                run("After reopening", &[]);
+            }
+            let received = server.join().unwrap();
+            let body = &received[0];
             let messages = body[input].as_array().unwrap();
             let roles: Vec<_> = messages
                 .iter()
@@ -7927,10 +7939,13 @@ fn resumed_pi_system_updates_follow_the_selected_provider_capability() {
             let update = "Additional\n\nUpdated system prompt section \"state\":\n\nNew state\n\nRemoved system prompt section \"keep\".";
             let model = "<model>\nYou are powered by the model fixture-model (provider: fixture-provider).\n</model>";
             let model_update = format!("Updated system prompt section \"model\":\n\n{model}");
-            let collapsed = format!("Original\n\nAdditional\n\nNew state\n\n{model}");
+            let leading = format!("Original\n\nKeep\n\nOld state\n\n{previous_model}");
+            let with_instruction = format!("{leading}\n\nFirst request only.");
+            let collapsed =
+                format!("Original\n\nAdditional\n\nNew state\n\n{model}\n\nFirst request only.");
             if api == "anthropic-messages" && supports_updates {
                 assert_eq!(roles, ["user", "system", "system"], "{body}");
-                assert_eq!(body["system"][0]["text"], "Original\n\nKeep\n\nOld state");
+                assert_eq!(body["system"][0]["text"], with_instruction);
                 assert_eq!(messages[1]["content"][0]["text"], update);
                 assert_eq!(messages[2]["content"][0]["text"], model_update);
             } else if api == "anthropic-messages" {
@@ -7942,12 +7957,38 @@ fn resumed_pi_system_updates_follow_the_selected_provider_capability() {
                     ["system", "user", "system", "user", "user", "system"],
                     "{api}"
                 );
-                assert_eq!(messages[0]["content"], "Original\n\nKeep\n\nOld state");
+                assert_eq!(messages[0]["content"], with_instruction);
                 assert_eq!(messages[2]["content"], update);
                 assert_eq!(messages[5]["content"], model_update);
             } else {
                 assert_eq!(roles, ["system", "user", "user", "user"], "{api}");
                 assert_eq!(messages[0]["content"], collapsed);
+            }
+            if check_reopen {
+                let messages = received[1][input].as_array().unwrap();
+                let roles: Vec<_> = messages
+                    .iter()
+                    .map(|message| message["role"].as_str().unwrap())
+                    .collect();
+                assert_eq!(
+                    roles,
+                    [
+                        "system",
+                        "user",
+                        "system",
+                        "user",
+                        "user",
+                        "system",
+                        "assistant",
+                        "user"
+                    ]
+                );
+                assert_eq!(messages[0]["content"], leading);
+                assert_eq!(messages[2]["content"], update);
+                assert_eq!(messages[4]["content"], "Continue");
+                assert_eq!(messages[5]["content"], model_update);
+                assert_eq!(messages[6]["content"], "fixture answer");
+                assert_eq!(messages[7]["content"], "After reopening");
             }
             assert_eq!(std::fs::read_to_string(&source).unwrap(), journal);
         }

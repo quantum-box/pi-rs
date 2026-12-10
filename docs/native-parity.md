@@ -6518,19 +6518,28 @@ request. The native prompt has a named `model` section before `cwd`, including
 when a custom preamble is configured. The section uses the catalog display name
 when present, includes the ID when it differs, and XML-escapes the metadata.
 Selection changes take effect at the next request boundary. A request hook that
-rewrites the model ID gets the new identity on the same provider route.
+rewrites the model ID gets the new identity on the same provider route. Hooks
+that append to the leading system message preserve the generated identity and
+their added instructions, including when the provider needs a single system
+message.
 
-Native sessions record changes to this section on the active branch. Providers
-with mid-conversation support receive a section update. Other providers receive
-the current identity in the leading system prompt. The base prompt and tool
-loadout continue to follow runtime configuration. Model checkpoints are
-internal journal metadata. Pi RPC snapshots and Pi JSONL exports omit them.
-Imported system transcripts receive request-time model updates.
+Native sessions record generated model section changes on the active branch,
+including sessions resumed from imported Pi system transcripts. Providers
+with mid-conversation support receive each update at its original request
+boundary. Other providers receive the current identity in the leading system
+prompt. The base prompt and tool loadout continue to follow runtime
+configuration. The native journal retains these checkpoints for recovery.
+Pi RPC snapshots and Pi JSONL exports omit them.
 
-`before_agent_start` receives the selected model section and can replace it or
-return an exact full-prompt override. SDK adapters opt in to generated model
-identity. The native idle share preview and branch-summary instructions use
-their existing prompt sources.
+`before_agent_start` receives the selected model section. An explicit replacement
+or removal of that named section controls the current run and suppresses
+automatic updates for it. A full-prompt override is returned verbatim after
+request hooks. A request hook that replaces system text has authority over
+that text. Appending to the leading system message while retaining the other
+system messages preserves automatic model updates. SDK hosts can opt into
+generation by composing a structured prompt and providing model display
+metadata. An opaque SDK prompt supplied as text stays verbatim. The native idle
+share preview and branch-summary instructions use their existing prompt sources.
 
 ### Native extension run preflight
 
