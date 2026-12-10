@@ -47,7 +47,7 @@ fn configured_package_layers_drive_the_filtered_snapshot() {
     let root = temp.path().join("shared");
     let approved = temp.path().join(".").join("shared");
     assert_ne!(approved.as_os_str(), root.as_os_str());
-    let kept = write(&approved, "prompts/keep.md", "keep");
+    let kept = write(&approved.join("prompts"), "keep.md", "keep");
     let dropped = write(&approved, "prompts/drop.md", "drop");
     write(
         &temp.path().join("unapproved"),
@@ -129,7 +129,7 @@ fn configured_absolute_filters_match_a_dotted_approved_root() {
     let root = base.join("pkg");
     let approved = base.join(".").join("pkg");
     assert_ne!(approved.as_os_str(), root.as_os_str());
-    let kept = write(&approved, "prompts/keep.md", "keep");
+    let kept = write(&approved.join("prompts"), "keep.md", "keep");
     write(&approved, "prompts/drop.md", "drop");
 
     // Cover exact exclusion, exclusion glob, and an absolute include glob.
