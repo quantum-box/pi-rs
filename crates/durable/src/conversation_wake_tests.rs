@@ -29,6 +29,57 @@ fn wake(store: &Store, c: &Conversation, now: i64) -> ConversationWake {
     conversation_wake(store, c.id, now).unwrap()
 }
 #[test]
+fn model_retry_window_reopens_with_its_original_start_and_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let store = Store::open(&path).unwrap();
+    let mut c = conversation();
+    let error = pi_rs_core::Error::RetryableModel("503 overloaded".into());
+    assert_eq!(
+        c.retry_state.failed(
+            RetryPolicy::default(),
+            Failure::from_error(&error).unwrap(),
+            100
+        ),
+        Decision::WaitUntil(2_100)
+    );
+    c.phase = Phase::FailedModel {
+        turns: 0,
+        request_id: Uuid::new_v4(),
+        reason: error.to_string(),
+        decision: ModelFailureDecision::Retry,
+    };
+    assert_eq!(c.model_retry_backoff(), None);
+
+    c.phase = Phase::RetryWait { turns: 0 };
+    save(&store, &c);
+    drop(store);
+    let store = Store::open(&path).unwrap();
+    let load = || {
+        let entry = store.get(&Harness::key(c.id)).unwrap().unwrap();
+        serde_json::from_slice::<Conversation>(&entry.value).unwrap()
+    };
+    let mut restored = load();
+    assert_eq!(
+        restored.model_retry_backoff(),
+        Some(ModelRetryBackoff {
+            from_ms: 100,
+            at_ms: 2_100,
+        })
+    );
+    assert_eq!(
+        wake(&store, &restored, 2_099),
+        ConversationWake::Parked { at: Some(2_100) }
+    );
+    assert_eq!(restored.retry_state.poll(2_100), Decision::Ready);
+    restored.phase = Phase::ModelReady { turns: 0 };
+    save(&store, &restored);
+    let ready = load();
+    assert_eq!(ready.model_retry_backoff(), None);
+    assert_eq!(wake(&store, &ready, 2_100), ConversationWake::Ready);
+}
+
+#[test]
 fn persisted_phases_deadlines_signals_and_recovery() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");

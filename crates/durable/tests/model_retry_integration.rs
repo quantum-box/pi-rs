@@ -79,26 +79,14 @@ async fn retry_survives_shutdown_and_recovers_in_background() {
     let mut s = Scheduler::open(&path, options(m.clone())).unwrap();
     let id = s.create_conversation(config()).unwrap();
     s.submit(id, None, "hi".into()).unwrap();
-    let backoff = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        loop {
-            if let Some(backoff) = s.view_status(id).unwrap().state.model_retry_backoff() {
-                break backoff;
-            }
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while m.settled.lock().unwrap().is_empty() {
             tokio::task::yield_now().await;
         }
     })
     .await
     .unwrap();
-    assert_eq!(backoff.at_ms - backoff.from_ms, 2_000);
     s.shutdown().await.unwrap();
-
-    let mut paused = Scheduler::open_paused(&path, options(m.clone())).unwrap();
-    assert_eq!(
-        paused.view_status(id).unwrap().state.model_retry_backoff(),
-        Some(backoff)
-    );
-    paused.shutdown().await.unwrap();
-
     let mut s = Scheduler::open(&path, options(m.clone())).unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(4), s.wait(id))
         .await
@@ -109,7 +97,6 @@ async fn retry_survives_shutdown_and_recovers_in_background() {
         Status::Done { .. }
     ));
     assert_eq!(m.calls.load(Ordering::SeqCst), 2);
-    assert_eq!(s.view_status(id).unwrap().state.model_retry_backoff(), None);
     assert_eq!(m.settled.lock().unwrap().len(), 2); // failed request and successful request without usage
     s.shutdown().await.unwrap();
 }
