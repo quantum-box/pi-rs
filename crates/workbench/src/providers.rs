@@ -256,6 +256,16 @@ impl Provider {
         )
     }
 
+    pub(super) fn required_chat_key_env(&self, endpoint: &str) -> Option<&'static str> {
+        let builtin = super::builtin_chat::find(self.id())?;
+        (builtin.is_default_endpoint(endpoint)
+            || (self.id() == "cloudflare-ai-gateway"
+                && super::cloudflare_gateway::Route::is_endpoint(endpoint))
+            || (self.id() == "cloudflare-workers-ai"
+                && super::model_profiles::cloudflare_workers_chat_account(endpoint).is_some()))
+        .then(|| builtin.env())
+    }
+
     fn connect_prechecked(
         &self,
         adapter: Adapter,
@@ -317,17 +327,10 @@ impl Provider {
                     ));
                 }
                 if token.is_none()
-                    && let Some(builtin) = super::builtin_chat::find(self.id())
-                    && (builtin.is_default_endpoint(endpoint)
-                        || (self.id() == "cloudflare-ai-gateway"
-                            && super::cloudflare_gateway::Route::is_endpoint(endpoint))
-                        || (self.id() == "cloudflare-workers-ai"
-                            && super::model_profiles::cloudflare_workers_chat_account(endpoint)
-                                .is_some()))
+                    && let Some(variable) = self.required_chat_key_env(endpoint)
                 {
                     return Err(Error::Config(format!(
-                        "set {} or pass --api-key for {}",
-                        builtin.env(),
+                        "set {variable} or pass --api-key for {}",
                         self.id()
                     )));
                 }

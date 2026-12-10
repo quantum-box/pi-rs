@@ -5647,11 +5647,16 @@ Live account verification remains separate work.
 ### Live provider selection checkpoint
 
 The terminal model picker searches the available Ollama, Anthropic, and Google catalogs.
-An exact, unambiguous bare `/model` reference selects that model. Other bare
-queries open the model picker with the search field filled in, as in Pi.
-Use `/model anthropic/<id>` or `/model ollama/<id>` for native direct selection,
-or send the provider and model ID with RPC `set_model`. The worker reconnects
-for the next prompt and keeps the current session. Reopening a session
+An exact, unambiguous `/model` reference selects that model. A qualified
+reference checks the named provider for the ID after the slash, then for the
+full literal ID. The exact lookup stays on that provider. Fuzzy queries
+open the model picker with the search field filled in. A qualified query
+initially highlights the best fuzzy match on that provider. Explicit
+thinking suffixes and provider-qualified custom IDs with no match on the named
+provider retain native direct selection. A newer model
+choice supersedes pending model selection from catalog discovery.
+RPC `set_model` accepts the provider and model ID. The worker reconnects for
+the next prompt and keeps the current session. Reopening a session
 restores the recorded provider when its connection is available and the CLI
 has no explicit provider, model, or endpoint override.
 
@@ -8496,11 +8501,33 @@ conservative estimate. Other token-estimator differences remain open.
 
 ### Model listing search checkpoint
 
-`--list-models` searches provider and model IDs with Pi's tokenized fuzzy
-matching, including the ASCII letter/number swap (for example `p2` matches
-`nova-2p`). Display names alone do not match. The text table sorts provider
-names and model IDs using locale collation and uses Pi's UTF-16 padding and
-token-count rounding. The native JSON listing remains available.
+`--list-models` searches provider IDs, model IDs and configured labels with
+Pi's tokenized fuzzy matching, including the ASCII letter/number swap (for
+example `p2` matches `nova-2p`). The text table groups models by provider and
+orders each group by ascending rank, with locale collation for provider names
+and equal-ranked IDs. It uses Pi's UTF-16 padding and token-count rounding.
+The native JSON listing reports `rank` and `label` when configured, with its
+existing lexical ordering for providers and equal-ranked IDs.
+
+Native profiles accept numeric `rank` and string `label` on a model or its
+`modelOverrides` entry. Missing ranks are zero. Exact model IDs keep
+precedence. Fuzzy references apply rank before the existing alias and model ID
+preferences, after filtering for usable credentials where applicable. For
+qualified CLI fuzzy references, routes with usable credentials take precedence
+over routes without usable credentials on the named provider. An explicit
+Authorization header counts on its own Chat Completions route when the
+adapter accepts header-only authentication and all static headers resolve
+to valid values. A usable named fuzzy match
+retains precedence over another provider's literal ID. Bare and literal
+matches use the existing credential rules. Rank also applies to non-glob
+model scope patterns. Display names participate in
+model reference resolution. Native whole-name shortcuts still apply where
+all matching models have the default rank.
+
+Both terminal model pickers show the model ID, any distinct display name, the
+label, and the provider. Their search includes names and labels, tokenizes
+whitespace and slashes, and applies Pi's five-point score penalty per rank
+step. An empty query keeps the existing order.
 
 ### Messages quota retry classification
 

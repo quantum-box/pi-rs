@@ -86,6 +86,20 @@ impl RequestHeaders {
     pub fn environment(&self) -> Option<&serde_json::Map<String, Value>> {
         self.env.as_ref()
     }
+    /// Check the static route headers without running a header command.
+    pub(super) fn has_explicit_authorization(&self) -> bool {
+        !self.auth_header
+            && self.values.contains_key(AUTHORIZATION.as_str())
+            && self
+                .static_values(self.values.iter().filter(|(_, value)| !value.starts_with('!')))
+                .is_ok_and(|headers| {
+                    headers
+                        .get(AUTHORIZATION)
+                        .and_then(|value| std::str::from_utf8(value.as_bytes()).ok())
+                        .is_some_and(|value| !value.trim().is_empty())
+                })
+    }
+
     pub fn has_command(&self) -> bool {
         self.values.values().any(|value| value.starts_with('!'))
     }
@@ -97,13 +111,24 @@ impl RequestHeaders {
     }
 
     pub fn static_headers(&self, provider: &Provider, token: Option<&str>) -> Result<HeaderMap> {
+        self.authenticate(self.static_values(self.values.iter())?, provider, token)
+    }
+
+    fn static_values<'a>(
+        &self,
+        values: impl Iterator<Item = (&'a String, &'a String)>,
+    ) -> Result<HeaderMap> {
         let mut headers = HeaderMap::with_capacity(self.values.len());
-        for (name, value) in &self.values {
-            let value = expand_value_with_env(value, self.env.as_ref())
-                .ok_or_else(|| Error::Config(format!("could not resolve model header {name}")))?;
+        for (name, value) in values {
+            let value = self.static_value(name, value)?;
             Self::insert(&mut headers, name, &value)?;
         }
-        self.authenticate(headers, provider, token)
+        Ok(headers)
+    }
+
+    fn static_value(&self, name: &str, value: &str) -> Result<String> {
+        expand_value_with_env(value, self.env.as_ref())
+            .ok_or_else(|| Error::Config(format!("could not resolve model header {name}")))
     }
 
     pub async fn resolve(&self, provider: &Provider, token: Option<&str>) -> Result<HeaderMap> {
@@ -168,7 +193,7 @@ impl RequestHeaders {
                 .ok()
                 .filter(|value| !value.trim().is_empty())
         } else {
-            expand_value_with_env(value, self.env.as_ref())
+            return self.static_value(name, value);
         };
         resolved.ok_or_else(|| Error::Config(format!("could not resolve model header {name}")))
     }
@@ -439,6 +464,8 @@ impl PromptCache {
 #[serde(rename_all = "camelCase")]
 pub(super) struct ModelMetadata {
     pub name: Option<String>,
+    pub rank: Option<f64>,
+    pub label: Option<String>,
     pub context_window: Option<u32>,
     pub max_tokens: Option<u32>,
     pub reasoning: Option<bool>,
@@ -489,6 +516,8 @@ impl ModelMetadata {
         }
         Self {
             name: overrides.name.clone().or(self.name),
+            rank: overrides.rank.or(self.rank),
+            label: overrides.label.clone().or(self.label),
             context_window: overrides.context_window.or(self.context_window),
             max_tokens: overrides.max_tokens.or(self.max_tokens),
             reasoning: overrides.reasoning.or(self.reasoning),
@@ -588,6 +617,12 @@ impl ModelMetadata {
     }
 
     pub fn apply_catalog_metadata(&self, model: &mut Value) {
+        if let Some(rank) = self.rank {
+            model["rank"] = serde_json::json!(rank);
+        }
+        if let Some(label) = &self.label {
+            model["label"] = serde_json::json!(label);
+        }
         if let Some(limits) = self.input_limits {
             model["inputLimits"] = serde_json::json!(limits);
         }
@@ -2180,6 +2215,18 @@ impl Profiles {
             .and_then(|model| model.api.as_deref())
             .and_then(Adapter::named)
             .unwrap_or_else(|| provider.adapter())
+    }
+
+    pub(super) fn model_rank(&self, provider: &Provider, id: &str) -> f64 {
+        self.entries
+            .get(provider.id())
+            .and_then(|profile| profile.overrides.get(id))
+            .and_then(|metadata| metadata.rank)
+            .or_else(|| {
+                self.definition(provider, id)
+                    .and_then(|model| model.metadata.rank)
+            })
+            .unwrap_or_default()
     }
 
     pub fn model(&self, provider: &Provider, id: &str) -> Option<ModelMetadata> {
