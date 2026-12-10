@@ -6877,11 +6877,13 @@ model. Workbench sends unload requests only for the explicitly confirmed model.
 
 A load completes when the catalog reports `loaded`, or when the selected
 model is absent from the catalog and its latest router status event reports
-`loaded`. An unload completes when the model is absent or `unloaded`. Router
-failure status and exit codes appear in the picker. **Refresh status** and
-**Retry** fetch a fresh catalog. Escape before confirmation returns to the
-catalog. During a request it stops waiting locally, and the router can finish
-an accepted operation. The native picker keeps its refresh, retry, and stop
+`loaded`. An unload completes when the model is absent or `unloaded`.
+`--model-timeout-secs` bounds the change request and status polling together.
+The picker reports a timeout and refreshes the catalog. The router can still
+finish an accepted operation. Router failure status and exit codes appear in
+the picker. **Refresh status** and **Retry** fetch a fresh catalog. Escape
+before confirmation returns to the catalog. During a request it stops
+waiting locally. The native picker keeps its refresh, retry, and stop
 controls independent of the selected chat model. External download
 management and template-based thinking discovery remain separate.
 

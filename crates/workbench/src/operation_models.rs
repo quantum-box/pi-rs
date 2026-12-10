@@ -1464,7 +1464,7 @@ impl LlamaRouter {
             });
         };
 
-        let timeout = Duration::from_secs(args.model_timeout_secs.min(15));
+        let timeout = Duration::from_secs(args.model_timeout_secs);
         let result = router.change_and_wait(action, id, timeout).await;
         let rows = router.status().await.map_err(|refresh| {
             let outcome = match &result {
