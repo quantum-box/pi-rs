@@ -689,6 +689,31 @@ fn deep_implicit_block_tabs_keep_folding_and_fence_whitespace() {
 }
 
 #[test]
+fn deep_keep_chomp_retains_unfinished_space_line_at_fence() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("keep-tabs.md");
+    let grants = TemplateReadGrants {
+        files: vec![path.clone()],
+    };
+    for (parent, increment, trailing_spaces) in [(0, 10, 1), (1, 10, 1), (2, 11, 2)] {
+        let key_indent = " ".repeat(parent);
+        let content_indent = " ".repeat(parent + increment);
+        let unfinished = " ".repeat(trailing_spaces);
+        for marker in ["|+", ">+"] {
+            let yaml =
+                format!("{key_indent}description: {marker}\n{content_indent}\ttext\n{unfinished}");
+            for newline in ["\n", "\r\n", "\r"] {
+                let input = format!("---\n{yaml}\n---\nBody").replace('\n', newline);
+                std::fs::write(&path, input).unwrap();
+                let template = &grants.load().unwrap()[0];
+                assert_eq!(template.description, "\ttext\n", "{yaml:?}");
+                assert_eq!(template.body, "Body");
+            }
+        }
+    }
+}
+
+#[test]
 fn deep_tab_recovery_preserves_the_block_end_and_invalid_indent() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("deep-tabs.md");

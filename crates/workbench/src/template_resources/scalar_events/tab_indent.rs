@@ -244,12 +244,18 @@ fn rewrite(
                 if !matches!(rest, "" | "\n") && spaces < edit.indent {
                     return None;
                 }
-                let cut = spaces.min(reduce);
-                if (line_start..line_start + line.len()).contains(&edit.tab) {
+                let line_end = line_start + line.len();
+                let mut cut = spaces.min(reduce);
+                if cut == line.len() && line_end == input.len() {
+                    // Keep the unfinished all-space line visible to the metadata
+                    // pass so it can account for the validation fence newline.
+                    cut = cut.saturating_sub(1);
+                }
+                if (line_start..line_end).contains(&edit.tab) {
                     tab = output.len() + (edit.tab - line_start - cut);
                 }
                 output.push_str(&line[cut..]);
-                line_start += line.len();
+                line_start = line_end;
             }
             start = content_end;
             end = Some(output.len());
