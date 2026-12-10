@@ -47,14 +47,22 @@ fn repair_space_indented_tabs(
             *first = b'x';
         }
     }
-    let mut edits = Vec::new();
-    scan_block_scalars(std::str::from_utf8(&probe).ok()?, |span, parent| {
-        edits.extend(tab_indent(input, span, parent));
-    })
-    .ok()?;
-    if edits.first()?.tab != error_index {
-        return None;
-    }
+    let discover = |probe: &[u8]| {
+        let mut edits = Vec::new();
+        scan_block_scalars(std::str::from_utf8(probe).ok()?, |span, parent| {
+            edits.extend(tab_indent(input, span, parent));
+        })
+        .ok()?;
+        (edits.first()?.tab == error_index).then_some(edits)
+    };
+    let edits = discover(&probe).or_else(|| {
+        // A substitution before flow punctuation can turn whitespace into
+        // YAML content. Retry once with substitutions limited to candidates.
+        if !restore_unrelated_tabs(input, &mut probe, error_index) {
+            return None;
+        }
+        discover(&probe)
+    })?;
 
     let mut expected = Vec::new();
     let repaired = rewrite(input, &edits, false, |span| expected.push(span))?;
@@ -100,13 +108,68 @@ fn repair_space_indented_tabs(
     Some((repaired, rewrite(source, &edits, extend_last, |_| {})?))
 }
 
+fn restore_unrelated_tabs(input: &str, probe: &mut [u8], error_index: usize) -> bool {
+    let mut restored = false;
+    let mut after_header = false;
+    let mut offset = 0;
+    for (original, scratch) in input
+        .split('\n')
+        .zip(probe.split_mut(|byte| *byte == b'\n'))
+    {
+        let start = offset;
+        offset += original.len() + 1;
+        let Some(column) = original.bytes().position(|byte| byte != b' ') else {
+            continue;
+        };
+        if !after_header && start + column != error_index && original.as_bytes()[column] == b'\t' {
+            scratch[column] = b'\t';
+            restored = true;
+        }
+        // This hint only selects scratch substitutions. The existing
+        // token and span checks determine whether an edit can be used.
+        after_header = before_header_comment(original)
+            .split_ascii_whitespace()
+            .last()
+            .is_some_and(is_implicit_marker);
+    }
+    restored
+}
+
+// Skip single-line quoted keys and properties when finding a header comment.
+// This is only a hint for the second scratch scan.
+fn before_header_comment(line: &str) -> &str {
+    let mut bytes = line.bytes().enumerate().peekable();
+    let mut previous = b' ';
+    while let Some((index, byte)) = bytes.next() {
+        if previous.is_ascii_whitespace() {
+            if byte == b'#' {
+                return &line[..index];
+            }
+            if matches!(byte, b'\'' | b'"') {
+                while let Some((_, content)) = bytes.next() {
+                    match (byte, content) {
+                        (b'"', b'\\') => {
+                            bytes.next();
+                        }
+                        (b'\'', b'\'') if bytes.next_if(|&(_, next)| next == b'\'').is_some() => {}
+                        (_, closing) if closing == byte => break,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        previous = byte;
+    }
+    line
+}
+
+fn is_implicit_marker(marker: &str) -> bool {
+    matches!(marker, "|" | "|-" | "|+" | ">" | ">-" | ">+")
+}
+
 fn implicit_block(source: &str) -> Option<(&str, &str)> {
     let (header, content) = source.split_once('\n')?;
-    matches!(
-        header.split_ascii_whitespace().next()?,
-        "|" | "|-" | "|+" | ">" | ">-" | ">+"
-    )
-    .then_some((header, content))
+    is_implicit_marker(header.split_ascii_whitespace().next()?).then_some((header, content))
 }
 
 fn tab_indent(input: &str, span: Range<usize>, parent: usize) -> Option<TabIndent> {

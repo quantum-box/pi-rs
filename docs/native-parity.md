@@ -1449,8 +1449,11 @@ scanner's block tokens and retry validation. The first content line must start
 with spaces, followed by the tab, and be deeper than its parent. For indentation
 greater than nine spaces beyond the parent, the SDK reduces the prefix in the
 scalar's verified source span while preserving its content and end boundary.
-Tabs in indentation and over-indented leading blank lines remain errors. The
-SDK validates the complete repaired frontmatter with serde_yaml.
+If the first scratch scan cannot find the edits, the SDK can retry once with
+substitutions limited to candidate scalar content. This preserves unrelated
+tab separators in flow collections. The same token and source span checks
+apply to both scans. Tabs in indentation and over-indented leading blank lines
+remain errors. The SDK validates the complete repaired frontmatter with serde_yaml.
 
 The SDK can also recover a whitespace-only block that starts with a tab at
 its nonzero parent indent. It verifies libyaml's failure position and lifts

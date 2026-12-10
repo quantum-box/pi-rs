@@ -596,6 +596,16 @@ fn implicit_block_scalars_keep_tabs_after_space_indentation() {
                 "\tfirst\nnormal\n\tlast",
                 None,
             ),
+            (
+                "flow: [\n \t\"literal, @ in quote\",\n foo\n]\nsource: &v |-\n \tfirst\nafter: [\n \t# , @ is a comment\n foo\n]\ndescription: *v",
+                "\tfirst",
+                None,
+            ),
+            (
+                "flow: {\n \t\"quoted, @\": true\n}\nsource: &v >-\n \tfirst\n normal\n \tlast\ndescription: *v\n\"hint # key\": &h |- # actual comment\n \targ\nargument-hint: *h",
+                "\tfirst\nnormal\n\tlast",
+                Some("\targ"),
+            ),
         ] {
             let input = format!("---\n{yaml}\n---\n  Body\n").replace('\n', newline);
             std::fs::write(&path, input).unwrap();
@@ -627,6 +637,8 @@ fn recovering_implicit_block_tabs_preserves_frontmatter_validation() {
         "source: |-\n \tok\ndescription: *missing",
         "description: |-\n \tok\nx: &a [*a]",
         "description: |-\n \tok\nx: !<bad",
+        "description: |-\n \tok\nflow: [\n \t\"quoted, @\"\n]\nrepeated: first\nrepeated: second",
+        "flow: [\n \t# , @ is a comment\n foo\n]\ndescription: |-\n \tok\njunk:\n\tbad: true",
     ] {
         std::fs::write(&path, format!("---\n{yaml}\n---\nBody\n")).unwrap();
         assert!(grants.load().is_err(), "{yaml:?}");
@@ -658,6 +670,13 @@ fn deep_implicit_block_tabs_keep_folding_and_fence_whitespace() {
                 "\tfirst\nalpha beta",
                 "\tlast",
             ),
+            (
+                format!(
+                    "flow: [ # pipe |\n \t\"literal, @\"\n]\nouter:\n  - text: &v !!str >-\n{nested_indent}\tfirst\n{nested_indent}alpha\n{nested_indent}beta\ndescription: *v\nafter: {{\n \t# , @ is a comment\n key: true\n}}\nargument-hint: |+\n{indent}\tlast\n{indent}"
+                ),
+                "\tfirst\nalpha beta",
+                "\tlast\n",
+            ),
         ] {
             let input = format!("---\n{yaml}\n---\nBody\n").replace('\n', newline);
             std::fs::write(&path, input).unwrap();
@@ -679,6 +698,10 @@ fn deep_tab_recovery_preserves_the_block_end_and_invalid_indent() {
     for (yaml, diagnostic) in [
         (
             "description: >-\n          \tfirst\n         sibling: outside",
+            "at line 2 column 11, while scanning a block scalar at line 1 column 14",
+        ),
+        (
+            "description: >-\n          \tfirst\n         sibling: outside\nflow: [\n \t\"literal, @\"\n]",
             "at line 2 column 11, while scanning a block scalar at line 1 column 14",
         ),
         (
@@ -722,6 +745,11 @@ fn equal_indent_whitespace_tabs_match_nested_block_metadata() {
     for newline in ["\n", "\r\n", "\r"] {
         for (yaml, description, hint) in [
             ("outer:\n  value: &a |\n  \t\ndescription: *a", "\t\n", None),
+            (
+                "flow: [\n \t\"literal, @\"\n]\nouter:\n  value: &a |\n  \t\ndescription: *a",
+                "\t\n",
+                None,
+            ),
             (
                 "outer:\n  - &a >-\n  \t\n  \t \nargument-hint: *a",
                 "Body",
