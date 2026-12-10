@@ -361,6 +361,52 @@ async fn compaction_provenance_survives_concurrent_input_admission() {
 }
 
 #[tokio::test]
+async fn render_identities_distinguish_equal_messages_and_reset() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::open_paused(dir.path().join("db"), opts()).unwrap();
+    let id = h
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: "".into(),
+            max_output_tokens: 128,
+        })
+        .unwrap();
+    let cancel = CancellationToken::new();
+    h.submit_and_run(id, None, "same".into(), &cancel)
+        .await
+        .unwrap();
+    h.submit_and_run(id, None, "same".into(), &cancel)
+        .await
+        .unwrap();
+    let before = h.conversation(id).unwrap();
+    let ids = h.message_render_ids(&before).unwrap();
+    let same: Vec<_> = before
+        .messages
+        .iter()
+        .enumerate()
+        .filter_map(|(index, message)| {
+            matches!(message, Message::User { content } if content == "same")
+                .then_some(ids[index].unwrap())
+        })
+        .collect();
+    assert_eq!(same.len(), 2);
+    assert_ne!(same[0], same[1]);
+    h.reset(id, Some("same".into())).unwrap();
+    let after = h.conversation(id).unwrap();
+    let ids = h.message_render_ids(&after).unwrap();
+    let reset = after
+        .messages
+        .iter()
+        .enumerate()
+        .find_map(|(index, message)| {
+            matches!(message, Message::User { content } if content == "same")
+                .then_some(ids[index].unwrap())
+        })
+        .unwrap();
+    assert!(!same.contains(&reset));
+}
+
+#[tokio::test]
 async fn session_message_history_survives_compaction_and_exact_fork_cuts() {
     use pi_rs_durable::runtime::SessionMessageCursor;
 
@@ -496,6 +542,7 @@ async fn compaction_retains_occurrence_provenance_across_reopen_and_fork() {
     let cancel = CancellationToken::new();
     let id;
     let original;
+    let render_id;
     {
         let mut h = Harness::open_paused(&path, opts()).unwrap();
         id = h
@@ -524,6 +571,14 @@ async fn compaction_retains_occurrence_provenance_across_reopen_and_fork() {
             .history
             .clone()
             .unwrap();
+        let before = h.conversation(id).unwrap();
+        let index = before
+            .messages
+            .iter()
+            .position(|message| matches!(message, Message::User { content } if content == "latest"))
+            .unwrap();
+        render_id =
+            h.message_render_ids(&before).unwrap()[index].expect("original render identity");
         assert!(h.request_compaction(id, 0).unwrap());
         h.resume(&cancel).await.unwrap();
     }
@@ -540,6 +595,16 @@ async fn compaction_retains_occurrence_provenance_across_reopen_and_fork() {
         .clone()
         .unwrap();
     assert_eq!(retained, original);
+    let compacted = h.conversation(id).unwrap();
+    let index = compacted
+        .messages
+        .iter()
+        .position(|message| matches!(message, Message::User { content } if content == "latest"))
+        .unwrap();
+    assert_eq!(
+        h.message_render_ids(&compacted).unwrap()[index],
+        Some(render_id)
+    );
     let retained_position = entries
         .iter()
         .find(|entry| matches!(&entry.message, Message::User { content } if content == "latest"))
@@ -561,6 +626,16 @@ async fn compaction_retains_occurrence_provenance_across_reopen_and_fork() {
     assert_eq!(parent.conversation, id);
     assert_eq!(parent.source, id);
     assert_eq!(parent.boundary, ForkBoundary::Observation);
+    let child_state = h.conversation(child).unwrap();
+    let index = child_state
+        .messages
+        .iter()
+        .position(|message| matches!(message, Message::User { content } if content == "latest"))
+        .unwrap();
+    assert_eq!(
+        h.message_render_ids(&child_state).unwrap()[index],
+        Some(render_id)
+    );
     let inherited = h
         .view_positioned(child, NonZeroUsize::new(100).unwrap())
         .unwrap()
