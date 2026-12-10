@@ -521,7 +521,7 @@ async fn respond(
             // its request still owns the active attempt before returning it.
             let live = active.as_ref()
                 .filter(|turn| turn.assistant_open && turn.attempt.is_some()
-                    && state.model_request_id(turn.submission) == turn.attempt)
+                    && state.copyable_model_request_id(turn.submission) == turn.attempt)
                 .map(|turn| pi_rs_core::trim_ecmascript_whitespace(&turn.partial))
                 .filter(|text| !text.is_empty());
             Some(live.or_else(|| state.latest_proven_interrupted_text())

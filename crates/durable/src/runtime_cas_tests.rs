@@ -56,6 +56,141 @@ fn legacy_child_batch(
     crate::task_store::OwnedBatch { checks, mutations }
 }
 
+#[tokio::test]
+async fn copyable_attempt_survives_real_pending_usage_settlement() {
+    struct WaitingModel {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+    #[async_trait::async_trait]
+    impl Model for WaitingModel {
+        async fn stream(&self, _: ModelRequest) -> Result<ModelStream, pi_rs_core::Error> {
+            Ok(stream::iter(vec![
+                Ok(ModelEvent::Text("published partial".into())),
+                Ok(ModelEvent::Complete {
+                    calls: vec![],
+                    usage: None,
+                }),
+            ])
+            .boxed())
+        }
+        async fn record_usage(
+            &self,
+            _: Uuid,
+            _: &pi_rs_core::UsageReport,
+        ) -> Result<(), pi_rs_core::Error> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut opts = options();
+    opts.model = Arc::new(WaitingModel {
+        entered: entered.clone(),
+        release: release.clone(),
+    });
+    let mut h = Harness::open_paused(dir.path().join("db"), opts).unwrap();
+    let id = h
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 10,
+        })
+        .unwrap();
+    let submission = h.submit(id, None, "prompt".into()).unwrap();
+    let owner = h.owner.clone();
+    let cancel = CancellationToken::new();
+    {
+        let future = h.drive(id, &cancel);
+        tokio::pin!(future);
+        tokio::select! {
+            result = tokio::time::timeout(Duration::from_secs(10), entered.notified()) => result.expect("accounting did not start"),
+            result = &mut future => panic!("drive finished before accounting: {result:?}"),
+        }
+        let entry = owner.store().get(&Harness::key(id)).unwrap().unwrap();
+        let state: Conversation = serde_json::from_slice(&entry.value).unwrap();
+        let Phase::Accounting { request_id, .. } = state.phase else {
+            panic!("not accounting")
+        };
+        assert_eq!(
+            state.copyable_model_request_id(submission),
+            Some(request_id)
+        );
+        assert_eq!(state.model_request_id(submission), None);
+        assert!(state.messages.is_empty());
+        release.notify_one();
+        future.await.unwrap();
+    }
+    let state = h.conversation(id).unwrap();
+    assert_eq!(state.copyable_model_request_id(submission), None);
+    assert!(state.messages.iter().any(|message| matches!(message, Message::Assistant { content, .. } if content == "published partial")));
+}
+
+#[test]
+fn copyable_attempt_keeps_accounting_identity_and_rejects_abort_or_other_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::open_paused(dir.path().join("db"), options()).unwrap();
+    let id = h
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 10,
+        })
+        .unwrap();
+    let submission = h.submit(id, None, "prompt".into()).unwrap();
+    let mut state = h.conversation(id).unwrap();
+    let request = Uuid::new_v4();
+    state.active = Some(submission);
+    state
+        .submissions
+        .iter_mut()
+        .find(|s| s.id == submission)
+        .unwrap()
+        .status = Status::Running;
+    state.phase = Phase::ModelRunning {
+        turns: 0,
+        request_id: request,
+        restarts: 0,
+    };
+    assert_eq!(state.copyable_model_request_id(submission), Some(request));
+    assert_eq!(state.copyable_model_request_id(Uuid::new_v4()), None);
+    state.phase = Phase::Accounting {
+        turns: 0,
+        request_id: request,
+        response: Box::new(CompletedGeneration {
+            content: "complete".into(),
+            calls: vec![],
+            usage: None,
+            metadata: Default::default(),
+        }),
+    };
+    assert_eq!(state.copyable_model_request_id(submission), Some(request));
+    assert_eq!(state.model_request_id(submission), None);
+    state.abort_requested = true;
+    assert_eq!(state.copyable_model_request_id(submission), None);
+    state.abort_requested = false;
+    state
+        .submissions
+        .iter_mut()
+        .find(|s| s.id == submission)
+        .unwrap()
+        .status = Status::Unanswered {
+        reason: "aborted".into(),
+    };
+    assert_eq!(state.copyable_model_request_id(submission), None);
+    state
+        .submissions
+        .iter_mut()
+        .find(|s| s.id == submission)
+        .unwrap()
+        .status = Status::Running;
+    state.phase = Phase::Idle;
+    assert_eq!(state.copyable_model_request_id(submission), None);
+}
+
 #[test]
 fn display_entry_forks_use_original_commit_and_reopen() {
     use crate::document::{Address, Documents, ForkPolicy, Transaction};

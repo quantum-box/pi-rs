@@ -2655,6 +2655,20 @@ impl Conversation {
         self.session_info.as_ref()?.name.as_deref()
     }
 
+    /// Identity of the active model attempt whose already-published text may
+    /// be copied, including while its completed response awaits accounting.
+    pub fn copyable_model_request_id(&self, submission: Uuid) -> Option<Uuid> {
+        if self.abort_requested || self.running_submission()?.id != submission {
+            return None;
+        }
+        match self.phase {
+            Phase::ModelRunning { request_id, .. } | Phase::Accounting { request_id, .. } => {
+                Some(request_id)
+            }
+            _ => None,
+        }
+    }
+
     /// Current model request identity for a submission placed in this run.
     pub fn model_request_id(&self, submission: Uuid) -> Option<Uuid> {
         match self.phase {
