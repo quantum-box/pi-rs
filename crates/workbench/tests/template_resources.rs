@@ -44,6 +44,30 @@ fn invalid_or_duplicate_files_fail_without_partial_snapshot() {
 }
 
 #[test]
+fn template_frontmatter_preserves_yaml_validation_boundaries() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("boundary.md");
+    let grants = TemplateReadGrants {
+        files: vec![file.clone()],
+    };
+    for depth in [127, 128] {
+        let nested = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+        std::fs::write(&file, format!("---\nx: {nested}\n---\nBody")).unwrap();
+        assert_eq!(grants.load().is_ok(), depth == 127, "depth {depth}");
+    }
+    for (source, accepted) in [
+        ("x: [&a 0, *a]", true),
+        ("x: &a [*a]", false),
+        ("x: \"\\0\"", true),
+        ("x: \0", false),
+        ("key: &k description\n*k: valid", true),
+    ] {
+        std::fs::write(&file, format!("---\n{source}\n---\nBody")).unwrap();
+        assert_eq!(grants.load().is_ok(), accepted, "source {source:?}");
+    }
+}
+
+#[test]
 fn fallback_description_truncates_in_utf16_units() {
     let root = tempfile::tempdir().unwrap();
     let file = root.path().join("long.md");
@@ -285,6 +309,21 @@ fn template_metadata_uses_scalar_syntax_and_resolves_anchors() {
             ("key: &k description\n*k: 1e999", "1e999", None),
             ("key: &k argument-hint\n*k: 0123", "Body", Some("0123")),
             ("key: &k description\nvalue: &v 0123\n*k: *v", "0123", None),
+            ("key: &k description\n*k : 0123", "Body", None),
+            ("# é\nkey: &k description\n*k: 0123", "0123", None),
+            ("# é 🍰\nkey: &k description\n*k : 0123", "Body", None),
+            ("key: &k description\n*k : 0b10", "0b10", None),
+            ("key: &k description\n*k : !!binary YQ==", "Body", None),
+            ("key: &k description\n*k : !!str 0123", "0123", None),
+            ("key: &k argument-hint\n*k : 0123", "Body", None),
+            ("key: &k argument-hint\n*k : +0x10", "Body", Some("+0x10")),
+            ("key: &k description\n? *k\n: 0123", "Body", None),
+            ("key: &k description\nvalue: &v 0123\n*k : *v", "Body", None),
+            (
+                "d: &d description\na: &k other\nb: &k description\n*k : 0123\nc: &v unrelated\n*d: Keep me",
+                "Keep me",
+                None,
+            ),
         ] {
             let input = format!("---\n{yaml}\n---\nBody\n").replace('\n', newline);
             std::fs::write(&path, input).unwrap();
