@@ -8768,3 +8768,77 @@ fn historical_fork_membership_reenrollment_conflicts_at_publication() {
         );
     }
 }
+
+#[test]
+fn packing_preserves_session_names_and_history_across_reopen_and_fork() {
+    use std::num::NonZeroUsize;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session-packing.sqlite");
+    let mut harness = Harness::open_paused(&path, options()).unwrap();
+    let id = harness
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 10,
+        })
+        .unwrap();
+    let (mut state, version) = harness.load(id).unwrap();
+    state.messages.push(Message::User {
+        content: "retained history ".repeat(512),
+    });
+    harness.save(&state, Expected::Version(version)).unwrap();
+    let name = harness.set_session_name(id, "Historical name").unwrap();
+    let old_fork = harness.fork_by_entry_id(id, name).unwrap();
+    harness.set_session_name(id, "Current name").unwrap();
+    harness.reset(id, Some("new context".into())).unwrap();
+    let capture = harness.session_entries_start(id).unwrap();
+    let before = harness
+        .session_entries(&capture, NonZeroUsize::new(32).unwrap())
+        .unwrap();
+    assert!(before.older.is_none());
+    let old_cursor = harness.session_entries_start(old_fork).unwrap();
+    let old_before = harness
+        .session_entries(&old_cursor, NonZeroUsize::new(32).unwrap())
+        .unwrap();
+    assert!(old_before.older.is_none());
+    let packing = harness.transcript_packing_start().unwrap();
+    let packed = harness
+        .pack_transcript_history(&packing, NonZeroUsize::new(32).unwrap())
+        .unwrap();
+    assert!(packed.packed > 0);
+    assert_eq!(
+        harness
+            .session_entries(&capture, NonZeroUsize::new(32).unwrap())
+            .unwrap()
+            .entries,
+        before.entries
+    );
+    drop(harness);
+
+    let mut harness = Harness::open_paused(&path, options()).unwrap();
+    assert_eq!(
+        harness.conversation(id).unwrap().session_name(),
+        Some("Current name")
+    );
+    assert_eq!(
+        harness
+            .session_entries(&capture, NonZeroUsize::new(32).unwrap())
+            .unwrap()
+            .entries,
+        before.entries
+    );
+    let new_fork = harness.fork_by_entry_id(id, name).unwrap();
+    for fork in [old_fork, new_fork] {
+        assert_eq!(
+            harness.conversation(fork).unwrap().session_name(),
+            Some("Historical name")
+        );
+        let cursor = harness.session_entries_start(fork).unwrap();
+        let page = harness
+            .session_entries(&cursor, NonZeroUsize::new(32).unwrap())
+            .unwrap();
+        assert!(page.older.is_none());
+        assert_eq!(page.entries, old_before.entries);
+    }
+}
