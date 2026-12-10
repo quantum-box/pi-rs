@@ -499,7 +499,6 @@ mod tests {
             3
         );
 
-        drop(store);
         drop(harness);
         let harness = Harness::open_paused(dir.path().join("db"), opts()).unwrap();
         let (send_b, mut receive_b) = tokio::sync::mpsc::unbounded_channel();
