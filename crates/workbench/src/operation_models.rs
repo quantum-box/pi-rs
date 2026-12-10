@@ -1389,6 +1389,7 @@ pub(super) fn llama_chat_base(root: &Url) -> Url {
     llama_cpp::endpoint(root, "v1")
 }
 
+#[derive(Clone)]
 pub(super) struct LlamaChatModel {
     pub context_window: u32,
     pub images: bool,
@@ -1407,6 +1408,7 @@ pub(super) struct LlamaChatCatalog {
     endpoint: String,
     credential: Option<Credential>,
     scope: Option<String>,
+    cache_revision: Option<llama_discovery::CacheRevision>,
     pub models: indexmap::IndexMap<String, LlamaChatModel>,
 }
 
@@ -1448,7 +1450,7 @@ pub(super) async fn llama_chat_models(
         Some(credential) => credential.literal().map(|token| Some(token.to_owned())),
         None => Some(None),
     };
-    let (scope, models) = if let Some(token) = token {
+    let (scope, cache_revision, models) = if let Some(token) = token {
         let client = live
             .then(|| {
                 Operations::route_http_client(
@@ -1482,6 +1484,7 @@ pub(super) async fn llama_chat_models(
         endpoint: endpoint.to_owned(),
         credential,
         scope,
+        cache_revision,
         models,
     }))
 }

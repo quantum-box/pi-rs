@@ -338,7 +338,7 @@ pub(super) async fn catalogue(
     key: Option<&str>,
     cache: PathBuf,
 ) -> Vec<Entry> {
-    let (_, models) = router_models(
+    let (_, refresh) = router_models(
         client,
         root,
         key,
@@ -348,10 +348,18 @@ pub(super) async fn catalogue(
         None,
     )
     .await;
-    models
+    refresh
+        .models
         .into_iter()
         .filter_map(|model| model.entry(root))
         .collect()
+}
+
+#[derive(Default)]
+struct RouterRefresh {
+    cache_revision: Option<CacheRevision>,
+    models: Vec<Classifier>,
+    retained: Option<Arc<LlamaChatCatalog>>,
 }
 
 pub(super) async fn chat_catalogue(
@@ -361,10 +369,18 @@ pub(super) async fn chat_catalogue(
     cache: PathBuf,
     cache_policy: LlamaCachePolicy,
     previous: Option<Arc<LlamaChatCatalog>>,
-) -> (Option<String>, indexmap::IndexMap<String, LlamaChatModel>) {
-    let (scope, models) =
+) -> (
+    Option<String>,
+    Option<CacheRevision>,
+    indexmap::IndexMap<String, LlamaChatModel>,
+) {
+    let (scope, refresh) =
         router_models(client, root, key, cache, cache_policy, Kind::Chat, previous).await;
-    let models = models
+    if let Some(retained) = refresh.retained {
+        return (scope, refresh.cache_revision, retained.models.clone());
+    }
+    let models = refresh
+        .models
         .into_iter()
         .filter(Classifier::is_chat)
         .map(|model| {
@@ -380,7 +396,7 @@ pub(super) async fn chat_catalogue(
             )
         })
         .collect();
-    (scope, models)
+    (scope, refresh.cache_revision, models)
 }
 
 async fn router_models(
@@ -391,9 +407,9 @@ async fn router_models(
     cache_policy: LlamaCachePolicy,
     kind: Kind,
     previous: Option<Arc<LlamaChatCatalog>>,
-) -> (Option<String>, Vec<Classifier>) {
+) -> (Option<String>, RouterRefresh) {
     if key.is_some_and(|key| !valid_key(key)) {
-        return (None, Vec::new());
+        return (None, RouterRefresh::default());
     }
     let mut fingerprint = Sha256::new();
     fingerprint.update(b"pi-rs llama classifier catalog v1\0");
@@ -408,10 +424,12 @@ async fn router_models(
     })
     .await
     .ok()
-    .flatten()
-    .unwrap_or_default();
-    let classifiers = if let Some(client) = client {
-        let refreshed = discover(client, root, key, &stored, kind).await;
+    .flatten();
+    let mut refresh = if let Some(client) = client {
+        let stored_models = stored
+            .as_ref()
+            .map_or(&[][..], |snapshot| snapshot.models.as_slice());
+        let refreshed = discover(client, root, key, stored_models, kind).await;
         let previous = previous.filter(|catalog| {
             matches!(cache_policy, LlamaCachePolicy::ReadOnly)
                 && catalog.scope.as_deref() == Some(scope.as_str())
@@ -430,13 +448,27 @@ async fn router_models(
             // A failed props request carries no observation. Read under the
             // publication lock so it cannot replace a successful concurrent probe.
             let latest = cached(&cache, &scope);
+            let shared = latest.as_ref().or(stored.as_ref());
+            let cache_revision = shared.map(|snapshot| snapshot.revision);
+            // A changed matching snapshot supersedes observations made against
+            // the old cache. An unrelated snapshot has no revision in this scope.
+            let previous = previous.filter(|catalog| {
+                cache_revision.is_none() || cache_revision == catalog.cache_revision
+            });
+            let mut cache_revision = cache_revision
+                .or_else(|| previous.as_ref().and_then(|catalog| catalog.cache_revision));
             let Some(refreshed) = refreshed else {
-                return latest.unwrap_or(stored);
+                return RouterRefresh {
+                    cache_revision,
+                    models: latest
+                        .or(stored)
+                        .map_or_else(Vec::new, |snapshot| snapshot.models),
+                    retained: previous,
+                };
             };
-            let known: BTreeMap<_, _> = latest
-                .as_deref()
-                .unwrap_or(&stored)
-                .iter()
+            let known: BTreeMap<_, _> = shared
+                .into_iter()
+                .flat_map(|snapshot| &snapshot.models)
                 .map(|model| (model.id.as_str(), model.template_reasoning))
                 .collect();
             let models: Vec<_> = refreshed
@@ -454,31 +486,57 @@ async fn router_models(
                     model
                 })
                 .collect();
-            if lock.is_some() && latest.as_deref() != Some(models.as_slice()) {
-                let value = json!({ "scope": scope, "models": models });
-                let _ = crate::config::write_json(&cache, &value);
+            if lock.is_some()
+                && latest.as_ref().map(|snapshot| snapshot.models.as_slice())
+                    != Some(models.as_slice())
+            {
+                let revision = uuid::Uuid::new_v4();
+                let value = json!({ "scope": scope, "revision": revision, "models": models });
+                if crate::config::write_json(&cache, &value).is_ok() {
+                    cache_revision = Some(CacheRevision::Published(revision));
+                }
             }
-            models
+            RouterRefresh {
+                cache_revision,
+                models,
+                retained: None,
+            }
         })
         .await
         .unwrap_or_default()
     } else {
-        stored
+        stored.map_or_else(RouterRefresh::default, |snapshot| RouterRefresh {
+            cache_revision: Some(snapshot.revision),
+            models: snapshot.models,
+            retained: None,
+        })
     };
     let mut seen = BTreeSet::new();
-    let models = classifiers
-        .into_iter()
-        .filter(|model| !model.id.trim().is_empty() && model.id.len() <= 256)
-        .filter(|model| model.context_window > 0)
-        .filter(|model| seen.insert(model.id.clone()))
-        .collect();
-    (Some(scope), models)
+    refresh.models.retain(|model| {
+        !model.id.trim().is_empty()
+            && model.id.len() <= 256
+            && model.context_window > 0
+            && seen.insert(model.id.clone())
+    });
+    (Some(scope), refresh)
 }
 
-fn cached(cache: &Path, scope: &str) -> Option<Vec<Classifier>> {
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum CacheRevision {
+    Published(uuid::Uuid),
+    Legacy([u8; 32]),
+}
+
+struct CachedCatalog {
+    revision: CacheRevision,
+    models: Vec<Classifier>,
+}
+
+fn cached(cache: &Path, scope: &str) -> Option<CachedCatalog> {
     #[derive(Deserialize)]
     struct Snapshot {
         scope: String,
+        revision: Option<uuid::Uuid>,
         models: Vec<Classifier>,
     }
     let file = std::fs::File::open(cache).ok()?;
@@ -490,7 +548,13 @@ fn cached(cache: &Path, scope: &str) -> Option<Vec<Classifier>> {
         return None;
     }
     let snapshot = serde_json::from_slice::<Snapshot>(&bytes).ok()?;
-    (snapshot.scope == scope).then_some(snapshot.models)
+    (snapshot.scope == scope).then(|| CachedCatalog {
+        revision: snapshot.revision.map_or_else(
+            || CacheRevision::Legacy(Sha256::digest(&bytes).into()),
+            CacheRevision::Published,
+        ),
+        models: snapshot.models,
+    })
 }
 
 async fn discover(
@@ -658,36 +722,53 @@ mod tests {
         assert!(matches!(key, Some(Credential::Literal(key)) if key == "env-key"));
     }
 
-    #[tokio::test]
-    async fn read_only_template_fallback_requires_the_same_root_key_and_model() {
+    #[derive(Clone, Copy)]
+    enum TemplateFixture {
+        Template(&'static str, u32),
+        PropsFailure(u32),
+        ModelsFailure,
+        InvalidCatalog,
+        EmptyCatalog,
+    }
+
+    type TemplateCase = (&'static str, &'static str, &'static str, TemplateFixture);
+
+    async fn template_router(
+        cases: &'static [TemplateCase],
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let cases = [
-            ("first", "key-a", "chat", Some("enable_thinking")),
-            ("first", "key-a", "chat", None),
-            ("second", "key-a", "chat", None),
-            ("first", "key-b", "chat", None),
-            ("first", "key-a", "other-model", None),
-        ];
         let fixture = tokio::spawn(async move {
-            for (prefix, key, id, template) in cases {
-                let (status, props) = match template {
-                    Some(template) => ("200 OK", json!({"chat_template":template})),
-                    None => ("503 Unavailable", json!({})),
-                };
-                for (route, status, response) in [
-                    (
-                        format!("/{prefix}/models"),
+            for &(prefix, key, id, reply) in cases {
+                let (status, models, props) = match reply {
+                    TemplateFixture::Template(template, context) => (
                         "200 OK",
-                        json!({"data":[{"id":id,"status":{"value":"loaded"}}]}),
+                        json!({"data":[{"id":id,"status":{"value":"loaded"},"meta":{"n_ctx":context}}]}),
+                        Some(("200 OK", json!({"chat_template":template}))),
                     ),
+                    TemplateFixture::PropsFailure(context) => (
+                        "200 OK",
+                        json!({"data":[{"id":id,"status":{"value":"loaded"},"meta":{"n_ctx":context}}]}),
+                        Some(("503 Unavailable", json!({}))),
+                    ),
+                    TemplateFixture::ModelsFailure => ("503 Unavailable", json!({}), None),
+                    TemplateFixture::InvalidCatalog => ("200 OK", json!({"data":null}), None),
+                    TemplateFixture::EmptyCatalog => ("200 OK", json!({"data":[]}), None),
+                };
+                let models = (format!("/{prefix}/models"), status, models);
+                let props = props.map(|(status, body)| {
                     (
                         format!("/{prefix}/props?model={id}&autoload=false"),
                         status,
-                        props,
-                    ),
-                ] {
-                    let (stream, _) = listener.accept().await.unwrap();
+                        body,
+                    )
+                });
+                for (route, status, body) in std::iter::once(models).chain(props) {
+                    let (stream, _) =
+                        tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                            .await
+                            .unwrap_or_else(|_| panic!("missing {route}"))
+                            .unwrap();
                     let mut stream = BufReader::new(stream);
                     let mut line = String::new();
                     stream.read_line(&mut line).await.unwrap();
@@ -704,7 +785,7 @@ mod tests {
                             .eq_ignore_ascii_case(&format!("authorization: Bearer {key}"));
                     }
                     assert!(authorized);
-                    let body = response.to_string();
+                    let body = body.to_string();
                     stream.write_all(format!(
                         "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                         body.len(),
@@ -712,13 +793,46 @@ mod tests {
                 }
             }
         });
+        (address, fixture)
+    }
+
+    #[tokio::test]
+    async fn read_only_template_fallback_requires_the_same_root_key_and_model() {
+        use TemplateFixture::*;
+
+        const CASES: &[TemplateCase] = &[
+            ("first", "key-a", "chat", Template("enable_thinking", 1024)),
+            ("first", "key-a", "chat", PropsFailure(1024)),
+            ("first", "key-a", "chat", ModelsFailure),
+            ("first", "key-a", "chat", InvalidCatalog),
+            ("second", "key-a", "chat", ModelsFailure),
+            ("first", "key-b", "chat", ModelsFailure),
+            ("second", "key-a", "chat", PropsFailure(1024)),
+            ("first", "key-b", "chat", PropsFailure(1024)),
+            ("first", "key-a", "other-model", PropsFailure(1024)),
+            ("first", "key-a", "chat", EmptyCatalog),
+        ];
+        let (address, fixture) = template_router(CASES).await;
         let home = tempfile::tempdir().unwrap();
         let cache = home.path().join("catalog.json");
         let client = Client::builder().no_proxy().build().unwrap();
         let mut previous = None;
-        for (index, (prefix, key, id, _)) in cases.into_iter().enumerate() {
+        let expected = [
+            Some(true),
+            Some(true),
+            Some(true),
+            Some(true),
+            None,
+            None,
+            Some(false),
+            Some(false),
+            Some(false),
+            None,
+        ];
+        assert_eq!(CASES.len(), expected.len());
+        for (&(prefix, key, id, _), expected) in CASES.iter().zip(expected) {
             let root = server_root(&format!("http://{address}/{prefix}")).unwrap();
-            let (scope, models) = chat_catalogue(
+            let (scope, cache_revision, models) = chat_catalogue(
                 Some(&client),
                 &root,
                 Some(key),
@@ -727,18 +841,103 @@ mod tests {
                 previous.clone(),
             )
             .await;
-            assert_eq!(models[id].reasoning(), index < 2, "{prefix}/{id}");
-            if index == 0 {
+            assert_eq!(
+                models.get(id).map(LlamaChatModel::reasoning),
+                expected,
+                "{prefix}/{id}"
+            );
+            assert_eq!(
+                models.len(),
+                usize::from(expected.is_some()),
+                "{prefix}/{id}"
+            );
+            if let Some(model) = models.get(id) {
+                assert_eq!(model.context_window, 1024);
+            }
+            if previous.is_none() {
                 previous = Some(Arc::new(LlamaChatCatalog {
                     endpoint: super::llama_cpp::endpoint(&root, "v1/chat/completions").to_string(),
                     credential: Some(Credential::Literal(key.into())),
                     scope,
+                    cache_revision,
                     models,
                 }));
             }
         }
         assert!(!cache.exists());
         assert!(!cache.with_extension("lock").exists());
+        fixture.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_model_list_prefers_a_newer_matching_shared_snapshot() {
+        use TemplateFixture::*;
+
+        const CASES: &[TemplateCase] = &[
+            ("router", "fixture", "chat", Template("plain", 8192)),
+            (
+                "router",
+                "fixture",
+                "chat",
+                Template("enable_thinking", 1024),
+            ),
+            ("router", "fixture", "chat", ModelsFailure),
+            ("other", "fixture", "chat", Template("plain", 2048)),
+            ("router", "fixture", "chat", ModelsFailure),
+            // This publication has the same model data as the first.
+            ("router", "fixture", "chat", Template("plain", 8192)),
+            ("router", "fixture", "chat", ModelsFailure),
+            ("router", "fixture", "chat", PropsFailure(8192)),
+            ("router", "fixture", "chat", EmptyCatalog),
+            ("router", "fixture", "chat", ModelsFailure),
+        ];
+        let (address, fixture) = template_router(CASES).await;
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join("catalog.json");
+        let client = Client::builder().no_proxy().build().unwrap();
+        let mut previous = None;
+        for (index, &(prefix, _, _, _)) in CASES.iter().enumerate() {
+            let root = server_root(&format!("http://{address}/{prefix}")).unwrap();
+            let policy = if matches!(index, 0 | 3 | 5 | 8) {
+                LlamaCachePolicy::ReadWrite
+            } else {
+                LlamaCachePolicy::ReadOnly
+            };
+            let (scope, cache_revision, models) = chat_catalogue(
+                Some(&client),
+                &root,
+                Some("fixture"),
+                cache.clone(),
+                policy,
+                previous.clone(),
+            )
+            .await;
+            if index >= 8 {
+                assert!(models.is_empty(), "phase {index}");
+            } else {
+                let model = &models["chat"];
+                assert_eq!(
+                    model.reasoning(),
+                    matches!(index, 1 | 2 | 4),
+                    "phase {index}"
+                );
+                let context = match index {
+                    1 | 2 | 4 => 1024,
+                    3 => 2048,
+                    _ => 8192,
+                };
+                assert_eq!(model.context_window, context, "phase {index}");
+            }
+            if matches!(index, 1 | 2 | 4) {
+                previous = Some(Arc::new(LlamaChatCatalog {
+                    endpoint: super::llama_cpp::endpoint(&root, "v1/chat/completions").to_string(),
+                    credential: Some(Credential::Literal("fixture".into())),
+                    scope,
+                    cache_revision,
+                    models,
+                }));
+            }
+        }
         fixture.await.unwrap();
     }
 
@@ -855,6 +1054,14 @@ mod tests {
         let saved = tokio::fs::read_to_string(&cache).await.unwrap();
         assert!(!saved.contains("fixture"));
         assert!(!saved.contains(root.as_str()));
+        let mut legacy: Value = serde_json::from_str(&saved).unwrap();
+        legacy.as_object_mut().unwrap().remove("revision").unwrap();
+        tokio::fs::write(&cache, legacy.to_string()).await.unwrap();
+        let restored = catalogue(None, &root, Some("fixture"), cache.clone()).await;
+        assert_eq!(
+            restored.iter().map(Entry::descriptor).collect::<Vec<_>>(),
+            expected
+        );
         assert!(
             catalogue(None, &root, Some("other"), cache.clone())
                 .await

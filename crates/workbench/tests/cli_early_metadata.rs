@@ -1345,30 +1345,41 @@ fn check_llama_worker_switch(mode: LlamaWorkerSwitch) {
     assert_eq!(event["success"], true, "{event}");
 
     if let Some(sleeping) = sleeping {
-        // The first read-only probe found a thinking template. A failed probe
-        // keeps it, while an observed plain template clears it for later probes.
-        for (template, expected) in [
+        // The first read-only probe found a thinking template. Either request
+        // can fail without losing it. A plain template clears that observation.
+        for (models_available, template, thinking, expected) in [
             (
+                false,
                 None,
+                "off",
+                Some(json!({"enable_thinking":false,"preserve_thinking":true})),
+            ),
+            (
+                true,
+                None,
+                "medium",
                 Some(json!({"enable_thinking":true,"preserve_thinking":true})),
             ),
-            (Some("plain"), None),
-            (None, None),
+            (true, Some("plain"), "medium", None),
+            (false, None, "medium", None),
+            (true, None, "medium", None),
         ] {
             send(json!({
-                "type":"configure", "model":target, "thinking":"medium", "session":session,
+                "type":"configure", "model":target, "thinking":thinking, "session":session,
             }));
             send(json!({"type":"prompt","content":"Check the current template"}));
-            let (discovery, _) = request("GET /router/models HTTP/1.1", "router-fixture");
-            catalog(discovery, target, 1024, "loaded");
-            let mut props = request_props(target);
-            if let Some(template) = template {
-                reply_props(props, template);
+            let (mut discovery, _) = request("GET /router/models HTTP/1.1", "router-fixture");
+            let unavailable = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            if models_available {
+                catalog(discovery, target, 1024, "loaded");
+                let mut props = request_props(target);
+                if let Some(template) = template {
+                    reply_props(props, template);
+                } else {
+                    props.get_mut().write_all(unavailable).unwrap();
+                }
             } else {
-                props.get_mut().write_all(
-                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                ).unwrap();
-                drop(props);
+                discovery.get_mut().write_all(unavailable).unwrap();
             }
 
             let (socket, body) = request(
