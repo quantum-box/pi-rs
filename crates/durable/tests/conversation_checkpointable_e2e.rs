@@ -120,6 +120,51 @@ impl DurableAsyncTool for LiveChildrenTool {
     }
 }
 
+struct CrashOrdinaryRoot(std::path::PathBuf);
+#[async_trait]
+impl Tool for CrashOrdinaryRoot {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "root".into(),
+            description: String::new(),
+            parameters: json!({"type":"object"}),
+        }
+    }
+    async fn invoke(&self, _: Value, _: ToolContext) -> Outcome {
+        unreachable!()
+    }
+    async fn invoke_with_host(
+        &self,
+        _: Value,
+        _: ToolContext,
+        _: Option<&pi_rs_core::ExtensionState>,
+        host: Arc<dyn pi_rs_core::ToolHost>,
+    ) -> Outcome {
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.0.join("parent-effects"))
+            .unwrap()
+            .write_all(b"x")
+            .unwrap();
+        let results = host
+            .call_batch(vec![
+                ("leaf".into(), json!({"value":"left"})),
+                ("leaf".into(), json!({"value":"right"})),
+            ])
+            .await;
+        assert_eq!(
+            results,
+            [
+                Outcome::Succeeded("left".into()),
+                Outcome::Succeeded("right".into())
+            ]
+        );
+        Outcome::Succeeded("left+right".into())
+    }
+}
+
 fn live_children_setup(
     entered: Arc<tokio::sync::Semaphore>,
     release: Arc<tokio::sync::Semaphore>,
@@ -128,20 +173,28 @@ fn live_children_setup(
     unsafe_children: bool,
     unsafe_parent: bool,
     expect_uncertain_child: bool,
+    ordinary_root: bool,
 ) -> (Options, Registry) {
     let mut registry = Registry::default();
     let mut adapters = Vec::new();
     let mut children = Vec::new();
     for name in ["leaf", "root"] {
-        let tool = Arc::new(LiveChildrenTool {
-            name,
-            entered: entered.clone(),
-            release: release.clone(),
-            journal: journal.clone(),
-            hold_after_results,
-            expect_uncertain_child,
-            expected_outputs: ["left".into(), "right".into()],
-        });
+        let tool: Arc<dyn DurableAsyncTool> = if ordinary_root && name == "root" {
+            pi_rs_durable::async_task_tool::checkpointable_tool(
+                Arc::new(CrashOrdinaryRoot(journal.clone().unwrap())),
+                Duration::from_secs(15),
+            )
+        } else {
+            Arc::new(LiveChildrenTool {
+                name,
+                entered: entered.clone(),
+                release: release.clone(),
+                journal: journal.clone(),
+                hold_after_results,
+                expect_uncertain_child,
+                expected_outputs: ["left".into(), "right".into()],
+            })
+        };
         let adapter = if (name == "leaf" && unsafe_children) || (name == "root" && unsafe_parent) {
             register_conversation_unsafe_durable_tool(
                 &mut registry,
@@ -239,6 +292,7 @@ async fn replay_safe_checkpointable_parent_awaits_live_generic_task_tools() {
         ],
         false,
         None,
+        false,
     )
     .await;
 }
@@ -297,11 +351,28 @@ async fn replay_safe_checkpointable_parent_calls_an_ordinary_registered_leaf() {
         UnsafeDurableAuthorization::interruption_requires_reconciliation(),
     )
     .unwrap();
-    exercise_registered_leaf(registry, leaf, ["left".into(), "right".into()], true, None).await;
+    exercise_registered_leaf(
+        registry,
+        leaf,
+        ["left".into(), "right".into()],
+        true,
+        None,
+        false,
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn ordinary_tool_host_calls_registered_children_in_order() {
+    exercise_ordinary_tool_host(false).await;
+}
+
+#[tokio::test]
+async fn unsafe_ordinary_tool_host_calls_registered_children_in_order() {
+    exercise_ordinary_tool_host(true).await;
+}
+
+async fn exercise_ordinary_tool_host(unsafe_parent: bool) {
     struct OrdinaryParent;
     #[async_trait]
     impl Tool for OrdinaryParent {
@@ -380,6 +451,7 @@ async fn ordinary_tool_host_calls_registered_children_in_order() {
         ["left".into(), "right".into()],
         false,
         Some(parent),
+        unsafe_parent,
     )
     .await;
 }
@@ -390,27 +462,40 @@ async fn exercise_registered_leaf(
     expected_outputs: [String; 2],
     reports_progress: bool,
     parent: Option<Arc<dyn DurableAsyncTool>>,
+    unsafe_parent: bool,
 ) {
     let dir = tempfile::tempdir().unwrap();
     let leaf_registration = leaf.register();
-    let parent = register_conversation_replay_safe_durable_tool(
-        &mut registry,
-        parent.unwrap_or_else(|| {
-            Arc::new(LiveChildrenTool {
-                name: "root",
-                entered: Arc::new(tokio::sync::Semaphore::new(0)),
-                release: Arc::new(tokio::sync::Semaphore::new(0)),
-                journal: None,
-                hold_after_results: false,
-                expect_uncertain_child: false,
-                expected_outputs,
-            })
-        }),
-        "live-generic-parent",
-        1,
-        vec![leaf],
-        ReplaySafeAuthorization::host_attests_replay_safe(),
-    )
+    let parent = parent.unwrap_or_else(|| {
+        Arc::new(LiveChildrenTool {
+            name: "root",
+            entered: Arc::new(tokio::sync::Semaphore::new(0)),
+            release: Arc::new(tokio::sync::Semaphore::new(0)),
+            journal: None,
+            hold_after_results: false,
+            expect_uncertain_child: false,
+            expected_outputs,
+        })
+    });
+    let parent = if unsafe_parent {
+        register_conversation_unsafe_durable_tool(
+            &mut registry,
+            parent,
+            "live-generic-parent",
+            1,
+            vec![leaf],
+            UnsafeDurableAuthorization::interruption_requires_reconciliation(),
+        )
+    } else {
+        register_conversation_replay_safe_durable_tool(
+            &mut registry,
+            parent,
+            "live-generic-parent",
+            1,
+            vec![leaf],
+            ReplaySafeAuthorization::host_attests_replay_safe(),
+        )
+    }
     .unwrap();
     let mut scheduler = Scheduler::open(
         dir.path().join("db"),
@@ -505,6 +590,7 @@ async fn exercise_immediately_admitted_siblings(
         unsafe_children,
         unsafe_parent,
         false,
+        false,
     );
     let mut scheduler = Scheduler::open(&path, options).unwrap();
     let driver = scheduler.start_tasks(registry).unwrap();
@@ -597,6 +683,7 @@ async fn immediately_admitted_siblings_crash_worker() {
     let dir = std::path::PathBuf::from(dir);
     let unsafe_children = std::env::var_os("PI_IMMEDIATE_CHILD_UNSAFE").is_some();
     let unsafe_parent = std::env::var_os("PI_IMMEDIATE_PARENT_UNSAFE").is_some();
+    let ordinary_root = std::env::var_os("PI_IMMEDIATE_ORDINARY_PARENT").is_some();
     let (options, registry) = live_children_setup(
         Arc::new(tokio::sync::Semaphore::new(0)),
         Arc::new(tokio::sync::Semaphore::new(
@@ -611,6 +698,7 @@ async fn immediately_admitted_siblings_crash_worker() {
         unsafe_children,
         unsafe_parent,
         false,
+        ordinary_root,
     );
     let mut scheduler = Scheduler::open(dir.join("db"), options).unwrap();
     let _driver = scheduler.start_tasks(registry).unwrap();
@@ -628,20 +716,29 @@ async fn immediately_admitted_siblings_crash_worker() {
 
 #[tokio::test]
 async fn immediately_admitted_siblings_reuse_results_after_process_loss() {
-    exercise_live_children_recovery(false, false).await;
+    exercise_live_children_recovery(false, false, false).await;
 }
 
 #[tokio::test]
 async fn interrupted_unsafe_live_children_are_never_replayed() {
-    exercise_live_children_recovery(true, false).await;
+    exercise_live_children_recovery(true, false, false).await;
 }
 
 #[tokio::test]
 async fn interrupted_unsafe_parent_does_not_restart_its_immediate_children() {
-    exercise_live_children_recovery(false, true).await;
+    exercise_live_children_recovery(false, true, false).await;
 }
 
-async fn exercise_live_children_recovery(unsafe_children: bool, unsafe_parent: bool) {
+#[tokio::test]
+async fn interrupted_unsafe_ordinary_parent_does_not_replay_children_or_parent() {
+    exercise_live_children_recovery(false, true, true).await;
+}
+
+async fn exercise_live_children_recovery(
+    unsafe_children: bool,
+    unsafe_parent: bool,
+    ordinary_root: bool,
+) {
     use std::process::{Child, Command};
     struct Kill(Child);
     impl Drop for Kill {
@@ -660,6 +757,9 @@ async fn exercise_live_children_recovery(unsafe_children: bool, unsafe_parent: b
     }
     if unsafe_parent {
         command.env("PI_IMMEDIATE_PARENT_UNSAFE", "1");
+    }
+    if ordinary_root {
+        command.env("PI_IMMEDIATE_ORDINARY_PARENT", "1");
     }
     let mut worker = Kill(command.spawn().unwrap());
     let reached_boundary = || {
@@ -693,6 +793,7 @@ async fn exercise_live_children_recovery(unsafe_children: bool, unsafe_parent: b
         unsafe_children,
         unsafe_parent,
         unsafe_children,
+        ordinary_root,
     );
     let mut scheduler = Scheduler::open(dir.path().join("db"), options).unwrap();
     let driver = scheduler.start_tasks(registry).unwrap();
@@ -738,6 +839,12 @@ async fn exercise_live_children_recovery(unsafe_children: bool, unsafe_parent: b
     }
     for key in ["left", "right"] {
         assert_eq!(std::fs::read(dir.path().join(key)).unwrap(), b"x");
+    }
+    if ordinary_root {
+        assert_eq!(
+            std::fs::read(dir.path().join("parent-effects")).unwrap(),
+            b"x"
+        );
     }
     driver.shutdown().unwrap();
     scheduler.shutdown().await.unwrap();
