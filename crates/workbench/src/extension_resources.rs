@@ -146,7 +146,16 @@ fn validate_base(base: &Path) -> Result<()> {
 }
 
 fn resolve_candidate(path: &Path, cwd: &Path, home: Option<&Path>) -> Result<PathBuf> {
-    let input = match path.to_str() {
+    let text = path.to_str();
+    #[cfg(windows)]
+    let text = text.filter(|_| {
+        !matches!(
+            path.components().next(),
+            Some(Component::Prefix(prefix)) if prefix.kind().is_verbatim()
+                || matches!(prefix.kind(), std::path::Prefix::DeviceNS(_))
+        )
+    });
+    let input = match text {
         Some(text) => coding_paths::plain_input(text.trim(), home)?,
         None => path.to_path_buf(),
     };

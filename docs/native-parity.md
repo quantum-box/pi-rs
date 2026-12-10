@@ -8767,8 +8767,9 @@ entries using the existing lifecycle journal. The Workbench SDK resolves
 proposals against the event workspace and an explicit home path, with an
 individual diagnostic for a malformed path. This step performs no filesystem
 reads. The host selects file or directory grants and combines them with its
-direct and package resources. These grants include symlink targets as in the
-normal resource factory.
+direct and package resources. An identical path found through more than one
+grant is loaded at its first position. Separate files with the same name
+follow the existing collision rules. Grants include symlink targets.
 
 Upstream Pi extends the default loader with the paths returned by the active
 extension runner and rebuilds the prompt. Native SDK hosts authorize paths,

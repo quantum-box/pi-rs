@@ -90,6 +90,36 @@ fn resolves_candidates_before_existing_files_and_keeps_path_diagnostics() {
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_verbatim_candidates_preserve_significant_trailing_spaces() {
+    let event = ResourceDiscoveryEvent {
+        cwd: PathBuf::from(r"C:\workspace"),
+        reason: ResourceDiscoveryReason::Startup,
+    };
+    let plain = PathBuf::from(r"\\?\C:\workspace\themes");
+    let trailing = PathBuf::from(r"\\?\C:\workspace\themes ");
+    let discovery = resolve_extension_resources(
+        &event,
+        &[discovered(
+            "fixture",
+            None,
+            DiscoveredResources {
+                theme_paths: vec![plain.clone(), trailing.clone()],
+                ..Default::default()
+            },
+        )],
+        None,
+    )
+    .unwrap();
+    assert!(discovery.diagnostics.is_empty());
+    assert_eq!(discovery.candidates[0].path.as_os_str(), plain.as_os_str());
+    assert_eq!(
+        discovery.candidates[1].path.as_os_str(),
+        trailing.as_os_str()
+    );
+}
+
 struct DiscoveryFixture;
 
 #[async_trait::async_trait]
@@ -109,9 +139,17 @@ impl pi_rs::Extension for DiscoveryFixture {
     ) -> pi_rs::ExtensionResult<DiscoveredResources> {
         assert!(matches!(event.reason, ResourceDiscoveryReason::Startup));
         Ok(DiscoveredResources {
-            skill_paths: vec!["skills".into()],
-            prompt_paths: vec!["approved.md".into(), "missing/denied.md".into()],
-            theme_paths: vec!["themes".into(), "malformed.json".into()],
+            skill_paths: vec!["skills".into(), "package/skills".into()],
+            prompt_paths: vec![
+                "approved.md".into(),
+                "missing/denied.md".into(),
+                "package/prompts".into(),
+            ],
+            theme_paths: vec![
+                "themes".into(),
+                "malformed.json".into(),
+                "package/themes".into(),
+            ],
         })
     }
 }
@@ -161,33 +199,57 @@ async fn reads_approved_files_and_directories_alongside_existing_package_resourc
 
     let package = workspace.join("package");
     fs::create_dir_all(package.join("prompts")).unwrap();
+    fs::create_dir_all(package.join("skills/in-package")).unwrap();
+    fs::write(
+        package.join("skills/in-package/SKILL.md"),
+        "---\nname: in-package\ndescription: From the package\n---\n",
+    )
+    .unwrap();
     fs::write(package.join("prompts/package.md"), "package prompt").unwrap();
+    fs::create_dir(package.join("themes")).unwrap();
+    fs::write(
+        package.join("themes/dark.json"),
+        include_str!("../assets/themes/dark.json"),
+    )
+    .unwrap();
     let prompt = workspace.join("approved.md");
     let mut direct = ResourceReadGrants::default();
     direct.templates.files.push(prompt.clone());
 
+    use ExtensionResourceAccess::{Directory, File};
     let approved = [
-        ExtensionResourceGrant {
-            candidate: candidates[0].clone(),
-            access: ExtensionResourceAccess::Directory,
-        },
-        ExtensionResourceGrant {
-            candidate: candidates[1].clone(),
-            access: ExtensionResourceAccess::File,
-        },
-        ExtensionResourceGrant {
-            candidate: candidates[3].clone(),
-            access: ExtensionResourceAccess::Directory,
-        },
-    ];
+        (0, Directory),
+        (1, Directory),
+        (2, File),
+        (4, Directory),
+        (5, Directory),
+        (7, Directory),
+    ]
+    .map(|(index, access)| ExtensionResourceGrant {
+        candidate: candidates[index].clone(),
+        access,
+    });
     let (grants, theme_directories) = direct.with_extension_grants(&[], &approved);
     assert_eq!(grants.templates.files, [prompt]);
     assert!(grants.themes.files.is_empty());
-    assert_eq!(theme_directories, [workspace.join("themes")]);
+    assert_eq!(
+        theme_directories,
+        [workspace.join("themes"), package.join("themes")]
+    );
     let snapshot = ResourceFactory::default()
         .load_with_packages(&grants, &theme_directories, &[package])
         .unwrap();
-    assert_eq!(snapshot.resources.skills.skills[0].name, "reference");
+    assert_eq!(
+        snapshot
+            .resources
+            .skills
+            .skills
+            .iter()
+            .map(|skill| skill.name.as_str())
+            .collect::<Vec<_>>(),
+        ["in-package", "reference"]
+    );
+    assert!(snapshot.resources.skills.diagnostics.is_empty());
     assert_eq!(
         snapshot
             .resources
@@ -197,7 +259,16 @@ async fn reads_approved_files_and_directories_alongside_existing_package_resourc
             .collect::<Vec<_>>(),
         ["extension prompt", "package prompt"]
     );
-    assert_eq!(snapshot.resources.themes.themes()[0].name(), "light");
+    assert_eq!(
+        snapshot
+            .resources
+            .themes
+            .themes()
+            .iter()
+            .map(|theme| theme.name())
+            .collect::<Vec<_>>(),
+        ["dark", "light"]
+    );
     assert_eq!(approved[0].candidate.extension_id, "fixture");
     assert_eq!(direct.skill_directories.len(), 0);
     assert!(!workspace.join("missing").exists());
