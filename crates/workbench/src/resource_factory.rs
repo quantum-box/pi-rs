@@ -1,8 +1,12 @@
 //! Resource snapshots for native SDK hosts that own discovery and permissions.
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
 use pi_rs::{Error, Result, SessionBuilder};
 
+use crate::extension_resources::{
+    ExtensionResourceAccess, ExtensionResourceGrant, ExtensionResourceKind,
+};
 use crate::package_resources::{
     PackageResourcePaths, PackageResourceProvenance, ResourcePathOrigin, ResourcePathSelection,
 };
@@ -44,6 +48,34 @@ pub struct ResourceSnapshot {
     pub themes: ThemeSnapshot,
 }
 
+/// The grant that supplied a file in a loaded resource snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LoadedResourceOrigin {
+    /// A direct grant supplied by the host.
+    Host {
+        grant_path: PathBuf,
+        access: ExtensionResourceAccess,
+    },
+    /// A candidate proposed by an extension and approved by the host.
+    Extension(ExtensionResourceGrant),
+}
+
+/// A successfully loaded skill, prompt template, or theme and its origin.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadedResource {
+    pub kind: ExtensionResourceKind,
+    pub name: String,
+    /// The file path used by the loader.
+    pub path: PathBuf,
+    pub origin: LoadedResourceOrigin,
+}
+
+pub(crate) enum SelectedResourceGrant<'a> {
+    File(&'a Path),
+    Directory(&'a Path),
+}
+
 /// A combined snapshot with executable paths for the host to review.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackageResourceSnapshot {
@@ -68,6 +100,86 @@ impl ResourceFactory {
     ) -> Result<ResourceSnapshot> {
         validate_grants(grants, theme_directories)?;
         self.load_paths(grants, theme_directories)
+    }
+
+    /// Read host grants and approved extension grants and report the origin
+    /// of every loaded skill, template, and theme, in that order and in
+    /// snapshot order within each kind.
+    ///
+    /// Exact files precede directory scans. Within each kind and access mode,
+    /// host grants precede extension grants, and the first grant that selects
+    /// an equal path supplies its origin. The load uses the same validation,
+    /// symlink policy, limits, and errors as combining the grants with
+    /// [`ResourceReadGrants::with_extension_grants`].
+    pub fn load_with_resource_provenance(
+        &self,
+        grants: &ResourceReadGrants,
+        theme_directories: &[PathBuf],
+        approved: &[ExtensionResourceGrant],
+    ) -> Result<(ResourceSnapshot, Vec<LoadedResource>)> {
+        use ExtensionResourceKind::{PromptTemplate, Skill, Theme};
+
+        let mut extensions = HashMap::new();
+        let (grants, theme_directories) =
+            grants.merge_extension_grants(theme_directories, approved, |grant| {
+                let candidate = &grant.candidate;
+                extensions.insert(
+                    (candidate.kind, grant.access, candidate.path.as_path()),
+                    grant,
+                );
+            });
+        validate_grants(&grants, &theme_directories)?;
+
+        let mut origins = HashMap::<_, HashMap<_, _>>::new();
+        let snapshot =
+            self.load_paths_with_selection(&grants, &theme_directories, |kind, path, grant| {
+                let (access, grant_path) = match grant {
+                    SelectedResourceGrant::File(path) => (ExtensionResourceAccess::File, path),
+                    SelectedResourceGrant::Directory(path) => {
+                        (ExtensionResourceAccess::Directory, path)
+                    }
+                };
+                origins
+                    .entry(kind)
+                    .or_default()
+                    .entry(path.to_path_buf())
+                    .or_insert_with(|| match extensions.get(&(kind, access, grant_path)) {
+                        Some(grant) => LoadedResourceOrigin::Extension((*grant).clone()),
+                        None => LoadedResourceOrigin::Host {
+                            grant_path: grant_path.to_path_buf(),
+                            access,
+                        },
+                    });
+            })?;
+
+        // Selection includes files the skill loader may skip. Use the
+        // successful output to determine membership, names and order.
+        let record = |kind, name: &str, path: &Path| LoadedResource {
+            kind,
+            name: name.to_owned(),
+            path: path.to_path_buf(),
+            origin: origins[&kind][path].clone(),
+        };
+        let loaded = snapshot
+            .skills
+            .skills
+            .iter()
+            .map(|item| record(Skill, &item.name, &item.path))
+            .chain(
+                snapshot
+                    .templates
+                    .iter()
+                    .map(|item| record(PromptTemplate, &item.name, &item.path)),
+            )
+            .chain(
+                snapshot
+                    .themes
+                    .themes()
+                    .iter()
+                    .map(|item| record(Theme, item.name(), item.path())),
+            )
+            .collect();
+        Ok((snapshot, loaded))
     }
 
     /// Add skill, template and theme files from explicitly granted local
@@ -119,16 +231,37 @@ impl ResourceFactory {
         grants: &ResourceReadGrants,
         theme_directories: &[PathBuf],
     ) -> Result<ResourceSnapshot> {
+        self.load_paths_with_selection(grants, theme_directories, |_, _, _| {})
+    }
+
+    fn load_paths_with_selection(
+        &self,
+        grants: &ResourceReadGrants,
+        theme_directories: &[PathBuf],
+        mut selected: impl FnMut(ExtensionResourceKind, &Path, SelectedResourceGrant<'_>),
+    ) -> Result<ResourceSnapshot> {
+        use ExtensionResourceKind::{PromptTemplate, Skill, Theme};
+
         Ok(ResourceSnapshot {
             prompts: self.prompts.load(&grants.prompts, &grants.prompt_files)?,
             context: grants.context.load()?,
-            skills: grants
-                .skills
-                .load_with_directories(&grants.skill_directories)?,
-            templates: grants
-                .templates
-                .load_with_directories(&grants.template_directories)?,
-            themes: grants.themes.load_with_directories(theme_directories)?,
+            skills: grants.skills.load_with_selection(
+                &grants.skill_directories,
+                |path, grant| {
+                    selected(Skill, path, grant);
+                },
+            )?,
+            templates: grants.templates.load_with_selection(
+                &grants.template_directories,
+                |path, grant| {
+                    selected(PromptTemplate, path, grant);
+                },
+            )?,
+            themes: grants
+                .themes
+                .load_with_selection(theme_directories, |path, grant| {
+                    selected(Theme, path, grant);
+                })?,
         })
     }
 }

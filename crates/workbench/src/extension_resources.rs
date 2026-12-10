@@ -7,7 +7,7 @@ use crate::coding_paths;
 use crate::resource_factory::ResourceReadGrants;
 
 /// The loader that will handle a path proposed by an extension.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum ExtensionResourceKind {
     Skill,
     PromptTemplate,
@@ -39,7 +39,7 @@ pub struct ExtensionResourceDiscovery {
     pub diagnostics: Vec<ExtensionResourceDiagnostic>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum ExtensionResourceAccess {
     /// Read this exact file using its resource loader.
     File,
@@ -107,12 +107,22 @@ pub fn resolve_extension_resources(
 impl ResourceReadGrants {
     /// Add host-approved extension resources after direct grants of the same
     /// kind and access mode. The resulting grants work with any resource
-    /// factory load, including package discovery. Keep the approved candidates
-    /// alongside the snapshot to retain their extension provenance.
+    /// factory load, including package discovery. Use
+    /// [`crate::resource_factory::ResourceFactory::load_with_resource_provenance`]
+    /// to retain the origin of each loaded file.
     pub fn with_extension_grants(
         &self,
         theme_directories: &[PathBuf],
         approved: &[ExtensionResourceGrant],
+    ) -> (Self, Vec<PathBuf>) {
+        self.merge_extension_grants(theme_directories, approved, |_| {})
+    }
+
+    pub(crate) fn merge_extension_grants<'a>(
+        &self,
+        theme_directories: &[PathBuf],
+        approved: &'a [ExtensionResourceGrant],
+        mut on_added: impl FnMut(&'a ExtensionResourceGrant),
     ) -> (Self, Vec<PathBuf>) {
         use ExtensionResourceAccess::{Directory, File};
         use ExtensionResourceKind::{PromptTemplate, Skill, Theme};
@@ -130,6 +140,7 @@ impl ResourceReadGrants {
             };
             if !paths.contains(&grant.candidate.path) {
                 paths.push(grant.candidate.path.clone());
+                on_added(grant);
             }
         }
         (combined, theme_directories)
