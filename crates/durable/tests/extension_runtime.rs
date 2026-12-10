@@ -92,6 +92,85 @@ impl Section for Prompt {
         Ok(Some(self.0.into()))
     }
 }
+
+struct KeyedPrompt(&'static str, bool);
+#[async_trait]
+impl Section for KeyedPrompt {
+    fn key(&self) -> &str {
+        self.0
+    }
+    fn tagged(&self) -> bool {
+        self.1
+    }
+    async fn render(&self, _: &Context<'_>) -> Result<Option<String>, String> {
+        Ok(Some("file content".into()))
+    }
+}
+
+#[tokio::test]
+async fn untagged_section_keys_accept_paths_without_weakening_registry_checks() {
+    use pi_rs_durable::extension::{Registry, RegistryError};
+    let extension = |sections: Vec<Arc<dyn Section>>| Extension {
+        name: "files".into(),
+        sections,
+        ..Default::default()
+    };
+    let mut registry = Registry::default();
+    registry
+        .install(extension(vec![Arc::new(KeyedPrompt(
+            "/repo/AGENTS.md",
+            false,
+        ))]))
+        .unwrap();
+    registry
+        .install(extension(vec![Arc::new(KeyedPrompt(" ", false))]))
+        .unwrap();
+    for (key, tagged) in [
+        ("", false),
+        ("instructions", false),
+        ("/repo/AGENTS.md", true),
+        ("Bad Key", true),
+    ] {
+        assert!(matches!(
+            registry.install(extension(vec![Arc::new(KeyedPrompt(key, tagged))])),
+            Err(RegistryError::InvalidSection(_))
+        ));
+    }
+    assert!(matches!(
+        registry.install(extension(vec![
+            Arc::new(KeyedPrompt("/repo/AGENTS.md", false)),
+            Arc::new(KeyedPrompt("/repo/AGENTS.md", false)),
+        ])),
+        Err(RegistryError::Duplicate {
+            kind: "section",
+            ..
+        })
+    ));
+
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(FakeModel::default());
+    let mut harness = Harness::open_paused(
+        dir.path().join("db"),
+        options(model.clone(), Arc::new(FakeTool::default())),
+    )
+    .unwrap();
+    harness
+        .install_extension(extension(vec![Arc::new(KeyedPrompt(
+            "/repo/AGENTS.md",
+            false,
+        ))]))
+        .unwrap();
+    let id = harness.create_conversation(config()).unwrap();
+    harness.select_extensions(id, vec!["files".into()]).unwrap();
+    harness
+        .submit_and_run(id, None, "go".into(), &CancellationToken::new())
+        .await
+        .unwrap();
+    let requests = model.0.lock().unwrap();
+    assert!(
+        matches!(&requests[0].messages[0], Message::System { content } if content == "base\n\nfile content")
+    );
+}
 struct Rewrite(i64);
 #[async_trait]
 impl Hook for Rewrite {
