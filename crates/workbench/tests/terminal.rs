@@ -720,7 +720,7 @@ fn spawn_child_pty(command: &mut Command) -> (File, File, Process) {
     (master, slave, process)
 }
 
-fn spawn_llama_router_terminal(root: &std::path::Path) -> (File, File, Process) {
+fn llama_router_terminal_command(root: &std::path::Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
     command
         .env_clear()
@@ -744,7 +744,11 @@ fn spawn_llama_router_terminal(root: &std::path::Path) -> (File, File, Process) 
             "--tui-mode",
             "regular",
         ]);
-    spawn_child_pty(&mut command)
+    command
+}
+
+fn spawn_llama_router_terminal(root: &std::path::Path) -> (File, File, Process) {
+    spawn_child_pty(&mut llama_router_terminal_command(root))
 }
 
 fn llama_status_picker_reads_configured_router_and_cancels_in_flight() {
@@ -1091,6 +1095,274 @@ fn llama_model_changes_require_confirmation_and_wait_for_the_selected_model() {
         frame.contains("Load started for ghost")
             && frame.contains("other-live")
             && frame.contains("unloaded (failed)")
+    });
+    server.join().unwrap();
+}
+
+#[cfg(debug_assertions)]
+fn llama_hub_download_confirms_start_and_stop_and_refreshes_the_selected_target() {
+    use serde_json::{Value, json};
+    use std::net::{TcpListener, TcpStream};
+
+    fn next(listener: &TcpListener) -> (TcpStream, String, Option<Value>) {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let socket = loop {
+            match listener.accept() {
+                Ok((socket, _)) => break socket,
+                Err(error)
+                    if error.kind() == ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("Waiting for llama.cpp fixture request: {error}"),
+            }
+        };
+        prepare_gate(&socket);
+        let mut socket = BufReader::new(socket);
+        let mut line = String::new();
+        socket.read_line(&mut line).unwrap();
+        let mut authorization = None;
+        let mut length = 0;
+        for header in (&mut socket)
+            .lines()
+            .map(Result::unwrap)
+            .take_while(|line| !line.is_empty())
+        {
+            let (name, value) = header.split_once(':').unwrap();
+            if name.eq_ignore_ascii_case("Authorization") {
+                authorization = Some(value.trim().to_owned());
+            } else if name.eq_ignore_ascii_case("Content-Length") {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        let expected_auth = (!line.starts_with("GET /hub/")).then_some("Bearer fixture-router-key");
+        assert_eq!(authorization.as_deref(), expected_auth);
+        let mut bytes = vec![0; length];
+        socket.read_exact(&mut bytes).unwrap();
+        let body = (!bytes.is_empty()).then(|| serde_json::from_slice(&bytes).unwrap());
+        (socket.into_inner(), line.trim_end().to_owned(), body)
+    }
+
+    fn reply(mut socket: TcpStream, mime: &str, body: &str) {
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len(),
+        ).unwrap();
+    }
+
+    fn catalog(socket: TcpStream, target: Option<(&str, &str)>) {
+        let mut rows = vec![json!({"id":"other-live","status":{"value":"loaded"}})];
+        if let Some((model, status)) = target {
+            rows.push(json!({"id":model,"status":{"value":status}}));
+        }
+        reply(
+            socket,
+            "application/json",
+            &json!({"data":rows}).to_string(),
+        );
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let url = format!("http://{address}/router");
+    std::fs::write(
+        root.path().join("auth.json"),
+        json!({"llama.cpp": {
+            "type":"api_key", "key":"fixture-router-key", "endpoint":&url,
+            "env":{"LLAMA_BASE_URL":format!("{url}/v1/")},
+        }})
+        .to_string(),
+    )
+    .unwrap();
+
+    let (finish, ready) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let get = "GET /router/models HTTP/1.1";
+        let reload = "GET /router/models?reload=1 HTTP/1.1";
+        let sse = "GET /router/models/sse HTTP/1.1";
+        let start = "POST /router/models HTTP/1.1";
+        let stop = "POST /router/models/unload HTTP/1.1";
+
+        let (socket, route, body) = next(&listener);
+        assert_eq!((route.as_str(), body), (get, None));
+        catalog(socket, None);
+
+        // The first staged download was declined. The next HTTP request is
+        // a public Hub search with neither the router key nor the Hub token.
+        let (socket, route, body) = next(&listener);
+        assert_eq!(
+            route,
+            "GET /hub/api/models?search=public+model&filter=gguf&sort=downloads&direction=-1&limit=20 HTTP/1.1"
+        );
+        assert!(body.is_none());
+        reply(
+            socket,
+            "application/json",
+            r#"[{"id":"org/public-model"},{"id":"org/private-model","private":true},{"id":"bad/../repo"}]"#,
+        );
+
+        for (model, complete) in [("org/public-model:Q4_K_M", true), ("org/stop-model", false)] {
+            let mut watcher = next(&listener);
+            let mut mutation = next(&listener);
+            if watcher.1 == start {
+                std::mem::swap(&mut watcher, &mut mutation);
+            }
+            assert_eq!((watcher.1.as_str(), watcher.2), (sse, None));
+            assert_eq!(
+                (mutation.1.as_str(), mutation.2),
+                (start, Some(json!({"model":model})))
+            );
+            reply(mutation.0, "application/json", "{}");
+            let mut stream = watcher.0;
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+                .unwrap();
+            for (target, done) in [("other-live", 97), (model, 39)] {
+                write!(
+                    stream,
+                    "data: {}\n\n",
+                    json!({
+                        "event":"download_progress", "model":target,
+                        "data":{"progress":{"file":{"done":done,"total":100}}}
+                    })
+                )
+                .unwrap();
+            }
+            let mut published = false;
+            loop {
+                let (socket, route, body) = next(&listener);
+                if complete && !published && ready.try_recv().is_ok() {
+                    write!(
+                        stream,
+                        "data: {}\n\n",
+                        json!({"event":"download_finished","model":model})
+                    )
+                    .unwrap();
+                    published = true;
+                }
+                match route.as_str() {
+                    path if path == get => {
+                        assert!(body.is_none());
+                        catalog(
+                            socket,
+                            Some((model, if published { "unloaded" } else { "downloading" })),
+                        );
+                    }
+                    path if path == reload && complete => {
+                        assert!(published && body.is_none());
+                        catalog(socket, Some((model, "unloaded")));
+                        break;
+                    }
+                    path if path == stop && !complete => {
+                        assert_eq!(body, Some(json!({"model":model})));
+                        reply(socket, "application/json", "{}");
+                        for _ in 0..2 {
+                            let (socket, route, body) = next(&listener);
+                            assert_eq!((route.as_str(), body), (get, None));
+                            catalog(socket, None);
+                        }
+                        break;
+                    }
+                    _ => panic!("Unexpected download request {route}"),
+                }
+            }
+        }
+    });
+
+    let mut command = llama_router_terminal_command(root.path());
+    command
+        .env("HF_TOKEN", "fixture-hub-read-token")
+        .env("PI_RS_TEST_LLAMA_HUB_URL", format!("http://{address}/hub"));
+    let (mut master, _slave, _process) = spawn_child_pty(&mut command);
+    output_until(&mut master, |text| text.contains("Enter to send"));
+    master.write_all(b"/llama\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Download GGUF by repository")
+    });
+
+    master.write_all(b"Download GGUF by repository\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Hugging Face GGUF repository")
+    });
+    master
+        .write_all(b"https://example.invalid/org/repo\r")
+        .unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Enter owner/repo or owner/repo:quant")
+    });
+    master.write_all(b"\x1b[27u").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("llama.cpp router status")
+    });
+    master.write_all(b"\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Hugging Face GGUF repository")
+    });
+    master.write_all(b"org/declined:Q4_K_M\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Download GGUF? · org/declined:Q4_K_M")
+    });
+    master.write_all(b"\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("llama.cpp router status")
+    });
+
+    // The catalog picker restores the previous filter after a declined confirmation.
+    let mut search = vec![0x7f; "Download GGUF by repository".len()];
+    search.extend_from_slice(b"Search Hugging Face\r");
+    master.write_all(&search).unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Search public Hugging Face")
+    });
+    master.write_all(b"public model\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Hugging Face GGUF repositories")
+            && frame.contains("org/public-model")
+            && !frame.contains("org/private-model")
+    });
+    master.write_all(b"\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Hugging Face GGUF repository") && frame.contains("org/public-model")
+    });
+    master.write_all(b":Q4_K_M\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Download GGUF? · org/public-model:Q4_K_M")
+    });
+    master.write_all(b"\x1b[B\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| frame.contains("39% · 39 / 100 bytes"));
+    finish.send(()).unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Downloaded org/public-model:Q4_K_M") && frame.contains("other-live")
+    });
+
+    master.write_all(b"Download GGUF by repository\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Hugging Face GGUF repository")
+    });
+    master.write_all(b"org/stop-model\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Download GGUF? · org/stop-model")
+    });
+    master.write_all(b"\x1b[B\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| frame.contains("39% · 39 / 100 bytes"));
+    master.write_all(b"\x1b[27u").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Stop download? · org/stop-model")
+    });
+    master.write_all(b"\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Downloading org/stop-model")
+    });
+    master.write_all(b"\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Stop download? · org/stop-model")
+    });
+    master.write_all(b"\x1b[B\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Stopped download of org/stop-model") && frame.contains("other-live")
     });
     server.join().unwrap();
 }
@@ -9970,6 +10242,8 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         explicit_text_mode_opens_interactive_terminal,
         llama_status_picker_reads_configured_router_and_cancels_in_flight,
         llama_model_changes_require_confirmation_and_wait_for_the_selected_model,
+        #[cfg(debug_assertions)]
+        llama_hub_download_confirms_start_and_stop_and_refreshes_the_selected_target,
         auth_login_uses_a_hidden_prompt_and_saves_the_selected_endpoint,
         auth_login_sigint_exits_while_waiting_for_browser_authorization,
         bug_report_completion_consent_and_branch_export_in_both_modes,

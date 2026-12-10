@@ -42,6 +42,7 @@ struct Status {
     #[serde(default)]
     failed: bool,
     exit_code: Option<i32>,
+    progress: Option<Value>,
     #[serde(default)]
     args: Vec<String>,
 }
@@ -330,13 +331,17 @@ impl<'a> RouterModels<'a> {
         }
     }
 
-    async fn list(&self, timeout: Duration) -> Result<Models> {
-        let request = router_request(self.client.get(self.endpoint.clone()), self.key)?;
+    async fn list(&self, timeout: Duration, reload: bool) -> Result<Models> {
+        let mut endpoint = self.endpoint.clone();
+        if reload {
+            endpoint.query_pairs_mut().append_pair("reload", "1");
+        }
+        let request = router_request(self.client.get(endpoint), self.key)?;
         read_json(request.timeout(timeout)).await
     }
 
-    pub(super) async fn status(&self) -> Result<Vec<LlamaRouterModelStatus>> {
-        let models = self.list(TIMEOUT).await?;
+    pub(super) async fn status(&self, reload: bool) -> Result<Vec<LlamaRouterModelStatus>> {
+        let models = self.list(TIMEOUT, reload).await?;
         let sources = classify_sources(&models.data);
         let mut rows: Vec<_> = models.data.into_iter().zip(sources).collect();
         sort_models(&mut rows);
@@ -376,17 +381,25 @@ impl<'a> RouterModels<'a> {
             Load => "load",
             Unload => "unload",
         };
-        let request = self.client.post(llama_cpp::endpoint(&self.endpoint, route));
-        let request = router_request(request, self.key)?
-            .timeout(timeout)
-            .header("content-type", "application/json")
-            .body(serde_json::to_vec(&json!({ "model": id }))?);
         let (events, observed) = tokio::sync::watch::channel(LoadEvents::default());
+        let watcher = self.watch_model(id, |payload| {
+            if matches!(
+                payload["event"].as_str(),
+                Some("model_status" | "status_change")
+            ) {
+                match payload["data"]["status"].as_str() {
+                    Some("loaded") => events.send_modify(|event| event.loaded = true),
+                    Some("unloaded") => events.send_modify(|event| event.failed = true),
+                    _ => {}
+                }
+            }
+        });
 
         let wait = async {
-            checked_response(request).await?;
+            self.post(llama_cpp::endpoint(&self.endpoint, route), id, timeout)
+                .await?;
             loop {
-                let models = self.list(timeout).await?;
+                let models = self.list(timeout, false).await?;
                 let target = models.data.iter().find(|model| model.id == id);
                 match action {
                     Unload => {
@@ -422,16 +435,101 @@ impl<'a> RouterModels<'a> {
         tokio::pin!(wait);
         tokio::select! {
             biased;
-            _ = self.watch_load(id, &events), if action == Load => wait.await,
+            _ = watcher, if action == Load => wait.await,
             result = &mut wait => result,
         }
     }
 
-    async fn watch_load(
+    async fn post(&self, endpoint: Url, id: &str, timeout: Duration) -> Result<()> {
+        let request = router_request(self.client.post(endpoint), self.key)?
+            .timeout(timeout)
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(&json!({ "model": id }))?);
+        checked_response(request).await?;
+        Ok(())
+    }
+
+    pub(super) async fn download_and_wait(
         &self,
         id: &str,
-        observed: &tokio::sync::watch::Sender<LoadEvents>,
-    ) -> Result<()> {
+        timeout: Duration,
+        mut stop: tokio::sync::oneshot::Receiver<()>,
+        progress: &tokio::sync::watch::Sender<String>,
+    ) -> Result<DownloadOutcome> {
+        let (events, observed) = tokio::sync::watch::channel(DownloadEvents::default());
+        let watcher = self.watch_model(id, |payload| match payload["event"].as_str() {
+            Some("download_finished") => events.send_modify(|event| event.finished = true),
+            Some("download_failed") => events.send_modify(|event| event.failed = true),
+            Some("download_progress") => {
+                events.send_modify(|event| event.started = true);
+                download_progress(&payload["data"], progress);
+            }
+            _ => {}
+        });
+
+        let wait = async {
+            self.post(self.endpoint.clone(), id, timeout).await?;
+            let polling = async {
+                let mut polls = 0;
+                let mut saw_downloading = false;
+                loop {
+                    let models = self.list(timeout, false).await?;
+                    polls += 1;
+                    let target = models.data.iter().find(|model| model.id == id);
+                    let event = *observed.borrow();
+                    if event.failed || target.is_some_and(|model| model.status.failed) {
+                        return Err(Error::Model("llama.cpp download failed".into()));
+                    }
+                    if let Some(model) = target.filter(|model| model.status.value == "downloading")
+                    {
+                        saw_downloading = true;
+                        if let Some(value) = &model.status.progress {
+                            download_progress(value, progress);
+                        }
+                    } else if event.finished
+                        || (target.is_some() && (event.started || saw_downloading || polls >= 2))
+                    {
+                        return Ok(DownloadOutcome::Downloaded);
+                    }
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+            };
+            tokio::pin!(polling);
+            tokio::select! {
+                biased;
+                result = &mut polling => result,
+                result = &mut stop => {
+                    if result.is_err() {
+                        return polling.await;
+                    }
+                    let models = self.list(timeout, false).await?;
+                    let target = models.data.iter().find(|model| model.id == id);
+                    if observed.borrow().failed || target.is_some_and(|model| model.status.failed) {
+                        return Err(Error::Model("llama.cpp download failed".into()));
+                    }
+                    // A completed model may already be in use. Unload only the
+                    // admitted download while pending or actively downloading.
+                    if observed.borrow().finished
+                        || target.is_some_and(|model| model.status.value != "downloading")
+                    {
+                        return Ok(DownloadOutcome::Downloaded);
+                    }
+                    tokio::time::timeout(timeout, self.change_and_wait(LlamaRouterAction::Unload, id, timeout))
+                        .await
+                        .map_err(|_| Error::Model("Timed out stopping the llama.cpp download".into()))??;
+                    Ok(DownloadOutcome::Stopped)
+                }
+            }
+        };
+        tokio::pin!(wait);
+        tokio::select! {
+            biased;
+            _ = watcher => wait.await,
+            result = &mut wait => result,
+        }
+    }
+
+    async fn watch_model(&self, id: &str, mut on_event: impl FnMut(&Value)) -> Result<()> {
         let endpoint = llama_cpp::endpoint(&self.endpoint, "sse");
         let response =
             checked_response(router_request(self.client.get(endpoint), self.key)?).await?;
@@ -447,21 +545,50 @@ impl<'a> RouterModels<'a> {
             let Ok(payload) = serde_json::from_str::<Value>(&event.data) else {
                 continue;
             };
-            if payload["model"].as_str() != Some(id)
-                || !matches!(
-                    payload["event"].as_str(),
-                    Some("model_status" | "status_change")
-                )
-            {
-                continue;
-            }
-            match payload["data"]["status"].as_str() {
-                Some("loaded") => observed.send_modify(|event| event.loaded = true),
-                Some("unloaded") => observed.send_modify(|event| event.failed = true),
-                _ => {}
+            if payload["model"].as_str() == Some(id) {
+                on_event(&payload);
             }
         }
         Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct DownloadEvents {
+    started: bool,
+    finished: bool,
+    failed: bool,
+}
+
+pub(super) enum DownloadOutcome {
+    Downloaded,
+    Stopped,
+}
+
+fn download_progress(data: &Value, progress: &tokio::sync::watch::Sender<String>) {
+    let files = data["progress"].as_object().or_else(|| data.as_object());
+    let Some(files) = files else {
+        return;
+    };
+    let (done, total) = files
+        .values()
+        .filter_map(|file| Some((file["done"].as_u64()?, file["total"].as_u64()?)))
+        .fold((0_u64, 0_u64), |(done, total), (next_done, next_total)| {
+            (
+                done.saturating_add(next_done),
+                total.saturating_add(next_total),
+            )
+        });
+    if total > 0 {
+        let percent = (100 * u128::from(done.min(total))) / u128::from(total);
+        let update = format!("{percent}% · {done} / {total} bytes");
+        progress.send_if_modified(|current| {
+            if *current == update {
+                return false;
+            }
+            *current = update;
+            true
+        });
     }
 }
 

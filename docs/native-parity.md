@@ -6878,11 +6878,28 @@ failure status and exit codes appear in the picker. **Refresh status** and
 **Retry** fetch a fresh catalog. Escape before confirmation returns to the
 catalog. During a request it stops waiting locally, and the router can finish
 an accepted operation. The native picker keeps its refresh, retry, and stop
-controls independent of the selected chat model. External download
-management and template-based thinking discovery remain separate.
+controls independent of the selected chat model.
 
-Like Pi, the explicit command can contact the router in offline mode.
-Requests use the configured transport with redirects disabled.
+**Download GGUF by repository** accepts `owner/repo` or
+`owner/repo:quant`. **Search Hugging Face** submits a public GGUF search
+and opens the selected repository in the same editable input. A separate
+confirmation starts the router download with `POST /models` and the exact
+model ID. The picker uses selected-model SSE progress and catalog polling,
+then reloads the catalog on completion. Escape opens a stop confirmation
+for the current download. Confirming sends `POST /models/unload` for that
+target while its download is pending or active.
+
+The router uses its own Hub access to fetch files. The optional `HF_TOKEN`
+environment value authenticates search on `https://huggingface.co` and stays
+separate from router credentials. Native search runs on submit. Live search
+as you type, Hub token file discovery, repository details, quantization
+recommendations and sizes, and gated-repository prompts remain upstream-only.
+Enter a known quantization in the repository field. Template-based thinking
+discovery also remains separate.
+
+Like Pi, the explicit command can contact the router in offline mode. Public
+Hub searches require online mode. Requests use the configured transport with
+redirects disabled.
 
 [llama.cpp router API](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md#router-mode)
 
