@@ -424,6 +424,9 @@ async fn respond(
             if let Some(name) = state.session_name() {
                 data["sessionName"] = json!(name);
             }
+            if let Some(backoff) = state.model_retry_backoff() {
+                data["durableModelRetry"] = json!({"from": backoff.from_ms, "at": backoff.at_ms});
+            }
             Some(data)
         }).map_err(|error| error.to_string()),
         "get_foreground_subagent" => foreground_subagent_view(scheduler, id, &request).map(Some),

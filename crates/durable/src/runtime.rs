@@ -11,7 +11,10 @@ use crate::{
         CompletedGeneration, GenerationProgress, collect_generation_with_metadata, model_request,
     },
     recovery::{ReplayPolicy, ToolRecovery, UncertainPolicy, recover_tool},
-    retry_policy::{Decision, Failure, RetryPolicy, RetryState, StopReason, is_context_overflow},
+    retry_policy::{
+        ConversationModelRetry, Decision, Failure, ModelRetryBackoff, RetryPolicy, StopReason,
+        is_context_overflow,
+    },
 };
 use durable_store::{
     Check, Expected, Mutation,
@@ -1455,7 +1458,7 @@ pub struct Conversation {
     #[serde(default)]
     auto_compaction_attempted: bool,
     #[serde(default)]
-    retry_state: RetryState,
+    retry_state: ConversationModelRetry,
     #[serde(default)]
     overflow_compaction_attempted: bool,
     #[serde(default)]
@@ -2311,7 +2314,7 @@ pub fn conversation_wake(
         }
         Phase::Blocked { .. } if c.nested_resume.is_some() => Unknown,
         Phase::FailedIdle | Phase::Blocked { .. } => Parked { at: None },
-        Phase::RetryWait { .. } => match c.retry_state.deadline_ms {
+        Phase::RetryWait { .. } => match c.retry_state.state.deadline_ms {
             Some(at) if at <= i64::MAX as u64 => deadline(at as i64),
             _ => Unknown,
         },
@@ -2566,6 +2569,15 @@ impl Conversation {
     /// The current display name. A blank session-info entry clears it.
     pub fn session_name(&self) -> Option<&str> {
         self.session_info.as_ref()?.name.as_deref()
+    }
+
+    /// Observe the scheduled window while the conversation waits to retry generation.
+    /// A legacy backoff without a recorded start returns its deadline for both times.
+    pub fn model_retry_backoff(&self) -> Option<ModelRetryBackoff> {
+        if !matches!(self.phase, Phase::RetryWait { .. }) {
+            return None;
+        }
+        self.retry_state.backoff()
     }
 
     /// Current model request identity for a submission placed in this run.
@@ -4934,7 +4946,7 @@ impl crate::session_transaction::SessionTransaction<'_> {
             c.active = Some(id);
             c.messages.push(Message::User { content });
             c.auto_compaction_attempted = false;
-            c.retry_state = RetryState::default();
+            c.retry_state = ConversationModelRetry::default();
             c.overflow_compaction_attempted = false;
             c.phase = Phase::ModelReady { turns: 0 };
             if !c.held_inputs.is_empty() {
@@ -5132,7 +5144,7 @@ impl crate::session_transaction::SessionTransaction<'_> {
         c.failure_continuation_inputs.clear();
         c.active = Some(id);
         c.auto_compaction_attempted = false;
-        c.retry_state = RetryState::default();
+        c.retry_state = ConversationModelRetry::default();
         c.overflow_compaction_attempted = false;
         c.phase = Phase::ModelReady { turns: 0 };
         self.table_written = true;
@@ -7722,7 +7734,7 @@ impl Harness {
         }
         final_state.run_failure = failure;
         final_state.auto_compaction_attempted = false;
-        final_state.retry_state = RetryState::default();
+        final_state.retry_state = ConversationModelRetry::default();
         final_state.overflow_compaction_attempted = false;
         final_state.phase = Phase::ModelReady { turns: 0 };
         self.prepare_conversation_save_impl(
@@ -9222,7 +9234,7 @@ impl Harness {
             held_inputs: BTreeSet::new(),
             answer_ids: HashMap::new(),
             auto_compaction_attempted: false,
-            retry_state: RetryState::default(),
+            retry_state: ConversationModelRetry::default(),
             overflow_compaction_attempted: false,
             compaction_return_turns: None,
             active: None,
@@ -9287,7 +9299,7 @@ impl Harness {
         state.input_modes.clear();
         state.answer_ids.clear();
         state.auto_compaction_attempted = false;
-        state.retry_state = RetryState::default();
+        state.retry_state = ConversationModelRetry::default();
         state.overflow_compaction_attempted = false;
         state.compaction_return_turns = None;
         state.phase = Phase::Idle;
@@ -9406,7 +9418,7 @@ impl Harness {
         state.input_modes.clear();
         state.answer_ids.clear();
         state.auto_compaction_attempted = false;
-        state.retry_state = RetryState::default();
+        state.retry_state = ConversationModelRetry::default();
         state.overflow_compaction_attempted = false;
         state.compaction_return_turns = None;
         state.phase = Phase::Idle;
@@ -9851,7 +9863,7 @@ impl Harness {
             held_inputs: BTreeSet::new(),
             answer_ids: HashMap::new(),
             auto_compaction_attempted: false,
-            retry_state: RetryState::default(),
+            retry_state: ConversationModelRetry::default(),
             overflow_compaction_attempted: false,
             compaction_return_turns: None,
             active: None,
@@ -12554,7 +12566,7 @@ impl Harness {
         }
         continuation.run_failure = failure;
         continuation.auto_compaction_attempted = false;
-        continuation.retry_state = RetryState::default();
+        continuation.retry_state = ConversationModelRetry::default();
         continuation.overflow_compaction_attempted = false;
         continuation.phase = Phase::ModelReady { turns: 0 };
         if continuation
@@ -16368,7 +16380,7 @@ impl Harness {
                 });
                 state.content_blocks.insert(index, binding);
                 state.auto_compaction_attempted = false;
-                state.retry_state = RetryState::default();
+                state.retry_state = ConversationModelRetry::default();
                 state.overflow_compaction_attempted = false;
                 state.phase = Phase::ModelReady { turns: 0 };
                 if !state.held_inputs.is_empty() {
@@ -16900,7 +16912,7 @@ impl Harness {
                     content: content.clone(),
                 });
                 c.auto_compaction_attempted = false;
-                c.retry_state = RetryState::default();
+                c.retry_state = ConversationModelRetry::default();
                 c.overflow_compaction_attempted = false;
                 c.phase = Phase::ModelReady { turns: 0 };
                 if !c.held_inputs.is_empty() {
@@ -17067,7 +17079,7 @@ impl Harness {
             c.failure_continuation_inputs.clear();
             c.active = Some(sid);
             c.auto_compaction_attempted = false;
-            c.retry_state = RetryState::default();
+            c.retry_state = ConversationModelRetry::default();
             c.overflow_compaction_attempted = false;
             c.phase = Phase::ModelReady { turns: 0 };
             let merge = self.merge_admissions;
@@ -20301,7 +20313,7 @@ impl Harness {
                         return Ok(());
                     }
                     c.auto_compaction_attempted = false;
-                    c.retry_state = RetryState::default();
+                    c.retry_state = ConversationModelRetry::default();
                     c.overflow_compaction_attempted = false;
                     c.phase = Phase::ModelReady { turns: 0 };
                     // This placement has no external work in flight. If a
@@ -20890,7 +20902,7 @@ impl Harness {
                             session_id: id,
                             request_id,
                             turn: turns,
-                            retries: c.retry_state.retries_scheduled,
+                            retries: c.retry_state.state.retries_scheduled,
                             restarts,
                         };
                         let mut body = fenced_poll(
@@ -21291,7 +21303,7 @@ impl Harness {
                         self.save(&c, Expected::Version(version))?;
                         continue;
                     }
-                    c.retry_state = RetryState::default();
+                    c.retry_state = ConversationModelRetry::default();
                     c.overflow_compaction_attempted = false;
                     if response.is_truncated() && !response.calls.is_empty() {
                         c.messages.push(response.assistant_message());
@@ -27818,6 +27830,7 @@ pub(crate) async fn drive_scheduled<'a>(
             Phase::RetryWait { .. } => Duration::from_millis(
                 state
                     .retry_state
+                    .state
                     .deadline_ms
                     .ok_or_else(|| Error::Invalid("retry deadline missing".into()))?
                     .saturating_sub(unix_ms()),
@@ -29048,7 +29061,7 @@ fn apply_failed_run_policy(c: &mut Conversation) {
                 if place_queued(c, true) {
                     c.run_failure = failure;
                     c.auto_compaction_attempted = false;
-                    c.retry_state = RetryState::default();
+                    c.retry_state = ConversationModelRetry::default();
                     c.overflow_compaction_attempted = false;
                     c.phase = Phase::ModelReady { turns: 0 };
                 } else {
@@ -36452,7 +36465,7 @@ mod scheduler_tests {
             held_inputs: BTreeSet::new(),
             answer_ids: HashMap::new(),
             auto_compaction_attempted: false,
-            retry_state: RetryState::default(),
+            retry_state: ConversationModelRetry::default(),
             overflow_compaction_attempted: false,
             compaction_return_turns: None,
             active: None,
