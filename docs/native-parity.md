@@ -6839,10 +6839,19 @@ When a refresh omits the runtime and configured context windows, it reuses
 a cached runtime window. A newly reported training window takes precedence
 over a cached estimate.
 Offline discovery uses a configured literal key or a keyless router without
-resolving credential commands. This refresh is scoped to the native Codemode
-classifier catalog. Pi also refreshes its chat catalog. A llama-server 1.0.0
-router run discovered an unloaded preset and exercised autoload and
-classification via Codemode. An authenticated run verified saved endpoint and
+resolving credential commands.
+
+The same configured router supplies the native chat provider when no explicit
+llama.cpp chat profile is present. Its OpenAI-compatible chat endpoint uses
+the same server prefix and the router's optional key. Router credentials are
+bound to the generated endpoint. Native discovery admits decision models
+with text output and filters decision-only models. The CLI lists router
+context limits, image input support, labels, and ranks. It can read the same
+credential-scoped catalog offline. Interactive router management and template-
+based thinking discovery remain separate.
+
+A llama-server 1.0.0 router run discovered an unloaded preset and exercised
+autoload and classification via Codemode. An authenticated run verified saved endpoint and
 key precedence. The native score and confidence matched Pi 1.5.0. The System
 One route was checked with a loopback catalog fixture.
 

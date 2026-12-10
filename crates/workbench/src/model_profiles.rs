@@ -21,6 +21,7 @@ pub(super) struct Profiles {
     cloudflare_saved_account: Option<String>,
     cloudflare_gateway_route: Option<super::cloudflare_gateway::Route>,
     radius_endpoint: Option<String>,
+    llama_router: Option<reqwest::Url>,
     azure_api_version: Option<String>,
     azure_deployments: BTreeMap<String, String>,
     operations: super::operation_models::Catalogue,
@@ -871,6 +872,10 @@ impl Profiles {
             |name| std::env::var(name).ok(),
         )?;
         profiles.cloudflare_saved_account = keys.cloudflare_chat_account().map(str::to_owned);
+        profiles.add_llama_router(super::operation_models::configured_llama_chat_router(
+            keys,
+            |name| std::env::var(name).ok(),
+        ))?;
         if std::env::var_os("PI_RADIUS_GATEWAY").is_some() {
             let endpoint = super::radius_auth::model_endpoint(
                 &super::radius_auth::Gateway::configured_origin()?,
@@ -886,6 +891,52 @@ impl Profiles {
             profiles.radius_endpoint = Some(endpoint);
         }
         Ok(profiles)
+    }
+
+    fn add_llama_router(
+        &mut self,
+        configured: Option<(reqwest::Url, Option<Credential>)>,
+    ) -> Result<()> {
+        let Some((root, _)) = configured else {
+            return Ok(());
+        };
+        if self.entries.contains_key("llama.cpp") {
+            return Ok(());
+        }
+        let base = super::operation_models::llama_chat_base(&root);
+        let definition = serde_json::json!({
+            "providers": {"llama.cpp": {
+                "name": "llama.cpp",
+                "baseUrl": base,
+                "api": "openai-completions",
+                "compat": {
+                    "supportsStore": false,
+                    "supportsReasoningEffort": false,
+                    "supportsUsageInStreaming": true,
+                    "supportsStrictMode": false,
+                    "maxTokensField": "max_tokens",
+                },
+            }},
+        });
+        let mut route = Self::parse_routes(&definition, None, None, |_| None)?;
+        let profile = route
+            .entries
+            .remove("llama.cpp")
+            .ok_or_else(|| Error::Config("could not configure the llama.cpp chat router".into()))?;
+        self.entries.insert("llama.cpp".to_owned(), profile);
+        let mut revision = Sha256::new();
+        revision.update(self.revision.as_bytes());
+        revision.update([0]);
+        revision.update(root.as_str().as_bytes());
+        self.revision = format!("{:x}", revision.finalize());
+        self.llama_router = Some(root);
+        Ok(())
+    }
+
+    pub(super) fn llama_router(&self, endpoint: &str) -> Option<&reqwest::Url> {
+        let root = self.llama_router.as_ref()?;
+        let profile = self.entries.get("llama.cpp")?;
+        (profile.endpoint == endpoint).then_some(root)
     }
 
     #[cfg(test)]
@@ -1287,6 +1338,7 @@ impl Profiles {
             cloudflare_saved_account: None,
             cloudflare_gateway_route,
             radius_endpoint: None,
+            llama_router: None,
             azure_api_version: None,
             azure_deployments: BTreeMap::new(),
             operations,

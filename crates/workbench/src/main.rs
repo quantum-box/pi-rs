@@ -623,6 +623,15 @@ impl Cli {
             .cloned()
             .or_else(|| profiles.credential(provider, endpoint))
             .or_else(|| {
+                if provider.id() == "llama.cpp"
+                    && let Some(expected) = profiles.llama_router(endpoint)
+                {
+                    let (root, key) =
+                        operation_models::configured_llama_chat_router(&self.model_keys, |name| {
+                            std::env::var(name).ok()
+                        })?;
+                    return (root == *expected).then_some(key).flatten();
+                }
                 if provider == &Provider::Radius {
                     let gateway = radius_auth::Gateway::configured_origin().ok()?;
                     if radius_auth::model_endpoint(&gateway).as_str() == endpoint {

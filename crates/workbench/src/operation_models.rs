@@ -1354,6 +1354,63 @@ impl Operations {
     }
 }
 
+pub(super) fn configured_llama_chat_router(
+    keys: &Keys,
+    env: impl Fn(&str) -> Option<String>,
+) -> Option<(Url, Option<Credential>)> {
+    let (root, credential) = llama_discovery::configured_server(keys, env)?;
+    let host = root.host_str()?;
+    let loopback = host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    (root.scheme() == "https" || loopback).then_some((root, credential))
+}
+
+pub(super) fn llama_chat_base(root: &Url) -> Url {
+    llama_cpp::endpoint(root, "v1")
+}
+
+pub(super) struct LlamaChatModel {
+    pub id: String,
+    pub context_window: u32,
+    pub images: bool,
+    pub rank: Option<u8>,
+    pub label: Option<String>,
+}
+
+pub(super) async fn llama_chat_models(
+    args: &Cli,
+    provider: &super::Provider,
+    probe: bool,
+) -> Option<Vec<LlamaChatModel>> {
+    if provider.id() != "llama.cpp" {
+        return None;
+    }
+    let endpoint = args.endpoint_for(provider);
+    let root = args.model_profiles.llama_router(endpoint)?;
+    let live = probe && !args.offline;
+    let token = match args.model_credential_for(provider, endpoint) {
+        Some(credential) if live => {
+            match tokio::time::timeout(Duration::from_secs(2), credential.resolve()).await {
+                Ok(Ok(token)) => Some(token),
+                _ => return Some(Vec::new()),
+            }
+        }
+        Some(credential) => match credential.literal() {
+            Some(token) => Some(token.to_owned()),
+            None => return Some(Vec::new()),
+        },
+        None => None,
+    };
+    let client = live
+        .then(|| Operations::http_client(args, false).ok())
+        .flatten();
+    let cache = super::config::agent_dir().join("llama-classifier-models.json");
+    Some(llama_discovery::chat_catalogue(client.as_ref(), root, token.as_deref(), cache).await)
+}
+
 fn radius_entries(catalog: &radius_catalog::Catalog, kind: Kind) -> Vec<Entry> {
     let api = match kind {
         Kind::Classifier => Api::PiDecision,

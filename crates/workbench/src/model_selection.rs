@@ -236,6 +236,7 @@ pub struct Catalog {
     client: Option<super::providers::Client>,
     pub models: Vec<String>,
     aliases: Vec<(String, String)>,
+    llama_chat: std::collections::BTreeMap<String, super::operation_models::LlamaChatModel>,
     probe_details: bool,
     pub advertised_models: Option<Vec<String>>,
 }
@@ -248,6 +249,7 @@ impl Catalog {
             client: None,
             models,
             aliases,
+            llama_chat: Default::default(),
             probe_details: false,
             advertised_models: None,
         }
@@ -277,6 +279,13 @@ impl Catalog {
             })
     }
 
+    pub(super) fn llama_model(
+        &self,
+        model: &str,
+    ) -> Option<&super::operation_models::LlamaChatModel> {
+        self.llama_chat.get(model)
+    }
+
     pub fn display_name<'a>(&'a self, model: &'a str) -> &'a str {
         self.aliases
             .iter()
@@ -297,6 +306,12 @@ impl Catalog {
             Default::default()
         };
         for model in models {
+            if let Some(router) = self.llama_model(model) {
+                let detail = details.entry(model.clone()).or_default();
+                detail.context_window = Some(router.context_window);
+                detail.max_output_tokens = Some(router.context_window);
+                detail.images = Some(router.images);
+            }
             if let Some(metadata) = profiles.model(&self.provider, model) {
                 metadata.apply(
                     profiles.model_adapter(&self.provider, model),
@@ -402,7 +417,23 @@ async fn catalog_with_client(
         || super::builtin_chat::find(provider.id())
             .is_some_and(|builtin| builtin.is_default_endpoint(args.endpoint_for(&provider)));
     let mut advertised_models = None;
-    if let Some(client) = &client
+    let mut llama_chat = Default::default();
+    if let Some(discovered) =
+        super::operation_models::llama_chat_models(args, &provider, probe).await
+    {
+        let mut seen: std::collections::BTreeSet<_> = models.iter().cloned().collect();
+        models.extend(
+            discovered
+                .iter()
+                .filter(|model| seen.insert(model.id.clone()))
+                .map(|model| model.id.clone()),
+        );
+        advertised_models = Some(discovered.iter().map(|model| model.id.clone()).collect());
+        llama_chat = discovered
+            .into_iter()
+            .map(|model| (model.id.clone(), model))
+            .collect();
+    } else if let Some(client) = &client
         && ((probe && !bundled) || provider == Provider::Radius)
     {
         match client.models(args.model_profiles.azure_api_version()).await {
@@ -446,6 +477,7 @@ async fn catalog_with_client(
         client,
         models,
         aliases,
+        llama_chat,
         probe_details,
         advertised_models,
     })
@@ -555,6 +587,7 @@ fn local_catalogs(args: &Cli, include_workspace_models: bool) -> Vec<Catalog> {
                 client,
                 models,
                 aliases,
+                llama_chat: Default::default(),
                 probe_details: false,
                 advertised_models: None,
             })
@@ -1411,6 +1444,7 @@ mod tests {
                 .map(str::to_owned)
                 .to_vec(),
                 aliases: Vec::new(),
+                llama_chat: Default::default(),
                 probe_details: false,
                 advertised_models: None,
             },
@@ -1428,6 +1462,7 @@ mod tests {
                 .map(str::to_owned)
                 .to_vec(),
                 aliases: vec![("exact".into(), "alias".into())],
+                llama_chat: Default::default(),
                 probe_details: false,
                 advertised_models: None,
             },

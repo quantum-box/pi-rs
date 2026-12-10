@@ -44,10 +44,25 @@ pub(super) async fn list(args: &Cli, search: &str) -> Result<()> {
         let mut models: Vec<_> = catalog
             .models
             .iter()
-            .filter(|model| list_matches(search, provider, model))
+            .filter(|model| {
+                let label = catalog
+                    .llama_model(model)
+                    .and_then(|metadata| metadata.label.as_deref());
+                list_matches(search, provider, model, label)
+            })
             .cloned()
             .collect();
-        models.sort_by(|left, right| compare(left, right));
+        let rank = |id: &str| {
+            catalog
+                .llama_model(id)
+                .and_then(|metadata| metadata.rank)
+                .unwrap_or_default()
+        };
+        models.sort_by(|left, right| {
+            rank(left)
+                .cmp(&rank(right))
+                .then_with(|| compare(left, right))
+        });
         let mut details = catalog.details(&models, &args.model_profiles).await;
         let radius = if json_mode {
             catalog.discovered_radius_catalog().await
@@ -61,6 +76,14 @@ pub(super) async fn list(args: &Cli, search: &str) -> Result<()> {
                     "type":"model", "model":model, "name":catalog.display_name(&model),
                     "provider":provider,
                 });
+                if let Some(metadata) = catalog.llama_model(&model) {
+                    if let Some(rank) = metadata.rank {
+                        row["rank"] = json!(rank);
+                    }
+                    if let Some(label) = &metadata.label {
+                        row["label"] = json!(label);
+                    }
+                }
                 let configured = args.model_profiles.model(&catalog.provider, &model);
                 if let Some(metadata) = &configured {
                     metadata.apply_catalog_metadata(&mut row);
@@ -89,8 +112,12 @@ pub(super) async fn list(args: &Cli, search: &str) -> Result<()> {
 // Pi's fuzzy filter retries ASCII letter/digit tokens in the opposite order
 // when their normal subsequence does not match. The searchable text consists
 // of the provider and model ID, not the display name.
-fn list_matches(search: &str, provider: &str, model: &str) -> bool {
-    let candidate = format!("{provider} {model}");
+fn list_matches(search: &str, provider: &str, model: &str, label: Option<&str>) -> bool {
+    let mut candidate = format!("{provider} {model}");
+    if let Some(label) = label {
+        candidate.push(' ');
+        candidate.push_str(label);
+    }
     search
         .split(|c: char| ((c.is_whitespace() && c != '\u{85}') || c == '\u{feff}') || c == '/')
         .filter(|token| !token.is_empty())
@@ -201,15 +228,15 @@ mod tests {
 
     #[test]
     fn fuzzy_list_search_matches_pi_token_swaps_and_searchable_fields() {
-        assert!(list_matches("p2", "ollama", "nova-2p"));
-        assert!(list_matches("2p", "ollama", "nova-p2"));
-        assert!(list_matches("K2", "ollama", "nova-2k"));
-        assert!(list_matches("oll / p2", "ollama", "nova-2p"));
-        assert!(list_matches("OLL\u{feff}p2", "ollama", "nova-2p"));
-        assert!(!list_matches("p2", "ollama", "nova-4x"));
-        assert!(!list_matches("p-2", "ollama", "nova-2p"));
-        assert!(!list_matches("SparkName", "ollama", "nova-2p"));
-        assert!(!list_matches("oll\u{85}p2", "ollama", "nova-2p"));
+        assert!(list_matches("p2", "ollama", "nova-2p", None));
+        assert!(list_matches("2p", "ollama", "nova-p2", None));
+        assert!(list_matches("K2", "ollama", "nova-2k", None));
+        assert!(list_matches("oll / p2", "ollama", "nova-2p", None));
+        assert!(list_matches("OLL\u{feff}p2", "ollama", "nova-2p", None));
+        assert!(!list_matches("p2", "ollama", "nova-4x", None));
+        assert!(!list_matches("p-2", "ollama", "nova-2p", None));
+        assert!(!list_matches("SparkName", "ollama", "nova-2p", None));
+        assert!(!list_matches("oll\u{85}p2", "ollama", "nova-2p", None));
     }
 
     #[test]

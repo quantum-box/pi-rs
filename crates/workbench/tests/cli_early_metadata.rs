@@ -216,6 +216,106 @@ fn model_listing_reports_unknown_options_before_showing_results() {
 }
 
 #[test]
+fn configured_llama_chat_router_uses_router_catalog_and_preserves_offline_metadata() {
+    use serde_json::{Value, json};
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    let home = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let router = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        for (endpoint, response) in [
+            (
+                "/gateway/models",
+                json!({"data":[
+                    {"id":"decision", "architecture":{"output_modalities":["decisions"]},
+                        "status":{"value":"loaded"}},
+                    {"id":"zz-chat", "source":"preset", "architecture":{"input_modalities":["image"]},
+                        "status":{"value":"unloaded","args":["--ctx-size","1024"]}},
+                    {"id":"aa-cached", "source":"cache", "status":{"value":"unloaded"}},
+                ]}),
+            ),
+            ("/gateway/props", json!({"models_autoload":true})),
+        ] {
+            let stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(20))
+                    }
+                    Err(error) => panic!("did not receive {endpoint}: {error}"),
+                }
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            stream.read_line(&mut line).unwrap();
+            assert_eq!(line, format!("GET {endpoint} HTTP/1.1\r\n"));
+            let mut auth = false;
+            loop {
+                line.clear();
+                assert_ne!(stream.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                auth |= line
+                    .trim()
+                    .eq_ignore_ascii_case("authorization: Bearer llama-fixture");
+            }
+            assert!(auth);
+            let response = response.to_string();
+            write!(stream.get_mut(),
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                response.len()).unwrap();
+        }
+    });
+    let list = |extra: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(home.path())
+            .env("PI_RS_HOME", home.path())
+            .env("LLAMA_BASE_URL", format!("http://{address}/gateway/v1"))
+            .env("LLAMA_API_KEY", "llama-fixture")
+            .args([
+                "--no-approve",
+                "--no-extensions",
+                "--no-mcp",
+                "--provider",
+                "llama.cpp",
+                "--mode",
+                "json",
+            ])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let rows = list(&["--list-models"]);
+    router.join().unwrap();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0]["model"], "zz-chat");
+    assert_eq!(rows[0]["contextWindow"], 1024);
+    assert_eq!(rows[0]["images"], true);
+    assert_eq!(rows[0]["label"], "preset");
+    assert_eq!(rows[1]["model"], "aa-cached");
+    assert_eq!(rows[1]["rank"], 1);
+    assert_eq!(list(&["--offline", "--list-models=preset"]), rows[..1]);
+}
+
+#[test]
 fn json_model_listing_exposes_nix_chat_catalog_delta_offline() {
     let home = tempfile::tempdir().unwrap();
     let list = |provider| {

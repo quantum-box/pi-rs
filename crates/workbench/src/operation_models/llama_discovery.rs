@@ -42,6 +42,8 @@ struct Status {
 struct Architecture {
     #[serde(default)]
     output_modalities: Vec<String>,
+    #[serde(default)]
+    input_modalities: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -91,16 +93,26 @@ impl Model {
                     .filter(|window| *window > 0)
             })
             .unwrap_or(128_000);
-        let decisions = self.architecture.is_some_and(|arch| {
-            arch.output_modalities
-                .iter()
-                .any(|kind| kind == "decisions")
-        });
+        let supports = |modalities: &[String], name| modalities.iter().any(|kind| kind == name);
+        let decisions = self
+            .architecture
+            .as_ref()
+            .is_some_and(|arch| supports(&arch.output_modalities, "decisions"));
+        let text_output = self
+            .architecture
+            .as_ref()
+            .is_some_and(|arch| supports(&arch.output_modalities, "text"));
+        let image_input = self
+            .architecture
+            .as_ref()
+            .is_some_and(|arch| supports(&arch.input_modalities, "image"));
         Classifier {
             id: self.id,
             context_window,
             runtime_context_window,
             decisions,
+            text_output,
+            image_input,
             presentation,
         }
     }
@@ -186,6 +198,10 @@ struct Classifier {
     context_window: u32,
     runtime_context_window: Option<u32>,
     decisions: bool,
+    #[serde(default)]
+    text_output: bool,
+    #[serde(default)]
+    image_input: bool,
     #[serde(default)]
     presentation: Presentation,
 }
@@ -284,6 +300,39 @@ pub(super) async fn catalogue(
     key: Option<&str>,
     cache: PathBuf,
 ) -> Vec<Entry> {
+    router_models(client, root, key, cache)
+        .await
+        .into_iter()
+        .filter_map(|model| model.entry(root))
+        .collect()
+}
+
+pub(super) async fn chat_catalogue(
+    client: Option<&Client>,
+    root: &Url,
+    key: Option<&str>,
+    cache: PathBuf,
+) -> Vec<super::LlamaChatModel> {
+    router_models(client, root, key, cache)
+        .await
+        .into_iter()
+        .filter(|model| !model.decisions || model.text_output)
+        .map(|model| super::LlamaChatModel {
+            id: model.id,
+            context_window: model.context_window,
+            images: model.image_input,
+            rank: model.presentation.rank,
+            label: model.presentation.label,
+        })
+        .collect()
+}
+
+async fn router_models(
+    client: Option<&Client>,
+    root: &Url,
+    key: Option<&str>,
+    cache: PathBuf,
+) -> Vec<Classifier> {
     if key.is_some_and(|key| !valid_key(key)) {
         return Vec::new();
     }
@@ -313,7 +362,6 @@ pub(super) async fn catalogue(
         .filter(|model| !model.id.trim().is_empty() && model.id.len() <= 256)
         .filter(|model| model.context_window > 0)
         .filter(|model| seen.insert(model.id.clone()))
-        .filter_map(|model| model.entry(root))
         .collect()
 }
 
