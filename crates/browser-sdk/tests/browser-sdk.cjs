@@ -25,6 +25,8 @@ const { once } = require('node:events');
       else if (last === 'resume me') { res.end(JSON.stringify({text:'resumed'})); }
       else if (last === 'malformed') { res.end('{}'); }
       else if (last === 'fail me') { res.writeHead(403).end('private'); }
+      else if (last === 'tree original') { res.end(JSON.stringify({text:'original branch answer'})); }
+      else if (last === 'tree revised') { res.end(JSON.stringify({text:'revised branch answer'})); }
       else if (last === 'cancel me' || last === 'timeout me') {
         res.on('close', () => { if (!res.writableEnded) aborted = true; });
         setTimeout(() => { if (!res.destroyed) res.end(JSON.stringify({text:'too late'})); }, 3000);
@@ -57,6 +59,13 @@ try {
     const restored = await BrowserSession.open('test', base + '/gateway', 'test-model', 'secret', 1500);
     assert(JSON.parse(restored.messages()).some(m => m.content === 'after timeout'), 'restored after page reload');
     await restored.close(); restored.free();
+    const branch = await BrowserSession.open('tree', base + '/gateway', 'test-model', 'secret', 1500);
+    const restoredTree = JSON.parse(branch.tree());
+    assert(restoredTree.headId === sessionStorage.getItem('tree-head'), 'selected head restored after page reload');
+    assert(restoredTree.entries.some(e => e.event.type === 'assistant' && e.event.content === 'revised branch answer'), 'inactive branch restored after page reload');
+    const restoredMessages = JSON.parse(branch.messages());
+    assert(restoredMessages.some(m => m.content === 'original branch answer') && !restoredMessages.some(m => m.content === 'tree revised'), 'selected context restored after page reload');
+    await branch.close(); branch.free();
     const crash = await BrowserSession.open('crash', base + '/gateway', 'test-model', 'secret', 1500);
     crash.prompt('resume me').catch(() => {});
     while (!(await (await fetch('/resume-started')).json())) await new Promise(r => setTimeout(r, 20));
@@ -89,10 +98,13 @@ try {
   messages = JSON.parse(session.messages());
   assert(messages.some(m => m.content === 'first') && messages.some(m => m.content === 'answer one'), 'restored messages');
   assert(await session.prompt('second') === 'answer two', 'second answer');
+  const busyTarget = JSON.parse(session.tree()).headId;
   const immediate = session.prompt('never sent'); session.cancel();
   await reject(immediate, 'cancel');
   const pending = session.prompt('cancel me');
   while (!(await (await fetch('/cancel-started')).json())) await new Promise(r => setTimeout(r, 20));
+  await reject(Promise.resolve().then(() => session.tree()), 'busy');
+  await reject(session.navigate_tree(busyTarget), 'busy');
   await reject(session.close(), 'busy');
   session.cancel();
   await reject(pending, 'cancel');
@@ -118,6 +130,40 @@ try {
   assert(await toolSession.prompt('test tool') === 'result 5', 'tool execution result');
   assert(JSON.parse(toolSession.messages()).some(m => m.role === 'tool' && m.content === '5'), 'tool result saved');
   await toolSession.close(); toolSession.free();
+  const branch = await BrowserSession.open('tree', base + '/gateway', 'test-model', 'secret', 1500);
+  await branch.prompt('tree first');
+  assert(await branch.prompt('tree original') === 'original branch answer', 'original branch response');
+  const beforeNavigation = branch.tree();
+  const original = JSON.parse(beforeNavigation);
+  const originalUser = original.entries.find(e => e.event.type === 'user' && e.event.content === 'tree original');
+  const originalAnswer = original.entries.find(e => e.event.type === 'assistant' && e.event.content === 'original branch answer');
+  assert(originalUser && originalAnswer && original.entries.some(e => e.id === original.headId), 'tree entry IDs and head');
+  await reject(branch.navigate_tree('invalid'), 'invalid tree entry ID');
+  await reject(branch.navigate_tree('18446744073709551615'), 'invalid checkout target');
+  const cancelledNavigation = branch.navigate_tree(originalUser.id);
+  branch.cancel();
+  await reject(cancelledNavigation, 'cancel');
+  assert(branch.tree() === beforeNavigation, 'rejected navigation changed the tree');
+  assert(await branch.navigate_tree(originalUser.id) === 'tree original', 'selected user returned editor text');
+  assert(JSON.parse(branch.tree()).headId === originalUser.parentId, 'selected user moved to its parent');
+  const rewound = JSON.parse(branch.messages());
+  assert(rewound.some(m => m.content === 'tree first') && !rewound.some(m => m.content === 'tree original'), 'selected user was excluded from active context');
+  assert(await branch.prompt('tree revised') === 'revised branch answer', 'revised branch response');
+  const forked = JSON.parse(branch.tree());
+  const entriesById = new Map(forked.entries.map(e => [e.id, e]));
+  let revisedChild = forked.entries.find(e => e.event.type === 'user' && e.event.content === 'tree revised');
+  while (revisedChild && revisedChild.parentId !== originalUser.parentId) {
+    revisedChild = entriesById.get(revisedChild.parentId);
+  }
+  assert(revisedChild && revisedChild.id !== originalUser.id, 'new prompt created a sibling branch');
+  assert(forked.entries.some(e => e.id === originalAnswer.id), 'tree retained the inactive branch');
+  assert(await branch.navigate_tree(originalAnswer.id) === undefined, 'assistant navigation returned no editor text');
+  const returned = JSON.parse(branch.tree());
+  assert(returned.headId === originalAnswer.id && returned.entries.length === forked.entries.length, 'navigation restored the original branch without adding a tree node');
+  const samePosition = branch.tree();
+  assert(await branch.navigate_tree(originalAnswer.id) === undefined && branch.tree() === samePosition, 'active assistant navigation was a no-op');
+  sessionStorage.setItem('tree-head', returned.headId);
+  await branch.close(); branch.free();
   sessionStorage.setItem('reloaded', 'yes');
   location.reload();
   }
@@ -175,8 +221,10 @@ try {
       if (resumeRequests !== 2) throw Error('interrupted request was not resumed exactly once');
       if (requests.some(r => r._auth !== 'Bearer secret')) throw Error('gateway authorization header missing');
       if (requests.length < 4 || !requests[1].messages.some(m => m.content === 'first') || !requests[1].messages.some(m => m.content === 'answer one')) throw Error('restored context was not sent to gateway');
+      const revised = requests.find(r => r.messages.filter(m => m.role === 'user').at(-1)?.content === 'tree revised');
+      if (!revised?.messages.some(m => m.content === 'tree first') || revised.messages.some(m => m.content === 'tree original' || m.content === 'original branch answer')) throw Error('gateway received the wrong branch context');
       if (!aborted) throw Error('cancel did not abort network request');
     } finally { child.kill('SIGKILL'); await once(child, 'close'); }
-    console.log('browser SDK Chrome integration passed (restore, lock, cancellation and Fetch)');
+    console.log('browser SDK Chrome integration passed (restore, lock, cancellation, Fetch and tree navigation)');
   } finally { api.closeAllConnections(); site.closeAllConnections(); api.close(); site.close(); fs.rmSync(profile, {recursive:true, force:true}); }
 })().catch(e => { console.error(e); process.exitCode = 1; });

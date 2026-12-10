@@ -55,6 +55,26 @@ is held in memory and is not written to the journal. The application controls
 the gateway URL and credentials and must arrange CORS; Fetch omits ambient
 cookies and rejects redirects.
 
+## Session tree
+
+`JSON.parse(session.tree())` returns `{ headId, entries }` for an idle session.
+The entries include inactive branches in journal order. Each entry has a string
+`id`, a string or null `parentId`, a timestamp or null, and a pi-rs journal
+`event`. The creation record is the root, and the current head may be a
+bookkeeping entry. Checkout records are absent from the tree.
+
+Pass an entry ID to `await session.navigate_tree(id)` to select a branch in the
+same session. Selecting an earlier user message moves to its parent and returns
+the original text for editing. Selecting the current head leaves the branch in
+place. Selecting another entry makes it the head and returns `undefined`.
+`messages()` then reads the selected branch. A later prompt can create a sibling
+branch while the old branch remains available in the tree. The selected head
+and all branches persist when the session reopens.
+
+Navigate while the session is idle. A call rejects if the session is busy or
+closed, or if the journal cannot navigate to the chosen entry. The browser API
+does not expose branch summaries, labels, or forks into a new session key.
+
 ## Gateway protocol and current limits
 
 The configured URL receives a JSON POST containing the serialized pi-rs
@@ -68,7 +88,7 @@ response bodies or request URLs.
 
 Normal sessions have no built-in tools. For the browser demo only, `BrowserSession.open_demo` registers a side-effect-free `add_numbers` tool; it is not a general extension API. The browser host currently provides no custom tool execution,
 extensions, provider-specific adapters, streaming UI events, multimodal input,
-branch navigation, or native filesystem and process access. It does not expose
+or native filesystem and process access. It does not expose
 the complete native SDK surface. The browser Fetch adapter enforces an 8 MiB
 request body and a 16 MiB response limit. Chrome integration tests include an
 in-flight page reload followed by `resume()`. They use a local
