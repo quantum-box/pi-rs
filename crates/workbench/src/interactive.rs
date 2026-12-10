@@ -11452,8 +11452,15 @@ fn select(
         }
         Selection::CancelBugReport => view.append("Bug report cancelled"),
         Selection::LlamaStatus {
-            id, description, ..
-        } => view.append(&format!("{id} · {description}")),
+            id, status, source, ..
+        } => {
+            let mut description = format!("{id} · {status}");
+            if let Some(source) = source {
+                description.push_str(" · ");
+                description.push_str(&source);
+            }
+            view.append(&description);
+        }
         Selection::RefreshLlamaStatus => view.llama.start(args, &mut view.picker, None),
         Selection::ConfirmLlamaChange { action, id } => {
             view.llama.start(args, &mut view.picker, Some((action, id)));

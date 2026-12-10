@@ -7,6 +7,7 @@ use crate::model_auth::{Credential, Keys, valid_key};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
+    sync::Arc,
     time::Duration,
 };
 
@@ -134,26 +135,26 @@ impl Model {
 }
 
 #[derive(Default, Deserialize, Serialize)]
-struct Presentation {
+struct Presentation<L = String> {
     rank: Option<u8>,
-    label: Option<String>,
+    label: Option<L>,
 }
 
-impl Presentation {
-    fn named(rank: u8, label: impl Into<String>) -> Self {
+impl<L> Presentation<L> {
+    fn named(rank: u8, label: L) -> Self {
         Self {
             rank: Some(rank),
-            label: Some(label.into()),
+            label: Some(label),
         }
     }
 }
 
-struct PresetRepo<'a> {
-    preset: &'a str,
+struct PresetRepo {
+    label: Arc<str>,
     repo: String,
 }
 
-impl PresetRepo<'_> {
+impl PresetRepo {
     fn contains(&self, id: &str) -> bool {
         if self.repo.contains(':') {
             id == self.repo
@@ -164,39 +165,42 @@ impl PresetRepo<'_> {
     }
 }
 
-fn classify_sources(models: &[Model]) -> Vec<Presentation> {
-    let preset_repos = |flag| {
+fn classify_sources(models: &[Model]) -> Vec<Presentation<Arc<str>>> {
+    let preset_repos = |flag, prefix| {
         models
             .iter()
             .filter(|model| model.source.as_deref() == Some("preset"))
             .flat_map(|model| {
+                let mut label = None;
                 model
                     .status
                     .args
                     .windows(2)
                     .filter(move |args| args[0] == flag)
                     .map(move |args| PresetRepo {
-                        preset: &model.id,
+                        label: Arc::clone(label.get_or_insert_with(|| {
+                            format!("{prefix} {}", model.id).into()
+                        })),
                         repo: args[1].to_lowercase(),
                     })
             })
             .collect::<Vec<_>>()
     };
-    let repos = preset_repos("--hf-repo");
-    let drafts = preset_repos("--hf-repo-draft");
+    let repos = preset_repos("--hf-repo", "hf cache · same repo as");
+    let drafts = preset_repos("--hf-repo-draft", "hf cache · draft for");
     models
         .iter()
         .map(|model| match model.source.as_deref() {
-            Some("preset") => Presentation::named(0, "preset"),
-            Some("models_dir") => Presentation::named(0, "models-dir"),
+            Some("preset") => Presentation::named(0, "preset".into()),
+            Some("models_dir") => Presentation::named(0, "models-dir".into()),
             Some("cache") => {
                 let id = model.id.to_lowercase();
                 if let Some(repo) = repos.iter().find(|repo| repo.contains(&id)) {
-                    Presentation::named(2, format!("hf cache · same repo as {}", repo.preset))
+                    Presentation::named(2, Arc::clone(&repo.label))
                 } else if let Some(draft) = drafts.iter().find(|draft| draft.contains(&id)) {
-                    Presentation::named(3, format!("hf cache · draft for {}", draft.preset))
+                    Presentation::named(3, Arc::clone(&draft.label))
                 } else {
-                    Presentation::named(1, "hf cache")
+                    Presentation::named(1, "hf cache".into())
                 }
             }
             _ => Presentation {
@@ -315,10 +319,11 @@ pub(super) struct RouterModels<'a> {
     key: Option<&'a str>,
 }
 
-#[derive(Clone, Copy, Default)]
-struct LoadEvents {
-    loaded: bool,
-    failed: bool,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoadStatus {
+    Loaded,
+    Unloaded,
+    Pending,
 }
 
 impl<'a> RouterModels<'a> {
@@ -381,7 +386,7 @@ impl<'a> RouterModels<'a> {
             .timeout(timeout)
             .header("content-type", "application/json")
             .body(serde_json::to_vec(&json!({ "model": id }))?);
-        let (events, observed) = tokio::sync::watch::channel(LoadEvents::default());
+        let (events, observed) = tokio::sync::watch::channel(LoadStatus::Pending);
 
         let wait = async {
             checked_response(request).await?;
@@ -397,11 +402,13 @@ impl<'a> RouterModels<'a> {
                     Load => {
                         let event = *observed.borrow();
                         if target.is_some_and(|model| model.status.value == "loaded")
-                            || (target.is_none() && event.loaded)
+                            || (target.is_none() && event == LoadStatus::Loaded)
                         {
                             return Ok(());
                         }
-                        if target.is_some_and(|model| model.status.failed) || event.failed {
+                        if target.is_some_and(|model| model.status.failed)
+                            || event == LoadStatus::Unloaded
+                        {
                             let message =
                                 target.and_then(|model| model.status.exit_code).map_or_else(
                                     || "llama.cpp model failed to load".into(),
@@ -430,7 +437,7 @@ impl<'a> RouterModels<'a> {
     async fn watch_load(
         &self,
         id: &str,
-        observed: &tokio::sync::watch::Sender<LoadEvents>,
+        observed: &tokio::sync::watch::Sender<LoadStatus>,
     ) -> Result<()> {
         let endpoint = llama_cpp::endpoint(&self.endpoint, "sse");
         let response =
@@ -455,10 +462,12 @@ impl<'a> RouterModels<'a> {
             {
                 continue;
             }
-            match payload["data"]["status"].as_str() {
-                Some("loaded") => observed.send_modify(|event| event.loaded = true),
-                Some("unloaded") => observed.send_modify(|event| event.failed = true),
-                _ => {}
+            if let Some(status) = payload["data"]["status"].as_str() {
+                observed.send_replace(match status {
+                    "loaded" => LoadStatus::Loaded,
+                    "unloaded" => LoadStatus::Unloaded,
+                    _ => LoadStatus::Pending,
+                });
             }
         }
         Ok(())
@@ -596,13 +605,19 @@ async fn discover(
             .into_iter()
             .map(|(model, presentation)| {
                 let cached = cached_models.get(model.id.as_str()).copied();
-                model.classifier(cached, presentation)
+                model.classifier(
+                    cached,
+                    Presentation {
+                        rank: presentation.rank,
+                        label: presentation.label.as_deref().map(str::to_owned),
+                    },
+                )
             })
             .collect(),
     )
 }
 
-fn sort_models(models: &mut [(Model, Presentation)]) {
+fn sort_models<L>(models: &mut [(Model, Presentation<L>)]) {
     let locale = crate::locale::select(|name| std::env::var(name).ok());
     let collator = crate::locale::collator(&locale).ok();
     models.sort_by(|(left, left_source), (right, right_source)| {
@@ -681,6 +696,32 @@ mod tests {
     use super::*;
     use serde_json::json;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    #[test]
+    fn related_cache_rows_share_preset_source_labels() {
+        let preset = "large-preset".repeat(2_048);
+        let models: Models = serde_json::from_value(json!({"data": [
+            {"id":preset,"source":"preset","status":{"value":"unloaded","args":[
+                "--hf-repo","org/one","--hf-repo","org/two","--hf-repo-draft","org/draft",
+            ]}},
+            {"id":"org/one:q4","source":"cache","status":{"value":"unloaded"}},
+            {"id":"org/two:q8","source":"cache","status":{"value":"unloaded"}},
+            {"id":"org/draft:q4","source":"cache","status":{"value":"unloaded"}},
+            {"id":"org/draft:q8","source":"cache","status":{"value":"unloaded"}},
+        ]}))
+        .unwrap();
+        let sources = classify_sources(&models.data);
+
+        for (first, second, prefix) in [
+            (1, 2, "hf cache · same repo as"),
+            (3, 4, "hf cache · draft for"),
+        ] {
+            let first = sources[first].label.as_ref().unwrap();
+            let second = sources[second].label.as_ref().unwrap();
+            assert_eq!(first.as_ref(), format!("{prefix} {preset}"));
+            assert!(Arc::ptr_eq(first, second));
+        }
+    }
 
     #[test]
     fn saved_router_credential_overrides_environment_without_crossing_endpoints() {

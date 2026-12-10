@@ -1301,6 +1301,14 @@ impl Operations {
     }
 
     fn http_client(args: &Cli, allow_retry: bool) -> Result<reqwest::Client> {
+        Self::http_client_for_route(args, allow_retry, false)
+    }
+
+    fn http_client_for_route(
+        args: &Cli,
+        allow_retry: bool,
+        direct: bool,
+    ) -> Result<reqwest::Client> {
         let mut builder = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -1308,8 +1316,10 @@ impl Operations {
         if !allow_retry {
             builder = builder.retry(reqwest::retry::never());
         }
-        for proxy in super::http_proxy::configured(&args.settings)? {
-            builder = builder.proxy(proxy);
+        if !direct {
+            for proxy in super::http_proxy::configured(&args.settings)? {
+                builder = builder.proxy(proxy);
+            }
         }
         if let Some(timeout) = args.settings.http_idle_timeout() {
             builder = builder.read_timeout(timeout);
@@ -1390,7 +1400,7 @@ impl LlamaRouterAction {
 pub(super) struct LlamaRouterModelStatus {
     pub id: String,
     pub status: String,
-    pub source: Option<String>,
+    pub source: Option<Arc<str>>,
     pub action: Option<LlamaRouterAction>,
 }
 
@@ -1423,7 +1433,8 @@ impl LlamaRouter {
         args: &Cli,
         change: Option<(LlamaRouterAction, &str)>,
     ) -> Result<LlamaRouterCatalog> {
-        let client = Operations::http_client(args, false)?;
+        let direct = self.root.scheme() == "http" && Cli::is_loopback_endpoint(self.root.as_str());
+        let client = Operations::http_client_for_route(args, false, direct)?;
         let key = match &self.credential {
             Some(credential) => Some(
                 tokio::time::timeout(Duration::from_secs(2), credential.resolve())

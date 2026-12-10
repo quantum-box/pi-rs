@@ -6871,9 +6871,9 @@ row offers to unload it. Confirmation sends a single `POST /models/load` or
 under its configured capacity or memory limits when loading the selected
 model. Workbench sends unload requests only for the explicitly confirmed model.
 
-As in Pi, a load completes when the catalog reports `loaded`, or when the
-router reports a loaded event for the selected model and the catalog omits
-it. An unload completes when the model is absent or `unloaded`. Router
+A load completes when the catalog reports `loaded`, or when the selected
+model is absent from the catalog and its latest router status event reports
+`loaded`. An unload completes when the model is absent or `unloaded`. Router
 failure status and exit codes appear in the picker. **Refresh status** and
 **Retry** fetch a fresh catalog. Escape before confirmation returns to the
 catalog. During a request it stops waiting locally, and the router can finish
@@ -6882,7 +6882,8 @@ controls independent of the selected chat model. External download
 management and template-based thinking discovery remain separate.
 
 Like Pi, the explicit command can contact the router in offline mode.
-Requests use the configured transport with redirects disabled.
+Plain HTTP loopback requests connect directly. HTTPS requests use the
+configured proxy settings. Redirects are disabled.
 
 [llama.cpp router API](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md#router-mode)
 

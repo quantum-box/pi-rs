@@ -720,7 +720,10 @@ fn spawn_child_pty(command: &mut Command) -> (File, File, Process) {
     (master, slave, process)
 }
 
-fn spawn_llama_router_terminal(root: &std::path::Path) -> (File, File, Process) {
+fn spawn_llama_router_terminal(
+    root: &std::path::Path,
+    address: std::net::SocketAddr,
+) -> (File, File, Process) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
     command
         .env_clear()
@@ -728,6 +731,8 @@ fn spawn_llama_router_terminal(root: &std::path::Path) -> (File, File, Process) 
         .env("HOME", root)
         .env("PI_RS_HOME", root)
         .env("TERM", "xterm-256color")
+        // A proxied request would reach this fixture as CONNECT and fail its route assertions.
+        .env("HTTP_PROXY", format!("http://{address}"))
         .env("LLAMA_BASE_URL", "http://127.0.0.1:1/other")
         .env("LLAMA_API_KEY", "wrong-router-key")
         .current_dir(root)
@@ -753,7 +758,8 @@ fn llama_status_picker_reads_configured_router_and_cancels_in_flight() {
 
     let root = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/router", listener.local_addr().unwrap());
+    let address = listener.local_addr().unwrap();
+    let url = format!("http://{address}/router");
     std::fs::write(
         root.path().join("auth.json"),
         json!({"llama.cpp": {
@@ -834,7 +840,7 @@ fn llama_status_picker_reads_configured_router_and_cancels_in_flight() {
         }
     });
 
-    let (mut master, _slave, mut process) = spawn_llama_router_terminal(root.path());
+    let (mut master, _slave, mut process) = spawn_llama_router_terminal(root.path(), address);
     output_until(&mut master, |text| text.contains("Enter to send"));
 
     master.write_all(b"/lla").unwrap();
@@ -910,7 +916,8 @@ fn llama_model_changes_require_confirmation_and_wait_for_the_selected_model() {
 
     let root = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/router", listener.local_addr().unwrap());
+    let address = listener.local_addr().unwrap();
+    let url = format!("http://{address}/router");
     std::fs::write(
         root.path().join("auth.json"),
         json!({"llama.cpp": {
@@ -984,6 +991,7 @@ fn llama_model_changes_require_confirmation_and_wait_for_the_selected_model() {
         let ok = "200 OK";
         let accepted = json!({"success":true}).to_string();
         let sse = "GET /router/models/sse HTTP/1.1";
+        let mut ghost_attempt = 0;
         for (request, model, status, body) in [
             (get, None, ok, catalog("unloaded", true, false, true)),
             (load, Some("org/chat:q4"), ok, accepted.clone()),
@@ -999,6 +1007,9 @@ fn llama_model_changes_require_confirmation_and_wait_for_the_selected_model() {
             (get, None, ok, catalog("loaded", false, false, true)),
             (load, Some("broken"), ok, accepted.clone()),
             (get, None, ok, catalog("loaded", false, true, true)),
+            (get, None, ok, catalog("loaded", false, true, true)),
+            (load, Some("ghost"), ok, accepted.clone()),
+            (get, None, ok, catalog("loaded", false, true, false)),
             (get, None, ok, catalog("loaded", false, true, true)),
             (load, Some("ghost"), ok, accepted),
             (get, None, ok, catalog("loaded", false, true, false)),
@@ -1016,15 +1027,22 @@ fn llama_model_changes_require_confirmation_and_wait_for_the_selected_model() {
                 if model == Some("org/chat:q4") {
                     reply(watcher.0, "404 Not Found", "application/json", "{}");
                 } else {
-                    reply(
-                        watcher.0,
-                        ok,
-                        "text/event-stream",
-                        concat!(
-                            "data: {\"model\":\"other-live\",\"event\":\"model_status\",\"data\":{\"status\":\"unloaded\"}}\n\n",
-                            "data: {\"model\":\"ghost\",\"event\":\"model_status\",\"data\":{\"status\":\"loaded\"}}\n\n",
-                        ),
-                    );
+                    let event = |model, event, status| {
+                        let payload = json!({"model":model,"event":event,"data":{"status":status}});
+                        format!("data: {payload}\n\n")
+                    };
+                    let mut events = event("other-live", "model_status", "unloaded");
+                    if model == Some("ghost") {
+                        let statuses = if ghost_attempt == 0 {
+                            ["loaded", "unloaded"]
+                        } else {
+                            ["unloaded", "loaded"]
+                        };
+                        ghost_attempt += 1;
+                        events.push_str(&event("ghost", "model_status", statuses[0]));
+                        events.push_str(&event("ghost", "status_change", statuses[1]));
+                    }
+                    reply(watcher.0, ok, "text/event-stream", &events);
                 }
             }
             let (socket, actual, payload) = received;
@@ -1034,7 +1052,7 @@ fn llama_model_changes_require_confirmation_and_wait_for_the_selected_model() {
         }
     });
 
-    let (mut master, _slave, _process) = spawn_llama_router_terminal(root.path());
+    let (mut master, _slave, _process) = spawn_llama_router_terminal(root.path(), address);
     output_until(&mut master, |text| text.contains("Enter to send"));
     master.write_all(b"/llama\r").unwrap();
     wait_for_widget_frame(&mut master, |frame| {
@@ -1083,6 +1101,13 @@ fn llama_model_changes_require_confirmation_and_wait_for_the_selected_model() {
         master.write_all(b"\x1b[B\r").unwrap();
         wait_for_widget_frame(&mut master, |frame| frame.contains(message));
     }
+
+    master.write_all(b"ghost\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| frame.contains("Load model? · ghost"));
+    master.write_all(b"\x1b[B\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("llama.cpp model failed to load") && frame.contains("ghost")
+    });
 
     master.write_all(b"ghost\r").unwrap();
     wait_for_widget_frame(&mut master, |frame| frame.contains("Load model? · ghost"));
