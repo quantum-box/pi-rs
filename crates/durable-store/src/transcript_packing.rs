@@ -357,35 +357,58 @@ impl Store {
         let (name, predicate) = if prefix == b"durable/transcript/entry/" {
             (
                 "pi_transcript_packing_version_v1",
-                format!("key>=X'{}' AND key<X'{}'", hex(prefix), hex(&end)),
+                format!("key>X'{}' AND key<X'{}'", hex(prefix), hex(&end)),
             )
         } else if prefix == b"runtime/fork/" {
             (
                 "pi_fork_packing_version_v1",
-                format!("key>=X'{}' AND key<X'{}'", hex(prefix), hex(&end)),
+                format!("key>X'{}' AND key<X'{}'", hex(prefix), hex(&end)),
             )
         } else {
             return Err(Error::InvalidSnapshot);
         };
         let definition =
             format!("CREATE INDEX {name} ON durable_store_entries(version,key) WHERE {predicate}");
-        let mut conn = self.connection.lock().map_err(|_| Error::LockPoisoned)?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let existing: Option<String> = tx
-            .query_row(
-                "SELECT sql FROM sqlite_schema WHERE type='index' AND name=?1",
-                [name],
-                |r| r.get(0),
-            )
-            .optional()?;
-        match existing {
-            Some(sql) if sql == definition => (),
-            Some(_) => return Err(Error::InvalidSnapshot),
-            None => {
-                tx.execute_batch(&definition)?;
+        let conn = self.connection.lock().map_err(|_| Error::LockPoisoned)?;
+        // Existing indexes are checked and read within one SQLite snapshot.
+        // Only the first explicit packing call acquires a writer transaction.
+        let tx = loop {
+            let tx = rusqlite::Transaction::new_unchecked(
+                &conn,
+                rusqlite::TransactionBehavior::Deferred,
+            )?;
+            let existing: Option<String> = tx
+                .query_row(
+                    "SELECT sql FROM sqlite_schema WHERE type='index' AND name=?1",
+                    [name],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match existing {
+                Some(sql) if sql == definition => break tx,
+                Some(_) => return Err(Error::InvalidSnapshot),
+                None => {
+                    tx.commit()?;
+                    let tx = rusqlite::Transaction::new_unchecked(
+                        &conn,
+                        rusqlite::TransactionBehavior::Immediate,
+                    )?;
+                    let existing: Option<String> = tx
+                        .query_row(
+                            "SELECT sql FROM sqlite_schema WHERE type='index' AND name=?1",
+                            [name],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    match existing {
+                        Some(sql) if sql == definition => (),
+                        Some(_) => return Err(Error::InvalidSnapshot),
+                        None => tx.execute_batch(&definition)?,
+                    }
+                    tx.commit()?;
+                }
             }
-        }
-        tx.commit()?;
+        };
         let (version, key) = match position {
             Some(PackingPosition {
                 version,
@@ -398,10 +421,10 @@ impl Store {
             None => (since, vec![0xff]),
         };
         let sql = format!(
-            "SELECT CASE WHEN length(key)<=4096 THEN key END,version FROM durable_store_entries INDEXED BY {name} WHERE {predicate} AND version>?1 AND version<=?2 AND (version,key)>(?3,?4) ORDER BY version,key LIMIT ?5"
+            "SELECT CASE WHEN length(key)<=4096 THEN key END,version FROM durable_store_entries INDEXED BY {name} WHERE {predicate} AND version<=?1 AND (version,key)>(?2,?3) ORDER BY version,key LIMIT ?4"
         );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![since, through, version, key, limit as i64], |row| {
+        let mut stmt = tx.prepare(&sql)?;
+        let rows = stmt.query_map(params![through, version, key, limit as i64], |row| {
             Ok((row.get::<_, Option<Vec<u8>>>(0)?, row.get::<_, u64>(1)?))
         })?;
         let page = rows.collect::<Result<Vec<_>, _>>()?;
@@ -409,11 +432,13 @@ impl Store {
             let sql = format!(
                 "SELECT count(*) FROM (SELECT 1 FROM durable_store_entries INDEXED BY {name} WHERE {predicate} AND version=?1 LIMIT 2)"
             );
-            let count: u64 = conn.query_row(&sql, [version], |r| r.get(0))?;
+            let count: u64 = tx.query_row(&sql, [version], |r| r.get(0))?;
             if count != 1 {
                 return Err(Error::InvalidSnapshot);
             }
         }
+        drop(stmt);
+        tx.commit()?;
         Ok(page)
     }
 
@@ -498,7 +523,7 @@ mod tests {
         let conn = store.connection.lock().unwrap();
         let end = prefix_end(PREFIX).unwrap();
         let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
-        let predicate = format!("key>=X'{}' AND key<X'{}'", hex(PREFIX), hex(&end));
+        let predicate = format!("key>X'{}' AND key<X'{}'", hex(PREFIX), hex(&end));
         let sql = format!("SELECT key FROM durable_store_entries INDEXED BY pi_transcript_packing_version_v1 WHERE {predicate} AND version>0 AND version<={through} ORDER BY version,key LIMIT 1");
         let plan: String = conn
             .query_row(&format!("EXPLAIN QUERY PLAN {sql}"), [], |row| row.get(3))
@@ -516,6 +541,47 @@ mod tests {
             indexed_steps < 1000 && full_steps > indexed_steps * 100,
             "indexed={indexed_steps} full={full_steps}"
         );
+        let cursor = key_for(Uuid::from_u128(9_500));
+        let deep_sql = format!("SELECT key FROM durable_store_entries INDEXED BY pi_transcript_packing_version_v1 WHERE {predicate} AND version<=?1 AND (version,key)>(?2,?3) ORDER BY version,key LIMIT 1");
+        let mut deep = conn.prepare(&deep_sql).unwrap();
+        let found: Vec<u8> = deep
+            .query_row(params![through + 10001, through + 9500, &cursor], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(found, key_for(Uuid::from_u128(9501)));
+        let deep_steps = deep.get_status(StatementStatus::VmStep);
+        let slow_sql = format!("SELECT key FROM durable_store_entries INDEXED BY pi_transcript_packing_version_v1 WHERE {predicate} AND version>0 AND version<=?1 AND (version,key)>(?2,?3) ORDER BY version,key LIMIT 1");
+        let mut slow = conn.prepare(&slow_sql).unwrap();
+        let slow_found: Vec<u8> = slow
+            .query_row(params![through + 10001, through + 9500, &cursor], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(slow_found, found);
+        let slow_steps = slow.get_status(StatementStatus::VmStep);
+        assert!(
+            deep_steps < 1000 && slow_steps > deep_steps * 100,
+            "deep={deep_steps} slow={slow_steps}"
+        );
+    }
+
+    #[test]
+    fn explicit_scan_ignores_bare_prefix() {
+        let store = Store::memory().unwrap();
+        store
+            .commit(
+                &[],
+                &[Mutation::Put {
+                    key: PREFIX.to_vec(),
+                    value: vec![1],
+                }],
+            )
+            .unwrap();
+        let cursor = store.transcript_packing_start().unwrap();
+        let page = store.pack_transcript_history(&cursor, 1).unwrap();
+        assert_eq!(page.examined, 0);
+        assert!(page.next.is_none());
     }
 
     #[test]
@@ -593,6 +659,10 @@ mod tests {
         drop(store);
         let store = Store::open(&path).unwrap();
         store.pack_transcript_history(&cursor, 1).unwrap();
+        // Once installed, an existing writer does not block the read-only page.
+        lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+        store.pack_transcript_history(&cursor, 1).unwrap();
+        lock.execute_batch("ROLLBACK").unwrap();
         let conn = store.connection.lock().unwrap();
         let count: u64 = conn.query_row("SELECT count(*) FROM sqlite_schema WHERE type='index' AND name='pi_transcript_packing_version_v1'", [], |row| row.get(0)).unwrap();
         assert_eq!(count, 1);
