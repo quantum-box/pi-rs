@@ -8678,6 +8678,12 @@ Hosts can optionally attach display, API, context, output, reasoning, image and
 cost metadata to an exact identity. These values are descriptive and do not
 configure the model client, enforce capabilities, or perform discovery.
 
+Hosts can attach Pi-style rank and label metadata when building an SDK catalog.
+The label is available to host model pickers for display and search.
+`ModelCatalog::models_by_rank` orders by provider, lower rank first, then model
+ID. An absent rank counts as zero. The existing catalog iterator retains its
+identity order, and client selection still uses the exact provider/model pair.
+
 ### Explicit skill file diagnostics checkpoint
 
 Explicit skill files must end in `.md`; other files produce a diagnostic while
