@@ -1230,6 +1230,11 @@ fn llama_hub_download_confirms_start_and_stop_and_refreshes_the_selected_target(
         );
 
         for (model, complete) in [("org/public-model:Q4_K_M", true), ("org/stop-model", false)] {
+            if !model.contains(':') {
+                let (socket, route, body) = next(&listener);
+                assert_eq!((route.as_str(), body), (get, None));
+                catalog(socket, Some(("org/public-model:Q4_K_M", "unloaded")));
+            }
             let mut watcher = next(&listener);
             let mut mutation = next(&listener);
             if watcher.1 == start {
@@ -1305,6 +1310,7 @@ fn llama_hub_download_confirms_start_and_stop_and_refreshes_the_selected_target(
 
     let mut command = llama_router_terminal_command(root.path(), address);
     command
+        .args(["--model-timeout-secs", "30"])
         .env("HF_TOKEN", "fixture-hub-read-token")
         .env("PI_RS_TEST_LLAMA_HUB_URL", format!("http://{address}/hub"));
     let (mut master, _slave, _process) = spawn_child_pty(&mut command);
