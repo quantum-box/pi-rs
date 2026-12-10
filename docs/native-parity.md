@@ -201,7 +201,7 @@ or custom models through the native fallback.
 | Codemode | Bounded QuickJS execution, journaled native tool calls, parallel reads, transactional branch-local store, discovery, text/image output and console capture, classifier and image model calls via System One and OpenRouter, catalog and durable usage | Additional non-chat provider APIs, complete chat-model catalog, provider retries and remaining execution-limit fidelity |
 | Themes | Pi theme schema, system/dark/light themes, indexed/hex/OKHSL/OKLCH colors, variables, user and trusted-project loading, `/theme`, `/reload`, live custom-file reload and VT appearance notifications on Unix and Windows | Real Windows Terminal acceptance and remaining palette synchronization |
 | SDK | Public Rust agent/session/model/tool/extension interfaces, owned session builder, host-owned exact-identity model catalog and recovery, coherent local and remote coding/read-only tool factories, host-granted prompt, context, skill, template, theme and package resource snapshots, explicit native extension composition, controls, event subscriptions, in-memory/persistent forks, JSONL export, compaction, idle custom-message turn triggering and lifecycle shutdown | Automatic SDK package discovery, install and reload, remaining model/auth factory and other Pi SDK equivalents |
-| Browser SDK | Experimental text-only Rust `AgentSession` via a Fetch gateway; localStorage journal with Web Locks, cancellation, timeout, reload restoration, interrupted-run resumption, and navigation within a session tree tested in Chrome | Native tools and extensions, provider-specific adapters, streaming UI events, multimodal input, branch summaries, separate session forks and other browsers |
+| Browser SDK | Experimental Rust `AgentSession` with text and image prompts via a Fetch gateway; localStorage journal with Web Locks, cancellation, timeout, reload restoration, interrupted-run resumption and in-session tree navigation | Native tools and extensions, provider-specific adapters, streaming UI events, image tool results, branch summaries, separate session forks and broader browser coverage |
 | Packages | Native Cargo/git/local install, remove, update, list, per-source build cache, dependency builds and filtered resources | Remaining native source/filter edge cases |
 
 Package list emits native JSON events for every configured entry in user then
@@ -711,9 +711,10 @@ Version and session export still take precedence over the attachment check.
 Completed tool-call JSON parsing and incremental argument previews live in the
 portable `pi-rs-tool-arguments` crate, shared by the SDK and terminal/RPC
 frontends. The standalone crate is compile-checked for
-`wasm32-unknown-unknown`; the experimental browser SDK supports the text-only
-sessions described above. Preview behavior retains the existing native parser's documented
-differences from Pi's streaming parser.
+`wasm32-unknown-unknown`. The [experimental browser SDK](browser-sdk.md)
+supports text and image prompts through a gateway. Tool argument previews
+retain the existing native parser's documented differences from Pi's
+streaming parser.
 
 RPC `extension_error` events include Pi's `extensionPath` and `error` fields
 alongside the native `extension` and `message` fields. `extensionPath` is the

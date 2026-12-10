@@ -12,6 +12,10 @@ const { once } = require('node:events');
   const manual = chrome === '--manual';
   const outcome = Promise.withResolvers();
   const requests = [];
+  const promptImages = [
+    { data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC', mimeType: 'image/png' },
+    { data: 'R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', mimeType: 'image/gif' },
+  ];
   let aborted = false;
   let resumeRequests = 0;
   const api = http.createServer((req, res) => {
@@ -21,10 +25,12 @@ const { once } = require('node:events');
     if (req.method === 'OPTIONS') { res.writeHead(204).end(); return; }
     let body = ''; req.on('data', b => body += b); req.on('end', () => {
       const request = JSON.parse(body); request._auth = req.headers.authorization; requests.push(request);
-      const last = request.messages.filter(m => m.role === 'user').at(-1)?.content;
+      const user = request.messages.filter(m => ['user', 'user_with_images'].includes(m.role)).at(-1);
+      const last = user?.content;
       if (last === 'test tool') { const tool = request.messages.find(m => m.role === 'tool'); res.end(JSON.stringify(tool ? {text:'result ' + tool.content} : {text:'',calls:[{id:'call-1',name:'add_numbers',arguments:'{\"a\":2,\"b\":3}'}]})); }
       else if (last === 'resume me' && ++resumeRequests === 1) { setTimeout(() => { if (!res.destroyed) res.end(JSON.stringify({text:'too late'})); }, 5000); }
       else if (last === 'resume me') { res.end(JSON.stringify({text:'resumed'})); }
+      else if (user?.role === 'user_with_images') { res.end(JSON.stringify({text:'images received'})); }
       else if (last === 'malformed') { res.end('{}'); }
       else if (last === 'fail me') { res.writeHead(403).end('private'); }
       else if (last === 'tree original') { res.end(JSON.stringify({text:'original branch answer'})); }
@@ -48,6 +54,14 @@ const report = async result => {
   await fetch('/outcome', { method: 'POST', body: result });
 };
 const reject = async (p, part) => { let err; try { await p; } catch(e) { err = e; } assert(err && String(err).includes(part), String(err)); };
+const promptImages = ${JSON.stringify(promptImages)};
+const imagesWithPiType = promptImages.map(image => ({ type: 'image', ...image }));
+const assertImageMessages = session => {
+  const images = JSON.parse(session.messages()).filter(m => m.role === 'user_with_images');
+  assert(images.length === 2, 'image messages missing');
+  assert(images[0].content === 'look at these' && JSON.stringify(images[0].images) === JSON.stringify(promptImages), 'mixed prompt did not retain image data and order');
+  assert(images[1].content === '' && JSON.stringify(images[1].images) === JSON.stringify(promptImages.slice(0, 1)), 'image-only prompt not retained');
+};
 try {
   await init(); const base = ${JSON.stringify(origin)};
   if (sessionStorage.getItem('reloaded') === 'resuming') {
@@ -72,6 +86,10 @@ try {
     const restoredMessages = JSON.parse(branch.messages());
     assert(restoredMessages.some(m => m.content === 'original branch answer') && !restoredMessages.some(m => m.content === 'tree revised'), 'selected context restored after page reload');
     await branch.close(); branch.free();
+    const images = await BrowserSession.open('images', base + '/gateway', 'test-model', 'secret', 1500);
+    assertImageMessages(images);
+    assert(await images.prompt('image history') === 'answer two', 'text prompt after restored images');
+    await images.close(); images.free();
     const crash = await BrowserSession.open('crash', base + '/gateway', 'test-model', 'secret', 1500);
     crash.prompt('resume me').catch(() => {});
     while (!(await (await fetch('/resume-started')).json())) await new Promise(r => setTimeout(r, 20));
@@ -170,6 +188,22 @@ try {
   assert(await branch.navigate_tree(originalAnswer.id) === undefined && branch.tree() === samePosition, 'active assistant navigation was a no-op');
   sessionStorage.setItem('tree-head', returned.headId);
   await branch.close(); branch.free();
+  const imageSession = await BrowserSession.open('images', base + '/gateway', 'test-model', 'secret', 1500);
+  const originalJournal = localStorage.getItem('pi-rs:session:images');
+  await reject(imageSession.prompt_with_images('invalid shape', { images: promptImages }), 'invalid image attachments');
+  await reject(imageSession.prompt_with_images('invalid image entry', [null]), 'invalid image attachments');
+  await reject(imageSession.prompt_with_images('invalid MIME', [{ ...promptImages[0], mimeType: 'image/svg+xml' }]), 'invalid or oversized image content');
+  await reject(imageSession.prompt_with_images('invalid base64', [{ ...promptImages[0], data: 'abc?' }]), 'invalid or oversized image content');
+  const largeImage = { mimeType: 'image/png', data: 'A'.repeat(3 * 1024 * 1024) };
+  await reject(imageSession.prompt_with_images('oversized image batch', [largeImage, largeImage, largeImage]), 'image attachments exceed size limit');
+  const cancelledImage = imageSession.prompt_with_images('never sent image', imagesWithPiType);
+  imageSession.cancel();
+  await reject(cancelledImage, 'cancel');
+  assert(localStorage.getItem('pi-rs:session:images') === originalJournal, 'invalid or cancelled image mutated journal');
+  assert(await imageSession.prompt_with_images('look at these', imagesWithPiType) === 'images received', 'multimodal answer');
+  assert(await imageSession.prompt_with_images('', imagesWithPiType.slice(0, 1)) === 'images received', 'image-only answer');
+  assertImageMessages(imageSession);
+  await imageSession.close(); imageSession.free();
   sessionStorage.setItem('reloaded', 'yes');
   location.reload();
   }
@@ -225,13 +259,23 @@ try {
     const result = await outcome.promise;
     if (result !== 'PASS') throw Error(`browser failed: ${result}`);
     if (requests.some(r => r.messages.some(m => m.content === 'never sent'))) throw Error('pre-start cancellation dispatched a request');
+    const imageRequests = requests.filter(r => r.messages.some(m => m.role === 'user_with_images'));
+    if (imageRequests.length !== 3) throw Error('unexpected number of image requests');
+    const imageHistory = imageRequests[2].messages.filter(m => m.role === 'user_with_images');
+    if (imageHistory.length !== 2 || imageHistory[0].content !== 'look at these' ||
+        JSON.stringify(imageHistory[0].images) !== JSON.stringify(promptImages) ||
+        imageHistory[1].content !== '' || JSON.stringify(imageHistory[1].images) !== JSON.stringify(promptImages.slice(0, 1))) {
+      throw Error('restored images were not transmitted to gateway');
+    }
+    const rejectedImageInputs = ['invalid shape', 'invalid image entry', 'invalid MIME', 'invalid base64', 'oversized image batch', 'never sent image'];
+    if (requests.some(r => r.messages.some(m => rejectedImageInputs.includes(m.content)))) throw Error('invalid or cancelled image dispatched a request');
     if (resumeRequests !== 2) throw Error('interrupted request was not resumed exactly once');
     if (requests.some(r => r._auth !== 'Bearer secret')) throw Error('gateway authorization header missing');
     if (requests.length < 4 || !requests[1].messages.some(m => m.content === 'first') || !requests[1].messages.some(m => m.content === 'answer one')) throw Error('restored context was not sent to gateway');
     const revised = requests.find(r => r.messages.filter(m => m.role === 'user').at(-1)?.content === 'tree revised');
     if (!revised?.messages.some(m => m.content === 'tree first') || revised.messages.some(m => m.content === 'tree original' || m.content === 'original branch answer')) throw Error('gateway received the wrong branch context');
     if (!aborted) throw Error('cancel did not abort network request');
-    console.log(`browser SDK ${manual ? 'manual-browser' : 'Chrome'} integration passed (restore, lock, cancellation, Fetch and tree navigation)`);
+    console.log(`browser SDK ${manual ? 'manual-browser' : 'Chrome'} integration passed (restore, image prompts, lock, cancellation, Fetch and tree navigation)`);
   } finally {
     clearTimeout(timer);
     if (child) {

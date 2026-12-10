@@ -1,12 +1,12 @@
 //! Browser host for the pi-rs agent. See the browser SDK documentation for its gateway protocol.
 #![cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use futures_util::{StreamExt, stream};
-use js_sys::{Function, Object, Reflect, Uint8Array};
+use js_sys::{Array, Function, JsString, Object, Reflect, Uint8Array};
 use pi_rs_browser_fetch::browser::BrowserFetch;
 use pi_rs_core::{
-    AgentSession, Error, Event, Extension, Limits, Model, ModelEvent, ModelRequest, ModelStream,
-    Outcome, Record, Session, SessionBuilder, SessionControl, SessionStore, Tool, ToolCall,
-    ToolContext, ToolSpec,
+    AgentSession, Error, Event, Extension, ImageContent, Limits, Model, ModelEvent, ModelRequest,
+    ModelStream, Outcome, Record, Session, SessionBuilder, SessionControl, SessionStore, Tool,
+    ToolCall, ToolContext, ToolSpec,
 };
 use serde::Serialize;
 use std::{
@@ -199,6 +199,66 @@ impl Model for Gateway {
     }
 }
 
+#[wasm_bindgen(typescript_custom_section)]
+const IMAGE_TYPES: &str = r#"
+export interface BrowserImage {
+    type?: 'image';
+    mimeType: string;
+    data: string;
+}
+"#;
+
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(typescript_type = "readonly BrowserImage[]")]
+    pub type BrowserImages;
+}
+
+fn parse_images(images: &BrowserImages) -> Result<Vec<ImageContent>, JsValue> {
+    // The Fetch request has an 8 MiB limit. Check a lower bound before
+    // copying strings out of JavaScript. The agent checks the exact event size.
+    const MAX_BYTES: u32 = 8 * 1024 * 1024;
+    const IMAGE_OBJECT_BYTES: u32 = r#"{"data":"","mimeType":""}"#.len() as u32;
+
+    let invalid = || js_error("invalid image attachments");
+    let value: &JsValue = images.as_ref();
+    let array: &Array = value.dyn_ref().ok_or_else(invalid)?;
+    let data_key = JsValue::from_str("data");
+    let mime_type_key = JsValue::from_str("mimeType");
+    let read_string = |value: &JsValue, key: &JsValue| {
+        Reflect::get(value, key)
+            .and_then(|value| value.dyn_into::<JsString>())
+            .map_err(|_| invalid())
+    };
+    let mut attachments = Vec::new();
+    let mut bytes = 0_u32;
+    for index in 0..array.length() {
+        let image = Reflect::get_u32(array, index).map_err(|_| invalid())?;
+        let data = read_string(&image, &data_key)?;
+        let mime_type = read_string(&image, &mime_type_key)?;
+        bytes = bytes
+            .saturating_add(IMAGE_OBJECT_BYTES)
+            .saturating_add(data.length())
+            .saturating_add(mime_type.length());
+        if bytes > MAX_BYTES {
+            return Err(js_error("image attachments exceed size limit"));
+        }
+        attachments.push((data, mime_type));
+    }
+    Ok(attachments
+        .into_iter()
+        .map(|(data, mime_type)| ImageContent {
+            data: data.into(),
+            mime_type: mime_type.into(),
+        })
+        .collect())
+}
+
+struct Prompt {
+    text: String,
+    images: Vec<ImageContent>,
+}
+
 #[wasm_bindgen]
 pub struct BrowserSession {
     inner: Rc<SessionInner>,
@@ -231,6 +291,7 @@ struct TreeEntry<'a> {
 
 enum SessionOperation {
     Prompt(String),
+    PromptWithImages(Prompt),
     Resume,
     NavigateTree(u64),
 }
@@ -259,6 +320,15 @@ impl BrowserSession {
     }
     pub fn prompt(&self, input: String) -> js_sys::Promise {
         self.run_operation(SessionOperation::Prompt(input))
+    }
+    /// Submit text and base64 image attachments as one user message.
+    pub fn prompt_with_images(&self, text: String, images: &BrowserImages) -> js_sys::Promise {
+        match parse_images(images) {
+            Ok(images) => {
+                self.run_operation(SessionOperation::PromptWithImages(Prompt { text, images }))
+            }
+            Err(error) => js_sys::Promise::reject(&error),
+        }
     }
     /// Resume a previously interrupted or settled session without adding input.
     pub fn resume(&self) -> js_sys::Promise {
@@ -408,6 +478,15 @@ impl BrowserSession {
                 .ok_or_else(|| js_error("session busy or closed"))?;
             let result = match operation {
                 SessionOperation::Prompt(input) => session.prompt(input).await.map(JsValue::from),
+                SessionOperation::PromptWithImages(Prompt { text, images })
+                    if images.is_empty() =>
+                {
+                    session.prompt(text).await.map(JsValue::from)
+                }
+                SessionOperation::PromptWithImages(Prompt { text, images }) => session
+                    .prompt_with_images(text, images)
+                    .await
+                    .map(JsValue::from),
                 SessionOperation::Resume => session.resume().await.map(JsValue::from),
                 SessionOperation::NavigateTree(entry_id) => session
                     .navigate_tree(entry_id, Default::default())
