@@ -1198,10 +1198,7 @@ fn install_globals(
     globals.set(
         "__describe_tool",
         Func::from(move |name: String| {
-            described
-                .iter()
-                .map(|document| &document.tool)
-                .find(|tool| tool.name == name || tool.name.replace('-', "_") == name)
+            script_tool_by_name(&described, &name)
                 .map(|tool| describe_tool(tool, &tool_schemas))
                 .unwrap_or(Value::Null)
                 .to_string()
@@ -1287,7 +1284,7 @@ fn inline_declarations(tools: &[ToolSpec], mut budget: usize) -> String {
         .iter()
         .filter(|tool| !matches!(tool.name.as_str(), ID | "tool_search" | MODEL_OPERATION))
     {
-        let section = describe(tool, None);
+        let section = inline_declaration(tool);
         let cost = section.encode_utf16().count().div_ceil(4);
         groups
             .entry(tool_namespace(&tool.name))
@@ -1360,10 +1357,16 @@ fn render_api(
         let (mut matches, is_namespace) = if let Some(document) = exact {
             (vec![document], false)
         } else {
-            let matches: Vec<_> = documents
+            let mut matches: Vec<_> = documents
                 .iter()
-                .filter(|document| api_name(&document.namespace) == wanted)
+                .filter(|document| document.namespace == name)
                 .collect();
+            if matches.is_empty() {
+                matches = documents
+                    .iter()
+                    .filter(|document| api_name(&document.namespace) == wanted)
+                    .collect();
+            }
             let is_namespace = !matches.is_empty();
             (matches, is_namespace)
         };
@@ -1392,11 +1395,7 @@ fn render_api(
         for document in &matches {
             let tool = &document.tool;
             let schema = output_schemas.get(&tool.name).map(Arc::as_ref);
-            let callee = if typescript_identifier(&tool.name) {
-                format!("tools.{}", tool.name)
-            } else {
-                format!("tools[{}]", json!(tool.name))
-            };
+            let callee = script_callee(&tool.name);
             let signature = tool_signature(tool, &callee, schema, Some(&mut types));
             length += signature.encode_utf16().count() + tool.description.encode_utf16().count();
             if is_namespace && length > 6000 {
@@ -1442,19 +1441,49 @@ fn render_api(
         .join("\n\n")
 }
 
+fn script_tool_by_name<'a>(documents: &'a [SearchDocument], name: &str) -> Option<&'a ToolSpec> {
+    let tools = documents.iter().map(|document| &document.tool);
+    if let Some(tool) = tools.clone().find(|tool| tool.name == name) {
+        return Some(tool);
+    }
+
+    // Match the bootstrap's ASCII allowlist on JavaScript's UTF-16 code units.
+    let mut aliases = tools.filter(|tool| {
+        tool.name
+            .encode_utf16()
+            .map(|unit| match u8::try_from(unit) {
+                Ok(byte) if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$') => byte,
+                _ => b'_',
+            })
+            .eq(name.bytes())
+    });
+    let tool = aliases.next()?;
+    aliases.next().is_none().then_some(tool)
+}
+
+fn script_callee(name: &str) -> String {
+    if typescript_identifier(name) {
+        format!("tools.{name}")
+    } else {
+        format!("tools[{}]", json!(name))
+    }
+}
+
 fn describe_tool(tool: &ToolSpec, schemas: &BTreeMap<String, Arc<Value>>) -> Value {
+    let output = schemas.get(&tool.name).map(Arc::as_ref);
+    let signature = tool_signature(tool, &script_callee(&tool.name), output, None);
     json!({
         "name": tool.name,
         "description": tool.description,
-        "declaration": describe(tool, schemas.get(&tool.name).map(Arc::as_ref)),
+        "declaration": format!("{}\n{signature}", tool.description),
     })
 }
 
-fn describe(tool: &ToolSpec, output_schema: Option<&Value>) -> String {
+fn inline_declaration(tool: &ToolSpec) -> String {
     format!(
         "{}\n{}",
         tool.description,
-        tool_signature(tool, &tool.name.replace('-', "_"), output_schema, None)
+        tool_signature(tool, &tool.name.replace('-', "_"), None, None)
     )
 }
 
@@ -1572,73 +1601,121 @@ impl SchemaRenderer<'_> {
     }
 
     fn write_type(&mut self, schema: &Value, depth: usize) -> Option<()> {
-        if let Some(reference) = schema["$ref"].as_str() {
-            let Some(target) = crate::schema_ref::resolve(self.root, reference) else {
-                return self.write_type_without_ref(schema, depth);
-            };
+        let kind = schema["type"].as_str();
+        if let Some(target) = schema["$ref"]
+            .as_str()
+            .and_then(|reference| crate::schema_ref::resolve(self.root, reference))
+        {
             let pointer = std::ptr::from_ref(target);
-            if self.resolving.len() >= 32 || !self.resolving.insert(pointer) {
-                return self.write_type_without_ref(schema, depth);
-            }
-            let has_sibling_type = matches!(
-                schema["type"].as_str(),
-                Some("string" | "number" | "integer" | "boolean" | "array" | "object")
-            );
-            let initial_bytes = self.text.len();
-            let initial_units = self.units;
-            if has_sibling_type {
-                self.write("(")?;
-            }
-            let target_start = self.text.len();
-            let result = self.write_type(target, depth);
-            self.resolving.remove(&pointer);
-            result?;
-            if has_sibling_type {
-                if &self.text[target_start..] == "unknown" {
-                    self.text.truncate(initial_bytes);
-                    self.units = initial_units;
-                    return self.write_type_without_ref(schema, depth);
+            if self.resolving.len() < 32 && self.resolving.insert(pointer) {
+                if self.output {
+                    let mut terms = Vec::new();
+                    let result = self.collect_conjunct(&mut terms, |renderer| {
+                        renderer.write_type(target, depth)
+                    });
+                    self.resolving.remove(&pointer);
+                    result?;
+                    return self.write_output_type(schema, depth, terms);
                 }
-                if self.output && has_type_operator(&self.text[target_start..], b"|") {
-                    self.group_type(target_start)?;
+
+                let has_sibling_type = matches!(
+                    kind,
+                    Some("string" | "number" | "integer" | "boolean" | "array" | "object")
+                );
+                let initial_bytes = self.text.len();
+                let initial_units = self.units;
+                if has_sibling_type {
+                    self.write("(")?;
                 }
-                self.write(" & ")?;
-                let sibling_start = self.text.len();
-                self.write_type_without_ref(schema, depth)?;
-                if self.output && has_type_operator(&self.text[sibling_start..], b"|") {
-                    self.group_type(sibling_start)?;
+                let target_start = self.text.len();
+                let result = self.write_type(target, depth);
+                self.resolving.remove(&pointer);
+                result?;
+                if has_sibling_type {
+                    if &self.text[target_start..] == "unknown" {
+                        self.text.truncate(initial_bytes);
+                        self.units = initial_units;
+                        return self.write_type_kind(schema, kind, depth);
+                    }
+                    self.write(" & ")?;
+                    self.write_type_kind(schema, kind, depth)?;
+                    self.write(")")?;
                 }
-                self.write(")")?;
+                return Some(());
             }
-            return Some(());
         }
-        self.write_type_without_ref(schema, depth)
+        if self.output {
+            self.write_output_type(schema, depth, Vec::new())
+        } else {
+            self.write_type_kind(schema, kind, depth)
+        }
     }
 
-    fn write_type_without_ref(&mut self, schema: &Value, depth: usize) -> Option<()> {
-        if self.output {
-            if let Some(value) = schema.get("const") {
-                return self.write(&value.to_string());
+    fn write_output_type(
+        &mut self,
+        schema: &Value,
+        depth: usize,
+        mut terms: Vec<String>,
+    ) -> Option<()> {
+        if let Some(value) = schema.get("const") {
+            self.collect_conjunct(&mut terms, |renderer| renderer.write(&value.to_string()))?;
+        }
+        if let Some(values) = schema["enum"].as_array() {
+            self.collect_conjunct(&mut terms, |renderer| {
+                renderer.write_union(values, |renderer, value| renderer.write(&value.to_string()))
+            })?;
+        }
+        for keyword in ["anyOf", "oneOf"] {
+            if let Some(variants) = schema[keyword].as_array() {
+                self.collect_conjunct(&mut terms, |renderer| {
+                    renderer.write_union(variants, |renderer, variant| {
+                        renderer.write_type(variant, depth)
+                    })
+                })?;
             }
-            if let Some(values) = schema["enum"].as_array() {
-                return self
-                    .write_union(values, |renderer, value| renderer.write(&value.to_string()));
+        }
+        if let Some(parts) = schema["allOf"].as_array() {
+            for part in parts {
+                self.collect_conjunct(&mut terms, |renderer| renderer.write_type(part, depth))?;
             }
-            if let Some(variants) = schema["anyOf"]
-                .as_array()
-                .or_else(|| schema["oneOf"].as_array())
+        }
+
+        if terms.is_empty() {
+            return self.write_output_shape(schema, depth, false);
+        }
+        self.collect_conjunct(&mut terms, |renderer| {
+            renderer.write_output_shape(schema, depth, true)
+        })?;
+        self.write_intersection(terms)
+    }
+
+    fn write_output_shape(&mut self, schema: &Value, depth: usize, composed: bool) -> Option<()> {
+        if let Some(kinds) = schema["type"].as_array() {
+            return self.write_union(kinds, |renderer, kind| {
+                renderer.write_type_kind(schema, kind.as_str(), depth)
+            });
+        }
+        if schema.get("type").is_none() {
+            // Without an explicit type these keywords constrain only the relevant
+            // JSON kind. Keep other kinds from a composed branch, including null.
+            if schema["properties"].is_object()
+                || schema["required"]
+                    .as_array()
+                    .is_some_and(|names| names.iter().any(Value::is_string))
+                || schema.get("additionalProperties").is_some()
             {
-                return self.write_union(variants, |renderer, variant| {
-                    renderer.write_type(variant, depth)
-                });
+                self.write_object(schema, depth)?;
+                if composed {
+                    self.write(" | null | boolean | number | string | unknown[]")?;
+                }
+                return Some(());
             }
-            if let Some(parts) = schema["allOf"].as_array() {
-                return self.write_intersection(parts, depth);
-            }
-            if let Some(kinds) = schema["type"].as_array() {
-                return self.write_union(kinds, |renderer, kind| {
-                    renderer.write_type_kind(schema, kind.as_str(), depth)
-                });
+            if schema.get("items").is_some() {
+                self.write_array(schema, depth)?;
+                if composed {
+                    self.write(" | null | boolean | number | string | Record<string, unknown>")?;
+                }
+                return Some(());
             }
         }
         self.write_type_kind(schema, schema["type"].as_str(), depth)
@@ -1678,28 +1755,35 @@ impl SchemaRenderer<'_> {
         Some(())
     }
 
-    fn write_intersection(&mut self, parts: &[Value], depth: usize) -> Option<()> {
-        let mut separator = "";
-        for part in parts {
-            let start = self.text.len();
-            self.write_type(part, depth)?;
-            let part = self.text.split_off(start);
-            if part == "unknown" {
-                continue;
+    fn collect_conjunct(
+        &mut self,
+        terms: &mut Vec<String>,
+        render: impl FnOnce(&mut Self) -> Option<()>,
+    ) -> Option<()> {
+        let start = self.text.len();
+        render(self)?;
+        let term = self.text.split_off(start);
+        if term != "unknown" {
+            terms.push(term);
+        }
+        Some(())
+    }
+
+    fn write_intersection(&mut self, terms: Vec<String>) -> Option<()> {
+        let multiple = terms.len() > 1;
+        for (index, term) in terms.into_iter().enumerate() {
+            if index != 0 {
+                self.write(" & ")?;
             }
-            self.write(separator)?;
-            let group = has_type_operator(&part, b"|");
+            let group = multiple && has_type_operator(&term, b"|");
             if group {
                 self.write("(")?;
             }
-            self.text.push_str(&part);
+            // The term was already charged when it was rendered.
+            self.text.push_str(&term);
             if group {
                 self.write(")")?;
             }
-            separator = " & ";
-        }
-        if separator.is_empty() {
-            return self.write("unknown");
         }
         Some(())
     }
@@ -1712,19 +1796,6 @@ impl SchemaRenderer<'_> {
             Some("null") if self.output => self.write("null"),
             Some("array") => self.write_array(schema, depth),
             Some("object") => self.write_object(schema, depth),
-            None if self.output
-                && schema.get("type").is_none()
-                && (schema["properties"].is_object()
-                    || schema.get("additionalProperties").is_some()) =>
-            {
-                self.write_object(schema, depth)
-            }
-            None if self.output
-                && schema.get("type").is_none()
-                && schema.get("items").is_some() =>
-            {
-                self.write_array(schema, depth)
-            }
             _ if schema == &Value::Bool(false) => self.write("never"),
             _ => self.write("unknown"),
         }
@@ -1746,10 +1817,29 @@ impl SchemaRenderer<'_> {
         Some(())
     }
 
+    fn write_property_name(&mut self, name: &str) -> Option<()> {
+        if self.output && typescript_identifier(name) {
+            self.write(name)
+        } else {
+            self.write(&serde_json::to_string(name).unwrap())
+        }
+    }
+
     fn write_object(&mut self, schema: &Value, depth: usize) -> Option<()> {
         let properties = schema["properties"].as_object();
-        if self.output && properties.is_none_or(|fields| fields.is_empty()) {
-            let additional = &schema["additionalProperties"];
+        let required = schema["required"].as_array();
+        let additional = &schema["additionalProperties"];
+        let output = self.output;
+        let mut undeclared_required = required
+            .iter()
+            .flat_map(|fields| fields.iter())
+            .filter_map(Value::as_str)
+            .filter(|name| output && properties.is_none_or(|fields| !fields.contains_key(*name)))
+            .peekable();
+        if self.output
+            && properties.is_none_or(|fields| fields.is_empty())
+            && undeclared_required.peek().is_none()
+        {
             if additional.is_object() {
                 self.write("Record<string, ")?;
                 self.write_type(additional, depth + 1)?;
@@ -1764,22 +1854,27 @@ impl SchemaRenderer<'_> {
             );
         }
         let start = self.text.len();
+        let typed_additional = self.output && additional.is_object();
+        let mut fixed_types = Vec::new();
         self.write("{ ")?;
+        let fields_start = self.text.len();
         if let Some(properties) = properties {
-            let required = schema["required"].as_array();
             for (index, (name, field)) in properties.iter().enumerate() {
                 if index != 0 {
                     self.write("; ")?;
                 }
-                if self.output && typescript_identifier(name) {
-                    self.write(name)?;
-                } else {
-                    self.write(&serde_json::to_string(name).unwrap())?;
-                }
+                self.write_property_name(name)?;
                 let name_is_required =
                     required.is_some_and(|names| names.iter().any(|value| value == name));
                 self.write(if name_is_required { ": " } else { "?: " })?;
+                let field_start = self.text.len();
                 self.write_type(field, depth + 1)?;
+                if typed_additional {
+                    let ty = &self.text[field_start..];
+                    if !fixed_types.iter().any(|existing| existing == ty) {
+                        fixed_types.push(ty.to_owned());
+                    }
+                }
                 if self.output
                     && let Some(description) = field["description"].as_str()
                 {
@@ -1788,6 +1883,34 @@ impl SchemaRenderer<'_> {
                     if !note.is_empty() {
                         self.write(&format!(" /* {} */", note.replace("*/", "*\\/")))?;
                     }
+                }
+            }
+        }
+        for name in undeclared_required {
+            if self.text.len() > fields_start {
+                self.write("; ")?;
+            }
+            self.write_property_name(name)?;
+            self.write(": ")?;
+            self.write_type(additional, depth + 1)?;
+        }
+        if typed_additional {
+            // A string index also covers the fixed keys. Widen its value type so
+            // their exact property types and absent keys remain assignable.
+            self.write("; [key: string]: ")?;
+            if fixed_types.iter().any(|ty| ty == "unknown") {
+                self.write("unknown")?;
+            } else {
+                let index_start = self.text.len();
+                self.write_type(additional, depth + 1)?;
+                let index_type = &self.text[index_start..];
+                if index_type != "unknown" {
+                    fixed_types.retain(|ty| ty != index_type);
+                    for ty in fixed_types {
+                        self.write(" | ")?;
+                        self.write(&ty)?;
+                    }
+                    self.write(" | undefined")?;
                 }
             }
         }
@@ -2503,7 +2626,7 @@ mod tests {
                 }
             }),
         };
-        let declaration = describe(&tool, None);
+        let declaration = inline_declaration(&tool);
         assert!(declaration.contains("read_record(args: {"));
         for field in [
             "\"amount\": number",
@@ -4346,6 +4469,74 @@ mod tests {
     }
 
     #[test]
+    fn output_types_keep_constraints_alongside_references_and_composition() {
+        let schema = json!({
+            "properties": {
+                "all": {
+                    "type": "object",
+                    "properties": {"id": {"type": "string"}},
+                    "required": ["id"],
+                    "allOf": [{"type": "object", "properties": {"active": {"type": "boolean"}}, "required": ["active"]}]
+                },
+                "either": {"type": ["string", "null"], "anyOf": [{"const": "ready"}, {"type": "null"}]},
+                "ref": {
+                    "$ref": "#/$defs/NullableResult",
+                    "properties": {"cursor": {"type": "string"}},
+                    "required": ["cursor"]
+                },
+                "requiredOnly": {"$ref": "#/$defs/NullableResult", "required": ["items"]},
+                "refEnum": {"$ref": "#/$defs/Text", "enum": ["ready", "queued"]},
+                "unknown": {"allOf": [{}], "type": "integer"}
+            },
+            "$defs": {
+                "NullableResult": {
+                    "type": ["object", "null"],
+                    "properties": {"items": {"type": "array", "items": {"type": "string"}}}
+                },
+                "Text": {"type": "string"}
+            }
+        });
+        assert_eq!(
+            render_type(&schema, true, None),
+            concat!(
+                "{ all?: { active: boolean } & { id: string }; ",
+                r#"either?: ("ready" | null) & (string | null); "#,
+                "ref?: ({ items?: string[] } | null) & ({ cursor: string } | null | boolean | number | string | unknown[]); ",
+                "requiredOnly?: ({ items?: string[] } | null) & ({ items: unknown } | null | boolean | number | string | unknown[]); ",
+                r#"refEnum?: string & ("ready" | "queued"); unknown?: number }"#,
+            )
+        );
+    }
+
+    #[test]
+    fn output_types_widen_index_signatures_to_cover_fixed_fields() {
+        let schema = json!({
+            "properties": {
+                "mixed": {
+                    "title": "Mixed",
+                    "properties": {"label": {"type": "string"}, "count": {"type": "integer"}, "copies": {"type": "integer"}},
+                    "required": ["label"],
+                    "additionalProperties": {"type": ["boolean", "null"]}
+                },
+                "untyped": {"properties": {"metadata": {}}, "additionalProperties": {"type": "boolean"}},
+                "closed": {"properties": {"label": {"type": "string"}}, "additionalProperties": false}
+            }
+        });
+        let mut aliases = NamedTypes::new();
+        assert_eq!(
+            render_type(&schema, true, Some(&mut aliases)),
+            "{ mixed?: Mixed; untyped?: { metadata?: unknown; [key: string]: unknown }; closed?: { label?: string } }"
+        );
+        assert_eq!(
+            aliases,
+            vec![(
+                "Mixed".into(),
+                "{ label: string; count?: number; copies?: number; [key: string]: boolean | null | string | number | undefined }".into(),
+            )]
+        );
+    }
+
+    #[test]
     fn output_aliases_inline_keywords_and_renderer_type_names() {
         let fields: serde_json::Map<String, Value> =
             ["string", "class", "Promise", "Record", "Array", "$Valid"]
@@ -4374,7 +4565,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn api_renders_exact_callable_keys_for_colliding_aliases() {
+    async fn discovery_renders_exact_callable_keys_for_colliding_aliases() {
         struct CollidingTools;
 
         #[async_trait::async_trait]
@@ -4384,17 +4575,38 @@ mod tests {
             }
 
             fn tools(&self) -> Vec<ToolSpec> {
-                ["foo-bar", "foo_bar", "3d"]
-                    .into_iter()
-                    .map(|name| ToolSpec {
-                        name: name.into(),
-                        description: String::new(),
-                        parameters: json!({"type": "object"}),
-                    })
-                    .collect()
+                [
+                    "foo-bar",
+                    "foo_bar",
+                    "3d",
+                    "standalone-tool",
+                    "ambiguous-tool",
+                    "ambiguous.tool",
+                    "mcp__builtin__list",
+                ]
+                .into_iter()
+                .map(|name| ToolSpec {
+                    name: name.into(),
+                    description: String::new(),
+                    parameters: json!({"type": "object"}),
+                })
+                .collect()
+            }
+
+            fn script_output_schemas(&self) -> BTreeMap<String, Arc<Value>> {
+                BTreeMap::from([
+                    ("foo-bar".into(), Arc::new(json!({"type": "string"}))),
+                    ("foo_bar".into(), Arc::new(json!({"type": "integer"}))),
+                ])
             }
 
             async fn call(&self, name: &str, _arguments: Value) -> Outcome {
+                if name == "foo_bar" {
+                    return Outcome::Structured {
+                        data: json!(7),
+                        attachments: vec![],
+                    };
+                }
                 Outcome::Succeeded(name.into())
             }
         }
@@ -4405,6 +4617,7 @@ mod tests {
                     const hyphen = await api("foo-bar");
                     const underscore = await api("foo_bar");
                     const all = await api({namespace: "builtin"});
+                    const mcp = await api({namespace: "mcp__builtin"});
                     const hyphenCall = 'tools["foo-bar"](args:';
                     const underscoreCall = 'tools.foo_bar(args:';
                     if (!hyphen.includes(hyphenCall) || hyphen.includes(underscoreCall)) throw new Error(hyphen);
@@ -4412,8 +4625,29 @@ mod tests {
                     if (!all.includes(hyphenCall) || !all.includes(underscoreCall) || !all.includes('tools["3d"](args:')) {
                         throw new Error(all);
                     }
+                    if (!mcp.includes("tools.mcp__builtin__list(") || mcp.includes(hyphenCall) ||
+                        all.includes("tools.mcp__builtin__list(")) {
+                        throw new Error([mcp, all].join("\n"));
+                    }
+                    for (const [key, callee, output] of [
+                        ["foo-bar", hyphenCall, "string"],
+                        ["foo_bar", underscoreCall, "number"],
+                        ["3d", 'tools["3d"](args:', "unknown"],
+                    ]) {
+                        const described = await describeTool(key);
+                        if (described?.name !== key ||
+                            !described.declaration.includes(callee) ||
+                            !described.declaration.endsWith(`Promise<${output}>;`)) {
+                            throw new Error(JSON.stringify(described));
+                        }
+                    }
+                    const alias = await describeTool("standalone_tool");
+                    if (alias?.name !== "standalone-tool" || !alias.declaration.includes('tools["standalone-tool"](') ||
+                        (await describeTool("ambiguous_tool")) !== undefined) {
+                        throw new Error("incorrect alias resolution");
+                    }
                     const called = [await tools["foo-bar"](), await tools.foo_bar(), await tools["3d"]()];
-                    if (called.join(",") !== "foo-bar,foo_bar,3d") throw new Error(called.join(","));
+                    if (called.join(",") !== "foo-bar,7,3d") throw new Error(called.join(","));
                     return "called exact keys";
                 "#}),
                 ToolContext {
@@ -5973,7 +6207,7 @@ mod tests {
             tool("read", "native".into()),
         ];
         let cost = |index: usize| {
-            describe(&tools[index], None)
+            inline_declaration(&tools[index])
                 .encode_utf16()
                 .count()
                 .div_ceil(4)
@@ -5982,14 +6216,14 @@ mod tests {
         assert_eq!(
             inline_declarations(&tools, unicode_budget),
             [4, 1, 2, 3]
-                .map(|index| describe(&tools[index], None) + "\n")
+                .map(|index| inline_declaration(&tools[index]) + "\n")
                 .concat()
         );
         let first_round = cost(4) + cost(2) + cost(3);
         assert_eq!(
             inline_declarations(&tools, first_round),
             [4, 2, 3]
-                .map(|index| describe(&tools[index], None) + "\n")
+                .map(|index| inline_declaration(&tools[index]) + "\n")
                 .concat()
         );
         assert!(inline_declarations(&tools, 0).is_empty());

@@ -2597,9 +2597,15 @@ appear as a named output type. Each answer emits one declaration for a title
 and inlines conflicting shapes. Native Codemode also inlines reserved titles
 and titles that would shadow `Promise`, `Record`, or `Array` in the generated
 declarations. Titled roots and titles with invalid identifier characters render
-inline. API signatures use the exact registered key, with bracket notation
-for names that cannot be written as a dot property. MCP tools describe the
-result envelope, including `McpContent[]` and the server's optional
+inline. API signatures and discovery declarations use the exact registered
+key, with bracket notation for names that cannot be written as a dot property.
+Exact tool and namespace names take precedence over normalized names.
+`describeTool()` accepts aliases that identify exactly one callable. Native
+output declarations preserve representable sibling constraints in compositions
+and local references. When an object declares both fixed fields and a schema
+for additional keys, its string index also includes the fixed field types and
+`undefined`. MCP tools describe the result envelope, including `McpContent[]`
+and the server's optional
 `structuredContent` schema. Local references in that schema resolve within
 `structuredContent`, including URI-encoded JSON Pointer fragments. Native
 Codemode reuses identical rendered bodies across copied schemas. Pi's `api()`
