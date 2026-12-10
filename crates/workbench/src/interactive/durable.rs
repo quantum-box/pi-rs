@@ -148,6 +148,11 @@ impl Conversation {
                         if let Some(model) = event["data"]["model"]["id"].as_str() {
                             args.model = model.to_owned();
                         }
+                        // Start a new transcript after the already printed scrollback.
+                        // A full redraw purges regular-mode scrollback.
+                        view.regular.committed = 0;
+                        view.regular.committed_rows = 0;
+                        view.regular.max_rows = 0;
                         restore_messages(view, &event["data"]);
                         view.append("Forked to new session");
                         view.viewport.follow();
@@ -963,6 +968,190 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn fork_regular_pty_preserves_scrollback() {
+        use std::io::Read;
+        use std::os::fd::{FromRawFd, RawFd};
+        use std::os::unix::fs::PermissionsExt;
+
+        const CHILD: &str = "PI_FORK_REGULAR_PTY_CHILD";
+        if let Some(companion) = std::env::var_os(CHILD) {
+            let _ = run(Path::new(&companion), &[]);
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("companion.py");
+        std::fs::write(&script, r##"#!/usr/bin/env python3
+import json,sys,time,os
+from pathlib import Path
+gate=Path(os.environ["PI_FORK_GATE"])
+for line in sys.stdin:
+    req=json.loads(line)
+    if req['type']=='get_state':
+        print(json.dumps({'type':'response','command':'get_state','success':True,'data':{'sessionId':'old-session','isStreaming':False}}),flush=True)
+    if req['type']=='get_messages':
+        def msg(text):
+            content=[{'type':'text','text':text}]
+            if text=='first-fork-history': content.append({'type':'image','mimeType':'image/png','data':'aW1hZ2U='})
+            return {'role':'user','content':content}
+        def send(session, texts):
+            print(json.dumps({'type':'response','command':'fork_at_entry','success':True,'data':{'sessionId':session,'messages':[msg(t) for t in texts]}}),flush=True)
+        print(json.dumps({'type':'response','command':'get_messages','success':True,'data':{'messages':[msg('old-unique-history')]}}),flush=True)
+        while not (gate/'first').exists(): time.sleep(.01)
+        print(json.dumps({'type':'response','command':'get_state','success':True,'data':{'sessionId':'GATE-ONE','isStreaming':False}}),flush=True)
+        time.sleep(.3)
+        send('fork-one',['first-fork-history'])
+        time.sleep(.3)
+        print(json.dumps({'type':'message_end','message':{'role':'assistant','content':[{'type':'text','text':'late-answer'}]}}),flush=True)
+        while not (gate/'second').exists(): time.sleep(.01)
+        send('fork-two',['second-fork-history'])
+        time.sleep(10)
+"##).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let system_theme = std::env::var_os("PI_FORK_TEST_SYSTEM_THEME").is_some();
+        let fullscreen = std::env::var_os("PI_FORK_TEST_FULLSCREEN").is_some();
+        let settings = json!({"tuiMode": if fullscreen { "fullscreen" } else { "regular" }, "theme": if system_theme { "system" } else { "dark" }, "terminal": {"images":false}});
+        std::fs::write(dir.path().join("settings.json"), settings.to_string()).unwrap();
+        let (mut master, mut slave): (RawFd, RawFd) = (-1, -1);
+        let mut size = libc::winsize {
+            ws_row: 30,
+            ws_col: 100,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut size,
+                )
+            },
+            0
+        );
+        let mut master = unsafe { std::fs::File::from_raw_fd(master) };
+        let slave = unsafe { std::fs::File::from_raw_fd(slave) };
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "interactive::durable::tests::fork_regular_pty_preserves_scrollback",
+            "--nocapture",
+        ])
+        .env(CHILD, &script)
+        .env("PI_FORK_GATE", dir.path())
+        .env("PI_RS_HOME", dir.path())
+        .env("TERM", "xterm-256color")
+        .stdin(Stdio::from(slave.try_clone().unwrap()))
+        .stdout(Stdio::from(slave.try_clone().unwrap()))
+        .stderr(Stdio::from(slave));
+        struct ChildGuard(std::process::Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut child = ChildGuard(cmd.spawn().unwrap());
+        use std::os::fd::AsRawFd;
+        unsafe {
+            libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK);
+        }
+        let mut output = Vec::new();
+        let mut wait_for = |needle: &[u8]| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while Instant::now() < deadline {
+                let mut bytes = [0u8; 8192];
+                match master.read(&mut bytes) {
+                    Ok(n) => output.extend_from_slice(&bytes[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(e) => panic!("PTY read: {e}"),
+                }
+                if output.windows(needle.len()).any(|w| w == needle) {
+                    return;
+                }
+            }
+            panic!("missing PTY output: {}", String::from_utf8_lossy(needle));
+        };
+        wait_for(b"old-unique-history");
+        std::thread::sleep(Duration::from_secs(2));
+        std::fs::write(dir.path().join("first"), b"go").unwrap();
+        wait_for(b"late-answer");
+        std::fs::write(dir.path().join("second"), b"go").unwrap();
+        wait_for(b"second-fork-history");
+        drop(wait_for);
+        let _ = child.0.kill();
+        let _ = child.0.wait();
+        let text = String::from_utf8_lossy(&output);
+        let old = text
+            .find("old-unique-history")
+            .expect("old transcript not rendered");
+        let first = text
+            .find("first-fork-history")
+            .expect("first fork not rendered");
+        let second = text
+            .find("second-fork-history")
+            .expect("second fork not rendered");
+        let late = text.find("late-answer").expect("late event not rendered");
+        assert!(old < first && first < late && late < second, "{text}");
+        for value in [
+            "old-unique-history",
+            "first-fork-history",
+            "late-answer",
+            "second-fork-history",
+            "1 attached image(s)",
+        ] {
+            if !fullscreen && !(system_theme && value == "old-unique-history") {
+                assert_eq!(text.matches(value).count(), 1, "duplicate {value}: {text}");
+            }
+        }
+        let boundary = text.find("GATE-ONE").expect("fork gate not rendered");
+        if fullscreen {
+            assert!(text.contains("\x1b[?1049h"), "fullscreen was not entered");
+        } else if system_theme {
+            eprintln!(
+                "system theme startup purge: {}",
+                text[..boundary].contains("\x1b[3J")
+            );
+            assert!(
+                !text[boundary..].contains("\x1b[3J"),
+                "scrollback purged after fork gate: {text}"
+            );
+        } else {
+            assert!(!text.contains("\x1b[3J"), "scrollback purged: {text}");
+        }
+    }
+
+    #[test]
+    fn fork_restarts_regular_commit_without_purging_scrollback() {
+        let mut view = View::default();
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut conversation = Conversation::default();
+        view.append("old transcript");
+        view.regular.started = true;
+        view.regular.committed = view.lines.len();
+        view.regular.committed_rows = 3;
+        view.regular.max_rows = 8;
+        for session in ["first", "second"] {
+            conversation.event(&mut view, &mut args, json!({
+                "type":"response", "command":"fork_at_entry", "success":true,
+                "data":{"sessionId":session,"messages":[{"role":"user","content":[{"type":"text","text":"fork prompt"}]}]}
+            }));
+            assert_eq!(view.regular.committed, 0);
+            assert_eq!(view.regular.committed_rows, 0);
+            assert_eq!(view.regular.max_rows, 0);
+            assert!(!view.regular.redraw);
+            assert_eq!(view.session_name.as_deref(), Some(session));
+            view.regular.committed = view.lines.len();
+            view.regular.committed_rows = 3;
+            view.regular.max_rows = 8;
+        }
+    }
 
     #[test]
     fn runtime_drives_spawned_terminal_tasks() {
