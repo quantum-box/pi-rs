@@ -555,3 +555,81 @@ fn explicit_tags_preserve_metadata_types_and_allow_separate_block_headers() {
         assert!(grants.load().is_err(), "{yaml:?}");
     }
 }
+
+#[test]
+fn implicit_block_scalars_keep_tabs_after_space_indentation() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("tabs.md");
+    let grants = TemplateReadGrants {
+        files: vec![path.clone()],
+    };
+    for newline in ["\n", "\r\n", "\r"] {
+        for (yaml, description, hint) in [
+            (
+                "description: |\n\n \tfirst\n regular",
+                "\n\tfirst\nregular\n",
+                None,
+            ),
+            (
+                "é: prefix\nouter:\n  - name: &v !!str\n      >- # note\n      \tfirst\n      normal\ndescription: *v\nargument-hint: |+\n \targ\n",
+                "\tfirst\nnormal",
+                Some("\targ\n"),
+            ),
+            (
+                "quoted: &q \"one\n \tlooks: |-\n \tend\"\nsource: &v |-\n \tfirst\nrebind: &v !!str \"replacement\"\ndescription: *v\nargument-hint: *q",
+                "replacement",
+                Some("one looks: |- end"),
+            ),
+            (
+                "source: &b !!binary |-\n \tYQ==\ndescription: *b",
+                "Body",
+                None,
+            ),
+            // Redefinition still disables the SDK's alias-key corrections.
+            (
+                "source: &a |-\n \tunused\nkey: &k description\nrebind: &a 'replacement'\n*k : 0123",
+                "0123",
+                None,
+            ),
+            (
+                "description: >-\n \tfirst\n normal\n \tlast",
+                "\tfirst\nnormal\n\tlast",
+                None,
+            ),
+        ] {
+            let input = format!("---\n{yaml}\n---\n  Body\n").replace('\n', newline);
+            std::fs::write(&path, input).unwrap();
+            let template = &grants
+                .load()
+                .unwrap_or_else(|err| panic!("{yaml:?}: {err}"))[0];
+            assert_eq!(template.description, description, "{yaml:?}");
+            assert_eq!(template.argument_hint.as_deref(), hint, "{yaml:?}");
+            assert_eq!(template.body, "Body");
+        }
+    }
+}
+
+#[test]
+fn recovering_implicit_block_tabs_preserves_frontmatter_validation() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("tabs.md");
+    let grants = TemplateReadGrants {
+        files: vec![path.clone()],
+    };
+    for yaml in [
+        "description: |\n\tbad",
+        "outer:\n  item: |\n  \tbad",
+        "description: |\n   \n \tbad",
+        "description: |2\n \tbad",
+        "description: |\n \tgood\n\tx: bad",
+        "description: |-\n          \ttoo deep for an equivalent indicator",
+        "description: \"quoted\n  example: |-\n  \tline\"\njunk:\n \tunexpected: thing",
+        "description: |-\n \tok\nrepeat: first\nrepeat: second",
+        "source: |-\n \tok\ndescription: *missing",
+        "description: |-\n \tok\nx: &a [*a]",
+        "description: |-\n \tok\nx: !<bad",
+    ] {
+        std::fs::write(&path, format!("---\n{yaml}\n---\nBody\n")).unwrap();
+        assert!(grants.load().is_err(), "{yaml:?}");
+    }
+}

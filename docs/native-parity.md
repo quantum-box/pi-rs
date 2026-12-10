@@ -1443,6 +1443,13 @@ unindented `description` and `argument-hint` keep-chomp scalars at the closing
 fence, its newline adjustment covers trailing ASCII-space-only lines. That
 adjustment has limited support for escaped keys and tags before the scalar marker.
 
+When libyaml rejects a leading content tab in an implicitly indented literal or
+folded scalar, the SDK can infer an equivalent explicit indicator from the
+scanner's block tokens and retry validation. The first content line must start
+with spaces, followed by the tab, and be one to nine spaces deeper than its
+parent. Tabs in indentation and over-indented leading blank lines remain
+errors. The SDK validates the complete repaired frontmatter with serde_yaml.
+
 After validation, the SDK uses libyaml scalar events for two metadata
 corrections. Untagged core numeric scalars such as `0123` and `1e999` do not
 supply a string description or argument hint, including when used through a
