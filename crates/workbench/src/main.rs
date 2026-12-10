@@ -492,12 +492,29 @@ impl Cli {
     }
 
     fn llama_chat_model(&self) -> Option<&operation_models::LlamaChatModel> {
-        let endpoint = self.model_endpoint_for(&self.provider, Some(&self.model));
+        self.llama_chat_model_for(&self.provider, &self.model)
+    }
+
+    fn llama_chat_model_for(
+        &self,
+        provider: &Provider,
+        model: &str,
+    ) -> Option<&operation_models::LlamaChatModel> {
         let catalog = self.llama_chat_catalog.as_ref()?;
-        catalog
-            .matches(self, &self.provider, endpoint)
-            .then(|| catalog.models.get(&self.model))
-            .flatten()
+        let endpoint = self.model_endpoint_for(provider, Some(model));
+        if catalog.matches(self, provider, endpoint) {
+            catalog.models.get(model)
+        } else {
+            None
+        }
+    }
+
+    fn uses_llama_chat_router(&self) -> bool {
+        self.provider.id() == "llama.cpp"
+            && self
+                .model_profiles
+                .llama_router(self.model_endpoint_for(&self.provider, Some(&self.model)))
+                .is_some()
     }
 
     async fn load_llama_chat_catalog(&mut self, cache_policy: operation_models::LlamaCachePolicy) {
@@ -522,6 +539,21 @@ impl Cli {
                 .await
         {
             self.llama_chat_catalog = Some(catalog);
+        }
+    }
+
+    fn load_selected_llama_chat_catalog(
+        &mut self,
+        cache_policy: operation_models::LlamaCachePolicy,
+    ) {
+        if self.uses_llama_chat_router() && self.llama_chat_model().is_none() {
+            let mut selected = self.clone();
+            if let Ok(catalog) = model_selection::discover_models(move || async move {
+                selected.load_llama_chat_catalog(cache_policy).await;
+                Ok(selected.llama_chat_catalog)
+            }) {
+                self.llama_chat_catalog = catalog;
+            }
         }
     }
 
@@ -1088,7 +1120,7 @@ impl Cli {
         thinking: Option<String>,
         source: pi_rs::ModelSelectSource,
     ) -> Result<()> {
-        let selected = self.prepare_model_change(provider, model, thinking, source)?;
+        let selected = self.prepare_model_change(provider, model, thinking, source, false)?;
         selected.record_model_selection(&mut selected.open_session()?)?;
         *self = selected;
         Ok(())
@@ -1100,6 +1132,7 @@ impl Cli {
         model: String,
         thinking: Option<String>,
         source: pi_rs::ModelSelectSource,
+        live: bool,
     ) -> Result<Self> {
         let previous_model = rpc::model_value(self, &self.provider, &self.model);
         let previous_level = self.thinking.as_deref().unwrap_or("off").to_owned();
@@ -1107,6 +1140,10 @@ impl Cli {
         selected.activate_provider(provider, Some(&model))?;
         selected.model = model;
         selected.connect_provider(&selected.provider, Some(&selected.model))?;
+        if !live {
+            selected
+                .load_selected_llama_chat_catalog(operation_models::LlamaCachePolicy::ReadWrite);
+        }
         if thinking.is_some() {
             selected.thinking = thinking;
         } else {
@@ -2971,6 +3008,9 @@ async fn execute(
         }
         args.load_llama_chat_catalog(operation_models::LlamaCachePolicy::ReadWrite)
             .await;
+        if args.uses_llama_chat_router() {
+            thinking::adjust(&mut args);
+        }
         return backend::run(args, ready).await;
     }
     if let Some(Command::Mcp { command }) = args.command.as_ref() {

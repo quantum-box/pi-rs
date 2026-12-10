@@ -6853,9 +6853,18 @@ context and output settings taking precedence. The output allowance fits the
 space remaining after the prompt. When a worker switches models, it loads limits
 for the selected router and model if they are missing from its catalog. Live
 selection keeps the worker's controls responsive while it waits for discovery.
-Live refreshes read the shared cache and keep new metadata in memory.
-Offline selection uses the credential-scoped cache. Interactive router
-management and template-based thinking discovery remain separate.
+Live refreshes and asynchronous model lists keep new metadata in memory.
+Explicit CLI discovery and idle model selection can update the shared cache.
+Loaded chat models, including models that also output decisions, get a bounded
+same-router `GET /props?model=…&autoload=false` probe. A chat template containing
+`enable_thinking` offers `off` and `medium` and sends `enable_thinking` and
+`preserve_thinking` in `chat_template_kwargs`. Sleeping, unloaded, and
+decision-only models skip this probe. Native discovery caps the template probe
+batch at two seconds and still publishes available model metadata when a probe
+fails or exceeds the time limit. It retains any previously known capability for
+that loaded model from the same credential scope.
+Offline selection uses that credential-scoped cache without probing.
+Interactive router management remains separate.
 
 A llama-server 1.0.0 router run discovered an unloaded preset and exercised
 autoload and classification via Codemode. An authenticated run verified saved endpoint and

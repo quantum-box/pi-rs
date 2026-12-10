@@ -1376,6 +1376,7 @@ pub(super) struct LlamaChatModel {
     pub id: String,
     pub context_window: u32,
     pub images: bool,
+    pub reasoning: bool,
     pub rank: Option<u8>,
     pub label: Option<String>,
 }

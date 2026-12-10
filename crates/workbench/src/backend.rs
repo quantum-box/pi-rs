@@ -1456,6 +1456,9 @@ async fn run_worker(
             args.thinking_profile = (reported_thinking || reported_reasoning.is_some())
                 .then(|| (args.model.clone(), Vec::new(), reported_reasoning));
             args.thinking = thinking;
+            if args.uses_llama_chat_router() {
+                super::thinking::adjust(&mut args);
+            }
             args.session = session;
             runtime.configure_model_options(&args, reported_thinking)?;
             model_reports_thinking = reported_thinking;
@@ -3297,6 +3300,9 @@ async fn select_live_model(
     args.thinking_profile = (reported_thinking || reported_reasoning.is_some())
         .then(|| (args.model.clone(), Vec::new(), reported_reasoning));
     args.thinking = thinking;
+    if args.uses_llama_chat_router() {
+        super::thinking::adjust(&mut args);
+    }
     let adapter = runtime::model_client(&args, reported_thinking, true)?;
     let selection = Arc::new(pi_rs::LiveModelSelection {
         adapter: Arc::new(adapter.clone()),

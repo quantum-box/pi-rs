@@ -1,5 +1,6 @@
 use super::{
-    Api, Configured, Cost, Entry, LlamaCachePolicy, RESPONSE_LIMIT, llama_cpp, operation_endpoints,
+    Api, Configured, Cost, Entry, Kind, LlamaCachePolicy, RESPONSE_LIMIT, llama_cpp,
+    operation_endpoints,
 };
 use crate::model_auth::{Credential, Keys, valid_key};
 
@@ -9,6 +10,7 @@ use std::{
     time::Duration,
 };
 
+use futures_util::{StreamExt, stream};
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -20,6 +22,12 @@ const TIMEOUT: Duration = Duration::from_secs(2);
 #[derive(Deserialize)]
 struct Models {
     data: Vec<Model>,
+}
+
+#[derive(Deserialize)]
+struct ModelProps {
+    #[serde(default)]
+    chat_template: Value,
 }
 
 #[derive(Deserialize)]
@@ -123,6 +131,7 @@ impl Model {
             decisions,
             text_output,
             image_input,
+            template_reasoning: cached.and_then(|model| model.template_reasoning),
             presentation,
         }
     }
@@ -212,11 +221,17 @@ struct Classifier {
     text_output: bool,
     #[serde(default)]
     image_input: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    template_reasoning: Option<bool>,
     #[serde(default)]
     presentation: Presentation,
 }
 
 impl Classifier {
+    fn is_chat(&self) -> bool {
+        !self.decisions || self.text_output
+    }
+
     fn entry(self, root: &Url) -> Option<Entry> {
         let api = if self.decisions {
             Api::SystemOne
@@ -310,11 +325,18 @@ pub(super) async fn catalogue(
     key: Option<&str>,
     cache: PathBuf,
 ) -> Vec<Entry> {
-    router_models(client, root, key, cache, LlamaCachePolicy::ReadWrite)
-        .await
-        .into_iter()
-        .filter_map(|model| model.entry(root))
-        .collect()
+    router_models(
+        client,
+        root,
+        key,
+        cache,
+        LlamaCachePolicy::ReadWrite,
+        Kind::Classifier,
+    )
+    .await
+    .into_iter()
+    .filter_map(|model| model.entry(root))
+    .collect()
 }
 
 pub(super) async fn chat_catalogue(
@@ -324,14 +346,15 @@ pub(super) async fn chat_catalogue(
     cache: PathBuf,
     cache_policy: LlamaCachePolicy,
 ) -> Vec<super::LlamaChatModel> {
-    router_models(client, root, key, cache, cache_policy)
+    router_models(client, root, key, cache, cache_policy, Kind::Chat)
         .await
         .into_iter()
-        .filter(|model| !model.decisions || model.text_output)
+        .filter(Classifier::is_chat)
         .map(|model| super::LlamaChatModel {
             id: model.id,
             context_window: model.context_window,
             images: model.image_input,
+            reasoning: model.template_reasoning.unwrap_or(false),
             rank: model.presentation.rank,
             label: model.presentation.label,
         })
@@ -344,6 +367,7 @@ async fn router_models(
     key: Option<&str>,
     cache: PathBuf,
     cache_policy: LlamaCachePolicy,
+    kind: Kind,
 ) -> Vec<Classifier> {
     if key.is_some_and(|key| !valid_key(key)) {
         return Vec::new();
@@ -356,7 +380,7 @@ async fn router_models(
     let scope = format!("{:x}", fingerprint.finalize());
     let stored = cached(&cache, &scope).await.unwrap_or_default();
     let refreshed = match client {
-        Some(client) => discover(client, root, key, &stored).await,
+        Some(client) => discover(client, root, key, &stored, kind).await,
         None => None,
     };
     let classifiers = match refreshed {
@@ -404,14 +428,15 @@ async fn discover(
     root: &Url,
     key: Option<&str>,
     stored: &[Classifier],
+    kind: Kind,
 ) -> Option<Vec<Classifier>> {
-    let models = get_json::<Models>(client, root, "models", key).await?;
+    let models = get_json::<Models>(client, llama_cpp::endpoint(root, "models"), key).await?;
     let autoload = if models
         .data
         .iter()
         .any(|model| model.status.value == "unloaded")
     {
-        get_json::<Value>(client, root, "props", key)
+        get_json::<Value>(client, llama_cpp::endpoint(root, "props"), key)
             .await
             .is_some_and(|props| props["models_autoload"] == true)
     } else {
@@ -442,33 +467,61 @@ async fn discover(
                 )
             })
     });
-    Some(
-        selectable
-            .into_iter()
-            .map(|(model, presentation)| {
-                let cached = cached_models.get(model.id.as_str()).copied();
-                model.classifier(cached, presentation)
-            })
-            .collect(),
-    )
+    let mut seen = BTreeSet::new();
+    let models = selectable.into_iter().filter_map(|(model, presentation)| {
+        if model.id.trim().is_empty() || model.id.len() > 256 || !seen.insert(model.id.clone()) {
+            return None;
+        }
+        let loaded = model.status.value == "loaded";
+        let cached = cached_models.get(model.id.as_str()).copied();
+        let mut model = model.classifier(cached, presentation);
+        let probe = loaded && model.is_chat();
+        if !probe {
+            model.template_reasoning = None;
+        }
+        Some((probe, model))
+    });
+    if !matches!(kind, Kind::Chat) {
+        return Some(models.map(|(_, model)| model).collect());
+    }
+    let mut models: Vec<_> = models.collect();
+    // Keep both concurrency and the time spent on the optional probes bounded.
+    let probes = stream::iter(models.iter_mut().filter(|(probe, _)| *probe)).for_each_concurrent(
+        4,
+        |(_, model)| async {
+            let mut endpoint = llama_cpp::endpoint(root, "props");
+            endpoint
+                .query_pairs_mut()
+                .append_pair("model", &model.id)
+                .append_pair("autoload", "false");
+            if let Some(props) = get_json::<ModelProps>(client, endpoint, key).await {
+                model.template_reasoning = Some(
+                    props
+                        .chat_template
+                        .as_str()
+                        .is_some_and(|template| template.contains("enable_thinking")),
+                );
+            }
+        },
+    );
+    let _ = tokio::time::timeout(TIMEOUT, probes).await;
+    Some(models.into_iter().map(|(_, model)| model).collect())
 }
 
 async fn get_json<T: serde::de::DeserializeOwned>(
     client: &Client,
-    root: &Url,
-    route: &str,
+    endpoint: Url,
     key: Option<&str>,
 ) -> Option<T> {
-    let mut request = client
-        .get(llama_cpp::endpoint(root, route))
-        .timeout(TIMEOUT);
+    let mut request = client.get(endpoint).timeout(TIMEOUT);
     if let Some(key) = key {
         request = request.bearer_auth(key);
     }
-    let mut response = request.send().await.ok()?.error_for_status().ok()?;
-    if response
-        .content_length()
-        .is_some_and(|size| size > RESPONSE_LIMIT as u64)
+    let mut response = request.send().await.ok()?;
+    if !response.status().is_success()
+        || response
+            .content_length()
+            .is_some_and(|size| size > RESPONSE_LIMIT as u64)
     {
         return None;
     }

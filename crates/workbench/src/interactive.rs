@@ -774,6 +774,7 @@ enum ModelListIntent {
 struct DiscoveredModelNames {
     models: Vec<String>,
     provider_count: Option<usize>,
+    llama_chat: Option<std::sync::Arc<super::operation_models::LlamaChatCatalog>>,
 }
 
 struct ModelDiscovery {
@@ -3771,6 +3772,9 @@ impl View {
         let mut selected = self.model_choice(args).clone();
         selected.settings = args.settings.clone();
         selected.model_scope.clone_from(&args.model_scope);
+        selected
+            .llama_chat_catalog
+            .clone_from(&args.llama_chat_catalog);
         selected.selection_events.clear();
         selected
     }
@@ -7388,8 +7392,12 @@ pub(super) async fn run(
                 Ok(Ok(DiscoveredModelNames {
                     models,
                     provider_count,
+                    llama_chat,
                 })) => {
                     view.model_list = None;
+                    if let Some(catalog) = llama_chat {
+                        args.llama_chat_catalog = Some(catalog);
+                    }
                     if provider_count.is_some() {
                         view.footer_data.catalog_provider_count = provider_count;
                     }
@@ -9963,6 +9971,7 @@ fn select_model(
             selection.model,
             selection.thinking,
             pi_rs::ModelSelectSource::Set,
+            true,
         )?;
         let persist = save_default.then_some(SelectionDefault::Model);
         return view.stage_model_choice(worker, selected, status, persist);
@@ -10060,6 +10069,7 @@ fn cycle_model(
             choice.model,
             choice.thinking,
             pi_rs::ModelSelectSource::Cycle,
+            true,
         )?;
         let status = model_cycle_status(&selected);
         return view.stage_model_choice(worker, selected, status, None);
@@ -10567,7 +10577,11 @@ fn start_model_picker(args: &Cli, view: &mut View, intent: ModelListIntent) {
                 .enable_all()
                 .build()?;
             let (catalogs, provider_count) =
-                match runtime.block_on(super::model_selection::catalogs(&args, false)) {
+                match runtime.block_on(super::model_selection::catalogs_with_llama_cache(
+                    &args,
+                    false,
+                    super::operation_models::LlamaCachePolicy::ReadOnly,
+                )) {
                     Ok(catalogs) => {
                         let provider_count =
                             super::model_selection::available_provider_count(&catalogs);
@@ -10576,6 +10590,9 @@ fn start_model_picker(args: &Cli, view: &mut View, intent: ModelListIntent) {
                     Err(_) if thinking => (Vec::new(), None),
                     Err(error) => return Err(error),
                 };
+            let llama_chat = catalogs
+                .iter()
+                .find_map(|catalog| catalog.llama_chat.clone());
             let mut models: Vec<_> = catalogs
                 .into_iter()
                 .flat_map(|catalog| {
@@ -10593,6 +10610,7 @@ fn start_model_picker(args: &Cli, view: &mut View, intent: ModelListIntent) {
             Ok(DiscoveredModelNames {
                 models,
                 provider_count,
+                llama_chat,
             })
         })();
         let _ = sender.send(result);
@@ -11947,6 +11965,9 @@ fn apply_session(args: &mut Cli, view: &mut View, mut next: Cli) -> Result<()> {
 async fn prepare_initial_session_async(mut args: Cli) -> Result<Cli> {
     if std::mem::take(&mut args.terminal_resume) {
         let mut session = args.open_session()?;
+        args.restore_session_model(&session)?;
+        args.load_llama_chat_catalog(super::operation_models::LlamaCachePolicy::ReadWrite)
+            .await;
         initialize_open_session(&mut args, &mut session)?;
         return Ok(args);
     }
@@ -11959,6 +11980,8 @@ async fn prepare_initial_session_async(mut args: Cli) -> Result<Cli> {
     let mut args = receiver
         .await
         .map_err(|_| Error::Config("workspace discovery stopped".into()))??;
+    args.load_llama_chat_catalog(super::operation_models::LlamaCachePolicy::ReadWrite)
+        .await;
     initialize_session(&mut args)?;
     Ok(args)
 }
@@ -12938,6 +12961,7 @@ mod tests {
                 "after".into(),
                 None,
                 pi_rs::ModelSelectSource::Cycle,
+                true,
             )
             .unwrap();
         assert_eq!(selected.thinking.as_deref(), Some("high"));
@@ -16588,6 +16612,7 @@ exit {exit}
                 .send(Ok(super::DiscoveredModelNames {
                     models: vec!["stale".into()],
                     provider_count: Some(1),
+                    llama_chat: None,
                 }))
                 .is_err()
         );

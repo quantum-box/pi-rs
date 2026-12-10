@@ -49,6 +49,10 @@ pub(super) fn run(
     drop(session);
     let reported_settings = args.settings.diagnostics().to_vec();
     interactive::restore_workspace_cancellable(&mut args, &cancelled)?;
+    args.load_selected_llama_chat_catalog(super::operation_models::LlamaCachePolicy::ReadWrite);
+    if args.uses_llama_chat_router() {
+        super::thinking::adjust(&mut args);
+    }
     for warning in args.settings.diagnostics() {
         if !reported_settings.contains(warning) {
             eprintln!("{warning}");
@@ -1951,24 +1955,30 @@ fn command_cancellable(
             if model.is_empty() {
                 return Err(not_found());
             }
-            let value = if args
+            let (value, llama_chat) = if args
                 .model_profiles
                 .model_ids(&provider)
                 .iter()
                 .any(|id| id == model)
             {
-                model_value(args, &provider, model)
+                (model_value(args, &provider, model), None)
             } else {
                 let generation = next_model_generation(args);
                 let current = args.clone();
                 let selected = provider.clone();
                 let candidate = model.to_owned();
-                discover_models(move || async move {
+                super::model_selection::discover_models(move || async move {
                     let probe = current.allow_endpoint_probes(current.endpoint_for(&selected));
-                    if !probe {
+                    let generated_router = selected.id() == "llama.cpp"
+                        && current
+                            .model_profiles
+                            .llama_router(current.endpoint_for(&selected))
+                            .is_some();
+                    if !probe && !generated_router {
                         return Ok(None);
                     }
-                    let catalog = super::model_selection::catalog(&current, selected, true).await?;
+                    let catalog =
+                        super::model_selection::catalog(&current, selected, probe).await?;
                     if !catalog.models.contains(&candidate) {
                         return Ok(None);
                     }
@@ -1996,13 +2006,16 @@ fn command_cancellable(
                         metadata,
                         &mut model,
                     );
-                    Ok(Some(model_with_input_details(
-                        model,
-                        details.get(&candidate),
+                    Ok(Some((
+                        model_with_input_details(model, details.get(&candidate)),
+                        catalog.llama_chat,
                     )))
                 })?
                 .ok_or_else(not_found)?
             };
+            if let Some(catalog) = llama_chat {
+                args.llama_chat_catalog = Some(catalog);
+            }
             args.change_model(
                 provider,
                 model.to_owned(),
@@ -2313,6 +2326,9 @@ fn model_value_without_cache(args: &Cli, provider: &super::Provider, model: &str
         .unwrap_or(model);
     let adapter = args.model_profiles.model_adapter(provider, model);
     let mut value = json!({"id":model,"name":name,"provider":provider.id(),"api":adapter.api()});
+    if let Some(router) = args.llama_chat_model_for(provider, model) {
+        value["reasoning"] = json!(router.reasoning);
+    }
     if let Some(configured) = configured {
         configured.apply_catalog_metadata(&mut value);
         if let Some(input) = configured.input_modalities() {
@@ -2559,8 +2575,13 @@ fn available_models_at(
         return Ok((args.model_scope.clone(), Vec::new()));
     }
     let args = args.clone();
-    discover_models(move || async move {
-        let mut catalogs = super::model_selection::catalogs(&args, false).await?;
+    super::model_selection::discover_models(move || async move {
+        let mut catalogs = super::model_selection::catalogs_with_llama_cache(
+            &args,
+            false,
+            super::operation_models::LlamaCachePolicy::ReadOnly,
+        )
+        .await?;
         if !include_details {
             catalogs.sort_by_key(|catalog| {
                 args.model_profiles
@@ -2626,19 +2647,6 @@ fn model_with_input_details(model: Value, details: Option<&pi_rs::ollama::ModelD
         };
     }
     model
-}
-
-fn discover_models<T: Send + 'static, F: std::future::Future<Output = Result<T>>>(
-    query: impl FnOnce() -> F + Send + 'static,
-) -> Result<T> {
-    std::thread::spawn(move || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(query())
-    })
-    .join()
-    .map_err(|_| Error::Config("model discovery worker stopped".into()))?
 }
 
 fn session_name(request: &Value) -> Result<String> {

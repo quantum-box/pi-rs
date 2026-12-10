@@ -1538,11 +1538,17 @@ impl Client {
                 let compatibility = args
                     .model_profiles
                     .chat_compatibility(&args.provider, configured.as_ref());
+                let reasoning = super::thinking::adopted_reasoning(args);
+                let compatibility = if args.uses_llama_chat_router() && reasoning == Some(true) {
+                    compatibility.with_qwen_chat_template()
+                } else {
+                    compatibility
+                };
                 let default_mistral_strict =
                     mistral && compatibility.supports_strict_mode().is_none();
                 let client = client.with_chat_compatibility(
                     compatibility,
-                    super::thinking::adopted_reasoning(args),
+                    reasoning,
                     thinking.is_some_and(|level| level != "off"),
                     configured
                         .as_ref()
