@@ -3064,7 +3064,20 @@ impl Registry {
         session: &mut crate::Session,
         timeout: std::time::Duration,
         observer: &mut crate::Observer<'_>,
+        on_error: impl FnMut(&str, &str),
+    ) -> Result<Vec<ExtensionResources>> {
+        self.discover_resources_in_session_scoped(event, session, timeout, observer, on_error, None)
+            .await
+    }
+
+    pub(crate) async fn discover_resources_in_session_scoped(
+        &self,
+        event: &ResourceDiscoveryEvent,
+        session: &mut crate::Session,
+        timeout: std::time::Duration,
+        observer: &mut crate::Observer<'_>,
         mut on_error: impl FnMut(&str, &str),
+        control: Option<(&crate::sdk::SessionControl, &crate::CancellationToken)>,
     ) -> Result<Vec<ExtensionResources>> {
         let states = session.extension_states();
         let mut result = Vec::new();
@@ -3073,22 +3086,37 @@ impl Registry {
             .iter()
             .filter(|item| item.handles_resource_discovery())
         {
-            let (sender, incoming) = tokio::sync::mpsc::channel(32);
-            let (entry_sender, entries) = tokio::sync::mpsc::channel(32);
-            let host = Arc::new(SessionEntryHost {
-                messages: Arc::new(crate::agent::LifecycleMessageHost {
-                    sender,
-                    idle: true,
-                    classifier: self.classifier.clone(),
-                }),
-                entries: entry_sender,
-            });
-            let future = platform_time::timeout(
-                timeout,
-                extension.discover_resources_with_host(event, states.get(extension.id()), host),
-            );
-            let outcome =
-                drive_session_entry_callback(session, observer, incoming, entries, future).await?;
+            let discover = |host| {
+                platform_time::timeout(
+                    timeout,
+                    extension.discover_resources_with_host(event, states.get(extension.id()), host),
+                )
+            };
+            let outcome = if let Some((control, cancellation)) = control {
+                control
+                    .run_scoped_idle_callback(
+                        session,
+                        &states,
+                        self.classifier.clone(),
+                        cancellation,
+                        observer,
+                        discover,
+                    )
+                    .await?
+            } else {
+                let (sender, incoming) = tokio::sync::mpsc::channel(32);
+                let (entry_sender, entries) = tokio::sync::mpsc::channel(32);
+                let host = Arc::new(SessionEntryHost {
+                    messages: Arc::new(crate::agent::LifecycleMessageHost {
+                        sender,
+                        idle: true,
+                        classifier: self.classifier.clone(),
+                    }),
+                    entries: entry_sender,
+                });
+                drive_session_entry_callback(session, observer, incoming, entries, discover(host))
+                    .await?
+            };
             match outcome {
                 Ok(Ok(resources)) => result.push(ExtensionResources {
                     extension_id: extension.id().into(),

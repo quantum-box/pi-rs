@@ -8757,6 +8757,24 @@ host controls settings, load order, and which executable candidates to pass
 to the loader. Pi's default resource loader discovers project and package
 extensions automatically.
 
+### Native SDK extension resource discovery
+
+Hosts can invoke `AgentSession::discover_extension_resources` for an idle
+SDK session and keep the returned skill, prompt-template and theme paths with
+their extension IDs and source paths. Discovery uses the session's extension
+state, supports startup and reload reasons, and records custom messages and
+entries using the existing lifecycle journal. The Workbench SDK resolves
+proposals against the event workspace and an explicit home path, with an
+individual diagnostic for a malformed path. This step performs no filesystem
+reads. The host selects file or directory grants and combines them with its
+direct and package resources. These grants include symlink targets as in the
+normal resource factory.
+
+Upstream Pi extends the default loader with the paths returned by the active
+extension runner and rebuilds the prompt. Native SDK hosts authorize paths,
+keep the transient provenance and apply the new snapshot themselves.
+[Pinned Pi resource discovery](https://github.com/earendil-works/pi/blob/0483b4a8b3fb5188731ffc6c953a319cb372638a/packages/coding-agent/src/core/agent-session.ts#L3517-L3558)
+
 ### Combined native SDK resource snapshots
 
 `pi_rs_workbench::resource_factory::ResourceFactory` loads system prompts,
