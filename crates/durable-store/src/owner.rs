@@ -270,57 +270,105 @@ impl OwnedStore {
 pub fn reclaim_existing_sqlite_pages(
     path: impl AsRef<Path>,
 ) -> Result<SqliteSpaceReclamation, OwnerError> {
-    use rusqlite::{Connection, OpenFlags};
-
-    fn reclaim(db: &Path) -> Result<SqliteSpaceReclamation, crate::Error> {
-        let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    fn open_and_validate(
+        db: &Path,
+        flags: rusqlite::OpenFlags,
+    ) -> Result<rusqlite::Connection, crate::Error> {
+        let conn = rusqlite::Connection::open_with_flags(db, flags)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        let is_durable: bool = conn.query_row(
-            "SELECT COUNT(*) = 4 FROM sqlite_schema WHERE type='table' AND name IN
-             ('durable_store_entries', 'durable_store_meta', 'durable_commit_meta',
-              'durable_document_history')",
-            [],
-            |row| row.get(0),
-        )?;
-        if !is_durable {
-            return Err(crate::Error::InvalidSnapshot);
-        }
-
-        let protected: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table'
-             AND name='durable_graph_protocol')",
-            [],
-            |row| row.get(0),
-        )?;
-        if protected {
-            #[cfg(not(feature = "experimental-graph-revision"))]
-            return Err(crate::Error::IncompatibleGraphProtocol);
-            #[cfg(feature = "experimental-graph-revision")]
-            {
-                let version: i64 = conn.query_row(
-                    "SELECT version FROM durable_graph_protocol WHERE id=1",
-                    [],
-                    |row| row.get(0),
-                )?;
-                if version != 4 {
-                    return Err(crate::Error::IncompatibleGraphProtocol);
-                }
-            }
-        }
-        let mode: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
-        if !mode.eq_ignore_ascii_case("wal") {
-            return Err(crate::Error::InvalidSnapshot);
-        }
-
-        conn.execute_batch("PRAGMA synchronous=FULL")?;
-        reclaim_sqlite_pages(&conn)
+        validate_reclamation_database(&conn)?;
+        Ok(conn)
     }
 
     let path = path.as_ref();
     validate_file(path, false)?;
+    // Reject unrelated files before creating the permanent scheduler lock.
+    drop(open_and_validate(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?);
+
     let (db, _lock) = acquire_owner_lock(path)?;
     validate_file(&db, false)?;
-    Ok(reclaim(&db)?)
+    let conn = open_and_validate(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    conn.execute_batch("PRAGMA synchronous=FULL")
+        .map_err(crate::Error::from)?;
+    Ok(reclaim_sqlite_pages(&conn)?)
+}
+
+#[cfg(unix)]
+fn validate_reclamation_database(conn: &rusqlite::Connection) -> Result<(), crate::Error> {
+    for (table, signature) in [
+        (
+            "durable_store_entries",
+            "key:BLOB:1,value:BLOB:0,version:INTEGER:0",
+        ),
+        ("durable_store_meta", "id:INTEGER:1,version:INTEGER:0"),
+        (
+            "durable_commit_meta",
+            "id:INTEGER:1,sequence:INTEGER:0,legacy_version:INTEGER:0",
+        ),
+        (
+            "durable_document_history",
+            "key:BLOB:1,revision:INTEGER:2,value:BLOB:0,version:INTEGER:0",
+        ),
+    ] {
+        let actual: Option<String> = conn.query_row(
+            "SELECT group_concat(name || ':' || upper(type) || ':' || pk)
+             FROM (SELECT name, type, pk FROM pragma_table_info(?1)
+                   WHERE EXISTS (SELECT 1 FROM sqlite_schema WHERE name=?1 AND type='table')
+                   ORDER BY cid)",
+            [table],
+            |row| row.get(0),
+        )?;
+        if actual.as_deref() != Some(signature) {
+            return Err(crate::Error::InvalidSnapshot);
+        }
+    }
+    let durable_metadata: bool = conn.query_row(
+        "SELECT
+             EXISTS (SELECT 1 FROM durable_store_meta
+                     WHERE id=1 AND typeof(version)='integer' AND version >= 0)
+         AND EXISTS (SELECT 1 FROM durable_commit_meta WHERE id=1
+                     AND typeof(sequence)='integer' AND sequence >= 0
+                     AND typeof(legacy_version)='integer' AND legacy_version >= 0)
+         AND (SELECT COUNT(*) FROM pragma_table_list
+              WHERE schema='main' AND wr=1
+              AND name IN ('durable_store_entries', 'durable_document_history')) = 2",
+        [],
+        |row| row.get(0),
+    )?;
+    if !durable_metadata {
+        return Err(crate::Error::InvalidSnapshot);
+    }
+
+    let protected: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table'
+         AND name='durable_graph_protocol')",
+        [],
+        |row| row.get(0),
+    )?;
+    if protected {
+        #[cfg(not(feature = "experimental-graph-revision"))]
+        return Err(crate::Error::IncompatibleGraphProtocol);
+        #[cfg(feature = "experimental-graph-revision")]
+        {
+            let version: i64 = conn.query_row(
+                "SELECT version FROM durable_graph_protocol WHERE id=1",
+                [],
+                |row| row.get(0),
+            )?;
+            if version != 4 {
+                return Err(crate::Error::IncompatibleGraphProtocol);
+            }
+            crate::validate_graph_protocol_guard(conn, version)?;
+        }
+    }
+    let mode: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        return Err(crate::Error::InvalidSnapshot);
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
