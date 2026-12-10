@@ -40,6 +40,8 @@ pub use crate::mcp_provider_auth::TokenResolver;
 use crate::mcp_resource_compat::ResourceCompatibility;
 use crate::process_cleanup::Children;
 
+mod server_summary;
+
 /// Validate the URL before storing or connecting to a streamable HTTP server.
 pub fn validate_server_url(url: &str) -> Result<()> {
     let parsed = reqwest_mcp::Url::parse(url)
@@ -1174,17 +1176,11 @@ impl McpExtension {
                 }));
             }
         }
-        let description = config
-            .description
-            .or_else(|| {
-                catalog.instructions.as_deref().and_then(|instructions| {
-                    instructions
-                        .lines()
-                        .find(|line| !line.trim().is_empty())
-                        .map(str::to_owned)
-                })
-            })
-            .unwrap_or_default();
+        let description = server_summary::summarize(
+            config.description.as_deref(),
+            catalog.instructions.as_deref(),
+        )
+        .to_owned();
         Self {
             id: format!("mcp-{}", normalize(&name)),
             tools,
