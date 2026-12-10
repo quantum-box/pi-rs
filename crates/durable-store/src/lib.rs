@@ -2186,6 +2186,78 @@ impl Store {
         Ok(())
     }
 
+    /// Visit current values put under `prefix` after `boundary`, from one read
+    /// snapshot. Returns the snapshot's put version, or `None` if the recorded
+    /// history is incomplete and the caller must perform a full scan. No
+    /// callback runs on an incomplete history. Deletes are not recorded: callers
+    /// must separately check previously observed keys in the same snapshot.
+    /// The callback must not re-enter this Store. Values are length checked
+    /// before allocation. The caller must stage callback results until this
+    /// method succeeds; a later row can still fail. This does not cover raw
+    /// writes bypassing Store's
+    /// version protocol, and must not be used as evidence against such writes.
+    #[cfg(test)]
+    fn visit_current_prefix_puts_bounded<E>(
+        &self,
+        prefix: &[u8],
+        boundary: u64,
+        max_key_bytes: usize,
+        max_value_bytes: usize,
+        mut visit: impl FnMut(Vec<u8>, Entry) -> Result<(), E>,
+    ) -> Result<Option<u64>, E>
+    where
+        E: From<Error>,
+    {
+        if prefix.is_empty() || max_key_bytes < prefix.len() || max_value_bytes == 0 {
+            return Err(Error::InvalidSnapshot.into());
+        }
+        let key_cap = i64::try_from(max_key_bytes).map_err(|_| E::from(Error::InvalidSnapshot))?;
+        let value_cap =
+            i64::try_from(max_value_bytes).map_err(|_| E::from(Error::InvalidSnapshot))?;
+        let mut conn = self
+            .connection
+            .lock()
+            .map_err(|_| E::from(Error::LockPoisoned))?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(|e| E::from(Error::from(e)))?;
+        let (current, legacy): (u64, u64) = tx.query_row(
+            "SELECT s.version,c.legacy_version FROM durable_store_meta s CROSS JOIN durable_commit_meta c WHERE s.id=1 AND c.id=1", [], |r| Ok((r.get(0)?, r.get(1)?))
+        ).map_err(|e| E::from(Error::from(e)))?;
+        if boundary > current || boundary < legacy {
+            return Ok(None);
+        }
+        let count: u64 = tx.query_row(
+            "SELECT count(DISTINCT version) FROM durable_commit_versions INDEXED BY durable_commit_versions_by_version WHERE version>?1 AND version<=?2",
+            params![boundary, current], |r| r.get(0),
+        ).map_err(|e| E::from(Error::from(e)))?;
+        if count != current - boundary {
+            return Ok(None);
+        }
+        let end = prefix_end(prefix);
+        {
+            let sql = "SELECT CASE WHEN length(e.key)<=?5 THEN e.key END, CASE WHEN length(e.value)<=?6 THEN e.value END, e.version FROM durable_commit_versions v INDEXED BY durable_commit_versions_by_version JOIN durable_store_entries e ON e.key=v.key AND e.version=v.version WHERE v.version>?1 AND v.version<=?2 AND v.key>=?3 AND (?4 IS NULL OR v.key<?4) ORDER BY v.version";
+            let mut stmt = tx.prepare(sql).map_err(|e| E::from(Error::from(e)))?;
+            let mut rows = stmt
+                .query(params![boundary, current, prefix, end, key_cap, value_cap])
+                .map_err(|e| E::from(Error::from(e)))?;
+            while let Some(row) = rows.next().map_err(|e| E::from(Error::from(e)))? {
+                let key = row
+                    .get::<_, Option<Vec<u8>>>(0)
+                    .map_err(|e| E::from(Error::from(e)))?
+                    .ok_or_else(|| E::from(Error::InvalidSnapshot))?;
+                let value = row
+                    .get::<_, Option<Vec<u8>>>(1)
+                    .map_err(|e| E::from(Error::from(e)))?
+                    .ok_or_else(|| E::from(Error::InvalidSnapshot))?;
+                let version = row.get(2).map_err(|e| E::from(Error::from(e)))?;
+                visit(key, Entry { value, version })?;
+            }
+        }
+        tx.commit().map_err(|e| E::from(Error::from(e)))?;
+        Ok(Some(current))
+    }
+
     /// Read multiple key ranges from one SQLite snapshot.
     pub fn list_prefixes(&self, prefixes: &[&[u8]]) -> Result<Vec<(Vec<u8>, Entry)>, Error> {
         let mut conn = self.connection.lock().map_err(|_| Error::LockPoisoned)?;
@@ -3420,6 +3492,151 @@ fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod document_history_tests {
     use super::*;
+
+    #[test]
+    fn indexed_current_puts_share_snapshot_and_handle_recreation_and_gaps() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let store = Store::open(&path).unwrap();
+        let other = Store::open(&path).unwrap();
+        let put = |s: &Store, key: &[u8], value: &[u8]| {
+            s.commit(
+                &[],
+                &[Mutation::Put {
+                    key: key.to_vec(),
+                    value: value.to_vec(),
+                }],
+            )
+            .unwrap()
+        };
+        put(&store, b"p/a", b"first");
+        let boundary = store.put_version().unwrap();
+        store
+            .commit(
+                &[],
+                &[Mutation::Delete {
+                    key: b"p/a".to_vec(),
+                }],
+            )
+            .unwrap();
+        put(&store, b"p/a", b"recreated");
+        put(&store, b"p/b", b"before");
+        put(&store, b"other", b"ignored");
+        let mut seen = Vec::new();
+        let next = store
+            .visit_current_prefix_puts_bounded(
+                b"p/",
+                boundary,
+                32,
+                32,
+                |key, entry| -> Result<(), Error> {
+                    if key == b"p/a" {
+                        put(&other, b"p/b", b"after");
+                    }
+                    seen.push((key, entry.value));
+                    Ok(())
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            seen,
+            vec![
+                (b"p/a".to_vec(), b"recreated".to_vec()),
+                (b"p/b".to_vec(), b"before".to_vec())
+            ]
+        );
+        seen.clear();
+        store
+            .visit_current_prefix_puts_bounded(
+                b"p/",
+                next,
+                32,
+                32,
+                |key, entry| -> Result<(), Error> {
+                    seen.push((key, entry.value));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(seen, vec![(b"p/b".to_vec(), b"after".to_vec())]);
+        let before_gap = store.put_version().unwrap();
+        put(&other, b"unrelated", b"value");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute(
+            "DELETE FROM durable_commit_versions WHERE version=?1",
+            [before_gap + 1],
+        )
+        .unwrap();
+        let mut called = false;
+        assert_eq!(
+            store
+                .visit_current_prefix_puts_bounded(
+                    b"p/",
+                    before_gap,
+                    32,
+                    32,
+                    |_, _| -> Result<(), Error> {
+                        called = true;
+                        Ok(())
+                    }
+                )
+                .unwrap(),
+            None
+        );
+        assert!(!called);
+    }
+
+    #[test]
+    fn indexed_current_puts_apply_bounds_and_do_not_report_deletes() {
+        let store = Store::memory().unwrap();
+        let boundary = store.put_version().unwrap();
+        store
+            .commit(
+                &[],
+                &[Mutation::Put {
+                    key: b"p/a".to_vec(),
+                    value: vec![0; 64],
+                }],
+            )
+            .unwrap();
+        let err = store
+            .visit_current_prefix_puts_bounded(
+                b"p/",
+                boundary,
+                32,
+                16,
+                |_, _| -> Result<(), Error> { panic!("oversized value was delivered") },
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidSnapshot));
+        let after_put = store.put_version().unwrap();
+        store
+            .commit(
+                &[],
+                &[Mutation::Delete {
+                    key: b"p/a".to_vec(),
+                }],
+            )
+            .unwrap();
+        let mut called = false;
+        assert_eq!(
+            store
+                .visit_current_prefix_puts_bounded(
+                    b"p/",
+                    after_put,
+                    32,
+                    16,
+                    |_, _| -> Result<(), Error> {
+                        called = true;
+                        Ok(())
+                    }
+                )
+                .unwrap(),
+            Some(after_put)
+        );
+        assert!(!called);
+    }
 
     #[test]
     fn streaming_prefixes_share_snapshot_during_concurrent_write() {
