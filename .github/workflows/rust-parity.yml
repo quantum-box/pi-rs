@@ -120,6 +120,9 @@ jobs:
           cargo +1.89.0 test --locked -p pi-rs-workbench --test terminal -- --list |
             grep -Fx 'durable_real_companion_tree_fork_preserves_regular_scrollback: test'
           cargo +1.89.0 test --locked -p pi-rs-workbench --test terminal -- --exact durable_real_companion_tree_fork_preserves_regular_scrollback
+          cargo +1.89.0 test --locked -p pi-rs-workbench --test terminal -- --list |
+            grep -Fx 'durable_real_companion_tree_fork_preserves_image: test'
+          cargo +1.89.0 test --locked -p pi-rs-workbench --test terminal -- --exact durable_real_companion_tree_fork_preserves_image
       - name: Test native SDK host example
         run: |
           cargo +1.89.0 test --locked --example native_sdk_host

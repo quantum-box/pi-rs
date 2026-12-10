@@ -724,6 +724,15 @@ fn spawn_child_pty(command: &mut Command) -> (File, File, Process) {
 // Workbench alone does not build pi-rs-durable; enabling the case without a
 // companion is an error, not a skipped test.
 fn durable_real_companion_tree_fork_preserves_regular_scrollback() {
+    durable_real_companion_tree_fork(false);
+}
+
+fn durable_real_companion_tree_fork_preserves_image() {
+    durable_real_companion_tree_fork(true);
+}
+
+fn durable_real_companion_tree_fork(with_image: bool) {
+    use base64::Engine;
     use serde_json::{Value, json};
     use std::sync::mpsc;
 
@@ -738,7 +747,7 @@ fn durable_real_companion_tree_fork_preserves_regular_scrollback() {
     std::fs::create_dir_all(&home).unwrap();
     std::fs::write(
         home.join("settings.json"),
-        json!({"tuiMode":"regular","quietStartup":true,"theme":"dark","terminal":{"images":false}})
+        json!({"tuiMode":"regular","quietStartup":true,"theme":"dark","terminal":{"images":if with_image { json!("kitty") } else { json!(false) },"showImages":true}})
             .to_string(),
     )
     .unwrap();
@@ -824,8 +833,23 @@ fn durable_real_companion_tree_fork_preserves_regular_scrollback() {
     writeln!(stdin, "{}", json!({"type":"get_state","id":"state"})).unwrap();
     let state = next(&|frame| frame["id"] == "state");
     let session = state["data"]["sessionId"].as_str().unwrap();
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgba8(201, 101)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let image = json!({"type":"image","mimeType":"image/png","data":base64::engine::general_purpose::STANDARD.encode(png.into_inner())});
     for prompt in ["COMMON_ANCESTOR", "SECOND_PROMPT"] {
-        writeln!(stdin, "{}", json!({"type":"prompt","message":prompt})).unwrap();
+        let images = if with_image && prompt == "COMMON_ANCESTOR" {
+            vec![image.clone()]
+        } else {
+            vec![]
+        };
+        writeln!(
+            stdin,
+            "{}",
+            json!({"type":"prompt","message":prompt,"images":images})
+        )
+        .unwrap();
         assert_eq!(next(&|frame| frame["type"] == "agent_end")["success"], true);
     }
     drop(stdin);
@@ -841,13 +865,15 @@ fn durable_real_companion_tree_fork_preserves_regular_scrollback() {
         .arg(&db)
         .args(["--endpoint", &endpoint, "--conversation", session]);
     let (mut master, _process) = spawn_capability_test_terminal(&mut command);
-    output_until(&mut master, |text| text.contains("ANSWER_2"));
+    output_until(&mut master, |text| {
+        text.contains("ANSWER_2") && (!with_image || text.contains(KITTY_IMAGE))
+    });
     master.write_all(b"/tree\r").unwrap();
     output_until(&mut master, |text| text.contains("Session tree"));
     master.write_all(b"\x1b[A\r").unwrap();
     output_until(&mut master, |text| {
         assert!(!text.contains("\x1b[3J"), "scrollback purged: {text:?}");
-        if !text.contains("Forked to new session") {
+        if !text.contains("Forked to new session") || (with_image && !text.contains(KITTY_IMAGE)) {
             return false;
         }
         let boundary = text
@@ -860,6 +886,16 @@ fn durable_real_companion_tree_fork_preserves_regular_scrollback() {
         assert!(fork.find("COMMON_ANCESTOR") < fork.find("ANSWER_1"));
         assert!(fork.find("ANSWER_1") < fork.find("SECOND_PROMPT"));
         assert!(!fork.contains("ANSWER_2"));
+        if with_image {
+            assert!(
+                fork.contains("1 attached image(s)"),
+                "image attachment missing: {fork:?}"
+            );
+            assert!(
+                fork.contains(KITTY_IMAGE),
+                "kitty payload missing from fork: {fork:?}"
+            );
+        }
         true
     });
 }
@@ -9836,6 +9872,10 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         cases.push((
             "durable_real_companion_tree_fork_preserves_regular_scrollback",
             durable_real_companion_tree_fork_preserves_regular_scrollback,
+        ));
+        cases.push((
+            "durable_real_companion_tree_fork_preserves_image",
+            durable_real_companion_tree_fork_preserves_image,
         ));
     }
     cases
