@@ -576,6 +576,7 @@ impl ModelMetadata {
                 | Adapter::CodexResponses
                 | Adapter::Google
                 | Adapter::GoogleVertex
+                | Adapter::GoogleInteractions
                 | Adapter::Bedrock
         ) || self.thinking_level_map.is_empty()
         {
@@ -2286,7 +2287,7 @@ fn endpoint_from_base(provider: &Provider, adapter: Adapter, base: &str) -> Resu
             }
             return Ok(url.to_string());
         }
-        Adapter::Google => {
+        Adapter::Google | Adapter::GoogleInteractions => {
             if url.path() == "/" {
                 url.set_path("/v1beta");
             }

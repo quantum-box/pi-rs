@@ -99,6 +99,7 @@ pub(super) fn available(args: &mut Cli) -> Vec<String> {
                 )
             }
         }
+        super::providers::Adapter::GoogleInteractions => vec!["off".into()],
         super::providers::Adapter::Google | super::providers::Adapter::GoogleVertex => {
             pi_rs::google::model_thinking_levels(&args.model)
         }

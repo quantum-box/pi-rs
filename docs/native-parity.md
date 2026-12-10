@@ -5760,6 +5760,33 @@ Loopback checks covered these paths and a PTY showed thinking, generation,
 and the final answer. [Generate Content API](https://ai.google.dev/api/generate-content?hl=en)
 · [Thought signatures](https://ai.google.dev/gemini-api/docs/generate-content/thought-signatures?hl=en)
 
+### Google Interactions
+
+A custom `models.json` provider can set `api` to `google-interactions`,
+`baseUrl` to `https://generativelanguage.googleapis.com/v1beta`, and list
+its models explicitly. Workbench uses the existing key configuration for
+that provider. Set `thinkingLevelMap` on a model to advertise its supported
+levels in Workbench. An omitted level uses the API's model default.
+
+The Rust Google adapter also accepts a caller-supplied bearer access token
+through `Google::new(base_url, token)?.with_interactions(true)?` for Pi's
+`interactions:createPerUserQuota` route. Google approves OAuth clients per
+application, so this slice leaves the Ultra catalog, account sign-in,
+token refresh, and plan-specific quota reset reporting outside Workbench.
+Both auth routes were exercised against loopback with synthetic credentials.
+Google account access, entitlement, and live model behavior remain unverified.
+
+Requests use `store: false` and replay text, image inputs, local function
+calls and results, and same-model, same-route thought signatures. The adapter
+streams text output, thought summaries, and local tool calls with usage.
+Background or stored interactions, server-side tool output, generated media,
+and constrained sampling are outside this slice. Block-level context edits
+fall back to text and local calls without signed Interactions steps.
+
+[Pi Interactions source](https://github.com/earendil-works/pi/blob/e456b5e5da54effd788ba16e93c68b6835f8879a/packages/ai/src/api/google-interactions.ts)
+· [Google Interactions overview](https://aistudio.google.com/docs/interactions-overview)
+· [Google streaming guide](https://aistudio.google.com/docs/streaming)
+
 ### Interactive MCP sign-in checkpoint
 
 When a configured OAuth server requires sign-in, the terminal or RPC frontend

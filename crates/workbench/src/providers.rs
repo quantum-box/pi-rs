@@ -54,6 +54,7 @@ pub(super) enum Adapter {
     Anthropic,
     Google,
     GoogleVertex,
+    GoogleInteractions,
     Bedrock,
     PiMessages,
 }
@@ -69,6 +70,7 @@ impl Adapter {
             "anthropic-messages" => Some(Self::Anthropic),
             "google-generative-ai" => Some(Self::Google),
             "google-vertex" => Some(Self::GoogleVertex),
+            "google-interactions" => Some(Self::GoogleInteractions),
             "bedrock-converse-stream" => Some(Self::Bedrock),
             "pi-messages" => Some(Self::PiMessages),
             _ => None,
@@ -85,6 +87,7 @@ impl Adapter {
             Self::Anthropic => "anthropic-messages",
             Self::Google => "google-generative-ai",
             Self::GoogleVertex => "google-vertex",
+            Self::GoogleInteractions => "google-interactions",
             Self::Bedrock => "bedrock-converse-stream",
             Self::PiMessages => "pi-messages",
         }
@@ -356,11 +359,18 @@ impl Provider {
                 }
                 Ok(Client::Anthropic(client))
             }
-            Adapter::Google | Adapter::GoogleVertex => {
+            Adapter::Google | Adapter::GoogleVertex | Adapter::GoogleInteractions => {
                 let token = token.ok_or_else(missing_key)?;
                 let mut client = Google::new(endpoint, &token)?;
                 if adapter == Adapter::GoogleVertex {
                     client = client.with_vertex(auth != RequestAuth::Automatic)?;
+                } else if adapter == Adapter::GoogleInteractions {
+                    if auth != RequestAuth::Automatic {
+                        return Err(Error::Config(
+                            "Workbench Google Interactions requires a Gemini API key".into(),
+                        ));
+                    }
+                    client = client.with_interactions(false)?;
                 }
                 if self != &Self::Google {
                     client = client.with_provider(self.id(), self.replay_scope(adapter, endpoint));
@@ -761,11 +771,8 @@ impl Client {
 
     pub fn supports_prepared_tool_dispatch(&self) -> bool {
         match self {
-            Self::OpenAi(_)
-            | Self::Ollama(_)
-            | Self::Google(_)
-            | Self::Anthropic(_)
-            | Self::Bedrock(_) => true,
+            Self::OpenAi(_) | Self::Ollama(_) | Self::Anthropic(_) | Self::Bedrock(_) => true,
+            Self::Google(client) => !client.uses_interactions(),
             Self::Deferred(client) => matches!(
                 client.adapter,
                 Adapter::OpenAiResponses
@@ -1264,7 +1271,7 @@ impl Client {
                     context,
                 )?))
             }
-            Self::Google(client) => Ok(Some(
+            Self::Google(client) if !client.uses_interactions() => Ok(Some(
                 client
                     .clone()
                     .with_default_headers(defaults)
@@ -1656,6 +1663,30 @@ impl Client {
                     }
                 }
                 Self::Anthropic(client)
+            }
+            Self::Google(client) if client.uses_interactions() => {
+                let metadata = args.model_profiles.model(&args.provider, &args.model);
+                let levels = metadata
+                    .as_ref()
+                    .and_then(|model| model.levels(Adapter::GoogleInteractions));
+                let selected = levels.as_ref().map_or(thinking, |levels| {
+                    Some(super::thinking::clamp(thinking.unwrap_or("off"), levels))
+                });
+                let mapped = selected.filter(|level| *level != "off").map(|level| {
+                    metadata
+                        .as_ref()
+                        .and_then(|model| model.mapped_effort(level))
+                        .flatten()
+                        .unwrap_or(level)
+                        .to_ascii_lowercase()
+                });
+                Self::Google(
+                    client
+                        .with_thinking(mapped.as_deref())
+                        .with_reasoning_support(
+                            metadata.as_ref().and_then(|model| model.reasoning),
+                        ),
+                )
             }
             Self::Google(client) => {
                 let metadata = args.model_profiles.model(&args.provider, &args.model);
@@ -5400,6 +5431,35 @@ mod estimation_tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn google_interactions_profile_dispatches_without_discovery_or_strict_tools() {
+        let profiles = super::super::model_profiles::Profiles::parse(&json!({
+            "providers":{"interactions-fixture":{
+                "api":"google-interactions", "baseUrl":"http://127.0.0.1:9",
+                "models":[{"id":"gemini-4-hydrogen","reasoning":true,
+                    "thinkingLevelMap":{"low":"low","xhigh":"xhigh"}}]
+            }}
+        }))
+        .unwrap();
+        let provider = profiles.provider("interactions-fixture").unwrap();
+        let adapter = profiles.model_adapter(&provider, "gemini-4-hydrogen");
+        assert_eq!(adapter, Adapter::GoogleInteractions);
+        let endpoint = profiles
+            .model_endpoint(&provider, "gemini-4-hydrogen")
+            .unwrap_or_else(|| profiles.endpoint(&provider));
+        assert_eq!(endpoint, "http://127.0.0.1:9/v1beta");
+        let client = provider
+            .connect(adapter, endpoint, Some("fixture-key".into()), false)
+            .unwrap();
+        assert!(matches!(&client, Client::Google(model) if model.uses_interactions()));
+        assert!(!client.supports_prepared_tool_dispatch());
+        assert!(
+            provider
+                .connect(adapter, endpoint, Some("fixture-token".into()), true)
+                .is_err()
+        );
     }
 
     #[tokio::test]
