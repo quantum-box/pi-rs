@@ -3963,16 +3963,18 @@ fn model_command_preserves_qualified_literal_and_unlisted_routes() {
         },
         "fixture-alt":{
             "api":"openai-completions", "baseUrl":"https://other.invalid/v1", "apiKey":"fixture",
-            "models":[{"id":"fixture/free"}, {"id":"fixture/free:high"}, {"id":"new-model"}]
+            "models":[{"id":"fixture/free"}, {"id":"fixture/free:high"}, {"id":"new-model"},
+                {"id":"fixture/colliding-model"}]
         }
     }});
     std::fs::write(home.path().join("models.json"), profiles.to_string()).unwrap();
     let (mut master, _slave, _process) = spawn_child_pty(
         Command::new(env!("CARGO_BIN_EXE_pi"))
             .current_dir(home.path())
+            .env_clear()
+            .env("HOME", home.path())
             .env("PI_RS_HOME", home.path())
             .env("TERM", "xterm-256color")
-            .env_remove("PI_RS_MODEL_TOKEN")
             .args([
                 "--offline",
                 "--no-trust",
@@ -3994,6 +3996,7 @@ fn model_command_preserves_qualified_literal_and_unlisted_routes() {
         ("fixture/free", "fixture/free"),
         ("fixture/free:high", "fixture/free:high"),
         ("fixture/new-model", "new-model"),
+        ("fixture/colliding-model", "colliding-model"),
     ] {
         master
             .write_all(format!("/model {query}\r").as_bytes())

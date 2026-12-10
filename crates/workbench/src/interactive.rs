@@ -9921,9 +9921,9 @@ fn exact_model_query(
                         .find(|model| model.eq_ignore_ascii_case(id))
                 })
         });
-        if let Some(model) = exact {
-            return Ok(Some((provider, model)));
-        }
+        // A recognized qualifier anchors the command even when its model
+        // is unlisted. Let discovery look on that provider before custom selection.
+        return Ok(exact.map(|model| (provider, model)));
     }
     let local;
     let models = if !args.model_scope.is_empty() {

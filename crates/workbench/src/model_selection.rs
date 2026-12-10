@@ -898,26 +898,40 @@ fn resolve_cli_catalog_model(
         .collect();
     for (reference, thinking) in std::iter::once((value, None)).chain(suffix) {
         let named = qualified_model(reference, profiles);
-        let route_auth = |provider: &Provider, id: &str| {
+        let route_auth = |provider: &Provider, id: &str, include_explicit_header: bool| {
             let endpoint = profiles
                 .model_endpoint(provider, id)
                 .unwrap_or_else(|| profiles.endpoint(provider));
             let credential = args.configured_model_credential(provider, endpoint);
+            let adapter = profiles.model_adapter(provider, id);
             let bedrock_chain = *provider == Provider::Bedrock
                 && endpoint.is_empty()
-                && profiles.model_adapter(provider, id) == super::providers::Adapter::Bedrock
+                && adapter == super::providers::Adapter::Bedrock
                 && credential.is_none();
             let authenticated = !inline
                 && match credential {
                     Some(credential) => {
                         !matches!(credential, super::model_auth::Credential::Invalid)
                     }
-                    None => *provider == Provider::Ollama || (bedrock_chain && ambient_bedrock),
+                    None => {
+                        *provider == Provider::Ollama
+                            || (bedrock_chain && ambient_bedrock)
+                            || (include_explicit_header
+                                && adapter == super::providers::Adapter::ChatCompletions
+                                && !endpoint.is_empty()
+                                && provider.required_chat_key_env(endpoint).is_none()
+                                && profiles
+                                    .header_settings(provider, endpoint, Some(id))
+                                    .with_environment(
+                                        args.model_keys.environment(provider, endpoint, profiles),
+                                    )
+                                    .has_explicit_authorization())
+                    }
                 };
             (authenticated, bedrock_chain)
         };
-        let candidate = |provider: &Provider, id: String, named: bool| {
-            let (authenticated, bedrock_chain) = route_auth(provider, &id);
+        let candidate = |provider: &Provider, id: String, named: bool, qualified_fuzzy: bool| {
+            let (authenticated, bedrock_chain) = route_auth(provider, &id, qualified_fuzzy);
             let rank = profiles.model_rank(provider, &id);
             Match {
                 choice: ScopedChoice {
@@ -946,6 +960,7 @@ fn resolve_cli_catalog_model(
             let known = explicit
                 .and_then(|(_, id)| exact_id(id))
                 .or_else(|| exact_id(reference));
+            let qualified_fuzzy = known.is_none() && explicit.is_some();
             let id = known.map(str::to_owned).or_else(|| {
                 let (_, id) = explicit?;
                 let names = aliases(profiles, provider, models);
@@ -955,12 +970,12 @@ fn resolve_cli_catalog_model(
                     &names,
                     provider.id(),
                     |id| profiles.model_rank(provider, id),
-                    |id| route_auth(provider, id).0,
+                    |id| route_auth(provider, id, true).0,
                 )
                 .cloned()
             });
             if let Some(id) = id {
-                matches.push(candidate(provider, id, explicit.is_some()));
+                matches.push(candidate(provider, id, explicit.is_some(), qualified_fuzzy));
             }
         }
         if matches.is_empty() {
@@ -976,7 +991,7 @@ fn resolve_cli_catalog_model(
                     let metadata = profiles.model(provider, id);
                     let name = metadata.as_ref().and_then(|model| model.name.as_deref());
                     let matched = fuzzy_model_matches(id, name, &query);
-                    matched.then(|| candidate(provider, id.clone(), false))
+                    matched.then(|| candidate(provider, id.clone(), false, false))
                 }));
             }
             let Some(first) = fuzzy.first() else {
@@ -1931,12 +1946,19 @@ mod tests {
                     "models":[
                         {"id":"query-a", "name":"Query", "rank":-20,
                             "baseUrl":"https://other-route.example/v1"},
-                        {"id":"query-z", "name":"Query"}
+                        {"id":"query-z", "name":"Query"},
+                        {"id":"header-empty", "rank":-30,
+                            "baseUrl":"https://other-route.example/v1",
+                            "headers":{"Authorization":" "}},
+                        {"id":"header-explicit", "rank":-20,
+                            "baseUrl":"https://other-route.example/v1",
+                            "headers":{"Authorization":"Bearer fixture-header"}},
+                        {"id":"header-saved"}
                     ]
                 },
                 "gateway": {
                     "api":"openai-completions", "baseUrl":"https://gateway.example/v1",
-                    "apiKey":"fixture", "models":[{"id":"relay/query"}]
+                    "apiKey":"fixture", "models":[{"id":"relay/query"}, {"id":"relay/header"}]
                 }
             }
         }))
@@ -1955,6 +1977,9 @@ mod tests {
             ("relay/query:low", false, "relay/query-z:low"),
             ("relay/query-a", false, "relay/query-a"),
             ("relay/query", true, "relay/query-a"),
+            ("relay/header", false, "relay/header-explicit"),
+            ("relay/header:low", false, "relay/header-explicit:low"),
+            ("relay/header", true, "relay/header-empty"),
         ] {
             assert_eq!(select(&args, query, inline), expected, "{query}");
         }

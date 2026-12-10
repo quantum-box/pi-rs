@@ -86,6 +86,19 @@ impl RequestHeaders {
     pub fn environment(&self) -> Option<&serde_json::Map<String, Value>> {
         self.env.as_ref()
     }
+    /// Check the explicit header without running a header command.
+    pub(super) fn has_explicit_authorization(&self) -> bool {
+        !self.auth_header
+            && self
+                .values
+                .get(AUTHORIZATION.as_str())
+                .filter(|value| !value.starts_with('!'))
+                .and_then(|value| expand_value_with_env(value, self.env.as_ref()))
+                .is_some_and(|value| {
+                    !value.trim().is_empty() && HeaderValue::from_str(&value).is_ok()
+                })
+    }
+
     pub fn has_command(&self) -> bool {
         self.values.values().any(|value| value.starts_with('!'))
     }

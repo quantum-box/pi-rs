@@ -10263,6 +10263,100 @@ fn bare_model_patterns_search_provider_catalogs_before_local_model_fallback() {
 }
 
 #[test]
+fn qualified_model_uses_the_explicit_authorization_on_its_own_route() {
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let host = format!("http://{}", listener.local_addr().unwrap());
+    let models = json!({"providers":{"relay":{
+        "api":"openai-completions", "baseUrl":format!("{host}/primary/v1"),
+        "models":[
+            {"id":"query-saved"},
+            {"id":"query-header", "rank":-20, "baseUrl":format!("{host}/second/v1"),
+                "headers":{"Authorization":"Bearer fixture-route"}}
+        ]
+    }}});
+    let keys = json!({"relay":{
+        "type":"api_key", "key":"fixture-primary",
+        "endpoint":format!("{host}/primary/v1/chat/completions")
+    }});
+    std::fs::write(root.path().join("models.json"), models.to_string()).unwrap();
+    std::fs::write(root.path().join("auth.json"), keys.to_string()).unwrap();
+
+    let server = std::thread::spawn(move || {
+        handle_proxy_requests(listener, |mut socket, mut reader, first| {
+            if !first.starts_with("POST ") {
+                socket
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .unwrap();
+                return None;
+            }
+            let mut authorization = Vec::new();
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("authorization") {
+                        authorization.push(value.trim().to_owned());
+                    } else if name.eq_ignore_ascii_case("content-length") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let events = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"fixture answer\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}",
+                events.len()
+            ).unwrap();
+            Some((
+                first,
+                authorization,
+                serde_json::from_slice::<Value>(&body).unwrap(),
+            ))
+        })
+    });
+    let output = Command::new(env!("CARGO_BIN_EXE_pi"))
+        .current_dir(root.path())
+        .env_clear()
+        .env("HOME", root.path())
+        .env("PI_RS_HOME", root.path())
+        .args([
+            "--offline",
+            "--no-session",
+            "--no-trust",
+            "--no-mcp",
+            "--no-extensions",
+            "--no-tools",
+            "--model",
+            "relay/query",
+            "--print",
+            "question",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let (first, authorization, body) = server.join().unwrap();
+    assert!(
+        first.starts_with("POST /second/v1/chat/completions "),
+        "{first}"
+    );
+    assert_eq!(authorization, ["Bearer fixture-route"]);
+    assert_eq!(body["model"], "query-header");
+}
+
+#[test]
 fn default_model_and_provider_are_read_as_separate_fields() {
     for (settings, provider, model) in [
         (
