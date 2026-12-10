@@ -3894,8 +3894,9 @@ impl Agent<'_> {
             };
             let unsafe_access = access.assistant_accessed();
             hook(extension.as_ref(), result)?;
-            empty_leading_append_only &= access.system_content_append_only()
-                || request.messages.first() == guarded.messages.first();
+            empty_leading_append_only = empty_leading_append_only
+                && access
+                    .system_content_append_only(request.messages.first(), guarded.messages.first());
             if !unsafe_access {
                 retain_replay_after_safe_hook(&request, &mut portable, &access.user_edits());
             } else {
@@ -3998,8 +3999,8 @@ impl Agent<'_> {
             };
             let unsafe_access = access.assistant_accessed();
             hook(extension.as_ref(), result)?;
-            empty_leading_append_only &=
-                access.system_content_append_only() || request.messages.first() == guarded.first();
+            empty_leading_append_only = empty_leading_append_only
+                && access.system_content_append_only(request.messages.first(), guarded.first());
             if !unsafe_access {
                 retain_replay_after_safe_hook(&request, &mut portable, &access.user_edits());
             } else {

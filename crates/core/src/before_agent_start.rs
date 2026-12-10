@@ -2201,6 +2201,8 @@ mod tests {
     #[tokio::test]
     async fn native_model_prompt_replays_late_append_on_empty_import() {
         const GUIDANCE: &str = "\n\nLate guidance.\n ";
+        const PRUNED: &str = "Earlier user note to prune.";
+        const REPLACEMENT: &str = "Replacement instructions.";
         const MODEL: &str = "<model>\nYou are powered by the model selected (provider: provider&lt;&amp;).\n</model>";
 
         struct LateSystemEdit;
@@ -2225,9 +2227,15 @@ mod tests {
                     _ => None,
                 });
                 match input {
-                    Some("append") => assert!(messages.append_system_content(GUIDANCE)),
+                    Some("append") => {
+                        messages.retain(|message| {
+                            !matches!(message, Message::User { content } if content == PRUNED)
+                        });
+                        assert!(messages.append_system_content(GUIDANCE));
+                    }
                     Some("replace") => {
-                        *messages.system_content_mut().unwrap() = GUIDANCE.to_owned();
+                        *messages.system_content_mut().unwrap() = REPLACEMENT.to_owned();
+                        assert!(messages.append_system_content(GUIDANCE));
                     }
                     _ => return Ok(crate::ContextChange::Unchanged),
                 }
@@ -2250,6 +2258,12 @@ mod tests {
                 limits: crate::Limits::default(),
             };
             let mut session = tools_only_import();
+            session
+                .append(Event::User {
+                    content: PRUNED.to_owned(),
+                    input_id: None,
+                })
+                .unwrap();
             let (_sender, mut followups) = mpsc::channel::<String>(1);
             let cancel = CancellationToken::new();
             agent
@@ -2300,20 +2314,27 @@ mod tests {
             let systems = |index: usize| {
                 crate::journal::system_messages(&requests[index]).collect::<Vec<_>>()
             };
+            assert!(
+                requests[0].iter().all(
+                    |message| !matches!(message, Message::User { content } if content == PRUNED)
+                )
+            );
+            let replacement = format!("{REPLACEMENT}{GUIDANCE}");
             if inline {
                 assert_eq!(systems(0), [GUIDANCE, update.as_str()]);
                 assert_eq!(systems(1), ["", update.as_str()]);
                 let replay = &requests[1];
-                assert!(matches!(&replay[1], Message::User { content } if content == "append"));
-                assert!(matches!(&replay[2], Message::System { content } if content == &update));
+                assert!(matches!(&replay[1], Message::User { content } if content == PRUNED));
+                assert!(matches!(&replay[2], Message::User { content } if content == "append"));
+                assert!(matches!(&replay[3], Message::System { content } if content == &update));
                 assert!(
                     matches!(replay.last(), Some(Message::User { content }) if content == "reopen")
                 );
-                assert_eq!(systems(2), [GUIDANCE, update.as_str()]);
+                assert_eq!(systems(2), [replacement.as_str(), update.as_str()]);
             } else {
                 assert_eq!(systems(0), [format!("{MODEL}{GUIDANCE}")]);
                 assert_eq!(systems(1), [MODEL]);
-                assert_eq!(systems(2), [format!("{GUIDANCE}\n\n{update}")]);
+                assert_eq!(systems(2), [format!("{replacement}\n\n{update}")]);
             }
         }
     }

@@ -935,39 +935,65 @@ pub enum ContextUserEdit {
 /// A host-owned record of mutable access, retained independently of the wrapper.
 #[derive(Clone, Default)]
 pub struct ContextAccess {
-    flags: Arc<ContextAccessFlags>,
+    state: Arc<ContextAccessState>,
     user_edits: Arc<std::sync::Mutex<Vec<ContextUserEdit>>>,
 }
 
 #[derive(Default)]
-struct ContextAccessFlags {
+struct ContextAccessState {
     assistant_accessed: AtomicBool,
     touched: AtomicBool,
-    untracked_system_access: AtomicBool,
+    system_appends: std::sync::Mutex<String>,
 }
 
 impl ContextAccess {
     pub fn assistant_accessed(&self) -> bool {
-        self.flags.assistant_accessed.load(Ordering::Relaxed)
+        self.state.assistant_accessed.load(Ordering::Relaxed)
     }
     pub fn touched(&self) -> bool {
-        self.flags.touched.load(Ordering::Relaxed)
+        self.state.touched.load(Ordering::Relaxed)
     }
-    pub(crate) fn system_content_append_only(&self) -> bool {
-        !self.assistant_accessed() && !self.flags.untracked_system_access.load(Ordering::Relaxed)
+    pub(crate) fn system_content_append_only(
+        &self,
+        before: Option<&crate::Message>,
+        after: Option<&crate::Message>,
+    ) -> bool {
+        if before == after {
+            return true;
+        }
+        let (
+            Some(crate::Message::System { content: before }),
+            Some(crate::Message::System { content: after }),
+        ) = (before, after)
+        else {
+            return false;
+        };
+        // General access can invalidate assistant replay without editing the system
+        // text. Only the explicit append operations account for the changed suffix.
+        after.strip_prefix(before.as_str()).is_some_and(|suffix| {
+            suffix
+                == self
+                    .state
+                    .system_appends
+                    .lock()
+                    .expect("system appends")
+                    .as_str()
+        })
     }
     fn append_system_content(&self, messages: &mut [crate::Message], text: &str) -> bool {
         let Some(crate::Message::System { content }) = messages.first_mut() else {
             return false;
         };
         self.mark_safe();
+        self.state
+            .system_appends
+            .lock()
+            .expect("system appends")
+            .push_str(text);
         content.push_str(text);
         true
     }
     fn system_content_mut<'a>(&self, messages: &'a mut [crate::Message]) -> Option<&'a mut String> {
-        self.flags
-            .untracked_system_access
-            .store(true, Ordering::Relaxed);
         self.mark_safe();
         match messages.first_mut() {
             Some(crate::Message::System { content }) => Some(content),
@@ -990,11 +1016,11 @@ impl ContextAccess {
         Ok(())
     }
     fn mark_safe(&self) {
-        self.flags.touched.store(true, Ordering::Relaxed);
+        self.state.touched.store(true, Ordering::Relaxed);
     }
     fn mark_assistant(&self) {
         self.mark_safe();
-        self.flags.assistant_accessed.store(true, Ordering::Relaxed);
+        self.state.assistant_accessed.store(true, Ordering::Relaxed);
     }
 }
 

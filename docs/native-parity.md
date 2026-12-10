@@ -6524,7 +6524,8 @@ their added instructions, including when the provider needs a single system
 message. Built-in project and CLI instructions and MCP guidance preserve
 identity when the imported leading system entry contains only tool
 declarations. Native extensions can use `append_system_content` during either
-request hook stage to append to an empty leading system message.
+request hook stage to append to an empty leading system message. Pruning
+unrelated messages in the same hook preserves the model checkpoint.
 
 Native sessions record generated model section changes on the active branch,
 including sessions resumed from imported Pi system transcripts. Providers
