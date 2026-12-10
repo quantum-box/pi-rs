@@ -6826,7 +6826,8 @@ files, Hugging Face cache entries, and a preset's own repository or draft.
 The router's entire catalog establishes source relationships, including
 presets that cannot currently be selected. Models in the same loaded state
 sort by ascending source rank and then ID. Cached results keep their order
-and source metadata offline.
+and source metadata offline. A generated label that would exceed the catalog's
+byte budget uses the generic Hugging Face cache label and keeps its source rank.
 Models advertising `decisions` output use `/v1/systemone`; other models use
 next-token classification. Explicit model entries take precedence and inherit
 the router's credentials or keyless access only when their operation endpoint
