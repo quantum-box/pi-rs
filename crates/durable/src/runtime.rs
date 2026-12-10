@@ -1368,6 +1368,8 @@ impl Default for QueueModes {
 pub struct Conversation {
     pub id: Uuid,
     pub config: Config,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_info: Option<SessionInfoEntry>,
     #[serde(default)]
     pub queue_modes: QueueModes,
     #[serde(default)]
@@ -2561,6 +2563,11 @@ impl Conversation {
             .find(|submission| submission.id == active && submission.status == Status::Running)
     }
 
+    /// The current display name. A blank session-info entry clears it.
+    pub fn session_name(&self) -> Option<&str> {
+        self.session_info.as_ref()?.name.as_deref()
+    }
+
     /// Current model request identity for a submission placed in this run.
     pub fn model_request_id(&self, submission: Uuid) -> Option<Uuid> {
         match self.phase {
@@ -2885,6 +2892,69 @@ pub struct MessageHistory {
     pub origin: Uuid,
     /// Only the final message in a batch has a state at its exact boundary.
     pub commit_boundary: bool,
+}
+
+/// A paged position in one captured session message history. Persist it with
+/// the results in the same database; a new capture sees later commits.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionMessageCursor {
+    conversation: Uuid,
+    source: Uuid,
+    observation: u64,
+    consumed: usize,
+    cutoff: Option<Uuid>,
+}
+
+/// One original message, including messages replaced in active model context.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionMessageEntry {
+    pub history: MessageHistory,
+    pub message: Message,
+    /// The original ordered blocks for a block-aware message.
+    pub blocks: Option<Vec<serde_json::Value>>,
+    /// Posted as part of a context replacement instead of an ordinary append.
+    pub context_replacement: bool,
+}
+
+pub struct SessionMessagePage {
+    /// Most recent first, including within an atomic message batch.
+    pub entries: Vec<SessionMessageEntry>,
+    pub older: Option<SessionMessageCursor>,
+}
+
+/// An append-only display name change. It does not add a model message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionInfoEntry {
+    pub id: Uuid,
+    pub name: Option<String>,
+}
+
+/// An original entry in the committed session history.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SessionEntry {
+    Message(SessionMessageEntry),
+    SessionInfo {
+        entry: SessionInfoEntry,
+        origin: Uuid,
+        observation: crate::observer::Cursor,
+    },
+}
+
+impl SessionEntry {
+    pub fn id(&self) -> Uuid {
+        match self {
+            Self::Message(entry) => entry.history.id,
+            Self::SessionInfo { entry, .. } => entry.id,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionEntryCursor(SessionMessageCursor);
+
+pub struct SessionEntryPage {
+    pub entries: Vec<SessionEntry>,
+    pub older: Option<SessionEntryCursor>,
 }
 
 pub struct PositionedViewPage {
@@ -3989,6 +4059,50 @@ pub struct UnifiedHistoryPage {
     pub commits: Vec<UnifiedHistoryCommit>,
     pub next: UnifiedHistoryCursor,
     pub has_more: bool,
+}
+
+/// The inclusive boundary used to copy a conversation's history.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ForkBoundary {
+    Observation,
+    Message { entry_id: Uuid },
+    SessionInfo { entry_id: Uuid },
+    Application { entry_id: Uuid },
+    Display { entry_id: Uuid },
+}
+
+/// An immutable link to the conversation that exposed the selected history.
+/// The source may be an earlier ancestor for inherited entries.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ForkParent {
+    pub conversation: Uuid,
+    pub source: Uuid,
+    pub source_observation: u64,
+    pub boundary: ForkBoundary,
+}
+
+impl ForkParent {
+    fn key(child: Uuid) -> Vec<u8> {
+        format!("runtime/fork-parent/{child}").into_bytes()
+    }
+
+    fn append_to(
+        &self,
+        child: Uuid,
+        batch: &mut crate::task_store::OwnedBatch,
+    ) -> Result<(), Error> {
+        let key = Self::key(child);
+        batch.checks.push(Check {
+            key: key.clone(),
+            expected: Expected::Missing,
+        });
+        batch.mutations.push(Mutation::Put {
+            key,
+            value: serde_json::to_vec(self)?,
+        });
+        Ok(())
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -7316,6 +7430,7 @@ impl Harness {
                     }
                     // Settings changes can race external model/tool calls. Preserve the
                     // newest values; boundary commits retry selection separately.
+                    state.session_info = latest.session_info.clone();
                     state.queue_modes = latest.queue_modes;
                     state.after_failed_run = latest.after_failed_run;
                     for marker in latest.pending_resets.iter().skip(base.pending_resets.len()) {
@@ -8444,6 +8559,11 @@ impl Harness {
             event["_reset_baseline_sha256"] =
                 serde_json::Value::String(reset_baseline_digest(baseline)?);
         }
+        if let Some(info) = state.session_info.as_ref()
+            && old.is_some_and(|old| old.session_info.as_ref() != Some(info))
+        {
+            event["session_info"] = serde_json::to_value(info)?;
+        }
         append.set_value(&event)?;
         let fork_key = format!("runtime/fork/{}/{:020}", state.id, append.cursor.0).into_bytes();
         let fork_snapshot = crate::fork::Snapshot {
@@ -8454,6 +8574,10 @@ impl Harness {
             submissions: state.submissions.clone(),
             tool_states: state.tool_states.clone(),
             documents: HashMap::from([
+                (
+                    "pi-rs/runtime/session-info".into(),
+                    serde_json::to_value(&state.session_info)?,
+                ),
                 (
                     "pi-rs/runtime/queue-modes".into(),
                     serde_json::to_value(state.queue_modes)?,
@@ -8999,6 +9123,27 @@ impl Harness {
             }
         }
     }
+    /// Append a session-info entry. Line breaks are flattened and an empty name clears it.
+    pub fn set_session_name(&mut self, id: Uuid, name: &str) -> Result<Uuid, Error> {
+        let name = pi_rs_core::sanitize_session_name(name);
+        let entry = SessionInfoEntry {
+            id: Uuid::new_v4(),
+            name: (!name.is_empty()).then_some(name),
+        };
+        loop {
+            let (mut state, version) = self.load(id)?;
+            state.session_info = Some(entry.clone());
+            let merge = self.merge_admissions;
+            self.merge_admissions = false;
+            let result = self.save(&state, Expected::Version(version));
+            self.merge_admissions = merge;
+            match result {
+                Err(Error::Storage(durable_store::Error::Conflict { .. })) => continue,
+                other => return other.map(|()| entry.id),
+            }
+        }
+    }
+
     /// Persist delivery modes, including while a run is active. Each boundary reads the latest values.
     pub fn set_queue_modes(&mut self, id: Uuid, modes: QueueModes) -> Result<(), Error> {
         loop {
@@ -9046,6 +9191,7 @@ impl Harness {
         Conversation {
             id,
             config,
+            session_info: None,
             queue_modes: QueueModes::default(),
             after_failed_run: AfterFailedRun::default(),
             extensions: vec![],
@@ -9123,6 +9269,8 @@ impl Harness {
         }
         state.tool_attempt = None;
         state.id = child;
+        // This is a new task-owned session, not a user-visible history fork.
+        state.session_info = None;
         state.context_generation = Some(Uuid::new_v4());
         state.extensions.retain(|name| {
             !name.starts_with(crate::subagent_management::EXTENSION_PREFIX)
@@ -9164,6 +9312,42 @@ impl Harness {
                 other => Error::Invalid(format!("fork session membership: {other}")),
             },
         )
+    }
+
+    /// Return the immediate parent and the exact inherited cut when recorded.
+    /// Conversations created before ancestry was recorded also return `None`.
+    pub fn fork_parent(&self, id: Uuid) -> Result<Option<ForkParent>, Error> {
+        let store = self.owner.store();
+        let root = Self::key(id);
+        if store.get(&root)?.is_none() {
+            return Err(Error::NotFound);
+        }
+        let key = ForkParent::key(id);
+        let Some(record) = store.get_bounded(&key, 4096)? else {
+            return Ok(None);
+        };
+        let parent: ForkParent = serde_json::from_slice(&record.value)?;
+        let child_commit = store.first_commit_for_key(&root)?;
+        let first_snapshot = format!("runtime/fork/{id}/{:020}", 1);
+        let source_key = format!(
+            "runtime/fork/{}/{:020}",
+            parent.source, parent.source_observation
+        );
+        let source_commit = store.first_commit_for_key(source_key.as_bytes())?;
+        if parent.conversation.is_nil()
+            || parent.source.is_nil()
+            || parent.conversation == id
+            || parent.source == id
+            || parent.source_observation == 0
+            || source_commit
+                .zip(child_commit)
+                .is_none_or(|(source, child)| source >= child)
+            || store.commit_for_version(&key, record.version)? != child_commit
+            || store.first_commit_for_key(first_snapshot.as_bytes())? != child_commit
+        {
+            return Err(crate::fork::Error::InvalidSnapshot.into());
+        }
+        Ok(Some(parent))
     }
 
     /// Fork the current settled conversation. Queued inputs and request IDs
@@ -9235,6 +9419,13 @@ impl Harness {
         retry_document_fork(|| {
             let mut batch = crate::document::Documents::new(self.owner.store())
                 .fork_scope(id, state.id, revision)?;
+            ForkParent {
+                conversation: id,
+                source: id,
+                source_observation: observation.0,
+                boundary: ForkBoundary::Observation,
+            }
+            .append_to(state.id, &mut batch)?;
             self.record_display_fork_origin(&state, id, observation, &mut batch)?;
             crate::document::session_current::append_latest_fork(
                 self.owner.store(),
@@ -9303,16 +9494,17 @@ impl Harness {
     /// Incomplete tool batches and snapshots without historical state fail closed.
     pub fn fork_at(&mut self, id: Uuid, cursor: crate::observer::Cursor) -> Result<Uuid, Error> {
         let membership = self.fork_membership_proof(id)?;
-        self.fork_at_cut(id, cursor, None, &membership)
-    }
-    fn fork_at_cut(
-        &mut self,
-        id: Uuid,
-        cursor: crate::observer::Cursor,
-        prefix: Option<(usize, usize)>,
-        membership: &crate::session_membership::ForkMembershipProof,
-    ) -> Result<Uuid, Error> {
-        self.fork_at_selected(id, cursor, prefix, None, None, None, &[], membership)
+        self.fork_at_selected(
+            id,
+            cursor,
+            ForkBoundary::Observation,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            &membership,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9320,10 +9512,11 @@ impl Harness {
         &mut self,
         id: Uuid,
         cursor: crate::observer::Cursor,
+        boundary: ForkBoundary,
         prefix: Option<(usize, usize)>,
-        application_cut: Option<(u64, Uuid, Vec<crate::application_entry::ApplicationEntry>)>,
+        application_cut: Option<(u64, Vec<crate::application_entry::ApplicationEntry>)>,
         reset_cut: Option<(Conversation, crate::transcript::Cursor, u64, Vec<Check>)>,
-        display_cut: Option<(usize, Uuid)>,
+        display_cut: Option<usize>,
         evidence: &[Check],
         membership: &crate::session_membership::ForkMembershipProof,
     ) -> Result<Uuid, Error> {
@@ -9339,7 +9532,7 @@ impl Harness {
             .ok_or(crate::fork::Error::InvalidCursor)?;
         let revision = match (&application_cut, &reset_cut) {
             (_, Some((_, _, revision, _))) => *revision,
-            (Some((revision, _, _)), None) => *revision,
+            (Some((revision, _)), None) => *revision,
             (None, None) => self
                 .owner
                 .store()
@@ -9357,7 +9550,7 @@ impl Harness {
             }
         }
         let mut value: serde_json::Value = serde_json::from_slice(&entry.value)?;
-        if let Some((len, _)) = display_cut {
+        if let Some(len) = display_cut {
             let writes = value
                 .pointer_mut("/documents/pi-rs~1runtime~1application-writes")
                 .and_then(serde_json::Value::as_array_mut)
@@ -9380,6 +9573,10 @@ impl Harness {
                 .and_then(serde_json::Value::as_object_mut)
                 .ok_or(crate::fork::Error::InvalidSnapshot)?;
             for (name, document) in [
+                (
+                    "pi-rs/runtime/session-info",
+                    serde_json::to_value(&cut.session_info)?,
+                ),
                 (
                     "pi-rs/runtime/queue-modes",
                     serde_json::to_value(cut.queue_modes)?,
@@ -9550,6 +9747,12 @@ impl Harness {
         let point = crate::fork::extract_cut(id, &record)?;
         let state = Conversation {
             id: Uuid::new_v4(),
+            session_info: point
+                .documents
+                .get("pi-rs/runtime/session-info")
+                .map(|value| serde_json::from_value(value.clone()))
+                .transpose()?
+                .flatten(),
             config: point.config,
             queue_modes: point
                 .documents
@@ -9670,14 +9873,9 @@ impl Harness {
             phase: Phase::Idle,
         };
         retry_document_fork(|| {
-            let current_parent = application_cut
-                .as_ref()
-                .map(|(_, parent, _)| *parent)
-                .or_else(|| display_cut.map(|(_, parent)| parent))
-                .unwrap_or(id);
             let mut batch = crate::document::Documents::new(self.owner.store()).fork_scope_from(
                 id,
-                current_parent,
+                membership.parent(),
                 state.id,
                 revision,
             )?;
@@ -9685,10 +9883,17 @@ impl Harness {
             batch.checks.extend_from_slice(&source_checks);
             crate::document::session_current::append_latest_fork(
                 self.owner.store(),
-                membership.parent,
+                membership.parent(),
                 state.id,
                 &mut batch,
             )?;
+            ForkParent {
+                conversation: membership.parent(),
+                source: id,
+                source_observation: cursor.0,
+                boundary: boundary.clone(),
+            }
+            .append_to(state.id, &mut batch)?;
             membership
                 .append_to(state.id, &mut batch)
                 .map_err(|error| Error::Invalid(format!("fork session membership: {error}")))?;
@@ -9697,7 +9902,7 @@ impl Harness {
             } else {
                 self.record_display_fork_origin(&state, id, cursor, &mut batch)?;
             }
-            if let Some((_, _, entries)) = &application_cut {
+            if let Some((_, entries)) = &application_cut {
                 let target = crate::application_entry::key(state.id);
                 let mutation = batch
                     .mutations
@@ -9977,8 +10182,9 @@ impl Harness {
         self.fork_at_selected(
             origin,
             crate::observer::Cursor(cursor),
+            ForkBoundary::Application { entry_id },
             None,
-            Some((revision, id, visible)),
+            Some((revision, visible)),
             None,
             None,
             &[],
@@ -10008,7 +10214,6 @@ impl Harness {
         let _proof_scope = ResetProofScope::enter();
         self.fork_by_display_entry_with_origin(
             id,
-            id,
             entry_id,
             None,
             Vec::new(),
@@ -10017,11 +10222,9 @@ impl Harness {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn fork_by_display_entry_with_origin(
         &mut self,
         id: Uuid,
-        requested: Uuid,
         entry_id: Uuid,
         through: Option<crate::observer::Cursor>,
         mut checks: Vec<Check>,
@@ -10186,7 +10389,6 @@ impl Harness {
                     ]);
                     return self.fork_by_display_entry_with_origin(
                         origin.source,
-                        requested,
                         entry_id,
                         Some(crate::observer::Cursor(origin.observation)),
                         checks,
@@ -10242,10 +10444,11 @@ impl Harness {
                         return self.fork_at_selected(
                             id,
                             record.cursor,
+                            ForkBoundary::Display { entry_id },
                             None,
                             None,
                             None,
-                            Some((index + 1, requested)),
+                            Some(index + 1),
                             &checks,
                             membership,
                         );
@@ -10306,10 +10509,11 @@ impl Harness {
                 commit,
                 origin,
                 system_end,
+                summary_id,
                 ..
             } => {
                 let occurrences = self.resolved_occurrences(id, position.cursor.clone())?;
-                Some((*commit, *origin, *system_end, occurrences))
+                Some((*commit, *origin, *system_end, *summary_id, occurrences))
             }
             _ => None,
         };
@@ -10320,11 +10524,12 @@ impl Harness {
         };
         let (messages, _, metadata) = change.parts()?;
         let (commit, origin) = metadata
-            .map(|(_, commit, origin)| (commit, origin))
+            .as_ref()
+            .map(|(_, commit, origin)| (*commit, *origin))
             .or_else(|| {
                 compacted_metadata
                     .as_ref()
-                    .map(|(commit, origin, _, _)| (*commit, *origin))
+                    .map(|(commit, origin, ..)| (*commit, *origin))
             })
             .ok_or(crate::fork::Error::InvalidSnapshot)?;
         if origin != id {
@@ -10360,9 +10565,14 @@ impl Harness {
             }
             let (cut, revision, checks) =
                 self.prove_failure_reset_cut(id, &position.cursor, commit)?;
+            let entry_id = metadata
+                .as_ref()
+                .and_then(|(ids, _, _)| ids.get(count - 1).copied())
+                .ok_or(crate::fork::Error::InvalidSnapshot)?;
             return self.fork_at_selected(
                 id,
                 record.cursor,
+                ForkBoundary::Message { entry_id },
                 None,
                 None,
                 Some((cut, position.cursor, revision, checks)),
@@ -10403,7 +10613,7 @@ impl Harness {
                 return Err(crate::fork::Error::InvalidSnapshot.into());
             }
         }
-        if let Some((_, _, summary_index, occurrences)) = &compacted_metadata
+        if let Some((_, _, summary_index, _, occurrences)) = &compacted_metadata
             && count - 1 != *summary_index
         {
             let (message, history) = occurrences
@@ -10415,17 +10625,34 @@ impl Harness {
             let original = self.original_occurrence_position(history, message)?;
             return self.fork_at_position_with_membership(history.origin, original, membership);
         }
-        if count == messages.len() {
-            return self.fork_at_cut(id, record.cursor, None, membership);
-        }
-        let prefix = stable_prefix.ok_or(crate::fork::Error::InvalidSnapshot)?;
-        let total = prefix
-            .checked_add(count)
+        let entry_id = metadata
+            .as_ref()
+            .and_then(|(ids, _, _)| ids.get(count - 1).copied())
+            .or_else(|| compacted_metadata.as_ref().map(|(_, _, _, id, _)| *id))
             .ok_or(crate::fork::Error::InvalidSnapshot)?;
-        let expected_len = prefix
-            .checked_add(messages.len())
-            .ok_or(crate::fork::Error::InvalidSnapshot)?;
-        self.fork_at_cut(id, record.cursor, Some((total, expected_len)), membership)
+        let prefix = if count == messages.len() {
+            None
+        } else {
+            let prefix = stable_prefix.ok_or(crate::fork::Error::InvalidSnapshot)?;
+            let total = prefix
+                .checked_add(count)
+                .ok_or(crate::fork::Error::InvalidSnapshot)?;
+            let expected_len = prefix
+                .checked_add(messages.len())
+                .ok_or(crate::fork::Error::InvalidSnapshot)?;
+            Some((total, expected_len))
+        };
+        self.fork_at_selected(
+            id,
+            record.cursor,
+            ForkBoundary::Message { entry_id },
+            prefix,
+            None,
+            None,
+            None,
+            &[],
+            membership,
+        )
     }
 
     fn original_occurrence_position(
@@ -10550,10 +10777,341 @@ impl Harness {
         })
     }
 
-    /// Fork at the exact committed boundary of a message occurrence.
+    /// Capture the committed session message history, including earlier contexts.
+    pub fn session_messages_start(&self, id: Uuid) -> Result<SessionMessageCursor, Error> {
+        let store = self.subagent_store()?;
+        if store.get(&Self::key(id))?.is_none() {
+            return Err(Error::NotFound);
+        }
+        let observation = crate::observer::Observer::new(store, id).head()?.0;
+        Ok(SessionMessageCursor {
+            conversation: id,
+            source: id,
+            observation,
+            consumed: 0,
+            cutoff: None,
+        })
+    }
+
+    /// Page original message occurrences, following recorded fork cuts.
+    /// Legacy messages without identity evidence are left to the transcript view.
+    pub fn session_messages(
+        &self,
+        cursor: &SessionMessageCursor,
+        limit: std::num::NonZeroUsize,
+    ) -> Result<SessionMessagePage, Error> {
+        let (entries, older) = self.session_history_page(
+            cursor,
+            limit,
+            |source, observation| self.session_messages_in_observation(source, observation),
+            |entry| entry.history.id,
+        )?;
+        Ok(SessionMessagePage { entries, older })
+    }
+
+    /// Capture the committed session entries, including session-info changes.
+    pub fn session_entries_start(&self, id: Uuid) -> Result<SessionEntryCursor, Error> {
+        self.session_messages_start(id).map(SessionEntryCursor)
+    }
+
+    /// Page original session entries in reverse commit order across fork cuts.
+    pub fn session_entries(
+        &self,
+        cursor: &SessionEntryCursor,
+        limit: std::num::NonZeroUsize,
+    ) -> Result<SessionEntryPage, Error> {
+        let (entries, older) = self.session_history_page(
+            &cursor.0,
+            limit,
+            |source, observation| self.session_entries_in_observation(source, observation),
+            SessionEntry::id,
+        )?;
+        Ok(SessionEntryPage {
+            entries,
+            older: older.map(SessionEntryCursor),
+        })
+    }
+
+    fn session_history_page<E>(
+        &self,
+        cursor: &SessionMessageCursor,
+        limit: std::num::NonZeroUsize,
+        read_entries: impl Fn(Uuid, u64) -> Result<Vec<E>, Error>,
+        entry_id: impl Fn(&E) -> Uuid,
+    ) -> Result<(Vec<E>, Option<SessionMessageCursor>), Error> {
+        if limit.get() > 256 {
+            return Err(Error::Invalid(
+                "session history page limit exceeds 256".into(),
+            ));
+        }
+        let store = self.subagent_store()?;
+        if store.get(&Self::key(cursor.conversation))?.is_none() {
+            return Err(Error::NotFound);
+        }
+        let mut position = cursor.clone();
+        let mut entries = Vec::new();
+        loop {
+            if position.observation == 0 {
+                if position.consumed != 0 || position.cutoff.is_some() {
+                    return Err(crate::fork::Error::InvalidCursor.into());
+                }
+                let Some(parent) = self.fork_parent(position.source)? else {
+                    return Ok((entries, None));
+                };
+                let parent = self.original_session_cut(parent)?;
+                position.source = parent.source;
+                position.observation = parent.source_observation;
+                position.cutoff = match parent.boundary {
+                    ForkBoundary::Message { entry_id } => Some(entry_id),
+                    _ => None,
+                };
+            }
+            // A fork's initial record can be a copied context with new
+            // local IDs. Its source supplies the original occurrences.
+            let mut messages =
+                if position.observation == 1 && self.fork_parent(position.source)?.is_some() {
+                    Vec::new()
+                } else {
+                    read_entries(position.source, position.observation)?
+                };
+            if let Some(cutoff) = position.cutoff {
+                let index = messages
+                    .iter()
+                    .position(|entry| entry_id(entry) == cutoff)
+                    .ok_or(crate::fork::Error::InvalidSnapshot)?;
+                messages.truncate(index + 1);
+            }
+            let remaining = messages
+                .len()
+                .checked_sub(position.consumed)
+                .ok_or(crate::fork::Error::InvalidCursor)?;
+            if remaining == 0 {
+                position.observation -= 1;
+                position.consumed = 0;
+                position.cutoff = None;
+                continue;
+            }
+            // The next distinct entry determines whether there is another
+            // page without handing back an empty tail of non-message commits.
+            if entries.len() == limit.get() {
+                return Ok((entries, Some(position)));
+            }
+            let count = remaining.min(limit.get() - entries.len());
+            entries.extend(messages.drain(remaining - count..remaining).rev());
+            position.consumed += count;
+        }
+    }
+
+    /// Resolve a text fork's provisional seed IDs through the proven source
+    /// prefix. Use positions because identical messages can occur in a prefix.
+    fn original_session_cut(&self, mut cut: ForkParent) -> Result<ForkParent, Error> {
+        const INVALID: crate::fork::Error = crate::fork::Error::InvalidSnapshot;
+        let mut visited = HashSet::new();
+        while let ForkBoundary::Message { entry_id } = cut.boundary {
+            if cut.source_observation != 1 {
+                break;
+            }
+            let Some(seed_cut) = self.fork_parent(cut.source)? else {
+                break;
+            };
+            if !visited.insert(cut.source) {
+                return Err(INVALID.into());
+            }
+            let ForkBoundary::Message {
+                entry_id: prefix_end,
+            } = seed_cut.boundary
+            else {
+                return Err(INVALID.into());
+            };
+            let seed = self.session_messages_in_observation(cut.source, 1)?;
+            let index = seed
+                .iter()
+                .position(|entry| entry.history.id == entry_id)
+                .ok_or(INVALID)?;
+            self.authenticate_fork_anchor(seed_cut.source, seed_cut.source_observation)?;
+            let source = self
+                .session_observation_transcript(seed_cut.source, seed_cut.source_observation)?
+                .ok_or(INVALID)?;
+            let occurrences = self.resolved_occurrences(seed_cut.source, source)?;
+            let prefix = occurrences.get(..seed.len()).ok_or(INVALID)?;
+            if prefix
+                .last()
+                .and_then(|(_, history)| history.as_ref())
+                .map(|h| h.id)
+                != Some(prefix_end)
+                || !seed.iter().zip(prefix).all(|(seed, (message, history))| {
+                    seed.blocks.is_none() && &seed.message == message && history.is_some()
+                })
+            {
+                return Err(INVALID.into());
+            }
+            let original = prefix[index].1.as_ref().ok_or(INVALID)?;
+            cut.source = original.origin;
+            cut.source_observation = original.commit;
+            cut.boundary = ForkBoundary::Message {
+                entry_id: original.id,
+            };
+        }
+        Ok(cut)
+    }
+
+    fn session_observation(
+        &self,
+        source: Uuid,
+        observation: u64,
+    ) -> Result<crate::observer::Record, Error> {
+        let previous = observation
+            .checked_sub(1)
+            .ok_or(crate::fork::Error::InvalidSnapshot)?;
+        let observer = crate::observer::Observer::new(self.owner.store(), source);
+        let page = observer.read_through(
+            crate::observer::Cursor(previous),
+            crate::observer::Cursor(observation),
+            std::num::NonZeroUsize::MIN,
+        )?;
+        page.records
+            .into_iter()
+            .next()
+            .filter(|record| record.cursor.0 == observation)
+            .ok_or_else(|| crate::fork::Error::InvalidSnapshot.into())
+    }
+
+    fn session_observation_transcript(
+        &self,
+        source: Uuid,
+        observation: u64,
+    ) -> Result<Option<crate::transcript::Cursor>, Error> {
+        let record = self.session_observation(source, observation)?;
+        Ok(serde_json::from_value(
+            record.value.get("_transcript").cloned().unwrap_or_default(),
+        )?)
+    }
+
+    fn session_entries_in_observation(
+        &self,
+        source: Uuid,
+        observation: u64,
+    ) -> Result<Vec<SessionEntry>, Error> {
+        let record = self.session_observation(source, observation)?;
+        let mut entries: Vec<_> = self
+            .session_messages_from_record(source, &record)?
+            .into_iter()
+            .map(SessionEntry::Message)
+            .collect();
+        if let Some(info) = record.value.get("session_info") {
+            self.authenticate_fork_anchor(source, observation)?;
+            entries.push(SessionEntry::SessionInfo {
+                entry: serde_json::from_value(info.clone())?,
+                origin: source,
+                observation: record.cursor,
+            });
+        }
+        Ok(entries)
+    }
+
+    fn session_messages_in_observation(
+        &self,
+        source: Uuid,
+        observation: u64,
+    ) -> Result<Vec<SessionMessageEntry>, Error> {
+        let record = self.session_observation(source, observation)?;
+        self.session_messages_from_record(source, &record)
+    }
+
+    fn session_messages_from_record(
+        &self,
+        source: Uuid,
+        record: &crate::observer::Record,
+    ) -> Result<Vec<SessionMessageEntry>, Error> {
+        let observation = record.cursor.0;
+        let Some(mut position): Option<crate::transcript::Cursor> =
+            serde_json::from_value(record.value.get("_transcript").cloned().unwrap_or_default())?
+        else {
+            return Ok(Vec::new());
+        };
+        let store = self.owner.store();
+        let transcript = crate::transcript::Transcript::new(store, source);
+        let mut batches = Vec::new();
+        loop {
+            let page = transcript.read_with_blocks(&position, std::num::NonZeroUsize::MIN)?;
+            let record = page
+                .records
+                .first()
+                .ok_or(crate::fork::Error::InvalidSnapshot)?;
+            let change: TranscriptChange = serde_json::from_value(record.value.clone())?;
+            let blocks_for = |id| {
+                record
+                    .content_blocks
+                    .iter()
+                    .flatten()
+                    .find(|binding| binding.message_id == id)
+                    .map(|binding| binding.blocks.clone())
+            };
+            let entries = if let TranscriptChange::ReplaceCompacted {
+                messages,
+                system_end,
+                summary_id,
+                commit,
+                origin,
+                ..
+            } = &change
+            {
+                if *commit != observation || *origin != source {
+                    break;
+                }
+                let histories = change
+                    .compacted_histories()?
+                    .ok_or(crate::fork::Error::InvalidSnapshot)?;
+                vec![SessionMessageEntry {
+                    history: histories[*system_end]
+                        .clone()
+                        .ok_or(crate::fork::Error::InvalidSnapshot)?,
+                    message: messages[*system_end].clone(),
+                    blocks: blocks_for(*summary_id),
+                    context_replacement: true,
+                }]
+            } else {
+                let (messages, base, metadata) = change.parts()?;
+                let Some((ids, commit, origin)) = metadata else {
+                    break;
+                };
+                if commit != observation || origin != source {
+                    break;
+                }
+                let len = messages.len();
+                messages
+                    .into_iter()
+                    .zip(ids)
+                    .enumerate()
+                    .map(|(index, (message, id))| SessionMessageEntry {
+                        history: MessageHistory {
+                            id,
+                            commit,
+                            origin,
+                            commit_boundary: index + 1 == len,
+                        },
+                        message,
+                        blocks: blocks_for(id),
+                        context_replacement: base,
+                    })
+                    .collect()
+            };
+            batches.push(entries);
+            if !page.has_more {
+                break;
+            }
+            position = page.next;
+        }
+        if !batches.is_empty() {
+            self.authenticate_fork_anchor(source, observation)?;
+        }
+        Ok(batches.into_iter().rev().flatten().collect())
+    }
+
+    /// Fork at a session-info entry or original message occurrence.
     /// Interior messages require a proven safe append. Inherited entries must
-    /// be visible in the captured shared chain and have an origin snapshot.
-    /// Local retained observations are scanned across resets.
+    /// be visible in the shared chain or recorded session ancestry and have a
+    /// verified origin snapshot. Local observations are scanned across resets.
     pub fn fork_by_entry_id(&mut self, id: Uuid, entry_id: Uuid) -> Result<Uuid, Error> {
         let membership = self.fork_membership_proof(id)?;
         let _proof_scope = ResetProofScope::enter();
@@ -10793,7 +11351,51 @@ impl Harness {
             (None, Some((origin, position))) => {
                 self.fork_at_position_with_membership(origin, position, &membership)
             }
-            _ => Err(crate::fork::Error::InvalidCursor.into()),
+            (Some(_), Some(_)) => Err(crate::fork::Error::InvalidSnapshot.into()),
+            (None, None) => {
+                // Metadata and archived inherited messages may be outside the
+                // current model projection. Only search the session's fork cuts.
+                let mut cursor = Some(self.session_entries_start(id)?);
+                let mut archived = None;
+                while let Some(position) = cursor {
+                    let page = self.session_entries(
+                        &position,
+                        std::num::NonZeroUsize::new(64).expect("nonzero"),
+                    )?;
+                    for entry in page.entries {
+                        if entry.id() == entry_id && archived.replace(entry).is_some() {
+                            return Err(crate::fork::Error::InvalidSnapshot.into());
+                        }
+                    }
+                    cursor = page.older;
+                }
+                match archived.ok_or(crate::fork::Error::InvalidCursor)? {
+                    SessionEntry::Message(entry) => {
+                        let original =
+                            self.original_occurrence_position(&entry.history, &entry.message)?;
+                        self.fork_at_position_with_membership(
+                            entry.history.origin,
+                            original,
+                            &membership,
+                        )
+                    }
+                    SessionEntry::SessionInfo {
+                        origin,
+                        observation,
+                        ..
+                    } => self.fork_at_selected(
+                        origin,
+                        observation,
+                        ForkBoundary::SessionInfo { entry_id },
+                        None,
+                        None,
+                        None,
+                        None,
+                        &[],
+                        &membership,
+                    ),
+                }
+            }
         }
     }
     pub fn conversation(&self, id: Uuid) -> Result<Conversation, Error> {
@@ -24599,6 +25201,35 @@ impl Scheduler {
     pub fn fork(&mut self, id: Uuid) -> Result<Uuid, Error> {
         self.harness.fork(id)
     }
+    pub fn fork_parent(&self, id: Uuid) -> Result<Option<ForkParent>, Error> {
+        self.harness.fork_parent(id)
+    }
+    pub fn set_session_name(&mut self, id: Uuid, name: &str) -> Result<Uuid, Error> {
+        self.harness.set_session_name(id, name)
+    }
+
+    pub fn session_entries_start(&self, id: Uuid) -> Result<SessionEntryCursor, Error> {
+        self.harness.session_entries_start(id)
+    }
+
+    pub fn session_entries(
+        &self,
+        cursor: &SessionEntryCursor,
+        limit: std::num::NonZeroUsize,
+    ) -> Result<SessionEntryPage, Error> {
+        self.harness.session_entries(cursor, limit)
+    }
+
+    pub fn session_messages_start(&self, id: Uuid) -> Result<SessionMessageCursor, Error> {
+        self.harness.session_messages_start(id)
+    }
+    pub fn session_messages(
+        &self,
+        cursor: &SessionMessageCursor,
+        limit: std::num::NonZeroUsize,
+    ) -> Result<SessionMessagePage, Error> {
+        self.harness.session_messages(cursor, limit)
+    }
     pub fn fork_at(&mut self, id: Uuid, cursor: crate::observer::Cursor) -> Result<Uuid, Error> {
         self.harness.fork_at(id, cursor)
     }
@@ -27940,6 +28571,8 @@ fn admission_only(base: &Conversation, latest: &Conversation) -> Result<bool, Er
         .and_then(|v| v.remove("after_failed_run"));
     new.as_object_mut()
         .and_then(|v| v.remove("after_failed_run"));
+    old.as_object_mut().and_then(|v| v.remove("session_info"));
+    new.as_object_mut().and_then(|v| v.remove("session_info"));
     old.as_object_mut().and_then(|v| v.remove("queue_modes"));
     new.as_object_mut().and_then(|v| v.remove("queue_modes"));
     let old_submissions = old
@@ -33074,6 +33707,53 @@ mod scheduler_tests {
     }
 
     #[test]
+    fn session_message_history_omits_the_copied_text_seed_of_an_interior_fork() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let mut h = Harness::open_paused(&path, options(placement_model())).unwrap();
+        let id = h.create_conversation(config()).unwrap();
+        let (mut state, version) = h.load(id).unwrap();
+        state.messages = vec![
+            Message::User {
+                content: "first".into(),
+            },
+            Message::User {
+                content: "excluded".into(),
+            },
+        ];
+        h.save(&state, Expected::Version(version)).unwrap();
+        let original = h
+            .view_positioned(id, std::num::NonZeroUsize::new(2).unwrap())
+            .unwrap();
+        let first = original.entries.last().unwrap();
+        let child = h.fork_at_position(id, first.position.clone()).unwrap();
+        let history = h.session_messages_start(child).unwrap();
+        let mut page = h
+            .session_messages(&history, std::num::NonZeroUsize::MIN)
+            .unwrap();
+        assert!(page.older.is_none());
+        let inherited = page.entries.pop().unwrap();
+        assert_eq!(&inherited.history, first.history.as_ref().unwrap());
+        assert_eq!(&inherited.message, &first.message);
+        let copied = h
+            .view_positioned(child, std::num::NonZeroUsize::MIN)
+            .unwrap();
+        let copied = &copied.entries[0];
+        assert_ne!(copied.history, first.history);
+        let grandchild = h.fork_at_position(child, copied.position.clone()).unwrap();
+        let cursor = h.session_messages_start(grandchild).unwrap();
+        let page = h
+            .session_messages(&cursor, std::num::NonZeroUsize::MIN)
+            .unwrap();
+        assert_eq!(page.entries, [inherited]);
+        assert!(page.older.is_none());
+        assert!(
+            h.fork_by_entry_id(child, original.entries[0].history.as_ref().unwrap().id)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn interior_fork_before_first_block_preserves_plain_occurrence() {
         use serde_json::json;
         let dir = tempfile::tempdir().unwrap();
@@ -35805,6 +36485,7 @@ mod scheduler_tests {
         let base = Conversation {
             id: Uuid::new_v4(),
             config: config(),
+            session_info: None,
             queue_modes: QueueModes::default(),
             after_failed_run: AfterFailedRun::default(),
             extensions: vec![],

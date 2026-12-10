@@ -1438,11 +1438,16 @@ adjustment has limited support for escaped keys and tags before the scalar marke
 After validation, the SDK uses libyaml scalar events for two metadata
 corrections. Untagged core numeric scalars such as `0123` and `1e999` do not
 supply a string description or argument hint, including when used through a
-value alias. Alias keys retain SDK behavior. For some keep-chomp scalars
-containing only spaces and line breaks, the SDK drops indentation while
-retaining the breaks, including when another key follows. Differences from
-Pi remain for some indented block boundaries, explicit tags, and numeric
-spellings serde_yaml already interprets as numbers.
+value alias. Untagged binary literals and signed octal or hexadecimal
+literals used as these fields or their value aliases retain their original
+string spelling. Alias keys retain SDK behavior. For literal and folded
+keep-chomp metadata, the SDK uses the original scalar span to count breaks
+in ASCII-space-only values. It also removes an extra fence newline when the
+validated value differs from the original decoded value by that newline
+alone. These corrections cover escaped metadata keys, indentation and value
+aliases. Explicit string tags are covered when the tag and the block scalar
+marker appear on the same line. String tags on a separate line, other explicit
+tags, and some numeric spellings can still differ from Pi.
 Reads follow symlinks, are bounded, and fail atomically on unreadable, malformed,
 duplicate-name or missing files; Pi reports warnings and can continue. Expansion
 and automatic command registration remain the host's responsibility.
@@ -3987,9 +3992,13 @@ version replacement, cross-scope revision overrides, inherited resource deltas,
 deleted-source cleanup and the existing transient/offline behaviors.
 
 Package updates reconcile both user and trusted-project declarations even when
-the project shadows a different revision of the same source. Exact duplicate
-sources share a cache and are updated once; transient command-line packages are
-refreshed through startup rather than persisted update.
+the project shadows a different revision of the same source. A project
+`autoload: false` declaration with a matching user package applies resource
+filters to the user install, so `pi update` updates the user source and skips
+the project declaration. Project declarations without a matching user package
+remain eligible for update. This follows [upstream package update selection](https://github.com/earendil-works/pi/blob/153cf33133cc682c5a8cfb1c0965d36a4e82d7a0/packages/coding-agent/src/core/package-manager.ts#L1196-L1214).
+pi-rs has no separate package update availability check. Exact duplicate sources
+share a cache and update once. Startup refreshes transient command-line packages.
 
 ### MCP reconnect checkpoint
 
