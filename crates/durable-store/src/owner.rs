@@ -241,10 +241,10 @@ impl OwnedStore {
     /// or packing, then checkpoint and truncate the WAL when readers allow it.
     ///
     /// This blocking maintenance call preserves keys, versions, commit evidence,
-    /// and document revisions. Run it with the scheduler stopped. SQLite may
-    /// need additional disk space for the rebuild. The ownership protocol still
-    /// excludes direct writers. If a reader pins the WAL, the rebuild may
-    /// succeed before truncation becomes possible; retry after the reader exits.
+    /// and document revisions. Stop the scheduler and all other writers first.
+    /// The owner lock coordinates cooperating schedulers. SQLite may need
+    /// additional disk space. WAL truncation can be retried after pinned readers
+    /// leave. An error from the checkpoint can follow a successful rebuild.
     #[cfg(unix)]
     pub fn reclaim_unused_sqlite_pages(&mut self) -> Result<SqliteSpaceReclamation, crate::Error> {
         let conn = self
@@ -444,7 +444,20 @@ mod inherited_lock_tests {
             key: key.to_vec(),
             value: value.to_vec(),
         };
-        owned.store().commit(&[], &[put(b"before")]).unwrap();
+        let expired = b"maintenance-expired-payload".to_vec();
+        owned
+            .store()
+            .commit(
+                &[],
+                &[
+                    put(b"before"),
+                    Mutation::Put {
+                        key: expired.clone(),
+                        value: vec![b'x'; 1024 * 1024],
+                    },
+                ],
+            )
+            .unwrap();
         let reader = rusqlite::Connection::open(&path).unwrap();
         reader.execute_batch("BEGIN").unwrap();
         let read_value = || {
@@ -457,7 +470,10 @@ mod inherited_lock_tests {
                 .unwrap()
         };
         assert_eq!(read_value(), b"before");
-        owned.store().commit(&[], &[put(b"after")]).unwrap();
+        owned
+            .store()
+            .commit(&[], &[put(b"after"), Mutation::Delete { key: expired }])
+            .unwrap();
         owned
             .store()
             .connection
@@ -467,6 +483,7 @@ mod inherited_lock_tests {
             .unwrap();
 
         let first = owned.reclaim_unused_sqlite_pages().unwrap();
+        assert!(first.pages_before > first.pages_after, "{first:?}");
         assert!(!first.wal_truncated, "{first:?}");
         assert_eq!(read_value(), b"before");
 
