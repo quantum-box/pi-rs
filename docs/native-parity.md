@@ -6818,8 +6818,14 @@ Native Codemode applies its existing transport policy to these endpoints.
 Use HTTPS for remote servers. Plain HTTP is supported on loopback.
 Single-model servers can be registered explicitly. Automatic discovery
 requires the router catalog, as in Pi.
-Loaded and sleeping models, and unloaded presets eligible for router
-autoload, can appear as classifiers.
+Loaded and sleeping models appear first. When the router confirms autoload,
+unloaded models without a reported failure can also appear as classifiers.
+Discovery uses Pi's source ranks and labels for presets, models-directory
+files, Hugging Face cache entries, and a preset's own repository or draft.
+The router's entire catalog establishes source relationships, including
+presets that cannot currently be selected. Models in the same loaded state
+sort by ascending source rank and then ID. Cached results keep their order
+and source metadata offline.
 Models advertising `decisions` output use `/v1/systemone`; other models use
 next-token classification. Explicit model entries take precedence and inherit
 the router's credentials or keyless access only when their operation endpoint

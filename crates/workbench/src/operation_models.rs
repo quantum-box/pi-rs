@@ -445,6 +445,8 @@ struct CostTier {
 struct Configured {
     id: String,
     name: Option<String>,
+    rank: Option<f64>,
+    label: Option<String>,
     api: Option<Api>,
     base_url: Option<String>,
     input: Option<Vec<String>>,
@@ -1035,6 +1037,12 @@ impl Entry {
             "input": self.model.input.clone().unwrap_or_else(|| vec!["text".into()]),
             "cost": self.model.cost,
         });
+        if let Some(rank) = self.model.rank {
+            value["rank"] = json!(rank);
+        }
+        if let Some(label) = &self.model.label {
+            value["label"] = json!(label);
+        }
         if let Some(window) = self.model.context_window {
             value["contextWindow"] = json!(window);
         }
@@ -1362,6 +1370,8 @@ fn radius_entries(catalog: &radius_catalog::Catalog, kind: Kind) -> Vec<Entry> {
             model: Configured {
                 id: id.into(),
                 name: Some(name.into()),
+                rank: None,
+                label: None,
                 api: Some(api),
                 base_url: None,
                 input: Some(input.to_vec()),

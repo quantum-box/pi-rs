@@ -51,13 +51,12 @@ struct Meta {
 }
 
 impl Model {
-    fn unloaded_preset(&self) -> bool {
-        self.status.value == "unloaded" && self.source.as_deref() == Some("preset")
+    fn is_loaded(&self) -> bool {
+        matches!(self.status.value.as_str(), "loaded" | "sleeping")
     }
 
     fn selectable(&self, autoload: bool) -> bool {
-        matches!(self.status.value.as_str(), "loaded" | "sleeping")
-            || (autoload && self.unloaded_preset() && !self.status.failed)
+        self.is_loaded() || (autoload && self.status.value == "unloaded" && !self.status.failed)
     }
 
     fn runtime_context_window(&self) -> Option<u32> {
@@ -74,7 +73,7 @@ impl Model {
         })
     }
 
-    fn classifier(self, cached: Option<&Classifier>) -> Classifier {
+    fn classifier(self, cached: Option<&Classifier>, presentation: Presentation) -> Classifier {
         let runtime_context_window = self
             .runtime_context_window()
             .or_else(|| cached.and_then(|model| model.runtime_context_window))
@@ -102,8 +101,80 @@ impl Model {
             context_window,
             runtime_context_window,
             decisions,
+            presentation,
         }
     }
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct Presentation {
+    rank: Option<u8>,
+    label: Option<String>,
+}
+
+impl Presentation {
+    fn named(rank: u8, label: impl Into<String>) -> Self {
+        Self {
+            rank: Some(rank),
+            label: Some(label.into()),
+        }
+    }
+}
+
+struct PresetRepo<'a> {
+    preset: &'a str,
+    repo: String,
+}
+
+impl PresetRepo<'_> {
+    fn contains(&self, id: &str) -> bool {
+        if self.repo.contains(':') {
+            id == self.repo
+        } else {
+            id.strip_prefix(&self.repo)
+                .is_some_and(|tail| tail.starts_with(':'))
+        }
+    }
+}
+
+fn classify_sources(models: &[Model]) -> Vec<Presentation> {
+    let preset_repos = |flag| {
+        models
+            .iter()
+            .filter(|model| model.source.as_deref() == Some("preset"))
+            .flat_map(|model| {
+                model.status.args.windows(2).filter_map(move |args| {
+                    (args[0] == flag).then(|| PresetRepo {
+                        preset: &model.id,
+                        repo: args[1].to_lowercase(),
+                    })
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    let repos = preset_repos("--hf-repo");
+    let drafts = preset_repos("--hf-repo-draft");
+    models
+        .iter()
+        .map(|model| match model.source.as_deref() {
+            Some("preset") => Presentation::named(0, "preset"),
+            Some("models_dir") => Presentation::named(0, "models-dir"),
+            Some("cache") => {
+                let id = model.id.to_lowercase();
+                if let Some(repo) = repos.iter().find(|repo| repo.contains(&id)) {
+                    Presentation::named(2, format!("hf cache · same repo as {}", repo.preset))
+                } else if let Some(draft) = drafts.iter().find(|draft| draft.contains(&id)) {
+                    Presentation::named(3, format!("hf cache · draft for {}", draft.preset))
+                } else {
+                    Presentation::named(1, "hf cache")
+                }
+            }
+            _ => Presentation {
+                rank: Some(0),
+                label: None,
+            },
+        })
+        .collect()
 }
 
 #[derive(Deserialize, Serialize)]
@@ -112,6 +183,8 @@ struct Classifier {
     context_window: u32,
     runtime_context_window: Option<u32>,
     decisions: bool,
+    #[serde(default)]
+    presentation: Presentation,
 }
 
 impl Classifier {
@@ -127,6 +200,8 @@ impl Classifier {
             model: Configured {
                 id: self.id,
                 name: None,
+                rank: self.presentation.rank.map(f64::from),
+                label: self.presentation.label,
                 api: Some(api),
                 base_url: None,
                 input: None,
@@ -265,7 +340,11 @@ async fn discover(
     stored: &[Classifier],
 ) -> Option<Vec<Classifier>> {
     let models = get_json::<Models>(client, root, "models", key).await?;
-    let autoload = if models.data.iter().any(Model::unloaded_preset) {
+    let autoload = if models
+        .data
+        .iter()
+        .any(|model| model.status.value == "unloaded")
+    {
         get_json::<Value>(client, root, "props", key)
             .await
             .is_some_and(|props| props["models_autoload"] == true)
@@ -276,14 +355,33 @@ async fn discover(
         .iter()
         .map(|model| (model.id.as_str(), model))
         .collect();
+    let sources = classify_sources(&models.data);
+    let mut selectable: Vec<_> = models
+        .data
+        .into_iter()
+        .zip(sources)
+        .filter(|(model, _)| model.selectable(autoload))
+        .collect();
+    let locale = crate::locale::select(|name| std::env::var(name).ok());
+    let collator = crate::locale::collator(&locale).ok();
+    selectable.sort_by(|(left, left_source), (right, right_source)| {
+        right
+            .is_loaded()
+            .cmp(&left.is_loaded())
+            .then_with(|| left_source.rank.cmp(&right_source.rank))
+            .then_with(|| {
+                collator.as_ref().map_or_else(
+                    || left.id.cmp(&right.id),
+                    |collator| collator.compare(&left.id, &right.id),
+                )
+            })
+    });
     Some(
-        models
-            .data
+        selectable
             .into_iter()
-            .filter(|model| model.selectable(autoload))
-            .map(|model| {
+            .map(|(model, presentation)| {
                 let cached = cached_models.get(model.id.as_str()).copied();
-                model.classifier(cached)
+                model.classifier(cached, presentation)
             })
             .collect(),
     )
@@ -368,7 +466,13 @@ mod tests {
             {"id":"decision","status":{"value":"sleeping"},"architecture":{"output_modalities":["decisions"]}},
             {"id":"preset","source":"preset","status":{"value":"unloaded","args":["--ctx-size","2048"]}},
             {"id":"failed","source":"preset","status":{"value":"unloaded","failed":true}},
+            {"id":"draft/repo:q4","source":"cache","status":{"value":"unloaded"}},
+            {"id":"base/repo:other","source":"cache","status":{"value":"unloaded"}},
             {"id":"downloaded","source":"cache","status":{"value":"unloaded"}},
+            {"id":"local","source":"models_dir","status":{"value":"unloaded"}},
+            {"id":"base/repo:q8","source":"cache","status":{"value":"unloaded"}},
+            {"id":"not-loaded","source":"preset","status":{"value":"unloaded","failed":true,
+                       "args":["--hf-repo","BASE/REPO:q8","--hf-repo-draft","Draft/Repo"]}},
             {"id":"loading","status":{"value":"loading"}},
         ]});
         let fixture = tokio::spawn(async move {
@@ -427,15 +531,34 @@ mod tests {
                 .iter()
                 .map(|entry| entry.model.id.as_str())
                 .collect::<Vec<_>>(),
-            ["chat", "decision", "preset"]
+            [
+                "chat",
+                "decision",
+                "local",
+                "preset",
+                "base/repo:other",
+                "downloaded",
+                "base/repo:q8",
+                "draft/repo:q4"
+            ]
         );
         assert_eq!(entries[0].endpoint.path(), "/prefix/completion");
         assert_eq!(entries[0].model.context_window, Some(8192));
         assert_eq!(entries[1].endpoint.path(), "/prefix/v1/systemone");
         assert!(matches!(entries[1].api, Api::SystemOne));
         assert!(entries[1].allows_keyless(&Keys::default()));
-        assert_eq!(entries[2].model.context_window, Some(2048));
+        assert_eq!(entries[3].model.context_window, Some(2048));
         let expected = entries.iter().map(Entry::descriptor).collect::<Vec<_>>();
+        assert_eq!(expected[0]["rank"], 0.0);
+        assert!(expected[0].get("label").is_none());
+        assert_eq!(expected[2]["label"], "models-dir");
+        assert_eq!(expected[3]["label"], "preset");
+        assert_eq!(expected[4]["label"], "hf cache");
+        assert_eq!(expected[5]["rank"], 1.0);
+        assert_eq!(expected[6]["rank"], 2.0);
+        assert_eq!(expected[6]["label"], "hf cache · same repo as not-loaded");
+        assert_eq!(expected[7]["rank"], 3.0);
+        assert_eq!(expected[7]["label"], "hf cache · draft for not-loaded");
         for connection in [None, Some(&client)] {
             let restored = catalogue(connection, &root, Some("fixture"), cache.clone()).await;
             assert_eq!(
