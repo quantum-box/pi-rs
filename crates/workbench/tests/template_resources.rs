@@ -622,7 +622,6 @@ fn recovering_implicit_block_tabs_preserves_frontmatter_validation() {
         "description: |\n   \n \tbad",
         "description: |2\n \tbad",
         "description: |\n \tgood\n\tx: bad",
-        "description: |-\n          \ttoo deep for an equivalent indicator",
         "description: \"quoted\n  example: |-\n  \tline\"\njunk:\n \tunexpected: thing",
         "description: |-\n \tok\nrepeat: first\nrepeat: second",
         "source: |-\n \tok\ndescription: *missing",
@@ -631,5 +630,84 @@ fn recovering_implicit_block_tabs_preserves_frontmatter_validation() {
     ] {
         std::fs::write(&path, format!("---\n{yaml}\n---\nBody\n")).unwrap();
         assert!(grants.load().is_err(), "{yaml:?}");
+    }
+}
+
+#[test]
+fn deep_implicit_block_tabs_keep_folding_and_fence_whitespace() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("deep-tabs.md");
+    let grants = TemplateReadGrants {
+        files: vec![path.clone()],
+    };
+    let indent = " ".repeat(10);
+    let nested_indent = " ".repeat(24);
+    for newline in ["\n", "\r\n", "\r"] {
+        for (yaml, description, hint) in [
+            (
+                format!(
+                    "description: >-\n{indent}\tfirst\n{indent}alpha\n{indent}beta\n{indent}  indented\n{indent}last\nargument-hint: |+\n{indent}\tanother\n{indent}"
+                ),
+                "\tfirst\nalpha beta\n  indented\nlast",
+                "\tanother\n",
+            ),
+            (
+                format!(
+                    "before: &v |-\n \told\nouter:\n  - text: &v !!str >-\n{nested_indent}\tfirst\n{nested_indent}alpha\n{nested_indent}beta\ndescription: *v\nargument-hint: >-\n \tlast"
+                ),
+                "\tfirst\nalpha beta",
+                "\tlast",
+            ),
+        ] {
+            let input = format!("---\n{yaml}\n---\nBody\n").replace('\n', newline);
+            std::fs::write(&path, input).unwrap();
+            let template = &grants.load().unwrap()[0];
+            assert_eq!(template.description, description, "{yaml:?}");
+            assert_eq!(template.argument_hint.as_deref(), Some(hint), "{yaml:?}");
+            assert_eq!(template.body, "Body");
+        }
+    }
+}
+
+#[test]
+fn deep_tab_recovery_preserves_the_block_end_and_invalid_indent() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("deep-tabs.md");
+    let grants = TemplateReadGrants {
+        files: vec![path.clone()],
+    };
+    for (yaml, diagnostic) in [
+        (
+            "description: >-\n          \tfirst\n         sibling: outside",
+            "at line 2 column 11, while scanning a block scalar at line 1 column 14",
+        ),
+        (
+            "description: >-\n          \tfirst\n         \tbad",
+            "at line 2 column 11, while scanning a block scalar at line 1 column 14",
+        ),
+        (
+            "description: |-\n           \n          \tfirst",
+            "at line 3 column 11, while scanning a block scalar at line 1 column 14",
+        ),
+        (
+            "description: |-\n          \tfirst\nouter:\n  scalar: |\n  \t",
+            "at line 2 column 11, while scanning a block scalar at line 1 column 14",
+        ),
+        (
+            "description: |-\n          \tfirst\nx: one\nx: two",
+            "duplicate entry with key",
+        ),
+        (
+            "source: |-\n          \tfirst\ndescription: *missing",
+            "unknown anchor at line 3 column 14",
+        ),
+        (
+            "description: !!int |-\n          \tfirst",
+            "expected an integer at line 1 column 14",
+        ),
+    ] {
+        std::fs::write(&path, format!("---\n{yaml}\n---\nBody\n")).unwrap();
+        let error = grants.load().unwrap_err().to_string();
+        assert!(error.contains(diagnostic), "{yaml:?}: {error}");
     }
 }

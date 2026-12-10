@@ -9,7 +9,8 @@ struct TabIndent {
     marker: usize,
     tab: usize,
     parent: usize,
-    increment: u8,
+    indent: usize,
+    content: Range<usize>,
 }
 
 pub(in crate::template_resources) fn repair_implicit_tab_indent(
@@ -44,15 +45,18 @@ pub(in crate::template_resources) fn repair_implicit_tab_indent(
         return None;
     }
 
-    // The probe may tokenize other leading tabs differently. Check that all
-    // insertions are actual block scalar markers at the same parent indent.
-    let repaired = insert_indicators(input, &edits)?;
-    let mut pending = edits.iter().enumerate().peekable();
+    let mut expected = Vec::new();
+    let repaired = rewrite(input, &edits, false, |span| expected.push(span))?;
+
+    // When reducing indentation, the following line could be pulled into
+    // the block. Require the transformed token to end at the same boundary.
+    let mut pending = expected.iter().peekable();
     scan_block_scalars(&repaired, |span, parent| {
-        if let Some(&(added, edit)) = pending.peek()
-            && span.start == edit.marker + added
-            && span.contains(&(edit.tab + added + 1))
+        if let Some(edit) = pending.peek()
+            && span.start == edit.marker
+            && span.contains(&edit.tab)
             && parent == edit.parent
+            && edit.end.is_none_or(|end| end == span.end)
         {
             pending.next();
         }
@@ -60,7 +64,28 @@ pub(in crate::template_resources) fn repair_implicit_tab_indent(
     if pending.peek().is_some() {
         return None;
     }
-    Some((repaired, insert_indicators(source, &edits)?))
+
+    // The metadata pass omits the fence newline. The keep-chomp path may
+    // also trim an all-space line from the validation input.
+    let mut extend_last = false;
+    if let Some(last_deep) = edits
+        .iter()
+        .rev()
+        .find(|edit| edit.indent > edit.parent + 9)
+    {
+        let shared = last_deep.content.end.min(source.len());
+        if source.get(..shared)? != input.get(..shared)?
+            || !matches!(input.get(shared..last_deep.content.end)?, "" | "\n")
+        {
+            return None;
+        }
+        extend_last = last_deep.content.end == input.len()
+            && input.ends_with('\n')
+            && source
+                .strip_prefix(input)
+                .is_some_and(|tail| !tail.is_empty() && tail.bytes().all(|byte| byte == b' '));
+    }
+    Some((repaired, rewrite(source, &edits, extend_last, |_| {})?))
 }
 
 fn tab_indent(input: &str, span: Range<usize>, parent: usize) -> Option<TabIndent> {
@@ -79,15 +104,15 @@ fn tab_indent(input: &str, span: Range<usize>, parent: usize) -> Option<TabInden
             // Pi rejects an implicit scalar if a leading blank line is more
             // indented than its first content line.
             let increment = indent.checked_sub(parent)?;
-            return (body.starts_with('\t')
-                && indent >= blank_indent
-                && (1..=9).contains(&increment))
-            .then_some(TabIndent {
-                marker: span.start,
-                tab: line_start + indent,
-                parent,
-                increment: increment as u8,
-            });
+            return (body.starts_with('\t') && indent >= blank_indent && increment > 0).then_some(
+                TabIndent {
+                    marker: span.start,
+                    tab: line_start + indent,
+                    parent,
+                    indent,
+                    content: span.start + header.len() + 1..span.end,
+                },
+            );
         }
         blank_indent = blank_indent.max(indent);
         line_start += line.len();
@@ -95,14 +120,66 @@ fn tab_indent(input: &str, span: Range<usize>, parent: usize) -> Option<TabInden
     None
 }
 
-fn insert_indicators(input: &str, edits: &[TabIndent]) -> Option<String> {
+struct Expected {
+    marker: usize,
+    tab: usize,
+    parent: usize,
+    end: Option<usize>,
+}
+
+fn rewrite(
+    input: &str,
+    edits: &[TabIndent],
+    extend_last: bool,
+    mut expected: impl FnMut(Expected),
+) -> Option<String> {
     let mut output = String::with_capacity(input.len() + edits.len());
     let mut start = 0;
-    for edit in edits {
-        let end = edit.marker + 1;
-        output.push_str(input.get(start..end)?);
-        output.push(char::from(b'0' + edit.increment));
-        start = end;
+    for (index, edit) in edits.iter().enumerate() {
+        let increment = edit.indent - edit.parent;
+        let after_marker = edit.marker + 1;
+        output.push_str(input.get(start..after_marker)?);
+        let marker = output.len() - 1;
+        output.push(char::from(b'0' + increment.min(9) as u8));
+        start = after_marker;
+
+        let mut tab = output.len() + (edit.tab - start);
+        let mut end = None;
+        if increment > 9 {
+            let content_end = if extend_last && index + 1 == edits.len() {
+                input.len()
+            } else {
+                edit.content.end.min(input.len())
+            };
+            output.push_str(input.get(start..edit.content.start)?);
+            let content = input.get(edit.content.start..content_end)?;
+            if content.contains(['\u{0085}', '\u{2028}', '\u{2029}']) {
+                return None;
+            }
+            let reduce = increment - 9;
+            let mut line_start = edit.content.start;
+            for line in content.split_inclusive('\n') {
+                let rest = line.trim_start_matches(' ');
+                let spaces = line.len() - rest.len();
+                if !matches!(rest, "" | "\n") && spaces < edit.indent {
+                    return None;
+                }
+                let cut = spaces.min(reduce);
+                if (line_start..line_start + line.len()).contains(&edit.tab) {
+                    tab = output.len() + (edit.tab - line_start - cut);
+                }
+                output.push_str(&line[cut..]);
+                line_start += line.len();
+            }
+            start = content_end;
+            end = Some(output.len());
+        }
+        expected(Expected {
+            marker,
+            tab,
+            parent: edit.parent,
+            end,
+        });
     }
     output.push_str(input.get(start..)?);
     Some(output)
