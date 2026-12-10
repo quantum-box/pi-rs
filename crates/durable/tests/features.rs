@@ -381,6 +381,7 @@ async fn session_message_history_survives_compaction_and_exact_fork_cuts() {
     h.submit_and_run(root, None, "latest".into(), &cancel)
         .await
         .unwrap();
+    let name_entry = h.set_session_name(root, "  retained title  ").unwrap();
     let messages = h
         .view_positioned(root, NonZeroUsize::new(32).unwrap())
         .unwrap();
@@ -405,6 +406,7 @@ async fn session_message_history_survives_compaction_and_exact_fork_cuts() {
         .await
         .unwrap();
     let captured = h.session_messages_start(child).unwrap();
+    let captured_entries = h.session_entries_start(child).unwrap();
     h.submit_and_run(child, None, "outside capture".into(), &cancel)
         .await
         .unwrap();
@@ -446,6 +448,30 @@ async fn session_message_history_survives_compaction_and_exact_fork_cuts() {
     );
     assert_eq!(users[users.len() - 2..], [(root, "latest"), (root, "old")]);
     assert!(!users.iter().any(|(_, text)| text.starts_with("outside")));
+
+    // The extended entry stream must preserve both the parent message history
+    // and session-name entries across the same compaction and fork boundary.
+    let mixed = h
+        .session_entries(&captured_entries, NonZeroUsize::new(64).unwrap())
+        .unwrap();
+    assert!(mixed.older.is_none());
+    assert!(mixed.entries.iter().any(|entry| entry.id() == old.id));
+    assert!(mixed.entries.iter().any(|entry| entry.id() == name_entry));
+    let named = h.fork_by_entry_id(child, name_entry).unwrap();
+    assert_eq!(
+        h.conversation(named).unwrap().session_name(),
+        Some("retained title")
+    );
+    assert!(
+        h.session_messages(
+            &h.session_messages_start(named).unwrap(),
+            NonZeroUsize::new(64).unwrap()
+        )
+        .unwrap()
+        .entries
+        .iter()
+        .any(|entry| entry.history.id == old.id)
+    );
 
     // The raw entry is inherited even though compaction removed it from the
     // child's model context. The new branch still cuts exactly at that entry.
@@ -4977,4 +5003,68 @@ async fn application_entry_fork_preserves_ordered_block_history_after_reopen() {
         h.conversation(child).unwrap().content_blocks[&0].blocks,
         blocks
     );
+}
+
+#[tokio::test]
+async fn session_equal_messages_keep_distinct_identity_across_reset_and_fork() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::open_paused(dir.path().join("db"), opts()).unwrap();
+    let root = h
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 128,
+        })
+        .unwrap();
+    let cancel = CancellationToken::new();
+    h.submit_and_run(root, None, "same".into(), &cancel)
+        .await
+        .unwrap();
+    h.submit_and_run(root, None, "same".into(), &cancel)
+        .await
+        .unwrap();
+    let entries = h
+        .view_positioned(root, NonZeroUsize::new(32).unwrap())
+        .unwrap()
+        .entries;
+    let ids: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| match &entry.message {
+            Message::User { content } if content == "same" => entry.history.as_ref().map(|h| h.id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ids.len(), 2);
+    assert_ne!(ids[0], ids[1]);
+    let child = h.fork(root).unwrap();
+    h.reset(child, Some("replacement".into())).unwrap();
+    let mut cursor = Some(h.session_messages_start(child).unwrap());
+    let mut found = Vec::new();
+    while let Some(position) = cursor {
+        let page = h.session_messages(&position, NonZeroUsize::MIN).unwrap();
+        found.extend(
+            page.entries
+                .into_iter()
+                .filter_map(|entry| match entry.message {
+                    Message::User { content } if content == "same" => Some(entry.history.id),
+                    _ => None,
+                }),
+        );
+        cursor = page.older;
+    }
+    assert_eq!(found, ids);
+    let historical = h.fork_by_entry_id(child, ids[1]).unwrap();
+    let cursor = h.session_messages_start(historical).unwrap();
+    let entries = h
+        .session_messages(&cursor, NonZeroUsize::new(32).unwrap())
+        .unwrap()
+        .entries;
+    let found: Vec<_> = entries
+        .into_iter()
+        .filter_map(|entry| match entry.message {
+            Message::User { content } if content == "same" => Some(entry.history.id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(found, vec![ids[1]]);
 }
