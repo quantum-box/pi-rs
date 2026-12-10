@@ -153,8 +153,13 @@ impl Tool for CrashOrdinaryRoot {
             .write_all(b"x")
             .unwrap();
         let results = if self.keyed {
-            let mut results = Vec::new();
-            for key in ["left", "right"] {
+            let mut results = Vec::with_capacity(2);
+            let keys = if self.hold_after_results {
+                ["left", "right"]
+            } else {
+                ["right", "left"]
+            };
+            for key in keys {
                 results.push(
                     host.call_with_key(
                         key,
@@ -164,6 +169,9 @@ impl Tool for CrashOrdinaryRoot {
                     )
                     .await,
                 );
+            }
+            if !self.hold_after_results {
+                results.reverse();
             }
             results
         } else {
@@ -409,7 +417,10 @@ async fn unsafe_ordinary_tool_host_calls_registered_children_in_order() {
 }
 
 async fn exercise_ordinary_tool_host(unsafe_parent: bool) {
-    struct OrdinaryParent;
+    struct OrdinaryParent {
+        entered: Arc<tokio::sync::Semaphore>,
+        release: Arc<tokio::sync::Semaphore>,
+    }
     #[async_trait]
     impl Tool for OrdinaryParent {
         fn spec(&self) -> ToolSpec {
@@ -444,6 +455,15 @@ async fn exercise_ordinary_tool_host(unsafe_parent: bool) {
             ));
             let key = "ordinary-tool-call-0";
             let named = json!({"value":"named"});
+            let stop_waiting = context.cancellation.child_token();
+            let first = host.call_with_key(key, "leaf", named.clone(), stop_waiting.clone());
+            let cancel_after_admission = async {
+                self.entered.acquire().await.unwrap().forget();
+                stop_waiting.cancel();
+            };
+            let (outcome, ()) = tokio::join!(first, cancel_after_admission);
+            assert!(matches!(outcome, Outcome::Unknown(_)));
+            self.release.add_permits(3);
             let call = |key, arguments| {
                 host.call_with_key(key, "leaf", arguments, context.cancellation.child_token())
             };
@@ -479,12 +499,13 @@ async fn exercise_ordinary_tool_host(unsafe_parent: bool) {
 
     let mut registry = Registry::default();
     let entered = Arc::new(tokio::sync::Semaphore::new(0));
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
     let leaf = register_conversation_replay_safe_durable_tool(
         &mut registry,
         Arc::new(LiveChildrenTool {
             name: "leaf",
             entered: entered.clone(),
-            release: Arc::new(tokio::sync::Semaphore::new(3)),
+            release: release.clone(),
             journal: None,
             hold_after_results: false,
             expect_uncertain_child: false,
@@ -497,7 +518,10 @@ async fn exercise_ordinary_tool_host(unsafe_parent: bool) {
     )
     .unwrap();
     let parent = pi_rs_durable::async_task_tool::checkpointable_tool(
-        Arc::new(OrdinaryParent),
+        Arc::new(OrdinaryParent {
+            entered: entered.clone(),
+            release: release.clone(),
+        }),
         Duration::from_secs(10),
     );
     exercise_registered_leaf(
@@ -509,7 +533,8 @@ async fn exercise_ordinary_tool_host(unsafe_parent: bool) {
         unsafe_parent,
     )
     .await;
-    assert_eq!(entered.available_permits(), 3);
+    assert_eq!(entered.available_permits(), 2);
+    assert_eq!(release.available_permits(), 0);
 }
 
 async fn exercise_registered_leaf(

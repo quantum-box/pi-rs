@@ -55,6 +55,57 @@ is held in memory and is not written to the journal. The application controls
 the gateway URL and credentials and must arrange CORS; Fetch omits ambient
 cookies and rejects redirects.
 
+## Session tree
+
+`JSON.parse(session.tree())` returns `{ headId, entries }` for an idle session.
+The entries include inactive branches in journal order. Each entry has a string
+`id`, a string or null `parentId`, a timestamp or null, and a pi-rs journal
+`event`. The creation record is the root, and the current head may be a
+bookkeeping entry. Checkout records are absent from the tree.
+
+Pass an entry ID to `await session.navigate_tree(id)` to select a branch in the
+same session. Selecting an earlier user message moves to its parent and returns
+the original text for editing. Selecting the current head leaves the branch in
+place. Selecting another entry makes it the head and returns `undefined`.
+`messages()` then reads the selected branch. A later prompt can create a sibling
+branch while the old branch remains available in the tree. The selected head
+and all branches persist when the session reopens.
+
+Navigate while the session is idle. A call rejects if the session is busy or
+closed, or if the journal cannot navigate to the chosen entry.
+
+`await session.set_label(id, 'checkpoint')` bookmarks a tree entry, including an
+entry on an inactive branch. A labeled entry includes `label` and, when known,
+`labelTimestamp` in `tree()`. Pass an empty string or omit the second argument
+to clear the label. Labels are session-wide and survive reopening. Setting a
+label leaves the active conversation on the same branch.
+
+Use `await session.navigate_tree_with_summary(id, instructions?, replaceInstructions?)`
+to ask the current model to summarize the branch being left before switching.
+The result has `editorText` when an earlier user message was selected and
+`summaryEntryId` when a summary was created. Look up that entry in `tree()` to
+read the summary or label it. Instructions supplement the default prompt unless
+the third argument is `true`. Ordinary `navigate_tree(id)` performs no summary.
+Summarization sends the abandoned conversation to the session's gateway and
+may incur provider charges. Call `cancel()` to abort the request. Failure or
+cancellation leaves the conversation on its original branch, and model-attempt
+records may remain in the journal. Gateways must report incomplete upstream
+responses as errors.
+
+`await session.fork(id, newKey)` creates a separate session from the path
+before a selected user entry and returns its text for editing. Pass `'at'` as
+the third argument to include the selected entry and receive `undefined`. The
+source session stays open with its active branch. The new key must be unused.
+After the call resolves, open it with `BrowserSession.open(newKey, ...)` and
+provide its gateway and credentials. Use `open_demo` when the fork needs the
+demo tool.
+
+A fork commits the complete selected path in one storage write while holding
+the destination Web Lock. It has a new session identity, with record IDs
+scoped to the fork.
+Invalid selections, occupied keys and quota errors reject. The browser store
+rejects snapshots that require auxiliary record metadata.
+
 ## Gateway protocol and current limits
 
 The configured URL receives a JSON POST containing the serialized pi-rs
@@ -68,7 +119,7 @@ response bodies or request URLs.
 
 Normal sessions have no built-in tools. For the browser demo only, `BrowserSession.open_demo` registers a side-effect-free `add_numbers` tool; it is not a general extension API. The browser host currently provides no custom tool execution,
 extensions, provider-specific adapters, streaming UI events, multimodal input,
-branch navigation, or native filesystem and process access. It does not expose
+or native filesystem and process access. It does not expose
 the complete native SDK surface. The browser Fetch adapter enforces an 8 MiB
 request body and a 16 MiB response limit. Chrome integration tests include an
 in-flight page reload followed by `resume()`. They use a local
