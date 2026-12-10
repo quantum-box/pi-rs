@@ -6854,8 +6854,28 @@ space remaining after the prompt. When a worker switches models, it loads limits
 for the selected router and model if they are missing from its catalog. Live
 selection keeps the worker's controls responsive while it waits for discovery.
 Live refreshes read the shared cache and keep new metadata in memory.
-Offline selection uses the credential-scoped cache. Interactive router
-management and template-based thinking discovery remain separate.
+Offline selection uses the credential-scoped cache.
+
+#### Interactive router status
+
+`/llama` opens a searchable status picker for the router configured through
+`LLAMA_BASE_URL` or the saved llama.cpp entry in `auth.json`. The picker uses
+the configured prefix and bound bearer credential when present. Loaded and
+sleeping models appear first, followed by other states in source rank and ID
+order. The list includes unloaded and failed entries, with the same preset,
+models-directory and Hugging Face cache labels as chat discovery. Select a row
+to print its details or choose **Refresh status** to fetch a new snapshot.
+Escape closes the picker and cancels a pending request. A failed request
+offers **Retry**.
+
+Like Pi, this explicit command can read the router in offline mode. It uses
+a live `GET /models` with redirects disabled. This slice is read-only because
+the official `POST /models/load` can evict other models under the router's
+capacity and memory policy. Load and unload controls and Hugging Face
+downloads are outside this slice. Template-based thinking discovery remains
+separate.
+
+[llama.cpp router API](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md#router-mode)
 
 A llama-server 1.0.0 router run discovered an unloaded preset and exercised
 autoload and classification via Codemode. An authenticated run verified saved endpoint and

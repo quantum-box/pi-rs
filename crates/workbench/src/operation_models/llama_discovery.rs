@@ -1,5 +1,6 @@
 use super::{
-    Api, Configured, Cost, Entry, LlamaCachePolicy, RESPONSE_LIMIT, llama_cpp, operation_endpoints,
+    Api, Configured, Cost, Entry, LlamaCachePolicy, LlamaRouterModelStatus, RESPONSE_LIMIT,
+    llama_cpp, operation_endpoints,
 };
 use crate::model_auth::{Credential, Keys, valid_key};
 
@@ -9,6 +10,7 @@ use std::{
     time::Duration,
 };
 
+use pi_rs::{Error, Result};
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -304,6 +306,29 @@ pub(super) fn configured_server(
     Some((environment_root?, environment_key()))
 }
 
+pub(super) async fn status(
+    client: &Client,
+    root: &Url,
+    key: Option<&str>,
+) -> Result<Vec<LlamaRouterModelStatus>> {
+    let models = get_json::<Models>(client, root, "models", key).await?;
+    let sources = classify_sources(&models.data);
+    let mut rows: Vec<_> = models.data.into_iter().zip(sources).collect();
+    sort_models(&mut rows);
+    Ok(rows
+        .into_iter()
+        .map(|(model, source)| LlamaRouterModelStatus {
+            id: model.id,
+            status: if model.status.failed {
+                format!("{} (failed)", model.status.value)
+            } else {
+                model.status.value
+            },
+            source: source.label,
+        })
+        .collect())
+}
+
 pub(super) async fn catalogue(
     client: Option<&Client>,
     root: &Url,
@@ -405,7 +430,7 @@ async fn discover(
     key: Option<&str>,
     stored: &[Classifier],
 ) -> Option<Vec<Classifier>> {
-    let models = get_json::<Models>(client, root, "models", key).await?;
+    let models = get_json::<Models>(client, root, "models", key).await.ok()?;
     let autoload = if models
         .data
         .iter()
@@ -413,6 +438,7 @@ async fn discover(
     {
         get_json::<Value>(client, root, "props", key)
             .await
+            .ok()
             .is_some_and(|props| props["models_autoload"] == true)
     } else {
         false
@@ -428,20 +454,7 @@ async fn discover(
         .zip(sources)
         .filter(|(model, _)| model.selectable(autoload))
         .collect();
-    let locale = crate::locale::select(|name| std::env::var(name).ok());
-    let collator = crate::locale::collator(&locale).ok();
-    selectable.sort_by(|(left, left_source), (right, right_source)| {
-        right
-            .is_loaded()
-            .cmp(&left.is_loaded())
-            .then_with(|| left_source.rank.cmp(&right_source.rank))
-            .then_with(|| {
-                collator.as_ref().map_or_else(
-                    || left.id.cmp(&right.id),
-                    |collator| collator.compare(&left.id, &right.id),
-                )
-            })
-    });
+    sort_models(&mut selectable);
     Some(
         selectable
             .into_iter()
@@ -453,33 +466,68 @@ async fn discover(
     )
 }
 
+fn sort_models(models: &mut [(Model, Presentation)]) {
+    let locale = crate::locale::select(|name| std::env::var(name).ok());
+    let collator = crate::locale::collator(&locale).ok();
+    models.sort_by(|(left, left_source), (right, right_source)| {
+        right
+            .is_loaded()
+            .cmp(&left.is_loaded())
+            .then_with(|| left_source.rank.cmp(&right_source.rank))
+            .then_with(|| {
+                collator.as_ref().map_or_else(
+                    || left.id.cmp(&right.id),
+                    |collator| collator.compare(&left.id, &right.id),
+                )
+            })
+    });
+}
+
 async fn get_json<T: serde::de::DeserializeOwned>(
     client: &Client,
     root: &Url,
     route: &str,
     key: Option<&str>,
-) -> Option<T> {
+) -> Result<T> {
+    if key.is_some_and(|key| !valid_key(key)) {
+        return Err(Error::Config("Invalid llama.cpp credential".into()));
+    }
     let mut request = client
         .get(llama_cpp::endpoint(root, route))
         .timeout(TIMEOUT);
     if let Some(key) = key {
         request = request.bearer_auth(key);
     }
-    let mut response = request.send().await.ok()?.error_for_status().ok()?;
+    let request_error = |error: reqwest::Error| {
+        if error.is_timeout() {
+            Error::Model("llama.cpp router request timed out".into())
+        } else {
+            Error::Model("Could not read the llama.cpp router response".into())
+        }
+    };
+    let mut response = request.send().await.map_err(request_error)?;
+    if !response.status().is_success() {
+        return Err(Error::Model(format!(
+            "llama.cpp router returned HTTP {}",
+            response.status().as_u16()
+        )));
+    }
+    let oversized = || Error::Model("llama.cpp router response exceeded the size limit".into());
     if response
         .content_length()
         .is_some_and(|size| size > RESPONSE_LIMIT as u64)
     {
-        return None;
+        return Err(oversized());
     }
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.ok()? {
+    while let Some(chunk) = response.chunk().await.map_err(request_error)? {
         if body.len() + chunk.len() > RESPONSE_LIMIT {
-            return None;
+            return Err(oversized());
         }
         body.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&body).ok()
+    serde_json::from_slice(&body)
+        .map_err(|_| Error::Model("Server did not return a llama.cpp router catalog".into()))
 }
 
 #[cfg(test)]

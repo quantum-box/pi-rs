@@ -1372,6 +1372,33 @@ pub(super) fn llama_chat_base(root: &Url) -> Url {
     llama_cpp::endpoint(root, "v1")
 }
 
+pub(super) struct LlamaRouterModelStatus {
+    pub id: String,
+    pub status: String,
+    pub source: Option<String>,
+}
+
+pub(super) async fn llama_router_status(args: &Cli) -> Result<Vec<LlamaRouterModelStatus>> {
+    let (root, credential) =
+        configured_llama_chat_router(&args.model_keys, |name| std::env::var(name).ok())
+            .ok_or_else(|| {
+                Error::Config(
+                    "Configure a llama.cpp router with LLAMA_BASE_URL or llama.cpp credentials"
+                        .into(),
+                )
+            })?;
+    let client = Operations::http_client(args, false)?;
+    let key = match credential {
+        Some(credential) => Some(
+            tokio::time::timeout(Duration::from_secs(2), credential.resolve())
+                .await
+                .map_err(|_| Error::Config("llama.cpp credential resolution timed out".into()))??,
+        ),
+        None => None,
+    };
+    llama_discovery::status(&client, &root, key.as_deref()).await
+}
+
 pub(super) struct LlamaChatModel {
     pub id: String,
     pub context_window: u32,

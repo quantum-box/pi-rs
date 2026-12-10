@@ -781,6 +781,9 @@ struct ModelDiscovery {
     intent: ModelListIntent,
 }
 
+type LlamaStatusRequest =
+    tokio::sync::oneshot::Receiver<Result<Vec<super::operation_models::LlamaRouterModelStatus>>>;
+
 struct ThinkingSettings {
     parent: Picker,
     models: Vec<String>,
@@ -1554,6 +1557,7 @@ struct View {
     session_name: Option<String>,
     resources: super::resources::Resources,
     model_list: Option<ModelDiscovery>,
+    llama_status: Option<LlamaStatusRequest>,
     remote_task: Option<RemoteTask>,
     pending_share: Option<PendingShare>,
     available_models: Vec<String>,
@@ -5908,7 +5912,8 @@ fn display_tool_result(outcome: &pi_rs::Outcome) -> String {
     outcome.tool_content()
 }
 
-const HELP: &str = "/help  /new  /resume [path]  /session  /model <name>  /scoped-models  /compact  /tree  /checkout <id>  /quit\n/login [provider]  /logout [provider]\n/extensions  /extension <id> <command> [arguments]\n/context-edit <id> <text>  /context-delete <id>  /debug  /changelog  /bug [description]\n/notes [text]  /todo [JSON list]  /plan <text|accept|discard>  /review <task>\nShift+Enter inserts a newline. Ctrl+PageUp/PageDown moves through the editor. Up/Down recall prompts at the editor boundaries.\nFullscreen: PageUp/PageDown scroll. See /hotkeys for transcript search and navigation.\nEnter while working steers the next model response. Alt+Enter queues a follow-up.";
+const HELP: &str = "/help  /new  /resume [path]  /session  /model <name>  /scoped-models  /llama  /compact  /tree  /checkout <id>  /quit\n/login [provider]  /logout [provider]\n/extensions  /extension <id> <command> [arguments]\n/context-edit <id> <text>  /context-delete <id>  /debug  /changelog  /bug [description]\n/notes [text]  /todo [JSON list]  /plan <text|accept|discard>  /review <task>\nShift+Enter inserts a newline. Ctrl+PageUp/PageDown moves through the editor. Up/Down recall prompts at the editor boundaries.\nFullscreen: PageUp/PageDown scroll. See /hotkeys for transcript search and navigation.\nEnter while working steers the next model response. Alt+Enter queues a follow-up.";
+const LLAMA_LOADING_TITLE: &str = "Reading llama.cpp router catalog…";
 const BUG_REPORT_PICKER_TITLE: &str = "Export bug report ZIP to the launch directory";
 
 fn slash(
@@ -6189,6 +6194,7 @@ fn slash(
                 }
             }
         }
+        "/llama" => start_llama_status(args, view),
         "/scoped-models" => {
             view.reload_model_profiles(args)?;
             if let Some(warning) = args.model_profiles.warning() {
@@ -7375,6 +7381,7 @@ pub(super) async fn run(
                 }
             }
         }
+        dirty |= update_llama_status(&mut view);
         if (view.picker.is_none()
             || view
                 .picker
@@ -8613,6 +8620,10 @@ pub(super) async fn run(
                             view.picker = Some(picker);
                         }
                         Input::Cancel => {
+                            if picker.title == LLAMA_LOADING_TITLE {
+                                view.llama_status = None;
+                                continue;
+                            }
                             if picker.title == BUG_REPORT_PICKER_TITLE {
                                 view.append("Bug report cancelled");
                                 continue;
@@ -9367,7 +9378,7 @@ pub(super) async fn run(
                             || (input.starts_with('/')
                                 && matches!(
                                     input.split_whitespace().next(),
-                                    Some("/model" | "/thinking")
+                                    Some("/model" | "/thinking" | "/llama")
                                 )
                                 && (!is_busy(&worker)
                                     || worker.as_ref().is_some_and(|active| active.busy))))
@@ -10554,6 +10565,93 @@ fn start_radius_logout(view: &mut View, settings: &crate::config::Settings) -> R
     Ok(())
 }
 
+fn start_llama_status(args: &Cli, view: &mut View) {
+    let args = args.clone();
+    let (mut sender, receiver) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let runtime = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                let _ = sender.send(Err(error.into()));
+                return;
+            }
+        };
+        runtime.block_on(async {
+            tokio::select! {
+                biased;
+                () = sender.closed() => {}
+                result = super::operation_models::llama_router_status(&args) => {
+                    let _ = sender.send(result);
+                }
+            }
+        });
+    });
+    view.llama_status = Some(receiver);
+    view.picker = Some(Picker::new(LLAMA_LOADING_TITLE, Vec::new()));
+}
+
+fn update_llama_status(view: &mut View) -> bool {
+    use tokio::sync::oneshot::error::TryRecvError;
+
+    let Some(request) = &mut view.llama_status else {
+        return false;
+    };
+    if !view
+        .picker
+        .as_ref()
+        .is_some_and(|picker| picker.title == LLAMA_LOADING_TITLE)
+    {
+        view.llama_status = None;
+        return false;
+    }
+    let result = match request.try_recv() {
+        Ok(result) => result,
+        Err(TryRecvError::Empty) => return false,
+        Err(TryRecvError::Closed) => Err(Error::Model(
+            "llama.cpp router status request stopped".into(),
+        )),
+    };
+    view.llama_status = None;
+    let (mut items, feedback, refresh) = match result {
+        Ok(rows) => {
+            let feedback = rows
+                .is_empty()
+                .then(|| Ok("No models reported by the router".into()));
+            let items = rows
+                .into_iter()
+                .map(|row| {
+                    let description = match row.source {
+                        Some(source) => format!("{} · {source}", row.status),
+                        None => row.status,
+                    };
+                    Item {
+                        label: row.id.clone(),
+                        selection: Selection::LlamaStatus {
+                            id: row.id,
+                            description,
+                        },
+                    }
+                })
+                .collect::<Vec<_>>();
+            (items, feedback, "Refresh status")
+        }
+        Err(error) => (Vec::new(), Some(Err(error.to_string())), "Retry"),
+    };
+    items.push(Item {
+        label: refresh.into(),
+        selection: Selection::RefreshLlamaStatus,
+    });
+    let mut picker = Picker::new("llama.cpp router status", items);
+    if let Some(feedback) = feedback {
+        picker.show_feedback(feedback);
+    }
+    view.picker = Some(picker);
+    true
+}
+
 fn start_model_picker(args: &Cli, view: &mut View, intent: ModelListIntent) {
     if view.model_list.is_some() {
         return;
@@ -11435,6 +11533,8 @@ fn select(
             }
         }
         Selection::CancelBugReport => view.append("Bug report cancelled"),
+        Selection::LlamaStatus { id, description } => view.append(&format!("{id} · {description}")),
+        Selection::RefreshLlamaStatus => start_llama_status(args, view),
         Selection::RenameSession(path, name) => {
             let path = args.canonical_resume_path(path);
             let mut session = open_picker_session(args, &path)?;
@@ -12584,6 +12684,7 @@ fn builtin_candidates(
             "/session",
             "/model",
             "/scoped-models",
+            "/llama",
             "/login",
             "/logout",
             "/compact",

@@ -720,6 +720,186 @@ fn spawn_child_pty(command: &mut Command) -> (File, File, Process) {
     (master, slave, process)
 }
 
+fn llama_status_picker_reads_configured_router_and_cancels_in_flight() {
+    use serde_json::json;
+    use std::net::TcpListener;
+
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/router", listener.local_addr().unwrap());
+    std::fs::write(
+        root.path().join("auth.json"),
+        json!({"llama.cpp": {
+            "type":"api_key", "key":"fixture-router-key", "endpoint":&url,
+            "env":{"LLAMA_BASE_URL":format!("{url}/v1/")},
+        }})
+        .to_string(),
+    )
+    .unwrap();
+
+    let (held, requested) = std::sync::mpsc::channel();
+    let (closed, cancelled) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let catalog = json!({"data":[
+            {"id":"local-cold","source":"models_dir","status":{"value":"unloaded","failed":true}},
+            {"id":"org/chat:q4","source":"cache","status":{"value":"unloaded"}},
+            {"id":"chat-preset","source":"preset","status":{"value":"sleeping","args":["--hf-repo","org/chat"]}},
+            {"id":"local-live","source":"models_dir","status":{"value":"loaded"},
+                "architecture":{"output_modalities":["decisions"]}},
+            {"id":"remote-cache","source":"cache","status":{"value":"loading"}}
+        ]});
+        for index in 0..5 {
+            let (socket, _) = listener.accept().unwrap();
+            prepare_gate(&socket);
+            let mut socket = BufReader::new(socket);
+            let mut request = String::new();
+            socket.read_line(&mut request).unwrap();
+            assert_eq!(request.trim_end(), "GET /router/models HTTP/1.1");
+            let headers = (&mut socket)
+                .lines()
+                .map(Result::unwrap)
+                .take_while(|line| !line.is_empty())
+                .collect::<Vec<_>>();
+            assert!(
+                headers.iter().any(|line| {
+                    line.split_once(':').is_some_and(|(name, value)| {
+                        name.eq_ignore_ascii_case("authorization")
+                            && value.trim() == "Bearer fixture-router-key"
+                    })
+                }),
+                "{headers:?}"
+            );
+            let (status, extra, body) = match index {
+                0 => (
+                    "307 Temporary Redirect",
+                    "Location: /unexpected\r\n",
+                    String::new(),
+                ),
+                1 => ("200 OK", "", catalog.to_string()),
+                2 => {
+                    socket
+                        .get_mut()
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"data\":")
+                        .unwrap();
+                    held.send(()).unwrap();
+                    let end = socket.read(&mut [0]);
+                    assert!(
+                        matches!(end, Ok(0))
+                            || end
+                                .is_err_and(|error| { error.kind() == ErrorKind::ConnectionReset })
+                    );
+                    closed.send(()).unwrap();
+                    continue;
+                }
+                3 => ("200 OK", "", json!({"data":[]}).to_string()),
+                _ => (
+                    "200 OK",
+                    "",
+                    json!({"data":[{"id":"single-model"}]}).to_string(),
+                ),
+            };
+            write!(
+                socket.get_mut(),
+                "HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+    command
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", root.path())
+        .env("PI_RS_HOME", root.path())
+        .env("TERM", "xterm-256color")
+        .env("LLAMA_BASE_URL", "http://127.0.0.1:1/other")
+        .env("LLAMA_API_KEY", "wrong-router-key")
+        .current_dir(root.path())
+        .args([
+            "--offline",
+            "--no-trust",
+            "--no-extensions",
+            "--no-mcp",
+            "--no-session",
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-4o",
+            "--tui-mode",
+            "regular",
+        ]);
+    let (mut master, _slave, mut process) = spawn_child_pty(&mut command);
+    output_until(&mut master, |text| text.contains("Enter to send"));
+
+    master.write_all(b"/lla").unwrap();
+    output_until(&mut master, |text| text.contains("/llama"));
+    master.write_all(b"\r").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("HTTP 307") && text.contains("Retry")
+    });
+    master.write_all(b"\r").unwrap();
+    output_until(&mut master, |text| {
+        let (Some(sleeping), Some(loaded), Some(unloaded)) = (
+            text.find("chat-preset"),
+            text.find("local-live"),
+            text.find("local-cold"),
+        ) else {
+            return false;
+        };
+        text.contains("sleeping")
+            && text.contains("unloaded (failed)")
+            && text.contains("models-dir")
+            && text.contains("loading")
+            && text.contains("hf cache · same repo as chat-preset")
+            && sleeping < loaded
+            && loaded < unloaded
+    });
+    master.write_all(b"\r").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("chat-preset · sleeping · preset")
+    });
+
+    master.write_all(b"/llama\r").unwrap();
+    requested.recv_timeout(Duration::from_secs(3)).unwrap();
+    output_until(&mut master, |text| {
+        text.contains("Reading llama.cpp router catalog")
+    });
+    master.write_all(b"\x1b").unwrap();
+    // Keep draining the PTY while confirming the stream closes before its timeout.
+    output_until_with_timeout(&mut master, Duration::from_secs(1), |_| {
+        cancelled.try_recv().is_ok()
+    });
+
+    master.write_all(b"/llama\r").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("No models reported by the router") && text.contains("Refresh status")
+    });
+    master.write_all(b"\r").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("did not return a llama.cpp router catalog") && text.contains("Retry")
+    });
+    // Use the unambiguous Escape encoding before typing the next command.
+    master.write_all(b"\x1b[27u/quit\r").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut output = Vec::new();
+    while process.0.try_wait().unwrap().is_none() && Instant::now() < deadline {
+        let mut buffer = [0; 8192];
+        if let Ok(count) = master.read(&mut buffer) {
+            output.extend_from_slice(&buffer[..count]);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let status = process.0.try_wait().unwrap();
+    assert!(
+        status.is_some_and(|status| status.success()),
+        "terminal did not exit cleanly ({status:?}): {}",
+        String::from_utf8_lossy(&output)
+    );
+    server.join().unwrap();
+}
+
 fn durable_delayed_history_preserves_messages_and_startup_warning() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -9593,6 +9773,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         durable_empty_snapshot_keeps_overtaking_events,
         hotkeys_keeps_active_bindings_until_reload,
         explicit_text_mode_opens_interactive_terminal,
+        llama_status_picker_reads_configured_router_and_cancels_in_flight,
         auth_login_uses_a_hidden_prompt_and_saves_the_selected_endpoint,
         auth_login_sigint_exits_while_waiting_for_browser_authorization,
         bug_report_completion_consent_and_branch_export_in_both_modes,

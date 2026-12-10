@@ -21,6 +21,11 @@ pub enum Selection {
     EditBranchSummary(u64),
     Fork(u64),
     Model(String),
+    LlamaStatus {
+        id: String,
+        description: String,
+    },
+    RefreshLlamaStatus,
     Completion {
         range: std::ops::Range<usize>,
         label: Option<String>,
@@ -1600,6 +1605,29 @@ impl Picker {
                     theme,
                     width,
                 ));
+                continue;
+            }
+            if let Selection::LlamaStatus { description, .. } = &item.selection {
+                let selected = index == self.selected;
+                let role = if selected { "accent" } else { "text" };
+                let prefix = if selected { "› " } else { "  " };
+                let primary_width = width.saturating_sub(2).saturating_mul(2) / 3;
+                let primary = clip_completion(&item.label, primary_width);
+                let detail =
+                    clip_completion(description, width.saturating_sub(5 + primary.width()));
+                lines.push(Line {
+                    spans: vec![
+                        Span::themed(prefix, theme, role),
+                        Span::themed(primary, theme, role),
+                        Span::themed(
+                            format!(" · {detail}"),
+                            theme,
+                            if selected { "accent" } else { "muted" },
+                        ),
+                    ],
+                    background: selected.then(|| theme.color("selectedBg")),
+                    image: None,
+                });
                 continue;
             }
             if let Selection::Completion { description, .. } = &item.selection {
