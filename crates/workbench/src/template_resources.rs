@@ -170,7 +170,7 @@ fn template_metadata(
             Some(text.to_owned())
         }
         Some(scalar_events::Adjustment::BlankLines(count)) if value.is_string() => {
-            Some("\n".repeat(count))
+            (count > 0).then(|| "\n".repeat(count))
         }
         Some(scalar_events::Adjustment::DropFenceNewline { decoded })
             if value.as_str().and_then(|text| text.strip_suffix('\n'))

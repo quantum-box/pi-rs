@@ -21,6 +21,28 @@ fn templates_are_explicit_snapshots_with_pi_metadata() {
 }
 
 #[test]
+fn clip_and_strip_chomp_drop_space_only_block_metadata() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("blank.md");
+    let grants = TemplateReadGrants {
+        files: vec![path.clone()],
+    };
+    for marker in ["|3", ">3", "|2-", ">2-"] {
+        for content in [
+            format!("description: {marker}\n\n    \nargument-hint: {marker}\n    "),
+            format!(
+                "value: &blank !!str {marker}\n\n    \ndescription: *blank\nargument-hint: *blank"
+            ),
+        ] {
+            std::fs::write(&path, format!("---\n{content}\n---\nBody")).unwrap();
+            let snapshot = grants.load().unwrap();
+            assert_eq!(snapshot[0].description, "Body", "{content:?}");
+            assert_eq!(snapshot[0].argument_hint, None, "{content:?}");
+        }
+    }
+}
+
+#[test]
 fn invalid_or_duplicate_files_fail_without_partial_snapshot() {
     let root = tempfile::tempdir().unwrap();
     let file = root.path().join("test.md");

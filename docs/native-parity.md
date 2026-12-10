@@ -1456,8 +1456,10 @@ entire document. Duplicate keys after alias resolution, non-ASCII anchor names,
 tagged keys and keep-chomp scalars under alias keys can also differ from Pi.
 For literal and folded
 keep-chomp metadata, the SDK uses the original scalar span to count breaks
-in ASCII-space-only values. It also removes an extra fence newline when the
-validated value differs from the original decoded value by that newline
+in ASCII-space-only values. Clip-chomp and strip-chomp treat wholly blank
+block values as empty even when explicit indentation is present. It also
+removes an extra fence newline when the validated value differs from the
+original decoded value by that newline
 alone. These corrections cover escaped metadata keys, indentation and value
 aliases. Explicit string tags may precede the block marker on the same line
 or on an earlier line, with comments between them. Explicit binary scalars
