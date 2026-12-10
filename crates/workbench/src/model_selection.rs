@@ -47,7 +47,7 @@ const PROVIDER_DEFAULTS: &[(&str, &str)] = &[
     ("openai", "gpt-6.2-sol"),
     ("azure", "gpt-6.2-sol"),
     ("openai-codex", "gpt-6.2-sol"),
-    ("radius", "balanced"),
+    ("radius", "deepseek-v4.1-flash"),
     ("nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b"),
     ("deepseek", "deepseek-v4-pro"),
     ("google", "gemini-4-argon"),
@@ -1311,6 +1311,26 @@ mod tests {
                 Some(expected),
             );
         }
+    }
+
+    #[test]
+    fn radius_default_comes_from_the_effective_catalog() {
+        let gateway = reqwest::Url::parse(crate::radius_auth::DEFAULT_GATEWAY).unwrap();
+        let catalog = crate::radius_catalog::baseline(&gateway).unwrap();
+        let models = catalog
+            .models
+            .iter()
+            .map(|model| model.id.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            super::default_for_provider(&super::Provider::Radius, &models).map(String::as_str),
+            Some("deepseek-v4.1-flash"),
+        );
+        let older = ["balanced".to_owned()];
+        assert_eq!(
+            super::default_for_provider(&super::Provider::Radius, &older).map(String::as_str),
+            Some("balanced"),
+        );
     }
 
     #[tokio::test]
