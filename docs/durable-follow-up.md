@@ -144,14 +144,14 @@ SDK の `Scheduler::start_published_checkpointable_progress_retention` は、以
 
 ### 2026-12-10 の現況
 
-確認時の main は `d1413212ca28990737f300e17c1d53ea8ce27914`。上の各記録には確認当時の CI とマージ状況が含まれる。現行 main の [Rust parity](https://github.com/quantum-box/pi-rs/actions/runs/48523672215) は実行中。
+確認時の main は `d1413212ca28990737f300e17c1d53ea8ce27914`。上の各記録には確認当時の CI とマージ状況が含まれる。現行 main の [Rust parity](https://github.com/quantum-box/pi-rs/actions/runs/48523672215) では Windows と macOS の Tauri 検証が成功し、Ubuntu と macOS のネイティブ検証は実行中。
 
 | 優先順 | 残りの統合と検証 |
 | --- | --- |
 | 1. 強制終了からの復旧 | [#951](https://github.com/quantum-box/pi-rs/pull/951) を main に統合。[Ubuntu のログ](https://github.com/quantum-box/pi-rs/actions/runs/48506190809/job/149012569856) で after-tools の強制終了後にツールやフックを繰り返さず回復するテストの成功を確認した。画像付きタスクの安全な再実行と照合が必要な中断は、[#947](https://github.com/quantum-box/pi-rs/pull/947) の更新ヘッドで macOS の試験41件が成功し、[Linux CI](https://github.com/quantum-box/pi-rs/actions/runs/48524429555) と親 #945 の統合待ち。 |
 | 2. 子ツール・サブエージェント | [#850](https://github.com/quantum-box/pi-rs/pull/850) の前景 CLI・RPC と、[#842](https://github.com/quantum-box/pi-rs/pull/842) の TUI から子を開く操作の統合が残る。後者は #811 の後に検証する。 |
 | 3. セッション・文書・フォーク | #772 の継承履歴と #782 のセッション名は main に統合済み。#786 → #800 → #803 → #807 でブックマーク、カスタムエントリとツリー RPC を依存順に統合する。統合履歴で現在値文書を監視する [#852](https://github.com/quantum-box/pi-rs/pull/852) の公開 CI と統合も残る。 |
-| 4. TUI・RPC | [#943](https://github.com/quantum-box/pi-rs/pull/943) の無効なキー設定からの起動と履歴識別、および [#861](https://github.com/quantum-box/pi-rs/pull/861) の入力キュー復元順は各公開 CI 10件成功。#943 の後に #861 と [#811](https://github.com/quantum-box/pi-rs/pull/811) の競合を解消したヘッドを検証する。#811 の実 companion と tree picker のローカル PTY は履歴順と scrollback 消去命令を出さないことを確認した。端末の画像プロトコルと長い履歴は未検証。[#948](https://github.com/quantum-box/pi-rs/pull/948) の最後の回答取得は、失敗・中断した部分回答の上流互換が残る。 |
+| 4. TUI・RPC | [#943](https://github.com/quantum-box/pi-rs/pull/943) の無効なキー設定からの起動と履歴識別、および [#861](https://github.com/quantum-box/pi-rs/pull/861) の入力キュー復元順は各公開 CI 10件成功。#943 の後に #861 と [#811](https://github.com/quantum-box/pi-rs/pull/811) の競合を解消したヘッドを検証する。#811 の実 companion と tree picker のローカル PTY は履歴順と scrollback 消去命令を出さないことを確認した。macOS regular の Kitty 画像転送は実 companion と picker を通すローカル PTY で確認。実端末の描画、fullscreen のフォーク後に長い履歴を遡る操作、Linux は未検証。[#954](https://github.com/quantum-box/pi-rs/pull/954) は system theme 起動時の scrollback 消去に対応し、macOS PTY の6条件が成功。#943 への依存と公開 CI が残る。[#948](https://github.com/quantum-box/pi-rs/pull/948) の最後の回答取得は、失敗・中断した部分回答の上流互換が残る。 |
 | 5. 履歴の回収 | [#798](https://github.com/quantum-box/pi-rs/pull/798) の本文圧縮は公開 CI 10件成功。#826 → #828 → #829 は公開済み途中出力の保存期限を扱う。履歴本体とフォークの参照を保った回収は未完了。独立 summary の129件目を受け付けるローカル候補は再オープンも通過したが、終了済み全件の走査による遅延があり、差分読み取りを検証中。 |
 | 6. 運用検証 | 実運用を代表する DB の移行・復元時間、SQLite の電源断復旧、実サービス接続、Windows 実機は未検証。実験機能の明示有効化を継続する。 |
 
