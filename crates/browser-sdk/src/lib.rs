@@ -4,9 +4,9 @@ use futures_util::{StreamExt, stream};
 use js_sys::{Function, Object, Reflect, Uint8Array};
 use pi_rs_browser_fetch::browser::BrowserFetch;
 use pi_rs_core::{
-    AgentSession, Error, Event, Extension, ForkPosition, Limits, Model, ModelEvent, ModelRequest,
-    ModelStream, Outcome, Record, Session, SessionBuilder, SessionControl, SessionStore, Tool,
-    ToolCall, ToolContext, ToolSpec,
+    AgentSession, BranchSummaryOptions, Error, Event, Extension, ForkPosition, Limits, Model,
+    ModelEvent, ModelRequest, ModelStream, Outcome, Record, Session, SessionBuilder,
+    SessionControl, SessionStore, Tool, ToolCall, ToolContext, ToolSpec, TreeNavigationOptions,
 };
 use serde::Serialize;
 use std::{
@@ -256,12 +256,34 @@ struct TreeEntry<'a> {
     parent_id: Option<String>,
     timestamp: Option<&'a str>,
     event: &'a Event,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    label: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    label_timestamp: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TreeSummaryResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    editor_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    summary_entry_id: Option<String>,
 }
 
 enum SessionOperation {
     Prompt(String),
     Resume,
     NavigateTree(u64),
+    SummarizeTree {
+        entry_id: u64,
+        instructions: Option<String>,
+        replace_instructions: bool,
+    },
+    SetLabel {
+        entry_id: u64,
+        label: Option<String>,
+    },
     Fork {
         entry_id: u64,
         destination_key: String,
@@ -342,6 +364,8 @@ impl BrowserSession {
             .as_ref()
             .ok_or_else(|| js_error("session busy or closed"))?;
         let journal = session.journal().map_err(|e| js_error(&e.to_string()))?;
+        let labels = journal.labels();
+        let label_timestamps = journal.label_timestamps();
         let tree = SessionTree {
             head_id: journal.head().to_string(),
             entries: journal
@@ -353,6 +377,8 @@ impl BrowserSession {
                     parent_id: record.parent.map(|id| id.to_string()),
                     timestamp: record.timestamp.as_deref(),
                     event: &record.event,
+                    label: labels.get(&record.id).map(String::as_str),
+                    label_timestamp: label_timestamps.get(&record.id).map(String::as_str),
                 })
                 .collect(),
         };
@@ -365,6 +391,35 @@ impl BrowserSession {
             return js_sys::Promise::reject(&js_error("invalid tree entry ID"));
         };
         self.run_operation(SessionOperation::NavigateTree(entry_id))
+    }
+
+    /// Switch branches after asking the current model to summarize the abandoned path.
+    #[wasm_bindgen(
+        unchecked_return_type = "Promise<{ editorText?: string; summaryEntryId?: string }>"
+    )]
+    pub fn navigate_tree_with_summary(
+        &self,
+        entry_id: String,
+        instructions: Option<String>,
+        replace_instructions: Option<bool>,
+    ) -> js_sys::Promise {
+        let Ok(entry_id) = entry_id.parse() else {
+            return js_sys::Promise::reject(&js_error("invalid tree entry ID"));
+        };
+        self.run_operation(SessionOperation::SummarizeTree {
+            entry_id,
+            instructions,
+            replace_instructions: replace_instructions.unwrap_or_default(),
+        })
+    }
+
+    /// Set a visible entry's bookmark. An omitted or empty label clears it.
+    #[wasm_bindgen(unchecked_return_type = "Promise<void>")]
+    pub fn set_label(&self, entry_id: String, label: Option<String>) -> js_sys::Promise {
+        let Ok(entry_id) = entry_id.parse() else {
+            return js_sys::Promise::reject(&js_error("invalid label target"));
+        };
+        self.run_operation(SessionOperation::SetLabel { entry_id, label })
     }
 
     /// Save one branch under a new key, resolving to draft text or undefined.
@@ -472,6 +527,24 @@ impl BrowserSession {
                     .await
                     .map(|result| result.editor_text.map_or(JsValue::UNDEFINED, JsValue::from))
                     .map_err(js_core_error),
+                SessionOperation::SummarizeTree {
+                    entry_id,
+                    instructions,
+                    replace_instructions,
+                } => {
+                    summarize_tree(
+                        &mut session,
+                        entry_id,
+                        instructions.as_deref(),
+                        replace_instructions,
+                    )
+                    .await
+                }
+                SessionOperation::SetLabel { entry_id, label } => {
+                    set_tree_label(&mut session, entry_id, label)
+                        .map(|()| JsValue::UNDEFINED)
+                        .map_err(js_core_error)
+                }
                 SessionOperation::Fork {
                     entry_id,
                     destination_key,
@@ -487,6 +560,50 @@ impl BrowserSession {
         })
     }
 }
+
+async fn summarize_tree(
+    session: &mut AgentSession,
+    entry_id: u64,
+    instructions: Option<&str>,
+    replace_instructions: bool,
+) -> Result<JsValue, JsValue> {
+    const PI_BRANCH_SUMMARY_RESERVE_TOKENS: u64 = 16_384;
+    let options = TreeNavigationOptions {
+        summary: Some(BranchSummaryOptions {
+            instructions,
+            reserve_tokens: PI_BRANCH_SUMMARY_RESERVE_TOKENS,
+        }),
+        replace_instructions,
+        ..Default::default()
+    };
+    let result = session
+        .navigate_tree(entry_id, options)
+        .await
+        .map_err(js_core_error)?;
+    let data = serde_json::to_string(&TreeSummaryResult {
+        editor_text: result.editor_text,
+        summary_entry_id: result.summary_entry.map(|record| record.id.to_string()),
+    })
+    .map_err(|_| js_error("tree summary result serialization failed"))?;
+    js_sys::JSON::parse(&data)
+}
+
+fn set_tree_label(
+    session: &mut AgentSession,
+    entry_id: u64,
+    label: Option<String>,
+) -> pi_rs_core::Result<()> {
+    if !session
+        .journal()?
+        .records()
+        .iter()
+        .any(|record| record.id == entry_id && !matches!(record.event, Event::Checkout { .. }))
+    {
+        return Err(Error::Session("invalid label target".into()));
+    }
+    session.set_label(entry_id, label)
+}
+
 impl SessionInner {
     fn ensure_current(&self, sequence: u64) -> Result<(), JsValue> {
         if self.disposed.get() || self.cancel_sequence.get() != sequence {
