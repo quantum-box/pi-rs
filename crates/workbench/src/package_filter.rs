@@ -6,6 +6,8 @@ use indexmap::IndexMap;
 use pi_rs::{Error, Result};
 
 use crate::package_pattern::ResourceMatcher;
+#[cfg(windows)]
+use crate::package_pattern::comparable_path;
 
 /// Return candidate indices and their enabled state in CLI selection order.
 /// Autoload applies include, exclude, force-include and force-exclude stages in
@@ -181,9 +183,9 @@ pub fn matches_resource(
     // dropping a verbatim prefix that is needed to preserve path semantics.
     #[cfg(windows)]
     let pattern = if exact && pattern.is_absolute() {
-        dunce::simplified(pattern)
+        comparable_path(pattern)
     } else {
-        pattern
+        std::borrow::Cow::Borrowed(pattern)
     };
     let pattern = pattern.to_string_lossy().replace('\\', "/");
     Ok(ResourceMatcher::new(&pattern, exact, directory_roots).matches(path, root))
@@ -192,6 +194,46 @@ pub fn matches_resource(
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_overrides_accept_plain_and_verbatim_unc_paths() {
+        let root = Path::new(r"\\?\UNC\server\share");
+        let path = root.join(r"prompts\review.md");
+        let paths = std::slice::from_ref(&path);
+        let matches = |path: &Path, pattern: &str, exact| {
+            matches_setting(path, root, pattern, exact, || None)
+        };
+        for target in [
+            r"\\server\share\prompts\review.md",
+            path.to_str().unwrap(),
+            "file://server/share/prompts/review.md",
+        ] {
+            let include = ["!*.md".into(), format!("+{target}")];
+            assert_eq!(
+                states(paths, Some(&include), true, matches).unwrap(),
+                [(0, true)]
+            );
+            let exclude = [format!("-{target}")];
+            assert_eq!(
+                states(paths, Some(&exclude), true, matches).unwrap(),
+                [(0, false)]
+            );
+        }
+    }
+
+    #[test]
+    fn exclusions_keep_matching_original_verbatim_unc_globs() {
+        let root = Path::new(r"\\?\UNC\server\share");
+        let paths = [root.join(r"prompts\review.md")];
+        let filter = ["!//[?]/UNC/server/share/prompts/*.md".to_owned()];
+        assert_eq!(
+            states(&paths, Some(&filter), true, |path, filter, exact| {
+                matches_setting(path, root, filter, exact, || None)
+            })
+            .unwrap(),
+            [(0, false)]
+        );
+    }
 
     #[test]
     fn exact_overrides_match_canonical_windows_drive_paths() {

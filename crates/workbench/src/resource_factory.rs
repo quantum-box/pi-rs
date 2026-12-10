@@ -3,6 +3,7 @@ use std::path::{Component, Path, PathBuf};
 
 use pi_rs::{Error, Result, SessionBuilder};
 
+use crate::package_pattern::comparable_path;
 use crate::package_resources::{
     PackageReadGrant, PackageResourcePaths, PackageResourceProvenance, ResourcePathOrigin,
     ResourcePathSelection,
@@ -193,9 +194,8 @@ fn validate_grants(grants: &ResourceReadGrants, theme_directories: &[PathBuf]) -
 
 fn merge_file_grants(grants: &mut Vec<PathBuf>, selected: &mut Vec<ResourcePathSelection>) {
     selected.retain(|entry| {
-        !grants
-            .iter()
-            .any(|direct| dunce::simplified(direct) == dunce::simplified(&entry.path))
+        let path = comparable_path(&entry.path);
+        !grants.iter().any(|direct| comparable_path(direct) == path)
     });
     let mut combined: Vec<_> = grants
         .iter()

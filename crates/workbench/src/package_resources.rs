@@ -8,13 +8,12 @@ use pi_rs::{Error, Result};
 use serde_json::Value;
 
 use crate::package_filter;
-
 use crate::package_manifest::{
     extension_stem_matches, has_resource_fields, is_native_executable, local_startup_manifest,
     manifest_pi, resource_patterns, select_resource_with, validate_resource_patterns,
 };
 
-use crate::package_pattern::{ResourceMatcher, has_extglob, has_path_glob};
+use crate::package_pattern::{ResourceMatcher, comparable_path, has_extglob, has_path_glob};
 
 const MAX_PATHS: usize = 128;
 const MAX_ENTRIES: usize = 10_000;
@@ -234,7 +233,8 @@ impl PackageResourcePaths {
             if !Kind::ALL.into_iter().any(can_select) {
                 continue;
             }
-            let (manifest, cached_paths) = match packages.entry(root) {
+            // A cached candidate retains the spelling used by absolute filters.
+            let (manifest, cached_paths) = match packages.entry(root.as_os_str()) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => {
                     if !fs::metadata(root)?.is_dir() {
@@ -291,7 +291,7 @@ impl PackageResourcePaths {
                 )?;
                 for (index, enabled) in states {
                     let path = &candidates[index];
-                    if decided.insert(dunce::simplified(path).to_path_buf()) && enabled {
+                    if decided.insert(comparable_path(path).into_owned()) && enabled {
                         if output.len() == MAX_PATHS {
                             return Err(Error::Config(format!("too many package {name}")));
                         }

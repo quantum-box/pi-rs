@@ -1,7 +1,73 @@
 //! Native package resource matching shared by the CLI and bounded SDK discovery.
+use std::borrow::Cow;
 use std::path::Path;
 
 use crate::package_manifest::{resource_glob, skill_directory};
+
+/// A lexical comparison spelling. Keep the original path for filesystem access.
+pub(crate) fn comparable_path(path: &Path) -> Cow<'_, Path> {
+    #[cfg(windows)]
+    if let Some(plain) = plain_unc_alias(path) {
+        return Cow::Owned(plain);
+    }
+    Cow::Borrowed(dunce::simplified(path))
+}
+
+#[cfg(windows)]
+fn plain_unc_alias(path: &Path) -> Option<std::path::PathBuf> {
+    let unc = path.to_str()?.strip_prefix(r"\\?\UNC\")?;
+    let names = unc.strip_suffix('\\').unwrap_or(unc);
+    // A plain UNC path needs a server and share and must fit Win32 MAX_PATH
+    // with its two leading separators and terminating NUL.
+    if !names.contains('\\')
+        || unc.encode_utf16().count() + 2 >= 260
+        || !names.split('\\').all(safe_unc_component)
+    {
+        return None;
+    }
+    Some(std::path::PathBuf::from(format!(r"\\{unc}")))
+}
+
+#[cfg(windows)]
+fn safe_unc_component(name: &str) -> bool {
+    if name.is_empty()
+        || name.ends_with(['.', ' '])
+        || name
+            .bytes()
+            .any(|byte| byte < 32 || b"<>:\"/|?*".contains(&byte))
+        || name.encode_utf16().count() > 255
+    {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    let device = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
+        .iter()
+        .any(|device| stem.eq_ignore_ascii_case(device));
+    let port = stem.get(..3).is_some_and(|prefix| {
+        prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT")
+    }) && matches!(
+        &stem[3..],
+        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+    );
+    !device && !port
+}
+
+fn relative_path<'a>(
+    path: &'a Path,
+    root: &Path,
+    comparison: &'a Path,
+    comparison_root: &Path,
+) -> Option<&'a Path> {
+    comparison.strip_prefix(comparison_root).ok().or_else(|| {
+        // An unsafe child may need its verbatim prefix even when its root can
+        // be simplified. It is still relative to the original verbatim root.
+        if cfg!(windows) {
+            path.strip_prefix(root).ok()
+        } else {
+            None
+        }
+    })
+}
 
 /// A native resource pattern after the caller has resolved its path syntax.
 /// Matching is lexical and performs no filesystem or environment lookups.
@@ -54,37 +120,51 @@ impl<'a> ResourceMatcher<'a> {
     }
 
     pub fn matches(&self, path: &Path, root: &Path) -> bool {
-        let path = dunce::simplified(path);
-        let root = dunce::simplified(root);
+        let comparison = comparable_path(path);
+        let comparison_root = comparable_path(root);
         let normalize = |path: &Path| path.to_string_lossy().replace('\\', "/");
         let mut candidates = vec![
-            normalize(path),
-            normalize(path.strip_prefix(root).unwrap_or(path)),
+            comparison.as_ref(),
+            relative_path(path, root, &comparison, &comparison_root).unwrap_or(&comparison),
         ];
-        if let Some(parent) = skill_directory(path) {
-            candidates.push(normalize(parent));
-            candidates.push(normalize(parent.strip_prefix(root).unwrap_or(parent)));
-            if !self.exact
-                && let Some(name) = parent.file_name()
-            {
-                candidates.push(name.to_string_lossy().into_owned());
-            }
+        let skill_parent = skill_directory(&comparison);
+        if let Some(parent) = skill_parent {
+            let original_parent = skill_directory(path).unwrap_or(parent);
+            candidates.push(parent);
+            candidates.push(
+                relative_path(original_parent, root, parent, &comparison_root).unwrap_or(parent),
+            );
         }
         if self.exact {
-            return candidates.iter().any(|candidate| candidate == self.pattern);
+            return candidates.into_iter().any(|candidate| {
+                (!cfg!(windows) || candidate.to_str().is_some())
+                    && normalize(candidate) == self.pattern
+            });
         }
-        if let Some(name) = path.file_name() {
-            candidates.push(name.to_string_lossy().into_owned());
+        // Existing absolute globs can refer to the original verbatim UNC
+        // spelling. Exact overrides normalize the pattern and use one key.
+        if matches!(comparison, Cow::Owned(_)) {
+            candidates.push(path);
+            candidates.extend(skill_directory(path));
         }
-
         candidates
-            .iter()
-            .any(|candidate| self.matches_candidate(candidate))
+            .into_iter()
+            .map(normalize)
+            .chain(
+                skill_parent
+                    .and_then(Path::file_name)
+                    .into_iter()
+                    .chain(comparison.file_name())
+                    .map(|name| name.to_string_lossy().into_owned()),
+            )
+            .any(|candidate| self.matches_candidate(&candidate))
     }
 
     /// Match a package-relative prompt source using the path glob only.
     pub fn matches_relative_glob(&self, path: &Path, root: &Path) -> bool {
-        path.strip_prefix(root).ok().is_some_and(|relative| {
+        let comparison = comparable_path(path);
+        let comparison_root = comparable_path(root);
+        relative_path(path, root, &comparison, &comparison_root).is_some_and(|relative| {
             self.glob
                 .as_ref()
                 .is_some_and(|glob| glob.is_match(relative))
@@ -488,4 +568,63 @@ pub fn extglob_regex(pattern: &str) -> Option<Option<regex::Regex>> {
         .build()
         .ok()?;
     Some(Some(regex))
+}
+
+#[cfg(all(test, windows))]
+mod unc_tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::path::PathBuf;
+
+    #[test]
+    fn safe_unc_aliases_match_absolute_and_relative_candidates() {
+        let root = Path::new(r"\\server\share");
+        let verbatim_root = Path::new(r"\\?\UNC\server\share");
+        let path = verbatim_root.join(r"prompts\review.md");
+        assert_eq!(
+            comparable_path(&path),
+            root.join(r"prompts\review.md").as_path()
+        );
+        assert!(
+            ResourceMatcher::new("//server/share/prompts/review.md", true, false)
+                .matches(&path, root)
+        );
+        let glob = ResourceMatcher::new("prompts/*.md", false, true);
+        assert!(glob.matches_relative_glob(&path, root));
+        assert!(glob.matches_relative_glob(&root.join(r"prompts\review.md"), verbatim_root));
+    }
+
+    #[test]
+    fn unsafe_unc_paths_keep_their_verbatim_spelling() {
+        let root = Path::new(r"\\?\UNC\server\share");
+        for suffix in [
+            r"dir.\review.md",
+            r"dir \review.md",
+            r"..\review.md",
+            r"COM¹.md",
+            r"dir/name.md",
+            r"dir\\review.md",
+            r"file:stream",
+        ] {
+            let path = PathBuf::from(format!(r"{}\{suffix}", root.display()));
+            assert!(matches!(comparable_path(&path), Cow::Borrowed(original) if original == path));
+        }
+        let unsafe_child = root.join(r"prompts\review.md.");
+        assert!(
+            ResourceMatcher::new("prompts/review.md.", true, false).matches(&unsafe_child, root)
+        );
+    }
+
+    #[test]
+    fn malformed_utf16_cannot_alias_a_unicode_exact_path() {
+        let root = Path::new(r"\\?\UNC\server\share");
+        let mut wide: Vec<_> = r"\\?\UNC\server\share\".encode_utf16().collect();
+        wide.push(0xD800);
+        let path = PathBuf::from(OsString::from_wide(&wide));
+        assert!(
+            matches!(comparable_path(&path), Cow::Borrowed(original) if original.as_os_str() == path.as_os_str())
+        );
+        assert!(!ResourceMatcher::new("�", true, false).matches(&path, root));
+    }
 }

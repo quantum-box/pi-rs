@@ -347,6 +347,38 @@ fn repeated_package_grants_share_one_candidate_scan_budget() {
     assert_eq!(selected.prompts, [package_selection(&kept, root)]);
 }
 
+#[test]
+fn package_grant_cache_preserves_raw_root_spelling_for_exact_filters() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = dunce::simplified(temp.path()).join("pkg");
+    let dotted = root.join(".");
+    assert_eq!(root, dotted);
+    assert_ne!(root.as_os_str(), dotted.as_os_str());
+
+    write(&root, "themes/nested/picked.json", THEME);
+    let theme = dotted.join("themes").join("nested").join("picked.json");
+    let filter = json!({"autoload": false, "themes": [format!("+{}", theme.display())]});
+    let grants = [
+        package_settings_grant(&root, filter.clone()),
+        package_settings_grant(&dotted, filter),
+    ];
+    let discover = |grants: &[PackageReadGrant]| {
+        PackageResourcePaths::discover_filtered_with_provenance(grants, None)
+            .unwrap()
+            .themes
+    };
+
+    assert!(discover(&grants[..1]).is_empty());
+    for (case, grants) in [
+        ("dotted grant alone", &grants[1..]),
+        ("dotted grant after the plain grant", &grants[..]),
+    ] {
+        let selected = discover(grants);
+        assert_eq!(selected.len(), 1, "{case}");
+        assert_eq!(selected[0].path.as_os_str(), theme.as_os_str(), "{case}");
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn windows_package_masks_and_direct_grants_share_equivalent_path_keys() {

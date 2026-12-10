@@ -8801,11 +8801,12 @@ root. It distinguishes omitted and empty resource lists and uses the same
 include, exclude and exact-override precedence as CLI package settings.
 An `autoload: false` delta contributes only its matching votes. The first
 vote for an equal path wins when the host supplies overlapping grants.
-Repeated grants for one root reuse its discovered candidates. On Windows,
-ordinary and verbatim drive paths compare equivalently while provenance
-retains the original spelling. Package filters leave direct file grants
-independent. Home-relative filters
-use the optional directory the host provides. Matching filters is lexical.
+Repeated grants with the same root spelling reuse discovered candidates.
+Absolute filters match against the candidate spelling produced by that root.
+On Windows, drive and UNC paths that allow both ordinary and verbatim spellings
+compare equivalently. Provenance retains the original spelling. Package filters
+leave direct file grants independent. Home-relative filters use the optional
+directory the host provides. Matching filters is lexical.
 The host resolves declarations to approved local roots and authorizes
 extension execution independently.
 [Pi package filter implementation](https://github.com/earendil-works/pi/blob/574ed1e87e07c7a5ac7d2ab08b50f0c6da4cbb94/packages/coding-agent/src/core/package-manager.ts)
