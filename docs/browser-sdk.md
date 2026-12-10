@@ -184,6 +184,52 @@ scoped to the fork.
 Invalid selections, occupied keys and quota errors reject. The browser store
 rejects snapshots that require auxiliary record metadata.
 
+## Host tool results
+
+A trusted browser application can register JavaScript callbacks when it opens a
+session. Pass the same tool declarations when reopening a session and provide a
+scoped Fetch adapter as the final argument if needed.
+
+```js
+const session = await BrowserSession.open_with_tools(
+  'chat-1', gatewayUrl, 'model-name', '', 120000, [{
+    name: 'sample_image',
+    description: 'Return a fixed image from the host',
+    parameters: JSON.stringify({ type: 'object', additionalProperties: false }),
+    execute: (_args, _signal, _operationId) => ({
+      content: [{ type: 'image', mimeType: 'image/png', data: pngBase64 }],
+    }),
+  }], fetchForModel,
+);
+```
+
+Supply each argument schema as a JSON string in `parameters`. The model sees the
+parsed schemas. The SDK validates arguments against those schemas and invokes a
+callback only for a completed tool call. A callback
+receives the validated JSON arguments, an `AbortSignal`, and the journal's
+stable operation ID. On cancellation or timeout the SDK aborts the signal and
+discards a late result. Callbacks should stop promptly on abort. Thrown errors
+and rejected promises produce a generic tool failure.
+
+A dispatch interrupted after it started has an uncertain outcome. Once the
+application confirms what happened, call
+`session.reconcile_tool(operationId, succeeded, evidence)` while the session
+is idle and then call `resume()`. Use the operation ID passed to the callback
+or recorded in `tree()`. Reconciliation requires a currently registered host
+tool on the selected branch and nonblank evidence of at most 16 KiB. The
+evidence is stored in the journal and becomes the tool result sent to the model.
+
+Each callback may return or resolve to `{ content, isError? }`. Supported content
+blocks are `{ type: 'text', text }` and `{ type: 'image', mimeType, data }`.
+Images use the same MIME types and base64 encoding as image prompts. The SDK
+accepts up to 32 tools, 64 KiB of combined declaration text, and 1 MiB per
+serialized tool result. The result is committed in the session journal and
+exposed in the `entry_appended` event. The model request carries a
+`role: 'tool'` message with `is_structured: true` and a JSON string in
+`content` that contains `data.content`. The gateway translates those blocks
+for the provider. For image results it needs a model and API that accept
+tool images.
+
 ## Gateway protocol and current limits
 
 The configured URL receives a JSON POST containing the serialized pi-rs
@@ -212,8 +258,10 @@ delivers deltas as it reads them and accepts completed tool calls only after
 verifying the newline-terminated completion frame and the end of the stream.
 
 Normal sessions have no built-in tools. `BrowserSession.open_demo` registers
-the side-effect-free `add_numbers` demo tool. The browser host currently provides
-no custom tool execution, extensions, built-in provider clients, image tool results, or native filesystem and process access. The browser
+the side-effect-free `add_numbers` demo tool. The browser SDK supports
+host-supplied tool callbacks and delegates provider connections to the
+host or gateway. Native extension loading, filesystem tools, and process
+access require a native host. The browser
 Fetch adapter enforces an 8 MiB request body and a 16 MiB response limit.
 Integration tests use a local mock gateway and isolated session adapters. They cover page reload and resuming
 an interrupted run with `resume()`. Chrome tests also cover image prompts, live events and branch navigation. The build flags select browser randomness for the

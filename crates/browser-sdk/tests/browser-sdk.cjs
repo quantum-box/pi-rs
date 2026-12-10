@@ -416,6 +416,154 @@ try {
   try { await throwing.prompt('fail'); } catch (error) { fetchError = String(error); }
   assert(fetchError?.includes('gateway request failed') && !fetchError.includes('private adapter detail'), 'scoped errors must be sanitized');
   await throwing.close(); throwing.free();
+  const hostContent = [
+    {type:'text', text:'One red pixel'},
+    {type:'image', ...promptImages[0]},
+  ];
+  const hostInvocations = [];
+  let hostCancellation;
+  const interruptedModes = ['cancel', 'ignore-cancel', 'timeout'];
+  const confirmedFailure = 'Fixture confirmed that no image result committed';
+  const hostSpec = {
+    name:'synthetic_image',
+    description:'Return one fixed synthetic image',
+    parameters:{type:'object', properties:{mode:{enum:['success','throw','reject','invalid','oversized',...interruptedModes,'after-recovery']}}, required:['mode']},
+  };
+  const hostTool = {...hostSpec, parameters:JSON.stringify(hostSpec.parameters), execute(args, signal, operationId) {
+    assert(/^[0-9a-f-]{36}$/.test(operationId), 'host invocation operation ID unavailable');
+    assert(signal instanceof AbortSignal && !signal.aborted, 'missing host tool AbortSignal');
+    hostInvocations.push(args.mode);
+    if (args.mode === 'throw') throw Error('private synchronous callback detail');
+    if (args.mode === 'reject') return Promise.reject(Error('private asynchronous callback detail'));
+    if (args.mode === 'invalid') return {content:[{type:'image', mimeType:'image/svg+xml', data:'AAAA'}]};
+    if (args.mode === 'oversized') {
+      const large = {type:'image', mimeType:'image/png', data:'A'.repeat(700000)};
+      return {content:[large, large]};
+    }
+    if (interruptedModes.includes(args.mode)) {
+      const {started, aborted, outcome} = hostCancellation;
+      signal.addEventListener('abort', () => {
+        aborted.resolve();
+        if (args.mode === 'cancel') outcome.reject(new DOMException('Aborted', 'AbortError'));
+      }, {once:true});
+      started.resolve(operationId);
+      return outcome.promise;
+    }
+    return Promise.resolve({content:hostContent, private:'ignored host metadata'});
+  }};
+  const sameImageResult = blocks => blocks?.length === 2 &&
+    blocks[0].type === 'text' && blocks[0].text === hostContent[0].text &&
+    blocks[1].type === 'image' && blocks[1].mimeType === hostContent[1].mimeType &&
+    blocks[1].data === hostContent[1].data;
+  const hostErrors = {
+    throw:'browser host tool callback failed',
+    reject:'browser host tool callback failed',
+    invalid:'invalid browser host tool result',
+    oversized:'browser host tool result exceeds size limit',
+  };
+  const hostGateway = async request => {
+    const body = await request.json();
+    const spec = body.tools[0];
+    assert(body.model === 'host-tool-fixture' && body.tools.length === 1 &&
+      spec.name === hostSpec.name && spec.description === hostSpec.description &&
+      JSON.stringify(spec.parameters) === JSON.stringify(hostSpec.parameters), 'missing registered model tool');
+    const mode = body.messages.filter(m => m.role === 'user').at(-1).content;
+    const id = 'host-' + mode;
+    const result = body.messages.find(m => m.role === 'tool' && m.call_id === id);
+    if (!result) return Response.json({calls:[{id, name:hostSpec.name, arguments:JSON.stringify({mode})}]});
+    if (mode === 'success' || mode === 'after-recovery') {
+      assert(result.is_structured && !result.is_error && sameImageResult(JSON.parse(result.content).data.content), 'model request lost structured tool image');
+      assert(!result.content.includes('ignored host metadata'), 'host callback metadata escaped');
+    } else if (mode === 'invalid-args') {
+      assert(result.is_error, 'unvalidated arguments reached host tool');
+    } else if (interruptedModes.includes(mode)) {
+      assert(result.is_error && result.content.includes(confirmedFailure), 'reconciliation did not supply the known outcome');
+    } else {
+      assert(result.is_error && result.content.includes(hostErrors[mode]) && !result.content.includes('private'), 'host error was not sanitized');
+    }
+    return Response.json({text:'observed ' + mode});
+  };
+  for (const tools of [
+    [hostTool, hostTool],
+    [{...hostTool, parameters:hostSpec.parameters}],
+    [{...hostTool, parameters:'{'}],
+    [{...hostTool, parameters:' '.repeat(65536) + hostTool.parameters}],
+  ]) {
+    await reject(BrowserSession.open_with_tools('bad-host-tool', scopedEndpoint, 'host-tool-fixture', '', 3000,
+      tools, hostGateway), 'invalid browser host tool registration');
+    assert(localStorage.getItem('pi-rs:session:bad-host-tool') === null, 'invalid tool registration created a journal');
+  }
+  const availableAfterInvalid = await BrowserSession.open('bad-host-tool', scopedEndpoint, 'host-tool-fixture', '', 3000);
+  await availableAfterInvalid.close(); availableAfterInvalid.free();
+  const hostToolSession = await BrowserSession.open_with_tools('host-tool', scopedEndpoint, 'host-tool-fixture', '', 3000, [hostTool], hostGateway);
+  const hostEvents = [];
+  const stopHostEvents = hostToolSession.subscribe(event => hostEvents.push(event));
+  for (const mode of ['success', 'throw', 'reject', 'invalid', 'oversized', 'invalid-args']) {
+    assert(await hostToolSession.prompt(mode) === 'observed ' + mode, 'invalid host tool round trip for ' + mode);
+  }
+  assert(hostInvocations.join(',') === 'success,throw,reject,invalid,oversized', 'arguments were not validated before execution');
+  const finished = hostEvents.find(e => e.type === 'entry_appended' && e.entry.event.type === 'tool_finished' &&
+    e.entry.event.outcome.status === 'structured');
+  assert(sameImageResult(finished?.entry.event.outcome.detail.data.content), 'committed tool image was missing from browser event');
+  const attemptedReconcile = (session, id, evidence) =>
+    Promise.resolve().then(() => session.reconcile_tool(id, false, evidence));
+  const uncertainOperations = [];
+  for (const mode of interruptedModes) {
+    const started = Promise.withResolvers();
+    const aborted = Promise.withResolvers();
+    const outcome = Promise.withResolvers();
+    hostCancellation = {started, aborted, outcome};
+    const originalSetTimeout = globalThis.setTimeout;
+    if (mode === 'timeout') {
+      // Expedite the standard tool deadline for the pending synthetic callback.
+      globalThis.setTimeout = (callback, ms, ...args) =>
+        originalSetTimeout(callback, ms === 30000 ? 100 : ms, ...args);
+    }
+    let operationId;
+    try {
+      const pending = hostToolSession.prompt(mode);
+      operationId = await Promise.race([started.promise, pending]);
+      await reject(attemptedReconcile(hostToolSession, operationId, confirmedFailure), 'session busy');
+      if (mode !== 'timeout') hostToolSession.cancel();
+      await reject(pending, 'requires reconciliation');
+    } finally {
+      globalThis.setTimeout = originalSetTimeout;
+    }
+    uncertainOperations.push(operationId);
+    const halted = JSON.parse(hostToolSession.tree()).entries.find(e =>
+      e.event.type === 'tool_finished' && e.event.operation_id === operationId);
+    const reason = mode === 'timeout' ? 'tool timed out' : 'cancelled after dispatch was committed';
+    assert(halted?.event.outcome.status === 'unknown' && halted.event.outcome.detail === reason, 'unexpected dispatch interruption reason');
+    await Promise.race([aborted.promise, new Promise((_, reject) => setTimeout(() => reject(Error('host tool abort not delivered')), 2000))]);
+    outcome.resolve({content:[{type:'text', text:'late host result must be discarded'}]});
+    await reject(hostToolSession.prompt('unconfirmed host operation'), 'requires reconciliation');
+    await reject(hostToolSession.resume(), 'requires reconciliation');
+    await reject(attemptedReconcile(hostToolSession, 'bad ID', confirmedFailure), 'invalid tool operation ID');
+    await reject(attemptedReconcile(hostToolSession, crypto.randomUUID(), confirmedFailure), 'no matching browser host tool');
+    await reject(attemptedReconcile(hostToolSession, operationId, '   '), 'requires authoritative evidence');
+    await reject(attemptedReconcile(hostToolSession, operationId, 'x'.repeat(16385)), 'requires authoritative evidence');
+    hostToolSession.reconcile_tool(operationId, false, confirmedFailure);
+    await reject(attemptedReconcile(hostToolSession, operationId, confirmedFailure), 'needs an uncertain operation');
+    assert(await hostToolSession.resume() === 'observed ' + mode, 'failed to resume after host-confirmed failure');
+  }
+  assert(await hostToolSession.prompt('after-recovery') === 'observed after-recovery', 'next prompt stalled after reconciliation');
+  stopHostEvents();
+  await hostToolSession.close(); hostToolSession.free();
+  const restoredToolSession = await BrowserSession.open_with_tools('host-tool', scopedEndpoint, 'host-tool-fixture', '', 3000, [hostTool]);
+  const restoredToolMessages = restoredToolSession.messages();
+  const restoredResult = JSON.parse(restoredToolMessages).find(m => m.role === 'tool' && m.call_id === 'host-success');
+  assert(sameImageResult(JSON.parse(restoredResult?.content).data.content), 'tool image result was lost on reopening');
+  const reconciliations = JSON.parse(restoredToolSession.tree()).entries.filter(e => e.event.type === 'tool_reconciled');
+  for (const operationId of uncertainOperations) {
+    assert(reconciliations.some(e => e.event.operation_id === operationId && e.event.outcome.detail === confirmedFailure),
+      'host reconciliation did not survive reopen');
+  }
+  assert(!restoredToolMessages.includes('private') && !restoredToolMessages.includes('late host result'), 'discarded host result was persisted');
+  await restoredToolSession.close(); restoredToolSession.free();
+  const separateHostSession = await BrowserSession.open_with_tools('separate-host-key', scopedEndpoint, 'host-tool-fixture', '', 3000, [hostTool]);
+  await reject(attemptedReconcile(separateHostSession, uncertainOperations[0], confirmedFailure), 'no matching browser host tool');
+  await separateHostSession.close(); separateHostSession.free();
+
   const streaming = await BrowserSession.open_demo('streaming', base + '/gateway', 'test-model', 'secret', 5000);
   const events = [];
   let callsBeforeUnsubscribing = 0;
@@ -601,7 +749,7 @@ try {
     if (requests.some(r => r.messages.some(m => m.call_id === 'unauthorized-summary-call'))) throw Error('summary executed a tool call');
     if (!aborted) throw Error('cancel did not abort network request');
     if (!streamAborted) throw Error('cancel did not close the NDJSON stream');
-    console.log(`browser SDK ${manual ? 'manual-browser' : 'Chrome'} integration passed (restore, image prompts, lock, cancellation, Fetch, scoped adapters, live events, tree navigation, forks, labels and summaries)`);
+    console.log(`browser SDK ${manual ? 'manual-browser' : 'Chrome'} integration passed (restore, image prompts, lock, cancellation, Fetch, scoped adapters, live events, tree navigation, forks, labels, summaries and host tool results)`);
   } finally {
     clearTimeout(timer);
     if (child) {
