@@ -6814,8 +6814,9 @@ the configured classifier through Codemode against the published Pi adapter.
 Native snapshots the router catalog at Codemode startup from the Pi-format
 `llama.cpp` API-key entry in `auth.json` or from `LLAMA_BASE_URL`. A saved URL
 takes precedence, and the optional key is scoped to its configured router.
-Native Codemode applies its existing transport policy to these endpoints.
-Use HTTPS for remote servers. Plain HTTP is supported on loopback.
+Discovery and requests to a configured plain HTTP loopback router connect
+directly for chat and classification. HTTPS router traffic and standalone
+model routes follow the configured proxy policy.
 Single-model servers can be registered explicitly. Automatic discovery
 requires the router catalog, as in Pi.
 Loaded and sleeping models appear first. When the router confirms autoload,

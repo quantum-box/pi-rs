@@ -252,6 +252,20 @@ fn accept_llama_request(
     }
 }
 
+fn llama_fixture_proxy() -> (std::net::TcpListener, String) {
+    let proxy = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    proxy.set_nonblocking(true).unwrap();
+    let url = format!("http://{}", proxy.local_addr().unwrap());
+    (proxy, url)
+}
+
+fn assert_llama_proxy_unused(proxy: &std::net::TcpListener) {
+    assert_eq!(
+        proxy.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
 #[test]
 fn configured_llama_chat_router_uses_router_catalog_and_preserves_offline_metadata() {
     use serde_json::{Value, json};
@@ -264,6 +278,7 @@ fn configured_llama_chat_router_uses_router_catalog_and_preserves_offline_metada
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let address = listener.local_addr().unwrap();
     listener.set_nonblocking(true).unwrap();
+    let (proxy, proxy_url) = llama_fixture_proxy();
     let router = std::thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(12);
         for (endpoint, response) in [
@@ -305,7 +320,7 @@ fn configured_llama_chat_router_uses_router_catalog_and_preserves_offline_metada
         let output = Command::new(env!("CARGO_BIN_EXE_pi"))
             .current_dir(home.path())
             .env_clear()
-            .env("NO_PROXY", "127.0.0.1")
+            .env("HTTP_PROXY", &proxy_url)
             .env("PI_RS_HOME", home.path())
             .env("LLAMA_BASE_URL", url)
             .env("LLAMA_API_KEY", "llama-fixture")
@@ -329,6 +344,8 @@ fn configured_llama_chat_router_uses_router_catalog_and_preserves_offline_metada
     let endpoint = format!("http://{address}/gateway/v1");
     let rows = list(&endpoint, &["--provider", "llama.cpp", "--list-models"]);
     router.join().unwrap();
+    assert_llama_proxy_unused(&proxy);
+    drop(proxy);
     assert_eq!(rows.len(), 2, "{rows:?}");
     assert_eq!(rows[0]["model"], "zz-chat");
     assert_eq!(rows[0]["contextWindow"], 1024);
@@ -453,6 +470,7 @@ fn llama_chat_dispatch_uses_the_bound_credential_and_model_limits() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let address = listener.local_addr().unwrap();
     listener.set_nonblocking(true).unwrap();
+    let (proxy, proxy_url) = llama_fixture_proxy();
     let server = std::thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(30);
         let mut outputs = Vec::new();
@@ -489,7 +507,7 @@ fn llama_chat_dispatch_uses_the_bound_credential_and_model_limits() {
         let output = Command::new(env!("CARGO_BIN_EXE_pi"))
             .current_dir(home.path())
             .env_clear()
-            .env("NO_PROXY", "127.0.0.1")
+            .env("HTTP_PROXY", &proxy_url)
             .env("PI_RS_HOME", home.path())
             .env("LLAMA_BASE_URL", &endpoint)
             .env("LLAMA_API_KEY", "router-fixture")
@@ -533,6 +551,87 @@ fn llama_chat_dispatch_uses_the_bound_credential_and_model_limits() {
     let outputs = server.join().unwrap();
     assert!((1..1024).contains(&outputs[0]), "{outputs:?}");
     assert_eq!(outputs[1..], [123, 1024]);
+    assert_llama_proxy_unused(&proxy);
+}
+
+#[test]
+fn llama_proxy_still_receives_https_router_and_explicit_chat_routes() {
+    use serde_json::json;
+    use std::io::{BufRead, Write};
+    use std::time::{Duration, Instant};
+
+    for (scheme, explicit) in [("https", false), ("http", true)] {
+        let home = tempfile::tempdir().unwrap();
+        let (proxy, proxy_url) = llama_fixture_proxy();
+        let (origin, _) = llama_fixture_proxy();
+        let address = origin.local_addr().unwrap();
+        let endpoint = format!("{scheme}://{address}/gateway");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+        command
+            .current_dir(home.path())
+            .env_clear()
+            .env("HTTP_PROXY", &proxy_url)
+            .env("PI_RS_HOME", home.path())
+            .env("LLAMA_BASE_URL", &endpoint)
+            .args([
+                "--provider",
+                "llama.cpp",
+                "--no-approve",
+                "--no-extensions",
+                "--no-mcp",
+            ]);
+        if explicit {
+            std::fs::write(
+                home.path().join("models.json"),
+                json!({"providers":{"llama.cpp":{
+                    "api":"openai-completions",
+                    "apiKey":"explicit-fixture",
+                    "baseUrl":format!("{endpoint}/v1"),
+                    "models":[{"id":"explicit-model"}]
+                }}})
+                .to_string(),
+            )
+            .unwrap();
+            command.args([
+                "--offline",
+                "--no-tools",
+                "--no-session",
+                "--model",
+                "explicit-model",
+                "--model-timeout-secs",
+                "2",
+                "--print",
+                "Say hello",
+            ]);
+        } else {
+            command.arg("--list-models");
+        }
+
+        let proxy = std::thread::spawn(move || {
+            let mut socket = accept_llama_request(
+                &proxy,
+                Instant::now() + Duration::from_secs(5),
+                "proxy CONNECT",
+            );
+            let mut line = String::new();
+            socket.read_line(&mut line).unwrap();
+            assert_eq!(line, format!("CONNECT {address} HTTP/1.1\r\n"));
+            socket
+                .get_mut()
+                .write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+        });
+        let output = command.output().unwrap();
+        proxy.join().unwrap();
+        assert_llama_proxy_unused(&origin);
+        if explicit {
+            assert!(!output.status.success(), "{output:?}");
+        } else {
+            assert!(output.status.success(), "{output:?}");
+        }
+    }
 }
 
 #[test]
