@@ -1377,7 +1377,7 @@ profile is inherited by children and included in terminal resume commands.
 [Pi v1.7 agent-dir parsing](https://github.com/earendil-works/pi/blob/2126569de40d5595dd3f41f7af126001f04c1de0/packages/coding-agent/src/cli/agent-dir-arg.ts)
 `/theme <name>` persists the selected
 theme. `/reload` reloads settings, context, skills, prompts, native extensions, MCP,
-keybindings and themes. Remaining application key actions are tracked above.
+keybindings and themes. Invalid keybinding files fall back to defaults and show a warning at startup and reload; a later valid reload applies the new bindings without another warning. Remaining application key actions are tracked above.
 
 Scrollable native custom dialogs use `tui.select.pageUp` and
 `tui.select.pageDown` in regular and fullscreen terminals. An extension action
@@ -1440,11 +1440,17 @@ corrections. Untagged core numeric scalars such as `0123` and `1e999` do not
 supply a string description or argument hint, including when used through a
 value alias. Untagged binary literals and signed octal or hexadecimal
 literals used as these fields or their value aliases retain their original
-string spelling. Alias keys retain SDK behavior. For some keep-chomp scalars
-containing only spaces and line breaks, the SDK drops indentation while
-retaining the breaks, including when another key follows. Differences from
-Pi remain for some indented block boundaries, explicit tags, and numeric
-spellings outside these cases.
+string spelling. Alias keys retain SDK behavior. For literal and folded
+keep-chomp metadata, the SDK uses the original scalar span to count breaks
+in ASCII-space-only values. It also removes an extra fence newline when the
+validated value differs from the original decoded value by that newline
+alone. These corrections cover escaped metadata keys, indentation and value
+aliases. Explicit string tags may precede the block marker on the same line
+or on an earlier line, with comments between them. Explicit binary scalars
+count as non-string metadata, including through value aliases. For binary
+classification, a verbatim tag URI must match without decoding percent escapes.
+The SDK applies these corrections after validation and does not decode binary data.
+Other explicit tags and some numeric spellings can still differ from Pi.
 Reads follow symlinks, are bounded, and fail atomically on unreadable, malformed,
 duplicate-name or missing files; Pi reports warnings and can continue. Expansion
 and automatic command registration remain the host's responsibility.
@@ -3989,9 +3995,13 @@ version replacement, cross-scope revision overrides, inherited resource deltas,
 deleted-source cleanup and the existing transient/offline behaviors.
 
 Package updates reconcile both user and trusted-project declarations even when
-the project shadows a different revision of the same source. Exact duplicate
-sources share a cache and are updated once; transient command-line packages are
-refreshed through startup rather than persisted update.
+the project shadows a different revision of the same source. A project
+`autoload: false` declaration with a matching user package applies resource
+filters to the user install, so `pi update` updates the user source and skips
+the project declaration. Project declarations without a matching user package
+remain eligible for update. This follows [upstream package update selection](https://github.com/earendil-works/pi/blob/153cf33133cc682c5a8cfb1c0965d36a4e82d7a0/packages/coding-agent/src/core/package-manager.ts#L1196-L1214).
+pi-rs has no separate package update availability check. Exact duplicate sources
+share a cache and update once. Startup refreshes transient command-line packages.
 
 ### MCP reconnect checkpoint
 

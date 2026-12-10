@@ -194,13 +194,24 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
         r#"{{"type":"prompt","id":"run","message":"third request"}}"#
     )
     .unwrap();
-    drop(stdin);
+    writeln!(stdin, r#"{{"type":"get_messages","id":"history-race"}}"#).unwrap();
+    let mut pending_stdin = Some(stdin);
     let stdout = BufReader::new(rpc.stdout.take().unwrap());
     let mut saw_rpc_progress = false;
     let rpc_frames: Vec<Value> = stdout
         .lines()
         .map(|line| {
             let frame: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            if frame["type"] == "message_start"
+                && frame["message"]["role"] == "user"
+                && let Some(mut stdin) = pending_stdin.take()
+            {
+                writeln!(
+                    stdin,
+                    r#"{{"type":"get_messages","id":"history-after-input"}}"#
+                )
+                .unwrap();
+            }
             if frame["assistantMessageEvent"]["type"] == "text_delta" && !saw_rpc_progress {
                 assert_eq!(frame["assistantMessageEvent"]["delta"], "third answer");
                 saw_rpc_progress = true;
@@ -216,6 +227,22 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(saw_rpc_progress);
+    assert!(rpc_frames.iter().any(|frame| {
+        frame["type"] == "message_end"
+            && frame["message"]["role"] == "assistant"
+            && frame["durableCommitted"] == true
+            && frame["durableAnswerId"]
+                .as_str()
+                .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                .is_some()
+            && frame["durableAssistantEventSequence"]
+                .as_u64()
+                .is_some_and(|seq| {
+                    seq > rpc_frames[1]["data"]["durableAssistantEventWatermark"]
+                        .as_u64()
+                        .unwrap()
+                })
+    }));
     assert_eq!(rpc_frames[0]["id"], "status");
     assert_eq!(rpc_frames[0]["data"]["sessionId"], id);
     assert_eq!(rpc_frames[1]["id"], "history");
@@ -229,6 +256,53 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
     assert_eq!(rpc_frames[3]["id"], "run");
     assert_eq!(rpc_frames[3]["success"], true);
     assert_eq!(rpc_frames[3]["data"]["disposition"], "started");
+    let user_start = rpc_frames
+        .iter()
+        .find(|frame| frame["type"] == "message_start" && frame["message"]["role"] == "user")
+        .unwrap();
+    let later_history = rpc_frames
+        .iter()
+        .find(|frame| frame["id"] == "history-after-input")
+        .unwrap();
+    let sequence = user_start["durableUserEventSequence"].as_u64().unwrap();
+    let race_history = rpc_frames
+        .iter()
+        .find(|frame| frame["id"] == "history-race")
+        .unwrap();
+    if race_history["data"]["messages"]
+        .as_array()
+        .unwrap()
+        .contains(&user_start["message"])
+    {
+        assert!(
+            race_history["data"]["durableUserEventWatermark"]
+                .as_u64()
+                .unwrap()
+                >= sequence
+                || race_history["data"]["durablePendingVisibleInputIds"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&user_start["durableSubmissionId"])
+        );
+    }
+    assert!(
+        sequence
+            > rpc_frames[1]["data"]["durableUserEventWatermark"]
+                .as_u64()
+                .unwrap()
+    );
+    assert!(
+        sequence
+            <= later_history["data"]["durableUserEventWatermark"]
+                .as_u64()
+                .unwrap()
+    );
+    assert!(
+        later_history["data"]["messages"]
+            .as_array()
+            .unwrap()
+            .contains(&user_start["message"])
+    );
     let end = rpc_frames.last().unwrap();
     assert_eq!(end["type"], "agent_end");
     assert_eq!(end["success"], true);
@@ -252,6 +326,10 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
     let mut acknowledged = false;
     for line in stdout.lines() {
         let frame: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        if frame["type"] == "message_end" && frame["message"]["role"] == "assistant" {
+            assert_eq!(frame["durableCommitted"], false);
+            assert!(frame["durableAssistantEventSequence"].as_u64().is_some());
+        }
         if frame["assistantMessageEvent"]["type"] == "text_delta" && !sent_abort {
             assert_eq!(
                 frame["assistantMessageEvent"]["delta"],
@@ -264,6 +342,13 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
             assert_eq!(frame["success"], true);
             finish_first_tx.send(()).unwrap();
             acknowledged = true;
+            writeln!(
+                stdin,
+                r#"{{"type":"get_last_assistant_text","id":"after-abort"}}"#
+            )
+            .unwrap();
+        } else if frame["id"] == "after-abort" {
+            assert_eq!(frame["data"]["text"], "partial before abort");
             break;
         } else if frame["type"] == "agent_end" {
             assert_eq!(frame["success"], false);
@@ -315,10 +400,19 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
                 observed.clone(),
             ));
         }
+        if frame["id"] == "after-failure" {
+            assert_eq!(frame["data"]["text"], "saved before failure");
+            break;
+        }
         if frame["type"] == "agent_end" {
             if saw_completion {
                 assert_eq!(frame["success"], false);
-                break;
+                writeln!(
+                    stdin,
+                    r#"{{"type":"get_last_assistant_text","id":"after-failure"}}"#
+                )
+                .unwrap();
+                continue;
             }
             assert_eq!(frame["success"], true);
             saw_completion = true;
@@ -459,8 +553,16 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
                 .expect("the run must report its assistant answer");
             ends.push(answer["content"][0]["text"].as_str().unwrap().to_owned());
             if ends.len() == 5 {
-                break;
+                writeln!(
+                    stdin,
+                    r#"{{"type":"get_last_assistant_text","id":"after-success"}}"#
+                )
+                .unwrap();
             }
+        }
+        if frame["id"] == "after-success" {
+            assert_eq!(frame["data"]["text"], "new prompt answer");
+            break;
         }
     }
     drop(stdin);
@@ -959,18 +1061,18 @@ fn exercise_tool_events_across_compaction(reused: bool) {
             }
             let mut request = vec![0; length.unwrap()];
             reader.read_exact(&mut request).unwrap();
-            let (status, content_type, body) = if step == 2 {
+            let (status, content_type, body) = if step == if reused { 2 } else { 3 } {
                 ("400 Bad Request", "application/json", json!({"error":{"code":"context_length_exceeded","message":"context too long"}}).to_string())
             } else {
-                let events = if step == 4 || (reused && step == 0) || (!reused && step == 1) {
+                let events = if step == 0 || step == if reused { 4 } else { 2 } {
                     let id = if reused {
                         "reused"
-                    } else if step == 4 {
+                    } else if step == if reused { 4 } else { 2 } {
                         "after"
                     } else {
                         "before"
                     };
-                    let call = json!({"type":"function_call", "call_id":id, "name":"read", "arguments":json!({"path":if step == 4 {"missing.txt"} else {"fixture.txt"}}).to_string()});
+                    let call = json!({"type":"function_call", "call_id":id, "name":"read", "arguments":json!({"path":if step == if reused {4} else {2} {"missing.txt"} else {"fixture.txt"}}).to_string()});
                     vec![
                         json!({"type":"response.output_item.added","output_index":0,"item":call}),
                         json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":call["arguments"]}),
@@ -978,8 +1080,10 @@ fn exercise_tool_events_across_compaction(reused: bool) {
                     ]
                 } else {
                     let answer = match step {
+                        0 | 1 if reused => "second answer",
                         0 | 1 => "first answer",
-                        3 => "summary",
+                        3 if reused => "summary",
+                        4 if !reused => "summary",
                         _ => "second answer",
                     };
                     vec![
@@ -1062,6 +1166,21 @@ fn exercise_tool_events_across_compaction(reused: bool) {
         }
         events.push(event);
     }
+    writeln!(
+        stdin,
+        "{}",
+        json!({"type":"get_messages", "id":"after-compaction"})
+    )
+    .unwrap();
+    let history = loop {
+        let event = receive
+            .recv_timeout(Duration::from_secs(60))
+            .expect("history after compaction");
+        if event["type"] == "response" && event["id"] == "after-compaction" {
+            break event;
+        }
+        events.push(event);
+    };
     drop(stdin);
     let status = child.wait().unwrap();
     reader.join().unwrap();
@@ -1073,6 +1192,36 @@ fn exercise_tool_events_across_compaction(reused: bool) {
     assert!(
         status.success() && provider_result.is_ok(),
         "status: {status}, stderr: {stderr}, events: {events:#?}"
+    );
+    let answer_events: Vec<_> = events
+        .iter()
+        .filter(|event| event["type"] == "message_end" && event["durableAnswerId"].is_string())
+        .collect();
+    assert_eq!(
+        answer_events.len(),
+        2,
+        "two final answer events: {events:#?}"
+    );
+    assert!(
+        answer_events
+            .iter()
+            .all(|event| event["message"]["durableMessageId"].is_string())
+    );
+    assert_ne!(
+        answer_events[0]["message"]["durableMessageId"],
+        answer_events[1]["message"]["durableMessageId"],
+        "separate answers need separate occurrence IDs even when their text is equal"
+    );
+    let final_answer = history["data"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|message| message["role"] == "assistant" && message["durableInvocations"].is_null())
+        .unwrap();
+    assert_eq!(
+        final_answer["durableMessageId"],
+        answer_events[1]["message"]["durableMessageId"]
     );
     let starts: Vec<_> = events
         .iter()
@@ -1098,6 +1247,37 @@ fn exercise_tool_events_across_compaction(reused: bool) {
         starts[0]["durableInvocation"]["operation_id"],
         starts[1]["durableInvocation"]["operation_id"]
     );
+    let invocations: Vec<_> = history["data"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|message| {
+            message["durableInvocations"]
+                .as_array()
+                .into_iter()
+                .flatten()
+        })
+        .collect();
+    for invocation in &invocations {
+        let matching: Vec<_> = starts
+            .iter()
+            .filter(|start| {
+                start["durableInvocation"]["operation_id"] == invocation["operation_id"]
+            })
+            .collect();
+        assert_eq!(
+            matching.len(),
+            1,
+            "retained invocation must match exactly one live tool event: {history:#?}"
+        );
+    }
+    assert!(
+        invocations
+            .iter()
+            .any(|invocation| invocation["operation_id"]
+                == starts[1]["durableInvocation"]["operation_id"]),
+        "the second call must be present in history: {history:#?}"
+    );
     for (start, end) in starts.iter().zip(ends) {
         assert_eq!(
             start["durableInvocation"]["operation_id"],
@@ -1117,4 +1297,67 @@ fn frames(output: Output) -> Vec<Value> {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
+}
+
+#[test]
+fn rpc_session_name_is_sanitized_and_retained_on_reopen() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}/v1/responses", listener.local_addr().unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("durable.sqlite");
+    let rpc = |args: &[&str], requests: &[Value]| {
+        let mut process = Command::new(env!("CARGO_BIN_EXE_pi-rs-durable"))
+            .env("OPENAI_API_KEY", "fixture-key")
+            .arg("--db")
+            .arg(&db)
+            .args(["--endpoint", &endpoint, "--rpc"])
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = process.stdin.take().unwrap();
+        for request in requests {
+            writeln!(input, "{request}").unwrap();
+        }
+        drop(input);
+        frames(process.wait_with_output().unwrap())
+    };
+    let responses = rpc(
+        &["--model", "fixture"],
+        &[
+            json!({"type":"get_state"}),
+            json!({"type":"set_session_name","name":"  Test\r\nTitle  "}),
+            json!({"type":"set_session_name","name":"   "}),
+            json!({"type":"get_state"}),
+        ],
+    );
+    assert_eq!(responses.len(), 4);
+    assert!(responses[0]["data"].get("sessionName").is_none());
+    assert_eq!(responses[1]["success"], true);
+    assert_eq!(responses[2]["success"], false);
+    assert_eq!(responses[3]["data"]["sessionName"], "Test Title");
+    let id = responses[3]["data"]["sessionId"].as_str().unwrap();
+    let reopened = rpc(&["--conversation", id], &[json!({"type":"get_state"})]);
+    assert_eq!(reopened[0]["data"]["sessionName"], "Test Title");
+    assert_eq!(reopened[0]["data"]["messageCount"], 0);
+    let unicode = rpc(
+        &["--conversation", id],
+        &[
+            json!({"type":"set_session_name","name":"\u{feff}"}),
+            json!({"type":"get_state"}),
+            json!({"type":"set_session_name","name":"\u{feff}\u{0085}\u{feff}"}),
+            json!({"type":"get_state"}),
+        ],
+    );
+    assert_eq!(unicode[0]["success"], false);
+    assert_eq!(unicode[1]["data"]["sessionName"], "Test Title");
+    assert_eq!(unicode[2]["success"], true);
+    assert_eq!(unicode[3]["data"]["sessionName"], "\u{0085}");
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }

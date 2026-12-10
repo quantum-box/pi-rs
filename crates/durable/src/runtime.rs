@@ -47,6 +47,27 @@ type ResolvedOccurrences = (
     std::collections::HashSet<Uuid>,
 );
 type ResolvedCompactionTarget = (Vec<Message>, (usize, usize));
+type TranscriptRender = (
+    Vec<Message>,
+    std::collections::BTreeMap<usize, crate::transcript::MessageContentBlocks>,
+    Vec<Option<Uuid>>,
+);
+
+fn physical_render_id(cursor: &crate::transcript::Cursor, ordinal: usize) -> Result<Uuid, Error> {
+    use sha2::{Digest, Sha256};
+    let (entry, sequence) = cursor
+        .entry_identity()
+        .ok_or(crate::transcript::Error::Corrupt)?;
+    let mut hash = Sha256::new();
+    hash.update(b"pi-rs durable transcript render identity\0");
+    hash.update(entry.as_bytes());
+    hash.update(sequence.to_be_bytes());
+    hash.update((ordinal as u64).to_be_bytes());
+    let bytes = hash.finalize();
+    Ok(Uuid::from_bytes(
+        bytes[..16].try_into().expect("SHA-256 has 16 bytes"),
+    ))
+}
 
 #[cfg(test)]
 #[path = "summary_worker_tests.rs"]
@@ -906,6 +927,14 @@ pub enum WithdrawResult {
     Settled,
     NotFound,
 }
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct PartialContextProof {
+    request_id: Uuid,
+    generation: Uuid,
+    context_sha256: [u8; 32],
+    submission: Uuid,
+}
+
 /// A persisted interrupted partial, for display only; it is never sent to a model.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AbortedGeneration {
@@ -1368,6 +1397,8 @@ impl Default for QueueModes {
 pub struct Conversation {
     pub id: Uuid,
     pub config: Config,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_info: Option<SessionInfoEntry>,
     #[serde(default)]
     pub queue_modes: QueueModes,
     #[serde(default)]
@@ -1424,6 +1455,10 @@ pub struct Conversation {
     pub application_writes: Vec<ApplicationWrite>,
     #[serde(default)]
     pub aborted_generations: Vec<AbortedGeneration>,
+    // New interrupted attempts can be selected for display only while their
+    // exact context is unchanged. Missing legacy proofs are never inferred.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    partial_context_proof: Option<PartialContextProof>,
     #[serde(default)]
     pub resets: Vec<crate::reset::Reset>,
     #[serde(default)]
@@ -2391,6 +2426,60 @@ pub fn conversation_wake(
 }
 
 impl Conversation {
+    fn partial_context_proof(
+        &self,
+        request_id: Uuid,
+        submission: Uuid,
+    ) -> Option<PartialContextProof> {
+        use sha2::{Digest, Sha256};
+        struct HashWriter(Sha256);
+        impl std::io::Write for HashWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.update(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let generation = self.context_generation?;
+        let mut digest = HashWriter(Sha256::new());
+        serde_json::to_writer(&mut digest, &(&self.messages, &self.content_blocks)).ok()?;
+        Some(PartialContextProof {
+            request_id,
+            generation,
+            context_sha256: digest.0.finalize().into(),
+            submission,
+        })
+    }
+
+    fn record_partial_context(&mut self, request_id: Uuid, submission: Option<Uuid>, text: &str) {
+        if !pi_rs_core::trim_ecmascript_whitespace(text).is_empty() {
+            self.partial_context_proof =
+                submission.and_then(|id| self.partial_context_proof(request_id, id));
+        }
+    }
+
+    /// Latest nonempty interrupted output proven to belong to this exact
+    /// context. It is display-only and never becomes a model input message.
+    /// Older records without context proof are not guessed.
+    pub fn latest_proven_interrupted_text(&self) -> Option<&str> {
+        let partial =
+            self.aborted_generations.iter().rev().find(|partial| {
+                !pi_rs_core::trim_ecmascript_whitespace(&partial.text).is_empty()
+            })?;
+        let proof = self.partial_context_proof.as_ref()?;
+        let context = self.partial_context_proof(Uuid::nil(), Uuid::nil())?;
+        if partial.request_id != proof.request_id
+            || partial.submission != Some(proof.submission)
+            || proof.generation != context.generation
+            || proof.context_sha256 != context.context_sha256
+        {
+            return None;
+        }
+        Some(pi_rs_core::trim_ecmascript_whitespace(&partial.text))
+    }
+
     /// Identity of the current model context, changed when it is compacted or reset.
     pub fn context_generation(&self) -> Option<Uuid> {
         self.context_generation
@@ -2559,6 +2648,11 @@ impl Conversation {
         self.submissions
             .iter()
             .find(|submission| submission.id == active && submission.status == Status::Running)
+    }
+
+    /// The current display name. A blank session-info entry clears it.
+    pub fn session_name(&self) -> Option<&str> {
+        self.session_info.as_ref()?.name.as_deref()
     }
 
     /// Current model request identity for a submission placed in this run.
@@ -2885,6 +2979,69 @@ pub struct MessageHistory {
     pub origin: Uuid,
     /// Only the final message in a batch has a state at its exact boundary.
     pub commit_boundary: bool,
+}
+
+/// A paged position in one captured session message history. Persist it with
+/// the results in the same database; a new capture sees later commits.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionMessageCursor {
+    conversation: Uuid,
+    source: Uuid,
+    observation: u64,
+    consumed: usize,
+    cutoff: Option<Uuid>,
+}
+
+/// One original message, including messages replaced in active model context.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionMessageEntry {
+    pub history: MessageHistory,
+    pub message: Message,
+    /// The original ordered blocks for a block-aware message.
+    pub blocks: Option<Vec<serde_json::Value>>,
+    /// Posted as part of a context replacement instead of an ordinary append.
+    pub context_replacement: bool,
+}
+
+pub struct SessionMessagePage {
+    /// Most recent first, including within an atomic message batch.
+    pub entries: Vec<SessionMessageEntry>,
+    pub older: Option<SessionMessageCursor>,
+}
+
+/// An append-only display name change. It does not add a model message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionInfoEntry {
+    pub id: Uuid,
+    pub name: Option<String>,
+}
+
+/// An original entry in the committed session history.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SessionEntry {
+    Message(SessionMessageEntry),
+    SessionInfo {
+        entry: SessionInfoEntry,
+        origin: Uuid,
+        observation: crate::observer::Cursor,
+    },
+}
+
+impl SessionEntry {
+    pub fn id(&self) -> Uuid {
+        match self {
+            Self::Message(entry) => entry.history.id,
+            Self::SessionInfo { entry, .. } => entry.id,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionEntryCursor(SessionMessageCursor);
+
+pub struct SessionEntryPage {
+    pub entries: Vec<SessionEntry>,
+    pub older: Option<SessionEntryCursor>,
 }
 
 pub struct PositionedViewPage {
@@ -3991,6 +4148,7 @@ pub struct UnifiedHistoryPage {
 pub enum ForkBoundary {
     Observation,
     Message { entry_id: Uuid },
+    SessionInfo { entry_id: Uuid },
     Application { entry_id: Uuid },
     Display { entry_id: Uuid },
 }
@@ -6725,7 +6883,7 @@ impl Harness {
     fn read_transcript_blocks(
         &self,
         id: Uuid,
-        mut cursor: crate::transcript::Cursor,
+        cursor: crate::transcript::Cursor,
     ) -> Result<
         (
             Vec<Message>,
@@ -6733,6 +6891,19 @@ impl Harness {
         ),
         Error,
     > {
+        let (messages, blocks, _) =
+            self.read_transcript_blocks_and_render_ids(id, cursor, false)?;
+        Ok((messages, blocks))
+    }
+
+    // These IDs are only for reconciling rendered events, never authorization.
+    // A physical entry and its batch index distinguish even equal payloads.
+    fn read_transcript_blocks_and_render_ids(
+        &self,
+        id: Uuid,
+        mut cursor: crate::transcript::Cursor,
+        include_render_ids: bool,
+    ) -> Result<TranscriptRender, Error> {
         let transcript = crate::transcript::Transcript::new(self.owner.store(), id);
         let mut parts = Vec::new();
         loop {
@@ -6759,6 +6930,7 @@ impl Harness {
         let mut messages: Vec<Message> = Vec::new();
         let mut blocks: std::collections::BTreeMap<usize, crate::transcript::MessageContentBlocks> =
             std::collections::BTreeMap::new();
+        let mut render_ids = Vec::new();
         for (position, change, bindings) in parts.into_iter().rev() {
             if let TranscriptChange::ForkCut {
                 messages: next,
@@ -6766,7 +6938,7 @@ impl Harness {
                 ..
             } = &change
             {
-                let resolved = self.resolved_occurrences(id, position)?;
+                let resolved = self.resolved_occurrences(id, position.clone())?;
                 if resolved.iter().map(|(m, _)| m).ne(next.iter())
                     || next.len() >= messages.len()
                     || next.as_slice() != &messages[..next.len()]
@@ -6791,6 +6963,9 @@ impl Harness {
                 if expected != stored {
                     return Err(crate::transcript::Error::Corrupt.into());
                 }
+                if include_render_ids {
+                    render_ids.truncate(next.len());
+                }
                 messages = next.clone();
             } else if let TranscriptChange::ReplaceCompacted {
                 messages: next,
@@ -6802,7 +6977,7 @@ impl Harness {
                 if bindings.is_some() {
                     return Err(crate::transcript::Error::Corrupt.into());
                 }
-                let resolved = self.resolved_occurrences(id, position)?;
+                let resolved = self.resolved_occurrences(id, position.clone())?;
                 if resolved.iter().map(|(m, _)| m).ne(next.iter())
                     || *system_end > *first_kept
                     || *first_kept > messages.len()
@@ -6823,12 +6998,25 @@ impl Harness {
                         return Err(crate::transcript::Error::Corrupt.into());
                     }
                 }
+                if include_render_ids {
+                    let summary = physical_render_id(&position, *system_end)?;
+                    let mut projected = render_ids[..*system_end].to_vec();
+                    projected.push(Some(summary));
+                    projected.extend_from_slice(&render_ids[*first_kept..]);
+                    render_ids = projected;
+                }
                 messages = next.clone();
             } else {
                 let (part, base, metadata) = change.parts()?;
                 if base {
                     messages.clear();
                     blocks.clear();
+                    render_ids.clear();
+                }
+                if include_render_ids {
+                    for ordinal in 0..part.len() {
+                        render_ids.push(Some(physical_render_id(&position, ordinal)?));
+                    }
                 }
                 let offset = messages.len();
                 if let Some(bindings) = bindings {
@@ -6844,7 +7032,7 @@ impl Harness {
                 messages.extend(part);
             }
         }
-        Ok((messages, blocks))
+        Ok((messages, blocks, render_ids))
     }
     fn expand_event(&self, id: Uuid, value: &mut serde_json::Value) -> Result<(), Error> {
         if let Some(reference) = value.get_mut("_transcript").map(std::mem::take) {
@@ -7353,6 +7541,7 @@ impl Harness {
                     }
                     // Settings changes can race external model/tool calls. Preserve the
                     // newest values; boundary commits retry selection separately.
+                    state.session_info = latest.session_info.clone();
                     state.queue_modes = latest.queue_modes;
                     state.after_failed_run = latest.after_failed_run;
                     for marker in latest.pending_resets.iter().skip(base.pending_resets.len()) {
@@ -8481,6 +8670,11 @@ impl Harness {
             event["_reset_baseline_sha256"] =
                 serde_json::Value::String(reset_baseline_digest(baseline)?);
         }
+        if let Some(info) = state.session_info.as_ref()
+            && old.is_some_and(|old| old.session_info.as_ref() != Some(info))
+        {
+            event["session_info"] = serde_json::to_value(info)?;
+        }
         append.set_value(&event)?;
         let fork_key = format!("runtime/fork/{}/{:020}", state.id, append.cursor.0).into_bytes();
         let fork_snapshot = crate::fork::Snapshot {
@@ -8491,6 +8685,10 @@ impl Harness {
             submissions: state.submissions.clone(),
             tool_states: state.tool_states.clone(),
             documents: HashMap::from([
+                (
+                    "pi-rs/runtime/session-info".into(),
+                    serde_json::to_value(&state.session_info)?,
+                ),
                 (
                     "pi-rs/runtime/queue-modes".into(),
                     serde_json::to_value(state.queue_modes)?,
@@ -9036,6 +9234,27 @@ impl Harness {
             }
         }
     }
+    /// Append a session-info entry. Line breaks are flattened and an empty name clears it.
+    pub fn set_session_name(&mut self, id: Uuid, name: &str) -> Result<Uuid, Error> {
+        let name = pi_rs_core::sanitize_session_name(name);
+        let entry = SessionInfoEntry {
+            id: Uuid::new_v4(),
+            name: (!name.is_empty()).then_some(name),
+        };
+        loop {
+            let (mut state, version) = self.load(id)?;
+            state.session_info = Some(entry.clone());
+            let merge = self.merge_admissions;
+            self.merge_admissions = false;
+            let result = self.save(&state, Expected::Version(version));
+            self.merge_admissions = merge;
+            match result {
+                Err(Error::Storage(durable_store::Error::Conflict { .. })) => continue,
+                other => return other.map(|()| entry.id),
+            }
+        }
+    }
+
     /// Persist delivery modes, including while a run is active. Each boundary reads the latest values.
     pub fn set_queue_modes(&mut self, id: Uuid, modes: QueueModes) -> Result<(), Error> {
         loop {
@@ -9083,6 +9302,7 @@ impl Harness {
         Conversation {
             id,
             config,
+            session_info: None,
             queue_modes: QueueModes::default(),
             after_failed_run: AfterFailedRun::default(),
             extensions: vec![],
@@ -9105,6 +9325,7 @@ impl Harness {
             manual_compactions: vec![],
             active_manual_compaction: None,
             aborted_generations: vec![],
+            partial_context_proof: None,
             resets: vec![],
             pending_resets: vec![],
             pending_reset_blocks: Default::default(),
@@ -9160,6 +9381,8 @@ impl Harness {
         }
         state.tool_attempt = None;
         state.id = child;
+        // This is a new task-owned session, not a user-visible history fork.
+        state.session_info = None;
         state.context_generation = Some(Uuid::new_v4());
         state.extensions.retain(|name| {
             !name.starts_with(crate::subagent_management::EXTENSION_PREFIX)
@@ -9175,6 +9398,7 @@ impl Harness {
             write.request_id = None;
         }
         state.aborted_generations.clear();
+        state.partial_context_proof = None;
         state.resets.clear();
         state.pending_resets.clear();
         state.pending_reset_blocks.clear();
@@ -9298,6 +9522,7 @@ impl Harness {
             write.request_id = None;
         }
         state.aborted_generations.clear();
+        state.partial_context_proof = None;
         state.input_modes.clear();
         state.answer_ids.clear();
         state.auto_compaction_attempted = false;
@@ -9462,6 +9687,10 @@ impl Harness {
                 .and_then(serde_json::Value::as_object_mut)
                 .ok_or(crate::fork::Error::InvalidSnapshot)?;
             for (name, document) in [
+                (
+                    "pi-rs/runtime/session-info",
+                    serde_json::to_value(&cut.session_info)?,
+                ),
                 (
                     "pi-rs/runtime/queue-modes",
                     serde_json::to_value(cut.queue_modes)?,
@@ -9632,6 +9861,12 @@ impl Harness {
         let point = crate::fork::extract_cut(id, &record)?;
         let state = Conversation {
             id: Uuid::new_v4(),
+            session_info: point
+                .documents
+                .get("pi-rs/runtime/session-info")
+                .map(|value| serde_json::from_value(value.clone()))
+                .transpose()?
+                .flatten(),
             config: point.config,
             queue_modes: point
                 .documents
@@ -9704,6 +9939,7 @@ impl Harness {
             manual_compactions: vec![],
             active_manual_compaction: None,
             aborted_generations: vec![],
+            partial_context_proof: None,
             resets: serde_json::from_value(
                 point
                     .documents
@@ -10656,10 +10892,341 @@ impl Harness {
         })
     }
 
-    /// Fork at the exact committed boundary of a message occurrence.
+    /// Capture the committed session message history, including earlier contexts.
+    pub fn session_messages_start(&self, id: Uuid) -> Result<SessionMessageCursor, Error> {
+        let store = self.subagent_store()?;
+        if store.get(&Self::key(id))?.is_none() {
+            return Err(Error::NotFound);
+        }
+        let observation = crate::observer::Observer::new(store, id).head()?.0;
+        Ok(SessionMessageCursor {
+            conversation: id,
+            source: id,
+            observation,
+            consumed: 0,
+            cutoff: None,
+        })
+    }
+
+    /// Page original message occurrences, following recorded fork cuts.
+    /// Legacy messages without identity evidence are left to the transcript view.
+    pub fn session_messages(
+        &self,
+        cursor: &SessionMessageCursor,
+        limit: std::num::NonZeroUsize,
+    ) -> Result<SessionMessagePage, Error> {
+        let (entries, older) = self.session_history_page(
+            cursor,
+            limit,
+            |source, observation| self.session_messages_in_observation(source, observation),
+            |entry| entry.history.id,
+        )?;
+        Ok(SessionMessagePage { entries, older })
+    }
+
+    /// Capture the committed session entries, including session-info changes.
+    pub fn session_entries_start(&self, id: Uuid) -> Result<SessionEntryCursor, Error> {
+        self.session_messages_start(id).map(SessionEntryCursor)
+    }
+
+    /// Page original session entries in reverse commit order across fork cuts.
+    pub fn session_entries(
+        &self,
+        cursor: &SessionEntryCursor,
+        limit: std::num::NonZeroUsize,
+    ) -> Result<SessionEntryPage, Error> {
+        let (entries, older) = self.session_history_page(
+            &cursor.0,
+            limit,
+            |source, observation| self.session_entries_in_observation(source, observation),
+            SessionEntry::id,
+        )?;
+        Ok(SessionEntryPage {
+            entries,
+            older: older.map(SessionEntryCursor),
+        })
+    }
+
+    fn session_history_page<E>(
+        &self,
+        cursor: &SessionMessageCursor,
+        limit: std::num::NonZeroUsize,
+        read_entries: impl Fn(Uuid, u64) -> Result<Vec<E>, Error>,
+        entry_id: impl Fn(&E) -> Uuid,
+    ) -> Result<(Vec<E>, Option<SessionMessageCursor>), Error> {
+        if limit.get() > 256 {
+            return Err(Error::Invalid(
+                "session history page limit exceeds 256".into(),
+            ));
+        }
+        let store = self.subagent_store()?;
+        if store.get(&Self::key(cursor.conversation))?.is_none() {
+            return Err(Error::NotFound);
+        }
+        let mut position = cursor.clone();
+        let mut entries = Vec::new();
+        loop {
+            if position.observation == 0 {
+                if position.consumed != 0 || position.cutoff.is_some() {
+                    return Err(crate::fork::Error::InvalidCursor.into());
+                }
+                let Some(parent) = self.fork_parent(position.source)? else {
+                    return Ok((entries, None));
+                };
+                let parent = self.original_session_cut(parent)?;
+                position.source = parent.source;
+                position.observation = parent.source_observation;
+                position.cutoff = match parent.boundary {
+                    ForkBoundary::Message { entry_id } => Some(entry_id),
+                    _ => None,
+                };
+            }
+            // A fork's initial record can be a copied context with new
+            // local IDs. Its source supplies the original occurrences.
+            let mut messages =
+                if position.observation == 1 && self.fork_parent(position.source)?.is_some() {
+                    Vec::new()
+                } else {
+                    read_entries(position.source, position.observation)?
+                };
+            if let Some(cutoff) = position.cutoff {
+                let index = messages
+                    .iter()
+                    .position(|entry| entry_id(entry) == cutoff)
+                    .ok_or(crate::fork::Error::InvalidSnapshot)?;
+                messages.truncate(index + 1);
+            }
+            let remaining = messages
+                .len()
+                .checked_sub(position.consumed)
+                .ok_or(crate::fork::Error::InvalidCursor)?;
+            if remaining == 0 {
+                position.observation -= 1;
+                position.consumed = 0;
+                position.cutoff = None;
+                continue;
+            }
+            // The next distinct entry determines whether there is another
+            // page without handing back an empty tail of non-message commits.
+            if entries.len() == limit.get() {
+                return Ok((entries, Some(position)));
+            }
+            let count = remaining.min(limit.get() - entries.len());
+            entries.extend(messages.drain(remaining - count..remaining).rev());
+            position.consumed += count;
+        }
+    }
+
+    /// Resolve a text fork's provisional seed IDs through the proven source
+    /// prefix. Use positions because identical messages can occur in a prefix.
+    fn original_session_cut(&self, mut cut: ForkParent) -> Result<ForkParent, Error> {
+        const INVALID: crate::fork::Error = crate::fork::Error::InvalidSnapshot;
+        let mut visited = HashSet::new();
+        while let ForkBoundary::Message { entry_id } = cut.boundary {
+            if cut.source_observation != 1 {
+                break;
+            }
+            let Some(seed_cut) = self.fork_parent(cut.source)? else {
+                break;
+            };
+            if !visited.insert(cut.source) {
+                return Err(INVALID.into());
+            }
+            let ForkBoundary::Message {
+                entry_id: prefix_end,
+            } = seed_cut.boundary
+            else {
+                return Err(INVALID.into());
+            };
+            let seed = self.session_messages_in_observation(cut.source, 1)?;
+            let index = seed
+                .iter()
+                .position(|entry| entry.history.id == entry_id)
+                .ok_or(INVALID)?;
+            self.authenticate_fork_anchor(seed_cut.source, seed_cut.source_observation)?;
+            let source = self
+                .session_observation_transcript(seed_cut.source, seed_cut.source_observation)?
+                .ok_or(INVALID)?;
+            let occurrences = self.resolved_occurrences(seed_cut.source, source)?;
+            let prefix = occurrences.get(..seed.len()).ok_or(INVALID)?;
+            if prefix
+                .last()
+                .and_then(|(_, history)| history.as_ref())
+                .map(|h| h.id)
+                != Some(prefix_end)
+                || !seed.iter().zip(prefix).all(|(seed, (message, history))| {
+                    seed.blocks.is_none() && &seed.message == message && history.is_some()
+                })
+            {
+                return Err(INVALID.into());
+            }
+            let original = prefix[index].1.as_ref().ok_or(INVALID)?;
+            cut.source = original.origin;
+            cut.source_observation = original.commit;
+            cut.boundary = ForkBoundary::Message {
+                entry_id: original.id,
+            };
+        }
+        Ok(cut)
+    }
+
+    fn session_observation(
+        &self,
+        source: Uuid,
+        observation: u64,
+    ) -> Result<crate::observer::Record, Error> {
+        let previous = observation
+            .checked_sub(1)
+            .ok_or(crate::fork::Error::InvalidSnapshot)?;
+        let observer = crate::observer::Observer::new(self.owner.store(), source);
+        let page = observer.read_through(
+            crate::observer::Cursor(previous),
+            crate::observer::Cursor(observation),
+            std::num::NonZeroUsize::MIN,
+        )?;
+        page.records
+            .into_iter()
+            .next()
+            .filter(|record| record.cursor.0 == observation)
+            .ok_or_else(|| crate::fork::Error::InvalidSnapshot.into())
+    }
+
+    fn session_observation_transcript(
+        &self,
+        source: Uuid,
+        observation: u64,
+    ) -> Result<Option<crate::transcript::Cursor>, Error> {
+        let record = self.session_observation(source, observation)?;
+        Ok(serde_json::from_value(
+            record.value.get("_transcript").cloned().unwrap_or_default(),
+        )?)
+    }
+
+    fn session_entries_in_observation(
+        &self,
+        source: Uuid,
+        observation: u64,
+    ) -> Result<Vec<SessionEntry>, Error> {
+        let record = self.session_observation(source, observation)?;
+        let mut entries: Vec<_> = self
+            .session_messages_from_record(source, &record)?
+            .into_iter()
+            .map(SessionEntry::Message)
+            .collect();
+        if let Some(info) = record.value.get("session_info") {
+            self.authenticate_fork_anchor(source, observation)?;
+            entries.push(SessionEntry::SessionInfo {
+                entry: serde_json::from_value(info.clone())?,
+                origin: source,
+                observation: record.cursor,
+            });
+        }
+        Ok(entries)
+    }
+
+    fn session_messages_in_observation(
+        &self,
+        source: Uuid,
+        observation: u64,
+    ) -> Result<Vec<SessionMessageEntry>, Error> {
+        let record = self.session_observation(source, observation)?;
+        self.session_messages_from_record(source, &record)
+    }
+
+    fn session_messages_from_record(
+        &self,
+        source: Uuid,
+        record: &crate::observer::Record,
+    ) -> Result<Vec<SessionMessageEntry>, Error> {
+        let observation = record.cursor.0;
+        let Some(mut position): Option<crate::transcript::Cursor> =
+            serde_json::from_value(record.value.get("_transcript").cloned().unwrap_or_default())?
+        else {
+            return Ok(Vec::new());
+        };
+        let store = self.owner.store();
+        let transcript = crate::transcript::Transcript::new(store, source);
+        let mut batches = Vec::new();
+        loop {
+            let page = transcript.read_with_blocks(&position, std::num::NonZeroUsize::MIN)?;
+            let record = page
+                .records
+                .first()
+                .ok_or(crate::fork::Error::InvalidSnapshot)?;
+            let change: TranscriptChange = serde_json::from_value(record.value.clone())?;
+            let blocks_for = |id| {
+                record
+                    .content_blocks
+                    .iter()
+                    .flatten()
+                    .find(|binding| binding.message_id == id)
+                    .map(|binding| binding.blocks.clone())
+            };
+            let entries = if let TranscriptChange::ReplaceCompacted {
+                messages,
+                system_end,
+                summary_id,
+                commit,
+                origin,
+                ..
+            } = &change
+            {
+                if *commit != observation || *origin != source {
+                    break;
+                }
+                let histories = change
+                    .compacted_histories()?
+                    .ok_or(crate::fork::Error::InvalidSnapshot)?;
+                vec![SessionMessageEntry {
+                    history: histories[*system_end]
+                        .clone()
+                        .ok_or(crate::fork::Error::InvalidSnapshot)?,
+                    message: messages[*system_end].clone(),
+                    blocks: blocks_for(*summary_id),
+                    context_replacement: true,
+                }]
+            } else {
+                let (messages, base, metadata) = change.parts()?;
+                let Some((ids, commit, origin)) = metadata else {
+                    break;
+                };
+                if commit != observation || origin != source {
+                    break;
+                }
+                let len = messages.len();
+                messages
+                    .into_iter()
+                    .zip(ids)
+                    .enumerate()
+                    .map(|(index, (message, id))| SessionMessageEntry {
+                        history: MessageHistory {
+                            id,
+                            commit,
+                            origin,
+                            commit_boundary: index + 1 == len,
+                        },
+                        message,
+                        blocks: blocks_for(id),
+                        context_replacement: base,
+                    })
+                    .collect()
+            };
+            batches.push(entries);
+            if !page.has_more {
+                break;
+            }
+            position = page.next;
+        }
+        if !batches.is_empty() {
+            self.authenticate_fork_anchor(source, observation)?;
+        }
+        Ok(batches.into_iter().rev().flatten().collect())
+    }
+
+    /// Fork at a session-info entry or original message occurrence.
     /// Interior messages require a proven safe append. Inherited entries must
-    /// be visible in the captured shared chain and have an origin snapshot.
-    /// Local retained observations are scanned across resets.
+    /// be visible in the shared chain or recorded session ancestry and have a
+    /// verified origin snapshot. Local observations are scanned across resets.
     pub fn fork_by_entry_id(&mut self, id: Uuid, entry_id: Uuid) -> Result<Uuid, Error> {
         let membership = self.fork_membership_proof(id)?;
         let _proof_scope = ResetProofScope::enter();
@@ -10899,9 +11466,69 @@ impl Harness {
             (None, Some((origin, position))) => {
                 self.fork_at_position_with_membership(origin, position, &membership)
             }
-            _ => Err(crate::fork::Error::InvalidCursor.into()),
+            (Some(_), Some(_)) => Err(crate::fork::Error::InvalidSnapshot.into()),
+            (None, None) => {
+                // Metadata and archived inherited messages may be outside the
+                // current model projection. Only search the session's fork cuts.
+                let mut cursor = Some(self.session_entries_start(id)?);
+                let mut archived = None;
+                while let Some(position) = cursor {
+                    let page = self.session_entries(
+                        &position,
+                        std::num::NonZeroUsize::new(64).expect("nonzero"),
+                    )?;
+                    for entry in page.entries {
+                        if entry.id() == entry_id && archived.replace(entry).is_some() {
+                            return Err(crate::fork::Error::InvalidSnapshot.into());
+                        }
+                    }
+                    cursor = page.older;
+                }
+                match archived.ok_or(crate::fork::Error::InvalidCursor)? {
+                    SessionEntry::Message(entry) => {
+                        let original =
+                            self.original_occurrence_position(&entry.history, &entry.message)?;
+                        self.fork_at_position_with_membership(
+                            entry.history.origin,
+                            original,
+                            &membership,
+                        )
+                    }
+                    SessionEntry::SessionInfo {
+                        origin,
+                        observation,
+                        ..
+                    } => self.fork_at_selected(
+                        origin,
+                        observation,
+                        ForkBoundary::SessionInfo { entry_id },
+                        None,
+                        None,
+                        None,
+                        None,
+                        &[],
+                        &membership,
+                    ),
+                }
+            }
         }
     }
+    /// Display-only identifiers aligned with the captured transcript. They do
+    /// not establish provenance for fork or other authorization decisions.
+    pub fn message_render_ids(&self, state: &Conversation) -> Result<Vec<Option<Uuid>>, Error> {
+        let Some(cursor) = state.transcript.clone() else {
+            return Ok(vec![None; state.messages.len()]);
+        };
+        let (messages, _, ids) =
+            self.read_transcript_blocks_and_render_ids(state.id, cursor, true)?;
+        if messages != state.messages {
+            return Err(Error::Invalid(
+                "conversation transcript does not match snapshot".into(),
+            ));
+        }
+        Ok(ids)
+    }
+
     pub fn conversation(&self, id: Uuid) -> Result<Conversation, Error> {
         self.load(id).map(|x| {
             let mut state = x.0;
@@ -11040,7 +11667,7 @@ impl Harness {
         })
     }
 
-    fn committed_view_frame(&self, id: Uuid, position: u64) -> Result<CommittedViewFrame, Error> {
+    fn committed_view_record(&self, id: Uuid, position: u64) -> Result<serde_json::Value, Error> {
         if position == 0 {
             return Err(Error::Invalid(
                 "committed view cursor has no snapshot".into(),
@@ -11064,7 +11691,7 @@ impl Harness {
         {
             return Err(Error::Invalid("unproven committed view transaction".into()));
         }
-        let mut value: serde_json::Value = serde_json::from_slice(&event.value)?;
+        let value: serde_json::Value = serde_json::from_slice(&event.value)?;
         let snapshot: serde_json::Value = serde_json::from_slice(&fork.value)?;
         if snapshot["version"] != 1
             || snapshot["conversation_id"] != serde_json::json!(id)
@@ -11098,6 +11725,11 @@ impl Harness {
                 "inconsistent committed view snapshot".into(),
             ));
         }
+        Ok(value)
+    }
+
+    fn committed_view_frame(&self, id: Uuid, position: u64) -> Result<CommittedViewFrame, Error> {
+        let mut value = self.committed_view_record(id, position)?;
         self.expand_event(id, &mut value)?;
         Ok(CommittedViewFrame {
             cursor: CommittedViewCursor {
@@ -17587,6 +18219,7 @@ impl Harness {
                             .iter()
                             .any(|entry| entry.request_id == request_id)
                     {
+                        c.record_partial_context(request_id, c.active, &partial.text);
                         c.aborted_generations.push(AbortedGeneration {
                             request_id,
                             text: partial.text.clone(),
@@ -18925,16 +19558,18 @@ impl Harness {
                     .iter()
                     .any(|p| p.request_id == request_id)
             {
+                let submission = match c.phase {
+                    Phase::ModelRunning { .. }
+                    | Phase::AbandonedModel { .. }
+                    | Phase::FailedModel { .. }
+                    | Phase::Accounting { .. } => c.active,
+                    _ => None,
+                };
+                c.record_partial_context(request_id, submission, &partial.text);
                 c.aborted_generations.push(AbortedGeneration {
                     request_id,
                     text: partial.text.clone(),
-                    submission: match c.phase {
-                        Phase::ModelRunning { .. }
-                        | Phase::AbandonedModel { .. }
-                        | Phase::FailedModel { .. }
-                        | Phase::Accounting { .. } => c.active,
-                        _ => None,
-                    },
+                    submission,
                     terminal: true,
                 });
             }
@@ -20553,6 +21188,7 @@ impl Harness {
                                     .iter()
                                     .any(|entry| entry.request_id == request_id)
                             {
+                                c.record_partial_context(request_id, c.active, &progress.text);
                                 c.aborted_generations.push(AbortedGeneration {
                                     request_id,
                                     text: progress.text.clone(),
@@ -24644,6 +25280,32 @@ impl Scheduler {
     pub fn fork_parent(&self, id: Uuid) -> Result<Option<ForkParent>, Error> {
         self.harness.fork_parent(id)
     }
+    pub fn set_session_name(&mut self, id: Uuid, name: &str) -> Result<Uuid, Error> {
+        self.harness.set_session_name(id, name)
+    }
+
+    pub fn session_entries_start(&self, id: Uuid) -> Result<SessionEntryCursor, Error> {
+        self.harness.session_entries_start(id)
+    }
+
+    pub fn session_entries(
+        &self,
+        cursor: &SessionEntryCursor,
+        limit: std::num::NonZeroUsize,
+    ) -> Result<SessionEntryPage, Error> {
+        self.harness.session_entries(cursor, limit)
+    }
+
+    pub fn session_messages_start(&self, id: Uuid) -> Result<SessionMessageCursor, Error> {
+        self.harness.session_messages_start(id)
+    }
+    pub fn session_messages(
+        &self,
+        cursor: &SessionMessageCursor,
+        limit: std::num::NonZeroUsize,
+    ) -> Result<SessionMessagePage, Error> {
+        self.harness.session_messages(cursor, limit)
+    }
     pub fn fork_at(&mut self, id: Uuid, cursor: crate::observer::Cursor) -> Result<Uuid, Error> {
         self.harness.fork_at(id, cursor)
     }
@@ -24684,6 +25346,50 @@ impl Scheduler {
     pub fn view_status(&self, id: Uuid) -> Result<ConversationStatusView, Error> {
         self.harness.view_status(id)
     }
+    /// Stable identities aligned with this exact conversation snapshot.
+    pub fn message_render_ids(&self, state: &Conversation) -> Result<Vec<Option<Uuid>>, Error> {
+        self.harness.message_render_ids(state)
+    }
+
+    /// Resolve identities at the authenticated observation boundary, not the
+    /// latest conversation boundary, which may already have been compacted.
+    pub fn committed_message_render_ids(
+        &self,
+        frame: &CommittedViewFrame,
+    ) -> Result<Vec<Option<Uuid>>, Error> {
+        let verified = self
+            .harness
+            .committed_view_frame(frame.cursor.conversation, frame.cursor.position)?;
+        if verified.value != frame.value {
+            return Err(Error::Invalid(
+                "committed observation does not match its cursor".into(),
+            ));
+        }
+        let mut key = b"durable/observer/".to_vec();
+        key.extend_from_slice(frame.cursor.conversation.as_bytes());
+        key.extend_from_slice(b"/r");
+        key.extend_from_slice(&frame.cursor.position.to_be_bytes());
+        let entry = self
+            .harness
+            .owner
+            .store()
+            .get(&key)?
+            .ok_or(Error::NotFound)?;
+        let value: serde_json::Value = serde_json::from_slice(&entry.value)?;
+        let cursor = serde_json::from_value(value["_transcript"].clone())?;
+        let (occurrences, _, ids) = self.harness.read_transcript_blocks_and_render_ids(
+            frame.cursor.conversation,
+            cursor,
+            true,
+        )?;
+        let messages: Vec<Message> = serde_json::from_value(frame.value["messages"].clone())?;
+        if occurrences != messages {
+            return Err(Error::Invalid(
+                "observation transcript does not match snapshot".into(),
+            ));
+        }
+        Ok(ids)
+    }
     pub fn tool_progress_events(
         &self,
         attempt_id: Uuid,
@@ -24716,6 +25422,25 @@ impl Scheduler {
             conversation: id,
             position: head.0,
         })
+    }
+    /// Read authenticated submission statuses without expanding the transcript.
+    pub fn committed_view_submissions(
+        &self,
+        cursor: &CommittedViewCursor,
+    ) -> Result<Vec<Submission>, Error> {
+        let value = self
+            .harness
+            .committed_view_record(cursor.conversation, cursor.position)?;
+        Ok(serde_json::from_value(value["submissions"].clone())?)
+    }
+
+    /// Read one authenticated committed observation by its exact position.
+    pub fn committed_view_at(
+        &self,
+        cursor: &CommittedViewCursor,
+    ) -> Result<CommittedViewFrame, Error> {
+        self.harness
+            .committed_view_frame(cursor.conversation, cursor.position)
     }
     /// Read the next committed view without waiting for a future observation.
     pub fn next_committed_view(
@@ -27985,6 +28710,8 @@ fn admission_only(base: &Conversation, latest: &Conversation) -> Result<bool, Er
         .and_then(|v| v.remove("after_failed_run"));
     new.as_object_mut()
         .and_then(|v| v.remove("after_failed_run"));
+    old.as_object_mut().and_then(|v| v.remove("session_info"));
+    new.as_object_mut().and_then(|v| v.remove("session_info"));
     old.as_object_mut().and_then(|v| v.remove("queue_modes"));
     new.as_object_mut().and_then(|v| v.remove("queue_modes"));
     let old_submissions = old
@@ -33015,7 +33742,7 @@ mod scheduler_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("db");
         let model = placement_model();
-        let (id, child, ids, expected);
+        let (id, child, ids, expected, expected_render);
         {
             let mut h = Harness::open_paused(&path, options(model.clone())).unwrap();
             id = h.create_conversation(config()).unwrap();
@@ -33039,6 +33766,8 @@ mod scheduler_tests {
             }
             h.save(&c, Expected::Version(version)).unwrap();
             let source = h.conversation(id).unwrap();
+            expected_render = h.message_render_ids(&source).unwrap();
+            assert_ne!(expected_render[0], expected_render[1]);
             expected = h
                 .resolved_occurrences(id, source.transcript.clone().unwrap())
                 .unwrap();
@@ -33053,6 +33782,7 @@ mod scheduler_tests {
                 .unwrap();
             let forked = h.conversation(child).unwrap();
             assert_eq!(forked.messages.len(), 1);
+            assert_eq!(h.message_render_ids(&forked).unwrap(), expected_render[..1]);
             assert_eq!(forked.content_blocks[&0], c.content_blocks[&0]);
             assert_eq!(
                 h.resolved_occurrences(child, forked.transcript.unwrap())
@@ -33068,6 +33798,7 @@ mod scheduler_tests {
         let mut h = Harness::open_paused(&path, options(model)).unwrap();
         let forked = h.conversation(child).unwrap();
         let marker = forked.transcript.clone().unwrap();
+        assert_eq!(h.message_render_ids(&forked).unwrap(), expected_render[..1]);
         assert_eq!(forked.content_blocks[&0].message_id, ids[0]);
         assert_eq!(
             h.resolved_occurrences(child, forked.transcript.unwrap())
@@ -33116,6 +33847,53 @@ mod scheduler_tests {
         assert!(h.conversation(child).is_err());
         drop(h);
         assert!(Harness::open_paused(&path, options(placement_model())).is_err());
+    }
+
+    #[test]
+    fn session_message_history_omits_the_copied_text_seed_of_an_interior_fork() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let mut h = Harness::open_paused(&path, options(placement_model())).unwrap();
+        let id = h.create_conversation(config()).unwrap();
+        let (mut state, version) = h.load(id).unwrap();
+        state.messages = vec![
+            Message::User {
+                content: "first".into(),
+            },
+            Message::User {
+                content: "excluded".into(),
+            },
+        ];
+        h.save(&state, Expected::Version(version)).unwrap();
+        let original = h
+            .view_positioned(id, std::num::NonZeroUsize::new(2).unwrap())
+            .unwrap();
+        let first = original.entries.last().unwrap();
+        let child = h.fork_at_position(id, first.position.clone()).unwrap();
+        let history = h.session_messages_start(child).unwrap();
+        let mut page = h
+            .session_messages(&history, std::num::NonZeroUsize::MIN)
+            .unwrap();
+        assert!(page.older.is_none());
+        let inherited = page.entries.pop().unwrap();
+        assert_eq!(&inherited.history, first.history.as_ref().unwrap());
+        assert_eq!(&inherited.message, &first.message);
+        let copied = h
+            .view_positioned(child, std::num::NonZeroUsize::MIN)
+            .unwrap();
+        let copied = &copied.entries[0];
+        assert_ne!(copied.history, first.history);
+        let grandchild = h.fork_at_position(child, copied.position.clone()).unwrap();
+        let cursor = h.session_messages_start(grandchild).unwrap();
+        let page = h
+            .session_messages(&cursor, std::num::NonZeroUsize::MIN)
+            .unwrap();
+        assert_eq!(page.entries, [inherited]);
+        assert!(page.older.is_none());
+        assert!(
+            h.fork_by_entry_id(child, original.entries[0].history.as_ref().unwrap().id)
+                .is_err()
+        );
     }
 
     #[test]
@@ -35850,6 +36628,7 @@ mod scheduler_tests {
         let base = Conversation {
             id: Uuid::new_v4(),
             config: config(),
+            session_info: None,
             queue_modes: QueueModes::default(),
             after_failed_run: AfterFailedRun::default(),
             extensions: vec![],
@@ -35872,6 +36651,7 @@ mod scheduler_tests {
             manual_compactions: vec![],
             active_manual_compaction: None,
             aborted_generations: vec![],
+            partial_context_proof: None,
             resets: vec![],
             pending_resets: vec![],
             pending_reset_blocks: Default::default(),
@@ -38592,6 +39372,10 @@ mod scheduler_tests {
             .unwrap();
         let (mut state, version) = h.load(id).unwrap();
         assert_eq!(state.messages, legacy.messages);
+        assert_eq!(
+            h.message_render_ids(&state).unwrap(),
+            vec![None; state.messages.len()]
+        );
         state.messages.push(Message::User {
             content: "new".into(),
         });
@@ -38607,6 +39391,10 @@ mod scheduler_tests {
             content: "new".into(),
         });
         h.save(&state, Expected::Version(version)).unwrap();
+        let migrated = h.conversation(id).unwrap();
+        let render_ids = h.message_render_ids(&migrated).unwrap();
+        assert!(render_ids.iter().all(Option::is_some));
+        assert_ne!(render_ids[0], render_ids[1]);
         let history = h
             .history(
                 id,
@@ -38620,7 +39408,9 @@ mod scheduler_tests {
         );
         drop(h);
         let h = Harness::open_paused(&path, options(model)).unwrap();
-        assert_eq!(h.conversation(id).unwrap().messages, state.messages);
+        let reopened = h.conversation(id).unwrap();
+        assert_eq!(reopened.messages, state.messages);
+        assert_eq!(h.message_render_ids(&reopened).unwrap(), render_ids);
     }
     #[test]
     fn snapshots_and_forks_share_message_storage() {

@@ -27,14 +27,15 @@ static NON_CORE_RADIX: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid non-core radix pattern")
 });
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) enum Adjustment<'input> {
     NonString,
     RadixString(&'input str),
     BlankLines(usize),
+    DropFenceNewline { decoded: String },
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 struct Scalar<'input> {
     field: Option<usize>,
     adjustment: Option<Adjustment<'input>>,
@@ -44,10 +45,10 @@ struct Scalar<'input> {
 /// supplied to serde_yaml. Missing syntax information leaves its values intact.
 pub(super) fn adjustments(input: &str) -> [Option<Adjustment<'_>>; 2] {
     if input.is_empty() {
-        return [None; 2];
+        return [None, None];
     }
     let Some(mut parser) = Parser::new(input) else {
-        return [None; 2];
+        return [None, None];
     };
     inspect(&mut parser, input).unwrap_or_default()
 }
@@ -114,7 +115,7 @@ fn inspect<'input>(
     let mut field = None;
     let mut core_schema = true;
     let mut anchors = HashMap::new();
-    let mut result = [None; 2];
+    let mut result = [None, None];
     loop {
         let mut event = MaybeUninit::uninit();
         // SAFETY: the parser and its borrowed source are live, and success
@@ -155,7 +156,7 @@ fn inspect<'input>(
                     let name = CStr::from_ptr(raw.data.alias.anchor.cast()).to_bytes();
                     // Keep SDK behavior for alias keys. Only direct metadata
                     // keys opt in to correction, but their values may be aliases.
-                    let adjustment = anchors.get(name).copied().flatten();
+                    let adjustment = anchors.get(name).cloned().flatten();
                     (
                         Scalar {
                             field: None,
@@ -173,9 +174,13 @@ fn inspect<'input>(
                     .ok()?;
                     let source =
                         input.get(raw.start_mark.index as usize..raw.end_mark.index as usize)?;
-                    let plain_string_key = data.tag.is_null()
-                        || CStr::from_ptr(data.tag.cast()).to_bytes() == b"tag:yaml.org,2002:str";
-                    let field = if plain_string_key {
+                    let tag = if data.tag.is_null() {
+                        None
+                    } else {
+                        Some(CStr::from_ptr(data.tag.cast()).to_bytes())
+                    };
+                    let string_tag = matches!(tag, None | Some(b"tag:yaml.org,2002:str"));
+                    let field = if string_tag {
                         match text {
                             "description" => Some(0),
                             "argument-hint" => Some(1),
@@ -184,29 +189,36 @@ fn inspect<'input>(
                     } else {
                         None
                     };
-                    let adjustment = if data.tag.is_null()
-                        && core_schema
-                        && data.style == YAML_PLAIN_SCALAR_STYLE
+                    let binary_tag = b"tag:yaml.org,2002:binary";
+                    // Pi percent-decodes a tag handle's suffix but keeps a
+                    // verbatim URI byte-for-byte. An escaped verbatim URI
+                    // must not become binary just because libyaml expands it.
+                    let is_binary = tag == Some(binary_tag)
+                        && verbatim_tag(source).is_none_or(|uri| uri == binary_tag);
+                    let adjustment = if is_binary {
+                        // Pi resolves this tag to binary data. Metadata only
+                        // uses strings, so no base64 decoding is needed here.
+                        Some(Adjustment::NonString)
+                    } else if tag.is_none() && core_schema && data.style == YAML_PLAIN_SCALAR_STYLE
                     {
                         plain_scalar_adjustment(source, text)
-                    } else if data.tag.is_null()
+                    } else if string_tag
                         && matches!(
                             data.style,
                             YAML_LITERAL_SCALAR_STYLE | YAML_FOLDED_SCALAR_STYLE
                         )
                     {
-                        blank_keep_scalar(source, text).map(Adjustment::BlankLines)
+                        keep_block_scalar(source, text, &input[raw.end_mark.index as usize..])
                     } else {
                         None
                     };
-                    let scalar = Scalar { field, adjustment };
                     if !data.anchor.is_null() {
                         anchors.insert(
                             CStr::from_ptr(data.anchor.cast()).to_bytes().to_vec(),
-                            adjustment,
+                            adjustment.clone(),
                         );
                     }
-                    (scalar, false)
+                    (Scalar { field, adjustment }, false)
                 }
                 _ => continue,
             }
@@ -238,23 +250,68 @@ fn plain_scalar_adjustment<'input>(source: &'input str, text: &str) -> Option<Ad
     None
 }
 
-fn blank_keep_scalar(source: &str, decoded: &str) -> Option<usize> {
-    // Without decoded indentation, the existing parser already handles
-    // the closing-fence boundary and we have nothing to correct.
-    if !decoded.contains(' ') {
-        return None;
-    }
-    let (header, content) = source.split_once('\n')?;
-    let marker = header
-        .split_ascii_whitespace()
-        .find(|token| !token.starts_with('&'))?;
+fn keep_block_scalar<'input>(
+    source: &'input str,
+    decoded: &str,
+    remaining_input: &str,
+) -> Option<Adjustment<'input>> {
+    let (marker, content) = block_scalar_header(source)?;
     let flags = marker.strip_prefix(['|', '>'])?;
     if !matches!(
         flags.as_bytes(),
         [b'+'] | [b'+', b'1'..=b'9'] | [b'1'..=b'9', b'+']
-    ) || !content.bytes().all(|byte| matches!(byte, b' ' | b'\n'))
+    ) || content.is_empty()
     {
         return None;
     }
-    Some(content.bytes().filter(|&byte| byte == b'\n').count().max(1))
+    if content.bytes().all(|byte| matches!(byte, b' ' | b'\n')) {
+        // Pi keeps line breaks from a nonempty all-space scalar span.
+        let count = content.bytes().filter(|&byte| byte == b'\n').count();
+        return Some(Adjustment::BlankLines(count.max(1)));
+    }
+
+    let final_line = if remaining_input.is_empty() {
+        content.rsplit('\n').next().unwrap_or_default()
+    } else {
+        remaining_input
+    };
+    if !final_line.is_empty()
+        && final_line.bytes().all(|byte| byte == b' ')
+        && decoded.ends_with('\n')
+    {
+        // The parser read the source before the fence without a synthetic
+        // newline. A space-only unfinished line can only add a newline if
+        // the validation input supplies one, so retain the unextended value.
+        return Some(Adjustment::DropFenceNewline {
+            decoded: decoded.to_owned(),
+        });
+    }
+    None
+}
+
+fn verbatim_tag(source: &str) -> Option<&[u8]> {
+    let token = source
+        .lines()
+        .flat_map(|line| {
+            line.split_ascii_whitespace()
+                .take_while(|token| !token.starts_with('#'))
+        })
+        .find(|token| !token.starts_with('&'))?;
+    Some(token.strip_prefix("!<")?.strip_suffix('>')?.as_bytes())
+}
+
+// The event already identifies a literal or folded string scalar. Its source
+// span can start at an anchor or tag, possibly followed by intervening comments.
+fn block_scalar_header(mut source: &str) -> Option<(&str, &str)> {
+    while let Some((line, tail)) = source.split_once('\n') {
+        if let Some(token) = line
+            .split_ascii_whitespace()
+            .find(|token| !token.starts_with(['&', '!']))
+            && !token.starts_with('#')
+        {
+            return Some((token, tail));
+        }
+        source = tail;
+    }
+    None
 }
