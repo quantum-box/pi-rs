@@ -372,10 +372,68 @@ fn configured_llama_chat_router_uses_router_catalog_and_preserves_offline_metada
     );
 }
 
+const LLAMA_FIXTURE_COMPLETION: &str = concat!(
+    "data: {\"id\":\"fixture\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Fixture answer\"},\"finish_reason\":null}]}\n\n",
+    "data: {\"id\":\"fixture\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+    "data: [DONE]\n\n"
+);
+
+fn read_llama_request(
+    listener: &std::net::TcpListener,
+    deadline: std::time::Instant,
+    expected: &str,
+    expected_key: &str,
+) -> (std::io::BufReader<std::net::TcpStream>, serde_json::Value) {
+    use std::io::{BufRead, Read};
+
+    let mut socket = accept_llama_request(listener, deadline, expected);
+    let mut line = String::new();
+    socket.read_line(&mut line).unwrap();
+    assert_eq!(line.trim_end(), expected);
+    let mut length = 0;
+    let mut auth = None;
+    loop {
+        line.clear();
+        assert_ne!(socket.read_line(&mut line).unwrap(), 0);
+        if line == "\r\n" {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("authorization") {
+                auth = Some(value.trim().to_owned());
+            } else if name.eq_ignore_ascii_case("content-length") {
+                length = value.trim().parse().unwrap();
+            }
+        }
+    }
+    assert_eq!(auth, Some(format!("Bearer {expected_key}")));
+    let mut bytes = vec![0; length];
+    socket.read_exact(&mut bytes).unwrap();
+    let body = if bytes.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    (socket, body)
+}
+
+fn reply_to_llama_request(
+    mut socket: std::io::BufReader<std::net::TcpStream>,
+    mime: &str,
+    body: &str,
+) {
+    use std::io::Write;
+    write!(
+        socket.get_mut(),
+        "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+}
+
 #[test]
 fn llama_chat_dispatch_uses_the_bound_credential_and_model_limits() {
     use serde_json::{Value, json};
-    use std::io::{BufRead, Read, Write};
     use std::net::TcpListener;
     use std::time::{Duration, Instant};
 
@@ -404,27 +462,8 @@ fn llama_chat_dispatch_uses_the_bound_credential_and_model_limits() {
             "POST /gateway/v1/chat/completions HTTP/1.1",
             "POST /gateway/v1/chat/completions HTTP/1.1",
         ] {
-            let mut socket = accept_llama_request(&listener, deadline, expected);
-            let mut line = String::new();
-            socket.read_line(&mut line).unwrap();
-            assert_eq!(line.trim_end(), expected);
-            let mut length = 0;
-            let mut auth = None;
-            loop {
-                line.clear();
-                assert_ne!(socket.read_line(&mut line).unwrap(), 0);
-                if line == "\r\n" {
-                    break;
-                }
-                if let Some((name, value)) = line.split_once(':') {
-                    if name.eq_ignore_ascii_case("authorization") {
-                        auth = Some(value.trim().to_owned());
-                    } else if name.eq_ignore_ascii_case("content-length") {
-                        length = value.trim().parse().unwrap();
-                    }
-                }
-            }
-            assert_eq!(auth.as_deref(), Some("Bearer router-fixture"));
+            let (socket, body) =
+                read_llama_request(&listener, deadline, expected, "router-fixture");
             let (mime, response) = if expected.starts_with("GET") {
                 (
                     "application/json",
@@ -436,26 +475,11 @@ fn llama_chat_dispatch_uses_the_bound_credential_and_model_limits() {
                     .to_string(),
                 )
             } else {
-                let mut body = vec![0; length];
-                socket.read_exact(&mut body).unwrap();
-                let body: Value = serde_json::from_slice(&body).unwrap();
                 assert_eq!(body["model"], "fixture-chat");
                 outputs.push(body["max_tokens"].as_u64().unwrap());
-                (
-                    "text/event-stream",
-                    concat!(
-                        "data: {\"id\":\"fixture\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Fixture answer\"},\"finish_reason\":null}]}\n\n",
-                        "data: {\"id\":\"fixture\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
-                        "data: [DONE]\n\n"
-                    ).to_owned(),
-                )
+                ("text/event-stream", LLAMA_FIXTURE_COMPLETION.to_owned())
             };
-            write!(
-                socket.get_mut(),
-                "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
-                response.len()
-            )
-            .unwrap();
+            reply_to_llama_request(socket, mime, &response);
         }
         outputs
     });
@@ -509,6 +533,218 @@ fn llama_chat_dispatch_uses_the_bound_credential_and_model_limits() {
     let outputs = server.join().unwrap();
     assert!((1..1024).contains(&outputs[0]), "{outputs:?}");
     assert_eq!(outputs[1..], [123, 1024]);
+}
+
+#[test]
+fn llama_worker_refreshes_context_on_idle_model_switch() {
+    check_llama_worker_switch(false, false);
+}
+
+#[test]
+fn llama_worker_refreshes_context_on_live_model_switch() {
+    check_llama_worker_switch(true, false);
+}
+
+#[test]
+fn offline_llama_worker_fits_output_using_explicit_context_on_switch() {
+    check_llama_worker_switch(false, true);
+}
+
+fn check_llama_worker_switch(live: bool, offline: bool) {
+    use serde_json::{Value, json};
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::process::{Child, Stdio};
+    use std::time::{Duration, Instant};
+
+    struct Worker(Child);
+    impl Drop for Worker {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let session = home.path().join("session.jsonl");
+    let system = home.path().join("system.txt");
+    std::fs::write(&system, "Reply briefly.").unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let auth = home.path().join("auth.json");
+    std::fs::write(
+        &auth,
+        json!({"llama.cpp":{"type":"api_key","key":"legacy-fixture"}}).to_string(),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&auth, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    if live {
+        std::fs::write(
+            home.path().join("models.json"),
+            json!({"providers":{"fixture-origin":{
+                "api":"openai-completions",
+                "baseUrl":format!("http://{address}/origin/v1"),
+                "apiKey":"origin-fixture",
+                "models":[{"id":"initial-model","contextWindow":8192}]
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+    }
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pi-rs"));
+    command
+        .current_dir(home.path())
+        .env_clear()
+        .env("HOME", home.path())
+        .env("NO_PROXY", "127.0.0.1")
+        .env("PI_RS_HOME", home.path())
+        .env("LLAMA_BASE_URL", format!("http://{address}/router/v1"))
+        .env("LLAMA_API_KEY", "router-fixture")
+        .args([
+            "--provider",
+            if live { "fixture-origin" } else { "llama.cpp" },
+        ])
+        .args([
+            "--model",
+            "initial-model",
+            "--terminal-managed-worker",
+            "--stdin-control",
+            "--trace",
+            "--no-tools",
+            "--no-extensions",
+            "--no-mcp",
+            "--no-approve",
+            "--model-timeout-secs",
+            "10",
+        ])
+        .arg("--session")
+        .arg(&session)
+        .arg("--system-prompt")
+        .arg(&system)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    if offline {
+        command.args(["--offline", "--context-window", "1024"]);
+    }
+    let mut worker = Worker(command.arg("serve").spawn().unwrap());
+    let stdout = worker.0.stdout.take().unwrap();
+    let (events, incoming) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let event: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            if events.send(event).is_err() {
+                break;
+            }
+        }
+    });
+    let mut send = |event: Value| {
+        let stdin = worker.0.stdin.as_mut().unwrap();
+        writeln!(stdin, "{event}").unwrap();
+        stdin.flush().unwrap();
+    };
+    let wait = |description: &str, matches: &dyn Fn(&Value) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let event = incoming
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|error| panic!("did not receive {description}: {error}"));
+            assert_ne!(event["type"], "error", "{event}");
+            assert_ne!(event["type"], "input_rejected", "{event}");
+            if matches(&event) {
+                break event;
+            }
+        }
+    };
+    let request = |line, key| {
+        read_llama_request(
+            &listener,
+            Instant::now() + Duration::from_secs(15),
+            line,
+            key,
+        )
+    };
+    let catalog = |socket, model, window| {
+        reply_to_llama_request(
+            socket,
+            "application/json",
+            &json!({"data":[{"id":model,"context_length":window,"status":{"value":"loaded"}}]})
+                .to_string(),
+        );
+    };
+    let complete = |socket| {
+        reply_to_llama_request(socket, "text/event-stream", LLAMA_FIXTURE_COMPLETION);
+    };
+
+    if !live && !offline {
+        let (socket, _) = request("GET /router/models HTTP/1.1", "router-fixture");
+        catalog(socket, "initial-model", 8192);
+    }
+    wait("worker readiness", &|event| {
+        event["type"] == "backend_ready"
+    });
+
+    if live {
+        send(json!({"type":"prompt","content":"First message"}));
+        let (initial, body) = request(
+            "POST /origin/v1/chat/completions HTTP/1.1",
+            "origin-fixture",
+        );
+        assert_eq!(body["model"], "initial-model");
+        assert_eq!(body["max_tokens"], 2048);
+
+        let selection = uuid::Uuid::new_v4();
+        send(json!({
+            "type":"select_live_model", "id":selection, "provider":"llama.cpp",
+            "model":"router-small", "reported_thinking":false
+        }));
+        let (discovery, _) = request("GET /router/models HTTP/1.1", "router-fixture");
+        send(json!({"type":"set_auto_retry","enabled":false,"id":"while-discovering"}));
+        let event = wait("control response during model discovery", &|event| {
+            assert_ne!(event["id"], json!(selection), "{event}");
+            event["id"] == "while-discovering"
+        });
+        assert_eq!(event["success"], true, "{event}");
+        catalog(discovery, "router-small", 1024);
+        let event = wait("live model selection", &|event| {
+            event["id"] == json!(selection)
+        });
+        assert_eq!(event["success"], true, "{event}");
+
+        send(json!({"type":"followup","content":"Follow-up on the new model"}));
+        wait("queued follow-up", &|event| {
+            event["type"] == "queue_update"
+                && event["followUp"] == json!(["Follow-up on the new model"])
+        });
+        complete(initial);
+    } else {
+        send(json!({"type":"configure","model":"router-small","session":session}));
+        send(json!({"type":"prompt","content":"First message on the new model"}));
+        if !offline {
+            let (discovery, _) = request("GET /router/models HTTP/1.1", "router-fixture");
+            catalog(discovery, "router-small", 1024);
+        }
+    }
+
+    let (socket, body) = request(
+        "POST /router/v1/chat/completions HTTP/1.1",
+        "router-fixture",
+    );
+    assert_eq!(body["model"], "router-small");
+    let output = body["max_tokens"].as_u64().unwrap();
+    assert!(
+        (1..1024).contains(&output),
+        "incorrect output allowance {output}"
+    );
+    complete(socket);
+    let event = wait("settled worker run", &|event| {
+        event["type"] == "agent_settled"
+    });
+    assert_eq!(event["success"], true, "{event}");
 }
 
 #[test]

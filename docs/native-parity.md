@@ -6850,9 +6850,11 @@ admits decision models with text output and filters decision-only models.
 The CLI lists router context limits, image input support, labels, and ranks.
 Chat uses the discovered context and output limits as defaults, with explicit
 context and output settings taking precedence. The output allowance fits the
-space remaining after the prompt. The CLI can read the same credential-scoped
-catalog offline. Interactive router management and template-
-based thinking discovery remain separate.
+space remaining after the prompt. When a worker switches models, it loads limits
+for the selected router and model if they are missing from its catalog. Live
+selection keeps the worker's controls responsive while it waits for discovery.
+Offline selection uses the credential-scoped cache. Interactive router
+management and template-based thinking discovery remain separate.
 
 A llama-server 1.0.0 router run discovered an unloaded preset and exercised
 autoload and classification via Codemode. An authenticated run verified saved endpoint and

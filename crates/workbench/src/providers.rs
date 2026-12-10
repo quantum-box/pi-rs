@@ -1463,8 +1463,11 @@ impl Client {
                     && args.model_profiles.llama_router(endpoint).is_some()
                 {
                     let client = client.with_native_probes(false);
-                    if let Some(model) = args.llama_chat_model() {
-                        client.with_bound_context_window(&args.model, model.context_window)
+                    let window = args
+                        .effective_context_window()
+                        .or_else(|| args.llama_chat_model().map(|model| model.context_window));
+                    if let Some(window) = window {
+                        client.with_bound_context_window(&args.model, window)
                     } else {
                         client
                     }
