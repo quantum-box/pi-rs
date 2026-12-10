@@ -4,9 +4,9 @@ use futures_util::{StreamExt, stream};
 use js_sys::{Function, Object, Reflect, Uint8Array};
 use pi_rs_browser_fetch::browser::BrowserFetch;
 use pi_rs_core::{
-    AgentSession, Error, Event, Extension, Limits, Model, ModelEvent, ModelRequest, ModelStream,
-    Outcome, Record, Session, SessionBuilder, SessionControl, SessionStore, Tool, ToolCall,
-    ToolContext, ToolSpec,
+    AgentSession, Error, Event, Extension, ForkPosition, Limits, Model, ModelEvent, ModelRequest,
+    ModelStream, Outcome, Record, Session, SessionBuilder, SessionControl, SessionStore, Tool,
+    ToolCall, ToolContext, ToolSpec,
 };
 use serde::Serialize;
 use std::{
@@ -43,10 +43,44 @@ extern "C" {
 fn js_error(message: &str) -> JsValue {
     js_sys::Error::new(message).into()
 }
+fn js_core_error(error: Error) -> JsValue {
+    js_error(&error.to_string())
+}
+fn storage_key(key: &str) -> Result<String, JsValue> {
+    if key.is_empty() || key.len() > 256 {
+        return Err(js_error("invalid session key"));
+    }
+    Ok(format!("pi-rs:session:{key}"))
+}
+async fn lock_session(storage_key: &str) -> Result<Function, JsValue> {
+    JsFuture::from(acquire_lock(storage_key)?)
+        .await?
+        .dyn_into()
+        .map_err(|_| js_error("session lock failed"))
+}
+async fn release_session_lock(release: &Function) -> Result<JsValue, JsValue> {
+    let value = release.call0(&JsValue::UNDEFINED)?;
+    JsFuture::from(js_sys::Promise::resolve(&value)).await
+}
 fn storage() -> pi_rs_core::Result<web_sys::Storage> {
     web_sys::window()
         .and_then(|window| window.local_storage().ok().flatten())
         .ok_or_else(|| Error::Session("browser storage unavailable".into()))
+}
+fn stored_session(store: &web_sys::Storage, key: &str) -> pi_rs_core::Result<Option<String>> {
+    store
+        .get_item(key)
+        .map_err(|_| Error::Session("browser storage read failed".into()))
+}
+fn write_session(
+    store: &web_sys::Storage,
+    key: &str,
+    records: &[Record],
+) -> pi_rs_core::Result<()> {
+    let data = serde_json::to_string(records)?;
+    store
+        .set_item(key, &data)
+        .map_err(|_| Error::Session("browser storage write failed".into()))
 }
 struct LocalStore {
     key: String,
@@ -54,9 +88,7 @@ struct LocalStore {
 }
 impl SessionStore for LocalStore {
     fn load(&mut self) -> pi_rs_core::Result<Vec<Record>> {
-        let value = storage()?
-            .get_item(&self.key)
-            .map_err(|_| Error::Session("browser storage read failed".into()))?;
+        let value = stored_session(&storage()?, &self.key)?;
         self.records = match value {
             Some(data) => serde_json::from_str(&data)?,
             None => Vec::new(),
@@ -66,10 +98,7 @@ impl SessionStore for LocalStore {
     fn append(&mut self, record: &Record) -> pi_rs_core::Result<()> {
         let mut next = self.records.clone();
         next.push(record.clone());
-        let data = serde_json::to_string(&next)?;
-        storage()?
-            .set_item(&self.key, &data)
-            .map_err(|_| Error::Session("browser storage write failed".into()))?;
+        write_session(&storage()?, &self.key, &next)?;
         self.records = next;
         Ok(())
     }
@@ -233,6 +262,11 @@ enum SessionOperation {
     Prompt(String),
     Resume,
     NavigateTree(u64),
+    Fork {
+        entry_id: u64,
+        destination_key: String,
+        position: ForkPosition,
+    },
 }
 
 #[wasm_bindgen]
@@ -332,6 +366,32 @@ impl BrowserSession {
         };
         self.run_operation(SessionOperation::NavigateTree(entry_id))
     }
+
+    /// Save one branch under a new key, resolving to draft text or undefined.
+    pub fn fork(
+        &self,
+        entry_id: String,
+        destination_key: String,
+        position: Option<String>,
+    ) -> js_sys::Promise {
+        let Ok(entry_id) = entry_id.parse() else {
+            return js_sys::Promise::reject(&js_error("invalid fork entry ID"));
+        };
+        let position = match position.as_deref() {
+            None | Some("before") => ForkPosition::Before,
+            Some("at") => ForkPosition::At,
+            Some(_) => return js_sys::Promise::reject(&js_error("invalid fork position")),
+        };
+        let destination_key = match storage_key(&destination_key) {
+            Ok(key) => key,
+            Err(error) => return js_sys::Promise::reject(&error),
+        };
+        self.run_operation(SessionOperation::Fork {
+            entry_id,
+            destination_key,
+            position,
+        })
+    }
 }
 impl BrowserSession {
     async fn open_inner(
@@ -342,14 +402,8 @@ impl BrowserSession {
         timeout_ms: u32,
         demo_tool: bool,
     ) -> Result<BrowserSession, JsValue> {
-        if key.is_empty() || key.len() > 256 {
-            return Err(js_error("invalid session key"));
-        }
-        let storage_key = format!("pi-rs:session:{key}");
-        let release: Function = JsFuture::from(acquire_lock(&storage_key)?)
-            .await?
-            .dyn_into()
-            .map_err(|_| js_error("session lock failed"))?;
+        let storage_key = storage_key(&key)?;
+        let release = lock_session(&storage_key).await?;
         let result = (|| {
             let journal = Session::with_store(LocalStore {
                 key: storage_key,
@@ -385,10 +439,8 @@ impl BrowserSession {
                 }),
             })
         })();
-        if result.is_err()
-            && let Ok(promise) = release.call0(&JsValue::UNDEFINED)
-        {
-            let _ = JsFuture::from(js_sys::Promise::resolve(&promise)).await;
+        if result.is_err() {
+            let _ = release_session_lock(&release).await;
         }
         result
     }
@@ -398,26 +450,110 @@ impl BrowserSession {
         let inner = self.inner.clone();
         let sequence = inner.cancel_sequence.get();
         future_to_promise(async move {
-            if inner.disposed.get() || inner.cancel_sequence.get() != sequence {
-                return Err(js_error("session cancelled"));
-            }
+            inner.ensure_current(sequence)?;
             let mut session = inner
                 .session
                 .borrow_mut()
                 .take()
                 .ok_or_else(|| js_error("session busy or closed"))?;
             let result = match operation {
-                SessionOperation::Prompt(input) => session.prompt(input).await.map(JsValue::from),
-                SessionOperation::Resume => session.resume().await.map(JsValue::from),
+                SessionOperation::Prompt(input) => session
+                    .prompt(input)
+                    .await
+                    .map(JsValue::from)
+                    .map_err(js_core_error),
+                SessionOperation::Resume => session
+                    .resume()
+                    .await
+                    .map(JsValue::from)
+                    .map_err(js_core_error),
                 SessionOperation::NavigateTree(entry_id) => session
                     .navigate_tree(entry_id, Default::default())
                     .await
-                    .map(|result| result.editor_text.map_or(JsValue::UNDEFINED, JsValue::from)),
-            }
-            .map_err(|e| js_error(&e.to_string()));
+                    .map(|result| result.editor_text.map_or(JsValue::UNDEFINED, JsValue::from))
+                    .map_err(js_core_error),
+                SessionOperation::Fork {
+                    entry_id,
+                    destination_key,
+                    position,
+                } => {
+                    inner
+                        .fork(&mut session, entry_id, &destination_key, position, sequence)
+                        .await
+                }
+            };
             *inner.session.borrow_mut() = Some(session);
             result
         })
+    }
+}
+impl SessionInner {
+    fn ensure_current(&self, sequence: u64) -> Result<(), JsValue> {
+        if self.disposed.get() || self.cancel_sequence.get() != sequence {
+            return Err(js_error("session cancelled"));
+        }
+        Ok(())
+    }
+
+    async fn fork(
+        &self,
+        session: &mut AgentSession,
+        entry_id: u64,
+        destination_key: &str,
+        position: ForkPosition,
+        sequence: u64,
+    ) -> Result<JsValue, JsValue> {
+        let draft = {
+            let journal = session.journal().map_err(js_core_error)?;
+            let entry = journal
+                .records()
+                .iter()
+                .find(|record| {
+                    record.id == entry_id && !matches!(record.event, Event::Checkout { .. })
+                })
+                .ok_or_else(|| js_error("invalid fork entry ID"))?;
+            match (position, &entry.event) {
+                (
+                    ForkPosition::Before,
+                    Event::User { content, .. } | Event::UserWithImages { content, .. },
+                ) => JsValue::from(content.as_str()),
+                (ForkPosition::Before, _) => {
+                    return Err(js_error("fork before requires a user entry"));
+                }
+                (ForkPosition::At, _) => JsValue::UNDEFINED,
+            }
+        };
+        let release = lock_session(destination_key).await?;
+        let result = async {
+            self.ensure_current(sequence)?;
+            let store = storage().map_err(js_core_error)?;
+            if stored_session(&store, destination_key)
+                .map_err(js_core_error)?
+                .is_some()
+            {
+                return Err(js_error("fork destination already exists"));
+            }
+            let fork = session
+                .fork_with_hooks(entry_id, position, None)
+                .await
+                .map_err(js_core_error)?;
+            self.ensure_current(sequence)?;
+            let journal = fork.journal().map_err(js_core_error)?;
+            let records = journal.records();
+            if records
+                .iter()
+                .any(|record| journal.record_metadata(record.id).is_some())
+            {
+                return Err(js_error(
+                    "browser storage does not support fork record metadata",
+                ));
+            }
+            write_session(&store, destination_key, records).map_err(js_core_error)?;
+            Ok(draft)
+        }
+        .await;
+        let released = release_session_lock(&release).await;
+        result.and_then(|draft| released.map(|_| draft))
     }
 }
 impl Drop for BrowserSession {
