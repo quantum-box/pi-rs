@@ -201,7 +201,7 @@ or custom models through the native fallback.
 | Codemode | Bounded QuickJS execution, journaled native tool calls, parallel reads, transactional branch-local store, discovery, text/image output and console capture, classifier and image model calls via System One and OpenRouter, catalog and durable usage | Additional non-chat provider APIs, complete chat-model catalog, provider retries and remaining execution-limit fidelity |
 | Themes | Pi theme schema, system/dark/light themes, indexed/hex/OKHSL/OKLCH colors, variables, user and trusted-project loading, `/theme`, `/reload`, live custom-file reload and VT appearance notifications on Unix and Windows | Real Windows Terminal acceptance and remaining palette synchronization |
 | SDK | Public Rust agent/session/model/tool/extension interfaces, owned session builder, host-owned exact-identity model catalog and recovery, coherent local and remote coding/read-only tool factories, host-granted prompt, context, skill, template, theme and package resource snapshots, explicit native extension composition, controls, event subscriptions, in-memory/persistent forks, JSONL export, compaction, idle custom-message turn triggering and lifecycle shutdown | Automatic SDK package discovery, install and reload, remaining model/auth factory and other Pi SDK equivalents |
-| Browser SDK | Experimental text-only Rust `AgentSession` via a Fetch gateway; localStorage journal with Web Locks, cancellation, timeout, reload restoration and interrupted-run resumption tested in Chrome | Native tools and extensions, provider-specific adapters, streaming UI events, multimodal input, branch navigation and other browsers |
+| Browser SDK | Experimental text-only Rust `AgentSession` via a Fetch gateway; localStorage journal with Web Locks, cancellation, timeout, reload restoration, interrupted-run resumption, in-session tree navigation, labels, opt-in branch summaries and forks to a new browser key tested in Chrome | Native tools and extensions, provider-specific adapters, streaming UI events, multimodal input and other browsers |
 | Packages | Native Cargo/git/local install, remove, update, list, per-source build cache, dependency builds and filtered resources | Remaining native source/filter edge cases |
 
 Package list emits native JSON events for every configured entry in user then
@@ -960,6 +960,14 @@ Native SDK HTML export requires a host-selected destination and atomically
 creates a new file. Both the owned SDK session and shared journal exporters
 return `AlreadyExists` if the destination exists at publication.
 
+Native HTML exports show token counts and cost using the journal's usage
+accounting, including recorded cache warming, tool and summary usage. The
+header covers the selected branch, including its compacted history. Pi's
+export can display all branches and reports session-wide totals. If the native
+journal lacks pricing for any usage on the exported branch, the cost is unknown.
+Pi imports retain the recorded total and sum priced components from older
+records that omit it.
+
 Cancelled model turns with streamed text remain visible in RPC `get_messages`
 after settlement and session reopen. Marked partials have stable entries in
 `get_entries` and `get_tree`; `edit_context` can replace or omit their displayed
@@ -1377,7 +1385,7 @@ profile is inherited by children and included in terminal resume commands.
 [Pi v1.7 agent-dir parsing](https://github.com/earendil-works/pi/blob/2126569de40d5595dd3f41f7af126001f04c1de0/packages/coding-agent/src/cli/agent-dir-arg.ts)
 `/theme <name>` persists the selected
 theme. `/reload` reloads settings, context, skills, prompts, native extensions, MCP,
-keybindings and themes. Remaining application key actions are tracked above.
+keybindings and themes. Invalid keybinding files fall back to defaults and show a warning at startup and reload; a later valid reload applies the new bindings without another warning. Remaining application key actions are tracked above.
 
 Scrollable native custom dialogs use `tui.select.pageUp` and
 `tui.select.pageDown` in regular and fullscreen terminals. An extension action
@@ -1440,14 +1448,32 @@ corrections. Untagged core numeric scalars such as `0123` and `1e999` do not
 supply a string description or argument hint, including when used through a
 value alias. Untagged binary literals and signed octal or hexadecimal
 literals used as these fields or their value aliases retain their original
-string spelling. Alias keys retain SDK behavior. For literal and folded
+string spelling. Metadata keys may also be aliases, including explicit keys
+and aliases separated from the following colon. The SDK retains its earlier
+behavior for the ambiguous `*key:` spelling that Pi rejects. If an anchor is
+redefined anywhere in the document, alias-key corrections are disabled for the
+entire document. Duplicate keys after alias resolution, non-ASCII anchor names,
+tagged keys and keep-chomp scalars under alias keys can also differ from Pi.
+For literal and folded
 keep-chomp metadata, the SDK uses the original scalar span to count breaks
 in ASCII-space-only values. It also removes an extra fence newline when the
 validated value differs from the original decoded value by that newline
 alone. These corrections cover escaped metadata keys, indentation and value
-aliases. Explicit string tags are covered when the tag and the block scalar
-marker appear on the same line. String tags on a separate line, other explicit
-tags, and some numeric spellings can still differ from Pi.
+aliases. Explicit string tags may precede the block marker on the same line
+or on an earlier line, with comments between them. Explicit binary scalars
+count as non-string metadata, including through value aliases. For binary
+classification, a verbatim tag URI must match without decoding percent escapes.
+The SDK applies these corrections after validation and does not decode binary data.
+Other explicit tags and some numeric spellings can still differ from Pi.
+
+The SDK preserves serde_yaml's recursion limit: deeply nested frontmatter and
+cyclic aliases are rejected even when Pi can load them. Unlike Pi, it also
+rejects raw NUL characters, which are outside YAML's permitted character set;
+escaped NUL in a double-quoted scalar remains valid. Unlike Pi's YAML parser,
+libyaml accepts `*k: value` as an implicit block mapping entry when `k` is a
+defined anchor.
+These limits and the existing alias-key behavior apply to the whole
+frontmatter, including fields other than the two metadata fields.
 Reads follow symlinks, are bounded, and fail atomically on unreadable, malformed,
 duplicate-name or missing files; Pi reports warnings and can continue. Expansion
 and automatic command registration remain the host's responsibility.
@@ -8651,6 +8677,12 @@ check. The host remains responsible for rebuilding it when authorization changes
 Hosts can optionally attach display, API, context, output, reasoning, image and
 cost metadata to an exact identity. These values are descriptive and do not
 configure the model client, enforce capabilities, or perform discovery.
+
+Hosts can attach Pi-style rank and label metadata when building an SDK catalog.
+The label is available to host model pickers for display and search.
+`ModelCatalog::models_by_rank` orders by provider, lower rank first, then model
+ID. An absent rank counts as zero. The existing catalog iterator retains its
+identity order, and client selection still uses the exact provider/model pair.
 
 ### Explicit skill file diagnostics checkpoint
 
