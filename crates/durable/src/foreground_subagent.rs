@@ -409,9 +409,27 @@ mod tests {
         };
         let task_a = task(parent_a, 2);
         let task_b = task(parent_b, 1);
+        let mut abort_b = task(parent_b, 3);
+        abort_b.request_abort().unwrap();
+        let other = Task::new(
+            Uuid::from_u128(4),
+            TaskOwner::Conversation(parent_b),
+            Checkpoint {
+                phase: "initial".into(),
+                data: Value::Null,
+            },
+            3,
+        )
+        .unwrap()
+        .registered("other.kind".into(), true);
         let store = TaskStore::new(harness.subagent_store().unwrap());
         store
-            .save(&[Save::Create(&task_a), Save::Create(&task_b)])
+            .save(&[
+                Save::Create(&task_a),
+                Save::Create(&task_b),
+                Save::Create(&abort_b),
+                Save::Create(&other),
+            ])
             .unwrap();
         let before_b = store.load(task_b.id()).unwrap().unwrap();
         let bindings = HashMap::from([parent_a, parent_b].map(|parent| {
@@ -431,6 +449,12 @@ mod tests {
             true,
             handler(harness.worker(), bindings.clone(), Some(parent_a), send_a)
         ));
+        assert!(registry.set_abort(KIND, |_: &Task| Ok(Step::Succeed(Value::Null))));
+        assert!(
+            registry.register("other.kind", true, |_: &Task| Ok(Step::Succeed(
+                Value::Null
+            )))
+        );
         let mut scheduler = harness.attach_tasks(registry).unwrap();
         scheduler.restrict_foreground_dispatch(parent_a).unwrap();
         let driver = crate::task_driver::Driver::start(scheduler);
@@ -446,6 +470,15 @@ mod tests {
             )
         })
         .await;
+        until(|| {
+            driver.get(other.id()).unwrap().unwrap().is_terminal()
+                && driver.get(abort_b.id()).unwrap().unwrap().is_terminal()
+        })
+        .await;
+        assert_eq!(
+            driver.get(abort_b.id()).unwrap().unwrap().state(),
+            &crate::task::TaskState::Cancelled
+        );
         assert!(
             !driver
                 .wake_snapshot(crate::runtime::wall_time_millis())
