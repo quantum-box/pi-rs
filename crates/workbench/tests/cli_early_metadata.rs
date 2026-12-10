@@ -1319,8 +1319,8 @@ fn check_llama_worker_switch(mode: LlamaWorkerSwitch) {
             "incorrect output allowance {output}"
         );
     }
-    if let Some(sleeping) = sleeping {
-        assert_eq!(std::fs::read(&cache).unwrap(), sleeping);
+    if let Some(sleeping) = &sleeping {
+        assert_eq!(&std::fs::read(&cache).unwrap(), sleeping);
     }
     if let Some((selection, pending_props)) = delayed {
         // The idle refresh has published and the newer run is now in flight.
@@ -1343,6 +1343,53 @@ fn check_llama_worker_switch(mode: LlamaWorkerSwitch) {
         event["type"] == "agent_settled"
     });
     assert_eq!(event["success"], true, "{event}");
+
+    if let Some(sleeping) = sleeping {
+        // The first read-only probe found a thinking template. A failed probe
+        // keeps it, while an observed plain template clears it for later probes.
+        for (template, expected) in [
+            (
+                None,
+                Some(json!({"enable_thinking":true,"preserve_thinking":true})),
+            ),
+            (Some("plain"), None),
+            (None, None),
+        ] {
+            send(json!({
+                "type":"configure", "model":target, "thinking":"medium", "session":session,
+            }));
+            send(json!({"type":"prompt","content":"Check the current template"}));
+            let (discovery, _) = request("GET /router/models HTTP/1.1", "router-fixture");
+            catalog(discovery, target, 1024, "loaded");
+            let mut props = request_props(target);
+            if let Some(template) = template {
+                reply_props(props, template);
+            } else {
+                props.get_mut().write_all(
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                ).unwrap();
+                drop(props);
+            }
+
+            let (socket, body) = request(
+                "POST /router/v1/chat/completions HTTP/1.1",
+                "router-fixture",
+            );
+            assert_eq!(body["model"], target);
+            assert_eq!(
+                body.get("chat_template_kwargs"),
+                expected.as_ref(),
+                "{body}"
+            );
+            assert!(body.get("reasoning_effort").is_none(), "{body}");
+            complete(socket);
+            let event = wait("settled template refresh run", &|event| {
+                event["type"] == "agent_settled"
+            });
+            assert_eq!(event["success"], true, "{event}");
+            assert_eq!(std::fs::read(&cache).unwrap(), sleeping);
+        }
+    }
 }
 
 #[test]

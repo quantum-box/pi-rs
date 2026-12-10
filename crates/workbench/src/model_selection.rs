@@ -311,7 +311,7 @@ impl Catalog {
                 detail.context_window = Some(router.context_window);
                 detail.max_output_tokens = Some(router.context_window);
                 detail.images = Some(router.images);
-                detail.reasoning = Some(router.reasoning);
+                detail.reasoning = Some(router.reasoning());
             }
             if let Some(metadata) = profiles.model(&self.provider, model) {
                 metadata.apply(

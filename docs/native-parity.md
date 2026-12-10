@@ -6865,9 +6865,11 @@ same-router `GET /props?model=…&autoload=false` probe. A chat template contain
 `preserve_thinking` in `chat_template_kwargs`. Sleeping, unloaded, and
 decision-only models skip this probe. Native discovery caps the template probe
 batch at two seconds and still publishes available model metadata when a probe
-fails or exceeds the time limit. It retains any previously known capability for
-that loaded model from the latest matching snapshot at publication. A failed
-probe cannot overwrite a concurrent successful observation for the same model.
+fails or exceeds the time limit. Read-only refreshes retain the last known
+capability in memory for the same router, resolved credential, and model, with
+the matching shared snapshot as a fallback. A successful plain-template probe
+clears thinking support. Writable refreshes reconcile failures with the latest
+matching snapshot at publication, preserving concurrent successful observations.
 Worker configuration and thinking level queries refresh known models as well,
 so a loaded model can gain thinking support after starting in sleep. Routine
 refreshes keep the result in memory. Offline selection uses the

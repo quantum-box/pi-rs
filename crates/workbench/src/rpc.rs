@@ -2327,7 +2327,7 @@ fn model_value_without_cache(args: &Cli, provider: &super::Provider, model: &str
     let adapter = args.model_profiles.model_adapter(provider, model);
     let mut value = json!({"id":model,"name":name,"provider":provider.id(),"api":adapter.api()});
     if let Some(router) = args.llama_chat_model_for(provider, model) {
-        value["reasoning"] = json!(router.reasoning);
+        value["reasoning"] = json!(router.reasoning());
     }
     if let Some(configured) = configured {
         configured.apply_catalog_metadata(&mut value);

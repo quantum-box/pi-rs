@@ -14,7 +14,10 @@ pub(super) fn reported(args: &Cli) -> Option<&[String]> {
 
 pub(super) fn adopted_reasoning(args: &Cli) -> Option<bool> {
     if args.uses_llama_chat_router() {
-        return Some(args.llama_chat_model().is_some_and(|model| model.reasoning));
+        return Some(
+            args.llama_chat_model()
+                .is_some_and(|model| model.reasoning()),
+        );
     }
     args.thinking_profile
         .as_ref()

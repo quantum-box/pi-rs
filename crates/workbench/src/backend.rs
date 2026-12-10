@@ -3286,7 +3286,14 @@ async fn select_live_model(
         let Some(live) = state.live_model.as_ref().filter(|live| live.id == run_id) else {
             return Ok(false);
         };
-        live.args.clone()
+        let mut args = live.args.clone();
+        if let Some(adopted) = &live.rpc_adopted
+            && let Some((accepted, _, _)) = adopted.lock().expect("adopted RPC model").as_ref()
+        {
+            args.llama_chat_catalog
+                .clone_from(&accepted.llama_chat_catalog);
+        }
+        args
     };
     let provider = args
         .model_profiles

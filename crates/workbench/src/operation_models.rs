@@ -1390,17 +1390,23 @@ pub(super) fn llama_chat_base(root: &Url) -> Url {
 }
 
 pub(super) struct LlamaChatModel {
-    pub id: String,
     pub context_window: u32,
     pub images: bool,
-    pub reasoning: bool,
+    template_reasoning: Option<bool>,
     pub rank: Option<u8>,
     pub label: Option<String>,
+}
+
+impl LlamaChatModel {
+    pub(super) fn reasoning(&self) -> bool {
+        self.template_reasoning.unwrap_or(false)
+    }
 }
 
 pub(super) struct LlamaChatCatalog {
     endpoint: String,
     credential: Option<Credential>,
+    scope: Option<String>,
     pub models: indexmap::IndexMap<String, LlamaChatModel>,
 }
 
@@ -1442,7 +1448,7 @@ pub(super) async fn llama_chat_models(
         Some(credential) => credential.literal().map(|token| Some(token.to_owned())),
         None => Some(None),
     };
-    let models = if let Some(token) = token {
+    let (scope, models) = if let Some(token) = token {
         let client = live
             .then(|| {
                 Operations::route_http_client(
@@ -1455,23 +1461,27 @@ pub(super) async fn llama_chat_models(
             })
             .flatten();
         let cache = super::config::agent_dir().join("llama-classifier-models.json");
+        let previous = args
+            .llama_chat_catalog
+            .as_ref()
+            .filter(|catalog| catalog.matches(args, provider, endpoint))
+            .cloned();
         llama_discovery::chat_catalogue(
             client.as_ref(),
             root,
             token.as_deref(),
             cache,
             cache_policy,
+            previous,
         )
         .await
-        .into_iter()
-        .map(|model| (model.id.clone(), model))
-        .collect()
     } else {
         Default::default()
     };
     Some(Arc::new(LlamaChatCatalog {
         endpoint: endpoint.to_owned(),
         credential,
+        scope,
         models,
     }))
 }
