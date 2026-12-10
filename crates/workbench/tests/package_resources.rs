@@ -2,8 +2,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use pi_rs_workbench::package_resources::{
-    PackageReadGrant, PackageResourceFilters, PackageResourcePaths, ResourcePathOrigin,
-    ResourcePathSelection,
+    ExcludedPackageSource, PackageReadGrant, PackageResourceFilters, PackageResourcePaths,
+    PackageSettingsLayer, PackageSettingsScope, PackageSourceExclusion, ResourcePathOrigin,
+    ResourcePathSelection, resolve_local_package_grants,
 };
 use pi_rs_workbench::resource_factory::{ResourceFactory, ResourceReadGrants};
 use serde_json::{Value, json};
@@ -38,6 +39,437 @@ fn package_settings_grant(root: &Path, declaration: Value) -> PackageReadGrant {
         directory: root.to_owned(),
         filters: PackageResourceFilters::from_settings(&declaration).unwrap(),
     }
+}
+
+#[test]
+fn configured_package_layers_drive_the_filtered_snapshot() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("shared");
+    let approved = temp.path().join(".").join("shared");
+    assert_ne!(approved.as_os_str(), root.as_os_str());
+    let kept = write(&approved, "prompts/keep.md", "keep");
+    let dropped = write(&approved, "prompts/drop.md", "drop");
+    write(
+        &temp.path().join("unapproved"),
+        "pi-package.json",
+        "invalid manifest",
+    );
+    let user_base = temp.path().join("agent");
+    let project_base = temp.path().join("workspace/.pi");
+    let user = PackageSettingsLayer {
+        base: &user_base,
+        packages: &[json!("../shared"), json!("../unapproved")],
+    };
+    let project = PackageSettingsLayer {
+        base: &project_base,
+        packages: &[json!({
+            "source":"../../shared",
+            "autoload":false,
+            "prompts":["-prompts/drop.md"]
+        })],
+    };
+    let load = |project| {
+        let plan =
+            resolve_local_package_grants(user, project, None, std::slice::from_ref(&approved))
+                .unwrap();
+        assert_eq!(
+            plan.excluded,
+            [ExcludedPackageSource {
+                scope: PackageSettingsScope::User,
+                index: 1,
+                reason: PackageSourceExclusion::UnapprovedRoot,
+            }]
+        );
+        assert!(
+            plan.grants
+                .iter()
+                .all(|grant| grant.directory.as_os_str() == approved.as_os_str())
+        );
+        let snapshot = ResourceFactory::default()
+            .load_with_package_filters(&ResourceReadGrants::default(), &[], &plan.grants, None)
+            .unwrap();
+        (plan.grants, snapshot)
+    };
+
+    let (grants, (snapshot, provenance)) = load(Some(project));
+    assert_eq!(grants.len(), 2);
+    assert!(!grants[0].filters.autoload);
+    assert!(grants[1].filters.autoload);
+    assert_eq!(provenance.prompts, [package_selection(&kept, &approved)]);
+    assert_eq!(provenance.prompts[0].path.as_os_str(), kept.as_os_str());
+    assert!(matches!(
+        &provenance.prompts[0].origin,
+        ResourcePathOrigin::Package { grant_root } if grant_root.as_os_str() == approved.as_os_str()
+    ));
+    assert_eq!(snapshot.resources.templates.len(), 1);
+
+    let (grants, (_, provenance)) = load(None);
+    assert_eq!(grants.len(), 1);
+    assert_eq!(
+        provenance.prompts,
+        [
+            package_selection(&dropped, &approved),
+            package_selection(&kept, &approved)
+        ]
+    );
+
+    let (grants, (snapshot, provenance)) = load(Some(PackageSettingsLayer {
+        base: &project_base,
+        packages: &[json!({"source":"../../shared","prompts":[]})],
+    }));
+    assert_eq!(grants.len(), 1);
+    assert!(snapshot.resources.templates.is_empty());
+    assert!(provenance.prompts.is_empty());
+}
+
+#[test]
+fn configured_absolute_filters_match_a_dotted_approved_root() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = dunce::simplified(temp.path());
+    let root = base.join("pkg");
+    let approved = base.join(".").join("pkg");
+    assert_ne!(approved.as_os_str(), root.as_os_str());
+    let kept = write(&approved, "prompts/keep.md", "keep");
+    write(&approved, "prompts/drop.md", "drop");
+
+    // Cover exact exclusion, exclusion glob, and an absolute include glob.
+    for pattern in [
+        format!("-{}", root.join("prompts/drop.md").display()),
+        format!("!{}", root.join("prompts/drop*.md").display()),
+        root.join("prompts/keep*.md").display().to_string(),
+    ] {
+        let declarations = [json!({"source":root, "prompts":[&pattern]})];
+        let plan = resolve_local_package_grants(
+            PackageSettingsLayer {
+                base,
+                packages: &declarations,
+            },
+            None,
+            None,
+            std::slice::from_ref(&approved),
+        )
+        .unwrap();
+        assert!(plan.excluded.is_empty(), "{pattern}");
+        assert_eq!(plan.grants[0].directory.as_os_str(), approved.as_os_str());
+
+        let (snapshot, provenance) = ResourceFactory::default()
+            .load_with_package_filters(&ResourceReadGrants::default(), &[], &plan.grants, None)
+            .unwrap();
+        assert_eq!(
+            provenance.prompts,
+            [package_selection(&kept, &approved)],
+            "{pattern}"
+        );
+        assert_eq!(provenance.prompts[0].path.as_os_str(), kept.as_os_str());
+        assert!(matches!(
+            &provenance.prompts[0].origin,
+            ResourcePathOrigin::Package { grant_root } if grant_root.as_os_str() == approved.as_os_str()
+        ));
+        assert_eq!(
+            snapshot.resources.templates[0].path.as_os_str(),
+            kept.as_os_str()
+        );
+        assert_eq!(snapshot.resources.templates.len(), 1);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn configured_file_colon_source_selects_a_literal_local_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("file:fixtures");
+    let prompt = write(&root, "prompts/demo.md", "fixture");
+    let plan = resolve_local_package_grants(
+        PackageSettingsLayer {
+            base: temp.path(),
+            packages: &[json!("file:fixtures")],
+        },
+        None,
+        None,
+        std::slice::from_ref(&root),
+    )
+    .unwrap();
+    assert!(plan.excluded.is_empty());
+    let (_, provenance) = ResourceFactory::default()
+        .load_with_package_filters(&ResourceReadGrants::default(), &[], &plan.grants, None)
+        .unwrap();
+    assert_eq!(provenance.prompts, [package_selection(&prompt, &root)]);
+}
+
+#[test]
+fn configured_package_plan_matches_pi_layer_order_without_reading_paths() {
+    let temp = tempfile::tempdir().unwrap();
+    let user_base = temp.path().join("agent");
+    let project_base = temp.path().join("workspace/.pi");
+    let shared = temp.path().join("shared package");
+    let user_package = user_base.join("package");
+    let project_package = project_base.join("package");
+    let user_packages = [
+        json!({"source":"./package","prompts":["user-first.md"]}),
+        json!({"source":"package","prompts":["user-ignored.md"]}),
+        json!({"source":"../shared package","prompts":["shared-first.md"]}),
+        json!({
+            "source":reqwest::Url::from_file_path(&shared).unwrap().to_string(),
+            "prompts":["shared-second.md"]
+        }),
+    ];
+    let project_packages = [
+        json!("../../shared package"),
+        json!("./package"),
+        json!({
+            "source":"../.././shared package",
+            "autoload":false,
+            "prompts":["-shared-first.md"]
+        }),
+    ];
+    let approved = [
+        shared.clone(),
+        user_package.clone(),
+        project_package.clone(),
+    ];
+    assert!(approved.iter().all(|path| !path.exists()));
+    let plan = resolve_local_package_grants(
+        PackageSettingsLayer {
+            base: &user_base,
+            packages: &user_packages,
+        },
+        Some(PackageSettingsLayer {
+            base: &project_base,
+            packages: &project_packages,
+        }),
+        None,
+        &approved,
+    )
+    .unwrap();
+    assert!(plan.excluded.is_empty());
+    let expected = [
+        (&shared, Some("-shared-first.md")),
+        (&project_package, None),
+        (&user_package, Some("user-first.md")),
+        (&shared, Some("shared-first.md")),
+        (&shared, Some("shared-second.md")),
+    ];
+    assert_eq!(plan.grants.len(), expected.len());
+    for (grant, (root, prompt)) in plan.grants.iter().zip(expected) {
+        assert_eq!(grant.directory.as_os_str(), root.as_os_str());
+        assert_eq!(
+            grant
+                .filters
+                .prompts
+                .as_deref()
+                .map(|patterns| patterns[0].as_str()),
+            prompt,
+        );
+    }
+}
+
+#[test]
+fn configured_package_plan_reports_exclusions_and_rejects_bad_selected_inputs() {
+    use PackageSettingsScope::User;
+    use PackageSourceExclusion::{HomeRequired, UnapprovedRoot, UnsupportedSource};
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("host-home");
+    let packages = [
+        json!({"source":"../elsewhere","prompts":false}),
+        json!("npm:package"),
+        json!("cargo:package"),
+        json!("git@host:repo"),
+        json!("https://example.invalid/package"),
+        json!("builtin:mcp"),
+        json!("~//approved"),
+        json!("approved"),
+    ];
+    let layer = |packages| PackageSettingsLayer {
+        base: temp.path(),
+        packages,
+    };
+    let roots = [home.join("approved"), temp.path().join("approved")];
+    let excludes = |reasons: &[PackageSourceExclusion]| {
+        reasons
+            .iter()
+            .enumerate()
+            .map(|(index, &reason)| ExcludedPackageSource {
+                scope: User,
+                index,
+                reason,
+            })
+            .collect::<Vec<_>>()
+    };
+    let remote = [
+        UnapprovedRoot,
+        UnsupportedSource,
+        UnsupportedSource,
+        UnsupportedSource,
+        UnsupportedSource,
+        UnsupportedSource,
+    ];
+    let plan = resolve_local_package_grants(layer(&packages), None, None, &roots).unwrap();
+    assert_eq!(
+        plan.excluded,
+        excludes(&[&remote[..], &[HomeRequired]].concat())
+    );
+    assert_eq!(plan.grants.len(), 1);
+    assert_eq!(plan.grants[0].directory, roots[1]);
+
+    let plan = resolve_local_package_grants(layer(&packages), None, Some(&home), &roots).unwrap();
+    assert_eq!(plan.excluded, excludes(&remote));
+    assert_eq!(plan.grants.len(), 2);
+    assert_eq!(plan.grants[0].directory, roots[0]);
+    for bad in [
+        json!({"autoload":false}),
+        json!({"source":"   "}),
+        json!({"source":"approved","prompts":false}),
+        json!("file:///invalid%2Fpath"),
+    ] {
+        assert!(
+            resolve_local_package_grants(
+                PackageSettingsLayer {
+                    base: temp.path(),
+                    packages: &[bad]
+                },
+                None,
+                None,
+                &roots,
+            )
+            .is_err()
+        );
+    }
+    assert!(
+        resolve_local_package_grants(
+            layer(&packages),
+            None,
+            Some(Path::new("relative-home")),
+            &roots,
+        )
+        .is_err()
+    );
+    assert!(
+        resolve_local_package_grants(
+            layer(&packages),
+            None,
+            None,
+            &[temp.path().join("../unapproved")],
+        )
+        .is_err()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn configured_package_plan_preserves_non_utf8_host_home() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join(OsStr::from_bytes(b"home-\xff"));
+    let approved = home.join("package");
+    let plan = resolve_local_package_grants(
+        PackageSettingsLayer {
+            base: temp.path(),
+            packages: &[json!("~/package")],
+        },
+        None,
+        Some(&home),
+        std::slice::from_ref(&approved),
+    )
+    .unwrap();
+    assert!(plan.excluded.is_empty());
+    assert_eq!(plan.grants[0].directory.as_os_str(), approved.as_os_str());
+}
+
+#[cfg(windows)]
+#[test]
+fn configured_package_plan_preserves_verbatim_host_root() {
+    let approved = PathBuf::from(r"\\?\C:\Packages\Shared");
+    let home = Path::new(r"\\?\C:\Packages");
+    let plan = resolve_local_package_grants(
+        PackageSettingsLayer {
+            base: Path::new(r"C:\agent"),
+            packages: &[
+                json!("C://Packages/Shared"),
+                json!("/c/Packages/Shared"),
+                json!("~/Shared"),
+                json!(r"C:\Packages\shared"),
+                json!("C:drive-relative"),
+            ],
+        },
+        None,
+        Some(home),
+        std::slice::from_ref(&approved),
+    )
+    .unwrap();
+    assert_eq!(plan.grants.len(), 1);
+    assert_eq!(plan.grants[0].directory.as_os_str(), approved.as_os_str());
+    assert_eq!(
+        plan.excluded,
+        [
+            ExcludedPackageSource {
+                scope: PackageSettingsScope::User,
+                index: 3,
+                reason: PackageSourceExclusion::UnapprovedRoot,
+            },
+            ExcludedPackageSource {
+                scope: PackageSettingsScope::User,
+                index: 4,
+                reason: PackageSourceExclusion::UnsupportedSource,
+            },
+        ]
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn configured_package_plan_keeps_verbatim_only_paths_as_exact_names() {
+    use PackageSettingsScope::User;
+    use PackageSourceExclusion::{UnapprovedRoot, UnsupportedSource};
+
+    let ordinary = PathBuf::from(r"C:\Packages\Name");
+    let raw = PathBuf::from(r"\\?\C:\Packages\Name ");
+    let raw_base = Path::new(r"\\?\C:\Packages\Base ");
+    let packages = [
+        json!(r"C:\Packages\Name"),
+        json!(r"\\?\C:\Packages\Name "),
+        json!(r"\\?\C:\Packages\Name  "),
+        json!(r"\\?\C:\Packages\Alias\..\Name"),
+        json!(r"\\?\C:\Packages\\Name"),
+        json!("../Name"),
+        json!("~/../Name"),
+    ];
+    let plan = resolve_local_package_grants(
+        PackageSettingsLayer {
+            base: raw_base,
+            packages: &packages,
+        },
+        None,
+        Some(raw_base),
+        &[ordinary.clone(), raw.clone()],
+    )
+    .unwrap();
+    let roots = plan
+        .grants
+        .iter()
+        .map(|grant| grant.directory.as_os_str())
+        .collect::<Vec<_>>();
+    assert_eq!(roots, [ordinary.as_os_str(), raw.as_os_str()]);
+    assert_eq!(
+        plan.excluded,
+        [
+            UnapprovedRoot,
+            UnapprovedRoot,
+            UnapprovedRoot,
+            UnsupportedSource,
+            UnsupportedSource,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(offset, reason)| ExcludedPackageSource {
+            scope: User,
+            index: offset + 2,
+            reason,
+        })
+        .collect::<Vec<_>>()
+    );
 }
 
 #[test]

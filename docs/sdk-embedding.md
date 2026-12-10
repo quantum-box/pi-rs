@@ -342,10 +342,55 @@ precede a user declaration for the same root. An explicit disable masks the
 same package path in later grants. Direct file grants are independent of
 those filters. The optional home directory makes `~/` patterns available.
 
-Use the Tauri Rust backend's blocking worker for file discovery. The host
-resolves or installs package sources and chooses which extension candidates
-to authorize. The returned snapshot and its provenance can be offered to the
-host's reload flow once they have both been validated.
+For configured local directories, pass the loaded settings layers and the
+exact directory roots the host approves. Supply the user agent directory as
+the user base, and the workspace's `.pi` directory as the project base.
+Omit the project layer when the host has not admitted its settings.
+
+```rust,ignore
+use pi_rs_workbench::package_resources::{
+    PackageSettingsLayer, resolve_local_package_grants,
+};
+
+let plan = resolve_local_package_grants(
+    PackageSettingsLayer { base: user_base, packages: &user_packages },
+    admitted_project_layer,
+    approved_home.as_deref(),
+    &approved_package_roots,
+)?;
+let (snapshot, selected) = ResourceFactory::default().load_with_package_filters(
+    &ResourceReadGrants::default(),
+    &[],
+    &plan.grants,
+    approved_home.as_deref(),
+)?;
+```
+
+The planner uses lexical directory identities and returns the host's original
+root spellings. A project declaration takes precedence over its matching user
+declaration. A project delta keeps matching user declarations as fallbacks
+after the project grants. Relative sources use their own layer's base.
+Home-relative sources need the supplied home. Only `file://` invokes native
+file URL conversion, so a Unix directory such as `file:fixtures` remains a
+literal source. Absolute settings filters try the candidate's original spelling
+and then a safe lexical alias. Reads and provenance keep the original path.
+Approval matching and deduplication preserve case on
+Windows for case-sensitive directories. Windows namespace paths that cannot
+be safely expressed in ordinary form require exact spelling and cannot expand
+relative sources.
+
+`plan.excluded` identifies unapproved roots, unsupported sources such as Git,
+Cargo, npm, and built-ins, and home-relative sources without an explicit home.
+Entries carry the layer and zero-based declaration index, so mixed settings
+can still select their approved directories. A missing, non-string, or blank
+source, a malformed local file URL, or invalid filters in a retained
+declaration fail the plan. Bases, home, and approved roots must be absolute
+without parent components.
+
+Planning performs no file reads, environment lookups, or package operations.
+Use a blocking worker for the separate file discovery step. The host handles
+package acquisition, single-file extension inputs, and executable authorization.
+A later plan and load produce a new snapshot for the host's reload flow.
 
 ## Native state and Tauri
 
