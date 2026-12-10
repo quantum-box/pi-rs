@@ -406,6 +406,7 @@ impl<'a> RouterModels<'a> {
             Load => "load",
             Unload => "unload",
         };
+        let request_timeout = timeout.min(Duration::from_secs(15));
         let (events, observed) = tokio::sync::watch::channel(LoadStatus::Pending);
         let watcher = self.watch_model(id, |payload| {
             if matches!(
@@ -422,10 +423,14 @@ impl<'a> RouterModels<'a> {
         });
 
         let wait = async {
-            self.post(llama_cpp::endpoint(&self.endpoint, route), id, timeout)
-                .await?;
+            self.post(
+                llama_cpp::endpoint(&self.endpoint, route),
+                id,
+                request_timeout,
+            )
+            .await?;
             loop {
-                let models = self.list(timeout, false).await?;
+                let models = self.list(request_timeout, false).await?;
                 let target = models.data.iter().find(|model| model.id == id);
                 match action {
                     Unload => {
@@ -460,12 +465,21 @@ impl<'a> RouterModels<'a> {
                 .await;
             }
         };
-        tokio::pin!(wait);
-        tokio::select! {
-            biased;
-            _ = watcher, if action == Load => wait.await,
-            result = &mut wait => result,
-        }
+        tokio::time::timeout(timeout, async {
+            tokio::pin!(wait);
+            tokio::select! {
+                biased;
+                _ = watcher, if action == Load => wait.await,
+                result = &mut wait => result,
+            }
+        })
+        .await
+        .map_err(|_| {
+            Error::Model(
+                "llama.cpp router operation timed out. The router may still finish the request."
+                    .into(),
+            )
+        })?
     }
 
     async fn post(&self, endpoint: Url, id: &str, timeout: Duration) -> Result<()> {
@@ -1148,6 +1162,92 @@ mod tests {
         let (root, key) = configured_server(&Keys::default(), env).unwrap();
         assert_eq!(root.as_str(), "https://env.example/");
         assert!(matches!(key, Some(Credential::Literal(key)) if key == "env-key"));
+    }
+
+    #[tokio::test]
+    async fn router_change_times_out_while_successful_polls_remain_nonterminal() {
+        use clap::Parser;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let root =
+            Url::parse(&format!("http://{}/prefix", listener.local_addr().unwrap())).unwrap();
+        let (done, mut finished) = tokio::sync::oneshot::channel();
+        let fixture = tokio::spawn(async move {
+            let mut requests = 0;
+            loop {
+                let (stream, _) = tokio::select! {
+                    _ = &mut finished => return requests,
+                    connection = listener.accept() => connection.unwrap(),
+                };
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let (route, response) = if requests == 0 {
+                    ("POST /prefix/models/unload HTTP/1.1", r#"{"success":true}"#)
+                } else {
+                    (
+                        "GET /prefix/models HTTP/1.1",
+                        r#"{"data":[{"id":"fixture-model","status":{"value":"loaded"}}]}"#,
+                    )
+                };
+                assert_eq!(line.trim_end(), route);
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                if requests == 0 {
+                    let mut body = vec![0; length];
+                    stream.read_exact(&mut body).await.unwrap();
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(&body).unwrap(),
+                        json!({"model":"fixture-model"})
+                    );
+                }
+                stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                            response.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                requests += 1;
+            }
+        });
+
+        let args = crate::Cli::parse_from(["pi", "--model-timeout-secs", "1"]);
+        let router = super::super::LlamaRouter {
+            root,
+            credential: None,
+        };
+        let catalog = tokio::time::timeout(
+            Duration::from_secs(4),
+            router.catalog(&args, Some((LlamaRouterAction::Unload, "fixture-model"))),
+        )
+        .await
+        .expect("configured operation timeout did not stop polling")
+        .unwrap();
+        done.send(()).unwrap();
+        assert!(fixture.await.unwrap() >= 3, "expected a poll and a refresh");
+        let feedback = catalog.feedback.unwrap().unwrap_err().to_string();
+        assert!(
+            feedback.contains("router operation timed out"),
+            "{feedback}"
+        );
+        assert!(feedback.contains("may still finish"), "{feedback}");
+        assert_eq!(catalog.rows[0].id, "fixture-model");
+        assert_eq!(catalog.rows[0].status, "loaded");
     }
 
     #[tokio::test]
