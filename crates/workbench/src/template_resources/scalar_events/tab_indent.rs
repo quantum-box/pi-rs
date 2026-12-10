@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use unsafe_libyaml::*;
 
-use super::Parser;
+use super::{Event, Parser};
 
 struct TabIndent {
     marker: usize,
@@ -14,11 +14,64 @@ struct TabIndent {
     content: Range<usize>,
 }
 
+struct BlockTab {
+    marker: usize,
+    tab: usize,
+    parent: usize,
+}
+
+struct Repair {
+    input: String,
+    source: String,
+    next: Option<BlockTab>,
+}
+
 pub(in crate::template_resources) fn repair_implicit_tab_indent(
     input: &str,
     source: &str,
     error: &serde_yaml::Error,
 ) -> Option<(String, String)> {
+    // serde_yaml reports an unindented first content line as a second
+    // document. The root event and token below must prove this shape.
+    if error.location().is_none()
+        && error.to_string()
+            == "deserializing from YAML containing more than one document is not supported"
+    {
+        return repair_bare_root_text(input, source);
+    }
+    let error_index = block_tab_index(input, error)?;
+    if let Some(root) = repair_bare_root_tab(input, source, error_index) {
+        return Some(root);
+    }
+    // One equal-indent scalar may be bracketed by batches of positive-indent
+    // scalars. Never retry the same diagnostic or accept a partial result.
+    if let Some(repair) = repair_space_indented_tabs(input, source, error_index, true) {
+        return match repair.next {
+            None => Some((repair.input, repair.source)),
+            Some(next) => finish_equal_indent(&repair.input, &repair.source, next),
+        };
+    }
+    let Err(ScanFailure::BlockTab(first)) = scan_block_scalars(input, |_, _| {}) else {
+        return None;
+    };
+    if first.tab != error_index {
+        return None;
+    }
+    finish_equal_indent(input, source, first)
+}
+
+fn finish_equal_indent(input: &str, source: &str, failure: BlockTab) -> Option<(String, String)> {
+    let repair = repair_equal_indent_tab(input, source, failure)?;
+    match repair.next {
+        None => Some((repair.input, repair.source)),
+        Some(next) => {
+            let last = repair_space_indented_tabs(&repair.input, &repair.source, next.tab, false)?;
+            Some((last.input, last.source))
+        }
+    }
+}
+
+fn block_tab_index(input: &str, error: &serde_yaml::Error) -> Option<usize> {
     let error_index = error.location()?.index();
     if input.as_bytes().get(error_index) != Some(&b'\t') {
         return None;
@@ -30,16 +83,35 @@ pub(in crate::template_resources) fn repair_implicit_tab_indent(
         return None;
     }
 
-    repair_space_indented_tabs(input, source, error_index)
-        .or_else(|| repair_bare_root_tab(input, source, error_index))
-        .or_else(|| repair_equal_indent_tab(input, source, error_index))
+    Some(error_index)
+}
+
+fn remaining_tab(
+    input: &str,
+    scan: Result<(), ScanFailure>,
+    verified_end: usize,
+    allow_next: bool,
+) -> Option<Option<BlockTab>> {
+    match scan {
+        Ok(()) => Some(None),
+        Err(ScanFailure::BlockTab(next))
+            if allow_next && next.marker >= verified_end && next.tab > next.marker =>
+        {
+            // Check the original diagnostic contract again on the actual
+            // repair. A scratch substitution never supplies this checkpoint.
+            let error = serde_yaml::from_str::<serde_yaml::Value>(input).err()?;
+            (block_tab_index(input, &error)? == next.tab).then_some(Some(next))
+        }
+        _ => None,
+    }
 }
 
 fn repair_space_indented_tabs(
     input: &str,
     source: &str,
     error_index: usize,
-) -> Option<(String, String)> {
+    allow_next: bool,
+) -> Option<Repair> {
     // The scanner fails before emitting a scalar token for a leading content
     // tab. Substitute a non-space byte for the scratch scan to retain offsets.
     let mut probe = input.as_bytes().to_vec();
@@ -50,20 +122,28 @@ fn repair_space_indented_tabs(
     }
     let discover = |probe: &[u8]| {
         let mut edits = Vec::new();
-        scan_block_scalars(std::str::from_utf8(probe).ok()?, |span, parent| {
+        let scan = scan_block_scalars(std::str::from_utf8(probe).ok()?, |span, parent| {
             edits.extend(tab_indent(input, span, parent));
-        })
-        .ok()?;
-        (edits.first()?.tab == error_index).then_some(edits)
+        });
+        (edits.first()?.tab == error_index).then_some((edits, scan.is_ok()))
     };
-    let edits = discover(&probe).or_else(|| {
-        // A substitution before flow punctuation can turn whitespace into
-        // YAML content. Retry once with substitutions limited to candidates.
-        if !restore_unrelated_tabs(input, &mut probe, error_index) {
-            return None;
+    let (edits, complete_probe) = match discover(&probe) {
+        Some((edits, true)) => (edits, true),
+        first => {
+            // A substitution before flow punctuation can turn whitespace into
+            // YAML content. Retry once with substitutions limited to candidates.
+            let retry = restore_unrelated_tabs(input, &mut probe, error_index)
+                .then(|| discover(&probe))
+                .flatten();
+            // A partial probe supplies only candidate edits. The actual
+            // rewrite must verify every span and expose the next tab error.
+            match retry {
+                Some((edits, true)) => (edits, true),
+                retry if allow_next => retry.or(first)?,
+                _ => return None,
+            }
         }
-        discover(&probe)
-    })?;
+    };
 
     let mut expected = Vec::new();
     let repaired = rewrite(input, &edits, false, |span| expected.push(span))?;
@@ -71,19 +151,30 @@ fn repair_space_indented_tabs(
     // When reducing indentation, the following line could be pulled into
     // the block. Require the transformed token to end at the same boundary.
     let mut pending = expected.iter().peekable();
-    scan_block_scalars(&repaired, |span, parent| {
+    let mut verified_end = 0;
+    let scan = scan_block_scalars(&repaired, |span, parent| {
         if let Some(edit) = pending.peek()
             && span.start == edit.marker
             && span.contains(&edit.tab)
             && parent == edit.parent
             && edit.end.is_none_or(|end| end == span.end)
         {
+            verified_end = span.end;
             pending.next();
         }
-    })
-    .ok()?;
+    });
     if pending.peek().is_some() {
         return None;
+    }
+    let next = remaining_tab(&repaired, scan, verified_end, allow_next)?;
+    if !complete_probe && next.is_none() {
+        return None;
+    }
+    if next.is_some() {
+        let prefix = edits.last()?.content.end;
+        if source.get(..prefix)? != input.get(..prefix)? {
+            return None;
+        }
     }
 
     // The metadata pass omits the fence newline. The keep-chomp path may
@@ -106,7 +197,11 @@ fn repair_space_indented_tabs(
                 .strip_prefix(input)
                 .is_some_and(|tail| !tail.is_empty() && tail.bytes().all(|byte| byte == b' '));
     }
-    Some((repaired, rewrite(source, &edits, extend_last, |_| {})?))
+    Some(Repair {
+        input: repaired,
+        source: rewrite(source, &edits, extend_last, |_| {})?,
+        next,
+    })
 }
 
 fn restore_unrelated_tabs(input: &str, probe: &mut [u8], error_index: usize) -> bool {
@@ -274,11 +369,7 @@ fn rewrite(
 
 enum ScanFailure {
     Other,
-    BlockTab {
-        marker: usize,
-        tab: usize,
-        parent: usize,
-    },
+    BlockTab(BlockTab),
 }
 
 impl ScanFailure {
@@ -294,11 +385,11 @@ impl ScanFailure {
                 && CStr::from_ptr(raw.problem).to_bytes()
                     == b"found a tab character where an indentation space is expected"
             {
-                Self::BlockTab {
+                Self::BlockTab(BlockTab {
                     marker: raw.context_mark.index as usize,
                     tab: raw.problem_mark.index as usize,
                     parent,
-                }
+                })
             } else {
                 Self::Other
             }
@@ -355,17 +446,13 @@ fn scan_block_scalars(
 fn repair_equal_indent_tab(
     input: &str,
     source: &str,
-    offending_tab: usize,
-) -> Option<(String, String)> {
-    let Err(ScanFailure::BlockTab {
+    BlockTab {
         marker,
-        tab,
+        tab: offending_tab,
         parent,
-    }) = scan_block_scalars(input, |_, _| {})
-    else {
-        return None;
-    };
-    if tab != offending_tab || parent == 0 {
+    }: BlockTab,
+) -> Option<Repair> {
+    if parent == 0 {
         return None;
     }
     let (header, content) = implicit_block(input.get(marker..)?)?;
@@ -373,7 +460,7 @@ fn repair_equal_indent_tab(
     let mut end = content_start;
     let mut seen_tab = false;
     let mut comment_start = None;
-    let mut following_indent = 0;
+    let mut resume = None;
     for line in content.split_inclusive('\n') {
         let line_body = line.strip_suffix('\n').unwrap_or(line);
         let after_spaces = line_body.trim_start_matches(' ');
@@ -390,13 +477,21 @@ fn repair_equal_indent_tab(
             if !next_token.is_empty() {
                 comment_start = Some(end + line_body.len() - next_token.len());
             }
+        } else if seen_tab && spaces != 0 && after_spaces.starts_with('#') {
+            // Pi consumes the leading spaces before the comment with the tab
+            // run. Only an over-indented prefix contributes scalar content.
+            resume = Some(end + spaces);
+            if spaces <= parent {
+                break;
+            }
+            comment_start = resume;
         } else if !after_spaces.is_empty() {
             // Pi consumes a sibling's same-indent spaces with the tab run.
             // It lexes the sibling token from column zero.
             if spaces != 0 && (spaces != parent || after_spaces.starts_with('#')) {
                 return None;
             }
-            following_indent = spaces;
+            resume = Some(end + spaces);
             break;
         } else if !seen_tab && spaces > parent {
             return None;
@@ -409,7 +504,7 @@ fn repair_equal_indent_tab(
     if !seen_tab {
         return None;
     }
-    let resume = end + following_indent;
+    let resume = resume.unwrap_or(end);
     let (repaired, repaired_end) = lift_whitespace(
         input,
         marker,
@@ -419,10 +514,9 @@ fn repair_equal_indent_tab(
         comment_start,
     )?;
     let mut verified = false;
-    scan_block_scalars(&repaired, |span, indent| {
+    let scan = scan_block_scalars(&repaired, |span, indent| {
         verified |= span.start == marker && span.end == repaired_end && indent == parent;
-    })
-    .ok()?;
+    });
     if !verified {
         return None;
     }
@@ -432,9 +526,10 @@ fn repair_equal_indent_tab(
     {
         return None;
     }
-    Some((
-        repaired,
-        lift_whitespace(
+    let next = remaining_tab(&repaired, scan, repaired_end, true)?;
+    Some(Repair {
+        input: repaired,
+        source: lift_whitespace(
             source,
             marker,
             content_start..end.min(source.len()),
@@ -443,7 +538,8 @@ fn repair_equal_indent_tab(
             comment_start,
         )?
         .0,
-    ))
+        next,
+    })
 }
 
 fn lift_whitespace(
@@ -469,7 +565,9 @@ fn lift_whitespace(
         }
         lifted.push_str(line);
     }
-    if comment_start.is_some() && input.get(content.clone())?.ends_with('\n') {
+    if comment_start.is_some()
+        && (resume < content.end || input.get(content.clone())?.ends_with('\n'))
+    {
         lifted.push('\n');
     }
     let end = lifted.len();
@@ -489,11 +587,11 @@ fn repair_bare_root_tab(
     if input.as_bytes().get(offending_tab.checked_sub(1)?) != Some(&b'\n') {
         return None;
     }
-    let Err(ScanFailure::BlockTab {
+    let Err(ScanFailure::BlockTab(BlockTab {
         marker,
         tab,
         parent: 0,
-    }) = scan_block_scalars(input, |_, _| {})
+    })) = scan_block_scalars(input, |_, _| {})
     else {
         return None;
     };
@@ -509,8 +607,69 @@ fn repair_bare_root_tab(
         return None;
     }
 
+    lift_bare_root(input, source, marker, start)
+}
+
+fn repair_bare_root_text(input: &str, source: &str) -> Option<(String, String)> {
+    let node = bare_root_block(input)?;
+    // SAFETY: bare_root_block returned a scalar event, and event-owned tag
+    // bytes remain live while the event is retained.
+    unsafe {
+        let tag = node.0.data.scalar.tag;
+        if !tag.is_null() {
+            let tag = CStr::from_ptr(tag.cast()).to_bytes();
+            if !tag.starts_with(b"!")
+                && !matches!(tag, b"tag:yaml.org,2002:str" | b"tag:yaml.org,2002:binary")
+            {
+                return None;
+            }
+        }
+    }
+    let root = node.0.start_mark.index as usize..node.0.end_mark.index as usize;
+    let prefix = input.get(..root.end)?;
+    let rest = input.get(root.end..)?;
+    if !prefix.ends_with('\n')
+        || rest
+            .bytes()
+            .next()
+            .is_none_or(|byte| byte.is_ascii_whitespace() || byte == b'#')
+        || document_boundary(rest)
+    {
+        return None;
+    }
+
+    // The event may start at a tag or anchor on an earlier line. Scan this
+    // single prefix for the real block marker. Never try successive prefixes.
+    let mut marker = None;
+    scan_block_scalars(prefix, |span, parent| {
+        if parent == 0 && root.contains(&span.start) && span.end == root.end {
+            marker = Some(span.start);
+        }
+    })
+    .ok()?;
+    let marker = marker?;
+    let (header, _) = implicit_block(input.get(marker..)?)?;
+    let start = marker + header.len() + 1;
+    // Only a block cut off before its first content line is recoverable.
+    // A space-indented leading blank or real content sets a different indent.
+    if !input
+        .get(start..root.end)?
+        .bytes()
+        .all(|byte| byte == b'\n')
+    {
+        return None;
+    }
+    lift_bare_root(input, source, marker, start)
+}
+
+fn lift_bare_root(
+    input: &str,
+    source: &str,
+    marker: usize,
+    start: usize,
+) -> Option<(String, String)> {
     let mut end = start;
-    for line in content.split_inclusive('\n') {
+    for line in input.get(start..)?.split_inclusive('\n') {
         if document_boundary(line) {
             break;
         }
@@ -539,31 +698,23 @@ fn document_boundary(line: &str) -> bool {
 }
 
 fn is_bare_root_header(input: &str, marker: usize) -> bool {
-    let Some(mut parser) = Parser::new(input) else {
-        return false;
-    };
-    let Some(stream) = parser.next_event() else {
-        return false;
-    };
-    let Some(document) = parser.next_event() else {
-        return false;
-    };
-    let Some(node) = parser.next_event() else {
-        return false;
-    };
-    if stream.0.type_ != YAML_STREAM_START_EVENT
-        || document.0.type_ != YAML_DOCUMENT_START_EVENT
-        || node.0.type_ != YAML_SCALAR_EVENT
-        || node.0.start_mark.index as usize > marker
-        || node.0.end_mark.index as usize != input.len()
+    bare_root_block(input).is_some_and(|node| {
+        node.0.start_mark.index as usize <= marker && node.0.end_mark.index as usize == input.len()
+    })
+}
+
+fn bare_root_block(input: &str) -> Option<Event> {
+    let mut parser = Parser::new(input)?;
+    if parser.next_event()?.0.type_ != YAML_STREAM_START_EVENT
+        || parser.next_event()?.0.type_ != YAML_DOCUMENT_START_EVENT
     {
-        return false;
+        return None;
+    }
+    let node = parser.next_event()?;
+    if node.0.type_ != YAML_SCALAR_EVENT {
+        return None;
     }
     // SAFETY: the event type was checked before accessing the scalar union.
-    unsafe {
-        matches!(
-            node.0.data.scalar.style,
-            YAML_LITERAL_SCALAR_STYLE | YAML_FOLDED_SCALAR_STYLE
-        )
-    }
+    let style = unsafe { node.0.data.scalar.style };
+    matches!(style, YAML_LITERAL_SCALAR_STYLE | YAML_FOLDED_SCALAR_STYLE).then_some(node)
 }

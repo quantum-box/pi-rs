@@ -1459,15 +1459,19 @@ The SDK can also recover a whitespace-only block that starts with a tab at
 its nonzero parent indent. It verifies libyaml's failure position and lifts
 the whitespace under an explicit indent of one when the run ends at
 unindented input, a comment after the tab run, or the fence. A comment
-ends the run at its marker and the scalar retains the preceding tab and
-spaces under the original chomp mode. For a same-indent sibling, Pi consumes
+ends the run at its marker and the scalar retains whitespace under its
+original chomp mode. On a separate comment line, only spaces beyond the
+parent indent contribute to the scalar. For a same-indent sibling, Pi consumes
 the spaces before its token and the SDK resumes scanning it at column zero.
 The SDK checks the rewritten scalar's
 complete span and validates the document. Recovery applies when that block
-accounts for the frontmatter's tab-indentation failure. A bare document-root
-scalar can start its content with an unindented tab. The SDK verifies the
-header's root scalar event and preserves document boundaries for the final
-parse.
+accounts for the frontmatter's tab-indentation failure. One same-indent
+block can appear before, after, or between batches of space-indented blocks.
+Each transition checks the repaired token spans and the next scanner error.
+
+A bare document-root block scalar can start at column zero with text or a
+tab. The SDK verifies the root scalar event and scanner marks before lifting
+the content and keeps document boundaries visible to the final parse.
 
 After validation, the SDK uses libyaml scalar events for two metadata
 corrections. Untagged core numeric scalars such as `0123` and `1e999` do not

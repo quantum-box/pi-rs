@@ -738,10 +738,6 @@ fn deep_tab_recovery_preserves_the_block_end_and_invalid_indent() {
             "at line 3 column 11, while scanning a block scalar at line 1 column 14",
         ),
         (
-            "description: |-\n          \tfirst\nouter:\n  scalar: |\n  \t",
-            "at line 2 column 11, while scanning a block scalar at line 1 column 14",
-        ),
-        (
             "description: |-\n          \tfirst\nx: one\nx: two",
             "duplicate entry with key",
         ),
@@ -770,6 +766,21 @@ fn equal_indent_whitespace_tabs_match_nested_block_metadata() {
     for newline in ["\n", "\r\n", "\r"] {
         for (yaml, description, hint) in [
             ("outer:\n  value: &a |\n  \t\ndescription: *a", "\t\n", None),
+            (
+                "outer:\n  value: &a |\n  \t\n # note\ndescription: *a",
+                "\t\n",
+                None,
+            ),
+            (
+                "outer:\n  value: &a >-\n  \t\n  # note\n  sibling: yes\ndescription: *a",
+                "\t",
+                None,
+            ),
+            (
+                "outer:\n  value: &a |+\n  \t\n    # note\ndescription: *a",
+                "\t\n  \n",
+                None,
+            ),
             (
                 "outer:\n  value: &a |-\n  \t\n  description: *a",
                 "\t",
@@ -833,7 +844,7 @@ fn equal_indent_whitespace_tabs_match_nested_block_metadata() {
 }
 
 #[test]
-fn root_block_scalars_with_unindented_tab_content_load_the_template_body() {
+fn root_block_scalars_with_unindented_content_load_the_template_body() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("root-block.md");
     let grants = TemplateReadGrants {
@@ -841,6 +852,8 @@ fn root_block_scalars_with_unindented_tab_content_load_the_template_body() {
     };
     for yaml in [
         "|-\n\ttext",
+        "|-\nplain",
+        "!!str >+\n\nplain\n\tmore",
         ">+\n\n\ttext\n next",
         "# header\n&root |\n\t # scalar content\n  more",
         "|\n\ttext\n...",
@@ -855,6 +868,50 @@ fn root_block_scalars_with_unindented_tab_content_load_the_template_body() {
     }
 
     std::fs::write(&path, "---\n|\n\ttext\n...\nsecond: document\n---\nBody").unwrap();
+    assert!(grants.load().is_err());
+}
+
+#[test]
+fn mixed_indent_tab_blocks_recover_in_either_order() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("mixed-tabs.md");
+    let grants = TemplateReadGrants {
+        files: vec![path.clone()],
+    };
+    let equal = "outer:\n  value: &a |-\n  \t\ndescription: *a";
+    for indent in [1, 9, 10, 17] {
+        let positive = format!("argument-hint: >-\n{}\tliteral", " ".repeat(indent));
+        for yaml in [
+            format!("{equal}\n{positive}"),
+            format!("{positive}\n{equal}"),
+        ] {
+            std::fs::write(&path, format!("---\n{yaml}\n---\nBody")).unwrap();
+            let templates = grants
+                .load()
+                .unwrap_or_else(|err| panic!("{yaml:?}: {err}"));
+            assert_eq!(templates[0].description, "\t", "{yaml:?}");
+            assert_eq!(
+                templates[0].argument_hint.as_deref(),
+                Some("\tliteral"),
+                "{yaml:?}"
+            );
+        }
+    }
+
+    std::fs::write(
+        &path,
+        "---\ndescription: |-\n          \tfirst\nouter:\n  scalar: |\n  \t\n---\nBody",
+    )
+    .unwrap();
+    let templates = grants.load().unwrap();
+    assert_eq!(templates[0].description, "\tfirst");
+    assert_eq!(templates[0].argument_hint, None);
+
+    std::fs::write(
+        &path,
+        format!("---\n{equal}\nargument-hint: |\n  \tvalue\nx: 1\nx: 2\n---\nBody"),
+    )
+    .unwrap();
     assert!(grants.load().is_err());
 }
 
