@@ -24439,36 +24439,60 @@ impl Scheduler {
             return Err(Error::Failed);
         }
         let store = owner.store();
-        let snapshot = store.list_prefixes(&[
-            crate::task_store::PREFIX,
-            crate::ownership_edge::PREFIX,
-            b"runtime/conversation/",
-            crate::summary_store::PREFIX,
-        ])?;
         let mut records = Vec::new();
         let mut edges = Vec::new();
         let mut snapshots = HashMap::new();
         let mut summaries = Vec::new();
-        for (key, entry) in snapshot {
-            if key.starts_with(crate::task_store::PREFIX) {
-                records.push(
-                    crate::task_store::decode(&key, entry)
-                        .map_err(|e| Error::Invalid(format!("task list: {e}")))?,
-                );
-            } else if key.starts_with(crate::ownership_edge::PREFIX) {
-                edges.push(
-                    crate::ownership_edge::decode(&key, entry)
-                        .map_err(|e| Error::Invalid(format!("ownership edges: {e}")))?,
-                );
-            } else if key.starts_with(crate::summary_store::PREFIX) {
-                summaries.push(
-                    crate::summary_store::decode_entry(&key, entry)
-                        .map_err(|e| Error::Invalid(format!("summary idle lookup: {e}")))?,
-                );
-            } else {
-                snapshots.insert(key, entry);
-            }
-        }
+        let mut unfinished_summaries = 0usize;
+        let unlimited = i64::MAX as usize;
+        store.visit_prefixes_bounded(
+            &[
+                (crate::task_store::PREFIX, unlimited, unlimited),
+                (crate::ownership_edge::PREFIX, unlimited, unlimited),
+                (b"runtime/conversation/", unlimited, unlimited),
+                (
+                    crate::summary_store::PREFIX,
+                    crate::summary_store::PREFIX.len() + 16,
+                    crate::summary_store::MAX_DISCOVERY_RECORD_BYTES,
+                ),
+            ],
+            |key, entry| -> Result<(), Error> {
+                if key.starts_with(crate::task_store::PREFIX) {
+                    records.push(
+                        crate::task_store::decode(&key, entry)
+                            .map_err(|e| Error::Invalid(format!("task list: {e}")))?,
+                    );
+                } else if key.starts_with(crate::ownership_edge::PREFIX) {
+                    edges.push(
+                        crate::ownership_edge::decode(&key, entry)
+                            .map_err(|e| Error::Invalid(format!("ownership edges: {e}")))?,
+                    );
+                } else if key.starts_with(crate::summary_store::PREFIX) {
+                    let summary = crate::summary_store::decode_entry(&key, entry)
+                        .map_err(|e| Error::Invalid(format!("summary idle lookup: {e}")))?;
+                    let terminal = summary
+                        .operation
+                        .is_terminal_for_scan()
+                        .map_err(|e| Error::Invalid(format!("summary idle lookup: {e}")))?;
+                    if !terminal {
+                        unfinished_summaries += 1;
+                        if unfinished_summaries > crate::summary_store::MAX_DISCOVERY_OPERATIONS {
+                            return Err(Error::Invalid("summary idle lookup: limit".into()));
+                        }
+                    }
+                    let worker_live = self
+                        .summary_tasks
+                        .get(&summary.operation.id())
+                        .is_some_and(|task| !task.join.is_finished());
+                    if !terminal || worker_live {
+                        summaries.push(summary);
+                    }
+                } else {
+                    snapshots.insert(key, entry);
+                }
+                Ok(())
+            },
+        )?;
         let by_id: HashMap<_, _> = records.iter().map(|r| (r.task.id(), r)).collect();
         let all_roots = root.is_none();
         let mut conversations = VecDeque::new();

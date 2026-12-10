@@ -2133,6 +2133,59 @@ impl Store {
         .collect()
     }
 
+    /// Visit each prefix in key order under one read snapshot. The callback
+    /// must not re-enter this Store. Key and value lengths are checked before
+    /// allocation. Prefix limits and retained results are controlled by callers.
+    pub fn visit_prefixes_bounded<E>(
+        &self,
+        prefixes: &[(&[u8], usize, usize)],
+        mut visit: impl FnMut(Vec<u8>, Entry) -> Result<(), E>,
+    ) -> Result<(), E>
+    where
+        E: From<Error>,
+    {
+        let mut conn = self
+            .connection
+            .lock()
+            .map_err(|_| E::from(Error::LockPoisoned))?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(|e| E::from(Error::from(e)))?;
+        for &(prefix, max_key_bytes, max_value_bytes) in prefixes {
+            if prefix.is_empty() || max_key_bytes < prefix.len() || max_value_bytes == 0 {
+                return Err(Error::InvalidSnapshot.into());
+            }
+            let key_cap =
+                i64::try_from(max_key_bytes).map_err(|_| E::from(Error::InvalidSnapshot))?;
+            let value_cap =
+                i64::try_from(max_value_bytes).map_err(|_| E::from(Error::InvalidSnapshot))?;
+            let end = prefix_end(prefix);
+            let sql = if end.is_some() {
+                "SELECT CASE WHEN length(key)<=?3 THEN key END, CASE WHEN length(value)<=?4 THEN value END, version FROM durable_store_entries WHERE key>=?1 AND key<?2 ORDER BY key"
+            } else {
+                "SELECT CASE WHEN length(key)<=?3 THEN key END, CASE WHEN length(value)<=?4 THEN value END, version FROM durable_store_entries WHERE key>=?1 AND ?2 IS NULL ORDER BY key"
+            };
+            let mut stmt = tx.prepare(sql).map_err(|e| E::from(Error::from(e)))?;
+            let mut rows = stmt
+                .query(params![prefix, end, key_cap, value_cap])
+                .map_err(|e| E::from(Error::from(e)))?;
+            while let Some(row) = rows.next().map_err(|e| E::from(Error::from(e)))? {
+                let key = row
+                    .get::<_, Option<Vec<u8>>>(0)
+                    .map_err(|e| E::from(Error::from(e)))?
+                    .ok_or_else(|| E::from(Error::InvalidSnapshot))?;
+                let value = row
+                    .get::<_, Option<Vec<u8>>>(1)
+                    .map_err(|e| E::from(Error::from(e)))?
+                    .ok_or_else(|| E::from(Error::InvalidSnapshot))?;
+                let version = row.get(2).map_err(|e| E::from(Error::from(e)))?;
+                visit(key, Entry { value, version })?;
+            }
+        }
+        tx.commit().map_err(|e| E::from(Error::from(e)))?;
+        Ok(())
+    }
+
     /// Read multiple key ranges from one SQLite snapshot.
     pub fn list_prefixes(&self, prefixes: &[&[u8]]) -> Result<Vec<(Vec<u8>, Entry)>, Error> {
         let mut conn = self.connection.lock().map_err(|_| Error::LockPoisoned)?;
@@ -3367,6 +3420,56 @@ fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod document_history_tests {
     use super::*;
+
+    #[test]
+    fn streaming_prefixes_share_snapshot_during_concurrent_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let store = Store::open(&path).unwrap();
+        let other = Store::open(&path).unwrap();
+        store
+            .commit(
+                &[],
+                &[
+                    Mutation::Put {
+                        key: b"a/one".to_vec(),
+                        value: b"old-a".to_vec(),
+                    },
+                    Mutation::Put {
+                        key: b"b/two".to_vec(),
+                        value: b"old-b".to_vec(),
+                    },
+                ],
+            )
+            .unwrap();
+        let mut seen = Vec::new();
+        store
+            .visit_prefixes_bounded(
+                &[(b"a/", 64, 64), (b"b/", 64, 64)],
+                |key, entry| -> Result<(), Error> {
+                    if key == b"a/one" {
+                        other.commit(
+                            &[],
+                            &[Mutation::Put {
+                                key: b"b/two".to_vec(),
+                                value: b"new-b".to_vec(),
+                            }],
+                        )?;
+                    }
+                    seen.push((key, entry.value));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            seen,
+            vec![
+                (b"a/one".to_vec(), b"old-a".to_vec()),
+                (b"b/two".to_vec(), b"old-b".to_vec())
+            ]
+        );
+        assert_eq!(store.get(b"b/two").unwrap().unwrap().value, b"new-b");
+    }
 
     #[test]
     fn scoped_read_limits_cover_pages_and_restore_out_of_order() {
