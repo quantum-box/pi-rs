@@ -56,6 +56,37 @@ is held in memory and is not written to the journal. The application controls
 the gateway URL and credentials and must arrange CORS; Fetch omits ambient
 cookies and rejects redirects.
 
+## Host-supplied provider connections
+
+Use `open_with_fetch` to give one session a provider adapter that implements its
+gateway protocol. The adapter receives a Fetch `Request` and returns a
+`Response` or a promise for one. It can translate to a provider API, forward to
+a gateway, or run a browser-local model.
+
+```js
+const fetchForModel = async request => {
+  const input = await request.json();
+  const result = await callProvider(input, request.signal); // Host adapter
+  return Response.json(result); // { text, calls? }
+};
+const session = await BrowserSession.open_with_fetch(
+  'chat-1', new URL('/model-gateway', location.href).href,
+  'model-name', '', 120000, fetchForModel,
+);
+```
+
+The SDK supplies the normal POST body, optional bearer header, and abort signal
+to the adapter. Pass that signal through to any underlying request or model run.
+The callback is retained in memory for the session. The SDK's body and response
+limits still apply at the callback boundary. The adapter controls its own
+provider calls and must arrange CORS, enforce any provider-specific limits,
+and keep service credentials at the backend for production use. Browser
+sign-in flows and native provider clients require a backend or host integration.
+`open_demo_with_fetch` provides the same adapter hook with the demonstration
+tool enabled. See the [browser preview adapters](../examples/browser-preview/tachyon-gateway.mjs)
+for working examples of OpenAI Responses, Tachyon Model Gateway, Ollama, and a
+browser-local model.
+
 ## Image prompts
 
 Pass a JavaScript array of image objects to `prompt_with_images(text, images)`.
@@ -142,10 +173,10 @@ response bodies or request URLs.
 
 Normal sessions have no built-in tools. `BrowserSession.open_demo` registers
 the side-effect-free `add_numbers` demo tool. The browser host currently provides
-no custom tool execution, extensions, provider-specific adapters, streaming UI
+no custom tool execution, extensions, built-in provider clients, streaming UI
 events, image tool results, or native filesystem and process access. The browser
 Fetch adapter enforces an 8 MiB request body and a 16 MiB response limit.
-Integration tests use a local mock gateway. They cover page reload and resuming
+Integration tests use a local mock gateway and isolated session adapters. They cover page reload and resuming
 an interrupted run with `resume()`. Chrome tests also cover image prompts and
 branch navigation. The build flags select browser randomness for the
 single-threaded `wasm32-unknown-unknown` target.
