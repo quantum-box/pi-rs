@@ -1505,6 +1505,7 @@ struct View {
     async_transitions: bool,
     pending_transition: Option<std::sync::mpsc::Receiver<Result<Cli>>>,
     regular: RegularState,
+    active_hotkeys: Option<String>,
     detected_hyperlinks: Cell<Option<bool>>,
     graphics: Renderer,
     dialogs: std::collections::VecDeque<crate::ui::dialog::Dialog>,
@@ -5920,7 +5921,13 @@ fn slash(
     let rest = rest.trim();
     match name {
         "/help" => view.append(HELP),
-        "/hotkeys" => view.append(&Keys::load()?.describe()),
+        "/hotkeys" => {
+            let description = match &view.active_hotkeys {
+                Some(description) => description.clone(),
+                None => Keys::load_with_warning()?.0.describe(),
+            };
+            view.append(&description);
+        }
         "/session" => {
             let session = Session::snapshot(&args.session)?;
             view.append(&serde_json::to_string_pretty(&sessions::summary(
@@ -6969,7 +6976,7 @@ pub(super) fn select_startup_session(args: &mut Cli) -> Result<Option<PathBuf>> 
         Hide
     )?;
     screen.input = Some(crate::ui::input::Reader::new_for_handoff()?);
-    let keys = Keys::load()?;
+    let (keys, _) = Keys::load_with_warning()?;
     let mut theme = startup_picker_theme(args)?;
     let mut view = View::default();
     slash("/resume", args, &mut view, None)?;
@@ -7125,7 +7132,11 @@ pub(super) async fn run(
     {
         slash("/resume", &mut args, &mut view, None)?;
     }
-    let mut keys = Keys::load()?;
+    let (mut keys, keybindings_warning) = Keys::load_with_warning()?;
+    view.active_hotkeys = Some(keys.describe());
+    if let Some(warning) = keybindings_warning {
+        view.append(&format!("Warning: {warning}"));
+    }
     let mut _terminal = Some(Terminal::enter(
         args.tui_mode,
         view.graphics.cleanup(),
@@ -9433,9 +9444,11 @@ pub(super) async fn run(
                             }
                             view.resources = super::resources::Resources::load(&args)?;
                             args.theme_paths = view.resources.themes.clone();
-                            match Keys::load() {
-                                Ok(next) => keys = next,
-                                Err(error) => view.append(&error.to_string()),
+                            let (next, warning) = Keys::load_with_warning()?;
+                            keys = next;
+                            view.active_hotkeys = Some(keys.describe());
+                            if let Some(warning) = warning {
+                                view.append(&format!("Warning: {warning}"));
                             }
                             match load_resolved_theme(
                                 args.theme_setting().unwrap_or("system"),
@@ -12807,6 +12820,24 @@ fn clear_editor_or_exit(view: &mut View, last_clear: &mut Option<Instant>, now: 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hotkeys_describes_active_bindings_instead_of_reloading_the_file() {
+        use super::*;
+        use clap::Parser;
+
+        let mut args = Cli::parse_from(["pi"]);
+        let mut keys = Keys::default();
+        keys.set_test_binding("app.exit", "ctrl+q");
+        let mut view = View {
+            active_hotkeys: Some(keys.describe()),
+            ..View::default()
+        };
+        slash("/hotkeys", &mut args, &mut view, None).unwrap();
+        assert!(view.lines.iter().any(|entry| matches!(entry,
+            Entry::Notice(text) if text.contains("Ctrl+Q  Exit when editor is empty")
+                && !text.contains("Ctrl+D  Exit when editor is empty"))));
+    }
+
     #[test]
     fn editor_component_preserves_expanded_draft_and_open_dialog() {
         use super::*;

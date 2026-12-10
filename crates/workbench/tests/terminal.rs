@@ -720,6 +720,270 @@ fn spawn_child_pty(command: &mut Command) -> (File, File, Process) {
     (master, slave, process)
 }
 
+fn durable_delayed_history_preserves_messages_and_startup_warning() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for (mode, invalid_keys, legacy) in [
+        ("regular", true, false),
+        ("regular", false, false),
+        ("fullscreen", true, false),
+        ("regular", true, true),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            home.join("keybindings.json"),
+            if invalid_keys { "[]" } else { "{}" },
+        )
+        .unwrap();
+        std::fs::write(
+            home.join("settings.json"),
+            serde_json::json!({"tuiMode": mode, "quietStartup": true, "theme": "dark"}).to_string(),
+        )
+        .unwrap();
+        let binary = root.path().join("pi");
+        std::fs::copy(env!("CARGO_BIN_EXE_pi"), &binary).unwrap();
+        let companion = root.path().join("pi-rs-durable");
+        std::fs::write(&companion, r##"#!/usr/bin/env python3
+import json, os, sys, time
+for line in sys.stdin:
+    request = json.loads(line)
+    if request['type'] == 'get_state':
+        print(json.dumps({'type':'response','command':'get_state','success':True,'data':{'sessionId':'00000000-0000-0000-0000-000000000001'}}), flush=True)
+        open(os.environ['TEST_STATE_READY'], 'w').close()
+    elif request['type'] == 'get_messages':
+        live = {'role':'user','content':[{'type':'text','text':'LIVE_OVERLAP'}]}
+        assistant = {'role':'assistant','content':[{'type':'text','text':'ASSISTANT_HISTORY'}],'timestamp':0,'stopReason':'stop'}
+        legacy = os.environ['TEST_LEGACY'] == '1'
+        print(json.dumps({'type':'message_end','message':assistant,**({} if legacy else {'durableCommitted':True,'durableAssistantEventSequence':1})}), flush=True)
+        print(json.dumps({'type':'message_start','message':live,**({} if legacy else {'durableUserEventSequence':1})}), flush=True)
+        if not legacy:
+            print(json.dumps({'type':'message_start','message':live,'durableUserEventSequence':2}), flush=True)
+        while not os.path.exists(os.environ['TEST_RELEASE_HISTORY']):
+            time.sleep(0.01)
+        data = {'messages':[{'role':'user','content':[{'type':'text','text':'FIRST_HISTORY'}]},{'role':'user','content':[{'type':'text','text':'SECOND_HISTORY'}]},{'role':'user','content':[{'type':'text','text':'THIRD_HISTORY'}]}, assistant, {'role':'toolResult'}, live]}
+        post = {'role':'user','content':[{'type':'text','text':'AFTER_SNAPSHOT'}]}
+        answer = {'role':'assistant','content':[{'type':'text','text':'LATE_ANSWER'}],'timestamp':0,'stopReason':'stop'}
+        if not legacy:
+            data['durableUserEventWatermark'] = 1
+            data['durableAssistantEventWatermark'] = 1
+            data['durablePendingVisibleInputIds'] = ['00000000-0000-0000-0000-000000000002']
+            data['messages'].append(post)
+            data['messages'].append(answer)
+            occurrence_answer = {'role':'assistant','content':[{'type':'text','text':'OCCURRENCE_ANSWER'}],'durableMessageId':'00000000-0000-0000-0000-000000000006'}
+            data['messages'].append(occurrence_answer)
+            data['durablePendingVisibleAnswerIds'] = ['00000000-0000-0000-0000-000000000004']
+        print(json.dumps({'type':'response','command':'get_messages','success':True,'data':data}), flush=True)
+        if not legacy:
+            print(json.dumps({'type':'message_start','message':post,'durableUserEventSequence':3,'durableSubmissionId':'00000000-0000-0000-0000-000000000002'}), flush=True)
+            print(json.dumps({'type':'message_start','message':post,'durableUserEventSequence':4,'durableSubmissionId':'00000000-0000-0000-0000-000000000003'}), flush=True)
+            print(json.dumps({'type':'message_end','message':answer,'durableCommitted':True,'durableAnswerId':'00000000-0000-0000-0000-000000000004'}), flush=True)
+            print(json.dumps({'type':'message_end','message':answer,'durableCommitted':True,'durableAnswerId':'00000000-0000-0000-0000-000000000005'}), flush=True)
+            print(json.dumps({'type':'message_end','message':occurrence_answer,'durableCommitted':True,'durableAssistantEventSequence':2}), flush=True)
+            occurrence_answer['durableMessageId'] = '00000000-0000-0000-0000-000000000007'
+            print(json.dumps({'type':'message_end','message':occurrence_answer,'durableCommitted':True,'durableAssistantEventSequence':3}), flush=True)
+"##).unwrap();
+        std::fs::set_permissions(&companion, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let gate = root.path().join("release");
+        let ready = root.path().join("state-ready");
+        let mut command = Command::new(binary);
+        command
+            .current_dir(root.path())
+            .env("PI_RS_HOME", &home)
+            .env("TERM", "xterm-256color")
+            .env("TEST_STATE_READY", &ready)
+            .env("TEST_RELEASE_HISTORY", &gate)
+            .env("TEST_LEGACY", if legacy { "1" } else { "0" })
+            .args(["--durable", "--tui"]);
+        let (mut master, _process) = spawn_capability_test_terminal(&mut command);
+        output_until(&mut master, |text| {
+            let ready = (!invalid_keys || text.contains("Invalid keybindings file"))
+                && text.contains("Durable session ID 00000000-0000-0000-0000-000000000001");
+            if ready && mode == "regular" {
+                assert!(!text.contains("\x1b[3J"), "scrollback cleared: {text:?}");
+                assert!(
+                    !text.contains("LIVE_OVERLAP"),
+                    "live message preceded history: {text:?}"
+                );
+                assert_eq!(
+                    text.matches("Invalid keybindings file").count(),
+                    usize::from(invalid_keys)
+                );
+            }
+            ready
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(ready.exists(), "mock companion did not return state");
+        std::fs::write(&gate, b"go").unwrap();
+        output_until(&mut master, |text| {
+            if mode == "regular" {
+                assert!(!text.contains("\x1b[3J"), "scrollback cleared: {text:?}");
+                assert!(
+                    !text.contains("Invalid keybindings file"),
+                    "warning repeated: {text:?}"
+                );
+            }
+            let complete = [
+                "FIRST_HISTORY",
+                "SECOND_HISTORY",
+                "THIRD_HISTORY",
+                "ASSISTANT_HISTORY",
+                "LIVE_OVERLAP",
+            ]
+            .iter()
+            .all(|part| text.contains(part))
+                && text.matches("LIVE_OVERLAP").count() >= 2
+                && text.matches("ASSISTANT_HISTORY").count() >= if legacy { 2 } else { 1 }
+                && (legacy || text.matches("AFTER_SNAPSHOT").count() >= 2)
+                && (legacy || text.matches("LATE_ANSWER").count() >= 2)
+                && (legacy || text.matches("OCCURRENCE_ANSWER").count() >= 2)
+                && (mode != "fullscreen" || text.contains("Invalid keybindings file"));
+            if complete && mode == "fullscreen" {
+                assert_eq!(
+                    text.matches("Invalid keybindings file").count(),
+                    1,
+                    "{text}"
+                );
+            }
+            if complete {
+                assert_eq!(text.matches("LIVE_OVERLAP").count(), 2, "{text}");
+                assert_eq!(
+                    text.matches("ASSISTANT_HISTORY").count(),
+                    if legacy { 2 } else { 1 },
+                    "{text}"
+                );
+                if !legacy {
+                    assert_eq!(text.matches("AFTER_SNAPSHOT").count(), 2, "{text}");
+                    assert_eq!(text.matches("LATE_ANSWER").count(), 2, "{text}");
+                    assert_eq!(text.matches("OCCURRENCE_ANSWER").count(), 2, "{text}");
+                }
+                assert!(
+                    text.find("THIRD_HISTORY") < text.find("ASSISTANT_HISTORY")
+                        && text.find("ASSISTANT_HISTORY") < text.find("LIVE_OVERLAP"),
+                    "{text}"
+                );
+            }
+            complete
+        });
+    }
+}
+
+fn durable_empty_snapshot_keeps_overtaking_events() {
+    use std::os::unix::fs::PermissionsExt;
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("keybindings.json"), "[]").unwrap();
+        std::fs::write(
+            home.join("settings.json"),
+            serde_json::json!({"tuiMode":mode,"quietStartup":true,"theme":"dark"}).to_string(),
+        )
+        .unwrap();
+        let binary = root.path().join("pi");
+        std::fs::copy(env!("CARGO_BIN_EXE_pi"), &binary).unwrap();
+        let companion = root.path().join("pi-rs-durable");
+        std::fs::write(&companion, r##"#!/usr/bin/env python3
+import json, os, sys, time
+for line in sys.stdin:
+    request = json.loads(line)
+    if request['type'] == 'get_state':
+        print(json.dumps({'type':'response','command':'get_state','success':True,'data':{'sessionId':'00000000-0000-0000-0000-000000000001'}}), flush=True)
+    elif request['type'] == 'get_messages':
+        print(json.dumps({'type':'message_start','message':{'role':'user','content':[{'type':'text','text':'OVERTAKE_USER'}]},'durableUserEventSequence':1}), flush=True)
+        print(json.dumps({'type':'message_end','message':{'role':'assistant','content':[{'type':'text','text':'OVERTAKE_ANSWER'}]},'durableCommitted':True,'durableAssistantEventSequence':1}), flush=True)
+        while not os.path.exists(os.environ['TEST_RELEASE_HISTORY']): time.sleep(0.01)
+        print(json.dumps({'type':'response','command':'get_messages','success':True,'data':{'messages':[],'durableUserEventWatermark':0,'durableAssistantEventWatermark':0}}), flush=True)
+"##).unwrap();
+        std::fs::set_permissions(&companion, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let gate = root.path().join("release");
+        let mut command = Command::new(binary);
+        command
+            .current_dir(root.path())
+            .env("PI_RS_HOME", &home)
+            .env("TERM", "xterm-256color")
+            .env("TEST_RELEASE_HISTORY", &gate)
+            .args(["--durable", "--tui"]);
+        let (mut master, _process) = spawn_capability_test_terminal(&mut command);
+        output_until(&mut master, |text| {
+            text.contains("Invalid keybindings file")
+                && text.contains("Durable session ID 00000000-0000-0000-0000-000000000001")
+        });
+        std::fs::write(&gate, b"go").unwrap();
+        output_until(&mut master, |text| {
+            let complete = text.contains("OVERTAKE_USER") && text.contains("OVERTAKE_ANSWER");
+            if complete {
+                assert_eq!(text.matches("OVERTAKE_USER").count(), 1, "{text}");
+                assert_eq!(text.matches("OVERTAKE_ANSWER").count(), 1, "{text}");
+                assert!(
+                    text.find("OVERTAKE_USER") < text.find("OVERTAKE_ANSWER"),
+                    "{text}"
+                );
+                if mode == "regular" {
+                    assert!(!text.contains("\x1b[3J"), "{text:?}");
+                }
+            }
+            complete
+        });
+    }
+}
+
+fn hotkeys_keeps_active_bindings_until_reload() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let path = home.join("keybindings.json");
+    std::fs::write(&path, r#"{"app.exit":"ctrl+q"}"#).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+    command
+        .current_dir(root.path())
+        .env("PI_RS_HOME", &home)
+        .env("TERM", "xterm-256color")
+        .args([
+            "--offline",
+            "--no-trust",
+            "--no-mcp",
+            "--no-extensions",
+            "--no-session",
+            "--mode",
+            "text",
+            "--tui-mode",
+            "regular",
+        ]);
+    let (mut master, _process) = spawn_capability_test_terminal(&mut command);
+    output_until(&mut master, |text| text.contains("Enter to send"));
+    std::fs::write(&path, "[]").unwrap();
+    master.write_all(b"/hotkeys\r").unwrap();
+    output_until(&mut master, |text| {
+        let Some(index) = text.find("Exit when editor is empty") else {
+            return false;
+        };
+        let line = &text[..index];
+        let line = line.rsplit(['\r', '\n']).next().unwrap_or(line);
+        assert!(line.contains("Ctrl+Q"), "{line:?}");
+        assert!(!line.contains("Ctrl+D"), "{line:?}");
+        true
+    });
+    std::fs::write(&path, r#"{"app.exit":"ctrl+q","app.clear":42}"#).unwrap();
+    master.write_all(b"/reload\r").unwrap();
+    output_until(&mut master, |text| text.contains("Reloaded settings"));
+    master.write_all(b"/hotkeys\r").unwrap();
+    output_until(&mut master, |text| {
+        let Some(index) = text.find("Exit when editor is empty") else {
+            return false;
+        };
+        let line = &text[..index];
+        let line = line.rsplit(['\r', '\n']).next().unwrap_or(line);
+        assert!(line.contains("Ctrl+Q"), "{line:?}");
+        assert!(!line.contains("Ctrl+D"), "{line:?}");
+        true
+    });
+}
+
 fn explicit_text_mode_opens_interactive_terminal() {
     let root = tempfile::tempdir().unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
@@ -9325,6 +9589,9 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         terminal_streams_live_output_after_rejecting_prestart_summary,
         rpc_prestart_abort_during_agent_start_hook_reports_no_agent_lifecycle,
         agent_start_fixture_process,
+        durable_delayed_history_preserves_messages_and_startup_warning,
+        durable_empty_snapshot_keeps_overtaking_events,
+        hotkeys_keeps_active_bindings_until_reload,
         explicit_text_mode_opens_interactive_terminal,
         auth_login_uses_a_hidden_prompt_and_saves_the_selected_endpoint,
         auth_login_sigint_exits_while_waiting_for_browser_authorization,
