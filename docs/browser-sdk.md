@@ -72,8 +72,22 @@ branch while the old branch remains available in the tree. The selected head
 and all branches persist when the session reopens.
 
 Navigate while the session is idle. A call rejects if the session is busy or
-closed, or if the journal cannot navigate to the chosen entry. The browser API
-does not expose branch summaries, labels, or forks into a new session key.
+closed, or if the journal cannot navigate to the chosen entry. Branch summaries
+and labels are outside the browser API.
+
+`await session.fork(id, newKey)` creates a separate session from the path
+before a selected user entry and returns its text for editing. Pass `'at'` as
+the third argument to include the selected entry and receive `undefined`. The
+source session stays open with its active branch. The new key must be unused.
+After the call resolves, open it with `BrowserSession.open(newKey, ...)` and
+provide its gateway and credentials. Use `open_demo` when the fork needs the
+demo tool.
+
+A fork commits the complete selected path in one storage write while holding
+the destination Web Lock. It has a new session identity, with record IDs
+scoped to the fork.
+Invalid selections, occupied keys and quota errors reject. The browser store
+rejects snapshots that require auxiliary record metadata.
 
 ## Gateway protocol and current limits
 
