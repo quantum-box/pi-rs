@@ -3252,6 +3252,42 @@ fn session_labels_follow_visible_entries_and_current_bookmarks_at_a_historical_f
     let full_labels = harness
         .session_labels(&harness.session_entries_start(full_fork).unwrap())
         .unwrap();
+    let mut cursor = Some(harness.session_entries_start(full_fork).unwrap());
+    let mut inherited_record_visible = false;
+    while let Some(position) = cursor {
+        let page = harness
+            .session_entries(&position, std::num::NonZeroUsize::new(64).unwrap())
+            .unwrap();
+        inherited_record_visible |= page.entries.iter().any(|entry| entry.id() == first_change);
+        cursor = page.older;
+    }
+    assert!(inherited_record_visible);
+    let nested = harness.fork_by_entry_id(full_fork, first_change).unwrap();
+    harness
+        .set_session_label(full_fork, first_change, Some("label on inherited record"))
+        .unwrap();
+    assert!(
+        harness
+            .session_labels(&harness.session_entries_start(full_fork).unwrap())
+            .unwrap()
+            .iter()
+            .any(|entry| entry.target_id == first_change)
+    );
+    let after_relabel = harness.fork(full_fork).unwrap();
+    assert!(
+        harness
+            .session_labels(&harness.session_entries_start(after_relabel).unwrap())
+            .unwrap()
+            .iter()
+            .all(|entry| entry.target_id != first_change)
+    );
+    assert!(
+        harness
+            .session_labels(&harness.session_entries_start(nested).unwrap())
+            .unwrap()
+            .iter()
+            .all(|entry| entry.target_id != first_change)
+    );
     assert!(
         !full_labels
             .iter()

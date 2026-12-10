@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 
 use pi_rs::{Error, Result};
 
+mod scalar_events;
+
 const MAX_FILES: usize = 128;
 const MAX_DIRECTORY_ENTRIES: usize = 4096;
 const MAX_TOTAL_BYTES: usize = 4 * 1024 * 1024;
@@ -126,16 +128,10 @@ fn parse_template(path: &Path, name: &str, text: &str) -> Result<PromptTemplate>
         let yaml = yaml_at_fence(normalized.get(4..=end).unwrap_or_default());
         let value: serde_yaml::Value = serde_yaml::from_str(&yaml)
             .map_err(|error| Error::Config(format!("invalid template frontmatter: {error}")))?;
-        description = value
-            .get("description")
-            .and_then(|v| v.as_str())
-            .filter(|v| !v.is_empty())
-            .map(str::to_owned);
-        argument_hint = value
-            .get("argument-hint")
-            .and_then(|v| v.as_str())
-            .filter(|v| !v.is_empty())
-            .map(str::to_owned);
+        let [description_adjustment, hint_adjustment] =
+            scalar_events::adjustments(normalized.get(4..end).unwrap_or_default());
+        description = template_metadata(&value, "description", description_adjustment);
+        argument_hint = template_metadata(&value, "argument-hint", hint_adjustment);
         normalized[end + 4..].trim_matches(is_js_space).to_owned()
     } else {
         normalized
@@ -160,6 +156,33 @@ fn parse_template(path: &Path, name: &str, text: &str) -> Result<PromptTemplate>
         body,
         path: path.to_owned(),
     })
+}
+
+fn template_metadata(
+    value: &serde_yaml::Value,
+    field: &str,
+    adjustment: Option<scalar_events::Adjustment<'_>>,
+) -> Option<String> {
+    let value = value.get(field)?;
+    match adjustment {
+        Some(scalar_events::Adjustment::NonString) => None,
+        Some(scalar_events::Adjustment::RadixString(text)) if value.is_number() => {
+            Some(text.to_owned())
+        }
+        Some(scalar_events::Adjustment::BlankLines(count)) if value.is_string() => {
+            Some("\n".repeat(count))
+        }
+        Some(scalar_events::Adjustment::DropFenceNewline { decoded })
+            if value.as_str().and_then(|text| text.strip_suffix('\n'))
+                == Some(decoded.as_str()) =>
+        {
+            Some(decoded)
+        }
+        _ => value
+            .as_str()
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned),
+    }
 }
 
 fn without_bom(text: &str) -> &str {
