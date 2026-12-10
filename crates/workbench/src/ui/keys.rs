@@ -191,37 +191,50 @@ impl Keys {
         }
         Ok(bindings)
     }
-    pub fn load() -> Result<Self> {
+    fn load_from_path(path: &std::path::Path) -> Result<Self> {
         let mut bindings = Self::defaults()?;
-        let custom =
-            crate::config::read_object(&crate::config::agent_dir().join("keybindings.json"))?;
+        let custom = crate::config::read_object(path)?;
         for (action, value) in custom.as_object().expect("object") {
             if action == "$schema" {
                 continue;
             }
             let values = match value {
                 Value::String(key) => vec![key.as_str()],
-                Value::Array(keys) => keys
-                    .iter()
-                    .map(|v| {
-                        v.as_str().ok_or_else(|| {
-                            Error::Config(format!("keybinding {action} must contain strings"))
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?,
-                _ => {
-                    return Err(Error::Config(format!(
-                        "keybinding {action} must be a string or array"
-                    )));
+                Value::Array(keys) => {
+                    let Some(values) = keys.iter().map(Value::as_str).collect::<Option<Vec<_>>>()
+                    else {
+                        continue;
+                    };
+                    values
                 }
+                _ => continue,
             };
-            bindings.insert(
-                action.clone(),
-                values.into_iter().map(parse).collect::<Result<Vec<_>>>()?,
-            );
+            let Ok(parsed) = values.into_iter().map(parse).collect::<Result<Vec<_>>>() else {
+                continue;
+            };
+            bindings.insert(action.clone(), parsed);
         }
         Ok(Self { bindings })
     }
+    pub fn load_with_warning() -> Result<(Self, Option<String>)> {
+        Self::load_from_path_with_warning(&crate::config::agent_dir().join("keybindings.json"))
+    }
+
+    fn load_from_path_with_warning(path: &std::path::Path) -> Result<(Self, Option<String>)> {
+        match Self::load_from_path(path) {
+            Ok(keys) => Ok((keys, None)),
+            Err(error) => Ok((
+                Self {
+                    bindings: Self::defaults()?,
+                },
+                Some(format!(
+                    "Invalid keybindings file {}: {error}",
+                    path.display()
+                )),
+            )),
+        }
+    }
+
     pub fn matches(&self, action: &str, key: KeyEvent) -> bool {
         let key = normalize(key);
         self.bindings.get(action).is_some_and(|keys| {
@@ -515,6 +528,29 @@ pub(super) fn parse(text: &str) -> Result<KeyEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn invalid_keybindings_warn_and_reload_recovers_with_bom() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keybindings.json");
+        for invalid in [r#"{"app.exit": ["ctrl+q"],}"#, "[]"] {
+            std::fs::write(&path, invalid).unwrap();
+            let (keys, warning) = Keys::load_from_path_with_warning(&path).unwrap();
+            assert!(keys.matches("app.exit", parse("ctrl+d").unwrap()));
+            assert!(!keys.matches("app.exit", parse("ctrl+q").unwrap()));
+            assert!(warning.unwrap().contains(&path.display().to_string()));
+        }
+        std::fs::write(&path, r#"{"app.exit":"ctrl+q","app.clear":42}"#).unwrap();
+        let (keys, warning) = Keys::load_from_path_with_warning(&path).unwrap();
+        assert!(warning.is_none());
+        assert!(keys.matches("app.exit", parse("ctrl+q").unwrap()));
+        assert!(!keys.matches("app.exit", parse("ctrl+d").unwrap()));
+        std::fs::write(&path, b"\xef\xbb\xbf{\"app.exit\":\"ctrl+q\"}").unwrap();
+        let (keys, warning) = Keys::load_from_path_with_warning(&path).unwrap();
+        assert!(warning.is_none());
+        assert!(keys.matches("app.exit", parse("ctrl+q").unwrap()));
+        assert!(!keys.matches("app.exit", parse("ctrl+d").unwrap()));
+    }
+
     #[test]
     fn parses_combined_modifiers_and_literal_plus() {
         assert_eq!(
