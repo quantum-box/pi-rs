@@ -146,7 +146,7 @@ SDK の `Scheduler::start_published_checkpointable_progress_retention` は、以
 
 - #772・#949・#782 は main に統合済み。#798 は session name・圧縮・reopen・フォークの回帰を追加した `266de6b3c` を公開し、CI を確認中。保存済み本文の圧縮は参照関係を考慮した履歴・フォーク本体の削除ではない。
 - #943 は履歴と後着イベントの識別を修正し、#782 の session name を取り込んだ `7b9081f68` を公開。旧 companion に ID や連番がない場合は、別入力の欠落を避けるため重複する可能性がある。新ヘッドの CI とマージは未完了。
-- main の Ubuntu CI で発生した after-tools 復旧テストの ready ファイル読取り競合は [#951](https://github.com/quantum-box/pi-rs/pull/951) で修正し、macOS の回帰は成功。Ubuntu を含む公開 CI は確認中。
+- main の Ubuntu CI で発生した after-tools 復旧テスト失敗について、原因候補である ready ファイル読取り競合を防ぐ修正を [#951](https://github.com/quantum-box/pi-rs/pull/951) で公開し、macOS の回帰は成功。Ubuntu を含む公開 CI は確認中。
 - 独立 summary は、完了済み128件で新規受付が拒否されることを公開 API・reopen で再現した。記録の単純削除は同一 ID や状態照会を壊すため、旧 writer と履歴・精算証拠を保つ回収方法を試作中で、修正は未完成。
 - 旧 Linux コンテナ環境には再接続できず、画像付き強制終了後復旧テストの成功は未確認。Windows 実機、代表的な実データの移行・復元と SQLite 電源断の検証も未完了。
 - 上流 main `7f3e4fa79fa9bfd1432c0b98b0d6d87e2330c4b9` の Durable には code mode の namespace・API 探索、prompt の差分順序、retry backoff 開始記録などが追加されている。pi-rs との対応状況は未照合。
