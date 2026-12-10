@@ -662,13 +662,22 @@ fn exact_scope_alias<'a>(
     reference: &str,
     catalogs: &'a [Catalog],
 ) -> Option<(&'a Catalog, &'a str)> {
-    catalogs.iter().find_map(|catalog| {
+    let exact = catalogs.iter().find_map(|catalog| {
         catalog
             .aliases
             .iter()
             .find(|(_, name)| name.eq_ignore_ascii_case(reference))
             .map(|(id, _)| (catalog, id.as_str()))
-    })
+    })?;
+    // The native whole-name shortcut only applies when rank cannot affect this search.
+    let query = reference.to_lowercase();
+    let ranked = catalogs.iter().any(|catalog| {
+        catalog
+            .ranks
+            .keys()
+            .any(|id| fuzzy_model_matches(id, Some(catalog.display_name(id)), &query))
+    });
+    (!ranked).then_some(exact)
 }
 
 fn fuzzy_scope_matches<'a>(
@@ -811,11 +820,13 @@ pub fn scoped_choices<'a>(
             .iter()
             .filter(|catalog| qualified.is_none_or(|named| named.provider == catalog.provider))
         {
-            let candidates = search_ids(&catalog.models, &catalog.aliases);
-            let resolved = scope([pattern], &candidates, catalog.provider.id(), |model| {
-                let id = canonical_id(model, &catalog.models, &catalog.aliases);
-                catalog.rank(id)
-            });
+            let resolved = scope(
+                [pattern],
+                &catalog.models,
+                &catalog.aliases,
+                catalog.provider.id(),
+                |id| catalog.rank(id),
+            );
             if resolved.choices.is_empty() {
                 continue;
             }
@@ -825,7 +836,7 @@ pub fn scoped_choices<'a>(
                 add_scoped_choice(
                     &mut selected,
                     &catalog.provider,
-                    canonical(choice.model, &catalog.models, &catalog.aliases),
+                    choice.model,
                     choice.thinking,
                 );
             }
@@ -934,14 +945,10 @@ fn resolve_cli_catalog_model(
             let id = known.map(str::to_owned).or_else(|| {
                 let (_, id) = explicit?;
                 let names = aliases(profiles, provider, models);
-                let candidates = search_ids(models, &names);
-                exact(id, &candidates, provider.id())
-                    .or_else(|| {
-                        partial(id, &candidates, provider.id(), |model| {
-                            profiles.model_rank(provider, canonical_id(model, models, &names))
-                        })
-                    })
-                    .map(|model| canonical(model.clone(), models, &names))
+                provider_fuzzy_match(id, models, &names, provider.id(), |id| {
+                    profiles.model_rank(provider, id)
+                })
+                .cloned()
             });
             if let Some(id) = id {
                 matches.push(candidate(provider, id, explicit.is_some()));
@@ -1062,11 +1069,9 @@ pub fn split_with_profiles(
         ids.push(canonical.to_owned());
     }
     let aliases = aliases(profiles, provider, &ids);
-    let mut selected = split(value, &search_ids(&ids, &aliases), provider.id(), |model| {
-        profiles.model_rank(provider, canonical_id(model, &ids, &aliases))
-    })?;
-    selected.model = canonical(selected.model, &ids, &aliases);
-    Ok(selected)
+    split(value, &ids, &aliases, provider.id(), |id| {
+        profiles.model_rank(provider, id)
+    })
 }
 
 fn aliases(
@@ -1185,33 +1190,62 @@ pub(super) fn compare_rank(left: f64, right: f64) -> Ordering {
     left.partial_cmp(&right).unwrap_or(Ordering::Equal)
 }
 
-fn partial<'a>(
+fn provider_fuzzy_match<'a>(
     value: &str,
-    available: &'a [String],
+    ids: &'a [String],
+    names: &'a [(String, String)],
     provider: &str,
     rank: impl Fn(&str) -> f64,
 ) -> Option<&'a String> {
-    let query = unqualified(value, provider).to_lowercase();
+    let unqualified = unqualified(value, provider);
+    let query = unqualified.to_lowercase();
     if query.is_empty() {
         return None;
     }
-    available
+
+    let matches: Vec<_> = ids
         .iter()
-        .filter_map(|model| {
-            let lower = model.to_lowercase();
-            lower
-                .contains(&query)
-                .then(|| (rank(model), (is_alias(model), lower), model))
+        .filter(|id| fuzzy_model_matches(id, None, &query))
+        .chain(
+            names
+                .iter()
+                .filter_map(|(id, name)| name.to_lowercase().contains(&query).then_some(id)),
+        )
+        .map(|id| (rank(id), id))
+        .collect();
+    if matches.iter().all(|(rank, _)| *rank == 0.0)
+        && let Some(id) = [unqualified, value.trim()].into_iter().find_map(|text| {
+            names
+                .iter()
+                .find_map(|(id, name)| name.eq_ignore_ascii_case(text).then_some(id))
         })
-        .max_by(|(left_rank, left, _), (right_rank, right, _)| {
-            compare_rank(*right_rank, *left_rank).then_with(|| left.cmp(right))
+    {
+        return Some(id);
+    }
+    if matches.is_empty() {
+        return None;
+    }
+
+    let locale = super::locale::select(|name| std::env::var(name).ok());
+    let collator = super::locale::collator(&locale).ok();
+    matches
+        .into_iter()
+        .max_by(|(left_rank, left), (right_rank, right)| {
+            compare_rank(*right_rank, *left_rank).then_with(|| {
+                compare_fuzzy_ids(left, right, |left, right| {
+                    collator
+                        .as_ref()
+                        .map_or_else(|| left.cmp(right), |collator| collator.compare(left, right))
+                })
+            })
         })
-        .map(|(_, _, model)| model)
+        .map(|(_, id)| id)
 }
 
 fn catalog_choice(
     value: &str,
     available: &[String],
+    names: &[(String, String)],
     lenient: bool,
     provider: &str,
     rank: impl Fn(&str) -> f64,
@@ -1220,8 +1254,8 @@ fn catalog_choice(
     let mut thinking = None;
     let mut warning = None;
     loop {
-        if let Some(model) =
-            exact(text, available, provider).or_else(|| partial(text, available, provider, &rank))
+        if let Some(model) = exact(text, available, provider)
+            .or_else(|| provider_fuzzy_match(text, available, names, provider, &rank))
         {
             return Some((
                 Choice {
@@ -1250,6 +1284,7 @@ fn catalog_choice(
 fn split(
     value: &str,
     available: &[String],
+    names: &[(String, String)],
     provider: &str,
     rank: impl Fn(&str) -> f64,
 ) -> Result<Choice> {
@@ -1257,7 +1292,7 @@ fn split(
     if named.is_empty() {
         return Err(Error::Config("model ID is required".into()));
     }
-    if let Some((choice, _)) = catalog_choice(value, available, false, provider, rank) {
+    if let Some((choice, _)) = catalog_choice(value, available, names, false, provider, rank) {
         return Ok(choice);
     }
     literal_choice(named, true)
@@ -1289,6 +1324,7 @@ pub struct Scope {
 fn scope<'a>(
     patterns: impl IntoIterator<Item = &'a str>,
     available: &[String],
+    names: &[(String, String)],
     provider: &str,
     rank: impl Fn(&str) -> f64,
 ) -> Scope {
@@ -1301,7 +1337,8 @@ fn scope<'a>(
         let choices = if pattern.contains(['*', '?', '[']) {
             let (pattern, thinking) = thinking_suffix(pattern)
                 .map_or((pattern, None), |(base, level)| (base, Some(level)));
-            let matches = if let Some(model) = exact(pattern, available, provider) {
+            let candidates = search_ids(available, names);
+            let matches = if let Some(model) = exact(pattern, &candidates, provider) {
                 vec![model]
             } else if let Ok(glob) = globset::GlobBuilder::new(pattern)
                 .case_insensitive(true)
@@ -1310,7 +1347,7 @@ fn scope<'a>(
                 .build()
             {
                 let matcher = glob.compile_matcher();
-                available
+                candidates
                     .iter()
                     .filter(|model| {
                         matcher.is_match(model) || matcher.is_match(format!("{provider}/{model}"))
@@ -1322,12 +1359,12 @@ fn scope<'a>(
             matches
                 .into_iter()
                 .map(|model| Choice {
-                    model: model.clone(),
+                    model: canonical(model.clone(), available, names),
                     thinking: thinking.map(str::to_owned),
                 })
                 .collect()
         } else if let Some((choice, warning)) =
-            catalog_choice(pattern, available, true, provider, &rank)
+            catalog_choice(pattern, available, names, true, provider, &rank)
         {
             scope.warnings.extend(warning);
             vec![choice]
@@ -1809,7 +1846,7 @@ mod tests {
             "providers": {
                 "direct": {"api":"openai-completions", "baseUrl":"https://direct.example/v1",
                     "models":[
-                        {"id":"fixture-draft", "rank":3},
+                        {"id":"fixture-draft", "name":"Candidate A", "rank":3},
                         {"id":"fixture-20261130", "name":"Candidate A", "rank":-1,
                             "label":"Origami"},
                         {"id":"fixture-default"},
@@ -1845,9 +1882,18 @@ mod tests {
         let unqualified =
             super::split_with_profiles("fixture", &models, &direct, &args.model_profiles).unwrap();
         assert_eq!(unqualified.model, "fixture-20261130");
-        let catalog = super::Catalog::static_models(&args, direct, models);
+        let catalogs = [super::Catalog::static_models(&args, direct, models)];
+        for (pattern, expected) in [
+            ("Candidate A", "direct/fixture-20261130"),
+            ("direct/Candid:high", "direct/fixture-20261130:high"),
+        ] {
+            let (scope, warnings) = super::scoped_choices([pattern], &catalogs);
+            assert!(warnings.is_empty(), "{warnings:?}");
+            assert_eq!(scope.len(), 1, "{pattern}");
+            assert_eq!(scope[0].pattern(), expected);
+        }
         let (scope, warnings) =
-            super::scoped_choices(["fixture:high", "direct/fixture-draft"], &[catalog]);
+            super::scoped_choices(["fixture:high", "direct/fixture-draft"], &catalogs);
         assert!(warnings.is_empty(), "{warnings:?}");
         assert!(
             scope
@@ -1943,11 +1989,11 @@ mod tests {
     }
 
     fn split(value: &str, available: &[String]) -> pi_rs::Result<Choice> {
-        super::split(value, available, "ollama", |_| 0.0)
+        super::split(value, available, &[], "ollama", |_| 0.0)
     }
 
     fn scope<'a>(patterns: impl IntoIterator<Item = &'a str>, available: &[String]) -> Scope {
-        super::scope(patterns, available, "ollama", |_| 0.0)
+        super::scope(patterns, available, &[], "ollama", |_| 0.0)
     }
     #[test]
     fn cycling_uses_the_first_slot_as_origin_when_current_model_is_missing() {

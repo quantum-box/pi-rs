@@ -216,6 +216,92 @@ fn model_listing_reports_unknown_options_before_showing_results() {
 }
 
 #[test]
+fn cli_model_resolution_ranks_duplicate_display_names_by_canonical_id() {
+    use serde_json::{Value, json};
+    use std::{io::Write, process::Stdio};
+
+    let home = tempfile::tempdir().unwrap();
+    let profiles = json!({"providers":{
+        "fixture-relay":{
+            "api":"openai-completions", "baseUrl":"https://example.invalid/v1",
+            "apiKey":"fixture",
+            "models":[
+                {"id":"draft", "name":"Shared Orchard", "rank":3},
+                {"id":"preset", "name":"Shared Orchard", "rank":-1},
+                {"id":"legacy-a", "name":"Legacy Favorite"},
+                {"id":"legacy-z", "name":"Legacy Favorite Extra"}
+            ]
+        },
+        "fixture-other":{
+            "api":"openai-completions", "baseUrl":"https://other.invalid/v1",
+            "models":[{"id":"preset", "name":"Shared Orchard", "rank":-50}]
+        }
+    }});
+    std::fs::write(home.path().join("models.json"), profiles.to_string()).unwrap();
+
+    for (query, extra, expected) in [
+        ("fixture-relay/Orch", &[][..], "preset"),
+        (
+            "Shared Orchard",
+            &["--provider", "fixture-relay"][..],
+            "preset",
+        ),
+        ("Orch", &["--provider", "fixture-relay"][..], "preset"),
+        ("Orch", &[][..], "preset"),
+        ("fixture-relay/draft", &[][..], "draft"),
+        ("draft", &["--provider", "fixture-relay"][..], "draft"),
+        (
+            "Legacy Favorite",
+            &["--provider", "fixture-relay"][..],
+            "legacy-a",
+        ),
+    ] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(home.path())
+            .env("PI_RS_HOME", home.path())
+            .env_remove("PI_RS_MODEL_TOKEN")
+            .args([
+                "--offline",
+                "--no-session",
+                "--no-mcp",
+                "--no-extensions",
+                "--mode",
+                "rpc",
+            ])
+            .args(["--model", query])
+            .args(extra)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"{\"type\":\"get_state\",\"id\":\"state\"}\n")
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{query}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let state = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|event| event["id"] == "state")
+            .unwrap();
+        assert_eq!(
+            state["data"]["model"]["provider"], "fixture-relay",
+            "{query}"
+        );
+        assert_eq!(state["data"]["model"]["id"], expected, "{query}");
+    }
+}
+
+#[test]
 fn model_listing_orders_by_rank_and_searches_labels() {
     use serde_json::{Value, json};
 

@@ -503,16 +503,9 @@ impl Picker {
     ) -> Self {
         let items = models
             .into_iter()
-            .map(|model| {
-                let metadata = presentation.get(&model);
-                let mut label = metadata
-                    .and_then(|metadata| metadata.name.as_deref())
-                    .map_or_else(|| model.clone(), |name| format!("{name} · {model}"));
-                append_model_label(&mut label, metadata);
-                Item {
-                    label,
-                    selection: Selection::Model(model),
-                }
+            .map(|model| Item {
+                label: model.clone(),
+                selection: Selection::Model(model),
             })
             .collect();
         Self {
@@ -560,21 +553,9 @@ impl Picker {
                     .iter()
                     .filter(|model| !enabled.contains(model)),
             )
-            .map(|model| {
-                let (provider, id) = model
-                    .split_once('/')
-                    .unwrap_or((&scope.provider, model.as_str()));
-                let mut label = format!("{} {id}", if enabled.contains(model) { "✓" } else { " " });
-                let metadata = self
-                    .model_presentation
-                    .as_ref()
-                    .and_then(|models| models.get(model));
-                append_model_label(&mut label, metadata);
-                label.push_str(&format!(" [{provider}]"));
-                Item {
-                    label,
-                    selection: Selection::Model(model.clone()),
-                }
+            .map(|model| Item {
+                label: model.clone(),
+                selection: Selection::Model(model.clone()),
             })
             .collect();
         let matches = self.matches();
@@ -814,6 +795,21 @@ impl Picker {
         }
         self.selected = visible.len().saturating_sub(1);
     }
+    pub(crate) fn has_matches(&self) -> bool {
+        !self.matches().is_empty()
+    }
+
+    fn model_parts<'a>(&'a self, model: &'a str) -> (&'a str, &'a str) {
+        model.split_once('/').unwrap_or_else(|| {
+            (
+                self.model_scope
+                    .as_ref()
+                    .map_or("", |scope| &scope.provider),
+                model,
+            )
+        })
+    }
+
     fn match_models(
         &self,
         query: &str,
@@ -832,14 +828,7 @@ impl Picker {
                 let Selection::Model(model) = &item.selection else {
                     return None;
                 };
-                let (provider, id) = model.split_once('/').unwrap_or_else(|| {
-                    (
-                        self.model_scope
-                            .as_ref()
-                            .map_or("", |scope| &scope.provider),
-                        model,
-                    )
-                });
+                let (provider, id) = self.model_parts(model);
                 let mut search = if self.model_scope.is_some() {
                     format!("{id} {provider} {provider}/{id} {provider} {id}")
                 } else {
@@ -1641,6 +1630,24 @@ impl Picker {
                     .min(36)
             });
         for (index, item) in items.iter().enumerate().skip(start).take(available) {
+            if let (Some(presentation), Selection::Model(model)) =
+                (&self.model_presentation, &item.selection)
+            {
+                let (provider, id) = self.model_parts(model);
+                let enabled = self
+                    .model_scope
+                    .as_ref()
+                    .map(|scope| scope.enabled.contains(model));
+                lines.push(render_model_row(
+                    theme,
+                    index == self.selected,
+                    enabled,
+                    provider,
+                    id,
+                    presentation.get(model),
+                ));
+                continue;
+            }
             if let Some(column) = settings_column {
                 lines.push(render_settings_row(
                     &item.label,
@@ -2582,15 +2589,74 @@ fn short_path(path: &std::path::Path) -> String {
     }
     path.display().to_string()
 }
-fn append_model_label(label: &mut String, metadata: Option<&ModelPickerMetadata>) {
-    if let Some(text) = metadata
-        .and_then(|metadata| metadata.label.as_deref())
-        .filter(|text| !text.is_empty())
+fn distinct_model_name<'a>(id: &str, name: &'a str) -> Option<&'a str> {
+    static SEPARATOR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"[^\p{L}\p{N}]+").expect("model name separator")
+    });
+    let name = name.trim();
+    let id = id.to_lowercase();
+    let id_words: Vec<_> = SEPARATOR
+        .split(&id)
+        .filter(|word| !word.is_empty())
+        .collect();
+    let compact_id = id_words.concat();
+    SEPARATOR
+        .split(&name.to_lowercase())
+        .filter(|word| !word.is_empty())
+        .any(|word| {
+            !id_words.contains(&word)
+                && !(word.encode_utf16().nth(1).is_some() && compact_id.contains(word))
+        })
+        .then_some(name)
+}
+
+fn render_model_row(
+    theme: &Theme,
+    selected: bool,
+    enabled: Option<bool>,
+    provider: &str,
+    id: &str,
+    metadata: Option<&ModelPickerMetadata>,
+) -> Line {
+    let mut spans = vec![Span::themed(
+        if selected { "› " } else { "  " },
+        theme,
+        "accent",
+    )];
+    if let Some(enabled) = enabled {
+        spans.push(Span::themed(
+            if enabled { "✓ " } else { "  " },
+            theme,
+            "accent",
+        ));
+    }
+    spans.push(Span::themed(
+        id,
+        theme,
+        if selected { "accent" } else { "text" },
+    ));
+    if let Some(name) = metadata
+        .and_then(|metadata| metadata.name.as_deref())
+        .and_then(|name| distinct_model_name(id, name))
     {
-        label.push_str(" · ");
-        label.push_str(text);
+        spans.push(Span::themed(format!(" ({name})"), theme, "muted"));
+    }
+    if let Some(label) = metadata
+        .and_then(|metadata| metadata.label.as_deref())
+        .filter(|label| !label.is_empty())
+    {
+        spans.push(Span::themed(format!(" · {label}"), theme, "muted"));
+    }
+    if !provider.is_empty() {
+        spans.push(Span::themed(format!(" [{provider}]"), theme, "muted"));
+    }
+    Line {
+        spans,
+        background: selected.then(|| theme.color("selectedBg")),
+        image: None,
     }
 }
+
 fn settings_match_score(query: &str, label: &str) -> Option<i64> {
     query
         .split(|ch| ch == '/' || super::session_search::is_whitespace(ch))
@@ -2863,7 +2929,7 @@ mod tests {
                 (
                     "fixture/beta".to_owned(),
                     ModelPickerMetadata {
-                        name: None,
+                        name: Some("Beta".to_owned()),
                         label: Some("remote lagoon".to_owned()),
                         rank: 2.0,
                     },
@@ -2871,7 +2937,7 @@ mod tests {
                 (
                     "fixture/zeta".to_owned(),
                     ModelPickerMetadata {
-                        name: None,
+                        name: Some("Orchard".to_owned()),
                         label: Some("remote lagoon".to_owned()),
                         rank: -1.0,
                     },
@@ -2888,14 +2954,43 @@ mod tests {
         let rows = picker.matches();
         assert_eq!(rows.len(), 2);
         assert!(matches!(&rows[0].selection, Selection::Model(id) if id == "fixture/zeta"));
-        assert!(rows[0].label.contains("remote lagoon"));
 
         let mut scope = Picker::scoped_models("fixture", catalog.clone(), catalog, presentation());
         scope.query.set_value("fixture/lagn".to_owned());
         let rows = scope.matches();
         assert_eq!(rows.len(), 2);
         assert!(matches!(&rows[0].selection, Selection::Model(id) if id == "fixture/zeta"));
-        assert!(rows[0].label.contains("remote lagoon"));
+
+        scope.query.set_value(String::new());
+        let theme = Theme::system();
+        for picker in [&normal, &scope] {
+            let lines = picker.render(&theme, 80, 14, &Keys::default());
+            let beta = lines
+                .iter()
+                .find(|line| line.spans.iter().any(|span| span.text == "beta"))
+                .unwrap();
+            assert!(beta.spans.iter().all(|span| !span.text.contains("Beta")));
+            let zeta = lines
+                .iter()
+                .find(|line| line.spans.iter().any(|span| span.text == "zeta"))
+                .unwrap();
+            let tail: Vec<_> = zeta
+                .spans
+                .iter()
+                .skip_while(|span| span.text != "zeta")
+                .map(|span| span.text.as_str())
+                .collect();
+            assert_eq!(
+                tail,
+                ["zeta", " (Orchard)", " · remote lagoon", " [fixture]"]
+            );
+            assert!(
+                zeta.spans
+                    .iter()
+                    .filter(|span| matches!(span.text.as_str(), " (Orchard)" | " · remote lagoon"))
+                    .all(|span| span.color == theme.color("muted"))
+            );
+        }
     }
 
     #[test]

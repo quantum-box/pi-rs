@@ -3901,6 +3901,58 @@ else:
     assert_eq!(settings["theme"], "light");
 }
 
+fn model_command_ranks_qualified_label_queries_and_keeps_literal_ids() {
+    let home = tempfile::tempdir().unwrap();
+    let profiles = serde_json::json!({"providers":{"fixture":{
+        "api":"openai-completions", "baseUrl":"https://example.invalid/v1", "apiKey":"fixture",
+        "models":[
+            {"id":"beta", "name":"Beta", "label":"remote lagoon", "rank":2},
+            {"id":"zeta", "name":"Orchard", "label":"remote lagoon", "rank":-1},
+            {"id":"vendor/literal:high", "name":"Literal"}
+        ]
+    }}});
+    std::fs::write(home.path().join("models.json"), profiles.to_string()).unwrap();
+    let (mut master, _slave, _process) = spawn_child_pty(
+        Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(home.path())
+            .env("PI_RS_HOME", home.path())
+            .env("TERM", "xterm-256color")
+            .env_remove("PI_RS_MODEL_TOKEN")
+            .args([
+                "--offline",
+                "--no-trust",
+                "--no-mcp",
+                "--no-extensions",
+                "--no-session",
+                "--tui-mode",
+                "regular",
+                "--provider",
+                "fixture",
+                "--model",
+                "beta",
+            ]),
+    );
+    output_until(&mut master, |text| text.contains("Enter to send"));
+    master.write_all(b"/model fixture/lagn\r").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("Select model") && text.contains("Orchard") && text.contains("remote lagoon")
+    });
+    master.write_all(b"\r").unwrap();
+    output_until(&mut master, |text| text.contains("Model: zeta"));
+
+    master.write_all(b"/model fixture/beta\r").unwrap();
+    output_until(&mut master, |text| text.contains("Model: beta"));
+    master
+        .write_all(b"/model fixture/vendor/literal:high\r")
+        .unwrap();
+    output_until(&mut master, |text| {
+        text.contains("Model: vendor/literal:high")
+    });
+
+    master.write_all(b"/model fixture/uncatalogued\r").unwrap();
+    output_until(&mut master, |text| text.contains("Model: uncatalogued"));
+}
+
 fn start_theme_extension(root: &std::path::Path, args: &[&str], handler: &str) -> (File, Process) {
     start_ui_extension(root, args, handler, "")
 }
@@ -9604,6 +9656,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         terminal_appearance_notifications_follow_the_saved_theme_selection,
         reload_applies_saved_theme_changes_without_overriding_cli_selection,
         malformed_models_json_warns_at_terminal_startup_and_reload,
+        model_command_ranks_qualified_label_queries_and_keeps_literal_ids,
         terminal_color_and_hyperlink_capabilities_apply_at_startup_and_reload_in_both_modes,
         terminal_hyperlink_capabilities_reprobe_tmux_after_override,
         terminal_reports_persistent_resume_command_and_keeps_token_out_of_children,

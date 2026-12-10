@@ -5640,11 +5640,12 @@ Live account verification remains separate work.
 ### Live provider selection checkpoint
 
 The terminal model picker searches the available Ollama, Anthropic, and Google catalogs.
-An exact, unambiguous bare `/model` reference selects that model. Other bare
-queries open the model picker with the search field filled in, as in Pi.
-Use `/model anthropic/<id>` or `/model ollama/<id>` for native direct selection,
-or send the provider and model ID with RPC `set_model`. The worker reconnects
-for the next prompt and keeps the current session. Reopening a session
+An exact, unambiguous `/model` reference selects that model. Fuzzy queries,
+including provider-qualified queries, open the model picker with the search
+field filled in. Explicit thinking suffixes and unmatched provider-qualified
+custom IDs retain native direct selection. RPC `set_model` accepts the
+provider and model ID. The worker reconnects for the next prompt and keeps
+the current session. Reopening a session
 restores the recorded provider when its connection is available and the CLI
 has no explicit provider, model, or endpoint override.
 
@@ -8466,11 +8467,13 @@ Native profiles accept numeric `rank` and string `label` on a model or its
 precedence. Fuzzy references apply rank before the existing alias and model ID
 preferences, after filtering for usable credentials where applicable. Rank
 also applies to non-glob model scope patterns. Display names participate in
-model reference resolution. Labels are searchable in the model list.
+model reference resolution. Native whole-name shortcuts still apply where
+all matching models have the default rank.
 
-The native model picker and model scope picker show configured labels. Their
-search tokenizes whitespace and slashes, applies rank as Pi's five-point score
-penalty per rank step, and preserves the existing order when the query is empty.
+Both terminal model pickers show the model ID, any distinct display name, the
+label, and the provider. Their search includes names and labels, tokenizes
+whitespace and slashes, and applies Pi's five-point score penalty per rank
+step. An empty query keeps the existing order.
 
 ### Messages quota retry classification
 
