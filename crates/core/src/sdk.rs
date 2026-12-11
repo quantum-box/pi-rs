@@ -1520,18 +1520,6 @@ impl SessionControl {
         self.retry.abort();
         Ok(())
     }
-    /// Whether the session is compacting or preparing a tree transition.
-    ///
-    /// This can be read while an operation holds the journal and does not
-    /// require subscribing to compaction events.
-    pub fn is_compacting(&self) -> Result<bool> {
-        let _guard = self.scoped_guard()?;
-        if self.input.is_closed() {
-            return Err(Error::Config("session is closed".into()));
-        }
-        Ok(self.compaction_status.is_compacting())
-    }
-
     pub fn set_auto_compaction_enabled(&self, enabled: bool) -> Result<()> {
         let _guard = self.scoped_guard()?;
         if self.input.is_closed() {
@@ -1548,6 +1536,19 @@ impl SessionControl {
         self.auto_compaction.set_token_settings(settings);
         Ok(())
     }
+
+    /// Whether the session is compacting or preparing a tree transition.
+    ///
+    /// This can be read while an operation holds the journal and does not
+    /// require subscribing to compaction events.
+    pub fn is_compacting(&self) -> Result<bool> {
+        let _guard = self.scoped_guard()?;
+        if self.input.is_closed() {
+            return Err(Error::Config("session is closed".into()));
+        }
+        Ok(self.compaction_status.is_compacting())
+    }
+
     pub async fn steer(&self, content: impl Into<String>) -> Result<Uuid> {
         self.enqueue(InputKind::Steer, content.into(), Vec::new())
             .await
