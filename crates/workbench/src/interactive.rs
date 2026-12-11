@@ -700,7 +700,7 @@ struct RegularLayout {
 struct RegularState {
     committed: usize,
     committed_rows: usize,
-    // Text already written above the mutable region, but still subject to
+    // Rows already written above the mutable region, but still subject to
     // streaming Markdown, tool updates, or changes to the layout.
     live_prefix: Vec<Line>,
     max_rows: usize,
@@ -715,7 +715,7 @@ impl RegularState {
     fn live_prefix_matches(&self, rows: &[Line]) -> bool {
         rows.get(..self.live_prefix.len()).is_some_and(|prefix| {
             prefix.iter().zip(&self.live_prefix).all(|(row, previous)| {
-                row.image.is_none()
+                row.image == previous.image
                     && row.background == previous.background
                     && row.spans == previous.spans
             })
@@ -5550,14 +5550,15 @@ render_call_id: None,
             code_block_indent: Some(args.settings.code_block_indent()),
             ..self.base_transcript_options(args, false)
         };
-        let width = usize::from(terminal::size()?.0.max(1));
+        let (width, height) = terminal::size()?;
+        let width = usize::from(width.max(1));
         let mut out = std::io::stdout().lock();
         queue!(out, MoveToColumn(0), Print("\r\n"))?;
         for entry in &self.lines {
             for line in entry.render(theme, width, self.expand_tools, !self.hide_thinking, output) {
                 line.draw(&mut out, width, color_mode)?;
                 self.graphics
-                    .paint(&line, &mut out, usize::MAX, usize::MAX)?;
+                    .paint_history(&line, &mut out, usize::from(height))?;
                 queue!(out, Print("\r\n"))?;
             }
         }
@@ -5575,13 +5576,14 @@ render_call_id: None,
     ) -> Result<()> {
         let (width, height) = terminal::size()?;
         let width = usize::from(width.max(1));
-        let height = usize::from(height.max(7));
+        let screen_rows = usize::from(height.max(1));
+        let height = screen_rows.max(7);
         let hardware_cursor = args.settings.show_hardware_cursor();
         let base_output = self.base_transcript_options(args, false);
         let layout = RegularLayout {
             color_mode,
             width,
-            height,
+            height: screen_rows,
             cell: images::cell_dimensions(),
             theme: theme.clone(),
             expand_tools: self.expand_tools,
@@ -5714,11 +5716,7 @@ render_call_id: None,
         let live_prefix_changed = !self.regular.live_prefix_matches(transcript);
         let mut live_prefix_len = 0;
         if !committing {
-            // Leave multi-row images in the existing active-image path.
-            live_prefix_len = active[..hidden]
-                .iter()
-                .take_while(|line| line.image.is_none())
-                .count();
+            live_prefix_len = images::history_boundary(&active, hidden);
         }
         let projected_region =
             (active.len() - hidden).max(overlay.len()) + widgets.len() + editor_region + below.len();
@@ -5797,7 +5795,7 @@ render_call_id: None,
             {
                 line.draw(&mut out, width, color_mode)?;
                 self.graphics
-                    .paint(&line, &mut out, usize::MAX, usize::MAX)?;
+                    .paint_history(&line, &mut out, screen_rows)?;
                 queue!(out, Print("\r\n"))?;
                 self.regular.committed_rows += 1;
             }
@@ -5807,7 +5805,7 @@ render_call_id: None,
             for line in &pending[already_written..] {
                 line.draw(&mut out, width, color_mode)?;
                 self.graphics
-                    .paint(line, &mut out, usize::MAX, usize::MAX)?;
+                    .paint_history(line, &mut out, screen_rows)?;
                 queue!(out, Print("\r\n"))?;
                 self.regular.committed_rows += 1;
             }
@@ -5817,6 +5815,7 @@ render_call_id: None,
         } else {
             for line in &live_prefix[self.regular.live_prefix.len()..] {
                 line.draw(&mut out, width, color_mode)?;
+                self.graphics.paint_history(line, &mut out, screen_rows)?;
                 queue!(out, Print("\r\n"))?;
             }
             self.regular.live_prefix = live_prefix;
