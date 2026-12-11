@@ -1449,15 +1449,23 @@ supply a string description or argument hint, including when used through a
 value alias. Untagged binary literals and signed octal or hexadecimal
 literals used as these fields or their value aliases retain their original
 string spelling. Metadata keys may also be aliases, including explicit keys
-and aliases separated from the following colon. The SDK retains its earlier
-behavior for the ambiguous `*key:` spelling that Pi rejects. If an anchor is
-redefined anywhere in the document, alias-key corrections are disabled for the
-entire document. Duplicate keys after alias resolution, non-ASCII anchor names,
-tagged keys and keep-chomp scalars under alias keys can also differ from Pi.
+and aliases separated from the following colon. Each alias uses the latest
+preceding declaration of its anchor, including after a scalar or collection
+anchor is redefined. Before validation, the SDK gives redefinitions distinct
+local names to avoid serde_yaml alias ID collisions. It preserves the original
+name width when an unused name of that width is available. It rewrites only
+verified libyaml anchor and alias tokens and rejects a rewrite that changes how
+libyaml parses the document, for example at its implicit key length limit.
+Malformed original YAML retains serde_yaml's syntax diagnostic. The SDK
+retains its earlier behavior for the ambiguous `*key:` spelling that Pi
+rejects. Duplicate keys after alias resolution, non-ASCII anchor names, tagged
+keys and keep-chomp scalars under alias keys can also differ from Pi.
 For literal and folded
 keep-chomp metadata, the SDK uses the original scalar span to count breaks
-in ASCII-space-only values. It also removes an extra fence newline when the
-validated value differs from the original decoded value by that newline
+in ASCII-space-only values. Clip-chomp and strip-chomp treat wholly blank
+block values as empty even when explicit indentation is present. It also
+removes an extra fence newline when the validated value differs from the
+original decoded value by that newline
 alone. These corrections cover escaped metadata keys, indentation and value
 aliases. Explicit string tags may precede the block marker on the same line
 or on an earlier line, with comments between them. Explicit binary scalars
@@ -2489,6 +2497,29 @@ Selection state follows the journal branch and survives reopening.
 An exact `toolExposure` name takes precedence over wildcard patterns. Among
 matching patterns, the first in the configuration wins. CLI allowlists
 without MCP names keep MCP discovery available without declaring all schemas.
+
+As in Pi, native MCP checks property names throughout the server's input
+schema. Names in object-valued `properties` maps must be 1–64 ASCII letters,
+digits, underscores, dots or hyphens. Literal data under `const`, `enum`,
+`default` and `examples` is skipped. An ineligible direct tool remains
+callable through Codemode and can activate a registered tool that supports
+Codemode calls. The workbench reports newly demoted direct tools and labels
+them in the MCP manager. `tool_search` filters ineligible tools even when they
+were loaded earlier on the branch. Native tool loadouts record whether the
+registered implementation supplied an MCP input schema. Replay checks known
+MCP schemas at every boundary, including for shortened tool names. Pi imports
+and older native loadouts omit ownership. Replay treats a legacy declaration
+as MCP when its full definition matches a currently registered MCP tool.
+An identical former custom definition cannot be distinguished in old data.
+With no match, the usual replay rules keep the saved declaration. This can
+retain an ineligible older MCP schema whose origin cannot be determined.
+Existing journal entries remain intact. Scripts retain the original schema and
+use the same validation, authorization and MCP connection. Hidden and excluded
+tools keep their existing restrictions.
+[Pinned Pi input-schema check](https://github.com/earendil-works/pi/blob/946bb7ae1558ce1fc7b2f9d85105254ea23b2beb/packages/mcp/src/input-schema.ts)
+· [Pinned Pi MCP ownership](https://github.com/earendil-works/pi/blob/946bb7ae1558ce1fc7b2f9d85105254ea23b2beb/packages/coding-agent/src/extensions/mcp/index.ts#L392)
+· [Pinned Pi tool search](https://github.com/earendil-works/pi/blob/946bb7ae1558ce1fc7b2f9d85105254ea23b2beb/packages/coding-agent/src/extensions/tool-search/tool.ts#L63)
+
 Tools receive only their owning extension state through an optional invocation
 hook; existing implementations continue through the original hook.
 
@@ -5004,7 +5035,10 @@ also detects changes from servers that do not deliver list-change notifications.
 
 Added tools and changed schemas are available within the same run. Removed tools
 are rejected before dispatch, even when a model response was based on the older
-catalog. Read-only child profiles retain their fixed capability set and do not
+catalog. If a refreshed schema makes a previously advertised tool ineligible,
+dispatch skips stale direct calls from that response. The tool stays registered
+under its original name for Codemode and keeps its existing connection.
+Read-only child profiles retain their fixed capability set and do not
 inherit the refresher. Refresh waits obey model timeouts and cancellation.
 
 Core tests cover same-run advertising and dispatch updates, removal between
@@ -5645,11 +5679,16 @@ Live account verification remains separate work.
 ### Live provider selection checkpoint
 
 The terminal model picker searches the available Ollama, Anthropic, and Google catalogs.
-An exact, unambiguous bare `/model` reference selects that model. Other bare
-queries open the model picker with the search field filled in, as in Pi.
-Use `/model anthropic/<id>` or `/model ollama/<id>` for native direct selection,
-or send the provider and model ID with RPC `set_model`. The worker reconnects
-for the next prompt and keeps the current session. Reopening a session
+An exact, unambiguous `/model` reference selects that model. A qualified
+reference checks the named provider for the ID after the slash, then for the
+full literal ID. The exact lookup stays on that provider. Fuzzy queries
+open the model picker with the search field filled in. A qualified query
+initially highlights the best fuzzy match on that provider. Explicit
+thinking suffixes and provider-qualified custom IDs with no match on the named
+provider retain native direct selection. A newer model
+choice supersedes pending model selection from catalog discovery.
+RPC `set_model` accepts the provider and model ID. The worker reconnects for
+the next prompt and keeps the current session. Reopening a session
 restores the recorded provider when its connection is available and the CLI
 has no explicit provider, model, or endpoint override.
 
@@ -5764,6 +5803,37 @@ tokens.
 Loopback checks covered these paths and a PTY showed thinking, generation,
 and the final answer. [Generate Content API](https://ai.google.dev/api/generate-content?hl=en)
 · [Thought signatures](https://ai.google.dev/gemini-api/docs/generate-content/thought-signatures?hl=en)
+
+### Google Interactions
+
+A custom `models.json` provider can set `api` to `google-interactions`,
+`baseUrl` to `https://generativelanguage.googleapis.com/v1beta`, and list
+its models explicitly. Workbench uses the existing key configuration for
+that provider. Hydrogen and Neon support low through xhigh, Carbon supports
+low through high, and Gemini 3.5 Flash-Lite supports minimal through high.
+An omitted or out-of-range level for these models clamps as in Pi. Other
+models can declare their levels through `thinkingLevelMap`.
+
+The Rust Google adapter also accepts a caller-supplied bearer access token
+through `Google::new(base_url, token)?.with_interactions(true)?` for Pi's
+`interactions:createPerUserQuota` route. Google approves OAuth clients per
+application, so this slice leaves the Ultra catalog, account sign-in,
+token refresh, and plan-specific quota reset reporting outside Workbench.
+Both auth routes were exercised against loopback with synthetic credentials.
+Google account access, entitlement, and live model behavior remain unverified.
+
+Requests use `store: false` and replay text, image inputs, local function
+calls and results, and thought signatures scoped to the same model and
+canonical POST URL. Unsigned history inserts Google's sentinel before the
+first unsigned call in each assistant message. Workbench subscribers receive
+tool-call positions and end events at the provider's step boundary.
+Background or stored interactions, server-side tool output, generated media,
+and constrained sampling are outside this slice. Block-level context edits
+fall back to text and local calls without signed Interactions steps.
+
+[Pi Interactions source](https://github.com/earendil-works/pi/blob/e456b5e5da54effd788ba16e93c68b6835f8879a/packages/ai/src/api/google-interactions.ts)
+· [Google Interactions overview](https://aistudio.google.com/docs/interactions-overview)
+· [Google streaming guide](https://aistudio.google.com/docs/streaming)
 
 ### Interactive MCP sign-in checkpoint
 
@@ -5955,6 +6025,13 @@ The loopback fixture exercised level clamping, the actual request payload,
 and clearing the previous model's sampling configuration when switching
 models on the same connection.
 
+Native SDK hosts can opt into the same validated sampling merge for exact
+file-granted OpenAI Chat Completions bindings with
+`ModelFileSnapshot::bind_thinking_with_sampling`. Binding uses the selected
+Pi level as the sampling key and the separate mapped effort for the wire.
+The host retains authority over the endpoint and credentials. SDK sampling
+rejects gateway routing and fallback controls before dispatch.
+
 ### Named model providers
 
 A custom provider in `models.json` uses its own ID, base URL, models and
@@ -6140,6 +6217,11 @@ startup and transient discovery failures can use the matching cache.
 Successful empty catalogs remain authoritative. Live authenticated Radius
 discovery for this release was unverified.
 [Pi AI 1.6.0 distribution](https://www.npmjs.com/package/@earendil-works/pi-ai/v/1.6.0)
+
+When selecting a default model, the native client prefers `deepseek-v4.1-flash`
+when it appears in the effective Radius catalog. Otherwise it selects the first
+available model from that catalog. Explicit model selections take precedence.
+[Pi's provider default](https://github.com/earendil-works/pi/blob/19c74a4721814d4e125d0bc8511e5df250456e0c/packages/coding-agent/src/core/model-resolver.ts#L26)
 
 The bundled and account-scoped Radius catalogs retain advertised prices and
 image input limits. JSON model listings and RPC model discovery expose those
@@ -6823,8 +6905,15 @@ Native Codemode applies its existing transport policy to these endpoints.
 Use HTTPS for remote servers. Plain HTTP is supported on loopback.
 Single-model servers can be registered explicitly. Automatic discovery
 requires the router catalog, as in Pi.
-Loaded and sleeping models, and unloaded presets eligible for router
-autoload, can appear as classifiers.
+Loaded and sleeping models appear first. When the router confirms autoload,
+unloaded models without a reported failure can also appear as classifiers.
+Discovery uses Pi's source ranks and labels for presets, models-directory
+files, Hugging Face cache entries, and a preset's own repository or draft.
+The router's entire catalog establishes source relationships, including
+presets that cannot currently be selected. Models in the same loaded state
+sort by ascending source rank and then ID. Cached results keep their order
+and source metadata offline. A generated label that would exceed the catalog's
+byte budget uses the generic Hugging Face cache label and keeps its source rank.
 Models advertising `decisions` output use `/v1/systemone`; other models use
 next-token classification. Explicit model entries take precedence and inherit
 the router's credentials or keyless access only when their operation endpoint
@@ -8458,11 +8547,33 @@ conservative estimate. Other token-estimator differences remain open.
 
 ### Model listing search checkpoint
 
-`--list-models` searches provider and model IDs with Pi's tokenized fuzzy
-matching, including the ASCII letter/number swap (for example `p2` matches
-`nova-2p`). Display names alone do not match. The text table sorts provider
-names and model IDs using locale collation and uses Pi's UTF-16 padding and
-token-count rounding. The native JSON listing remains available.
+`--list-models` searches provider IDs, model IDs and configured labels with
+Pi's tokenized fuzzy matching, including the ASCII letter/number swap (for
+example `p2` matches `nova-2p`). The text table groups models by provider and
+orders each group by ascending rank, with locale collation for provider names
+and equal-ranked IDs. It uses Pi's UTF-16 padding and token-count rounding.
+The native JSON listing reports `rank` and `label` when configured, with its
+existing lexical ordering for providers and equal-ranked IDs.
+
+Native profiles accept numeric `rank` and string `label` on a model or its
+`modelOverrides` entry. Missing ranks are zero. Exact model IDs keep
+precedence. Fuzzy references apply rank before the existing alias and model ID
+preferences, after filtering for usable credentials where applicable. For
+qualified CLI fuzzy references, routes with usable credentials take precedence
+over routes without usable credentials on the named provider. An explicit
+Authorization header counts on its own Chat Completions route when the
+adapter accepts header-only authentication and all static headers resolve
+to valid values. A usable named fuzzy match
+retains precedence over another provider's literal ID. Bare and literal
+matches use the existing credential rules. Rank also applies to non-glob
+model scope patterns. Display names participate in
+model reference resolution. Native whole-name shortcuts still apply where
+all matching models have the default rank.
+
+Both terminal model pickers show the model ID, any distinct display name, the
+label, and the provider. Their search includes names and labels, tokenizes
+whitespace and slashes, and applies Pi's five-point score penalty per rank
+step. An empty query keeps the existing order.
 
 ### Messages quota retry classification
 
