@@ -13507,6 +13507,7 @@ mod tests {
                 .send(Ok(super::DiscoveredModelNames {
                     models: Vec::new(),
                     provider_count: Some(0),
+                    llama_chat: None,
                 }))
                 .is_err()
         );
