@@ -1858,6 +1858,54 @@ impl SessionControl {
         Ok(())
     }
 
+    pub(crate) async fn run_scoped_idle_callback<T, F: std::future::Future<Output = T>>(
+        &self,
+        journal: &mut Session,
+        states: &crate::ExtensionStates,
+        classifier: Option<Arc<dyn crate::Classifier>>,
+        cancellation: &CancellationToken,
+        observer: &mut Observer<'_>,
+        callback: impl FnOnce(Arc<dyn crate::ToolHost>) -> F,
+    ) -> Result<T> {
+        let (sender, mut incoming) = mpsc::channel(32);
+        let host: Arc<dyn crate::ToolHost> = Arc::new(OwnerBoundHost {
+            inner: Arc::new(crate::agent::LifecycleMessageHost {
+                sender,
+                idle: true,
+                classifier,
+            }),
+            owner_id: self.owner.id,
+        });
+        let (children, mut child_requests) = mpsc::unbounded_channel();
+        let scope = IdleInputScope {
+            owner: self.owner.clone(),
+            detached_hooks: None,
+            children,
+            host: host.clone(),
+            states: states.clone(),
+            cancellation: cancellation.clone(),
+            lifetime: CancellationToken::new(),
+            gate: Arc::new(Mutex::new(())),
+            depth: 0,
+        };
+        let future = IDLE_INPUT_SCOPE.scope(scope.clone(), async {
+            Ok(callback(scope_callback_host(host)).await)
+        });
+        let result = pump_idle_callback(
+            journal,
+            observer,
+            &mut incoming,
+            &mut child_requests,
+            &scope,
+            future,
+        )
+        .await?;
+        // Scoped controls can handle their own message errors. A failed
+        // journal write still makes the discovery result unusable.
+        journal.ensure_writable()?;
+        Ok(result)
+    }
+
     async fn notify_scoped_lifecycle(
         &self,
         registry: &Registry,
@@ -3815,6 +3863,78 @@ impl AgentSession {
         self.refresh_run_config();
         Ok(())
     }
+
+    /// Ask the active extensions for resource paths after session startup or reload.
+    /// Call [`Self::start`] to finish any pending startup before discovery.
+    /// Discovery requires an idle, settled session and can be aborted with
+    /// [`SessionControl::abort`]. Handler failures emit lifecycle errors while
+    /// later handlers may still contribute resources.
+    ///
+    /// The event and returned paths are metadata. The host decides which paths
+    /// may be read and how to resolve them. Callback journal writes are retained,
+    /// and any requested model turn is left queued for an explicit run.
+    pub async fn discover_extension_resources(
+        &mut self,
+        event: &crate::ResourceDiscoveryEvent,
+    ) -> Result<Vec<crate::ExtensionResources>> {
+        self.ensure_open()?;
+        let _order = self.control.input_order.try_acquire()?;
+        let _callbacks = self
+            .control
+            .reload_callbacks
+            .clone()
+            .try_write_owned()
+            .map_err(|_| Error::Session("session extension callback is in use".into()))?;
+        let mut journal = self
+            .session
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| Error::Session("session journal is in use".into()))?;
+        self.finish_reload_shutdown().await?;
+        if self.control.shutdown.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        journal.ensure_idle_extension_work(
+            "resume pending session work before discovering resources",
+        )?;
+        if self
+            .control
+            .owner
+            .pending_start
+            .lock()
+            .expect("session startup")
+            .is_some()
+        {
+            return Err(Error::Session(
+                "finish session startup before discovering resources".into(),
+            ));
+        }
+        let active = self.begin_run();
+        let events = self.events.as_ref().expect("open session");
+        self.registry
+            .discover_resources_in_session_scoped(
+                event,
+                &mut journal,
+                self.control.tool_timeout,
+                &mut |notification| {
+                    self.control.observe(&notification);
+                    emit(events, &notification);
+                },
+                |extension, message| {
+                    emit(
+                        events,
+                        &Notification::ExtensionLifecycleError {
+                            extension,
+                            event: "resources_discover",
+                            message,
+                        },
+                    );
+                },
+                Some((&self.control, &active.token)),
+            )
+            .await
+    }
+
     /// Install a fully prepared extension registry and optional base prompt.
     ///
     /// This operation accepts an idle, settled session with no live forks sharing
@@ -3854,7 +3974,9 @@ impl AgentSession {
         if self.control.shutdown.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        journal.ensure_reloadable()?;
+        journal.ensure_idle_extension_work(
+            "resume pending session work before reloading extensions",
+        )?;
         let started = {
             let startup = self
                 .control

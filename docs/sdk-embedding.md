@@ -572,6 +572,38 @@ provider detailed stream directly can opt in to boundaries with
 The Rust API builds for wasm32. The JavaScript browser
 wrapper exposes completed prompt and resume results.
 
+## Extension-discovered resources
+
+After session startup or an accepted registry reload, call
+`AgentSession::start` to finish any pending startup hooks. Then invoke
+`AgentSession::discover_extension_resources`. The SDK runs the registered hooks against the
+active session's extension state and returns their proposed paths and source
+identities. The host supplies the workspace and approval policy.
+
+```rust,ignore
+let reported = session.discover_extension_resources(&event).await?;
+let discovered = resolve_extension_resources(&event, &reported, home.as_deref())?;
+let approved = approve_discovered_resources(discovered.candidates);
+let (grants, theme_directories) =
+    direct_grants.with_extension_grants(&direct_theme_directories, &approved);
+let snapshot = factory.load_with_theme_directories(&grants, &theme_directories)?;
+```
+
+Import `resolve_extension_resources` and the approval types from
+`pi_rs_workbench::extension_resources`. Path resolution is lexical and fits
+the approval step before any resource is opened. Each approved
+`ExtensionResourceGrant` records a candidate and the file or directory
+access the host selected. Review directory scans and symlink targets using
+the same policy as direct grants. Keep the approved proposals with the
+snapshot if the app displays extension provenance. Use the combined grants
+with the normal package-aware factory when the profile also loads packages.
+
+Rebuild approvals from the current discovery result on reload. Prepare the
+replacement snapshot off the UI thread. Under the app's session lock, confirm
+the session and settings revision still match before applying the replacement
+prompt and publishing the snapshot. A failed resource load leaves the
+previous snapshot usable.
+
 ## Native HTML export
 
 Use `pi_rs_workbench::session_html::export_agent_session(&session, &path)`

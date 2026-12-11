@@ -26,6 +26,7 @@ pub use coding_paths::windows_shell_path;
 pub use coding_paths::{normalize_plain as normalize_path, normalize_session_directory};
 #[doc(hidden)]
 pub mod diff_sequence;
+pub mod extension_resources;
 mod file_search;
 pub mod image_profile;
 mod locale;

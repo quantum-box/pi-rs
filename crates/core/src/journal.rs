@@ -2829,12 +2829,20 @@ impl Session {
         ensure_settled(self.operations())
     }
 
-    pub(crate) fn ensure_reloadable(&self) -> Result<()> {
+    pub(crate) fn ensure_writable(&self) -> Result<()> {
         if self.poisoned {
             return Err(Error::Session(
                 "journal write failed; reopen before continuing".into(),
             ));
         }
+        Ok(())
+    }
+
+    pub(crate) fn ensure_idle_extension_work(
+        &self,
+        pending_work_error: &'static str,
+    ) -> Result<()> {
+        self.ensure_writable()?;
         self.ensure_settled()?;
         let interrupted_run = self
             .branch()
@@ -2872,9 +2880,7 @@ impl Session {
             || self.pending_custom_trigger().is_some()
             || crate::agent::resumable_compaction_run(self).is_some()
         {
-            return Err(Error::Session(
-                "resume pending session work before reloading extensions".into(),
-            ));
+            return Err(Error::Session(pending_work_error.into()));
         }
         Ok(())
     }
@@ -3972,11 +3978,7 @@ impl Session {
         if advisory && !self.store.supports_record_metadata() {
             metadata = None;
         }
-        if self.poisoned {
-            return Err(Error::Session(
-                "journal write failed; reopen before continuing".into(),
-            ));
-        }
+        self.ensure_writable()?;
         // Reject unsupported metadata before appending even implicit marker
         // records. No write was attempted, so the journal remains usable.
         if metadata.is_some() && !self.store.supports_record_metadata() {
