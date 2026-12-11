@@ -53,6 +53,7 @@ impl ThemeReadGrants {
     /// Read exact file grants first, then direct `.json` files in each granted
     /// directory. Directory order follows the caller's list and entries are
     /// sorted by path. Hidden files and symlinks to regular files are included.
+    /// A path already selected as a file or by an earlier directory is skipped.
     /// Directory grants must be absolute without parent components and include
     /// symlink targets. Reads are synchronous and any failure rejects the snapshot.
     pub fn load_with_directories(&self, directories: &[PathBuf]) -> Result<ThemeSnapshot> {
@@ -70,6 +71,7 @@ impl ThemeReadGrants {
         }
 
         let mut files = self.files.clone();
+        let mut seen: HashSet<_> = files.iter().cloned().collect();
         let mut examined = 0;
         for directory in directories {
             let mut entries = Vec::new();
@@ -93,7 +95,7 @@ impl ThemeReadGrants {
                 } else {
                     kind.is_file()
                 };
-                if is_file {
+                if is_file && seen.insert(path.clone()) {
                     if files.len() + entries.len() >= MAX_FILES {
                         return Err(Error::Config("too many theme files".into()));
                     }

@@ -11,7 +11,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::{Provider, builtin_chat, config, model_auth::Credential, providers::Adapter};
+use super::{
+    Provider, builtin_chat, config, model_auth::Credential, model_sampling::ModelSampling,
+    providers::Adapter,
+};
 
 #[derive(Clone, Default)]
 pub(super) struct Profiles {
@@ -87,6 +90,20 @@ impl RequestHeaders {
     pub fn environment(&self) -> Option<&serde_json::Map<String, Value>> {
         self.env.as_ref()
     }
+    /// Check the static route headers without running a header command.
+    pub(super) fn has_explicit_authorization(&self) -> bool {
+        !self.auth_header
+            && self.values.contains_key(AUTHORIZATION.as_str())
+            && self
+                .static_values(self.values.iter().filter(|(_, value)| !value.starts_with('!')))
+                .is_ok_and(|headers| {
+                    headers
+                        .get(AUTHORIZATION)
+                        .and_then(|value| std::str::from_utf8(value.as_bytes()).ok())
+                        .is_some_and(|value| !value.trim().is_empty())
+                })
+    }
+
     pub fn has_command(&self) -> bool {
         self.values.values().any(|value| value.starts_with('!'))
     }
@@ -98,13 +115,24 @@ impl RequestHeaders {
     }
 
     pub fn static_headers(&self, provider: &Provider, token: Option<&str>) -> Result<HeaderMap> {
+        self.authenticate(self.static_values(self.values.iter())?, provider, token)
+    }
+
+    fn static_values<'a>(
+        &self,
+        values: impl Iterator<Item = (&'a String, &'a String)>,
+    ) -> Result<HeaderMap> {
         let mut headers = HeaderMap::with_capacity(self.values.len());
-        for (name, value) in &self.values {
-            let value = expand_value_with_env(value, self.env.as_ref())
-                .ok_or_else(|| Error::Config(format!("could not resolve model header {name}")))?;
+        for (name, value) in values {
+            let value = self.static_value(name, value)?;
             Self::insert(&mut headers, name, &value)?;
         }
-        self.authenticate(headers, provider, token)
+        Ok(headers)
+    }
+
+    fn static_value(&self, name: &str, value: &str) -> Result<String> {
+        expand_value_with_env(value, self.env.as_ref())
+            .ok_or_else(|| Error::Config(format!("could not resolve model header {name}")))
     }
 
     pub async fn resolve(&self, provider: &Provider, token: Option<&str>) -> Result<HeaderMap> {
@@ -169,7 +197,7 @@ impl RequestHeaders {
                 .ok()
                 .filter(|value| !value.trim().is_empty())
         } else {
-            expand_value_with_env(value, self.env.as_ref())
+            return self.static_value(name, value);
         };
         resolved.ok_or_else(|| Error::Config(format!("could not resolve model header {name}")))
     }
@@ -440,6 +468,8 @@ impl PromptCache {
 #[serde(rename_all = "camelCase")]
 pub(super) struct ModelMetadata {
     pub name: Option<String>,
+    pub rank: Option<f64>,
+    pub label: Option<String>,
     pub context_window: Option<u32>,
     pub max_tokens: Option<u32>,
     pub reasoning: Option<bool>,
@@ -451,10 +481,8 @@ pub(super) struct ModelMetadata {
     input: Option<Vec<Modality>>,
     #[serde(default)]
     thinking_level_map: BTreeMap<String, Option<String>>,
-    #[serde(default)]
-    sampling_params: BTreeMap<String, Value>,
-    #[serde(default)]
-    sampling_params_by_thinking_level: BTreeMap<String, BTreeMap<String, Value>>,
+    #[serde(flatten)]
+    sampling: ModelSampling,
     #[serde(default)]
     headers: BTreeMap<String, String>,
 }
@@ -478,18 +506,13 @@ impl ModelMetadata {
     fn overlay(mut self, overrides: &Self) -> Self {
         self.thinking_level_map
             .extend(overrides.thinking_level_map.clone());
-        self.sampling_params
-            .extend(overrides.sampling_params.clone());
+        self.sampling.overlay(&overrides.sampling);
         self.headers.extend(overrides.headers.clone());
         self.compat = self.compat.overlay(overrides.compat.clone());
-        for (level, parameters) in &overrides.sampling_params_by_thinking_level {
-            self.sampling_params_by_thinking_level
-                .entry(level.clone())
-                .or_default()
-                .extend(parameters.clone());
-        }
         Self {
             name: overrides.name.clone().or(self.name),
+            rank: overrides.rank.or(self.rank),
+            label: overrides.label.clone().or(self.label),
             context_window: overrides.context_window.or(self.context_window),
             max_tokens: overrides.max_tokens.or(self.max_tokens),
             reasoning: overrides.reasoning.or(self.reasoning),
@@ -529,15 +552,7 @@ impl ModelMetadata {
             )));
         }
         if adapter == Adapter::ChatCompletions {
-            pi_rs::ollama::validate_sampling(&self.sampling_params)?;
-            for (level, parameters) in &self.sampling_params_by_thinking_level {
-                if !super::thinking::LEVELS.contains(&level.as_str()) {
-                    return Err(Error::Config(format!(
-                        "unknown sampling thinking level {level:?}"
-                    )));
-                }
-                pi_rs::ollama::validate_sampling(parameters)?;
-            }
+            self.sampling.validate_chat(&[])?;
             for (level, value) in &self.thinking_level_map {
                 if !super::thinking::LEVELS.contains(&level.as_str())
                     || value.as_ref().is_some_and(|value| value.trim().is_empty())
@@ -577,6 +592,7 @@ impl ModelMetadata {
                 | Adapter::CodexResponses
                 | Adapter::Google
                 | Adapter::GoogleVertex
+                | Adapter::GoogleInteractions
                 | Adapter::Bedrock
         ) || self.thinking_level_map.is_empty()
         {
@@ -588,6 +604,12 @@ impl ModelMetadata {
     }
 
     pub fn apply_catalog_metadata(&self, model: &mut Value) {
+        if let Some(rank) = self.rank {
+            model["rank"] = serde_json::json!(rank);
+        }
+        if let Some(label) = &self.label {
+            model["label"] = serde_json::json!(label);
+        }
         if let Some(limits) = self.input_limits {
             model["inputLimits"] = serde_json::json!(limits);
         }
@@ -658,11 +680,7 @@ impl ModelMetadata {
     }
 
     pub fn sampling(&self, level: &str) -> BTreeMap<String, Value> {
-        let mut sampling = self.sampling_params.clone();
-        if let Some(overrides) = self.sampling_params_by_thinking_level.get(level) {
-            sampling.extend(overrides.clone());
-        }
-        sampling
+        self.sampling.for_level(level)
     }
 
     pub fn apply(&self, adapter: Adapter, details: &mut pi_rs::ollama::ModelDetails) {
@@ -2233,11 +2251,31 @@ impl Profiles {
             .unwrap_or_else(|| provider.adapter())
     }
 
+    pub(super) fn model_rank(&self, provider: &Provider, id: &str) -> f64 {
+        self.entries
+            .get(provider.id())
+            .and_then(|profile| profile.overrides.get(id))
+            .and_then(|metadata| metadata.rank)
+            .or_else(|| {
+                self.definition(provider, id)
+                    .and_then(|model| model.metadata.rank)
+            })
+            .unwrap_or_default()
+    }
+
     pub fn model(&self, provider: &Provider, id: &str) -> Option<ModelMetadata> {
         let profile = self.entries.get(provider.id());
-        let mut model = self
-            .definition(provider, id)
-            .map(|model| model.metadata.clone().with_model_defaults());
+        let adapter = self.model_adapter(provider, id);
+        let interactions_levels = (adapter == Adapter::GoogleInteractions)
+            .then(|| pi_rs::google::interactions_thinking_levels(id))
+            .flatten();
+        let mut model = self.definition(provider, id).map(|model| {
+            let mut metadata = model.metadata.clone();
+            if interactions_levels.is_some() {
+                metadata.reasoning.get_or_insert(true);
+            }
+            metadata.with_model_defaults()
+        });
         // Pi applies provider compatibility over bundled model defaults, while
         // explicitly configured models and modelOverrides take precedence.
         if let (Some(profile), Some(model)) = (profile, &mut model)
@@ -2251,7 +2289,7 @@ impl Profiles {
         };
         // A named Azure relay may declare only reasoning capability. Keep a
         // model-specific map when the same ID has one in the Azure catalog.
-        if self.model_adapter(provider, id) == Adapter::AzureResponses
+        if adapter == Adapter::AzureResponses
             && model.thinking_level_map.is_empty()
             && let Some(configured) = BUILTIN_MODELS
                 .get("azure")
@@ -2260,6 +2298,19 @@ impl Profiles {
             model
                 .thinking_level_map
                 .clone_from(&configured.metadata.thinking_level_map);
+        }
+        if let Some(levels) = interactions_levels {
+            model.reasoning.get_or_insert(true);
+            for &level in super::model_thinking_levels::LEVELS {
+                if levels.contains(&level) {
+                    model
+                        .thinking_level_map
+                        .entry(level.into())
+                        .or_insert_with(|| Some(level.into()));
+                } else {
+                    model.thinking_level_map.insert(level.into(), None);
+                }
+            }
         }
         Some(model)
     }
@@ -2338,7 +2389,7 @@ fn endpoint_from_base(provider: &Provider, adapter: Adapter, base: &str) -> Resu
             }
             return Ok(url.to_string());
         }
-        Adapter::Google => {
+        Adapter::Google | Adapter::GoogleInteractions => {
             if url.path() == "/" {
                 url.set_path("/v1beta");
             }
@@ -5232,6 +5283,28 @@ mod tests {
             }}}))
             .is_err()
         );
+    }
+
+    #[test]
+    fn cli_chat_sampling_keeps_existing_thinking_and_gateway_overrides() {
+        let sampling = json!({
+            "enable_thinking": true,
+            "thinking": {"type": "enabled"},
+            "reasoning": {"effort": "high"},
+            "chat_template_args": {"enable_thinking": true},
+            "chat_template_kwargs": {"enable_thinking": true},
+            "provider": {"order": ["fixture"]},
+            "providerOptions": {"gateway": {"order": ["fixture"]}},
+            "models": ["fixture/fallback"],
+            "route": "fallback",
+            "plugins": [{"id": "auto-router"}]
+        });
+        let profiles = Profiles::parse(&json!({"providers":{"ollama":{
+            "models":[{"id":"fixture","samplingParams":sampling}]
+        }}}))
+        .unwrap();
+        let model = profiles.model(&Provider::Ollama, "fixture").unwrap();
+        assert_eq!(json!(model.sampling("off")), sampling);
     }
 
     #[test]

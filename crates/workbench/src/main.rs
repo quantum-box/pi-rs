@@ -48,6 +48,7 @@ mod meta_auth;
 mod model_auth;
 mod model_listing;
 mod model_profiles;
+mod model_sampling;
 mod model_selection;
 mod model_thinking_levels;
 mod models_json;

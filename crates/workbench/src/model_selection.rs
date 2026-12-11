@@ -1,4 +1,6 @@
 //! Model scopes and thinking suffixes shared by startup and terminal cycling.
+use std::{cmp::Ordering, collections::BTreeMap};
+
 use pi_rs::{Error, Result};
 
 use super::{Cli, Provider};
@@ -47,7 +49,7 @@ const PROVIDER_DEFAULTS: &[(&str, &str)] = &[
     ("openai", "gpt-6.2-sol"),
     ("azure", "gpt-6.2-sol"),
     ("openai-codex", "gpt-6.2-sol"),
-    ("radius", "balanced"),
+    ("radius", "deepseek-v4.1-flash"),
     ("nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b"),
     ("deepseek", "deepseek-v4-pro"),
     ("google", "gemini-4-argon"),
@@ -236,6 +238,7 @@ pub struct Catalog {
     client: Option<super::providers::Client>,
     pub models: Vec<String>,
     aliases: Vec<(String, String)>,
+    ranks: BTreeMap<String, f64>,
     pub(super) llama_chat: Option<std::sync::Arc<super::operation_models::LlamaChatCatalog>>,
     probe_details: bool,
     pub advertised_models: Option<Vec<String>>,
@@ -244,11 +247,13 @@ pub struct Catalog {
 impl Catalog {
     pub(super) fn static_models(args: &Cli, provider: Provider, models: Vec<String>) -> Self {
         let aliases = aliases(&args.model_profiles, &provider, &models);
+        let ranks = catalog_ranks(&args.model_profiles, &provider, &models);
         Self {
             provider,
             client: None,
             models,
             aliases,
+            ranks,
             llama_chat: Default::default(),
             probe_details: false,
             advertised_models: None,
@@ -277,6 +282,18 @@ impl Catalog {
                     !exact(pattern) && !base.is_some_and(exact)
                 }
             })
+    }
+
+    pub(super) fn rank(&self, model: &str) -> f64 {
+        self.ranks
+            .get(model)
+            .copied()
+            .or_else(|| {
+                self.llama_model(model)
+                    .and_then(|metadata| metadata.rank)
+                    .map(f64::from)
+            })
+            .unwrap_or_default()
     }
 
     pub(super) fn llama_model(
@@ -514,11 +531,13 @@ async fn catalog_with_client(
             .flat_map(super::providers::Client::aliases)
             .filter(|(id, _)| !configured.contains(id)),
     );
+    let ranks = catalog_ranks(&args.model_profiles, &provider, &models);
     Ok(Catalog {
         provider,
         client,
         models,
         aliases,
+        ranks,
         llama_chat,
         probe_details,
         advertised_models,
@@ -653,6 +672,7 @@ fn local_catalogs(args: &Cli, include_workspace_models: bool) -> Vec<Catalog> {
                 return None;
             }
             let aliases = aliases(&args.model_profiles, &provider, &models);
+            let ranks = catalog_ranks(&args.model_profiles, &provider, &models);
             let llama_chat = args
                 .llama_chat_catalog
                 .as_ref()
@@ -663,10 +683,25 @@ fn local_catalogs(args: &Cli, include_workspace_models: bool) -> Vec<Catalog> {
                 client,
                 models,
                 aliases,
+                ranks,
                 llama_chat,
                 probe_details: false,
                 advertised_models: None,
             })
+        })
+        .collect()
+}
+
+fn catalog_ranks(
+    profiles: &super::model_profiles::Profiles,
+    provider: &Provider,
+    models: &[String],
+) -> BTreeMap<String, f64> {
+    models
+        .iter()
+        .filter_map(|model| {
+            let rank = profiles.model_rank(provider, model);
+            (rank != 0.0).then(|| (model.clone(), rank))
         })
         .collect()
 }
@@ -744,13 +779,22 @@ fn exact_scope_alias<'a>(
     reference: &str,
     catalogs: &'a [Catalog],
 ) -> Option<(&'a Catalog, &'a str)> {
-    catalogs.iter().find_map(|catalog| {
+    let exact = catalogs.iter().find_map(|catalog| {
         catalog
             .aliases
             .iter()
             .find(|(_, name)| name.eq_ignore_ascii_case(reference))
             .map(|(id, _)| (catalog, id.as_str()))
-    })
+    })?;
+    // The native whole-name shortcut only applies when rank cannot affect this search.
+    let query = reference.to_lowercase();
+    let ranked = catalogs.iter().any(|catalog| {
+        catalog
+            .ranks
+            .keys()
+            .any(|id| fuzzy_model_matches(id, Some(catalog.display_name(id)), &query))
+    });
+    (!ranked).then_some(exact)
 }
 
 fn fuzzy_scope_matches<'a>(
@@ -775,11 +819,13 @@ fn fuzzy_scope_matches<'a>(
     let collator = super::locale::collator(&locale).ok();
     let Some((_, best)) = fuzzy
         .iter()
-        .max_by(|(_, left), (_, right)| {
-            compare_fuzzy_ids(left, right, |left, right| {
-                collator
-                    .as_ref()
-                    .map_or_else(|| left.cmp(right), |collator| collator.compare(left, right))
+        .max_by(|(left_catalog, left), (right_catalog, right)| {
+            compare_rank(right_catalog.rank(right), left_catalog.rank(left)).then_with(|| {
+                compare_fuzzy_ids(left, right, |left, right| {
+                    collator
+                        .as_ref()
+                        .map_or_else(|| left.cmp(right), |collator| collator.compare(left, right))
+                })
             })
         })
         .copied()
@@ -891,8 +937,13 @@ pub fn scoped_choices<'a>(
             .iter()
             .filter(|catalog| qualified.is_none_or(|named| named.provider == catalog.provider))
         {
-            let candidates = search_ids(&catalog.models, &catalog.aliases);
-            let resolved = scope([pattern], &candidates, catalog.provider.id());
+            let resolved = scope(
+                [pattern],
+                &catalog.models,
+                &catalog.aliases,
+                catalog.provider.id(),
+                |id| catalog.rank(id),
+            );
             if resolved.choices.is_empty() {
                 continue;
             }
@@ -902,7 +953,7 @@ pub fn scoped_choices<'a>(
                 add_scoped_choice(
                     &mut selected,
                     &catalog.provider,
-                    canonical(choice.model, &catalog.models, &catalog.aliases),
+                    choice.model,
                     choice.thinking,
                 );
             }
@@ -949,6 +1000,7 @@ fn resolve_cli_catalog_model(
         named: bool,
         authenticated: bool,
         bedrock_chain: bool,
+        rank: f64,
     }
 
     let profiles = &args.model_profiles;
@@ -963,22 +1015,41 @@ fn resolve_cli_catalog_model(
         .collect();
     for (reference, thinking) in std::iter::once((value, None)).chain(suffix) {
         let named = qualified_model(reference, profiles);
-        let candidate = |provider: &Provider, id: String, named: bool| {
+        let route_auth = |provider: &Provider, id: &str, include_explicit_header: bool| {
             let endpoint = profiles
-                .model_endpoint(provider, &id)
+                .model_endpoint(provider, id)
                 .unwrap_or_else(|| profiles.endpoint(provider));
             let credential = args.configured_model_credential(provider, endpoint);
+            let adapter = profiles.model_adapter(provider, id);
             let bedrock_chain = *provider == Provider::Bedrock
                 && endpoint.is_empty()
-                && profiles.model_adapter(provider, &id) == super::providers::Adapter::Bedrock
+                && adapter == super::providers::Adapter::Bedrock
                 && credential.is_none();
             let authenticated = !inline
                 && match credential {
                     Some(credential) => {
                         !matches!(credential, super::model_auth::Credential::Invalid)
                     }
-                    None => *provider == Provider::Ollama || (bedrock_chain && ambient_bedrock),
+                    None => {
+                        *provider == Provider::Ollama
+                            || (bedrock_chain && ambient_bedrock)
+                            || (include_explicit_header
+                                && adapter == super::providers::Adapter::ChatCompletions
+                                && !endpoint.is_empty()
+                                && provider.required_chat_key_env(endpoint).is_none()
+                                && profiles
+                                    .header_settings(provider, endpoint, Some(id))
+                                    .with_environment(
+                                        args.model_keys.environment(provider, endpoint, profiles),
+                                    )
+                                    .has_explicit_authorization())
+                    }
                 };
+            (authenticated, bedrock_chain)
+        };
+        let candidate = |provider: &Provider, id: String, named: bool, qualified_fuzzy: bool| {
+            let (authenticated, bedrock_chain) = route_auth(provider, &id, qualified_fuzzy);
+            let rank = profiles.model_rank(provider, &id);
             Match {
                 choice: ScopedChoice {
                     provider: provider.clone(),
@@ -988,6 +1059,7 @@ fn resolve_cli_catalog_model(
                 named,
                 authenticated,
                 bedrock_chain,
+                rank,
             }
         };
         let mut matches = Vec::new();
@@ -1005,16 +1077,22 @@ fn resolve_cli_catalog_model(
             let known = explicit
                 .and_then(|(_, id)| exact_id(id))
                 .or_else(|| exact_id(reference));
+            let qualified_fuzzy = known.is_none() && explicit.is_some();
             let id = known.map(str::to_owned).or_else(|| {
                 let (_, id) = explicit?;
                 let names = aliases(profiles, provider, models);
-                let candidates = search_ids(models, &names);
-                exact(id, &candidates, provider.id())
-                    .or_else(|| partial(id, &candidates, provider.id()))
-                    .map(|model| canonical(model.clone(), models, &names))
+                provider_fuzzy_match(
+                    id,
+                    models,
+                    &names,
+                    provider.id(),
+                    |id| profiles.model_rank(provider, id),
+                    |id| route_auth(provider, id, true).0,
+                )
+                .cloned()
             });
             if let Some(id) = id {
-                matches.push(candidate(provider, id, explicit.is_some()));
+                matches.push(candidate(provider, id, explicit.is_some(), qualified_fuzzy));
             }
         }
         if matches.is_empty() {
@@ -1030,7 +1108,7 @@ fn resolve_cli_catalog_model(
                     let metadata = profiles.model(provider, id);
                     let name = metadata.as_ref().and_then(|model| model.name.as_deref());
                     let matched = fuzzy_model_matches(id, name, &query);
-                    matched.then(|| candidate(provider, id.clone(), false))
+                    matched.then(|| candidate(provider, id.clone(), false, false))
                 }));
             }
             let Some(first) = fuzzy.first() else {
@@ -1049,9 +1127,11 @@ fn resolve_cli_catalog_model(
             let best = fuzzy
                 .iter()
                 .max_by(|left, right| {
-                    let left = &left.choice.model;
-                    let right = &right.choice.model;
-                    compare_fuzzy_ids(left, right, |left, right| collator.compare(left, right))
+                    compare_rank(right.rank, left.rank).then_with(|| {
+                        compare_fuzzy_ids(&left.choice.model, &right.choice.model, |left, right| {
+                            collator.compare(left, right)
+                        })
+                    })
                 })
                 .expect("nonempty fuzzy candidates")
                 .choice
@@ -1130,9 +1210,9 @@ pub fn split_with_profiles(
         ids.push(canonical.to_owned());
     }
     let aliases = aliases(profiles, provider, &ids);
-    let mut selected = split(value, &search_ids(&ids, &aliases), provider.id())?;
-    selected.model = canonical(selected.model, &ids, &aliases);
-    Ok(selected)
+    split(value, &ids, &aliases, provider.id(), |id| {
+        profiles.model_rank(provider, id)
+    })
 }
 
 fn aliases(
@@ -1155,14 +1235,19 @@ fn search_ids(ids: &[String], aliases: &[(String, String)]) -> Vec<String> {
         .collect()
 }
 
-fn canonical(model: String, ids: &[String], aliases: &[(String, String)]) -> String {
-    if ids.contains(&model) {
+fn canonical_id<'a>(model: &'a str, ids: &[String], aliases: &'a [(String, String)]) -> &'a str {
+    if ids.iter().any(|id| id == model) {
         return model;
     }
     aliases
         .iter()
-        .find_map(|(id, alias)| (*alias == model).then(|| id.clone()))
+        .find_map(|(id, alias)| (alias == model).then_some(id.as_str()))
         .unwrap_or(model)
+}
+
+fn canonical(model: String, ids: &[String], aliases: &[(String, String)]) -> String {
+    let id = canonical_id(&model, ids, aliases);
+    if id == model { model } else { id.to_owned() }
 }
 
 pub fn next_model(args: &Cli, available: &[ScopedChoice], reverse: bool) -> Option<ScopedChoice> {
@@ -1242,35 +1327,82 @@ fn compare_fuzzy_ids(
         .then_with(|| compare(left, right))
 }
 
-fn partial<'a>(value: &str, available: &'a [String], provider: &str) -> Option<&'a String> {
-    let query = unqualified(value, provider).to_lowercase();
+pub(super) fn compare_rank(left: f64, right: f64) -> Ordering {
+    left.partial_cmp(&right).unwrap_or(Ordering::Equal)
+}
+
+fn provider_fuzzy_match<'a>(
+    value: &str,
+    ids: &'a [String],
+    names: &'a [(String, String)],
+    provider: &str,
+    rank: impl Fn(&str) -> f64,
+    usable: impl Fn(&str) -> bool,
+) -> Option<&'a String> {
+    let unqualified = unqualified(value, provider);
+    let query = unqualified.to_lowercase();
     if query.is_empty() {
         return None;
     }
-    available
+
+    let mut matches: Vec<_> = ids
         .iter()
-        .filter_map(|model| {
-            let lower = model.to_lowercase();
-            lower
-                .contains(&query)
-                .then_some(((is_alias(model), lower), model))
+        .filter(|id| fuzzy_model_matches(id, None, &query))
+        .chain(
+            names
+                .iter()
+                .filter_map(|(id, name)| name.to_lowercase().contains(&query).then_some(id)),
+        )
+        .map(|id| (usable(id), rank(id), id))
+        .collect();
+    if matches.is_empty() {
+        return None;
+    }
+    // Models from the same provider can use different credential-bound routes.
+    let has_usable = matches.iter().any(|(usable, _, _)| *usable);
+    if has_usable {
+        matches.retain(|(usable, _, _)| *usable);
+    }
+    if matches.iter().all(|(_, rank, _)| *rank == 0.0)
+        && let Some(id) = [unqualified, value.trim()].into_iter().find_map(|text| {
+            names.iter().find_map(|(id, name)| {
+                (name.eq_ignore_ascii_case(text) && (!has_usable || usable(id))).then_some(id)
+            })
         })
-        .max_by(|(left, _), (right, _)| left.cmp(right))
-        .map(|(_, model)| model)
+    {
+        return Some(id);
+    }
+
+    let locale = super::locale::select(|name| std::env::var(name).ok());
+    let collator = super::locale::collator(&locale).ok();
+    matches
+        .into_iter()
+        .max_by(|(_, left_rank, left), (_, right_rank, right)| {
+            compare_rank(*right_rank, *left_rank).then_with(|| {
+                compare_fuzzy_ids(left, right, |left, right| {
+                    collator
+                        .as_ref()
+                        .map_or_else(|| left.cmp(right), |collator| collator.compare(left, right))
+                })
+            })
+        })
+        .map(|(_, _, id)| id)
 }
 
 fn catalog_choice(
     value: &str,
     available: &[String],
+    names: &[(String, String)],
     lenient: bool,
     provider: &str,
+    rank: impl Fn(&str) -> f64,
 ) -> Option<(Choice, Option<String>)> {
     let mut text = value.trim();
     let mut thinking = None;
     let mut warning = None;
     loop {
-        if let Some(model) =
-            exact(text, available, provider).or_else(|| partial(text, available, provider))
+        if let Some(model) = exact(text, available, provider)
+            .or_else(|| provider_fuzzy_match(text, available, names, provider, &rank, |_| true))
         {
             return Some((
                 Choice {
@@ -1296,12 +1428,18 @@ fn catalog_choice(
     }
 }
 
-pub fn split(value: &str, available: &[String], provider: &str) -> Result<Choice> {
+fn split(
+    value: &str,
+    available: &[String],
+    names: &[(String, String)],
+    provider: &str,
+    rank: impl Fn(&str) -> f64,
+) -> Result<Choice> {
     let named = unqualified(value, provider);
     if named.is_empty() {
         return Err(Error::Config("model ID is required".into()));
     }
-    if let Some((choice, _)) = catalog_choice(value, available, false, provider) {
+    if let Some((choice, _)) = catalog_choice(value, available, names, false, provider, rank) {
         return Ok(choice);
     }
     literal_choice(named, true)
@@ -1330,10 +1468,12 @@ pub struct Scope {
     pub warnings: Vec<String>,
 }
 
-pub fn scope<'a>(
+fn scope<'a>(
     patterns: impl IntoIterator<Item = &'a str>,
     available: &[String],
+    names: &[(String, String)],
     provider: &str,
+    rank: impl Fn(&str) -> f64,
 ) -> Scope {
     let mut scope = Scope::default();
     for pattern in patterns
@@ -1344,7 +1484,8 @@ pub fn scope<'a>(
         let choices = if pattern.contains(['*', '?', '[']) {
             let (pattern, thinking) = thinking_suffix(pattern)
                 .map_or((pattern, None), |(base, level)| (base, Some(level)));
-            let matches = if let Some(model) = exact(pattern, available, provider) {
+            let candidates = search_ids(available, names);
+            let matches = if let Some(model) = exact(pattern, &candidates, provider) {
                 vec![model]
             } else if let Ok(glob) = globset::GlobBuilder::new(pattern)
                 .case_insensitive(true)
@@ -1353,7 +1494,7 @@ pub fn scope<'a>(
                 .build()
             {
                 let matcher = glob.compile_matcher();
-                available
+                candidates
                     .iter()
                     .filter(|model| {
                         matcher.is_match(model) || matcher.is_match(format!("{provider}/{model}"))
@@ -1365,11 +1506,13 @@ pub fn scope<'a>(
             matches
                 .into_iter()
                 .map(|model| Choice {
-                    model: model.clone(),
+                    model: canonical(model.clone(), available, names),
                     thinking: thinking.map(str::to_owned),
                 })
                 .collect()
-        } else if let Some((choice, warning)) = catalog_choice(pattern, available, true, provider) {
+        } else if let Some((choice, warning)) =
+            catalog_choice(pattern, available, names, true, provider, &rank)
+        {
             scope.warnings.extend(warning);
             vec![choice]
         } else {
@@ -1420,6 +1563,26 @@ mod tests {
                 Some(expected),
             );
         }
+    }
+
+    #[test]
+    fn radius_default_comes_from_the_effective_catalog() {
+        let gateway = reqwest::Url::parse(crate::radius_auth::DEFAULT_GATEWAY).unwrap();
+        let catalog = crate::radius_catalog::baseline(&gateway).unwrap();
+        let models = catalog
+            .models
+            .iter()
+            .map(|model| model.id.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            super::default_for_provider(&super::Provider::Radius, &models).map(String::as_str),
+            Some("deepseek-v4.1-flash"),
+        );
+        let older = ["balanced".to_owned()];
+        assert_eq!(
+            super::default_for_provider(&super::Provider::Radius, &older).map(String::as_str),
+            Some("balanced"),
+        );
     }
 
     #[tokio::test]
@@ -1520,6 +1683,7 @@ mod tests {
                 .map(str::to_owned)
                 .to_vec(),
                 aliases: Vec::new(),
+                ranks: Default::default(),
                 llama_chat: Default::default(),
                 probe_details: false,
                 advertised_models: None,
@@ -1538,6 +1702,7 @@ mod tests {
                 .map(str::to_owned)
                 .to_vec(),
                 aliases: vec![("exact".into(), "alias".into())],
+                ranks: Default::default(),
                 llama_chat: Default::default(),
                 probe_details: false,
                 advertised_models: None,
@@ -1841,6 +2006,167 @@ mod tests {
     }
 
     #[test]
+    fn model_rank_affects_only_fuzzy_resolution_and_keeps_credential_precedence() {
+        use clap::Parser;
+        use serde_json::json;
+
+        let mut args = super::Cli::parse_from(["pi"]);
+        args.model_profiles = super::super::model_profiles::Profiles::parse(&json!({
+            "providers": {
+                "direct": {"api":"openai-completions", "baseUrl":"https://direct.example/v1",
+                    "models":[
+                        {"id":"fixture-draft", "name":"Candidate A", "rank":3},
+                        {"id":"fixture-20261130", "name":"Candidate A", "rank":-1,
+                            "label":"Origami"},
+                        {"id":"fixture-default"},
+                    ]
+                },
+                "relay": {"api":"openai-completions", "baseUrl":"https://relay.example/v1",
+                    "models":[{"id":"fixture-unavailable", "rank":-50}]
+                }
+            }
+        }))
+        .unwrap();
+        args.model_keys = super::super::model_auth::Keys::parse(&json!({
+            "direct":{"type":"api_key","key":"fixture","endpoint":"https://direct.example/v1/chat/completions"}
+        }));
+        let select = |query| {
+            super::resolve_cli_catalog_model(&args, query, false, false)
+                .unwrap()
+                .map(|choice| choice.pattern())
+        };
+        for (query, expected) in [
+            ("fixture", "direct/fixture-20261130"),
+            ("direct/fixture:high", "direct/fixture-20261130:high"),
+            ("direct/fixture-draft", "direct/fixture-draft"),
+            ("Candidate A", "direct/fixture-20261130"),
+            ("fixture-unavailable", "relay/fixture-unavailable"),
+        ] {
+            assert_eq!(select(query).as_deref(), Some(expected), "{query}");
+        }
+        assert!(select("Origami").is_none());
+
+        let direct = args.model_profiles.provider("direct").unwrap();
+        let models = args.model_profiles.model_ids(&direct);
+        let unqualified =
+            super::split_with_profiles("fixture", &models, &direct, &args.model_profiles).unwrap();
+        assert_eq!(unqualified.model, "fixture-20261130");
+        let catalogs = [super::Catalog::static_models(&args, direct, models)];
+        for (pattern, expected) in [
+            ("Candidate A", "direct/fixture-20261130"),
+            ("direct/Candid:high", "direct/fixture-20261130:high"),
+        ] {
+            let (scope, warnings) = super::scoped_choices([pattern], &catalogs);
+            assert!(warnings.is_empty(), "{warnings:?}");
+            assert_eq!(scope.len(), 1, "{pattern}");
+            assert_eq!(scope[0].pattern(), expected);
+        }
+        let (scope, warnings) =
+            super::scoped_choices(["fixture:high", "direct/fixture-draft"], &catalogs);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(
+            scope
+                .iter()
+                .map(|choice| choice.pattern())
+                .eq(["direct/fixture-20261130:high", "direct/fixture-draft",])
+        );
+    }
+
+    #[test]
+    fn qualified_cli_model_ranks_authenticated_routes_before_unusable_routes() {
+        use clap::Parser;
+        use serde_json::json;
+
+        let mut args = super::Cli::parse_from(["pi"]);
+        args.model_profiles = super::super::model_profiles::Profiles::parse(&json!({
+            "providers": {
+                "relay": {
+                    "api":"openai-completions", "baseUrl":"https://relay.example/v1",
+                    "models":[
+                        {"id":"query-a", "name":"Query", "rank":-20,
+                            "baseUrl":"https://other-route.example/v1"},
+                        {"id":"query-z", "name":"Query"},
+                        {"id":"header-empty", "rank":-30,
+                            "baseUrl":"https://other-route.example/v1",
+                            "headers":{"Authorization":" "}},
+                        {"id":"header-explicit", "rank":-20,
+                            "baseUrl":"https://other-route.example/v1",
+                            "headers":{"Authorization":"Bearer fixture-header"}},
+                        {"id":"header-saved"}
+                    ]
+                },
+                "gateway": {
+                    "api":"openai-completions", "baseUrl":"https://gateway.example/v1",
+                    "apiKey":"fixture", "models":[{"id":"relay/query"}, {"id":"relay/header"}]
+                }
+            }
+        }))
+        .unwrap();
+        args.model_keys = super::super::model_auth::Keys::parse(&json!({
+            "relay":{"type":"api_key","key":"fixture","endpoint":"https://relay.example/v1/chat/completions"}
+        }));
+        let select = |args: &super::Cli, query: &str, inline| {
+            super::resolve_cli_catalog_model(args, query, inline, false)
+                .unwrap()
+                .unwrap()
+                .pattern()
+        };
+        for (query, inline, expected) in [
+            ("relay/query", false, "relay/query-z"),
+            ("relay/query:low", false, "relay/query-z:low"),
+            ("relay/query-a", false, "relay/query-a"),
+            ("relay/query", true, "relay/query-a"),
+            ("relay/header", false, "relay/header-explicit"),
+            ("relay/header:low", false, "relay/header-explicit:low"),
+            ("relay/header", true, "relay/header-empty"),
+        ] {
+            assert_eq!(select(&args, query, inline), expected, "{query}");
+        }
+        args.model_keys = Default::default();
+        assert_eq!(select(&args, "relay/query", false), "gateway/relay/query");
+    }
+
+    #[test]
+    fn qualified_cli_model_checks_static_companion_headers_without_running_commands() {
+        use clap::Parser;
+        use serde_json::json;
+
+        let mut args = super::Cli::parse_from(["pi"]);
+        args.model_profiles = super::super::model_profiles::Profiles::parse(&json!({
+            "providers": {
+                "relay": {
+                    "api": "openai-completions", "baseUrl": "https://relay.example/v1",
+                    "models": [
+                        {"id": "query-invalid", "rank": -20,
+                            "baseUrl": "https://other-route.example/v1",
+                            "headers": {"Authorization": "Bearer fixture", "X-Route": "\n"}},
+                        {"id": "query-saved"},
+                        {"id": "alternate-deferred", "rank": -20,
+                            "baseUrl": "https://other-route.example/v1",
+                            "headers": {"Authorization": "Bearer fixture", "X-Route": "!exit 41"}},
+                        {"id": "alternate-saved"}
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+        args.model_keys = super::super::model_auth::Keys::parse(&json!({
+            "relay": {"type": "api_key", "key": "fixture",
+                "endpoint": "https://relay.example/v1/chat/completions"}
+        }));
+
+        for (query, expected) in [
+            ("relay/query", "relay/query-saved"),
+            ("relay/alternate", "relay/alternate-deferred"),
+        ] {
+            let selected = super::resolve_cli_catalog_model(&args, query, false, false)
+                .unwrap()
+                .unwrap();
+            assert_eq!(selected.qualified(), expected);
+        }
+    }
+
+    #[test]
     fn cli_counts_ambient_bedrock_auth_when_a_gateway_lists_the_same_model() {
         use clap::Parser;
         use serde_json::json;
@@ -1926,11 +2252,11 @@ mod tests {
     }
 
     fn split(value: &str, available: &[String]) -> pi_rs::Result<Choice> {
-        super::split(value, available, "ollama")
+        super::split(value, available, &[], "ollama", |_| 0.0)
     }
 
     fn scope<'a>(patterns: impl IntoIterator<Item = &'a str>, available: &[String]) -> Scope {
-        super::scope(patterns, available, "ollama")
+        super::scope(patterns, available, &[], "ollama", |_| 0.0)
     }
     #[test]
     fn cycling_uses_the_first_slot_as_origin_when_current_model_is_missing() {
