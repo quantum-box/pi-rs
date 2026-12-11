@@ -740,6 +740,9 @@ fn live_llama_rpc_uses_the_worker_effective_thinking_level() {
             }
             reply_catalog(socket, "high");
         };
+        // Wait until the outer RPC loop observes the start before serving
+        // distinct catalog replies to the parent and worker.
+        wait("agent start", &|event| event["type"] == "agent_start");
         send(json!({"type":"set_thinking_level","id":"thinking","level":"high"}));
         reply_catalog(
             read_llama_request(&listener, deadline(), models, key).0,
