@@ -32,6 +32,13 @@ Visible thinking blocks render Markdown with the thinking text style and
 preserve the Markdown theme's explicit colors. As in Pi, Mermaid fences in
 thinking remain code rather than being transformed into diagrams.
 
+During live assistant and visible thinking output, the terminal reuses a
+bounded set of completed Markdown paragraph rows across appends. Each draw
+checks the current block boundaries, and the active tail still renders from
+source. Reference definitions, footnotes, extension replacements, and a
+fallback from the frame budget use the ordinary rendering path. Reused rows
+follow the same width and theme as freshly rendered paragraphs.
+
 OpenAI Responses streams both reasoning text and reasoning summary text as
 thinking deltas. Completed reasoning items retain their summary when present,
 otherwise their content or streamed text, in the completed turn metadata.
