@@ -1477,22 +1477,41 @@ impl SessionControl {
             .unwrap_or_else(|| self.input_hooks.lock().expect("SDK input hooks").clone())
     }
 
+    /// Read the session's automatic retry settings without locking its journal.
+    pub fn retry_settings(&self) -> Result<crate::RetrySettings> {
+        self.with_retry_control(crate::RetryControl::settings)
+    }
+
     pub fn set_retry_settings(&self, settings: crate::RetrySettings) -> Result<()> {
-        let _guard = self.scoped_guard()?;
-        if self.input.is_closed() {
-            return Err(Error::Config("session is closed".into()));
-        }
-        self.retry.configure(settings);
-        Ok(())
+        self.with_retry_control(|retry| retry.configure(settings))
     }
+
+    /// Toggle automatic retries while preserving their configured limits and delay.
+    /// An already scheduled retry continues unless it is cancelled separately.
+    pub fn set_auto_retry_enabled(&self, enabled: bool) -> Result<()> {
+        self.with_retry_control(|retry| retry.set_enabled(enabled))
+    }
+
+    /// Whether an automatic retry is currently waiting in backoff.
+    pub fn is_retrying(&self) -> Result<bool> {
+        self.with_retry_control(crate::RetryControl::is_retrying)
+    }
+
     pub fn abort_retry(&self) -> Result<()> {
+        self.with_retry_control(crate::RetryControl::abort)
+    }
+
+    fn with_retry_control<T>(
+        &self,
+        operation: impl FnOnce(&crate::RetryControl) -> T,
+    ) -> Result<T> {
         let _guard = self.scoped_guard()?;
         if self.input.is_closed() {
             return Err(Error::Config("session is closed".into()));
         }
-        self.retry.abort();
-        Ok(())
+        Ok(operation(&self.retry))
     }
+
     pub fn set_auto_compaction_enabled(&self, enabled: bool) -> Result<()> {
         let _guard = self.scoped_guard()?;
         if self.input.is_closed() {
@@ -18840,6 +18859,69 @@ mod tests {
             )])))
         }
     }
+    #[tokio::test]
+    async fn sdk_controls_report_and_toggle_automatic_retry_during_backoff() {
+        let model = Arc::new(RetryOnceModel(AtomicUsize::new(0)));
+        let mut session = SessionBuilder::new(model.clone(), "fixture")
+            .in_memory()
+            .unwrap();
+        let control = session.controls();
+        control
+            .set_retry_settings(crate::RetrySettings {
+                enabled: false,
+                max_retries: 2,
+                base_delay_ms: 60_000,
+                max_agent_delay_ms: 80_000,
+            })
+            .unwrap();
+        assert!(!control.retry_settings().unwrap().enabled);
+        assert!(!control.is_retrying().unwrap());
+        control.set_auto_retry_enabled(true).unwrap();
+        assert!(control.retry_settings().unwrap().enabled);
+
+        let mut events = session.subscribe();
+        let (result, ()) = platform_time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::join!(session.prompt("retry from the host"), async {
+                loop {
+                    if let SessionEvent::Retry(crate::RetryEvent::Start {
+                        attempt,
+                        max_attempts,
+                        delay_ms,
+                        ..
+                    }) = events.recv().await.unwrap()
+                    {
+                        assert_eq!((attempt, max_attempts, delay_ms), (1, 2, 60_000));
+                        break;
+                    }
+                }
+                assert!(control.is_retrying().unwrap());
+                control.set_auto_retry_enabled(false).unwrap();
+                let settings = control.retry_settings().unwrap();
+                assert!(!settings.enabled);
+                assert_eq!(
+                    (
+                        settings.max_retries,
+                        settings.base_delay_ms,
+                        settings.max_agent_delay_ms
+                    ),
+                    (2, 60_000, 80_000)
+                );
+                assert!(control.is_retrying().unwrap());
+                control.abort_retry().unwrap();
+            })
+        })
+        .await
+        .expect("the host should cancel the backoff");
+        assert!(matches!(result, Err(Error::Cancelled)));
+        assert!(!control.is_retrying().unwrap());
+        assert_eq!(model.0.load(Ordering::SeqCst), 1);
+
+        session.close().await.unwrap();
+        assert!(control.is_retrying().is_err());
+        assert!(control.retry_settings().is_err());
+        assert!(control.set_auto_retry_enabled(true).is_err());
+    }
+
     struct PrepareRetryModel(AtomicUsize);
     #[async_trait::async_trait]
     impl Model for PrepareRetryModel {

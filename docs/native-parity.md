@@ -4900,6 +4900,11 @@ recovered output and terminal restoration. The complete workspace test suite
 and all-target Clippy also pass.
 
 
+Native SDK hosts can query automatic retry settings and the active backoff
+through a cloned `SessionControl`. Toggling automatic retries preserves
+the configured count and delay. `abort_retry()` cancels the current backoff.
+The SDK publishes the attempt and outcome through `SessionEvent::Retry`.
+
 ### Retry settings UI checkpoint
 
 `/settings` includes an Auto-retry toggle that persists the enabled flag and

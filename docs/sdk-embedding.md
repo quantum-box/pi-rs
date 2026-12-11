@@ -513,6 +513,17 @@ The JavaScript browser SDK uses a separate `wasm-bindgen` wrapper around the cor
 session. Its prompt and resume methods return promises for completed answers,
 and its current bindings do not expose this subscription.
 
+## Automatic retry controls
+
+Keep a clone of `SessionControl` in a Tauri command or another host task to
+read `retry_settings()` and `is_retrying()` while a prompt owns the session.
+`is_retrying()` describes the backoff wait. Use `SessionEvent::Retry` from
+`AgentSession::subscribe()` to display the attempt number and result.
+
+`set_auto_retry_enabled(enabled)` keeps the current retry count and delay
+settings. It changes the decision to schedule later retries. Use
+`abort_retry()` to cancel a backoff that is already in progress.
+
 ## Compaction events
 
 Call `AgentSession::subscribe_compaction()` before running a prompt, resuming a
