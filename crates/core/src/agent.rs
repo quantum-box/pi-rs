@@ -5,7 +5,7 @@ use crate::runtime::time as platform_time;
 #[path = "turn_scheduler.rs"]
 mod turn_scheduler;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{
     Arc, Mutex, RwLock,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -8385,6 +8385,7 @@ struct NestedHost {
     ui: Option<Arc<dyn crate::ExtensionUi>>,
     requests: mpsc::Sender<Vec<NestedRequest>>,
     specs: Arc<Vec<ToolSpec>>,
+    script_output_schemas: Arc<BTreeMap<String, Arc<serde_json::Value>>>,
     parent_operation: Uuid,
     cancellation: CancellationToken,
     depth: usize,
@@ -8579,6 +8580,9 @@ impl ToolHost for NestedHost {
     }
     fn tools(&self) -> Vec<ToolSpec> {
         self.specs.as_ref().clone()
+    }
+    fn script_output_schemas(&self) -> BTreeMap<String, Arc<serde_json::Value>> {
+        self.script_output_schemas.as_ref().clone()
     }
     fn supports_custom_messages(&self) -> bool {
         self.progress.is_some()
@@ -14599,6 +14603,7 @@ mod nested_host_tests {
             progress: None,
             requests,
             specs: Arc::new(vec![]),
+            script_output_schemas: Arc::default(),
             parent_operation: Uuid::new_v4(),
             cancellation: parent.clone(),
             depth: 0,
@@ -14647,6 +14652,7 @@ mod nested_host_tests {
             progress: None,
             requests,
             specs: Arc::new(vec![]),
+            script_output_schemas: Arc::default(),
             parent_operation: Uuid::new_v4(),
             cancellation: cancel.clone(),
             depth: 0,
@@ -14683,6 +14689,7 @@ mod nested_host_tests {
             progress: None,
             requests,
             specs: Arc::new(vec![]),
+            script_output_schemas: Arc::default(),
             parent_operation: Uuid::new_v4(),
             cancellation: CancellationToken::new(),
             depth: 0,
@@ -14718,6 +14725,7 @@ mod nested_host_tests {
             progress: None,
             requests,
             specs: Arc::new(vec![]),
+            script_output_schemas: Arc::default(),
             parent_operation: Uuid::new_v4(),
             cancellation: CancellationToken::new(),
             depth: 0,

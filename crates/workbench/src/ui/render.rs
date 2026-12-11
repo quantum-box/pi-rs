@@ -18,6 +18,8 @@ use syntect::{
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+use crate::backend::TranscriptMarkdownKind;
+
 use super::{color::ColorMode, theme::Theme};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -420,7 +422,7 @@ pub enum Entry {
     CustomMessage {
         id: u64,
         custom_type: String,
-        text: String,
+        text: TranscriptMarkdown,
         images: Vec<std::sync::Arc<super::images::InlineAttachment>>,
         rendered: Option<pi_rs::RenderedCustomMessage>,
     },
@@ -508,8 +510,8 @@ impl Entry {
     pub fn markdown(
         &self,
         show_thinking: bool,
-    ) -> Option<(pi_rs::MarkdownMessageType, &TranscriptMarkdown)> {
-        use pi_rs::MarkdownMessageType::{Assistant, AssistantThinking, User};
+    ) -> Option<(TranscriptMarkdownKind, &TranscriptMarkdown)> {
+        use TranscriptMarkdownKind::{Assistant, AssistantThinking, Custom, User};
         match self {
             Self::User(text) => Some((User, text)),
             Self::Skill {
@@ -519,13 +521,21 @@ impl Entry {
             Self::Thinking { text, expanded } if expanded.unwrap_or(show_thinking) => {
                 Some((AssistantThinking, text))
             }
+            Self::CustomMessage {
+                text,
+                rendered: None,
+                ..
+            } => Some((Custom, text)),
             _ => None,
         }
     }
 
     pub fn markdown_mut(&mut self) -> Option<&mut TranscriptMarkdown> {
         match self {
-            Self::User(text) | Self::Assistant(text) | Self::Thinking { text, .. } => Some(text),
+            Self::User(text)
+            | Self::Assistant(text)
+            | Self::Thinking { text, .. }
+            | Self::CustomMessage { text, .. } => Some(text),
             Self::Skill { user, .. } => user.as_mut(),
             _ => None,
         }
@@ -690,7 +700,8 @@ impl Entry {
                     label.bold = true;
                     lines.extend(wrap(&[label], inner));
                     lines.push(Line::default());
-                    let mut body = transcript_markdown(text, theme, inner, options, false);
+                    let mut body =
+                        transcript_markdown(text.at_width(inner), theme, inner, options, false);
                     custom_message_base_style(&mut body, theme);
                     lines.extend(body);
                     lines.push(Line::default());
