@@ -1,4 +1,4 @@
-// Run with: node browser-sdk.cjs <wasm-bindgen web output dir> <Chrome executable>
+// Run with: node browser-sdk.cjs <wasm-bindgen web output dir> <Chrome executable | --manual>
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -8,7 +8,9 @@ const { once } = require('node:events');
 (async () => {
   const dir = process.argv[2];
   const chrome = process.argv[3];
-  if (!dir || !chrome) throw Error('expected bindings directory and Chrome path');
+  if (!dir || !chrome) throw Error('expected bindings directory and Chrome path or --manual');
+  const manual = chrome === '--manual';
+  const outcome = Promise.withResolvers();
   const requests = [];
   let aborted = false;
   let resumeRequests = 0;
@@ -54,6 +56,10 @@ const { once } = require('node:events');
   const html = `<!doctype html><body>RUNNING<script type="module">
 import init, {BrowserSession} from '/pkg/pi_rs_browser_sdk.js';
 const assert = (x, msg) => { if (!x) throw Error(msg); };
+const report = async result => {
+  document.body.textContent = result;
+  await fetch('/outcome', { method: 'POST', body: result });
+};
 const reject = async (p, part) => { let err; try { await p; } catch(e) { err = e; } assert(err && String(err).includes(part), String(err)); };
 const holdForkLock = key => {
   const originalRequest = LockManager.prototype.request;
@@ -89,7 +95,7 @@ try {
     assert(await resumed.resume() === 'resumed', 'interrupted run did not resume');
     assert(JSON.parse(resumed.messages()).some(m => m.content === 'resumed'), 'resumed answer not stored');
     await resumed.close(); resumed.free();
-    document.body.textContent = 'PASS';
+    await report('PASS');
   } else if (sessionStorage.getItem('reloaded')) {
     const restored = await BrowserSession.open('test', base + '/gateway', 'test-model', 'secret', 1500);
     assert(JSON.parse(restored.messages()).some(m => m.content === 'after timeout'), 'restored after page reload');
@@ -332,9 +338,21 @@ try {
   sessionStorage.setItem('reloaded', 'yes');
   location.reload();
   }
-} catch(e) { document.body.textContent = 'FAIL ' + String(e) + ' ' + (e.stack || ''); }
+} catch(e) { await report('FAIL ' + String(e) + ' ' + (e.stack || '')); }
 </script></body>`;
   const site = http.createServer((req, res) => {
+    if (req.method === 'POST' && req.url === '/outcome') {
+      let result = '';
+      req.setEncoding('utf8');
+      req.on('data', chunk => {
+        result += chunk;
+        if (result.length > 65536) req.destroy();
+      });
+      req.on('end', () => {
+        res.writeHead(204).end(() => outcome.resolve(result));
+      });
+      return;
+    }
     if (req.url === '/contend') {
       res.setHeader('content-type', 'text/html');
       res.end(`<!doctype html><script type="module">import init,{BrowserSession} from '/pkg/pi_rs_browser_sdk.js'; try { await init(); const session = await BrowserSession.open('test', ${JSON.stringify(origin)} + '/gateway', 'test-model', '', 1500); await session.close(); session.free(); parent.postMessage('unexpected', location.origin); } catch (e) { parent.postMessage(String(e).includes('already open') ? 'locked' : String(e), location.origin); }</script>`);
@@ -351,54 +369,63 @@ try {
     res.end(fs.readFileSync(file));
   });
   site.listen(0, '127.0.0.1'); await once(site, 'listening');
-  const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-browser-fetch-'));
+  const siteUrl = `http://127.0.0.1:${site.address().port}/`;
+  const profile = manual ? null : fs.mkdtempSync(path.join(os.tmpdir(), 'pi-browser-sdk-'));
+  let child;
+  let childClosed;
+  let timer;
+  let stderr = '';
   try {
-    const args = ['--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check', `--user-data-dir=${profile}`, '--remote-debugging-port=0', 'about:blank'];
-    // GitHub-hosted Ubuntu runners cannot create Chrome's user namespace sandbox.
-    if (process.env.PI_FETCH_CHROME_NO_SANDBOX === '1') args.unshift('--no-sandbox');
-    const child = spawn(chrome, args, {stdio:['ignore','ignore','pipe']});
-    let stderr = '';
-    const endpoint = await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(Error('Chrome debugging endpoint timeout')), 10000);
-      child.stderr.on('data', chunk => {
-        stderr += chunk;
-        const match = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
-        if (match) { clearTimeout(timer); resolve(match[1]); }
-      });
-      child.on('exit', () => { clearTimeout(timer); reject(Error('Chrome exited: ' + stderr)); });
-    });
-    try {
-      const socket = new WebSocket(endpoint); await once(socket, 'open');
-      let next = 0; const pending = new Map();
-      socket.addEventListener('message', event => { const message = JSON.parse(event.data); if (message.id && pending.has(message.id)) { const {resolve, reject} = pending.get(message.id); pending.delete(message.id); message.error ? reject(Error(message.error.message)) : resolve(message.result); } });
-      const send = (method, params = {}, sessionId) => new Promise((resolve, reject) => { const id = ++next; pending.set(id, {resolve, reject}); socket.send(JSON.stringify({id, method, params, sessionId})); });
-      const target = await send('Target.createTarget', {url: `http://127.0.0.1:${site.address().port}/`});
-      const {sessionId} = await send('Target.attachToTarget', {targetId:target.targetId, flatten:true});
-      let text = ''; const deadline = Date.now() + 45000;
-      while (Date.now() < deadline) {
-        const response = await send('Runtime.evaluate', {expression:'document.body?.textContent || ""', returnByValue:true}, sessionId);
-        text = response.result.value || '';
-        if (text === 'PASS' || text.startsWith('FAIL ')) break;
-        await new Promise(resolve => setTimeout(resolve, 50));
+    if (manual) {
+      console.log(`Open the SDK test in your browser: ${siteUrl}`);
+    } else {
+      const args = ['--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check', `--user-data-dir=${profile}`, siteUrl];
+      // GitHub-hosted Ubuntu runners cannot create Chrome's user namespace sandbox.
+      if (process.env.PI_FETCH_CHROME_NO_SANDBOX === '1') args.unshift('--no-sandbox');
+      child = spawn(chrome, args, {stdio:['ignore', 'ignore', 'pipe']});
+      child.stderr.setEncoding('utf8');
+      child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-4096); });
+      childClosed = new Promise(resolve => child.once('close', resolve));
+      child.once('error', outcome.reject);
+      child.once('exit', (code, signal) => outcome.reject(Error(`Chrome exited: ${code ?? signal}\n${stderr}`)));
+    }
+    const timeout = manual ? 120000 : 45000;
+    timer = setTimeout(() => outcome.reject(Error(`browser test did not report a result\n${stderr}`)), timeout);
+    const result = await outcome.promise;
+    if (result !== 'PASS') throw Error(`browser failed: ${result}`);
+    if (requests.some(r => r.messages.some(m => m.content === 'never sent'))) throw Error('pre-start cancellation dispatched a request');
+    if (resumeRequests !== 2) throw Error('interrupted request was not resumed exactly once');
+    if (requests.some(r => r._auth !== 'Bearer secret')) throw Error('gateway authorization header missing');
+    if (requests.length < 4 || !requests[1].messages.some(m => m.content === 'first') || !requests[1].messages.some(m => m.content === 'answer one')) throw Error('restored context was not sent to gateway');
+    const revised = requests.find(r => r.messages.filter(m => m.role === 'user').at(-1)?.content === 'tree revised');
+    if (!revised?.messages.some(m => m.content === 'tree first') || revised.messages.some(m => m.content === 'tree original' || m.content === 'original branch answer')) throw Error('gateway received the wrong branch context');
+    const continued = requests.find(r => r.messages.filter(m => m.role === 'user').at(-1)?.content === 'tree child continuation');
+    if (!continued?.messages.some(m => m.content === 'revised branch answer') || continued.messages.some(m => m.content === 'tree original')) throw Error('gateway received the wrong fork context');
+    if (summaryRequests.length !== 3 || !summaryAborted || summaryRequests.some(r => r.tools.length !== 0)) throw Error('unexpected summary calls, cancellation, or tool declarations');
+    const summaryPrompt = summaryRequests[2].messages.filter(m => m.role === 'user').at(-1).content;
+    if (!summaryPrompt.includes('metadata abandoned history') || summaryPrompt.includes('metadata shared history') || summaryPrompt.includes('metadata selected draft') || summaryPrompt.includes('Additional focus')) throw Error('summary request included the wrong context or instructions');
+    const afterSummary = requests.find(r => r.messages.some(m => m.content === 'tree metadata after reload'));
+    if (!afterSummary?.messages.some(m => m.content.includes('Abandoned browser work summary')) || afterSummary.messages.some(m => m.content === 'metadata abandoned history' || m.content === 'metadata selected draft')) throw Error('restored summary did not replace the abandoned branch context');
+    if (requests.some(r => r.messages.some(m => m.call_id === 'unauthorized-summary-call'))) throw Error('summary executed a tool call');
+    if (!aborted) throw Error('cancel did not abort network request');
+    console.log(`browser SDK ${manual ? 'manual-browser' : 'Chrome'} integration passed (restore, lock, cancellation, Fetch, tree navigation, forks, labels and summaries)`);
+  } finally {
+    clearTimeout(timer);
+    if (child) {
+      const killTimer = setTimeout(() => child.kill('SIGKILL'), 2000);
+      child.kill('SIGTERM');
+      try {
+        await childClosed;
+      } finally {
+        clearTimeout(killTimer);
       }
-      socket.close();
-      if (text !== 'PASS') throw Error(`browser failed: ${text}`);
-      if (requests.some(r => r.messages.some(m => m.content === 'never sent'))) throw Error('pre-start cancellation dispatched a request');
-      if (resumeRequests !== 2) throw Error('interrupted request was not resumed exactly once');
-      if (requests.some(r => r._auth !== 'Bearer secret')) throw Error('gateway authorization header missing');
-      if (requests.length < 4 || !requests[1].messages.some(m => m.content === 'first') || !requests[1].messages.some(m => m.content === 'answer one')) throw Error('restored context was not sent to gateway');
-      const revised = requests.find(r => r.messages.filter(m => m.role === 'user').at(-1)?.content === 'tree revised');
-      if (!revised?.messages.some(m => m.content === 'tree first') || revised.messages.some(m => m.content === 'tree original' || m.content === 'original branch answer')) throw Error('gateway received the wrong branch context');
-      const continued = requests.find(r => r.messages.filter(m => m.role === 'user').at(-1)?.content === 'tree child continuation');
-      if (!continued?.messages.some(m => m.content === 'revised branch answer') || continued.messages.some(m => m.content === 'tree original')) throw Error('gateway received the wrong fork context');
-      if (summaryRequests.length !== 3 || !summaryAborted || summaryRequests.some(r => r.tools.length !== 0)) throw Error('unexpected summary calls, cancellation, or tool declarations');
-      const summaryPrompt = summaryRequests[2].messages.filter(m => m.role === 'user').at(-1).content;
-      if (!summaryPrompt.includes('metadata abandoned history') || summaryPrompt.includes('metadata shared history') || summaryPrompt.includes('metadata selected draft') || summaryPrompt.includes('Additional focus')) throw Error('summary request included the wrong context or instructions');
-      const afterSummary = requests.find(r => r.messages.some(m => m.content === 'tree metadata after reload'));
-      if (!afterSummary?.messages.some(m => m.content.includes('Abandoned browser work summary')) || afterSummary.messages.some(m => m.content === 'metadata abandoned history' || m.content === 'metadata selected draft')) throw Error('restored summary did not replace the abandoned branch context');
-      if (requests.some(r => r.messages.some(m => m.call_id === 'unauthorized-summary-call'))) throw Error('summary executed a tool call');
-      if (!aborted) throw Error('cancel did not abort network request');
-    } finally { child.kill('SIGKILL'); await once(child, 'close'); }
-    console.log('browser SDK Chrome integration passed (restore, lock, cancellation, Fetch, tree navigation, forks, labels and summaries)');
-  } finally { api.closeAllConnections(); site.closeAllConnections(); api.close(); site.close(); fs.rmSync(profile, {recursive:true, force:true}); }
+    }
+    api.closeAllConnections();
+    site.closeAllConnections();
+    api.close();
+    site.close();
+    if (profile) {
+      await fs.promises.rm(profile, {recursive:true, force:true, maxRetries:5, retryDelay:100});
+    }
+  }
 })().catch(e => { console.error(e); process.exitCode = 1; });
