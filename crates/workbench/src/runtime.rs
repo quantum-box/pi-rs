@@ -233,7 +233,7 @@ impl Runtime {
             }
         }
         let servers = self.catalog.servers();
-        let (selection, _, hidden) = tool_discovery(args, &servers)?;
+        let (selection, _, hidden) = tool_discovery(args, &self.registry, &servers)?;
         self.system_prompt = select_tools(
             &mut self.registry,
             &selection,
@@ -1243,7 +1243,7 @@ impl LiveMcpCatalog {
         registry: &mut Registry,
         servers: &[Arc<pi_rs_workbench::mcp::McpExtension>],
     ) -> Result<String> {
-        let (selection, documents, hidden) = tool_discovery(&self.args, servers)?;
+        let (selection, documents, hidden) = tool_discovery(&self.args, registry, servers)?;
         if self.builtin_tool_search {
             registry.replace(Arc::new(pi_rs_extensions::tool_search::ToolSearch::new(
                 documents,
@@ -1346,6 +1346,7 @@ impl pi_rs::RegistryRefresher for LiveMcpCatalog {
         // Refresh only the transports installed in the request snapshot.
         // A same-name replacement becomes callable on the next model request.
         let prepared = self.prepare_refresh(current, &previous, refreshed, &[])?;
+        report_mcp_demotions(&previous.servers, &catalog);
         self.state.lock().expect("MCP catalog").servers = catalog;
         Ok(Some(prepared.update))
     }
@@ -1444,6 +1445,7 @@ impl LiveMcpCatalog {
                     .iter()
                     .any(|adopted| Arc::ptr_eq(server, adopted))
             });
+            report_mcp_demotions(&previous.servers, &prepared.servers);
             *self.state.lock().expect("MCP catalog") = McpCatalogState {
                 declarations,
                 servers: prepared.servers,
@@ -1765,7 +1767,7 @@ async fn configure_after(
         for connection in &mcp_connections[configured_count..] {
             registry.register(connection.clone())?;
         }
-        let (selection, documents, hidden) = tool_discovery(args, &mcp_connections)?;
+        let (selection, documents, hidden) = tool_discovery(args, &registry, &mcp_connections)?;
         if builtin_tool_search {
             registry.replace(Arc::new(pi_rs_extensions::tool_search::ToolSearch::new(
                 documents,
@@ -1779,6 +1781,7 @@ async fn configure_after(
             args,
             &mcp_connections,
         )?;
+        report_mcp_demotions(&[], &mcp_connections);
         let catalog = Arc::new(LiveMcpCatalog {
             args: args.clone(),
             builtin_tool_search,
@@ -1937,8 +1940,33 @@ pub(super) fn model_client(
     })
 }
 
+fn report_mcp_demotions(
+    previous: &[Arc<pi_rs_workbench::mcp::McpExtension>],
+    current: &[Arc<pi_rs_workbench::mcp::McpExtension>],
+) {
+    for server in current {
+        let old = previous
+            .iter()
+            .find(|old| old.server_name == server.server_name);
+        let demoted = server
+            .demoted_direct_tools()
+            .iter()
+            .filter(|name| old.is_none_or(|old| !old.demoted_direct_tools().contains(*name)))
+            .map(|name| format!("{name:?}"))
+            .collect::<Vec<_>>();
+        if !demoted.is_empty() {
+            eprintln!(
+                "MCP {} requires Codemode for {} because model APIs reject names in the input schema.",
+                server.server_name,
+                demoted.join(", ")
+            );
+        }
+    }
+}
+
 fn tool_discovery(
     args: &Cli,
+    registry: &Registry,
     mcp_connections: &[Arc<pi_rs_workbench::mcp::McpExtension>],
 ) -> Result<(
     super::tool_selection::Selection,
@@ -1955,6 +1983,7 @@ fn tool_discovery(
                 connection
                     .tools()
                     .into_iter()
+                    .filter(|tool| tool.is_model_declarable())
                     .map(|tool| tool.spec())
                     .collect()
             };
@@ -1981,6 +2010,7 @@ fn tool_discovery(
     if mcp_connections
         .iter()
         .any(|connection| connection.has_codemode())
+        && registry.tool_reaches_tools("codemode")
         && mcp_config::auto_enable_codemode(args)?
     {
         selection.enable_automatic("codemode");
