@@ -125,11 +125,18 @@ fn parse_template(path: &Path, name: &str, text: &str) -> Result<PromptTemplate>
         .and_then(|rest| rest.find("\n---"))
         .map(|index| index + 3)
     {
+        let source = normalized.get(4..end).unwrap_or_default();
+        if source.contains('\0') {
+            return Err(Error::Config(
+                "invalid template frontmatter: raw NUL character".into(),
+            ));
+        }
         let yaml = yaml_at_fence(normalized.get(4..=end).unwrap_or_default());
+        let yaml = scalar_events::normalize_anchors(&yaml)
+            .map_err(|error| Error::Config(format!("invalid template frontmatter: {error}")))?;
         let value: serde_yaml::Value = serde_yaml::from_str(&yaml)
             .map_err(|error| Error::Config(format!("invalid template frontmatter: {error}")))?;
-        let [description_adjustment, hint_adjustment] =
-            scalar_events::adjustments(normalized.get(4..end).unwrap_or_default());
+        let [description_adjustment, hint_adjustment] = scalar_events::adjustments(source);
         description = template_metadata(&value, "description", description_adjustment);
         argument_hint = template_metadata(&value, "argument-hint", hint_adjustment);
         normalized[end + 4..].trim_matches(is_js_space).to_owned()
@@ -170,7 +177,7 @@ fn template_metadata(
             Some(text.to_owned())
         }
         Some(scalar_events::Adjustment::BlankLines(count)) if value.is_string() => {
-            Some("\n".repeat(count))
+            (count > 0).then(|| "\n".repeat(count))
         }
         Some(scalar_events::Adjustment::DropFenceNewline { decoded })
             if value.as_str().and_then(|text| text.strip_suffix('\n'))

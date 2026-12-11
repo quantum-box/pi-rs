@@ -451,6 +451,9 @@ struct ScriptTool {
 }
 #[async_trait::async_trait]
 impl Tool for ScriptTool {
+    fn reaches_tools(&self) -> bool {
+        true
+    }
     fn use_default_timeout(&self) -> bool {
         false
     }

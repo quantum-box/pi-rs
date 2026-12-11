@@ -43,36 +43,8 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
         .into_iter()
         .enumerate()
         {
-            let deadline = Instant::now() + Duration::from_secs(15);
-            let mut socket = loop {
-                match listener.accept() {
-                    Ok((socket, _)) => break socket,
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        assert!(Instant::now() < deadline, "provider request timed out");
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(error) => panic!("accept provider request: {error}"),
-                }
-            };
-            socket.set_nonblocking(false).unwrap();
-            socket
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            let mut reader = BufReader::new(&mut socket);
-            let mut length = 0;
-            loop {
-                let mut line = String::new();
-                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
-                if line == "\r\n" {
-                    break;
-                }
-                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    length = value.trim().parse().unwrap();
-                }
-            }
-            let mut body = vec![0; length];
-            reader.read_exact(&mut body).unwrap();
-            bodies.push(serde_json::from_slice::<Value>(&body).unwrap());
+            let (mut socket, body) = read_fixture_request(&listener, Duration::from_secs(15));
+            bodies.push(body);
             if index == 12 {
                 let rate_limit = r#"{"error":{"code":"rate_limit_exceeded"}}"#;
                 write!(socket, "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rate_limit}", rate_limit.len()).unwrap();
@@ -1280,6 +1252,410 @@ fn frames(output: Output) -> Vec<Value> {
 }
 
 #[test]
+fn foreground_option_drives_a_child_and_exposes_its_live_and_final_rpc_views() {
+    foreground_rpc_round_trip(false);
+}
+
+#[test]
+fn foreground_option_resumes_a_waiting_child_after_process_kill() {
+    foreground_rpc_round_trip(true);
+}
+
+fn foreground_rpc_round_trip(kill_during_child: bool) {
+    use pi_rs_durable::{
+        task::{TaskState, WaitFor},
+        task_store::TaskStore,
+    };
+    use serde_json::json;
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}/v1/responses", listener.local_addr().unwrap());
+    let (release, released) = mpsc::channel();
+    let (child_started, child_start) = mpsc::channel();
+    let provider = thread::spawn(move || {
+        let parent_answer = if kill_during_child { 3 } else { 2 };
+        for index in 0..=parent_answer + 1 {
+            let (mut socket, mut request) =
+                read_fixture_request(&listener, Duration::from_secs(20));
+            if kill_during_child && index == 2 {
+                assert!(request["input"].to_string().contains("unrelated prompt"));
+                assert_eq!(request["model"], "unrelated-fixture");
+                assert!(
+                    request["tools"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|tool| tool["name"] == "subagent")
+                );
+                let output = json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"unrelated answer"}]});
+                let complete = json!({"type":"response.completed","response":{"status":"completed","output":[output]}});
+                let delta = json!({"type":"response.output_text.delta","output_index":0,"delta":"unrelated answer"});
+                let body = format!("data: {delta}\n\ndata: {complete}\n\n");
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                (socket, request) = read_fixture_request(&listener, Duration::from_secs(20));
+            }
+            let tools = request["tools"].as_array();
+            if (1..parent_answer).contains(&index) {
+                assert!(tools.is_none_or(Vec::is_empty));
+                assert!(request["input"].to_string().contains("delegated input"));
+            } else {
+                assert!(tools.unwrap().iter().any(|tool| tool["name"] == "subagent"));
+            }
+            let (events, output) = if index == 0 {
+                let call = json!({
+                    "type": "function_call", "id": "fc_delegate", "call_id": "call_delegate",
+                    "name": "subagent", "arguments": "{\"task\":\"delegated input\"}"
+                });
+                (
+                    vec![
+                        json!({"type":"response.output_item.added", "output_index":0, "item":call}),
+                        json!({"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_delegate","delta":call["arguments"]}),
+                    ],
+                    call,
+                )
+            } else {
+                let text = if index == parent_answer {
+                    assert!(request["input"].to_string().contains("child answer"));
+                    "parent answer"
+                } else if index > parent_answer {
+                    "resumed answer"
+                } else if index == 1 && kill_during_child {
+                    "interrupted child attempt"
+                } else {
+                    "child answer"
+                };
+                (
+                    vec![
+                        json!({"type":"response.output_text.delta", "output_index":0, "delta":text}),
+                    ],
+                    json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]}),
+                )
+            };
+            let partial: String = events
+                .into_iter()
+                .map(|event| format!("data: {event}\n\n"))
+                .collect();
+            let complete = json!({
+                "type":"response.completed","response":{"status":"completed","output":[output]}
+            });
+            let end = format!("data: {complete}\n\n");
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{partial}", partial.len() + end.len()).unwrap();
+            if index == 1 {
+                socket.flush().unwrap();
+                child_started.send(()).unwrap();
+                released.recv_timeout(Duration::from_secs(20)).unwrap();
+                if kill_during_child {
+                    continue;
+                }
+            }
+            socket.write_all(end.as_bytes()).unwrap();
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("foreground.sqlite");
+    let command = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pi-rs-durable"));
+        command
+            .env("OPENAI_API_KEY", "fixture-key")
+            .arg("--db")
+            .arg(&db)
+            .args(["--endpoint", &endpoint])
+            .args(args);
+        command
+    };
+    let start_rpc = |args: &[&str]| {
+        let mut rpc = command(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = rpc.stdin.take().unwrap();
+        let stdout = BufReader::new(rpc.stdout.take().unwrap());
+        let (frames, receive) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            for line in stdout.lines() {
+                let frame: Value = serde_json::from_str(&line.unwrap()).unwrap();
+                if frames.send(frame).is_err() {
+                    break;
+                }
+            }
+        });
+        (rpc, stdin, receive, reader)
+    };
+    let (mut rpc, mut stdin, mut receive, mut reader) =
+        start_rpc(&["--model", "fixture", "--rpc", "--foreground-subagent"]);
+    let next = |rpc: &mut std::process::Child, receive: &mpsc::Receiver<Value>| {
+        receive
+            .recv_timeout(Duration::from_secs(25))
+            .unwrap_or_else(|error| {
+                let _ = rpc.kill();
+                let _ = rpc.wait();
+                panic!("RPC frame was not received: {error}");
+            })
+    };
+    writeln!(stdin, "{}", json!({"type":"get_state","id":"root"})).unwrap();
+    let root = next(&mut rpc, &receive)["data"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    writeln!(
+        stdin,
+        "{}",
+        json!({"type":"prompt","message":"delegate this"})
+    )
+    .unwrap();
+    let child = loop {
+        let frame = next(&mut rpc, &receive);
+        assert_ne!(frame["type"], "agent_end", "{frame}");
+        if frame["type"] == "durable_foreground_subagents" {
+            break frame["conversationIds"][0].clone();
+        }
+    };
+    assert!(child.is_string());
+    writeln!(
+        stdin,
+        "{}",
+        json!({"type":"get_foreground_subagent","conversationId":child,"id":"live"})
+    )
+    .unwrap();
+    loop {
+        let frame = next(&mut rpc, &receive);
+        assert_ne!(frame["type"], "agent_end", "{frame}");
+        if frame["id"] == "live" {
+            assert_eq!(frame["success"], true, "{frame}");
+            assert_eq!(frame["data"]["conversationId"], child);
+            assert!(
+                frame["data"]["messages"]
+                    .to_string()
+                    .contains("delegated input")
+            );
+            break;
+        }
+    }
+    child_start.recv_timeout(Duration::from_secs(20)).unwrap();
+    if kill_during_child {
+        // The handler must already be parked on the receipt, so waking the
+        // task driver alone cannot re-enqueue the child's model submission.
+        let store = durable_store::Store::open(&db).unwrap();
+        let tasks = TaskStore::new(&store);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !tasks.list().unwrap().iter().any(|stored| {
+            stored.task.kind() == Some("pi-rs.foreground-subagent")
+                && matches!(
+                    stored.task.state(),
+                    TaskState::Waiting(WaitFor::TypedSignal(_))
+                )
+        }) {
+            assert!(Instant::now() < deadline, "foreground task did not park");
+            thread::sleep(Duration::from_millis(10));
+        }
+        drop(store);
+        rpc.kill().unwrap();
+        assert!(!rpc.wait().unwrap().success());
+        drop(stdin);
+        reader.join().unwrap();
+        release.send(()).unwrap();
+        let unrelated = command(&[
+            "--model",
+            "unrelated-fixture",
+            "--foreground-subagent",
+            "unrelated prompt",
+        ])
+        .output()
+        .unwrap();
+        assert!(
+            unrelated.status.success(),
+            "{}",
+            String::from_utf8_lossy(&unrelated.stderr)
+        );
+        assert!(String::from_utf8_lossy(&unrelated.stdout).contains("unrelated answer"));
+        let store = durable_store::Store::open(&db).unwrap();
+        assert!(
+            TaskStore::new(&store).list().unwrap().iter().any(|stored| {
+                stored.task.kind() == Some("pi-rs.foreground-subagent")
+                    && matches!(
+                        stored.task.state(),
+                        TaskState::Waiting(WaitFor::TypedSignal(_))
+                    )
+            }),
+            "unrelated CLI session must leave the first foreground task parked"
+        );
+        drop(store);
+        (rpc, stdin, receive, reader) = start_rpc(&["--conversation", &root, "--rpc"]);
+    } else {
+        release.send(()).unwrap();
+    }
+    loop {
+        let frame = next(&mut rpc, &receive);
+        if frame["type"] == "agent_end" {
+            assert_eq!(frame["success"], true, "{frame}");
+            assert!(frame["messages"].to_string().contains("parent answer"));
+            break;
+        }
+    }
+    writeln!(
+        stdin,
+        "{}",
+        json!({"type":"get_foreground_subagent","conversationId":child,"id":"settled"})
+    )
+    .unwrap();
+    let settled = next(&mut rpc, &receive);
+    assert_eq!(settled["id"], "settled", "{settled}");
+    assert_eq!(settled["success"], true, "{settled}");
+    assert!(
+        settled["data"]["messages"]
+            .to_string()
+            .contains("child answer")
+    );
+    drop(stdin);
+    let output = rpc.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    reader.join().unwrap();
+
+    let reopened = command(&["--conversation", &root, "continue"])
+        .output()
+        .unwrap();
+    assert!(
+        reopened.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reopened.stderr)
+    );
+    assert!(String::from_utf8_lossy(&reopened.stdout).contains("resumed answer"));
+    provider.join().unwrap();
+    if kill_during_child {
+        assert_recovered_foreground_session_history_and_forks(&db, &root, child.as_str().unwrap());
+    }
+}
+
+fn assert_recovered_foreground_session_history_and_forks(
+    db: &std::path::Path,
+    root: &str,
+    foreground_child: &str,
+) {
+    use pi_rs_core::{Message, Model, ModelRequest, ModelStream};
+    use pi_rs_durable::{
+        recovery::UncertainPolicy,
+        runtime::{Harness, Options},
+    };
+    use std::{num::NonZeroUsize, sync::Arc};
+    use uuid::Uuid;
+
+    struct UnusedModel;
+    #[async_trait::async_trait]
+    impl Model for UnusedModel {
+        async fn stream(&self, _: ModelRequest) -> pi_rs_core::Result<ModelStream> {
+            panic!("history and fork inspection must not invoke the provider")
+        }
+    }
+    let mut harness = Harness::open_paused(
+        db,
+        Options {
+            model: Arc::new(UnusedModel),
+            tools: Vec::new(),
+            restart_limit: 5,
+            max_turns: 5,
+            uncertain_policy: UncertainPolicy::RequireReconciliation,
+        },
+    )
+    .unwrap();
+    let root = Uuid::parse_str(root).unwrap();
+    let foreground_child = Uuid::parse_str(foreground_child).unwrap();
+    let messages = |h: &Harness, id| {
+        let mut cursor = Some(h.session_messages_start(id).unwrap());
+        let mut entries = Vec::new();
+        while let Some(current) = cursor {
+            let page = h
+                .session_messages(&current, NonZeroUsize::new(2).unwrap())
+                .unwrap();
+            entries.extend(page.entries);
+            cursor = page.older;
+        }
+        entries
+    };
+    let root_entries = messages(&harness, root);
+    let original = root_entries
+        .iter()
+        .find(|entry| {
+            matches!(&entry.message,
+                Message::User { content } if content == "delegate this"
+            )
+        })
+        .expect("original parent input retained after recovery");
+    let original_history = original.history.clone();
+    for expected in ["parent answer", "resumed answer"] {
+        assert!(
+            root_entries.iter().any(|entry| matches!(&entry.message,
+                Message::Assistant { content, .. } if content == expected
+            )),
+            "missing {expected} in recovered parent history"
+        );
+    }
+    let child_entries = messages(&harness, foreground_child);
+    assert!(child_entries.iter().any(|entry| matches!(&entry.message,
+        Message::User { content } if content == "delegated input"
+    )));
+    assert!(child_entries.iter().any(|entry| matches!(&entry.message,
+        Message::Assistant { content, .. } if content == "child answer"
+    )));
+    let fork = harness.fork(root).unwrap();
+    let fork_entries = messages(&harness, fork);
+    assert!(
+        fork_entries
+            .iter()
+            .any(|entry| entry.history == original_history)
+    );
+    assert!(fork_entries.iter().any(|entry| matches!(&entry.message,
+        Message::Assistant { content, .. } if content == "parent answer"
+    )));
+    let historical = harness.fork_by_entry_id(fork, original_history.id).unwrap();
+    let cut = messages(&harness, historical);
+    assert_eq!(cut.first().unwrap().history, original_history);
+    assert!(!cut.iter().any(|entry| matches!(&entry.message,
+        Message::Assistant { content, .. } if content == "parent answer" || content == "resumed answer"
+    )));
+}
+
+fn read_fixture_request(listener: &TcpListener, timeout: Duration) -> (std::net::TcpStream, Value) {
+    let deadline = Instant::now() + timeout;
+    let mut socket = loop {
+        match listener.accept() {
+            Ok((socket, _)) => break socket,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(Instant::now() < deadline, "provider request timed out");
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("accept provider request: {error}"),
+        }
+    };
+    socket.set_nonblocking(false).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut reader = BufReader::new(&mut socket);
+    let mut length = None;
+    loop {
+        let mut line = String::new();
+        assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+        if line == "\r\n" {
+            break;
+        }
+        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            length = Some(value.trim().parse().unwrap());
+        }
+    }
+    let mut body = vec![0; length.unwrap()];
+    reader.read_exact(&mut body).unwrap();
+    (socket, serde_json::from_slice(&body).unwrap())
+}
+
+#[test]
 fn rpc_session_name_is_sanitized_and_retained_on_reopen() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -1339,5 +1715,245 @@ fn rpc_session_name_is_sanitized_and_retained_on_reopen() {
     assert_eq!(
         listener.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn foreground_child_tool_opt_in_exposes_running_and_finished_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::write(workspace.join("secret.txt"), "SECRET_NOT_ALLOWED").unwrap();
+    let gate = workspace.join("release");
+    let db = dir.path().join("child-tools.sqlite");
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}/v1/responses", listener.local_addr().unwrap());
+    let provider = thread::spawn(move || {
+        for index in 0..5 {
+            let (mut socket, request) = read_fixture_request(&listener, Duration::from_secs(30));
+            let names = request["tools"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|tool| tool["name"].as_str())
+                .collect::<Vec<_>>();
+            if (1..=3).contains(&index) {
+                assert_eq!(names, ["bash"], "{request}");
+            } else {
+                assert!(names.contains(&"subagent"), "{request}");
+            }
+            let output = match index {
+                0 => {
+                    json!({"type":"function_call","id":"fc_parent","call_id":"call_parent","name":"subagent","arguments":"{\"task\":\"run child\"}"})
+                }
+                1 => {
+                    json!({"type":"function_call","id":"fc_forbidden","call_id":"call_forbidden","name":"read","arguments":"{\"path\":\"secret.txt\"}"})
+                }
+                2 => {
+                    let input = request["input"].to_string();
+                    assert!(input.contains("unavailable"), "{request}");
+                    assert!(!input.contains("SECRET_NOT_ALLOWED"), "{request}");
+                    json!({"type":"function_call","id":"fc_child","call_id":"call_child","name":"bash","arguments":"{\"command\":\"printf CHILD_RUNNING; n=0; while [ ! -f release ] && [ $n -lt 600 ]; do n=$((n+1)); sleep 0.05; done; test -f release && printf CHILD_FINISHED\"}"})
+                }
+                3 => {
+                    json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"child answer"}]})
+                }
+                _ => {
+                    json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"parent answer"}]})
+                }
+            };
+            let mut events = Vec::new();
+            if index < 3 {
+                let mut added = output.clone();
+                added["arguments"] = json!("");
+                events.push(
+                    json!({"type":"response.output_item.added","output_index":0,"item":added}),
+                );
+                events.push(json!({"type":"response.function_call_arguments.delta","output_index":0,"item_id":output["id"],"delta":output["arguments"]}));
+            } else {
+                let text = if index == 3 {
+                    "child answer"
+                } else {
+                    "parent answer"
+                };
+                events.push(
+                    json!({"type":"response.output_text.delta","output_index":0,"delta":text}),
+                );
+            }
+            events.push(json!({"type":"response.completed","response":{"status":"completed","output":[output]}}));
+            let body: String = events
+                .into_iter()
+                .map(|event| format!("data: {event}\n\n"))
+                .collect();
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
+    let mut rpc = Command::new(env!("CARGO_BIN_EXE_pi-rs-durable"))
+        .env("OPENAI_API_KEY", "fixture-key")
+        .arg("--db")
+        .arg(&db)
+        .args([
+            "--endpoint",
+            &endpoint,
+            "--model",
+            "fixture",
+            "--rpc",
+            "--foreground-child-tool",
+            "bash",
+            "--coding-tools",
+        ])
+        .arg(&workspace)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = rpc.stdin.take().unwrap();
+    let stdout = BufReader::new(rpc.stdout.take().unwrap());
+    let (send, receive) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        for line in stdout.lines() {
+            let frame: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            if send.send(frame).is_err() {
+                break;
+            }
+        }
+    });
+    let next = |rpc: &mut std::process::Child| {
+        receive
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap_or_else(|error| {
+                let _ = rpc.kill();
+                let _ = rpc.wait();
+                panic!("RPC timed out: {error}")
+            })
+    };
+    writeln!(stdin, "{}", json!({"type":"get_state","id":"root"})).unwrap();
+    let root = next(&mut rpc)["data"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    writeln!(stdin, "{}", json!({"type":"prompt","message":"delegate"})).unwrap();
+    let child = loop {
+        let frame = next(&mut rpc);
+        assert_ne!(frame["type"], "agent_end", "{frame}");
+        if frame["type"] == "durable_foreground_subagents" {
+            break frame["conversationIds"][0].clone();
+        }
+    };
+    let deadline = Instant::now() + Duration::from_secs(25);
+    let mut count = 0;
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "child tool progress not observed"
+        );
+        count += 1;
+        let id = format!("poll-{count}");
+        writeln!(
+            stdin,
+            "{}",
+            json!({"type":"get_foreground_subagent","conversationId":child,"id":id})
+        )
+        .unwrap();
+        let frame = loop {
+            let frame = next(&mut rpc);
+            if frame["id"] == id {
+                break frame;
+            }
+        };
+        assert_eq!(frame["success"], true, "{frame}");
+        if frame["data"]["toolProgress"]["state"] == "running"
+            && frame["data"]["toolProgress"]["partial"]["content"]
+                .to_string()
+                .contains("CHILD_RUNNING")
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    std::fs::write(&gate, b"go").unwrap();
+    loop {
+        let frame = next(&mut rpc);
+        if frame["type"] == "agent_end" {
+            assert_eq!(frame["success"], true, "{frame}");
+            break;
+        }
+    }
+    writeln!(
+        stdin,
+        "{}",
+        json!({"type":"get_foreground_subagent","conversationId":child,"id":"done"})
+    )
+    .unwrap();
+    let frame = loop {
+        let frame = next(&mut rpc);
+        if frame["id"] == "done" {
+            break frame;
+        }
+    };
+    assert!(
+        frame["data"]["messages"]
+            .to_string()
+            .contains("CHILD_FINISHED"),
+        "{frame}"
+    );
+    assert!(
+        frame["data"]["messages"]
+            .to_string()
+            .contains("child answer"),
+        "{frame}"
+    );
+    drop(stdin);
+    let output = rpc.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    reader.join().unwrap();
+    provider.join().unwrap();
+    let mismatch = Command::new(env!("CARGO_BIN_EXE_pi-rs-durable"))
+        .env("OPENAI_API_KEY", "fixture-key")
+        .arg("--db")
+        .arg(&db)
+        .args([
+            "--endpoint",
+            &endpoint,
+            "--conversation",
+            &root,
+            "--rpc",
+            "--coding-tools",
+        ])
+        .arg(&workspace)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!mismatch.status.success());
+    assert!(String::from_utf8_lossy(&mismatch.stderr).contains("different provider route"));
+    let resumed = Command::new(env!("CARGO_BIN_EXE_pi-rs-durable"))
+        .env("OPENAI_API_KEY", "fixture-key")
+        .arg("--db")
+        .arg(&db)
+        .args([
+            "--endpoint",
+            &endpoint,
+            "--conversation",
+            &root,
+            "--rpc",
+            "--foreground-child-tool",
+            "bash",
+            "--coding-tools",
+        ])
+        .arg(&workspace)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        resumed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resumed.stderr)
     );
 }
