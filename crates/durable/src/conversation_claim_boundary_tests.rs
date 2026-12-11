@@ -10926,6 +10926,14 @@ async fn nested_woken_evidence_worker() {
     if dir.join("pending-control").exists()
         && std::env::var_os("PI_TEST_NESTED_WOKEN_RESUME").is_some()
     {
+        // The parent can hold setup until it has observed the child result.
+        // This makes the test exercise the ordering that CI raced on.
+        if dir.join("pending-setup-gate").exists() {
+            while !dir.join("release-pending-setup").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
         let store = durable_store::Store::open(dir.join("db")).unwrap();
         let records = crate::task_store::TaskStore::new(&store).list().unwrap();
         let root = records
@@ -10953,6 +10961,12 @@ async fn nested_woken_evidence_worker() {
                 std::thread::sleep(Duration::from_millis(10));
             }
         });
+        // This child must finish opening its store and installing the hook
+        // before the parent takes the write lock used to force contention.
+        publish_ready_marker(
+            dir.join("pending-hook-ready"),
+            std::process::id().to_string(),
+        );
     }
 
     if dir.join("replace-control").exists() {
@@ -13695,6 +13709,13 @@ async fn nested_woken_busy_settlement_retains_leases() {
     });
     resumed.kill().unwrap();
     resumed.wait().unwrap();
+    // A marker from the killed child cannot certify the reopened child.
+    match std::fs::remove_file(dir.path().join("pending-hook-ready")) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => panic!("remove old pending-hook marker: {error}"),
+    }
+    std::fs::write(dir.path().join("pending-setup-gate"), b"yes").unwrap();
     let mut reopened = launch(true);
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
@@ -13758,6 +13779,26 @@ async fn nested_woken_busy_settlement_retains_leases() {
         "{observed}"
     );
     assert!(dir.path().join("read-twice-ok").exists());
+    assert!(!dir.path().join("pending-hook-ready").exists());
+    std::fs::write(dir.path().join("release-pending-setup"), b"yes").unwrap();
+    let expected_pid = reopened.id().to_string();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            assert!(reopened.try_wait().unwrap().is_none());
+            if std::fs::read_to_string(dir.path().join("pending-hook-ready"))
+                .is_ok_and(|pid| pid == expected_pid)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        let _ = reopened.kill();
+        let _ = reopened.wait();
+        panic!("reopened child did not install the pending settlement hook");
+    });
     let lock = rusqlite::Connection::open(dir.path().join("db")).unwrap();
     lock.execute_batch("BEGIN IMMEDIATE").unwrap();
     std::fs::write(dir.path().join("release-parent"), b"yes").unwrap();

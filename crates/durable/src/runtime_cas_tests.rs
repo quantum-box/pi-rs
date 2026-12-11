@@ -8379,3 +8379,47 @@ fn historical_fork_membership_reenrollment_conflicts_at_publication() {
         );
     }
 }
+
+#[test]
+fn paused_validation_rejects_before_recovery_changes_saved_conversation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut harness = Harness::open_paused(&path, options()).unwrap();
+    let id = harness
+        .create_conversation(Config {
+            model: "saved-route".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 64,
+        })
+        .unwrap();
+    let (mut state, version) = harness.load(id).unwrap();
+    state.phase = Phase::ModelRunning {
+        turns: 0,
+        request_id: Uuid::new_v4(),
+        restarts: 0,
+    };
+    harness.save(&state, Expected::Version(version)).unwrap();
+    let before = harness
+        .owner
+        .store()
+        .get(&Harness::key(id))
+        .unwrap()
+        .unwrap();
+    drop(harness);
+    let rejected = Harness::open_paused_checked(&path, options(), |candidate| {
+        let state = candidate.conversation(id)?;
+        assert!(matches!(state.phase, Phase::ModelRunning { .. }));
+        Err(Error::Invalid("profile mismatch".into()))
+    });
+    assert!(matches!(rejected, Err(Error::Invalid(_))));
+    let store = durable_store::Store::open(&path).unwrap();
+    let after = store.get(&Harness::key(id)).unwrap().unwrap();
+    assert_eq!(before.version, after.version);
+    assert_eq!(before.value, after.value);
+    drop(store);
+    let recovered = Harness::open_paused(&path, options()).unwrap();
+    assert!(matches!(
+        recovered.conversation(id).unwrap().phase,
+        Phase::AbandonedModel { .. }
+    ));
+}
