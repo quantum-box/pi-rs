@@ -235,6 +235,22 @@ workbench RPC counts Pi-projected message entries and adds usage from its
 native model operations, so message counts and usage totals can differ from
 the SDK snapshot.
 
+## Fork picker
+
+Call `AgentSession::fork_messages()` to get the original text of user messages
+across all branches in journal order. The list includes alternate and compacted
+branches and uses the original text even after a context edit. For messages
+with text and images, the list includes the text. Image-only and empty
+messages are omitted.
+
+Each `ForkMessage` serializes to `{ entryId, text }` for a host picker such
+as a Tauri command. To reopen the selected prompt for editing in a new branch,
+pass `entry_id` and `ForkPosition::Before` to
+`AgentSession::fork_with_hooks`, then put the chosen text in the host editor.
+The caller chooses whether to store the fork in memory or at a host-approved
+path. Listing choices makes no model calls and leaves the source journal
+untouched.
+
 ## Model cycling
 
 Call `AgentSession::cycle_model` with the current ordered snapshot of models
