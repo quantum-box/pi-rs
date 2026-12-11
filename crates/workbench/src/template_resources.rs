@@ -33,6 +33,7 @@ impl TemplateReadGrants {
     /// explicitly granted directory. Directory order follows the caller's
     /// list; entries within a directory are sorted by path. Hidden files and
     /// symlinks to files are included. Nested directories are never traversed.
+    /// A path already selected as a file or by an earlier directory is skipped.
     /// The grant follows symlinks and is not a filesystem sandbox. A read or
     /// scan failure rejects the whole snapshot, as do duplicate names and limits.
     pub fn load_with_directories(&self, directories: &[PathBuf]) -> Result<Vec<PromptTemplate>> {
@@ -40,6 +41,7 @@ impl TemplateReadGrants {
             return Err(Error::Config("too many prompt template paths".into()));
         }
         let mut files = self.files.clone();
+        let mut seen: HashSet<_> = files.iter().cloned().collect();
         let mut examined = 0usize;
         for directory in directories {
             let mut entries = Vec::new();
@@ -64,7 +66,7 @@ impl TemplateReadGrants {
                 } else {
                     kind.is_file()
                 };
-                if is_file {
+                if is_file && seen.insert(path.clone()) {
                     if files.len() + entries.len() >= MAX_FILES {
                         return Err(Error::Config("too many prompt templates".into()));
                     }
