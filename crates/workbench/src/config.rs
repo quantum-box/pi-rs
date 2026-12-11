@@ -723,11 +723,26 @@ impl Settings {
     }
 }
 
+pub(super) fn try_save_radius_intro() -> Result<bool> {
+    update_user_settings_with_lock(&agent_dir().join("settings.json"), false, |settings| {
+        settings.insert("radiusIntroShown".into(), true.into());
+        Ok(())
+    })
+}
+
 fn update_user_settings(
     path: &Path,
     update: impl FnOnce(&mut Map<String, Value>) -> Result<()>,
 ) -> Result<()> {
-    update_object(path, |settings| {
+    update_user_settings_with_lock(path, true, update).map(|_| ())
+}
+
+fn update_user_settings_with_lock(
+    path: &Path,
+    block_on_lock: bool,
+    update: impl FnOnce(&mut Map<String, Value>) -> Result<()>,
+) -> Result<bool> {
+    update_object_using_lock(path, None, block_on_lock, |settings| {
         migrate_legacy_notices(settings);
         update(settings)?;
         validate_settings(&Value::Object(settings.clone()), path)
@@ -1047,6 +1062,15 @@ pub(super) fn update_object_locked(
     shared: Option<&super::auth_lock::Guard>,
     update: impl FnOnce(&mut Map<String, Value>) -> Result<()>,
 ) -> Result<()> {
+    update_object_using_lock(path, shared, true, update).map(|_| ())
+}
+
+fn update_object_using_lock(
+    path: &Path,
+    shared: Option<&super::auth_lock::Guard>,
+    block_on_lock: bool,
+    update: impl FnOnce(&mut Map<String, Value>) -> Result<()>,
+) -> Result<bool> {
     let path = match shared {
         Some(guard) => guard.auth_path_for(path)?,
         None => path,
@@ -1066,7 +1090,15 @@ pub(super) fn update_object_locked(
         .read(true)
         .write(true)
         .open(lock_path)?;
-    lock.lock()?;
+    if block_on_lock {
+        lock.lock()?;
+    } else {
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(false),
+            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+    }
     let mut value = match shared {
         Some(guard) => read_auth_object_locked(guard)?,
         None => read_object_unlocked(path)?,
@@ -1075,7 +1107,8 @@ pub(super) fn update_object_locked(
     if let Some(guard) = shared {
         guard.check()?;
     }
-    write_json_with_guard(path, &value, shared)
+    write_json_with_guard(path, &value, shared)?;
+    Ok(true)
 }
 
 pub(super) async fn update_auth_object(
