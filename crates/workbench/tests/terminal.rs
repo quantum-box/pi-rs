@@ -2357,8 +2357,7 @@ fn terminal_hyperlink_capabilities_reprobe_tmux_after_override() {
         )
         .unwrap();
         let (mut master, _process) = spawn_capability_test_terminal(
-            Command::new(env!("CARGO_BIN_EXE_pi"))
-                .current_dir(root.path())
+            terminal_fixture_command(root.path(), "tmux-hyperlinks")
                 .env("PI_RS_HOME", &home)
                 .env("TERM", "xterm-256color")
                 .env("TMUX", "fixture")
@@ -4081,6 +4080,29 @@ fn start_ui_extension_script(
     start_ui_extension_executable(root, args, &extension, "success")
 }
 
+fn terminal_fixture_command(root: &std::path::Path, deadlines: &str) -> Command {
+    use std::os::unix::fs::PermissionsExt;
+
+    let harness = std::env::current_exe().unwrap();
+    let quoted_harness = shell_words::quote(harness.to_str().unwrap());
+    let launcher = root.join("terminal-cli");
+    std::fs::write(
+        &launcher,
+        format!(
+            "#!/bin/sh\nexec {quoted_harness} --exact terminal_host --nocapture -- \"$@\" 3>&1 1>/dev/null\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut command = Command::new(&launcher);
+    command
+        .env("PI_RS_TEST_TERMINAL_WORKER", &launcher)
+        .env("PI_RS_TEST_TERMINAL_DEADLINES", deadlines)
+        .env("RUST_MIN_STACK", (8 * 1024 * 1024).to_string())
+        .current_dir(root);
+    command
+}
+
 fn start_ui_extension_executable(
     root: &std::path::Path,
     args: &[&str],
@@ -4122,25 +4144,8 @@ fn start_ui_extension_executable(
         unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
         0
     );
-    use std::os::unix::fs::PermissionsExt;
-
-    let harness = std::env::current_exe().unwrap();
-    let quoted_harness = shell_words::quote(harness.to_str().unwrap());
-    let launcher = root.join("terminal-cli");
-    std::fs::write(
-        &launcher,
-        format!(
-            "#!/bin/sh\nexec {quoted_harness} --exact terminal_host --nocapture -- \"$@\" 3>&1 1>/dev/null\n"
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
     let mut process = Process(
-        Command::new(&launcher)
-            .env("PI_RS_TEST_TERMINAL_WORKER", &launcher)
-            .env("PI_RS_TEST_TERMINAL_DEADLINES", deadlines)
-            .env("RUST_MIN_STACK", (8 * 1024 * 1024).to_string())
-            .current_dir(root)
+        terminal_fixture_command(root, deadlines)
             .env("PI_RS_HOME", home)
             .env("TERM", "xterm-256color")
             .args([

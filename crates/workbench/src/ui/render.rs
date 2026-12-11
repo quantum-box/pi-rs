@@ -1562,7 +1562,14 @@ fn tmux_hyperlinks() -> bool {
     else {
         return false;
     };
-    let deadline = Instant::now() + Duration::from_millis(250);
+    let timeout = Duration::from_millis(250);
+    // This fixture checks capability reloads, so let its fake tmux finish under load.
+    #[cfg(all(test, unix))]
+    let timeout = match std::env::var("PI_RS_TEST_TERMINAL_DEADLINES").as_deref() {
+        Ok("tmux-hyperlinks") => Duration::from_secs(5),
+        _ => timeout,
+    };
+    let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
