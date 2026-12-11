@@ -6598,6 +6598,40 @@ both immediate and delivered queued messages appear live and on session reopen.
 Hidden messages and their details remain undisplayed. Native additionally keeps
 its existing inline-image display for image blocks when graphics are enabled.
 
+### Native system prompt model identity
+
+Print, RPC, and terminal runs use the model ID and provider bound to each
+request. The native prompt has a named `model` section before `cwd`, including
+when a custom preamble is configured. The section uses the catalog display name
+when present, includes the ID when it differs, and XML-escapes the metadata.
+Selection changes take effect at the next request boundary. A request hook that
+rewrites the model ID gets the new identity on the same provider route. Hooks
+that append to the leading system message preserve the generated identity and
+their added instructions, including when the provider needs a single system
+message. Built-in project and CLI instructions and MCP guidance preserve
+identity when the imported leading system entry contains only tool
+declarations. Native extensions can use `append_system_content` during either
+request hook stage to append to an empty leading system message. Pruning
+unrelated messages in the same hook preserves the model checkpoint.
+
+Native sessions record generated model section changes on the active branch,
+including sessions resumed from imported Pi system transcripts. Providers
+with mid-conversation support receive each update at its original request
+boundary. Other providers receive the current identity in the leading system
+prompt. The base prompt and tool loadout continue to follow runtime
+configuration. The native journal retains these checkpoints for recovery.
+Pi RPC snapshots and Pi JSONL exports omit them.
+
+`before_agent_start` receives the selected model section. An explicit replacement
+or removal of that named section controls the current run and suppresses
+automatic updates for it. A full-prompt override is returned verbatim after
+request hooks. A request hook that replaces system text has authority over
+that text. Appending to the leading system message while retaining the other
+system messages preserves automatic model updates. SDK hosts can opt into
+generation by composing a structured prompt and providing model display
+metadata. An opaque SDK prompt supplied as text stays verbatim. The native idle
+share preview and branch-summary instructions use their existing prompt sources.
+
 ### Native extension run preflight
 
 Native and executable `before_agent_start` handlers get the initial user

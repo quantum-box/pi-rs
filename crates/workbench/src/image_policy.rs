@@ -20,11 +20,17 @@ const NON_VISION_TOOL_IMAGE: &str = "(tool image omitted: model does not support
 #[derive(Clone)]
 pub(super) struct WorkbenchModel {
     pub strict_policy: Option<std::sync::Arc<FinalStrictPolicy>>,
+    pub prompt_models: Option<std::sync::Arc<PromptModels>>,
     pub client: Client,
     pub block_images: bool,
     pub supports_images: Option<bool>,
     pub session_affinity: &'static [&'static str],
     pub price: Option<ChatPrice>,
+}
+
+pub(super) struct PromptModels {
+    pub profiles: super::model_profiles::Profiles,
+    pub provider: super::providers::Provider,
 }
 
 #[derive(Clone)]
@@ -164,6 +170,20 @@ pub(super) fn session_affinity_headers(
 
 #[async_trait::async_trait]
 impl Model for WorkbenchModel {
+    fn system_prompt_identity(&self, model: &str) -> Option<pi_rs::SystemPromptIdentity> {
+        let route = self.prompt_models.as_ref()?;
+        let name = route
+            .profiles
+            .model(&route.provider, model)
+            .and_then(|metadata| metadata.name)
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| model.to_owned());
+        Some(pi_rs::SystemPromptIdentity {
+            name,
+            provider: route.provider.id().into(),
+        })
+    }
+
     fn supports_mid_conversation_system_messages(&self, model: &str) -> bool {
         self.client.supports_mid_conversation_system_messages(model)
     }
@@ -328,6 +348,7 @@ impl Model for WorkbenchModel {
         Ok(Some(std::sync::Arc::new(PreparedWorkbenchModel {
             bound_model: self.strict_policy.as_ref().map(|_| request.model.clone()),
             inner: WorkbenchModel {
+                prompt_models: self.prompt_models.clone(),
                 strict_policy: self.strict_policy.as_ref().map(|policy| {
                     let mut policy = (**policy).clone();
                     policy.bound_support = support;
@@ -562,6 +583,10 @@ impl pi_rs::PreparedToolDispatch for PreparedWorkbenchToolDispatch {
 
 #[async_trait::async_trait]
 impl Model for PreparedWorkbenchModel {
+    fn system_prompt_identity(&self, model: &str) -> Option<pi_rs::SystemPromptIdentity> {
+        self.inner.system_prompt_identity(model)
+    }
+
     fn uses_tool_transcript(&self, model: &str) -> bool {
         self.inner.uses_tool_transcript(model)
     }
@@ -942,6 +967,7 @@ mod tests {
     async fn enriched_usage_estimation_preserves_reasoning_events() {
         use futures_util::StreamExt;
         let model = super::WorkbenchModel {
+            prompt_models: None,
             strict_policy: None,
             client: super::Client::Google(
                 pi_rs::google::Google::new("https://example.com", "key").unwrap(),
@@ -1078,6 +1104,7 @@ mod tests {
                     body
                 });
                 let model = WorkbenchModel {
+                    prompt_models: None,
                     strict_policy: None,
                     client: Client::OpenAi(
                         pi_rs::openai::OpenAiResponses::new_api(
@@ -1170,6 +1197,7 @@ mod tests {
                 headers.insert("session-id", "explicit".parse().unwrap());
             }
             let model = WorkbenchModel {
+                prompt_models: None,
                 strict_policy: None,
                 client: Client::OpenAi(
                     pi_rs::openai::OpenAiResponses::new_api(
@@ -1299,6 +1327,7 @@ mod tests {
                 bytes
             });
             let model = WorkbenchModel {
+                prompt_models: None,
                 strict_policy: None,
                 client: Client::Ollama(
                     pi_rs::ollama::Ollama::new(
@@ -1358,6 +1387,7 @@ mod tests {
             listener.set_nonblocking(true).unwrap();
             let address = listener.local_addr().unwrap();
             let model = WorkbenchModel {
+                prompt_models: None,
                 strict_policy: None,
                 client: Client::Ollama(
                     pi_rs::ollama::Ollama::new(
@@ -1503,6 +1533,7 @@ mod tests {
                 )
             };
             let model = WorkbenchModel {
+                prompt_models: None,
                 strict_policy: None,
                 client,
                 block_images: false,
@@ -1566,6 +1597,7 @@ mod tests {
     #[test]
     fn effective_context_identity_includes_image_policy_and_adapter() {
         let make = |endpoint: &str, block_images, supports_images| WorkbenchModel {
+            prompt_models: None,
             strict_policy: None,
             client: Client::Google(pi_rs::google::Google::new(endpoint, "fixture-key").unwrap()),
             block_images,
@@ -1908,6 +1940,7 @@ mod final_stream_policy_tests {
                         .with_model_options(&args, false)
                         .unwrap();
                         let model = WorkbenchModel {
+                            prompt_models: None,
                             strict_policy: Some(Arc::new(FinalStrictPolicy {
                                 profiles: args.model_profiles.clone(),
                                 provider: args.provider.clone(),
@@ -2096,6 +2129,7 @@ mod measured_anchor_policy_tests {
             bound_support: None,
         });
         let model = WorkbenchModel {
+            prompt_models: None,
             strict_policy: Some(policy),
             client,
             block_images: false,
@@ -2224,6 +2258,7 @@ mod route_binding_tests {
                 .with_model_options(&args, false)
                 .unwrap();
                 let model = WorkbenchModel {
+                    prompt_models: None,
                     strict_policy: Some(Arc::new(FinalStrictPolicy {
                         profiles: args.model_profiles.clone(),
                         provider: args.provider.clone(),

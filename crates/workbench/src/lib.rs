@@ -174,15 +174,13 @@ impl Extension for ProjectInstructions {
         request: &mut pi_rs::ContextRequest<'_>,
         _: Option<&ExtensionState>,
     ) -> ExtensionResult<pi_rs::ContextChange> {
-        let Some(content) = request.system_content_mut() else {
+        let guidance = self
+            .resources
+            .context(&self.skills)
+            .map_err(|error| error.to_string())?;
+        if !request.append_system_content(&guidance) {
             return Err("system message missing".into());
-        };
-        content.push_str(
-            &self
-                .resources
-                .context(&self.skills)
-                .map_err(|error| error.to_string())?,
-        );
+        }
         Ok(pi_rs::ContextChange::Changed)
     }
 }
@@ -221,11 +219,9 @@ impl Extension for WorkbenchContext {
         _: Option<&ExtensionState>,
     ) -> ExtensionResult<pi_rs::ContextChange> {
         if let Some(instruction) = &self.instruction {
-            let Some(content) = request.system_content_mut() else {
+            if !request.append_system_content(&format!("\n\n{instruction}")) {
                 return Err("system message missing".into());
-            };
-            content.push_str("\n\n");
-            content.push_str(instruction);
+            }
             return Ok(pi_rs::ContextChange::Changed);
         }
         Ok(pi_rs::ContextChange::Unchanged)
