@@ -564,6 +564,10 @@ pub trait ToolHost: Send + Sync {
         crate::classification::classify(None, request, cancellation, None).await
     }
     fn tools(&self) -> Vec<ToolSpec>;
+    /// Result schemas for callable tools that declare their programmatic output.
+    fn script_output_schemas(&self) -> BTreeMap<String, Arc<Value>> {
+        BTreeMap::new()
+    }
     fn supports_progress(&self) -> bool {
         false
     }
@@ -718,6 +722,10 @@ pub trait ToolHost: Send + Sync {
 #[async_trait::async_trait]
 pub trait Tool: Send + Sync {
     fn spec(&self) -> ToolSpec;
+    /// JSON Schema for the value the tool returns to a Codemode script.
+    fn script_output_schema(&self) -> Option<Arc<Value>> {
+        None
+    }
     /// Optional owner-supplied presentation for this tool.
     fn tool_renderers(&self) -> Option<crate::ToolRenderers> {
         None

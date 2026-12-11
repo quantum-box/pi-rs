@@ -78,6 +78,7 @@
             throw new Error("searchTools() namespace must be a string");
         return JSON.parse(__search_tools(query, limit, namespace || undefined));
     };
+    globalThis.api = async (...args) => __api(JSON.stringify(args.flat()));
     globalThis.describeTool = async (...args) => {
         const [name] = JSON.parse(JSON.stringify(args));
         if (typeof name !== "string") throw new Error("describeTool() expects a tool name");
