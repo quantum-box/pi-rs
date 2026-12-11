@@ -438,6 +438,170 @@ fn terminal_streams_live_output_after_rejecting_prestart_summary() {
     server.join().unwrap();
 }
 
+fn regular_scrollback_streams_text_and_repairs_reclassified_markdown() {
+    const HEAD: &str = "SCROLLBACKMARKBEGIN";
+    const FIRST_TAIL: &str = "SCROLLBACKMARKVISIBLE";
+    const SECOND_TAIL: &str = "SCROLLBACKMARKRESOLVED";
+    const FINAL_TAIL: &str = "SCROLLBACKMARKCOMPLETE";
+
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    std::fs::write(
+        home.join("models.json"),
+        serde_json::json!({"providers":{"scroll-provider":{
+            "api":"openai-completions", "baseUrl":endpoint, "apiKey":"fixture",
+            "models":[{"id":"scroll-model","contextWindow":8192,"maxTokens":512}]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        home.join("settings.json"),
+        r#"{"showChangelog":false,"terminal":{"clearOnShrink":true}}"#,
+    )
+    .unwrap();
+    let (advance, gate) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut socket = loop {
+            match listener.accept() {
+                Ok((socket, _)) => break socket,
+                Err(error)
+                    if error.kind() == ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("waiting for scrollback fixture request: {error}"),
+            }
+        };
+        prepare_gate(&socket);
+        let mut request = BufReader::new(&socket);
+        let mut line = String::new();
+        request.read_line(&mut line).unwrap();
+        assert!(line.starts_with("POST /v1/chat/completions "));
+        let mut length = None;
+        loop {
+            line.clear();
+            assert_ne!(request.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                length = Some(value.trim().parse().unwrap());
+            }
+        }
+        let mut body = vec![0; length.unwrap()];
+        request.read_exact(&mut body).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["model"],
+            "scroll-model"
+        );
+
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+        let send = |socket: &mut std::net::TcpStream, content: &str| {
+            let chunk = serde_json::json!({
+                "choices":[{"index":0,"delta":{"content":content},"finish_reason":null}]
+            });
+            write!(socket, "data: {chunk}\n\n").unwrap();
+            socket.flush().unwrap();
+        };
+        let paragraphs = (0..20)
+            .map(|i| format!("Terminal paragraph {i}\n\n"))
+            .collect::<String>();
+        send(
+            &mut socket,
+            &format!("[{HEAD}][fixture]\n\n{paragraphs}{FIRST_TAIL}"),
+        );
+        gate.recv_timeout(Duration::from_secs(15)).unwrap();
+        send(
+            &mut socket,
+            &format!("\n\n[fixture]: https://example.invalid/\n\n{SECOND_TAIL}"),
+        );
+        gate.recv_timeout(Duration::from_secs(15)).unwrap();
+        send(&mut socket, &format!("\n\n{FINAL_TAIL}"));
+        socket.write_all(b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":19,\"completion_tokens\":17}}\n\ndata: [DONE]\n\n").unwrap();
+    });
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+    command
+        .current_dir(root.path())
+        .env_clear()
+        .env("HOME", &home)
+        .env("PI_RS_HOME", &home)
+        .env("TERM", "xterm-256color")
+        .env("LANG", "en_US.UTF-8")
+        .args([
+            "--no-trust",
+            "--no-extensions",
+            "--no-tools",
+            "--no-mcp",
+            "--no-session",
+            "--provider",
+            "scroll-provider",
+            "--model",
+            "scroll-model",
+            "--tui-mode",
+            "regular",
+        ]);
+    let (mut master, _slave, _process) = spawn_child_pty_with_size(&mut command, 12, 78);
+    output_until(&mut master, |text| {
+        completed_frame(text, |frame| frame.contains("scroll-model"))
+    });
+    master.write_all(b"Render isolated scrollback.\r").unwrap();
+    output_until(&mut master, |text| {
+        completed_frame(text, |frame| {
+            if !frame.contains(FIRST_TAIL) {
+                return false;
+            }
+            assert!(completion_terminal_text(frame).contains(&format!("[{HEAD}][fixture]")));
+            assert_eq!(text.matches(HEAD).count(), 1);
+            true
+        })
+    });
+
+    advance.send(()).unwrap();
+    output_until(&mut master, |text| {
+        completed_frame(text, |frame| {
+            if !frame.contains(SECOND_TAIL) {
+                return false;
+            }
+            assert!(
+                frame.contains("\x1b[3J"),
+                "reclassified row was not rewritten"
+            );
+            assert!(frame.contains(HEAD));
+            assert!(!completion_terminal_text(frame).contains(&format!("[{HEAD}][fixture]")));
+            true
+        })
+    });
+
+    advance.send(()).unwrap();
+    output_until(&mut master, |text| {
+        assert!(
+            !text.contains(HEAD),
+            "final commit duplicated the streamed prefix"
+        );
+        assert!(
+            !text.contains("\x1b[3J"),
+            "final commit rebuilt an unchanged prefix"
+        );
+        completed_frame(text, |frame| {
+            frame.contains(FINAL_TAIL) && frame.contains("36 tokens")
+        })
+    });
+    server.join().unwrap();
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn rpc_prestart_abort_during_agent_start_hook_reports_no_agent_lifecycle() {
     use serde_json::Value;
@@ -682,11 +846,19 @@ fn spawn_auth_login(root: &std::path::Path, args: &[&str]) -> (File, File, Proce
 }
 
 fn spawn_child_pty(command: &mut Command) -> (File, File, Process) {
+    spawn_child_pty_with_size(command, 32, 110)
+}
+
+fn spawn_child_pty_with_size(
+    command: &mut Command,
+    rows: u16,
+    columns: u16,
+) -> (File, File, Process) {
     let mut master_fd = -1;
     let mut slave_fd = -1;
     let mut size = libc::winsize {
-        ws_row: 32,
-        ws_col: 110,
+        ws_row: rows,
+        ws_col: columns,
         ws_xpixel: 0,
         ws_ypixel: 0,
     };
@@ -9710,6 +9882,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         gate_waits_for_delayed_bytes_even_if_accepted_socket_was_nonblocking,
         rpc_prestart_compaction_finishes_before_agent_start_and_can_abort,
         terminal_streams_live_output_after_rejecting_prestart_summary,
+        regular_scrollback_streams_text_and_repairs_reclassified_markdown,
         rpc_prestart_abort_during_agent_start_hook_reports_no_agent_lifecycle,
         agent_start_fixture_process,
         durable_delayed_history_preserves_messages_and_startup_warning,

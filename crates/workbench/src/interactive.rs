@@ -700,12 +700,31 @@ struct RegularLayout {
 struct RegularState {
     committed: usize,
     committed_rows: usize,
+    // Text already written above the mutable region, but still subject to
+    // streaming Markdown, tool updates, or changes to the layout.
+    live_prefix: Vec<Line>,
     max_rows: usize,
     cursor_row: usize,
     region_height: usize,
     started: bool,
     redraw: bool,
     layout: Option<RegularLayout>,
+}
+
+impl RegularState {
+    fn live_prefix_matches(
+        &self,
+        mut rows: impl Iterator<Item = impl std::borrow::Borrow<Line>>,
+    ) -> bool {
+        self.live_prefix.iter().all(|previous| {
+            rows.next().is_some_and(|row| {
+                let row = row.borrow();
+                row.image.is_none()
+                    && row.background == previous.background
+                    && row.spans == previous.spans
+            })
+        })
+    }
 }
 
 enum LocalEditor {
@@ -5591,6 +5610,7 @@ render_call_id: None,
         let stale_iterm2 = self.graphics.regular_image_protocol() == Some(images::Protocol::Iterm2)
             && self.graphics.protocol() != Some(images::Protocol::Iterm2);
         let redraw = stale_iterm2
+            || (!self.regular.started && !self.regular.live_prefix.is_empty())
             || (self.regular.layout.is_some()
                 && (self.regular.redraw
                     || self.regular.layout.as_ref() != Some(&layout)
@@ -5631,8 +5651,9 @@ render_call_id: None,
         } else {
             self.regular.committed
         };
+        let committed = self.regular.committed;
         let pending = || {
-            self.lines[self.regular.committed..commit_end]
+            self.lines[committed..commit_end]
                 .iter()
                 .flat_map(render_entry)
         };
@@ -5675,6 +5696,7 @@ render_call_id: None,
             }
         }
         let dialog_height = height - editor_region - below.len();
+        let mut live_prefix = Vec::new();
         let modal_cursor = if let Some(dialog) = self.dialog() {
             active = dialog.render(theme, width, dialog_height, keys);
             dialog.cursor(width, dialog_height)
@@ -5683,7 +5705,13 @@ render_call_id: None,
             widgets.truncate(dialog_height);
             let keep = dialog_height.saturating_sub(widgets.len());
             let hidden = active.len().saturating_sub(keep);
-            active.drain(..hidden);
+            let mut offscreen = active.drain(..hidden);
+            if !modal && !committing {
+                // Leave multi-row images in the existing active-image path
+                // until the entry can be handed over to committed rendering.
+                live_prefix.extend(offscreen.by_ref().take_while(|line| line.image.is_none()));
+            }
+            drop(offscreen);
             active.extend(widgets);
             self.picker
                 .as_ref()
@@ -5698,11 +5726,21 @@ render_call_id: None,
             line.mark_cursor(column);
         }
         let region_height = active.len() + editor_region + below.len();
+        // Offscreen rows cannot be rewritten in place. Changes include
+        // Markdown references that only resolve after later text arrives.
+        let live_prefix_changed = if modal {
+            false
+        } else if committing {
+            !self.regular.live_prefix_matches(pending())
+        } else {
+            !self.regular.live_prefix_matches(live_prefix.iter())
+        };
         let rows_to_match = self
             .regular
             .max_rows
-            .saturating_sub(self.regular.committed_rows + region_height);
+            .saturating_sub(self.regular.committed_rows + live_prefix.len() + region_height);
         let redraw = redraw
+            || live_prefix_changed
             || (args.settings.clear_terminal_on_shrink()
                 && !modal
                 && rows_to_match > 0
@@ -5737,6 +5775,7 @@ render_call_id: None,
         }
         if redraw {
             self.regular.committed_rows = 0;
+            self.regular.live_prefix.clear();
             for line in self.lines[..self.regular.committed]
                 .iter()
                 .flat_map(render_entry)
@@ -5749,16 +5788,26 @@ render_call_id: None,
             }
         }
         if committing {
-            for line in pending() {
+            let already_written = self.regular.live_prefix.len();
+            for line in pending().skip(already_written) {
                 line.draw(&mut out, width, color_mode)?;
                 self.graphics
                     .paint(&line, &mut out, usize::MAX, usize::MAX)?;
                 queue!(out, Print("\r\n"))?;
                 self.regular.committed_rows += 1;
             }
+            self.regular.committed_rows += already_written;
+            self.regular.live_prefix.clear();
             self.regular.committed = commit_end;
+        } else if !modal {
+            for line in &live_prefix[self.regular.live_prefix.len()..] {
+                line.draw(&mut out, width, color_mode)?;
+                queue!(out, Print("\r\n"))?;
+            }
+            self.regular.live_prefix = live_prefix;
         }
-        let total_rows = self.regular.committed_rows + region_height;
+        let total_rows =
+            self.regular.committed_rows + self.regular.live_prefix.len() + region_height;
         self.regular.max_rows = if redraw {
             total_rows
         } else {
