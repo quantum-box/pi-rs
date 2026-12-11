@@ -1,7 +1,7 @@
 //! Resource snapshots for native SDK hosts that own discovery and permissions.
 use std::path::{Component, Path, PathBuf};
 
-use pi_rs::{Error, Result, SessionBuilder};
+use pi_rs::{Error, Registry, RegistryUpdate, Result, SessionBuilder};
 
 use crate::package_resources::{
     PackageResourcePaths, PackageResourceProvenance, ResourcePathOrigin, ResourcePathSelection,
@@ -238,6 +238,24 @@ impl ResourceSnapshot {
         skill_reader: Option<SkillReader>,
     ) -> Result<SessionBuilder> {
         Ok(builder.system_prompt(self.system_prompt(default, cwd, skill_reader)?))
+    }
+
+    /// Prepare the registry and resource-derived prompt for an existing session.
+    /// Build the registry from extensions the host authorizes and choose the
+    /// skill reader available in the replacement tool set.
+    /// Use `pi_rs::AgentSession::reload_with_host_state` to install this update
+    /// together with the resource snapshot the host presents to its users.
+    pub fn reload_update(
+        &self,
+        registry: Registry,
+        default: &str,
+        cwd: &Path,
+        skill_reader: Option<SkillReader>,
+    ) -> Result<RegistryUpdate> {
+        Ok(RegistryUpdate {
+            registry,
+            system_prompt: Some(self.system_prompt(default, cwd, skill_reader)?),
+        })
     }
 }
 
