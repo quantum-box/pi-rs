@@ -13,6 +13,7 @@ use tokio::sync::broadcast::{self, error::TryRecvError};
 struct Fixture {
     summary_failure: Option<&'static str>,
     retryable_overflow: Option<std::ops::Range<usize>>,
+    transient_failure_at: Option<usize>,
     summary_settlement: Option<Arc<SummarySettlement>>,
     wait_for_summary: Option<Arc<tokio::sync::Notify>>,
     high_usage_from: Option<usize>,
@@ -53,6 +54,9 @@ impl Model for Fixture {
                 && attempt == *index
             {
                 gate.notified().await;
+            }
+            if self.transient_failure_at == Some(attempt) {
+                return Err(Error::RetryableModel("temporary response outage".into()));
             }
             if self.high_usage_from.is_some_and(|first| attempt >= first) {
                 input_tokens = 16_385;
@@ -318,6 +322,82 @@ async fn cancelling_retry_backoff_ends_compaction_without_retrying() {
         }
     ));
     assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
+}
+
+#[tokio::test]
+async fn response_retry_attempt_is_cleared_when_overflow_starts_a_summary_retry() {
+    let summary_gate = Arc::new(tokio::sync::Notify::new());
+    let model = Arc::new(Fixture {
+        transient_failure_at: Some(2),
+        retryable_overflow: Some(3..4),
+        summary_failure: Some("temporary summary outage"),
+        wait_for_summary: Some(summary_gate.clone()),
+        ..Fixture::default()
+    });
+    let mut session = SessionBuilder::new(model.clone(), "fixture")
+        .in_memory()
+        .unwrap();
+    let control = session.controls();
+    control.set_auto_compaction_enabled(true).unwrap();
+    control
+        .set_retry_settings(RetrySettings {
+            enabled: true,
+            max_retries: 1,
+            base_delay_ms: 0,
+            max_agent_delay_ms: 0,
+        })
+        .unwrap();
+    control
+        .set_compaction_tokens(CompactionTokens {
+            keep_recent_tokens: Some(0),
+            reserve_tokens: None,
+        })
+        .unwrap();
+    session.prompt("old first").await.unwrap();
+    session.prompt("old second").await.unwrap();
+    let mut events = session.subscribe_compaction();
+    let mut observed_response_retry = false;
+    let mut observe = |notification: pi_rs_core::Notification<'_>| {
+        if let pi_rs_core::Notification::Retry(pi_rs_core::RetryEvent::Start { attempt, .. }) =
+            notification
+        {
+            observed_response_retry = true;
+            assert_eq!(attempt, 1);
+            assert_eq!(control.retry_attempt().unwrap(), 1);
+        }
+    };
+
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(
+            session.prompt_with_observer("overflow", &mut observe),
+            async {
+                assert!(matches!(
+                    &*events.recv().await.unwrap(),
+                    CompactionEvent::Started {
+                        reason: CompactionTrigger::Overflow,
+                    }
+                ));
+                assert_eq!(control.retry_attempt().unwrap(), 0);
+                summary_gate.notify_one();
+                assert!(matches!(
+                    &*events.recv().await.unwrap(),
+                    CompactionEvent::RetryScheduled {
+                        reason: CompactionTrigger::Overflow,
+                        attempt: 1,
+                        ..
+                    }
+                ));
+                assert_eq!(control.retry_attempt().unwrap(), 0);
+                summary_gate.notify_one();
+            }
+        )
+    })
+    .await
+    .expect("response and summary retries should finish");
+    assert_eq!(result.unwrap(), "response");
+    assert!(observed_response_retry);
+    assert_eq!(model.summary_attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(control.retry_attempt().unwrap(), 0);
 }
 
 #[tokio::test]

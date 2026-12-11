@@ -594,8 +594,11 @@ and its current bindings do not expose this subscription.
 ## Automatic retry controls
 
 Keep a clone of `SessionControl` in a Tauri command or another host task to
-read `retry_settings()` and `is_retrying()` while a prompt owns the session.
-`is_retrying()` describes the backoff wait. Use `SessionEvent::Retry` from
+read `retry_settings()`, `is_retrying()`, and `retry_attempt()` while a prompt
+owns the session. `is_retrying()` describes the backoff wait.
+`retry_attempt()` returns the one-based model-response retry number during
+backoff and the subsequent request. It returns zero outside a response retry.
+Use `SessionEvent::Retry` from
 `AgentSession::subscribe()` to display the attempt number and result.
 
 `set_auto_retry_enabled(enabled)` keeps the current retry count and delay
