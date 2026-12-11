@@ -146,6 +146,8 @@ tokio::task_local! {
 // One scope covers one SDK operation. Its drop also runs when the operation
 // is abandoned during a provider call, a retry wait, or an extension hook.
 struct CompactionPublication {
+    status: crate::agent::CompactionStatus,
+    manual_activity: Option<crate::agent::CompactionActivity>,
     sender: broadcast::WeakSender<Arc<CompactionEvent>>,
     active: Option<crate::CompactionTrigger>,
     committed: Option<Box<SdkCompactionResult>>,
@@ -190,6 +192,7 @@ impl CompactionPublication {
 
 impl Drop for CompactionPublication {
     fn drop(&mut self) {
+        drop(self.manual_activity.take());
         let Some(reason) = self.active else {
             return;
         };
@@ -206,14 +209,22 @@ impl Drop for CompactionPublication {
     }
 }
 
-pub(crate) fn publish_compaction_event(event: impl FnOnce() -> CompactionEvent) {
-    let _ = COMPACTION_EVENTS.try_with(|state| state.borrow_mut().publish(event));
+fn with_compaction_publication(session: &Session, update: impl FnOnce(&mut CompactionPublication)) {
+    let _ = COMPACTION_EVENTS.try_with(|state| {
+        let mut state = state.borrow_mut();
+        if state.status.same_session(&session.compaction_status) {
+            update(&mut state);
+        }
+    });
+}
+
+pub(crate) fn publish_compaction_event(session: &Session, event: impl FnOnce() -> CompactionEvent) {
+    with_compaction_publication(session, |state| state.publish(event));
 }
 
 // Keep the committed result across the asynchronous SessionCompact callbacks.
 pub(crate) fn capture_committed_compaction(session: &Session, entry: &Record) {
-    let _ = COMPACTION_EVENTS.try_with(|state| {
-        let mut state = state.borrow_mut();
+    with_compaction_publication(session, |state| {
         if state.active.is_some() {
             state.committed = Some(Box::new(SdkCompactionResult {
                 entry: entry.clone(),
@@ -228,10 +239,11 @@ pub(crate) fn capture_committed_compaction(session: &Session, entry: &Record) {
 }
 
 pub(crate) fn publish_compaction_update(
+    session: &Session,
     reason: crate::CompactionTrigger,
     update: &crate::AutoCompactionUpdate,
 ) {
-    publish_compaction_event(|| match update {
+    publish_compaction_event(session, || match update {
         crate::AutoCompactionUpdate::Started => CompactionEvent::Started { reason },
         crate::AutoCompactionUpdate::Completed {
             compaction_entry,
@@ -264,9 +276,19 @@ pub(crate) fn publish_compaction_update(
 
 struct ManualCompaction;
 
+pub(crate) fn finish_manual_compaction_activity(session: &Session) {
+    with_compaction_publication(session, |state| {
+        drop(state.manual_activity.take());
+    });
+}
+
 impl ManualCompaction {
-    fn start() -> Self {
+    fn start(journal: &Session) -> Self {
+        with_compaction_publication(journal, |state| {
+            state.manual_activity = Some(journal.compaction_status.begin());
+        });
         publish_compaction_update(
+            journal,
             crate::CompactionTrigger::Manual,
             &crate::AutoCompactionUpdate::Started,
         );
@@ -280,6 +302,7 @@ impl ManualCompaction {
         cancel: &CancellationToken,
         result: &Result<()>,
     ) {
+        finish_manual_compaction_activity(journal);
         let reason = crate::CompactionTrigger::Manual;
         match result {
             Ok(()) => {
@@ -288,7 +311,7 @@ impl ManualCompaction {
                     .rev()
                     .find(|record| matches!(record.event, crate::Event::Compacted { .. }))
                 {
-                    publish_compaction_event(|| CompactionEvent::Ended {
+                    publish_compaction_event(journal, || CompactionEvent::Ended {
                         reason,
                         result: Some(Box::new(SdkCompactionResult {
                             entry: entry.clone(),
@@ -306,7 +329,7 @@ impl ManualCompaction {
             }
             Err(error) => {
                 let aborted = cancel.is_cancelled() || matches!(error, Error::Cancelled);
-                publish_compaction_event(|| CompactionEvent::Ended {
+                publish_compaction_event(journal, || CompactionEvent::Ended {
                     reason,
                     result: None,
                     aborted,
@@ -351,6 +374,7 @@ pub enum ModelToolCallUpdate {
 }
 
 struct SessionEvents {
+    compaction_status: crate::agent::CompactionStatus,
     regular: broadcast::Sender<SessionEvent>,
     compaction: broadcast::WeakSender<Arc<CompactionEvent>>,
     // In-flight observers can outlive close. Only the session owns these senders.
@@ -364,6 +388,8 @@ impl SessionEvents {
         COMPACTION_EVENTS
             .scope(
                 RefCell::new(CompactionPublication {
+                    status: self.compaction_status.clone(),
+                    manual_activity: None,
                     sender: self.compaction.clone(),
                     active: None,
                     committed: None,
@@ -1325,6 +1351,7 @@ pub struct SessionControl {
     reload_active: Arc<Mutex<Option<CancellationToken>>>,
     shutdown: CancellationToken,
     auto_compaction: crate::AutoCompactionControl,
+    compaction_status: crate::agent::CompactionStatus,
     retry: crate::RetryControl,
     input_hooks: Arc<Mutex<InputHooks>>,
     input_order: Arc<InputAdmission>,
@@ -1493,6 +1520,18 @@ impl SessionControl {
         self.retry.abort();
         Ok(())
     }
+    /// Whether the session is compacting or preparing a tree transition.
+    ///
+    /// This can be read while an operation holds the journal and does not
+    /// require subscribing to compaction events.
+    pub fn is_compacting(&self) -> Result<bool> {
+        let _guard = self.scoped_guard()?;
+        if self.input.is_closed() {
+            return Err(Error::Config("session is closed".into()));
+        }
+        Ok(self.compaction_status.is_compacting())
+    }
+
     pub fn set_auto_compaction_enabled(&self, enabled: bool) -> Result<()> {
         let _guard = self.scoped_guard()?;
         if self.input.is_closed() {
@@ -2563,7 +2602,9 @@ impl SessionBuilder {
         let (assistant_content, _) = broadcast::channel(64);
         let (compaction_events, _) = broadcast::channel(32);
         let (model_tool_calls, _) = broadcast::channel(64);
+        let compaction_status = session.compaction_status.clone();
         let events = Arc::new(SessionEvents {
+            compaction_status: compaction_status.clone(),
             compaction: compaction_events.downgrade(),
             regular: broadcast::channel(64).0,
             tool_progress: tool_progress.downgrade(),
@@ -2625,6 +2666,7 @@ impl SessionBuilder {
                 reload_active: Arc::new(Mutex::new(None)),
                 shutdown: CancellationToken::new(),
                 auto_compaction,
+                compaction_status,
                 retry,
                 input_hooks,
                 input_order: Arc::new(InputAdmission::default()),
@@ -5832,7 +5874,7 @@ impl AgentSession {
         let first_record = journal.records().len();
         let result = events
             .with_compaction_events(async {
-                let progress = ManualCompaction::start();
+                let progress = ManualCompaction::start(&journal);
                 let result = agent
                     .compact_with_host_and_inputs(
                         &mut journal,
@@ -5894,7 +5936,7 @@ impl AgentSession {
         let first_record = journal.records().len();
         let result = events
             .with_compaction_events(async {
-                let progress = ManualCompaction::start();
+                let progress = ManualCompaction::start(&journal);
                 let result = match keep_turns {
                     Some(keep_turns) => {
                         agent

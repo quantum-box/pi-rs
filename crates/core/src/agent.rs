@@ -167,6 +167,32 @@ impl AutoCompactionControl {
     }
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct CompactionStatus(Arc<AtomicUsize>);
+
+impl CompactionStatus {
+    pub(crate) fn same_session(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub(crate) fn is_compacting(&self) -> bool {
+        self.0.load(Ordering::Acquire) != 0
+    }
+
+    pub(crate) fn begin(&self) -> CompactionActivity {
+        self.0.fetch_add(1, Ordering::AcqRel);
+        CompactionActivity(self.0.clone())
+    }
+}
+
+pub(crate) struct CompactionActivity(Arc<AtomicUsize>);
+
+impl Drop for CompactionActivity {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 impl Default for AutoCompactionControl {
     fn default() -> Self {
         Self::new(true)
@@ -513,6 +539,7 @@ impl Agent<'_> {
         session: &Session,
         run_id: Uuid,
     ) -> Result<()> {
+        let _activity = session.compaction_status.begin();
         self.settle_recorded_recovery(durable_recovery_usage(session, run_id))
             .await
     }
@@ -2115,6 +2142,9 @@ impl Agent<'_> {
         // restart. Pending replies and saved summaries are charged below when
         // replayed, so exclude them here to avoid charging them twice.
         let pending_id = pending.as_ref().map(|(id, ..)| *id);
+        let mut recovered_activity = overflow_recovery_state(session, run_id)
+            .filter(|state| state.summary_started && !state.compacted)
+            .map(|_| session.compaction_status.begin());
         let mut settled = HashSet::new();
         if !settled_previous_pass {
             for (id, usage, metadata) in durable_recovery_usage(session, run_id) {
@@ -2293,6 +2323,7 @@ impl Agent<'_> {
                                 followups, true,
                             )
                             .await?;
+                        drop(recovered_activity.take());
                         budget -= spent;
                         compacted = true;
                         pending = None;
@@ -2369,6 +2400,7 @@ impl Agent<'_> {
                 }
                 continue;
             }
+            drop(recovered_activity.take());
             let turn_start = |recovered| crate::LifecycleEvent::TurnStart {
                 run_id,
                 turn_index,
@@ -2814,6 +2846,7 @@ impl Agent<'_> {
                     && overflow_recovery_attempted(session, run_id)
                 {
                     publish_exhausted_overflow(
+                        session,
                         "Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model.",
                     );
                 }
@@ -2918,6 +2951,7 @@ impl Agent<'_> {
                 && overflow_recovery_attempted(session, run_id)
             {
                 publish_exhausted_overflow(
+                    session,
                     "Truncated response recovery failed after one compact-and-retry attempt.",
                 );
             }
@@ -3134,6 +3168,7 @@ impl Agent<'_> {
                         _ => None,
                     })
                     .unwrap_or((UsageReport::Unconfirmed, ModelMetadata::default()));
+                let _activity = session.compaction_status.begin();
                 session
                     .wait_with_live_model(observer, self.settle_usage(id, &usage, &metadata))
                     .await?;
@@ -3324,6 +3359,7 @@ impl Agent<'_> {
                         self.model_name,
                     )
             {
+                let _activity = session.compaction_status.begin();
                 session
                     .wait_with_live_model(
                         observer,
@@ -3361,6 +3397,7 @@ impl Agent<'_> {
                 }
                 None => None,
             };
+            let _activity = summary_id.map(|_| session.compaction_status.begin());
             if let Some(id) = summary_id {
                 let (usage, metadata) = following
                     .iter()
@@ -3590,8 +3627,9 @@ impl Agent<'_> {
         followups: &mut mpsc::Receiver<T>,
         will_retry: bool,
     ) -> Result<()> {
+        let _activity = session.compaction_status.begin();
         let reason = crate::CompactionTrigger::Overflow;
-        crate::sdk::publish_compaction_update(reason, &AutoCompactionUpdate::Started);
+        crate::sdk::publish_compaction_update(session, reason, &AutoCompactionUpdate::Started);
         notify_auto_compaction(reason, AutoCompactionUpdate::Started, observer);
         let result = self
             .commit_compaction_with_host(
@@ -3626,7 +3664,7 @@ impl Agent<'_> {
             Err(error) => compaction_failed_event(reason, error, cancel),
         };
         let update = auto_compaction_update(session, event, will_retry);
-        crate::sdk::publish_compaction_update(reason, &update);
+        crate::sdk::publish_compaction_update(session, reason, &update);
         notify_auto_compaction(reason, update, observer);
         result.map(|_| ())
     }
@@ -5878,6 +5916,7 @@ impl Agent<'_> {
         let Some(target) = session.tree_navigation_target(selected)? else {
             return Ok(());
         };
+        let activity = session.compaction_status.begin();
         let from = session.head();
         let mut decision = crate::TreeDecision::default();
         if self
@@ -6100,6 +6139,8 @@ impl Agent<'_> {
                 observer,
             )?;
         }
+        // The new context is installed before notifying completion handlers.
+        drop(activity);
         if self
             .registry
             .extensions
@@ -6364,7 +6405,7 @@ impl Agent<'_> {
             Err(error) => {
                 let event =
                     compaction_failed_event(crate::CompactionTrigger::Manual, &error, cancel);
-                publish_compaction_failure(crate::CompactionTrigger::Manual, &event);
+                publish_compaction_failure(session, crate::CompactionTrigger::Manual, &event);
                 let idle = session.current_run_id().is_none();
                 if let Err(notification_error) = crate::lifecycle::notify_session_with_host(
                     self.registry,
@@ -6423,6 +6464,8 @@ impl Agent<'_> {
         inputs: Option<&mut mpsc::Receiver<T>>,
     ) -> Result<Option<(u32, bool, usize)>> {
         let reason = scope.reason;
+        let _activity = (!matches!(reason, crate::CompactionTrigger::Manual))
+            .then(|| session.compaction_status.begin());
         let will_retry = scope.will_retry;
         let cancellation = scope.cancellation;
         let prestart = scope.prestart.is_some();
@@ -6480,7 +6523,7 @@ impl Agent<'_> {
         let publish = progress.reported || matches!(reason, crate::CompactionTrigger::Manual);
         let failed = result.is_err();
         if publish && failed {
-            publish_compaction_failure(reason, &event);
+            publish_compaction_failure(session, reason, &event);
         }
         let reported_event = progress.reported.then(|| event.clone());
         let idle = session.current_run_id().is_none();
@@ -6511,7 +6554,7 @@ impl Agent<'_> {
             }
             let update = auto_compaction_update(session, event, will_retry);
             if !failed {
-                crate::sdk::publish_compaction_update(reason, &update);
+                crate::sdk::publish_compaction_update(session, reason, &update);
             }
             notify_auto_compaction(reason, update, observer);
         }
@@ -6519,7 +6562,7 @@ impl Agent<'_> {
             if result.is_ok() || optional_failure {
                 if !failed && matches!(reason, crate::CompactionTrigger::Manual) {
                     let event = compaction_failed_event(reason, &notification_error, cancellation);
-                    publish_compaction_failure(reason, &event);
+                    publish_compaction_failure(session, reason, &event);
                 }
                 return Err(notification_error);
             }
@@ -6577,7 +6620,7 @@ impl Agent<'_> {
             ));
         }
         if !skip_without_model {
-            progress.start(reason, observer);
+            progress.start(session, reason, observer);
         }
         let (branch_entries, tokens_before) = if has_pre_summary_hook {
             let branch = session.branch();
@@ -6643,7 +6686,7 @@ impl Agent<'_> {
             }
         }
         if let Some(result) = supplied {
-            progress.start(reason, observer);
+            progress.start(session, reason, observer);
             progress.supplied_without_model = true;
             let boundary = result.first_kept_entry.ok_or_else(|| {
                 Error::Config("extension compaction requires a retained branch entry".into())
@@ -6789,7 +6832,7 @@ impl Agent<'_> {
                 let attempt = progress.retries as u32;
                 let delay_ms = settings.delay_ms(attempt);
                 let waiting = retry_control.begin_wait();
-                crate::sdk::publish_compaction_event(|| crate::CompactionEvent::RetryScheduled {
+                crate::sdk::publish_compaction_event(session, || crate::CompactionEvent::RetryScheduled {
                     reason, attempt, max_attempts: settings.max_retries, delay_ms,
                     error_message: message.clone(),
                 });
@@ -6815,12 +6858,12 @@ impl Agent<'_> {
                     }
                 }
                 drop(waiting);
-                crate::sdk::publish_compaction_event(|| crate::CompactionEvent::RetryAttemptStarted { reason });
+                crate::sdk::publish_compaction_event(session, || crate::CompactionEvent::RetryAttemptStarted { reason });
             }
         }.await;
         if progress.retries > 0 {
-            crate::sdk::publish_compaction_event(|| crate::CompactionEvent::RetryFinished {
-                reason,
+            crate::sdk::publish_compaction_event(session, || {
+                crate::CompactionEvent::RetryFinished { reason }
             });
         }
         let (reply, allowance) = outcome.inspect_err(|error| {
@@ -7827,10 +7870,15 @@ impl SummaryFailure {
 }
 
 impl SummaryProgress {
-    fn start(&mut self, reason: crate::CompactionTrigger, observer: &mut Observer<'_>) {
+    fn start(
+        &mut self,
+        session: &Session,
+        reason: crate::CompactionTrigger,
+        observer: &mut Observer<'_>,
+    ) {
         if !self.reported && !matches!(reason, crate::CompactionTrigger::Manual) {
             self.reported = true;
-            crate::sdk::publish_compaction_update(reason, &AutoCompactionUpdate::Started);
+            crate::sdk::publish_compaction_update(session, reason, &AutoCompactionUpdate::Started);
             notify_auto_compaction(reason, AutoCompactionUpdate::Started, observer);
         }
     }
@@ -7880,14 +7928,21 @@ fn auto_compaction_update(
     }
 }
 
-fn publish_compaction_failure(reason: crate::CompactionTrigger, event: &crate::LifecycleEvent) {
+fn publish_compaction_failure(
+    session: &Session,
+    reason: crate::CompactionTrigger,
+    event: &crate::LifecycleEvent,
+) {
     if let crate::LifecycleEvent::SessionCompactFailed {
         aborted,
         error_message,
         ..
     } = event
     {
-        crate::sdk::publish_compaction_event(|| crate::CompactionEvent::Ended {
+        if matches!(reason, crate::CompactionTrigger::Manual) {
+            crate::sdk::finish_manual_compaction_activity(session);
+        }
+        crate::sdk::publish_compaction_event(session, || crate::CompactionEvent::Ended {
             reason,
             result: None,
             aborted: *aborted,
@@ -7897,8 +7952,8 @@ fn publish_compaction_failure(reason: crate::CompactionTrigger, event: &crate::L
     }
 }
 
-fn publish_exhausted_overflow(message: &str) {
-    crate::sdk::publish_compaction_event(|| crate::CompactionEvent::Ended {
+fn publish_exhausted_overflow(session: &Session, message: &str) {
+    crate::sdk::publish_compaction_event(session, || crate::CompactionEvent::Ended {
         reason: crate::CompactionTrigger::Overflow,
         result: None,
         aborted: false,
