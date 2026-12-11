@@ -482,6 +482,7 @@ pub enum ModelApi {
     AnthropicMessages,
     GoogleGenerativeAi,
     GoogleVertex,
+    GoogleInteractions,
     BedrockConverseStream,
     PiMessages,
 }
@@ -496,6 +497,7 @@ impl ModelApi {
             "anthropic-messages" => Some(Self::AnthropicMessages),
             "google-generative-ai" => Some(Self::GoogleGenerativeAi),
             "google-vertex" => Some(Self::GoogleVertex),
+            "google-interactions" => Some(Self::GoogleInteractions),
             "bedrock-converse-stream" => Some(Self::BedrockConverseStream),
             "pi-messages" => Some(Self::PiMessages),
             _ => None,
@@ -511,6 +513,7 @@ impl ModelApi {
             Self::AnthropicMessages => "anthropic-messages",
             Self::GoogleGenerativeAi => "google-generative-ai",
             Self::GoogleVertex => "google-vertex",
+            Self::GoogleInteractions => "google-interactions",
             Self::BedrockConverseStream => "bedrock-converse-stream",
             Self::PiMessages => "pi-messages",
         }
@@ -895,6 +898,13 @@ impl ProviderReplay {
             .is_some_and(|block| block["type"] == "pi-rs:pi-messages-origin")
         {
             return api == ModelApi::PiMessages;
+        }
+        if self
+            .blocks
+            .first()
+            .is_some_and(|block| block["type"] == "pi-rs:google-interactions-origin")
+        {
+            return api == ModelApi::GoogleInteractions;
         }
         // Mistral may record a compatibility reasoning block alongside its
         // native content envelope. The envelope defines the route for both.

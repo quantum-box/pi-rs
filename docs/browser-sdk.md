@@ -1,8 +1,8 @@
 # Browser SDK (experimental)
 
 `crates/browser-sdk` exposes the existing Rust `AgentSession` to a web page via
-`wasm-bindgen`. The exercised configuration is Chrome on a secure origin (or
-localhost), with Fetch, localStorage and Web Locks. It is a deliberately narrow
+`wasm-bindgen`. The SDK has been exercised in Chrome and Safari on localhost. It uses Fetch,
+localStorage, and Web Locks on a secure origin (or localhost). It is a deliberately narrow
 text-only gateway integration, not full browser parity with the native SDK.
 
 ## Build and use
@@ -122,9 +122,8 @@ extensions, provider-specific adapters, streaming UI events, multimodal input,
 or native filesystem and process access. It does not expose
 the complete native SDK surface. The browser Fetch adapter enforces an 8 MiB
 request body and a 16 MiB response limit. Chrome integration tests include an
-in-flight page reload followed by `resume()`. They use a local
-mock gateway; they do not establish compatibility with a live model provider or
-other browsers. The browser runtime supports single-threaded WASM only;
+in-flight page reload followed by `resume()`. The same fixture passed in Safari with a local mock gateway. Live model
+provider access and other browsers have separate requirements. The browser runtime supports single-threaded WASM only;
 threaded WASM has not been validated. Build flags select browser randomness
 explicitly; the same unknown WASM target name alone does not establish browser
 support.
@@ -133,3 +132,16 @@ support.
 
 See [the browser preview](../examples/browser-preview/README.md) for a runnable
 demo that executes a small model with WebGPU and exercises the demo tool.
+
+## Test in another browser
+
+After generating the bindings, start the SDK integration fixture in manual
+mode and open the printed loopback URL in the browser you want to test:
+
+```sh
+node crates/browser-sdk/tests/browser-sdk.cjs ./browser-sdk-pkg --manual
+```
+
+The page reports its result to the runner, which also checks the mock gateway's
+requests. The fixture covers Fetch, cancellation, Web Locks across frames,
+and restoration and resumption across a page reload.

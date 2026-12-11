@@ -1,4 +1,4 @@
-//! Inspect scalar syntax after serde_yaml has accepted the frontmatter.
+//! Use libyaml syntax information alongside serde_yaml validation.
 use std::collections::HashMap;
 use std::ffi::CStr;
 use std::marker::PhantomData;
@@ -9,7 +9,9 @@ use std::sync::LazyLock;
 use regex::Regex;
 use unsafe_libyaml as unsafe_yaml;
 
+mod anchors;
 mod tab_indent;
+pub(super) use anchors::normalize_anchors;
 pub(super) use tab_indent::repair_implicit_tab_indent;
 
 // YAML 1.2 core numeric spellings used by Pi's yaml parser. Match syntax
@@ -78,8 +80,23 @@ impl<'input> Parser<'input> {
                 raw,
                 input: PhantomData,
             };
+            // Match serde_yaml's UTF-8 mode. Encoding autodetection skips an
+            // initial BOM before the scanner can count it in source marks.
+            unsafe_yaml::yaml_parser_set_encoding(raw, unsafe_yaml::YAML_UTF8_ENCODING);
             unsafe_yaml::yaml_parser_set_input_string(raw, input.as_ptr(), input.len() as u64);
             Some(parser)
+        }
+    }
+
+    fn next_event(&mut self) -> Option<Event> {
+        let mut event = MaybeUninit::uninit();
+        // SAFETY: the parser and its borrowed input are live, and a
+        // successful parse initializes the event owned by the guard.
+        unsafe {
+            if unsafe_yaml::yaml_parser_parse(self.raw, event.as_mut_ptr()).fail {
+                return None;
+            }
+            Some(Event(event.assume_init()))
         }
     }
 }
@@ -116,36 +133,21 @@ fn inspect<'input>(
     let mut root_mapping = false;
     let mut is_key = true;
     let mut field = None;
-    let mut legacy_field = None;
     let mut core_schema = true;
     let mut anchors = HashMap::new();
     let mut result = [None, None];
-    let mut legacy_result = [None, None];
-    let mut redefined_anchor = false;
     loop {
-        let mut event = MaybeUninit::uninit();
-        // SAFETY: the parser and its borrowed source are live, and success
-        // initializes the event. Union members below follow the event tag.
-        let event = unsafe {
-            if yaml_parser_parse(parser.raw, event.as_mut_ptr()).fail {
-                return None;
-            }
-            Event(event.assume_init())
-        };
+        let event = parser.next_event()?;
         let raw = &event.0;
+        // SAFETY: union members follow the event tag, and strings remain live
+        // until the event is dropped at the end of this iteration.
         let (scalar, starts_collection) = unsafe {
             match raw.type_ {
                 YAML_DOCUMENT_START_EVENT => {
                     core_schema = raw.data.document_start.version_directive.is_null();
                     continue;
                 }
-                YAML_DOCUMENT_END_EVENT | YAML_STREAM_END_EVENT => {
-                    return Some(if redefined_anchor {
-                        legacy_result
-                    } else {
-                        result
-                    });
-                }
+                YAML_DOCUMENT_END_EVENT | YAML_STREAM_END_EVENT => return Some(result),
                 YAML_MAPPING_END_EVENT | YAML_SEQUENCE_END_EVENT => {
                     depth -= 1;
                     continue;
@@ -160,12 +162,10 @@ fn inspect<'input>(
                         raw.data.sequence_start.anchor
                     };
                     if !anchor.is_null() {
-                        redefined_anchor |= anchors
-                            .insert(
-                                CStr::from_ptr(anchor.cast()).to_bytes().to_vec(),
-                                Scalar::default(),
-                            )
-                            .is_some();
+                        anchors.insert(
+                            CStr::from_ptr(anchor.cast()).to_bytes().to_vec(),
+                            Scalar::default(),
+                        );
                     }
                     (Scalar::default(), true)
                 }
@@ -233,15 +233,13 @@ fn inspect<'input>(
                         None
                     };
                     if !data.anchor.is_null() {
-                        redefined_anchor |= anchors
-                            .insert(
-                                CStr::from_ptr(data.anchor.cast()).to_bytes().to_vec(),
-                                Scalar {
-                                    field,
-                                    adjustment: adjustment.clone(),
-                                },
-                            )
-                            .is_some();
+                        anchors.insert(
+                            CStr::from_ptr(data.anchor.cast()).to_bytes().to_vec(),
+                            Scalar {
+                                field,
+                                adjustment: adjustment.clone(),
+                            },
+                        );
                     }
                     (Scalar { field, adjustment }, false)
                 }
@@ -251,18 +249,8 @@ fn inspect<'input>(
         if root_mapping && depth == 1 {
             if is_key {
                 field = scalar.field;
-                legacy_field = if raw.type_ == YAML_ALIAS_EVENT {
-                    None
-                } else {
-                    field
-                };
-            } else {
-                if let Some(index) = field.take() {
-                    result[index] = scalar.adjustment.clone();
-                }
-                if let Some(index) = legacy_field.take() {
-                    legacy_result[index] = scalar.adjustment;
-                }
+            } else if let Some(index) = field.take() {
+                result[index] = scalar.adjustment;
             }
             is_key = !is_key;
         }
