@@ -4628,10 +4628,10 @@ render_call_id: None,
                 if let Some(index) = value["index"].as_u64() { self.text_items.entry(index).or_default(); }
             }
             Some("text_item_delta") if !self.summarizing => {
-                if let (Some(index), Some(delta)) = (value["index"].as_u64(), value["delta"].as_str()) {
-                    if !append_indexed(&mut self.text_items, &mut self.streaming, &mut self.text_items_consistent, index, delta) {
-                        self.assistant_markdown_cache.get_mut().clear();
-                    }
+                if let (Some(index), Some(delta)) = (value["index"].as_u64(), value["delta"].as_str())
+                    && !append_indexed(&mut self.text_items, &mut self.streaming, &mut self.text_items_consistent, index, delta)
+                {
+                    self.assistant_markdown_cache.get_mut().clear();
                 }
             }
             Some("text_item_end") if !self.summarizing => {
@@ -14605,6 +14605,10 @@ mod tests {
         view.render_live_markdown(&args, &theme, 80, true);
         assert_eq!(view.assistant_markdown_cache.borrow().retained_blocks(), 2);
         assert_eq!(view.thinking_markdown_cache.borrow().retained_blocks(), 2);
+        view.render_live_markdown(&args, &theme, 80, false);
+        view.render_live_markdown(&args, &theme, 80, true);
+        assert_eq!(view.assistant_markdown_cache.borrow().hits, 2);
+        assert_eq!(view.thinking_markdown_cache.borrow().hits, 2);
         view.receive(&json!({"type": "text_delta", "delta": " continues"}));
         view.receive(&json!({"type": "reasoning_delta", "delta": " develops"}));
         view.render_live_markdown(&args, &theme, 80, false);
@@ -14617,7 +14621,7 @@ mod tests {
         assert_eq!(view.thinking_markdown_cache.borrow().retained_blocks(), 2);
 
         let directory = tempfile::tempdir().unwrap();
-        let session = Session::open(&directory.path().join("another.jsonl")).unwrap();
+        let session = Session::open(directory.path().join("another.jsonl")).unwrap();
         view.restore_session(&args, &session).unwrap();
         assert_eq!(view.assistant_markdown_cache.borrow().retained_blocks(), 0);
         assert_eq!(view.thinking_markdown_cache.borrow().retained_blocks(), 0);

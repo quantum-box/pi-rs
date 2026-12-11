@@ -2618,6 +2618,12 @@ fn markdown_with_block_spacing(
     streaming: Option<(&str, &mut StreamingMarkdownCache)>,
 ) -> Option<Vec<Line>> {
     use super::markdown_spaces::{BlockFlavor, BlockTokenKind};
+    if text.trim().is_empty() {
+        if let Some((_, cache)) = streaming {
+            cache.clear();
+        }
+        return Some(Vec::new());
+    }
     let mut reuse = streaming.and_then(|(raw, cache)| {
         cache.begin(
             raw,
@@ -2627,9 +2633,6 @@ fn markdown_with_block_spacing(
             markdown,
         )
     });
-    if text.trim().is_empty() {
-        return Some(Vec::new());
-    }
     let mut tokens = super::markdown_spaces::block_inventory(parsed)?;
     for index in (0..tokens.len()).rev() {
         let Some(token) = tokens.get(index) else {

@@ -84,11 +84,12 @@ impl StreamingMarkdownCache {
 
         let previous = previous.filter(|previous| {
             let normalized = previous.normalized.as_deref().unwrap_or(&previous.raw);
-            raw.len() > previous.raw.len()
+            let unchanged = raw == previous.raw && text == normalized;
+            let appended = raw.len() > previous.raw.len()
                 && raw.starts_with(&previous.raw)
                 && text.len() > normalized.len()
-                && text.starts_with(normalized)
-                && previous.layout.matches(theme, width, markdown)
+                && text.starts_with(normalized);
+            (unchanged || appended) && previous.layout.matches(theme, width, markdown)
         });
         let (layout, previous) = if let Some(previous) = previous {
             (previous.layout, previous.blocks)
@@ -237,7 +238,7 @@ mod tests {
     }
 
     #[test]
-    fn streaming_markdown_reuses_only_completed_paragraphs_after_appends() {
+    fn streaming_markdown_reuses_only_completed_paragraphs_on_appends_and_redraws() {
         let theme = theme();
         for thinking in [false, true] {
             let mut cache = StreamingMarkdownCache::default();
@@ -269,11 +270,15 @@ mod tests {
             render(&closed, true, &mut cache);
             assert_eq!(cache.hits, 2);
             render(&closed, true, &mut cache);
-            assert_eq!(cache.hits, 0);
+            assert_eq!(cache.hits, 2);
+            assert_eq!(cache.retained_blocks(), 2);
+            let continued = format!("{closed} continued");
+            render(&continued, true, &mut cache);
+            assert_eq!(cache.hits, 2);
             if thinking {
-                render(&closed, false, &mut cache);
+                render(&continued, false, &mut cache);
                 assert_eq!(cache.retained_blocks(), 0);
-                render(&format!("{closed} continued"), true, &mut cache);
+                render(&continued, true, &mut cache);
                 assert_eq!(cache.hits, 0);
             }
         }
@@ -301,6 +306,8 @@ mod tests {
                 );
             };
         render(&raw, &theme, 80, options, &mut cache);
+        render(&raw, &theme, 80, options, &mut cache);
+        assert_eq!(cache.hits, 2);
         let same_normalized = format!("{raw}\n");
         render(&same_normalized, &theme, 80, options, &mut cache);
         assert_eq!(cache.hits, 0);
@@ -389,9 +396,49 @@ mod tests {
             }
             if suffix.starts_with("[doc]") || suffix.starts_with("[^note]") || suffix.contains("$$")
             {
+                assert_eq!(cache.hits, 0);
+                assert_eq!(cache.retained_blocks(), 0);
+                check(
+                    Entry::Assistant(format!("{prefix}{suffix}").into()),
+                    &theme,
+                    80,
+                    true,
+                    options,
+                    &mut cache,
+                );
+                assert_eq!(cache.hits, 0);
                 assert_eq!(cache.retained_blocks(), 0);
             }
         }
+    }
+
+    #[test]
+    fn streaming_markdown_empty_redraw_clears_the_cache() {
+        let theme = theme();
+        let options = TranscriptOptions::default();
+        let mut cache = StreamingMarkdownCache::default();
+        for text in [BASE, BASE, " \t\r\n "] {
+            check(
+                Entry::Assistant(text.into()),
+                &theme,
+                80,
+                true,
+                options,
+                &mut cache,
+            );
+        }
+        assert_eq!(cache.hits, 0);
+        assert_eq!(cache.retained_blocks(), 0);
+        check(
+            Entry::Assistant(format!("{BASE} again").into()),
+            &theme,
+            80,
+            true,
+            options,
+            &mut cache,
+        );
+        assert_eq!(cache.hits, 0);
+        assert_eq!(cache.retained_blocks(), 2);
     }
 
     #[test]
@@ -399,7 +446,7 @@ mod tests {
         let theme = theme();
         let options = TranscriptOptions::default();
         let mut cache = StreamingMarkdownCache::default();
-        let mut source = BASE.to_owned();
+        let source = format!("{BASE} ~~fallback~~");
         let render = |source: &str, cache: &mut StreamingMarkdownCache| {
             check(
                 Entry::Assistant(source.into()),
@@ -412,17 +459,19 @@ mod tests {
         };
         render(&source, &mut cache);
         assert_eq!(cache.retained_blocks(), 2);
+        render(&source, &mut cache);
+        assert_eq!(cache.hits, 2);
         {
             let _budget = crate::ui::strike::expired_frame_budget();
-            source.push_str(" ~~fallback~~");
             render(&source, &mut cache);
             assert_eq!(cache.hits, 0);
             assert_eq!(cache.retained_blocks(), 0);
         }
-        source.push_str(" recovered");
         render(&source, &mut cache);
         assert_eq!(cache.hits, 0);
         assert_eq!(cache.retained_blocks(), 2);
+        render(&source, &mut cache);
+        assert_eq!(cache.hits, 2);
         render(&format!("{source} again"), &mut cache);
         assert_eq!(cache.hits, 2);
     }
