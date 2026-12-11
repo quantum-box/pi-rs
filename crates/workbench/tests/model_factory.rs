@@ -2010,6 +2010,176 @@ async fn file_thinking_snapshot_binds_models_and_keys_once() {
     assert!(body.get("reasoning_effort").is_none());
 }
 
+#[tokio::test]
+async fn file_thinking_chat_sampling_respects_the_pi_level_and_protects_requests() {
+    use pi_rs_workbench::model_file::{ModelFileBindingError, ModelFileReadGrants, ModelFileRoute};
+    use serde_json::json;
+    use std::time::Duration;
+
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("models.json");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let base = "https://relay.example.test/v1";
+    let grants = ModelFileReadGrants {
+        file: file.clone(),
+        routes: vec![ModelFileRoute {
+            provider: "relay".into(),
+            api: NativeModelApi::OpenAiChat,
+            base_url: base.into(),
+            endpoint: endpoint.clone(),
+        }],
+    };
+    let mut auth = HostAuthBuilder::new();
+    auth.register(
+        "relay",
+        &endpoint,
+        HostCredential::new(HostCredentialKind::ApiKey, "fixture-key").unwrap(),
+    )
+    .unwrap();
+    let factory = ModelClientFactory::new(auth.build());
+    let qwen = json!({
+        "id":"qwen-off", "reasoning":true, "thinkingLevelMap":{"high":"high"},
+        "compat":{"thinkingFormat":"qwen"},
+        "samplingParams":{
+            "temperature":0.4,
+            "prompt_cache_key":"fixture-cache",
+            "cache_control":{"type":"ephemeral"}
+        }
+    });
+    let mut config = json!({"providers":{"relay":{
+        "api":"openai-completions", "baseUrl":base,
+        "models":[
+            {"id":"reasoning", "reasoning":true, "thinkingLevelMap":{"high":"wire-high"},
+             "samplingParams":{"temperature":0.8,"top_p":0.9,"frequency_penalty":0.1},
+             "samplingParamsByThinkingLevel":{"high":{"temperature":0.5,"top_k":20}}},
+            {"id":"plain", "samplingParams":{"temperature":0.7},
+             "samplingParamsByThinkingLevel":{"off":{"temperature":0.3}}},
+            qwen,
+            {"id":"protected-base","samplingParams":{"messages":[]}},
+            {"id":"protected-level","reasoning":true,"thinkingLevelMap":{"high":"wire-high"}}
+        ],
+        "modelOverrides":{
+            "reasoning":{
+                "samplingParams":{"temperature":0.6,"top_p":0.75},
+                "samplingParamsByThinkingLevel":{"high":{"temperature":0.2,"presence_penalty":0.4}}
+            },
+            "protected-level":{"samplingParamsByThinkingLevel":{"high":{"max_tokens":1}}}
+        }
+    }}});
+    let mut protected_models = vec!["protected-base".to_string(), "protected-level".to_string()];
+    let relay = &mut config["providers"]["relay"];
+    for (field, value) in [
+        ("enable_thinking", json!(true)),
+        ("thinking", json!({"type":"enabled"})),
+        ("reasoning", json!({"effort":"high"})),
+        ("chat_template_args", json!({"enable_thinking":true})),
+        ("chat_template_kwargs", json!({"enable_thinking":true})),
+        ("provider", json!({"order":["fixture"]})),
+        ("providerOptions", json!({"gateway":{"order":["fixture"]}})),
+        ("models", json!(["fixture/fallback"])),
+        ("route", json!("fallback")),
+        ("plugins", json!([{"id":"auto-router"}])),
+    ] {
+        for (in_override, per_level) in [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let id = format!("{field}-override-{in_override}-per-level-{per_level}");
+            let mut model = qwen.clone();
+            model["id"] = json!(id);
+            let sampling = json!({(field): value});
+            let settings = if per_level {
+                json!({"samplingParamsByThinkingLevel":{"off":sampling}})
+            } else {
+                json!({"samplingParams":sampling})
+            };
+            if in_override {
+                relay["modelOverrides"][&id] = settings;
+            } else {
+                model
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(settings.as_object().unwrap().clone());
+            }
+            relay["models"].as_array_mut().unwrap().push(model);
+            protected_models.push(id);
+        }
+    }
+    std::fs::write(&file, config.to_string()).unwrap();
+    let snapshot = grants.snapshot(&factory).unwrap();
+    std::fs::remove_file(file).unwrap();
+
+    for model in protected_models {
+        // Chat validation covers the complete configuration even when binding off.
+        assert_eq!(
+            snapshot
+                .bind_thinking_with_sampling("relay", &model, "off")
+                .err(),
+            Some(ModelFileBindingError::InvalidSampling),
+            "{model}",
+        );
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
+
+    let off = snapshot
+        .bind_thinking_with_sampling("relay", "qwen-off", "off")
+        .unwrap();
+    let (_, body) = capture_thinking_request(&listener, off, "qwen-off").await;
+    assert_eq!(body["enable_thinking"], false);
+    assert_eq!(body["temperature"], 0.4);
+    assert_eq!(body["prompt_cache_key"], "fixture-cache");
+    assert_eq!(body["cache_control"], json!({"type":"ephemeral"}));
+
+    let high = snapshot
+        .bind_thinking_with_sampling("relay", "reasoning", "high")
+        .unwrap();
+    let (headers, body) = capture_thinking_request(&listener, high, "reasoning").await;
+    assert!(headers.starts_with("POST /v1/chat/completions HTTP/1.1"));
+    assert!(
+        headers
+            .lines()
+            .any(|line| line.eq_ignore_ascii_case("authorization: Bearer fixture-key"))
+    );
+    assert_eq!(body["model"], "reasoning");
+    assert_eq!(body["reasoning_effort"], "wire-high");
+    assert_eq!(body["temperature"], 0.2);
+    assert_eq!(body["top_k"], 20);
+    assert_eq!(body["top_p"], 0.75);
+    assert_eq!(body["frequency_penalty"], 0.1);
+    assert_eq!(body["presence_penalty"], 0.4);
+
+    let low = snapshot
+        .bind_thinking_with_sampling("relay", "reasoning", "low")
+        .unwrap();
+    let (_, body) = capture_thinking_request(&listener, low, "reasoning").await;
+    assert_eq!(body["reasoning_effort"], "low");
+    assert_eq!(body["temperature"], 0.6);
+    assert_eq!(body["top_p"], 0.75);
+    assert!(body.get("top_k").is_none());
+    assert!(body.get("presence_penalty").is_none());
+
+    let plain = snapshot
+        .bind_thinking_with_sampling("relay", "plain", "off")
+        .unwrap();
+    let (_, body) = capture_thinking_request(&listener, plain, "plain").await;
+    assert_eq!(body["temperature"], 0.3);
+    assert!(body.get("reasoning_effort").is_none());
+
+    let legacy = snapshot
+        .bind_thinking("relay", "reasoning", "high")
+        .unwrap();
+    let (_, body) = capture_thinking_request(&listener, legacy, "reasoning").await;
+    assert_eq!(body["reasoning_effort"], "wire-high");
+    assert!(body.get("temperature").is_none());
+    assert!(body.get("top_k").is_none());
+}
+
 #[test]
 fn model_file_rejects_invalid_roots_and_limits_without_replacing_a_snapshot() {
     use pi_rs_workbench::model_file::{ModelFileReadGrants, ModelFileRoute};
@@ -2314,12 +2484,16 @@ async fn file_thinking_uses_native_adapter_shapes() {
         };
         let endpoint = format!("http://{}{path}", listener.local_addr().unwrap());
         let base = "https://relay.example.test/v1";
+        let mut declaration = json!({"id":model,"reasoning":true,
+            "thinkingLevelMap":{"high":effort,"xhigh":"opaque-effort"}});
+        if api != NativeModelApi::OpenAiChat {
+            declaration["samplingParams"] = json!({"model":"unused-sampling-model"});
+        }
         std::fs::write(
             &file,
             json!({"providers":{(provider):{
                 "api":protocol,"baseUrl":base,"compat":{"forceAdaptiveThinking":true},
-                "models":[{"id":model,"reasoning":true,
-                "thinkingLevelMap":{"high":effort,"xhigh":"opaque-effort"}}]
+                "models":[declaration]
             }}})
             .to_string(),
         )
@@ -2349,8 +2523,11 @@ async fn file_thinking_uses_native_adapter_shapes() {
         }
         .snapshot(&ModelClientFactory::new(auth.build()))
         .unwrap();
-        let client = snapshot.bind_thinking(provider, model, "high").unwrap();
+        let client = snapshot
+            .bind_thinking_with_sampling(provider, model, "high")
+            .unwrap();
         let (_, body) = capture_thinking_request(&listener, client, model).await;
+        assert!(!body.to_string().contains("unused-sampling-model"));
         assert_eq!(
             body.pointer(pointer),
             Some(&json!(expected)),
