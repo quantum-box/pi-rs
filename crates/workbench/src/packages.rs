@@ -1,4 +1,5 @@
 //! Native Rust package installation and resource discovery.
+use pi_rs_workbench::package_filter::{self, normalize_filter_home, normalize_filter_path};
 use pi_rs_workbench::package_install::cli::{
     self as package_install, InstallSource, PreparedPackage, Runner, display_source,
     is_git_commit_prefix, key, resolve_git_commit,
@@ -20,7 +21,7 @@ use pi_rs_workbench::package_manifest::{
     extension_stem_matches, has_resource_fields, local_startup_manifest, manifest_pi,
     resource_patterns, select_resource_with, validate_resource_patterns,
 };
-use pi_rs_workbench::package_pattern::{ResourceMatcher, has_path_glob};
+use pi_rs_workbench::package_pattern::has_path_glob;
 use pi_rs_workbench::process_cleanup::Children;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -30,7 +31,6 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use clap::Subcommand;
-use indexmap::IndexMap;
 use pi_rs::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -735,92 +735,14 @@ impl ResourceFilter {
     }
 
     fn states(&self, paths: &[PathBuf], root: &Path) -> Result<Vec<(usize, bool)>> {
-        let Some(patterns) = &self.patterns else {
-            return Ok(if self.autoload {
-                paths
-                    .iter()
-                    .enumerate()
-                    .map(|(index, _)| (index, true))
-                    .collect()
-            } else {
-                Vec::new()
-            });
-        };
-        let matches = |path: &Path, pattern: &str, exact: bool| -> Result<bool> {
-            let normalized = if exact {
-                pattern
-                    .strip_prefix("./")
-                    .or_else(|| pattern.strip_prefix(".\\"))
-                    .unwrap_or(pattern)
-            } else {
-                pattern
-            };
-            if normalized.starts_with("file://") {
-                pi_rs_file_url::to_file_path(normalized).map_err(Error::Config)?;
-            }
-            Ok(resource_matches(path, root, pattern, exact, false))
-        };
-        if !self.autoload {
-            let mut enabled = IndexMap::new();
-            for pattern in patterns {
-                let prefix = pattern.chars().next();
-                let override_pattern = matches!(prefix, Some('+' | '-' | '!'));
-                let target = if override_pattern {
-                    &pattern[1..]
-                } else {
-                    pattern.as_str()
-                };
-                // A later pattern replaces the vote while preserving the first match position.
-                for (index, path) in paths.iter().enumerate() {
-                    if matches(path, target, matches!(prefix, Some('+' | '-')))? {
-                        enabled.insert(index, !matches!(prefix, Some('-' | '!')));
-                    }
-                }
-            }
-            return Ok(enabled.into_iter().collect());
-        }
-        if patterns.is_empty() {
-            return Ok(paths
-                .iter()
-                .enumerate()
-                .map(|(index, _)| (index, false))
-                .collect());
-        }
-        let any = |path: &Path, prefix: Option<char>, exact: bool| -> Result<bool> {
-            for pattern in patterns {
-                let target = match prefix {
-                    Some(prefix) => match pattern.strip_prefix(prefix) {
-                        Some(target) => target,
-                        None => continue,
-                    },
-                    None if !pattern.starts_with(['!', '+', '-']) => pattern.as_str(),
-                    None => continue,
-                };
-                if matches(path, target, exact)? {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
-        };
-        let has_plain = patterns.iter().any(|p| !p.starts_with(['!', '+', '-']));
-        let mut enabled = vec![!has_plain; paths.len()];
-        if has_plain {
-            for (path, enabled) in paths.iter().zip(&mut enabled) {
-                *enabled = any(path, None, false)?;
-            }
-        }
-        for (prefix, exact, current, replacement) in [
-            ('!', false, true, false),
-            ('+', true, false, true),
-            ('-', true, true, false),
-        ] {
-            for (path, enabled) in paths.iter().zip(&mut enabled) {
-                if *enabled == current && any(path, Some(prefix), exact)? {
-                    *enabled = replacement;
-                }
-            }
-        }
-        Ok(enabled.into_iter().enumerate().collect())
+        package_filter::states(
+            paths,
+            self.patterns.as_deref(),
+            self.autoload,
+            |path, pattern, exact| {
+                package_filter::matches_setting(path, root, pattern, exact, filter_home_dir)
+            },
+        )
     }
 }
 
@@ -890,35 +812,6 @@ fn filter_home_dir() -> Option<PathBuf> {
     }
 }
 
-fn normalize_filter_home(home: &Path, suffix: &str) -> PathBuf {
-    // Node's path.join does not let a later absolute component replace home.
-    let joined = if home.as_os_str().is_empty() {
-        suffix.to_owned()
-    } else {
-        format!("{}/{suffix}", home.to_string_lossy())
-    };
-    normalize_filter_path(Path::new(&joined))
-}
-
-fn normalize_filter_path(path: &Path) -> PathBuf {
-    use std::path::Component;
-    let mut result = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if matches!(result.components().next_back(), Some(Component::Normal(_))) {
-                    result.pop();
-                } else if !result.has_root() {
-                    result.push("..");
-                }
-            }
-            component => result.push(component.as_os_str()),
-        }
-    }
-    result
-}
-
 pub(crate) fn resource_matches(
     path: &Path,
     root: &Path,
@@ -926,47 +819,8 @@ pub(crate) fn resource_matches(
     exact: bool,
     directory_roots: bool,
 ) -> bool {
-    let normalize = |path: &Path| path.to_string_lossy().replace('\\', "/");
-    // Upstream removes one leading ./ or .\ from exact overrides before
-    // expanding a tilde or converting a file URL.
-    let pattern = if exact {
-        pattern
-            .strip_prefix("./")
-            .or_else(|| pattern.strip_prefix(".\\"))
-            .unwrap_or(pattern)
-    } else {
-        pattern
-    };
-    #[cfg(windows)]
-    let windows_pattern = pi_rs_workbench::windows_shell_path(pattern);
-    #[cfg(windows)]
-    let pattern = windows_pattern.as_str();
-    // Pi normalizes home-relative paths and file URLs before matching both
-    // ordinary patterns and exact +/- overrides.
-    let expanded = if pattern == "~"
-        || pattern.starts_with("~/")
-        || (cfg!(windows) && pattern.starts_with("~\\"))
-    {
-        filter_home_dir().map(|home| {
-            if pattern == "~" {
-                home
-            } else {
-                normalize_filter_home(&home, &pattern[2..])
-            }
-        })
-    } else if pattern.starts_with("file://") {
-        match pi_rs_file_url::to_file_path(pattern) {
-            Ok(path) => Some(path),
-            Err(_) => return false,
-        }
-    } else {
-        None
-    };
-    let pattern = expanded
-        .as_deref()
-        .map(normalize)
-        .unwrap_or_else(|| pattern.replace('\\', "/"));
-    ResourceMatcher::new(&pattern, exact, directory_roots).matches(path, root)
+    package_filter::matches_resource(path, root, pattern, exact, directory_roots, filter_home_dir)
+        .unwrap_or(false)
 }
 
 fn source_field(value: &Value) -> Option<&str> {
