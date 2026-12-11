@@ -5597,9 +5597,16 @@ startup without a remote catalog and model listing against local Ollama.
 
 The tree's copy binding copies the full selected text and keeps the tree open.
 Shell entries copy their command, and structured tool results copy their text
-blocks. Selecting the current head is a no-op. The fork picker opens on the
-most recent user message and reports when the branch contains none. A PTY
-fixture exercised full Unicode clipboard text and the fork preselection.
+blocks. Selecting the current head is a no-op. A PTY fixture exercised full
+Unicode clipboard text.
+
+The fork picker lists original nonempty user text from all journal branches
+in journal order and preselects the last entry. Empty and image-only inputs
+are omitted from the picker.
+Selecting an entry forks immediately before it and restores its original text
+and images in the editor. Explicit numeric `/fork` IDs can still select native
+user records, including image-only inputs. Imported picker entries use the
+journal ID of the source entry.
 
 ### Branch summary checkpoint
 

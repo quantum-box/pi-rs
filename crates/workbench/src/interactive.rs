@@ -6235,19 +6235,15 @@ fn slash(
         "/fork" if rest.is_empty() => {
             let session = args.open_session()?;
             let items: Vec<_> = session
-                .branch()
-                .iter()
-                .filter_map(|record| match &record.event {
-                    pi_rs::Event::User { content, .. }
-                    | pi_rs::Event::UserWithImages { content, .. } => Some(Item {
-                        label: format!(
-                            "{} {}",
-                            record.id,
-                            content.chars().take(90).collect::<String>()
-                        ),
-                        selection: Selection::Fork(record.id),
-                    }),
-                    _ => None,
+                .fork_messages()?
+                .into_iter()
+                .map(|message| Item {
+                    label: format!(
+                        "{} {}",
+                        message.entry_id,
+                        message.text.chars().take(90).collect::<String>()
+                    ),
+                    selection: Selection::Fork(message.entry_id),
                 })
                 .collect();
             if items.is_empty() {
@@ -6269,16 +6265,46 @@ fn slash(
                     .iter()
                     .find(|record| record.id == target)
                     .ok_or_else(|| Error::Config("invalid fork record".into()))?;
-                let (pi_rs::Event::User { content, .. }
-                | pi_rs::Event::UserWithImages { content, .. }) = &record.event
-                else {
-                    return Err(Error::Config("fork must select a user message".into()));
+                // Imported choices identify the source entry. Read the original
+                // input from its conversion and fork before the source itself.
+                let input_record = match &record.event {
+                    pi_rs::Event::SourceEntry { format, entry }
+                        if format == "pi"
+                            && entry["type"] == "message"
+                            && entry["message"]["role"] == "user" =>
+                    {
+                        let id = super::rpc_entries::editable_record(&session, record.id)?;
+                        session
+                            .records()
+                            .iter()
+                            .find(|record| record.id == id)
+                            .ok_or_else(|| Error::Config("invalid fork record".into()))?
+                    }
+                    _ => record,
+                };
+                let (content, images) = match &input_record.event {
+                    pi_rs::Event::User { content, .. } => {
+                        // Pi imports store images in the next event in this conversion.
+                        let image_record = session
+                            .records()
+                            .get(input_record.id as usize)
+                            .filter(|next| next.parent == Some(input_record.id));
+                        let images = match image_record.map(|next| &next.event) {
+                            Some(pi_rs::Event::UserImages { images }) => images.as_slice(),
+                            _ => &[],
+                        };
+                        (content.as_str(), images)
+                    }
+                    pi_rs::Event::UserWithImages {
+                        content, images, ..
+                    } => (content.as_str(), images.as_slice()),
+                    _ => return Err(Error::Config("fork must select a user message".into())),
                 };
                 (
                     record.id,
                     pi_rs::ForkPosition::Before,
                     record.parent.unwrap_or(1),
-                    Some(content.clone()),
+                    Some((content, images)),
                 )
             } else {
                 (
@@ -6304,14 +6330,16 @@ fn slash(
                 &destination,
                 &args.workspace,
             )?;
+            let input = input.map(|(content, images)| (content.to_owned(), images.to_vec()));
             drop(session);
             args.session = destination;
             args.restore_session_model(&args.open_session()?)?;
             view.restore(args)?;
             view.clear_extension_chrome();
             args.session_transition = Some(pi_rs::SessionStartReason::Fork);
-            if let Some(input) = input {
-                view.editor.replace(input);
+            if let Some((content, images)) = input {
+                view.editor.replace(content);
+                view.draft_images = images;
             }
         }
         "/export" => {
