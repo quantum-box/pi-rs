@@ -2,8 +2,6 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, LazyLock, Mutex};
 
-use unicode_width::UnicodeWidthStr;
-
 use super::{
     mermaid_engine::{self, Cls, MermaidArt},
     render::{Line, Span, clean},
@@ -82,7 +80,7 @@ pub fn render(
             .art
             .plain_lines
             .iter()
-            .all(|row| UnicodeWidthStr::width(row.as_str()) <= width)
+            .all(|row| mermaid_engine::label_width(row) <= width)
     }) else {
         return (None, None);
     };
@@ -127,6 +125,43 @@ pub fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn regional_indicator_review_mermaid_keeps_right_border() {
+        use crate::ui::{cell_width::text_width, color::ColorMode, render::strip_shell_ansi};
+
+        let theme = Theme::system();
+        for (label, width) in [
+            ("🇯", 18),
+            ("🇯🇵", 18),
+            ("🇯\u{301}", 18),
+            ("e\u{301}", 17),
+            ("界", 18),
+        ] {
+            let source = format!("flowchart LR\nA[{label}] --> B[Ship]");
+            assert!(
+                render(&source, &theme, width - 1, Mermaid::Final)
+                    .0
+                    .is_none(),
+                "clipped diagram for {label:?}"
+            );
+            let (lines, warning) = render(&source, &theme, width, Mermaid::Final);
+            assert!(warning.is_none(), "{warning:?}");
+            let lines =
+                lines.unwrap_or_else(|| panic!("missing diagram for {label:?} at width {width}"));
+            let row = lines
+                .iter()
+                .find(|line| line.spans.iter().any(|span| span.text.contains("Ship")))
+                .unwrap();
+            let mut bytes = Vec::new();
+            row.draw(&mut bytes, width, ColorMode::Indexed).unwrap();
+            let raw = String::from_utf8(bytes).unwrap();
+            let visible = strip_shell_ansi(&raw);
+            assert!(visible.contains(label), "{visible:?}");
+            assert!(visible.trim_end().ends_with('│'), "{visible:?}");
+            assert_eq!(text_width(visible.trim_end()), width, "{visible:?}");
+        }
+    }
 
     #[test]
     fn native_renderer_covers_the_reference_diagram_families() {
