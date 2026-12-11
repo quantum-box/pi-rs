@@ -5,7 +5,7 @@ use crate::runtime::time as platform_time;
 #[path = "turn_scheduler.rs"]
 mod turn_scheduler;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{
     Arc, Mutex, RwLock,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -2439,7 +2439,7 @@ impl Agent<'_> {
                     phase: ToolInventoryPhase::RequestPreparation,
                     registry: active.registry,
                 });
-                let (mut request, transformed, transcript) = active
+                let (mut request, transformed, transcript, model_prompt_update) = active
                     .request(
                         session,
                         &states,
@@ -2640,6 +2640,7 @@ impl Agent<'_> {
                     Err(error) => return Err(error),
                 };
                 attempt.transformed |= projected_system;
+                attempt.model_prompt_update = model_prompt_update;
                 let budget_request = attempt.reservation_request();
                 let capacity = session
                     .wait_with_live_model(observer, active.context_capacity(budget_request, cancel))
@@ -3654,6 +3655,32 @@ impl Agent<'_> {
         Ok(states)
     }
 
+    pub(crate) fn model_prompt_section(&self, id: &str) -> Option<String> {
+        self.registry
+            .host_system_prompt
+            .as_deref()
+            .filter(|host| host.rendered == self.system_prompt)?;
+        let crate::SystemPromptIdentity { name, provider } =
+            self.model.system_prompt_identity(id)?;
+        let escape = |text: &str| {
+            text.replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('"', "&quot;")
+                .replace('\'', "&apos;")
+        };
+        let details = if name == id {
+            format!("provider: {}", escape(&provider))
+        } else {
+            format!("id: {}, provider: {}", escape(id), escape(&provider))
+        };
+        let body = format!(
+            "You are powered by the model {} ({details}).",
+            escape(&name)
+        );
+        Some(crate::journal::wrap_system_prompt_section("model", &body))
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn request(
         &self,
@@ -3668,6 +3695,7 @@ impl Agent<'_> {
         ModelRequest,
         bool,
         Option<crate::journal::SystemTranscriptFallback>,
+        Option<String>,
     )> {
         let branch = session.branch();
         let summary = branch.iter().rev().find_map(|record| match &record.event {
@@ -3688,18 +3716,82 @@ impl Agent<'_> {
         } else {
             None
         };
+        let initial_model_prompt = self.model_prompt_section(self.model_name);
         let (mut system_prompt, tools) = crate::journal::resolve_system_context(
             history,
             self.system_prompt,
             self.registry.active_tool_specs(),
-            section_edits
-                .as_ref()
-                .and(self.registry.host_system_prompt.as_deref()),
+            self.registry
+                .host_system_prompt
+                .as_deref()
+                .filter(|_| section_edits.is_some() || initial_model_prompt.is_some()),
         );
-        if let Some((_, sections)) = &section_edits {
-            system_prompt.apply_sections(sections);
-        }
+        let model_section_edited = section_edits
+            .as_ref()
+            .is_some_and(|(_, edits)| edits.iter().any(|(name, _)| name == "model"));
         let preserve_system_transcript = run_override.is_none();
+        let replay_system_transcript =
+            preserve_system_transcript && purpose == RequestPurpose::Turn;
+        let generate_model_section = preserve_system_transcript && !model_section_edited;
+        let imported_system_history = history.iter().any(|record| {
+            matches!(
+                record.event,
+                Event::SystemCheckpoint { .. }
+                    | Event::Compacted {
+                        system_prompt: Some(_),
+                        ..
+                    }
+            )
+        });
+        // Model checkpoints overlay the host or imported prompt and tool loadout.
+        let checkpoints: Vec<_> = if replay_system_transcript && initial_model_prompt.is_some() {
+            crate::journal::model_prompt_checkpoints(history).collect()
+        } else {
+            Vec::new()
+        };
+        if let Some((_, text)) = checkpoints.last() {
+            system_prompt.set_model_section((*text).into());
+        } else if model_section_edited && let Some(text) = &initial_model_prompt {
+            system_prompt.set_model_section(text.clone());
+        }
+        let conversation_start = 1 + usize::from(summary.is_some());
+        let mut conversation = model_conversation_entries(&branch, session.operations());
+        if let Some(boundary) = before {
+            let mut keep_group = false;
+            conversation.retain(|(source, message)| {
+                if !matches!(message, Message::Tool { .. }) {
+                    keep_group = *source < boundary;
+                }
+                keep_group
+            });
+        }
+        let mut transcript = if replay_system_transcript && imported_system_history {
+            crate::journal::system_transcript(
+                history,
+                &conversation,
+                conversation_start,
+                self.system_prompt,
+                &checkpoints,
+            )
+        } else {
+            crate::journal::SystemTranscript::from_model_checkpoints(
+                &checkpoints,
+                &system_prompt,
+                &conversation,
+                conversation_start,
+            )
+        };
+        if let Some((source, sections)) = &section_edits {
+            system_prompt.apply_sections(sections);
+            if let Some(transcript) = &mut transcript {
+                transcript.append_section_update(
+                    *source,
+                    sections,
+                    &conversation,
+                    conversation_start,
+                );
+            }
+        }
         let mut messages = vec![Message::System {
             content: run_override
                 .clone()
@@ -3711,29 +3803,6 @@ impl Agent<'_> {
                 content: format!("Prior conversation summary (context only):\n{summary}"),
             });
         }
-        let mut conversation = model_conversation_entries(&branch, session.operations());
-        if let Some(boundary) = before {
-            let mut keep_group = false;
-            conversation.retain(|(source, message)| {
-                if !matches!(message, Message::Tool { .. }) {
-                    keep_group = *source < boundary;
-                }
-                keep_group
-            });
-        }
-        let mut transcript = if purpose == RequestPurpose::Turn && preserve_system_transcript {
-            crate::journal::system_transcript(
-                history,
-                &conversation,
-                messages.len(),
-                self.system_prompt,
-            )
-        } else {
-            None
-        };
-        if let (Some(transcript), Some((source, sections))) = (&mut transcript, &section_edits) {
-            transcript.append_section_update(*source, sections, &conversation, messages.len());
-        }
         messages.extend(conversation.into_iter().map(|(_, message)| message));
         if messages.len() == 1 {
             return Err(Error::Session("there is no conversation to resume".into()));
@@ -3744,8 +3813,10 @@ impl Agent<'_> {
             tools,
             max_output_tokens,
         };
-        let transcript = transcript.and_then(|transcript| transcript.apply(&mut request.messages));
-        let original = request.clone();
+        let has_system_transcript = transcript.is_some();
+        let mut transcript =
+            transcript.and_then(|transcript| transcript.apply(&mut request.messages));
+        let mut original = request.clone();
         let invocation = if let Some(run_id) = session.current_run_id()
             && !self.registry.extensions.is_empty()
         {
@@ -3769,6 +3840,7 @@ impl Agent<'_> {
             None
         };
         let live_model = session.live_model.clone();
+        let mut empty_leading_append_only = matches!(original.messages.first(), Some(Message::System { content }) if content.is_empty());
         for extension in &self.registry.extensions {
             let mut portable = portable_request(&request);
             let mut guarded = crate::ContextRequest::new(&mut portable);
@@ -3822,12 +3894,53 @@ impl Agent<'_> {
             };
             let unsafe_access = access.assistant_accessed();
             hook(extension.as_ref(), result)?;
+            empty_leading_append_only = empty_leading_append_only
+                && access
+                    .system_content_append_only(request.messages.first(), guarded.messages.first());
             if !unsafe_access {
                 retain_replay_after_safe_hook(&request, &mut portable, &access.user_edits());
             } else {
                 portable = portable_request(&portable);
             }
             request = portable;
+        }
+        // Context hooks may rewrite the request model. Resolve its identity from the
+        // adapter pinned at this request boundary, even if a new selection is queued.
+        let mut model_prompt_update = None;
+        if generate_model_section
+            && let Some(addendum) = crate::journal::leading_system_addendum(
+                &request.messages,
+                crate::journal::system_messages(&original.messages),
+                empty_leading_append_only,
+            )
+        {
+            let text = if request.model == original.model {
+                initial_model_prompt
+            } else {
+                self.model_prompt_section(&request.model)
+            };
+            if let Some(text) = text
+                && system_prompt.set_model_section(text.clone())
+            {
+                let collapsed = system_prompt.render();
+                if replay_system_transcript {
+                    model_prompt_update = Some(text.clone());
+                }
+                if has_system_transcript {
+                    crate::journal::SystemTranscriptFallback::append_model_update(
+                        &mut transcript,
+                        &mut original.messages,
+                        text,
+                        collapsed,
+                    );
+                    request.messages.extend(original.messages.last().cloned());
+                } else {
+                    request.messages[0] = Message::System {
+                        content: collapsed.clone() + addendum,
+                    };
+                    original.messages[0] = Message::System { content: collapsed };
+                }
+            }
         }
         for extension in &self.registry.extensions {
             if !extension.handles_context_with_system() {
@@ -3886,6 +3999,8 @@ impl Agent<'_> {
             };
             let unsafe_access = access.assistant_accessed();
             hook(extension.as_ref(), result)?;
+            empty_leading_append_only = empty_leading_append_only
+                && access.system_content_append_only(request.messages.first(), guarded.first());
             if !unsafe_access {
                 retain_replay_after_safe_hook(&request, &mut portable, &access.user_edits());
             } else {
@@ -3916,7 +4031,20 @@ impl Agent<'_> {
             || request.model != original.model
             || request.messages != original.messages
             || request.tools != original.tools;
-        Ok((request, transformed, transcript))
+        if model_prompt_update.is_some()
+            && crate::journal::leading_system_addendum(
+                &request.messages,
+                crate::journal::system_messages(&original.messages),
+                empty_leading_append_only,
+            )
+            .is_none()
+        {
+            model_prompt_update = None;
+        }
+        if let Some(transcript) = &mut transcript {
+            transcript.empty_leading_append_only = empty_leading_append_only;
+        }
+        Ok((request, transformed, transcript, model_prompt_update))
     }
 
     fn request_budget_tokens(
@@ -4066,6 +4194,7 @@ impl Agent<'_> {
             known_loadout: !transformed,
             configuration,
             thinking_level: None,
+            model_prompt_update: None,
         })
     }
 
@@ -4089,6 +4218,7 @@ impl Agent<'_> {
             known_loadout,
             configuration,
             thinking_level,
+            model_prompt_update,
         } = attempt;
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
@@ -4107,6 +4237,16 @@ impl Agent<'_> {
             )
         {
             commit(session, loadout, observer)?;
+        }
+        if let Some(text) = model_prompt_update {
+            commit(
+                session,
+                Event::SourceEntry {
+                    format: crate::journal::MODEL_PROMPT_CHECKPOINT.into(),
+                    entry: serde_json::Value::String(text),
+                },
+                observer,
+            )?;
         }
         let context_head = session.head();
         let context_sha256 = format!("{:x}", Sha256::digest(serde_json::to_vec(&request)?));
@@ -6576,7 +6716,7 @@ impl Agent<'_> {
             return Err(Error::Budget);
         }
         abandon_turn_request_for_summary(session, observer)?;
-        let (mut request, transformed, _) = self
+        let (mut request, transformed, _, _) = self
             .request(
                 session,
                 states,
@@ -8267,6 +8407,7 @@ struct NestedHost {
     ui: Option<Arc<dyn crate::ExtensionUi>>,
     requests: mpsc::Sender<Vec<NestedRequest>>,
     specs: Arc<Vec<ToolSpec>>,
+    script_output_schemas: Arc<BTreeMap<String, Arc<serde_json::Value>>>,
     parent_operation: Uuid,
     cancellation: CancellationToken,
     depth: usize,
@@ -8462,6 +8603,9 @@ impl ToolHost for NestedHost {
     fn tools(&self) -> Vec<ToolSpec> {
         self.specs.as_ref().clone()
     }
+    fn script_output_schemas(&self) -> BTreeMap<String, Arc<serde_json::Value>> {
+        self.script_output_schemas.as_ref().clone()
+    }
     fn supports_custom_messages(&self) -> bool {
         self.progress.is_some()
     }
@@ -8592,6 +8736,7 @@ struct PreparedAttempt<'a> {
     known_loadout: bool,
     configuration: Option<String>,
     thinking_level: Option<String>,
+    model_prompt_update: Option<String>,
 }
 
 impl PreparedAttempt<'_> {
@@ -14480,6 +14625,7 @@ mod nested_host_tests {
             progress: None,
             requests,
             specs: Arc::new(vec![]),
+            script_output_schemas: Arc::default(),
             parent_operation: Uuid::new_v4(),
             cancellation: parent.clone(),
             depth: 0,
@@ -14528,6 +14674,7 @@ mod nested_host_tests {
             progress: None,
             requests,
             specs: Arc::new(vec![]),
+            script_output_schemas: Arc::default(),
             parent_operation: Uuid::new_v4(),
             cancellation: cancel.clone(),
             depth: 0,
@@ -14564,6 +14711,7 @@ mod nested_host_tests {
             progress: None,
             requests,
             specs: Arc::new(vec![]),
+            script_output_schemas: Arc::default(),
             parent_operation: Uuid::new_v4(),
             cancellation: CancellationToken::new(),
             depth: 0,
@@ -14599,6 +14747,7 @@ mod nested_host_tests {
             progress: None,
             requests,
             specs: Arc::new(vec![]),
+            script_output_schemas: Arc::default(),
             parent_operation: Uuid::new_v4(),
             cancellation: CancellationToken::new(),
             depth: 0,
@@ -14741,6 +14890,7 @@ mod queue_tests {
 
         struct Route {
             id: &'static str,
+            systems: Arc<std::sync::Mutex<Vec<Vec<String>>>>,
             started: Option<Arc<tokio::sync::Notify>>,
             release: Arc<tokio::sync::Notify>,
             seen: Arc<std::sync::Mutex<Vec<String>>>,
@@ -14748,8 +14898,24 @@ mod queue_tests {
 
         #[async_trait::async_trait]
         impl Model for Route {
+            fn system_prompt_identity(&self, _: &str) -> Option<crate::SystemPromptIdentity> {
+                Some(crate::SystemPromptIdentity {
+                    name: "Shared model".into(),
+                    provider: self.id.into(),
+                })
+            }
+
+            fn supports_mid_conversation_system_messages(&self, _: &str) -> bool {
+                true
+            }
+
             async fn stream(&self, request: ModelRequest) -> Result<crate::ModelStream> {
                 assert_eq!(request.model, "shared-model");
+                self.systems.lock().unwrap().push(
+                    crate::journal::system_messages(&request.messages)
+                        .map(str::to_owned)
+                        .collect(),
+                );
                 self.seen.lock().unwrap().push(self.id.to_owned());
                 if let Some(started) = &self.started {
                     started.notify_one();
@@ -14778,16 +14944,23 @@ mod queue_tests {
         let started = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let systems = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut registry = Registry::default();
+        let prompt = registry.compose_system_prompt(
+            "coding assistant".into(),
+            vec![("cwd".into(), "/fixture".into())],
+        );
         let agent = Agent {
             model: &Route {
                 id: "alpha",
+                systems: systems.clone(),
                 started: Some(started.clone()),
                 release: release.clone(),
                 seen: seen.clone(),
             },
             model_name: "shared-model",
-            registry: &Registry::default(),
-            system_prompt: "",
+            registry: &registry,
+            system_prompt: &prompt,
             limits: Limits::default(),
         };
         let (sender, mut inputs) = mpsc::channel(2);
@@ -14796,6 +14969,7 @@ mod queue_tests {
             control.select(Arc::new(crate::LiveModelSelection {
                 adapter: Arc::new(Route {
                     id: "beta",
+                    systems: systems.clone(),
                     started: None,
                     release: release.clone(),
                     seen: seen.clone(),
@@ -14835,6 +15009,30 @@ mod queue_tests {
         .expect("live selection should settle");
         assert_eq!(result.unwrap(), "beta");
         assert_eq!(*seen.lock().unwrap(), ["alpha", "beta"]);
+        let model_section = |provider| {
+            format!(
+                "<model>\nYou are powered by the model Shared model (id: shared-model, provider: {provider}).\n</model>"
+            )
+        };
+        let first = model_section("alpha");
+        let second = model_section("beta");
+        let leading = format!("coding assistant\n\n{first}\n\n<cwd>\n/fixture\n</cwd>");
+        assert_eq!(
+            *systems.lock().unwrap(),
+            [
+                vec![leading.clone()],
+                vec![
+                    leading,
+                    format!("Updated system prompt section \"model\":\n\n{second}")
+                ],
+            ]
+        );
+        let reopened = Session::from_records(session.records().to_vec()).unwrap();
+        let branch = reopened.branch();
+        let checkpoints = crate::journal::model_prompt_checkpoints(&branch)
+            .map(|(_, text)| text)
+            .collect::<Vec<_>>();
+        assert_eq!(checkpoints, [first, second]);
         let mut provider = None;
         let mut request_providers = Vec::new();
         for record in session.records() {
@@ -16224,7 +16422,7 @@ mod request_privacy_tests {
                     system_prompt: "system",
                     limits: Limits::default(),
                 };
-                let (request, transformed, _) = agent
+                let (request, transformed, _, _) = agent
                     .request(
                         &mut session,
                         &ExtensionStates::default(),
@@ -16322,7 +16520,7 @@ mod request_privacy_tests {
                     notifications.push(serde_json::to_string(request).unwrap());
                 }
             };
-            let (request, transformed, _) = agent
+            let (request, transformed, _, _) = agent
                 .request(
                     &mut session,
                     &ExtensionStates::default(),

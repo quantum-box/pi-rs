@@ -191,12 +191,16 @@ fn directory_grants_reject_duplicate_names_and_too_many_paths() {
     let root = tempfile::tempdir().unwrap();
     let directory = root.path().join("prompts");
     std::fs::create_dir(&directory).unwrap();
-    let file = directory.join("one.md");
-    std::fs::write(&file, "text").unwrap();
+    let file = root.path().join("one.md");
+    std::fs::write(&file, "exact").unwrap();
+    std::fs::write(directory.join("one.md"), "scanned").unwrap();
+    let error = TemplateReadGrants { files: vec![file] }
+        .load_with_directories(std::slice::from_ref(&directory))
+        .unwrap_err();
     assert!(
-        TemplateReadGrants { files: vec![file] }
-            .load_with_directories(std::slice::from_ref(&directory))
-            .is_err()
+        error
+            .to_string()
+            .contains("duplicate prompt template name: one")
     );
     assert!(
         TemplateReadGrants::default()

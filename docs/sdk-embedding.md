@@ -349,12 +349,41 @@ those settings. This constructor neither reloads resources nor switches sessions
 
 To offer live reload, a native host can expose a command that selects a
 host-prepared `RegistryUpdate` and calls `AgentSession::reload` under the same
-managed session lock used for prompts. The mock IPC fixture uses a command with
-no webview arguments. It verifies that the next prompt uses the host's
-replacement tools and base prompt while retaining the session and its history.
+managed session lock used for prompts. The mock IPC fixture calls
+`reload_with_host_state` from a command with no webview arguments. It verifies
+that the next prompt uses the host's replacement tools and base prompt while
+retaining the session and its history.
 Ordinary builders can reuse shared extension instances. An owned reload claims
 the active and replacement instances for that session and its forks. Use fresh
 instances for each independent session that will reload.
+
+When the app also displays templates, skills, themes, or package provenance,
+keep them with the session in managed state. Load and validate the authorized
+replacement resources on a blocking worker. Use
+`ResourceSnapshot::reload_update` to prepare the prompt and an already
+authorized extension registry. Before committing, acquire the same state lock
+used for prompts and recheck that the candidate matches the current session
+and settings revision. Use `try_lock` to report a busy session immediately.
+
+```rust,ignore
+let (result, installed_resources) = {
+    let ActiveSession { session, resources, .. } = &mut *state;
+    let result = session
+        .reload_with_host_state(&update, resources, &mut prepared_resources)
+        .await;
+    (result, resources.clone())
+};
+drop(state);
+refresh_resources(&installed_resources);
+result?;
+```
+
+At acceptance the session installs the registry and prompt and swaps the two
+resource values. The old resource snapshot moves into `prepared_resources`.
+Admission failure leaves both values in place. A cancelled or failed shutdown
+or startup hook can be reported after acceptance, so read the installed state
+when refreshing the UI. Once accepted, dropping the reload future still
+leaves the session and host snapshot on the same revision.
 
 Closing requests SDK shutdown before waiting for the session lock. The SDK
 cancels the active run and makes later run tokens inherit cancellation; ordinary
@@ -571,6 +600,38 @@ provider detailed stream directly can opt in to boundaries with
 `with_model_tool_call_boundaries` and inspect `tool_call_end_ref`.
 The Rust API builds for wasm32. The JavaScript browser
 wrapper exposes completed prompt and resume results.
+
+## Extension-discovered resources
+
+After session startup or an accepted registry reload, call
+`AgentSession::start` to finish any pending startup hooks. Then invoke
+`AgentSession::discover_extension_resources`. The SDK runs the registered hooks against the
+active session's extension state and returns their proposed paths and source
+identities. The host supplies the workspace and approval policy.
+
+```rust,ignore
+let reported = session.discover_extension_resources(&event).await?;
+let discovered = resolve_extension_resources(&event, &reported, home.as_deref())?;
+let approved = approve_discovered_resources(discovered.candidates);
+let (grants, theme_directories) =
+    direct_grants.with_extension_grants(&direct_theme_directories, &approved);
+let snapshot = factory.load_with_theme_directories(&grants, &theme_directories)?;
+```
+
+Import `resolve_extension_resources` and the approval types from
+`pi_rs_workbench::extension_resources`. Path resolution is lexical and fits
+the approval step before any resource is opened. Each approved
+`ExtensionResourceGrant` records a candidate and the file or directory
+access the host selected. Review directory scans and symlink targets using
+the same policy as direct grants. Keep the approved proposals with the
+snapshot if the app displays extension provenance. Use the combined grants
+with the normal package-aware factory when the profile also loads packages.
+
+Rebuild approvals from the current discovery result on reload. Prepare the
+replacement snapshot off the UI thread. Under the app's session lock, confirm
+the session and settings revision still match before applying the replacement
+prompt and publishing the snapshot. A failed resource load leaves the
+previous snapshot usable.
 
 ## Native HTML export
 

@@ -1318,6 +1318,19 @@ or replacements over 256 KiB. The terminal's Markdown renderer processes
 Mermaid blocks after the extension chain. The persisted message and model
 context retain their original content.
 
+Extensions can also opt in to the fallback Markdown of visible custom
+messages. Rust extensions implement `handles_custom_markdown_transform` and
+`transform_custom_markdown` with a dedicated `CustomMarkdownTransformContext`.
+The normal Rust hook and its message type enum keep their existing signatures.
+Executable extensions advertise `custom_markdown_transform_hook` and receive
+the existing `transform_markdown` request with `messageType: "custom"`.
+The opt-in is independent of the existing user, assistant and thinking hook.
+The terminal first tries the renderer registered for the custom type. When it
+falls back to Markdown, the same bounded chain receives the joined text blocks
+and content width. Live callbacks omit journal metadata. Reopened history
+supplies the journal ID and timestamp. The fallback body keeps the custom
+message theme. The journal and model context retain the original content.
+
 ### Terminal and native-extension checkpoint
 
 The current implementation passed 41 workspace tests with all features, plus
@@ -2346,6 +2359,18 @@ Skill discovery keeps the selected symlink path for the skill name, displayed
 location and relative references. Canonical paths are still used to deduplicate
 aliases to the same file.
 
+The Radius introduction plays on the first unobstructed fullscreen start and
+remembers `radiusIntroShown` in user settings. Remove the setting to show the
+intro on a later fullscreen start. `/radius` replays it. The confirm key or a
+click opens the existing Radius sign-in methods when Radius has no configured
+credential. With credentials, confirm dismisses the intro. The cancel and
+clear bindings play the rewind, and a second dismissal returns immediately.
+Regular terminal mode does not claim the first fullscreen introduction.
+Startup extension prompts take priority. If the settings file is locked, the
+terminal stays responsive and retries saving the marker while the session
+remains open. Native draws the morph in half-block cells over the current
+theme background. [Pinned Pi Radius intro](https://github.com/earendil-works/pi/commit/cc2a1db9)
+
 Confirming a theme from settings requests fresh terminal colors, including
 when reselecting a fixed theme. A preview uses the last reported colors.
 
@@ -2625,6 +2650,36 @@ Tool discovery also validates string queries and names, string namespace
 filters and positive integer search limits after the same JSON conversion.
 The default limit is eight. Higher limits can return the whole matching
 catalogue.
+
+`api("name")` looks up a tool or namespace in the script's callable catalog.
+It also accepts several names or `{ namespace: "name" }`. As in Pi, a
+nested object with fields and a TypeScript identifier as its schema title can
+appear as a named output type. Each answer emits one declaration for a title
+and inlines conflicting shapes. Native Codemode also inlines reserved titles
+and titles that would shadow `Promise`, `Record`, or `Array` in the generated
+declarations. Titled roots and titles with invalid identifier characters render
+inline. Request-time help and discovery signatures use the exact callable
+key, with bracket notation for names that cannot be written as a dot property.
+Signatures show the call syntax with TypeScript types for arguments and results.
+Exact tool and namespace names take precedence over normalized names. Selectors
+with an explicit `mcp__` prefix stay within MCP.
+`describeTool()` accepts aliases that identify exactly one callable. Native
+output declarations preserve representable sibling constraints in compositions
+and local references. Object and array keywords constrain their own JSON kinds
+within a composition. When an object declares both fixed fields and a schema
+for additional keys, its string index also includes the fixed field types and
+`undefined`. MCP tools describe the result envelope, including `McpContent[]`
+and the server's optional
+`structuredContent` schema. Local references in that schema resolve within
+`structuredContent`, including URI-encoded JSON Pointer fragments. Native
+Codemode reuses identical rendered bodies across copied schemas. Pi's `api()`
+also supports search selectors and compact summaries. Native scripts use
+`searchTools()` for ranked discovery. `describeTool()` and `describeNamespace()`
+retain their existing response shapes and render known result schemas inline.
+Tools without output metadata and request-time inline declarations still use
+`Promise<unknown>`.
+[Pinned Codemode discovery](https://github.com/earendil-works/pi/blob/946bb7ae1558ce1fc7b2f9d85105254ea23b2beb/packages/codemode/src/discovery.ts)
+· [Pinned MCP result schema](https://github.com/earendil-works/pi/blob/946bb7ae1558ce1fc7b2f9d85105254ea23b2beb/packages/mcp/src/result-schema.ts)
 
 The native `codemode` tool accepts `{ "code": "..." }` and runs JavaScript in a
 fresh QuickJS context. Scripts can call registered tools through `tools`, use
@@ -5477,6 +5532,8 @@ packages. `pi update <source>` updates a single source. Upstream bare
 Its global `selfUpdateCommand` setting and `PI_SELF_UPDATE_COMMAND`
 environment variable customize the JavaScript installation step.
 Install or update the pi-rs binary through its original installation method.
+The upstream preservation of a Bun launcher shebang applies to its JavaScript
+install and has no native launcher to update.
 
 Shared settings can contain Pi's legacy `enableInstallTelemetry` and the
 analytics metadata keys `enableAnalytics` and `trackingId`. pi-rs preserves
@@ -6597,6 +6654,40 @@ label, custom-message theme and Markdown, joining text blocks with newlines;
 both immediate and delivered queued messages appear live and on session reopen.
 Hidden messages and their details remain undisplayed. Native additionally keeps
 its existing inline-image display for image blocks when graphics are enabled.
+
+### Native system prompt model identity
+
+Print, RPC, and terminal runs use the model ID and provider bound to each
+request. The native prompt has a named `model` section before `cwd`, including
+when a custom preamble is configured. The section uses the catalog display name
+when present, includes the ID when it differs, and XML-escapes the metadata.
+Selection changes take effect at the next request boundary. A request hook that
+rewrites the model ID gets the new identity on the same provider route. Hooks
+that append to the leading system message preserve the generated identity and
+their added instructions, including when the provider needs a single system
+message. Built-in project and CLI instructions and MCP guidance preserve
+identity when the imported leading system entry contains only tool
+declarations. Native extensions can use `append_system_content` during either
+request hook stage to append to an empty leading system message. Pruning
+unrelated messages in the same hook preserves the model checkpoint.
+
+Native sessions record generated model section changes on the active branch,
+including sessions resumed from imported Pi system transcripts. Providers
+with mid-conversation support receive each update at its original request
+boundary. Other providers receive the current identity in the leading system
+prompt. The base prompt and tool loadout continue to follow runtime
+configuration. The native journal retains these checkpoints for recovery.
+Pi RPC snapshots and Pi JSONL exports omit them.
+
+`before_agent_start` receives the selected model section. An explicit replacement
+or removal of that named section controls the current run and suppresses
+automatic updates for it. A full-prompt override is returned verbatim after
+request hooks. A request hook that replaces system text has authority over
+that text. Appending to the leading system message while retaining the other
+system messages preserves automatic model updates. SDK hosts can opt into
+generation by composing a structured prompt and providing model display
+metadata. An opaque SDK prompt supplied as text stays verbatim. The native idle
+share preview and branch-summary instructions use their existing prompt sources.
 
 ### Native extension run preflight
 
@@ -8882,6 +8973,26 @@ host controls settings, load order, and which executable candidates to pass
 to the loader. Pi's default resource loader discovers project and package
 extensions automatically.
 
+### Native SDK extension resource discovery
+
+Hosts can invoke `AgentSession::discover_extension_resources` for an idle
+SDK session and keep the returned skill, prompt-template and theme paths with
+their extension IDs and source paths. Discovery uses the session's extension
+state, supports startup and reload reasons, and records custom messages and
+entries using the existing lifecycle journal. The Workbench SDK resolves
+proposals against the event workspace and an explicit home path, with an
+individual diagnostic for a malformed path. Native path proposals retain
+significant whitespace before approval. Resolution performs no filesystem
+reads. The host selects file or directory grants and combines them with its
+direct and package resources. An identical path found through more than one
+grant is loaded at its first position. Separate files with the same name
+follow the existing collision rules. Grants include symlink targets.
+
+Upstream Pi extends the default loader with the paths returned by the active
+extension runner and rebuilds the prompt. Native SDK hosts authorize paths,
+keep the transient provenance and apply the new snapshot themselves.
+[Pinned Pi resource discovery](https://github.com/earendil-works/pi/blob/0483b4a8b3fb5188731ffc6c953a319cb372638a/packages/coding-agent/src/core/agent-session.ts#L3517-L3558)
+
 ### Combined native SDK resource snapshots
 
 `pi_rs_workbench::resource_factory::ResourceFactory` loads system prompts,
@@ -8904,6 +9015,18 @@ invocation and theme selection. Pi's default loader also discovers settings
 and packages, loads extensions, and rebuilds the structured prompt during a
 session. Native hosts can explicitly apply a fresh prompt to an idle session
 with `AgentSession::set_system_prompt`.
+
+`ResourceSnapshot::reload_update` combines the snapshot's prompt with the
+host-prepared registry for an existing session.
+`AgentSession::reload_with_host_state` installs the update and switches the
+host-held resource snapshot at acceptance, before extension shutdown and
+startup finish. A rejected reload preserves the session and both snapshots.
+An accepted update retains the session identity and history, and its resource
+state stays consistent if lifecycle completion returns an error or cancellation.
+The host grants resource access, prepares the registry, validates the settings
+revision, and runs extension resource discovery when needed. The default Pi
+loader owns those settings and discovery steps.
+[Pinned Pi reload](https://github.com/earendil-works/pi/blob/0483b4a8b3fb5188731ffc6c953a319cb372638a/packages/coding-agent/src/core/agent-session.ts#L3897-L3938)
 
 ### Native SDK package resources
 
