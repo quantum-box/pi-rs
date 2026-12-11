@@ -15,7 +15,10 @@ use crate::ui::{
     keys::Keys,
     mermaid::Mermaid,
     mouse_selection::MouseSelection,
-    picker::{Input, Item, MouseInput, Picker, Selection, ThemeSettingsAction, TreeFilter},
+    picker::{
+        Input, Item, ModelPickerMetadata, MouseInput, Picker, Selection, ThemeSettingsAction,
+        TreeFilter,
+    },
     render::{
         CustomEntryPresentation, Entry, Line, SummaryKind, ToolPart, TranscriptMarkdown,
         TranscriptOptions,
@@ -1663,6 +1666,17 @@ impl View {
             _ => return false,
         }
         true
+    }
+
+    fn supersede_model_selection(&mut self) {
+        if self.model_list.as_ref().is_some_and(|discovery| {
+            matches!(
+                discovery.intent,
+                ModelListIntent::Select { .. } | ModelListIntent::Cycle { .. }
+            )
+        }) {
+            self.model_list = None;
+        }
     }
 
     fn invalidate_model_catalog(&mut self) {
@@ -6164,10 +6178,7 @@ fn slash(
                     view.append(warning);
                 }
             }
-            if super::model_selection::qualified_model(rest, &args.model_profiles).is_some() {
-                select_model_input(args, view, active, rest, false)?;
-            } else if let Some((provider, model)) =
-                exact_model_query(args, rest, &view.available_models)?
+            if let Some((provider, model)) = exact_model_query(args, rest, &view.available_models)?
             {
                 select_model(
                     args,
@@ -6182,7 +6193,10 @@ fn slash(
                 )?;
             } else {
                 args.model_profiles.ensure_model_reference_available(rest)?;
-                if super::model_selection::thinking_suffix(rest).is_some() {
+                if super::model_selection::thinking_suffix(rest).is_some()
+                    || super::model_selection::qualified_model(rest, &args.model_profiles)
+                        .is_some_and(|(_, id)| id.trim().is_empty())
+                {
                     select_model_input(args, view, active, rest, false)?;
                 } else {
                     start_model_picker(args, view, ModelListIntent::Select { query: rest.into() });
@@ -7393,7 +7407,10 @@ pub(super) async fn run(
                     if provider_count.is_some() {
                         view.footer_data.catalog_provider_count = provider_count;
                     }
-                    if models.is_empty() {
+                    if models.is_empty()
+                        && !matches!(&intent, ModelListIntent::Select { query }
+                            if super::model_selection::qualified_model(query, &args.model_profiles).is_some())
+                    {
                         if let Some(mut state) = view.thinking_settings.take() {
                             state
                                 .parent
@@ -7428,10 +7445,12 @@ pub(super) async fn run(
                                         .map(super::model_selection::ScopedChoice::qualified)
                                         .collect()
                                 };
+                                let presentation = model_picker_presentation(&args, &models);
                                 view.picker = Some(Picker::scoped_models(
                                     args.provider.id(),
                                     models,
                                     enabled,
+                                    presentation,
                                 ));
                             }
                             ModelListIntent::Cycle { reverse } => {
@@ -7443,54 +7462,15 @@ pub(super) async fn run(
                                 }
                             }
                             ModelListIntent::Select { query } => {
-                                view.available_models = models.clone();
-                                match exact_model_query(&args, &query, &models) {
-                                    Ok(Some((provider, model))) => {
-                                        if let Err(error) = select_model(
-                                            &mut args,
-                                            &mut view,
-                                            worker.as_mut(),
-                                            provider,
-                                            super::model_selection::Choice {
-                                                model,
-                                                thinking: None,
-                                            },
-                                            false,
-                                        ) {
-                                            view.append(&error.to_string());
-                                        }
-                                        dirty = true;
-                                        continue;
-                                    }
-                                    Err(error) => {
-                                        view.append(&error.to_string());
-                                        dirty = true;
-                                        continue;
-                                    }
-                                    Ok(None) => {}
+                                if let Err(error) = finish_model_selector(
+                                    &mut args,
+                                    &mut view,
+                                    worker.as_mut(),
+                                    models,
+                                    query,
+                                ) {
+                                    view.append(&error.to_string());
                                 }
-                                let picker = Picker::new(
-                                    "Select model",
-                                    models
-                                        .into_iter()
-                                        .map(|model| Item {
-                                            label: super::model_selection::qualified_model(
-                                                &model,
-                                                &args.model_profiles,
-                                            )
-                                            .and_then(|(provider, id)| {
-                                                args.model_profiles.model(&provider, id)?.name
-                                            })
-                                            .map_or_else(
-                                                || model.clone(),
-                                                |name| format!("{name} · {model}"),
-                                            ),
-                                            selection: Selection::Model(model),
-                                        })
-                                        .collect(),
-                                )
-                                .with_input_query(query);
-                                view.picker = Some(picker);
                             }
                         }
                     }
@@ -7498,7 +7478,21 @@ pub(super) async fn run(
                 }
                 Ok(Err(error)) => {
                     view.model_list = None;
-                    if let Some(mut state) = view.thinking_settings.take() {
+                    if let ModelListIntent::Select { query } = &intent
+                        && super::model_selection::qualified_model(query, &args.model_profiles)
+                            .is_some()
+                    {
+                        let models = view.available_models.clone();
+                        if let Err(error) = finish_model_selector(
+                            &mut args,
+                            &mut view,
+                            worker.as_mut(),
+                            models,
+                            query.clone(),
+                        ) {
+                            view.append(&error.to_string());
+                        }
+                    } else if let Some(mut state) = view.thinking_settings.take() {
                         state.parent.show_feedback(Err(error.to_string()));
                         view.picker = Some(state.parent);
                     } else {
@@ -9877,6 +9871,28 @@ fn remove_provider_key(provider: super::Provider, args: &mut Cli, view: &mut Vie
     result
 }
 
+fn model_picker_presentation(
+    args: &Cli,
+    models: &[String],
+) -> std::collections::BTreeMap<String, ModelPickerMetadata> {
+    models
+        .iter()
+        .filter_map(|model| {
+            let (provider, id) =
+                super::model_selection::qualified_model(model, &args.model_profiles)?;
+            let metadata = args.model_profiles.model(&provider, id)?;
+            Some((
+                model.clone(),
+                ModelPickerMetadata {
+                    name: metadata.name,
+                    label: metadata.label,
+                    rank: metadata.rank.unwrap_or_default(),
+                },
+            ))
+        })
+        .collect()
+}
+
 fn exact_model_query(
     args: &Cli,
     query: &str,
@@ -9884,6 +9900,30 @@ fn exact_model_query(
 ) -> Result<Option<(super::Provider, String)>> {
     if query.is_empty() {
         return Ok(None);
+    }
+    if let Some((provider, id)) =
+        super::model_selection::qualified_model(query, &args.model_profiles)
+    {
+        let exact = [id.trim(), query].into_iter().find_map(|id| {
+            catalog
+                .iter()
+                .filter_map(|reference| {
+                    super::model_selection::qualified_model(reference, &args.model_profiles)
+                })
+                .find_map(|(candidate, model)| {
+                    (candidate == provider && model.eq_ignore_ascii_case(id)).then_some(model)
+                })
+                .map(str::to_owned)
+                .or_else(|| {
+                    args.model_profiles
+                        .model_ids(&provider)
+                        .into_iter()
+                        .find(|model| model.eq_ignore_ascii_case(id))
+                })
+        });
+        // A recognized qualifier anchors the command even when its model
+        // is unlisted. Let discovery look on that provider before custom selection.
+        return Ok(exact.map(|model| (provider, model)));
     }
     let local;
     let models = if !args.model_scope.is_empty() {
@@ -9893,8 +9933,8 @@ fn exact_model_query(
             .map(super::model_selection::ScopedChoice::qualified)
             .collect::<Vec<_>>();
         &local
-    } else if catalog.is_empty() && super::model_selection::thinking_suffix(query).is_some() {
-        // A cold picker still knows configured literal IDs before suffix parsing.
+    } else if catalog.is_empty() && query.contains(['/', ':']) {
+        // A cold picker can resolve configured namespaced IDs and literal thinking-like tags.
         local = super::model_selection::configured_model_references(args);
         &local
     } else {
@@ -9916,6 +9956,43 @@ fn exact_model_query(
         )));
     }
     Ok(Some((first.0, first.1.to_owned())))
+}
+
+fn finish_model_selector(
+    args: &mut Cli,
+    view: &mut View,
+    worker: Option<&mut Worker>,
+    models: Vec<String>,
+    query: String,
+) -> Result<()> {
+    let exact = exact_model_query(args, &query, &models);
+    let presentation = model_picker_presentation(args, &models);
+    view.available_models.clone_from(&models);
+    if let Some((provider, model)) = exact? {
+        return select_model(
+            args,
+            view,
+            worker,
+            provider,
+            super::model_selection::Choice {
+                model,
+                thinking: None,
+            },
+            false,
+        );
+    }
+
+    let provider =
+        super::model_selection::qualified_model(&query, &args.model_profiles).map(|(provider, _)| provider);
+    let mut picker = Picker::select_models(models, presentation, query.clone());
+    if let Some(provider) = provider
+        && !picker.focus_model_provider(provider.id())
+    {
+        // A qualified ID outside the catalog can still target a native custom route.
+        return select_model_input(args, view, worker, &query, false);
+    }
+    view.picker = Some(picker);
+    Ok(())
 }
 
 fn select_model_input(
@@ -9952,6 +10029,7 @@ fn select_model(
     selection: super::model_selection::Choice,
     save_default: bool,
 ) -> Result<()> {
+    view.supersede_model_selection();
     let status = if save_default {
         format!("Default model: {}/{}", provider.id(), selection.model)
     } else {
@@ -10024,6 +10102,7 @@ fn cycle_model(
     reverse: bool,
 ) -> Result<()> {
     use super::model_selection::{ScopedChoice, next_model, qualified_model};
+    view.supersede_model_selection();
     let current = view.model_choice(args);
     let discovered;
     let choices = if args.model_scope.is_empty() {
@@ -10555,6 +10634,9 @@ fn start_radius_logout(view: &mut View, settings: &crate::config::Settings) -> R
 }
 
 fn start_model_picker(args: &Cli, view: &mut View, intent: ModelListIntent) {
+    if matches!(intent, ModelListIntent::Select { .. }) {
+        view.supersede_model_selection();
+    }
     if view.model_list.is_some() {
         return;
     }
@@ -12978,6 +13060,92 @@ mod tests {
             super::exact_model_query(&args, "chat-model", &models).unwrap(),
             Some((super::super::Provider::Ollama, "chat-model".into()))
         );
+    }
+
+    #[test]
+    fn qualified_model_picker_initially_focuses_the_named_provider() {
+        use super::*;
+        use clap::Parser;
+
+        let mut args = Cli::parse_from(["pi", "--offline"]);
+        args.model_profiles = super::super::model_profiles::Profiles::parse(&json!({
+            "providers": {
+                "relay": {
+                    "api": "openai-completions", "baseUrl": "https://relay.example/v1",
+                    "models": [{"id": "query-v2"}]
+                },
+                "gateway": {
+                    "api": "openai-completions", "baseUrl": "https://gateway.example/v1",
+                    "models": [{"id": "relay/query", "rank": -20}]
+                }
+            }
+        }))
+        .unwrap();
+        let models = vec!["relay/query-v2".to_owned(), "gateway/relay/query".to_owned()];
+        let mut view = View::default();
+        let keys = Keys::default();
+
+        for (query, expected) in [
+            ("relay/query", "relay/query-v2"),
+            ("query", "gateway/relay/query"),
+        ] {
+            finish_model_selector(&mut args, &mut view, None, models.clone(), query.into()).unwrap();
+            let picker = view.picker.as_mut().unwrap();
+            assert!(matches!(
+                picker.input(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &keys),
+                Input::Select(Selection::Model(model)) if model == expected
+            ), "{query}");
+        }
+    }
+
+    #[test]
+    fn newer_model_selection_discards_pending_model_discovery() {
+        use clap::Parser;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut args = super::Cli::parse_from(["pi", "--offline", "--model", "before"]);
+        args.session = directory.path().join("session.jsonl");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut view = super::View {
+            model_list: Some(super::ModelDiscovery {
+                receiver,
+                intent: super::ModelListIntent::Select {
+                    query: "ollama/unlisted".into(),
+                },
+            }),
+            available_models: vec!["ollama/after".into()],
+            ..Default::default()
+        };
+
+        let provider = args.provider.clone();
+        super::select_model(
+            &mut args,
+            &mut view,
+            None,
+            provider,
+            super::super::model_selection::Choice {
+                model: "after".into(),
+                thinking: None,
+            },
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(args.model, "after");
+        assert_eq!(view.available_models, ["ollama/after"]);
+        assert!(view.model_list.is_none());
+        assert!(
+            sender
+                .send(Ok(super::DiscoveredModelNames {
+                    models: Vec::new(),
+                    provider_count: Some(0),
+                }))
+                .is_err()
+        );
+        assert!(matches!(
+            args.selection_events.as_slice(),
+            [pi_rs::LifecycleEvent::ModelSelect { model, .. }] if model["id"] == "after"
+        ));
     }
 
     #[test]

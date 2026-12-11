@@ -1,6 +1,9 @@
 use crate::runtime::time as platform_time;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, RwLock};
+use std::sync::{
+    Arc, RwLock,
+    atomic::{AtomicBool, Ordering},
+};
 
 use serde_json::Value;
 use uuid::Uuid;
@@ -719,6 +722,19 @@ pub trait Tool: Send + Sync {
     fn tool_renderers(&self) -> Option<crate::ToolRenderers> {
         None
     }
+    /// Whether this tool may be declared and dispatched directly by the model.
+    /// Programmatic calls stay subject to the usual validation and authorization.
+    fn is_model_declarable(&self) -> bool {
+        true
+    }
+    /// Whether this tool's input schema comes from an MCP tool declaration.
+    fn is_mcp_tool(&self) -> bool {
+        false
+    }
+    /// Whether this tool can reach other registered tools.
+    fn reaches_tools(&self) -> bool {
+        false
+    }
     /// Requested model-side sampling constraint, captured when the tool is registered.
     /// The provider's effective decision may differ when fallback is allowed.
     /// Required JSON Schema constraints use prepared dispatch so the agent can
@@ -932,17 +948,70 @@ pub enum ContextUserEdit {
 /// A host-owned record of mutable access, retained independently of the wrapper.
 #[derive(Clone, Default)]
 pub struct ContextAccess {
-    assistant_accessed: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    touched: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    user_edits: std::sync::Arc<std::sync::Mutex<Vec<ContextUserEdit>>>,
+    state: Arc<ContextAccessState>,
+    user_edits: Arc<std::sync::Mutex<Vec<ContextUserEdit>>>,
 }
+
+#[derive(Default)]
+struct ContextAccessState {
+    assistant_accessed: AtomicBool,
+    touched: AtomicBool,
+    system_appends: std::sync::Mutex<String>,
+}
+
 impl ContextAccess {
     pub fn assistant_accessed(&self) -> bool {
-        self.assistant_accessed
-            .load(std::sync::atomic::Ordering::Relaxed)
+        self.state.assistant_accessed.load(Ordering::Relaxed)
     }
     pub fn touched(&self) -> bool {
-        self.touched.load(std::sync::atomic::Ordering::Relaxed)
+        self.state.touched.load(Ordering::Relaxed)
+    }
+    pub(crate) fn system_content_append_only(
+        &self,
+        before: Option<&crate::Message>,
+        after: Option<&crate::Message>,
+    ) -> bool {
+        if before == after {
+            return true;
+        }
+        let (
+            Some(crate::Message::System { content: before }),
+            Some(crate::Message::System { content: after }),
+        ) = (before, after)
+        else {
+            return false;
+        };
+        // General access can invalidate assistant replay without editing the system
+        // text. Only the explicit append operations account for the changed suffix.
+        after.strip_prefix(before.as_str()).is_some_and(|suffix| {
+            suffix
+                == self
+                    .state
+                    .system_appends
+                    .lock()
+                    .expect("system appends")
+                    .as_str()
+        })
+    }
+    fn append_system_content(&self, messages: &mut [crate::Message], text: &str) -> bool {
+        let Some(crate::Message::System { content }) = messages.first_mut() else {
+            return false;
+        };
+        self.mark_safe();
+        self.state
+            .system_appends
+            .lock()
+            .expect("system appends")
+            .push_str(text);
+        content.push_str(text);
+        true
+    }
+    fn system_content_mut<'a>(&self, messages: &'a mut [crate::Message]) -> Option<&'a mut String> {
+        self.mark_safe();
+        match messages.first_mut() {
+            Some(crate::Message::System { content }) => Some(content),
+            _ => None,
+        }
     }
     pub fn user_edits(&self) -> Vec<ContextUserEdit> {
         self.user_edits.lock().expect("context edits").clone()
@@ -960,13 +1029,11 @@ impl ContextAccess {
         Ok(())
     }
     fn mark_safe(&self) {
-        self.touched
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.state.touched.store(true, Ordering::Relaxed);
     }
     fn mark_assistant(&self) {
         self.mark_safe();
-        self.assistant_accessed
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.state.assistant_accessed.store(true, Ordering::Relaxed);
     }
 }
 
@@ -1069,12 +1136,15 @@ impl<'a> ContextRequest<'a> {
         self.access.mark_safe();
         &mut self.request.tools
     }
+
+    /// Append text to the leading system message, preserving append intent on an empty prompt.
+    pub fn append_system_content(&mut self, text: &str) -> bool {
+        self.access
+            .append_system_content(&mut self.request.messages, text)
+    }
+
     pub fn system_content_mut(&mut self) -> Option<&mut String> {
-        self.access.mark_safe();
-        match self.request.messages.first_mut() {
-            Some(crate::Message::System { content }) => Some(content),
-            _ => None,
-        }
+        self.access.system_content_mut(&mut self.request.messages)
     }
 }
 impl std::ops::Deref for ContextRequest<'_> {
@@ -1111,12 +1181,13 @@ impl<'a> ContextMessages<'a> {
     pub fn remove_user(&mut self, index: usize) -> ExtensionResult<crate::Message> {
         remove_context_user(self.messages, &self.access, index)
     }
+    /// Append text to the leading system message, preserving append intent on an empty prompt.
+    pub fn append_system_content(&mut self, text: &str) -> bool {
+        self.access.append_system_content(self.messages, text)
+    }
+
     pub fn system_content_mut(&mut self) -> Option<&mut String> {
-        self.access.mark_safe();
-        match self.messages.first_mut() {
-            Some(crate::Message::System { content }) => Some(content),
-            _ => None,
-        }
+        self.access.system_content_mut(self.messages)
     }
 }
 impl std::ops::Deref for ContextMessages<'_> {
@@ -3541,11 +3612,7 @@ impl Registry {
     pub fn active_tool_specs(&self) -> Vec<ToolSpec> {
         self.tools
             .iter()
-            .filter(|(name, _)| {
-                self.active
-                    .as_ref()
-                    .is_none_or(|active| active.contains(*name))
-            })
+            .filter(|(name, tool)| self.tool_is_active(name, tool))
             .map(|(_, tool)| tool.spec.clone())
             .collect()
     }
@@ -3554,11 +3621,7 @@ impl Registry {
     pub fn active_tool_declarations(&self) -> Vec<crate::ToolDeclaration> {
         self.tools
             .iter()
-            .filter(|(name, _)| {
-                self.active
-                    .as_ref()
-                    .is_none_or(|active| active.contains(*name))
-            })
+            .filter(|(name, tool)| self.tool_is_active(name, tool))
             .map(|(_, tool)| crate::ToolDeclaration {
                 spec: tool.spec.clone(),
                 constrained_sampling: tool.constrained_sampling.clone(),
@@ -3599,6 +3662,27 @@ impl Registry {
         self.tools.get(name).map(|tool| self.tool_info(name, tool))
     }
 
+    fn tool_is_active(&self, name: &str, tool: &RegisteredTool) -> bool {
+        tool.tool.is_model_declarable()
+            && self
+                .active
+                .as_ref()
+                .is_none_or(|active| active.contains(name))
+    }
+
+    /// Whether the registered implementation can reach other tools.
+    pub fn tool_reaches_tools(&self, name: &str) -> bool {
+        self.tools
+            .get(name)
+            .is_some_and(|tool| tool.tool.reaches_tools())
+    }
+
+    pub(crate) fn tool_is_model_declarable(&self, name: &str) -> bool {
+        self.tools
+            .get(name)
+            .is_some_and(|tool| tool.tool.is_model_declarable())
+    }
+
     fn tool_info(&self, name: &str, tool: &RegisteredTool) -> RegisteredToolInfo {
         let source = self
             .extensions
@@ -3610,10 +3694,7 @@ impl Registry {
             spec: tool.spec.clone(),
             extension_id: tool.owner.clone(),
             extension_source_path: source,
-            active: self
-                .active
-                .as_ref()
-                .is_none_or(|active| active.contains(name)),
+            active: self.tool_is_active(name, tool),
         }
     }
 
