@@ -892,6 +892,110 @@ fn spawn_child_pty_with_size(
     (master, slave, process)
 }
 
+fn regular_scrollback_keeps_live_prefix_when_durable_draft_shrinks() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const HEAD: &str = "DURABLESCROLLBEGIN";
+    const TAIL: &str = "DURABLESCROLLTAIL";
+    const DRAFT: &str = "DURABLESCROLLDRAFT";
+    const FINAL: &str = "DURABLESCROLLFINISH";
+
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::write(
+        home.join("settings.json"),
+        r#"{"tuiMode":"regular","quietStartup":true,"theme":"dark","terminal":{"clearOnShrink":false}}"#,
+    )
+    .unwrap();
+    let binary = root.path().join("pi");
+    std::fs::copy(env!("CARGO_BIN_EXE_pi"), &binary).unwrap();
+    let companion = root.path().join("pi-rs-durable");
+    std::fs::write(
+        &companion,
+        format!(
+            r#"#!/usr/bin/env python3
+import json, pathlib, sys, time
+
+def send(**event):
+    print(json.dumps(event), flush=True)
+
+def assistant(text):
+    return {{'role':'assistant','content':[{{'type':'text','text':text}}]}}
+
+for command, data in [
+    ('get_state', {{'model':{{'id':'scroll-fixture'}},'isStreaming':False}}),
+    ('get_messages', {{'messages':[]}}),
+]:
+    assert json.loads(sys.stdin.readline())['type'] == command
+    send(type='response', command=command, success=True, data=data)
+send(type='agent_start')
+body = '\n\n'.join(['{HEAD}'] + [f'Paragraph {{i}}' for i in range(20)] + ['{TAIL}'])
+send(type='message_update', message=assistant(body))
+deadline = time.monotonic() + 25
+while not pathlib.Path('finish').exists():
+    assert time.monotonic() < deadline, 'finish gate timed out'
+    time.sleep(0.01)
+send(type='message_end', message=assistant(body + '\n\n{FINAL}'))
+send(type='agent_end')
+sys.stdin.read()
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&companion, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut command = Command::new(binary);
+    command
+        .current_dir(root.path())
+        .env("HOME", &home)
+        .env("PI_RS_HOME", &home)
+        .env("TERM", "xterm-256color")
+        .args(["--durable", "--tui"]);
+    let (mut master, _slave, process) = spawn_child_pty_with_size(&mut command, 12, 78);
+    output_until(&mut master, |text| {
+        completed_frame(text, |frame| frame.contains(TAIL) && frame.contains(HEAD))
+    });
+    let draft = format!("\x1b[200~{DRAFT}{}\x1b[201~", "z".repeat(165));
+    master.write_all(draft.as_bytes()).unwrap();
+    output_until(&mut master, |text| {
+        completed_frame(text, |frame| frame.contains(DRAFT))
+    });
+    master.write_all(b"\x15").unwrap();
+    output_until(&mut master, |text| {
+        completed_frame(text, |frame| {
+            if !frame.contains(TAIL) || frame.contains(DRAFT) {
+                return false;
+            }
+            assert!(
+                !text.contains("\x1b[3J"),
+                "clearing the draft purged scrollback"
+            );
+            assert!(
+                !text.contains(HEAD),
+                "clearing the draft repeated the live prefix"
+            );
+            true
+        })
+    });
+    for (rows, columns) in [(50, 96), (9, 58)] {
+        resize_widget_terminal(&master, &process, rows, columns);
+        output_until(&mut master, |text| {
+            completed_frame(text, |frame| {
+                if !frame.contains("\x1b[3J") || !frame.contains(TAIL) {
+                    return false;
+                }
+                assert_eq!(frame.matches(HEAD).count(), 1, "{rows}×{columns}");
+                true
+            })
+        });
+    }
+    std::fs::write(root.path().join("finish"), "").unwrap();
+    output_until(&mut master, |text| {
+        assert!(!text.contains(HEAD), "finishing repeated the live prefix");
+        completed_frame(text, |frame| frame.contains(FINAL))
+    });
+}
+
 fn durable_delayed_history_preserves_messages_and_startup_warning() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -9885,6 +9989,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         regular_scrollback_streams_text_and_repairs_reclassified_markdown,
         rpc_prestart_abort_during_agent_start_hook_reports_no_agent_lifecycle,
         agent_start_fixture_process,
+        regular_scrollback_keeps_live_prefix_when_durable_draft_shrinks,
         durable_delayed_history_preserves_messages_and_startup_warning,
         durable_empty_snapshot_keeps_overtaking_events,
         hotkeys_keeps_active_bindings_until_reload,
