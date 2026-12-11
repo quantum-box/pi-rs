@@ -451,6 +451,9 @@ struct ScriptTool {
 }
 #[async_trait::async_trait]
 impl Tool for ScriptTool {
+    fn reaches_tools(&self) -> bool {
+        true
+    }
     fn use_default_timeout(&self) -> bool {
         false
     }
@@ -466,7 +469,7 @@ impl Tool for ScriptTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: ID.into(),
-            description: "Run JavaScript in a QuickJS sandbox. Use await tools.<name>(args), models.getAvailableOfType(type), models.classify(model, context, options?), models.generateImages(model, context, options?), text(value), image(value), console.log, return, exit(), store(key,value), load(key), ALL_TOOLS, searchTools(query), describeTool(name), and describeNamespace(name). The sandbox has no filesystem, network, Node APIs or timers. Only emitted output reaches the model. A first-line // @options: JSON object may set max_output_tokens and timeout_ms. Store writes commit only after success.".into(),
+            description: "Run JavaScript in a QuickJS sandbox. Use await tools.<name>(args), models.getAvailableOfType(type), models.classify(model, context, options?), models.generateImages(model, context, options?), text(value), image(value), console.log, return, exit(), store(key,value), load(key), ALL_TOOLS, api(name), searchTools(query), describeTool(name), and describeNamespace(name). The sandbox has no filesystem, network, Node APIs or timers. Only emitted output reaches the model. A first-line // @options: JSON object may set max_output_tokens and timeout_ms. Store writes commit only after success.".into(),
             parameters: json!({"type":"object","properties":{"code":{"type":"string","minLength":1}},"required":["code"],"additionalProperties":false}),
         }
     }
@@ -991,6 +994,7 @@ fn install_globals(
     cancellation: pi_rs_core::CancellationToken,
     progress: Option<Arc<tokio::sync::Mutex<NestedProgress>>>,
 ) -> rquickjs::Result<()> {
+    let output_schemas = Arc::new(host.script_output_schemas());
     let globals = ctx.globals();
     let catalogue: Vec<_> = documents
         .iter()
@@ -1183,15 +1187,42 @@ fn install_globals(
         let matches: Vec<_> = rank(&query, &documents, limit).into_iter().map(|(index, _)| json!({"name":documents[index].tool.name,"description":documents[index].tool.description})).collect();
         serde_json::to_string(&matches).unwrap()
     }))?;
+    let api_documents = documents.clone();
+    let api_schemas = output_schemas.clone();
+    globals.set(
+        "__api",
+        Func::from(move |arguments: String| {
+            let selectors = serde_json::from_str::<Vec<Value>>(&arguments).unwrap_or_default();
+            render_api(&api_documents, &api_schemas, &selectors)
+        }),
+    )?;
     let described = documents.clone();
-    globals.set("__describe_tool", Func::from(move |name: String| {
-        described.iter().find(|document| document.tool.name == name || document.tool.name.replace('-', "_") == name).map(|document| json!({"name":document.tool.name,"description":document.tool.description,"declaration":describe(&document.tool)})).unwrap_or(Value::Null).to_string()
-    }))?;
-    globals.set("__describe_namespace", Func::from(move |name: String| {
-        let name = normalize_namespace(&name);
-        let tools: Vec<_> = documents.iter().filter(|document| tool_namespace(&document.tool.name) == name).map(|document| json!({"name":document.tool.name,"description":document.tool.description,"declaration":describe(&document.tool)})).collect();
-        if tools.is_empty() { "null".into() } else { json!({"name":name,"tools":tools}).to_string() }
-    }))?;
+    let tool_schemas = output_schemas.clone();
+    globals.set(
+        "__describe_tool",
+        Func::from(move |name: String| {
+            script_tool_by_name(&described, &name)
+                .map(|tool| describe_tool(tool, &tool_schemas))
+                .unwrap_or(Value::Null)
+                .to_string()
+        }),
+    )?;
+    globals.set(
+        "__describe_namespace",
+        Func::from(move |name: String| {
+            let name = normalize_namespace(&name);
+            let tools: Vec<_> = documents
+                .iter()
+                .filter(|document| document.namespace == name)
+                .map(|document| describe_tool(&document.tool, &output_schemas))
+                .collect();
+            if tools.is_empty() {
+                "null".into()
+            } else {
+                json!({"name":name,"tools":tools}).to_string()
+            }
+        }),
+    )?;
     ctx.eval::<(), _>(include_str!("codemode-bootstrap.js"))?;
     Ok(())
 }
@@ -1256,7 +1287,7 @@ fn inline_declarations(tools: &[ToolSpec], mut budget: usize) -> String {
         .iter()
         .filter(|tool| !matches!(tool.name.as_str(), ID | "tool_search" | MODEL_OPERATION))
     {
-        let section = describe(tool);
+        let section = inline_declaration(tool);
         let cost = section.encode_utf16().count().div_ceil(4);
         groups
             .entry(tool_namespace(&tool.name))
@@ -1295,24 +1326,213 @@ fn inline_declarations(tools: &[ToolSpec], mut budget: usize) -> String {
     result
 }
 
-fn describe(tool: &ToolSpec) -> String {
-    format!(
-        "{}\n{}(args: {}): Promise<unknown>;",
-        tool.description,
-        tool.name.replace('-', "_"),
-        typescript(&tool.parameters)
+fn api_name(name: &str) -> String {
+    let name = name.trim().replace(['.', '/'], "__").to_ascii_lowercase();
+    name.replace(
+        |ch: char| !ch.is_ascii_alphanumeric() && ch != '_' && ch != '$',
+        "_",
     )
 }
+
+type NamedTypes = Vec<(String, String)>;
+
+fn render_api(
+    documents: &[SearchDocument],
+    output_schemas: &BTreeMap<String, Arc<Value>>,
+    selectors: &[Value],
+) -> String {
+    let mut types = NamedTypes::new();
+    let mut blocks = Vec::new();
+    let mut headers = BTreeSet::new();
+
+    for selector in selectors {
+        let namespace = selector.get("namespace").and_then(Value::as_str);
+        let Some(name) = namespace.or_else(|| selector.as_str()) else {
+            blocks.push("// api() takes tool and namespace names or { namespace }".into());
+            continue;
+        };
+        let wanted = api_name(name);
+        let mcp_qualified = wanted.starts_with("mcp__");
+        let matches_name = |candidate: &str| {
+            let candidate = api_name(candidate);
+            candidate == wanted
+                || (!mcp_qualified && candidate.strip_prefix("mcp__") == Some(wanted.as_str()))
+        };
+        let exact = namespace
+            .is_none()
+            .then(|| documents.iter().find(|document| document.tool.name == name))
+            .flatten();
+        let (mut matches, is_namespace) = if let Some(document) = exact {
+            (vec![document], false)
+        } else {
+            let mut matches: Vec<_> = documents
+                .iter()
+                .filter(|document| document.namespace == name)
+                .collect();
+            if matches.is_empty() {
+                matches = documents
+                    .iter()
+                    .filter(|document| matches_name(&document.namespace))
+                    .collect();
+            }
+            let is_namespace = !matches.is_empty();
+            (matches, is_namespace)
+        };
+        if matches.is_empty() && namespace.is_none() {
+            matches = documents
+                .iter()
+                .filter(|document| matches_name(&document.tool.name))
+                .collect();
+            if matches.is_empty() && !mcp_qualified {
+                let suffix = format!("__{wanted}");
+                matches = documents
+                    .iter()
+                    .filter(|document| api_name(&document.tool.name).ends_with(&suffix))
+                    .take(5)
+                    .collect();
+            }
+        }
+        if matches.is_empty() {
+            blocks.push(format!("// no namespace or tool named {}", json!(name)));
+            continue;
+        }
+
+        let start = types.len();
+        let mut signatures = Vec::new();
+        let mut length = 0;
+        for document in &matches {
+            let tool = &document.tool;
+            let schema = output_schemas.get(&tool.name).map(Arc::as_ref);
+            let callee = script_callee(&tool.name);
+            let signature = tool_signature(tool, &callee, schema, Some(&mut types));
+            length += signature.encode_utf16().count() + tool.description.encode_utf16().count();
+            if is_namespace && length > 6000 {
+                break;
+            }
+            signatures.push((document, signature));
+        }
+        if signatures.len() != matches.len() {
+            types.truncate(start);
+            let namespace = &matches[0].namespace;
+            let names = matches.iter().map(|document| document.tool.name.as_str());
+            blocks.push(format!(
+                "// {namespace}\n{}",
+                names.collect::<Vec<_>>().join(", ")
+            ));
+            headers.insert(namespace);
+            continue;
+        }
+        let mut lines = Vec::new();
+        for (document, signature) in signatures {
+            if document.namespace != "builtin" && headers.insert(&document.namespace) {
+                lines.push(format!("// {}", document.namespace));
+            }
+            for line in document
+                .tool
+                .description
+                .trim()
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+            {
+                lines.push(format!("// {}", line.replace("*/", "*\\/")));
+            }
+            lines.push(signature);
+        }
+        blocks.push(lines.join("\n"));
+    }
+
+    types
+        .into_iter()
+        .map(|(name, body)| format!("type {name} = {body};"))
+        .chain(blocks)
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+fn script_tool_by_name<'a>(documents: &'a [SearchDocument], name: &str) -> Option<&'a ToolSpec> {
+    let tools = documents.iter().map(|document| &document.tool);
+    if let Some(tool) = tools.clone().find(|tool| tool.name == name) {
+        return Some(tool);
+    }
+
+    // Match the bootstrap's ASCII allowlist on JavaScript's UTF-16 code units.
+    let mut aliases = tools.filter(|tool| {
+        tool.name
+            .encode_utf16()
+            .map(|unit| match u8::try_from(unit) {
+                Ok(byte) if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$') => byte,
+                _ => b'_',
+            })
+            .eq(name.bytes())
+    });
+    let tool = aliases.next()?;
+    aliases.next().is_none().then_some(tool)
+}
+
+fn script_callee(name: &str) -> String {
+    if typescript_identifier(name) {
+        format!("tools.{name}")
+    } else {
+        format!("tools[{}]", json!(name))
+    }
+}
+
+fn describe_tool(tool: &ToolSpec, schemas: &BTreeMap<String, Arc<Value>>) -> Value {
+    let output = schemas.get(&tool.name).map(Arc::as_ref);
+    let signature = tool_signature(tool, &script_callee(&tool.name), output, None);
+    json!({
+        "name": tool.name,
+        "description": tool.description,
+        "declaration": format!("{}\n{signature}", tool.description),
+    })
+}
+
+fn inline_declaration(tool: &ToolSpec) -> String {
+    format!(
+        "{}\n{}",
+        tool.description,
+        tool_signature(tool, &script_callee(&tool.name), None, None)
+    )
+}
+
+fn tool_signature(
+    tool: &ToolSpec,
+    callee: &str,
+    output_schema: Option<&Value>,
+    named: Option<&mut NamedTypes>,
+) -> String {
+    let output = output_schema.map_or_else(
+        || "unknown".into(),
+        |schema| render_type(schema, true, named),
+    );
+    format!(
+        "{callee}(args: {}): Promise<{output}>;",
+        typescript(&tool.parameters),
+    )
+}
+
 fn typescript(schema: &Value) -> String {
+    render_type(schema, false, None)
+}
+
+fn render_type(schema: &Value, output: bool, named: Option<&mut NamedTypes>) -> String {
     let mut renderer = SchemaRenderer {
         root: schema,
         resolving: BTreeSet::new(),
         text: String::new(),
         units: 0,
+        output,
+        named,
     };
-    match renderer.write_type(schema) {
+    let existing = renderer.named.as_ref().map_or(0, |names| names.len());
+    match renderer.write_type(schema, 0, false) {
         Some(()) => renderer.text,
-        None => "unknown".into(),
+        None => {
+            if let Some(names) = renderer.named {
+                names.truncate(existing);
+            }
+            "unknown".into()
+        }
     }
 }
 
@@ -1321,6 +1541,61 @@ struct SchemaRenderer<'a> {
     resolving: BTreeSet<*const Value>,
     text: String,
     units: usize,
+    output: bool,
+    named: Option<&'a mut NamedTypes>,
+}
+
+fn typescript_identifier(name: &str) -> bool {
+    let mut chars = name.bytes();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, b'_' | b'$'))
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$'))
+}
+
+fn output_alias_identifier(name: &str) -> bool {
+    // TypeScript type keywords and reserved words are invalid or unsafe as
+    // bindings. The generic names are used by the generated declarations.
+    const RESERVED: &str = "Array Promise Record
+        any bigint boolean intrinsic never number object string symbol undefined unknown
+        await break case catch class const continue debugger default delete do else
+        enum export extends false finally for function if implements import in instanceof
+        interface let new null package private protected public return static super
+        switch this throw true try typeof var void while with yield";
+    typescript_identifier(name) && !RESERVED.split_ascii_whitespace().any(|word| word == name)
+}
+
+/// Detect unions and intersections outside nested types, literals and field notes.
+fn has_type_operator(ty: &str, operators: &[u8]) -> bool {
+    let mut depth = 0;
+    let mut bytes = ty.bytes().peekable();
+    while let Some(byte) = bytes.next() {
+        match byte {
+            b'"' => {
+                while let Some(byte) = bytes.next() {
+                    match byte {
+                        b'\\' => {
+                            bytes.next();
+                        }
+                        b'"' => break,
+                        _ => {}
+                    }
+                }
+            }
+            b'/' if bytes.next_if_eq(&b'*').is_some() => {
+                while let Some(byte) = bytes.next() {
+                    if byte == b'*' && bytes.next_if_eq(&b'/').is_some() {
+                        break;
+                    }
+                }
+            }
+            b'{' | b'(' | b'[' | b'<' => depth += 1,
+            b'}' | b')' | b']' | b'>' => depth -= 1,
+            byte if depth == 0 && operators.contains(&byte) => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 impl SchemaRenderer<'_> {
@@ -1333,74 +1608,377 @@ impl SchemaRenderer<'_> {
         Some(())
     }
 
-    fn write_type(&mut self, schema: &Value) -> Option<()> {
-        if let Some(reference) = schema["$ref"].as_str() {
-            let Some(target) = crate::schema_ref::resolve(self.root, reference) else {
-                return self.write_type_without_ref(schema);
-            };
+    fn write_type(&mut self, schema: &Value, depth: usize, composed: bool) -> Option<()> {
+        let kind = schema["type"].as_str();
+        if let Some(target) = schema["$ref"]
+            .as_str()
+            .and_then(|reference| crate::schema_ref::resolve(self.root, reference))
+        {
             let pointer = std::ptr::from_ref(target);
-            if self.resolving.len() >= 32 || !self.resolving.insert(pointer) {
-                return self.write_type_without_ref(schema);
-            }
-            let has_sibling_type = matches!(
-                schema["type"].as_str(),
-                Some("string" | "number" | "integer" | "boolean" | "array" | "object")
-            );
-            let initial_bytes = self.text.len();
-            let initial_units = self.units;
-            if has_sibling_type {
-                self.write("(")?;
-            }
-            let target_start = self.text.len();
-            let result = self.write_type(target);
-            self.resolving.remove(&pointer);
-            result?;
-            if has_sibling_type {
-                if &self.text[target_start..] == "unknown" {
-                    self.text.truncate(initial_bytes);
-                    self.units = initial_units;
-                    return self.write_type_without_ref(schema);
+            if self.resolving.len() < 32 && self.resolving.insert(pointer) {
+                if self.output {
+                    let mut terms = Vec::new();
+                    let result = self.collect_conjunct(&mut terms, |renderer| {
+                        renderer.write_type(target, depth, true)
+                    });
+                    self.resolving.remove(&pointer);
+                    result?;
+                    return self.write_output_type(schema, depth, true, terms);
                 }
-                self.write(" & ")?;
-                self.write_type_without_ref(schema)?;
-                self.write(")")?;
+
+                let has_sibling_type = matches!(
+                    kind,
+                    Some("string" | "number" | "integer" | "boolean" | "array" | "object")
+                );
+                let initial_bytes = self.text.len();
+                let initial_units = self.units;
+                if has_sibling_type {
+                    self.write("(")?;
+                }
+                let target_start = self.text.len();
+                let result = self.write_type(target, depth, false);
+                self.resolving.remove(&pointer);
+                result?;
+                if has_sibling_type {
+                    if &self.text[target_start..] == "unknown" {
+                        self.text.truncate(initial_bytes);
+                        self.units = initial_units;
+                        return self.write_type_kind(schema, kind, depth, false);
+                    }
+                    self.write(" & ")?;
+                    self.write_type_kind(schema, kind, depth, false)?;
+                    self.write(")")?;
+                }
+                return Some(());
             }
-            return Some(());
         }
-        self.write_type_without_ref(schema)
+        if self.output {
+            self.write_output_type(schema, depth, composed, Vec::new())
+        } else {
+            self.write_type_kind(schema, kind, depth, false)
+        }
     }
 
-    fn write_type_without_ref(&mut self, schema: &Value) -> Option<()> {
-        match schema["type"].as_str() {
+    fn write_output_type(
+        &mut self,
+        schema: &Value,
+        depth: usize,
+        mut composed: bool,
+        mut terms: Vec<String>,
+    ) -> Option<()> {
+        if let Some(value) = schema.get("const") {
+            self.collect_conjunct(&mut terms, |renderer| renderer.write(&value.to_string()))?;
+        }
+        if let Some(values) = schema["enum"].as_array() {
+            self.collect_conjunct(&mut terms, |renderer| {
+                renderer.write_union(values, |renderer, value| renderer.write(&value.to_string()))
+            })?;
+        }
+        for keyword in ["anyOf", "oneOf"] {
+            if let Some(variants) = schema[keyword].as_array() {
+                composed = true;
+                self.collect_conjunct(&mut terms, |renderer| {
+                    renderer.write_union(variants, |renderer, variant| {
+                        renderer.write_type(variant, depth, true)
+                    })
+                })?;
+            }
+        }
+        if let Some(parts) = schema["allOf"].as_array() {
+            composed = true;
+            for part in parts {
+                self.collect_conjunct(&mut terms, |renderer| {
+                    renderer.write_type(part, depth, true)
+                })?;
+            }
+        }
+
+        if terms.is_empty() {
+            return self.write_output_shape(schema, depth, composed);
+        }
+        self.collect_conjunct(&mut terms, |renderer| {
+            renderer.write_output_shape(schema, depth, true)
+        })?;
+        self.write_intersection(terms)
+    }
+
+    fn write_output_shape(&mut self, schema: &Value, depth: usize, composed: bool) -> Option<()> {
+        let has_items = schema.get("items").is_some();
+        if let Some(kinds) = schema["type"].as_array() {
+            let constrains_array_items = has_items && kinds.iter().any(|kind| kind == "array");
+            return self.write_union(kinds, |renderer, kind| {
+                if constrains_array_items && kind == "object" {
+                    renderer.write_json_object(schema, depth, composed)
+                } else {
+                    renderer.write_type_kind(schema, kind.as_str(), depth, composed)
+                }
+            });
+        }
+        if schema.get("type").is_none() {
+            let has_object_keywords = schema["properties"].is_object()
+                || schema["required"]
+                    .as_array()
+                    .is_some_and(|names| names.iter().any(Value::is_string))
+                || schema.get("additionalProperties").is_some();
+            if has_object_keywords || has_items {
+                if !composed {
+                    return if has_object_keywords {
+                        self.write_object(schema, depth, false)
+                    } else {
+                        self.write_array(schema, depth, false)
+                    };
+                }
+
+                // Object and array keywords apply independently. Keep the other
+                // JSON kinds available to the surrounding composition.
+                if has_object_keywords && has_items {
+                    self.write_json_object(schema, depth, true)?;
+                } else if has_object_keywords {
+                    self.write_object(schema, depth, true)?;
+                } else {
+                    self.write("Record<string, unknown>")?;
+                }
+                self.write(" | null | boolean | number | string | ")?;
+                return if has_items {
+                    self.write_array(schema, depth, true)
+                } else {
+                    self.write("unknown[]")
+                };
+            }
+        }
+        self.write_type_kind(schema, schema["type"].as_str(), depth, composed)
+    }
+
+    fn write_json_object(&mut self, schema: &Value, depth: usize, composed: bool) -> Option<()> {
+        // TypeScript's object and structural field types can also admit arrays.
+        self.write_object(schema, depth, composed)?;
+        self.write(" & Record<string, unknown>")
+    }
+
+    fn write_union(
+        &mut self,
+        variants: &[Value],
+        mut render: impl FnMut(&mut Self, &Value) -> Option<()>,
+    ) -> Option<()> {
+        let existing = self.named.as_ref().map_or(0, |names| names.len());
+        let start = self.text.len();
+        let mut rendered = Vec::new();
+        for variant in variants {
+            render(self, variant)?;
+            let variant = self.text.split_off(start);
+            if variant == "unknown" {
+                if let Some(names) = self.named.as_deref_mut() {
+                    names.truncate(existing);
+                }
+                return self.write("unknown");
+            }
+            if !rendered.contains(&variant) {
+                rendered.push(variant);
+            }
+        }
+        if rendered.is_empty() {
+            return self.write("never");
+        }
+        for (index, variant) in rendered.into_iter().enumerate() {
+            if index != 0 {
+                self.write(" | ")?;
+            }
+            // The variant was already charged when it was rendered.
+            self.text.push_str(&variant);
+        }
+        Some(())
+    }
+
+    fn collect_conjunct(
+        &mut self,
+        terms: &mut Vec<String>,
+        render: impl FnOnce(&mut Self) -> Option<()>,
+    ) -> Option<()> {
+        let start = self.text.len();
+        render(self)?;
+        let term = self.text.split_off(start);
+        if term != "unknown" {
+            terms.push(term);
+        }
+        Some(())
+    }
+
+    fn write_intersection(&mut self, terms: Vec<String>) -> Option<()> {
+        let multiple = terms.len() > 1;
+        for (index, term) in terms.into_iter().enumerate() {
+            if index != 0 {
+                self.write(" & ")?;
+            }
+            let group = multiple && has_type_operator(&term, b"|");
+            if group {
+                self.write("(")?;
+            }
+            // The term was already charged when it was rendered.
+            self.text.push_str(&term);
+            if group {
+                self.write(")")?;
+            }
+        }
+        Some(())
+    }
+
+    fn write_type_kind(
+        &mut self,
+        schema: &Value,
+        kind: Option<&str>,
+        depth: usize,
+        composed: bool,
+    ) -> Option<()> {
+        match kind {
             Some("string") => self.write("string"),
             Some("number" | "integer") => self.write("number"),
             Some("boolean") => self.write("boolean"),
-            Some("array") => {
-                self.write_type(&schema["items"])?;
-                self.write("[]")
-            }
-            Some("object") => self.write_object(schema),
+            Some("null") if self.output => self.write("null"),
+            Some("array") => self.write_array(schema, depth, composed),
+            Some("object") => self.write_object(schema, depth, composed),
             _ if schema == &Value::Bool(false) => self.write("never"),
             _ => self.write("unknown"),
         }
     }
 
-    fn write_object(&mut self, schema: &Value) -> Option<()> {
+    fn write_array(&mut self, schema: &Value, depth: usize, composed: bool) -> Option<()> {
+        let start = self.text.len();
+        self.write_type(&schema["items"], depth, composed)?;
+        if self.output && has_type_operator(&self.text[start..], b"|&") {
+            self.group_type(start)?;
+        }
+        self.write("[]")
+    }
+
+    fn group_type(&mut self, start: usize) -> Option<()> {
+        self.units += 1;
+        self.write(")")?;
+        self.text.insert(start, '(');
+        Some(())
+    }
+
+    fn write_property_name(&mut self, name: &str) -> Option<()> {
+        if self.output && typescript_identifier(name) {
+            self.write(name)
+        } else {
+            self.write(&serde_json::to_string(name).unwrap())
+        }
+    }
+
+    fn write_object(&mut self, schema: &Value, depth: usize, composed: bool) -> Option<()> {
+        let properties = schema["properties"].as_object();
+        let required = schema["required"].as_array();
+        let additional = &schema["additionalProperties"];
+        let output = self.output;
+        let mut undeclared_required = required
+            .iter()
+            .flat_map(|fields| fields.iter())
+            .filter_map(Value::as_str)
+            .filter(|name| output && properties.is_none_or(|fields| !fields.contains_key(*name)))
+            .peekable();
+        if self.output
+            && properties.is_none_or(|fields| fields.is_empty())
+            && undeclared_required.peek().is_none()
+        {
+            if additional.is_object() {
+                self.write("Record<string, ")?;
+                self.write_type(additional, depth + 1, composed)?;
+                return self.write(">");
+            }
+            return self.write(
+                if properties.is_some() && additional != &Value::Bool(true) {
+                    "{}"
+                } else {
+                    "object"
+                },
+            );
+        }
+        let start = self.text.len();
+        let typed_additional = self.output && additional.is_object();
+        let mut fixed_types = Vec::new();
         self.write("{ ")?;
-        if let Some(properties) = schema["properties"].as_object() {
-            let required = schema["required"].as_array();
+        let fields_start = self.text.len();
+        if let Some(properties) = properties {
             for (index, (name, field)) in properties.iter().enumerate() {
                 if index != 0 {
                     self.write("; ")?;
                 }
-                self.write(&serde_json::to_string(name).unwrap())?;
+                self.write_property_name(name)?;
                 let name_is_required =
                     required.is_some_and(|names| names.iter().any(|value| value == name));
                 self.write(if name_is_required { ": " } else { "?: " })?;
-                self.write_type(field)?;
+                let field_start = self.text.len();
+                self.write_type(field, depth + 1, composed)?;
+                if typed_additional {
+                    let ty = &self.text[field_start..];
+                    if !fixed_types.iter().any(|existing| existing == ty) {
+                        fixed_types.push(ty.to_owned());
+                    }
+                }
+                if self.output
+                    && let Some(description) = field["description"].as_str()
+                {
+                    let note = description.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let note = note.strip_suffix('.').unwrap_or(&note);
+                    if !note.is_empty() {
+                        self.write(&format!(" /* {} */", note.replace("*/", "*\\/")))?;
+                    }
+                }
             }
         }
-        self.write(" }")
+        for name in undeclared_required {
+            if self.text.len() > fields_start {
+                self.write("; ")?;
+            }
+            self.write_property_name(name)?;
+            self.write(": ")?;
+            self.write_type(additional, depth + 1, composed)?;
+        }
+        if typed_additional {
+            // A string index also covers the fixed keys. Widen its value type so
+            // their exact property types and absent keys remain assignable.
+            self.write("; [key: string]: ")?;
+            if fixed_types.iter().any(|ty| ty == "unknown") {
+                self.write("unknown")?;
+            } else {
+                let index_start = self.text.len();
+                self.write_type(additional, depth + 1, composed)?;
+                let index_type = &self.text[index_start..];
+                if index_type != "unknown" {
+                    fixed_types.retain(|ty| ty != index_type);
+                    for ty in fixed_types {
+                        self.write(" | ")?;
+                        self.write(&ty)?;
+                    }
+                    self.write(" | undefined")?;
+                }
+            }
+        }
+        self.write(" }")?;
+        if let (true, Some(title), Some(named)) = (
+            depth > 0
+                && schema["properties"]
+                    .as_object()
+                    .is_some_and(|fields| !fields.is_empty()),
+            schema["title"]
+                .as_str()
+                .filter(|name| output_alias_identifier(name)),
+            self.named.as_deref_mut(),
+        ) {
+            let body = &self.text[start..];
+            // Rust catalogs own separate JSON values for shared MCP content. Compare the
+            // rendered bodies so matching types can share an alias across tools.
+            if let Some((_, existing)) = named.iter().find(|(name, _)| name == title) {
+                if existing != body {
+                    return Some(());
+                }
+            } else {
+                named.push((title.to_owned(), body.to_owned()));
+            }
+            self.text.truncate(start);
+            self.write(title)?;
+        }
+        Some(())
     }
 }
 
@@ -2088,8 +2666,8 @@ mod tests {
                 }
             }),
         };
-        let declaration = describe(&tool);
-        assert!(declaration.contains("read_record(args: {"));
+        let declaration = inline_declaration(&tool);
+        assert!(declaration.contains(r#"tools["read-record"](args: {"#));
         for field in [
             "\"amount\": number",
             "\"cycle\"?: unknown",
@@ -3896,6 +4474,313 @@ mod tests {
     }
 
     #[test]
+    fn api_renders_tool_signatures() {
+        let reply = run(r#"text(await api("echo"));"#, None);
+        let output = reply.outcome.tool_content();
+        assert!(!reply.outcome.is_error(), "{output}");
+        assert!(output.contains("tools.echo(args:"), "{output}");
+        assert!(output.contains("Promise<unknown>"), "{output}");
+    }
+
+    #[test]
+    fn output_types_render_composed_schemas() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "nullable": {"type": ["object", "null"], "properties": {"ok": {"type": "boolean"}}},
+                "choices": {"items": {"oneOf": [{"type": "string"}, {"type": "null"}, {"type": "string"}]}},
+                "rows": {"type": "array", "items": {"allOf": [
+                    {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                    {"enum": ["ready", "queued"]},
+                    {}
+                ]}},
+                "lookup": {"additionalProperties": {"type": ["integer", "null"]}},
+                "literals": {"type": "array", "items": {"const": "a | b & c"}}
+            }
+        });
+        assert_eq!(
+            render_type(&schema, true, None),
+            concat!(
+                "{ nullable?: { ok?: boolean } | null; choices?: (string | null)[]; ",
+                r#"rows?: ((string | null) & ("ready" | "queued"))[]; "#,
+                r#"lookup?: Record<string, number | null>; literals?: "a | b & c"[] }"#,
+            )
+        );
+    }
+
+    #[test]
+    fn output_types_keep_constraints_alongside_references_and_composition() {
+        let schema = json!({
+            "properties": {
+                "all": {
+                    "type": "object",
+                    "properties": {"id": {"type": "string"}},
+                    "required": ["id"],
+                    "allOf": [{"type": "object", "properties": {"active": {"type": "boolean"}}, "required": ["active"]}]
+                },
+                "either": {"type": ["string", "null"], "anyOf": [{"const": "ready"}, {"type": "null"}]},
+                "ref": {
+                    "$ref": "#/$defs/NullableResult",
+                    "properties": {"cursor": {"type": "string"}},
+                    "required": ["cursor"]
+                },
+                "requiredOnly": {"$ref": "#/$defs/NullableResult", "required": ["items"]},
+                "refEnum": {"$ref": "#/$defs/Text", "enum": ["ready", "queued"]},
+                "unknown": {"allOf": [{}], "type": "integer"}
+            },
+            "$defs": {
+                "NullableResult": {
+                    "type": ["object", "null"],
+                    "properties": {"items": {"type": "array", "items": {"type": "string"}}}
+                },
+                "Text": {"type": "string"}
+            }
+        });
+        assert_eq!(
+            render_type(&schema, true, None),
+            concat!(
+                "{ all?: { active: boolean } & { id: string }; ",
+                r#"either?: ("ready" | null) & (string | null); "#,
+                "ref?: ({ items?: string[] } | null) & ({ cursor: string } | null | boolean | number | string | unknown[]); ",
+                "requiredOnly?: ({ items?: string[] } | null) & ({ items: unknown } | null | boolean | number | string | unknown[]); ",
+                r#"refEnum?: string & ("ready" | "queued"); unknown?: number }"#,
+            )
+        );
+    }
+
+    #[test]
+    fn output_compositions_keep_kind_specific_values_and_item_constraints() {
+        let schema = json!({
+            "properties": {
+                "text": {"type": "string", "allOf": [{"required": ["id"]}]},
+                "array": {"allOf": [
+                    {"type": "array"},
+                    {"properties": {"flag": {"type": "boolean"}}, "items": {"type": "string"}}
+                ]},
+                "reference": {"$ref": "#/$defs/Properties", "const": null},
+                "mixed": {"type": ["object", "array"], "items": {"type": "integer"}},
+                "nested": {"allOf": [
+                    {"type": "object", "properties": {"value": {"required": ["id"]}}, "required": ["value"]},
+                    {"type": "object", "properties": {"value": {"type": "string"}}, "required": ["value"]}
+                ]}
+            },
+            "$defs": {"Properties": {"properties": {"id": {"type": "string"}}}}
+        });
+        assert_eq!(
+            render_type(&schema, true, None),
+            concat!(
+                "{ text?: ({ id: unknown } | null | boolean | number | string | unknown[]) & string; ",
+                "array?: unknown[] & ({ flag?: boolean } & Record<string, unknown> | null | boolean | number | string | string[]); ",
+                "reference?: ({ id?: string } | null | boolean | number | string | unknown[]) & null; ",
+                "mixed?: object & Record<string, unknown> | number[]; ",
+                "nested?: { value: { id: unknown } | null | boolean | number | string | unknown[] } & { value: string } }",
+            )
+        );
+    }
+
+    #[test]
+    fn output_types_widen_index_signatures_to_cover_fixed_fields() {
+        let schema = json!({
+            "properties": {
+                "mixed": {
+                    "title": "Mixed",
+                    "properties": {"label": {"type": "string"}, "count": {"type": "integer"}, "copies": {"type": "integer"}},
+                    "required": ["label"],
+                    "additionalProperties": {"type": ["boolean", "null"]}
+                },
+                "untyped": {"properties": {"metadata": {}}, "additionalProperties": {"type": "boolean"}},
+                "closed": {"properties": {"label": {"type": "string"}}, "additionalProperties": false}
+            }
+        });
+        let mut aliases = NamedTypes::new();
+        assert_eq!(
+            render_type(&schema, true, Some(&mut aliases)),
+            "{ mixed?: Mixed; untyped?: { metadata?: unknown; [key: string]: unknown }; closed?: { label?: string } }"
+        );
+        assert_eq!(
+            aliases,
+            vec![(
+                "Mixed".into(),
+                "{ label: string; count?: number; copies?: number; [key: string]: boolean | null | string | number | undefined }".into(),
+            )]
+        );
+    }
+
+    #[test]
+    fn output_aliases_inline_keywords_and_renderer_type_names() {
+        let fields: serde_json::Map<String, Value> =
+            ["string", "class", "Promise", "Record", "Array", "$Valid"]
+                .into_iter()
+                .map(|title| {
+                    (
+                        title.into(),
+                        json!({"title": title, "properties": {"value": {"type": "number"}}}),
+                    )
+                })
+                .collect();
+        let schema = json!({"properties": fields});
+        let mut aliases = NamedTypes::new();
+        let output = render_type(&schema, true, Some(&mut aliases));
+        assert_eq!(
+            aliases,
+            vec![("$Valid".to_owned(), "{ value?: number }".to_owned())]
+        );
+        for title in ["string", "class", "Promise", "Record", "Array"] {
+            assert!(
+                output.contains(&format!("{title}?: {{ value?: number }}")),
+                "{output}"
+            );
+        }
+        assert!(output.contains("$Valid?: $Valid"), "{output}");
+    }
+
+    #[tokio::test]
+    async fn discovery_renders_exact_callable_keys_for_colliding_aliases() {
+        struct CollidingTools {
+            has_mcp_builtin: bool,
+        }
+
+        #[async_trait::async_trait]
+        impl ToolHost for CollidingTools {
+            fn cancellation_safe_calls(&self) -> bool {
+                true
+            }
+
+            fn tools(&self) -> Vec<ToolSpec> {
+                [
+                    "foo-bar",
+                    "foo_bar",
+                    "3d",
+                    "standalone-tool",
+                    "ambiguous-tool",
+                    "ambiguous.tool",
+                    "mcp__builtin__list",
+                    "mcp__other__builtin",
+                ]
+                .into_iter()
+                .filter(|name| self.has_mcp_builtin || *name != "mcp__builtin__list")
+                .map(|name| ToolSpec {
+                    name: name.into(),
+                    description: String::new(),
+                    parameters: json!({"type": "object"}),
+                })
+                .collect()
+            }
+
+            fn script_output_schemas(&self) -> BTreeMap<String, Arc<Value>> {
+                BTreeMap::from([
+                    ("foo-bar".into(), Arc::new(json!({"type": "string"}))),
+                    ("foo_bar".into(), Arc::new(json!({"type": "integer"}))),
+                ])
+            }
+
+            async fn call(&self, name: &str, _arguments: Value) -> Outcome {
+                if name == "foo_bar" {
+                    return Outcome::Structured {
+                        data: json!(7),
+                        attachments: vec![],
+                    };
+                }
+                Outcome::Succeeded(name.into())
+            }
+        }
+
+        for has_mcp_builtin in [false, true] {
+            let fixture = Arc::new(CollidingTools { has_mcp_builtin });
+            let script = ScriptTool {
+                timeout: Some(Duration::from_secs(2)),
+            };
+            let only = !has_mcp_builtin;
+            let codemode = Codemode {
+                only,
+                ..Codemode::default()
+            };
+            let mut request = ModelRequest {
+                model: "fixture".into(),
+                messages: Vec::new(),
+                tools: std::iter::once(script.spec())
+                    .chain(fixture.tools())
+                    .collect(),
+                max_output_tokens: 16,
+            };
+            codemode
+                .before_request(
+                    &mut pi_rs_core::ContextRequest::new(&mut request),
+                    RequestPurpose::Turn,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(request.tools.len() == 1, only);
+            let help = &request.tools[0].description;
+            for callable in [r#"tools["foo-bar"]"#, "tools.foo_bar", r#"tools["3d"]"#] {
+                assert_eq!(
+                    help.matches(&format!("{callable}(args:")).count(),
+                    1,
+                    "{help}"
+                );
+            }
+
+            let reply = script.invoke_transaction(
+                json!({"code": r#"
+                    const hyphen = await api("foo-bar");
+                    const underscore = await api("foo_bar");
+                    const all = await api({namespace: "builtin"});
+                    const hyphenCall = 'tools["foo-bar"](args:';
+                    const underscoreCall = 'tools.foo_bar(args:';
+                    if (!hyphen.includes(hyphenCall) || hyphen.includes(underscoreCall)) throw new Error(hyphen);
+                    if (!underscore.includes(underscoreCall) || underscore.includes(hyphenCall)) throw new Error(underscore);
+                    if (!all.includes(hyphenCall) || !all.includes(underscoreCall) || !all.includes('tools["3d"](args:')) {
+                        throw new Error(all);
+                    }
+                    const hasMcp = ALL_TOOLS.some(tool => tool.name === "mcp__builtin__list");
+                    for (const selector of ["mcp__builtin", {namespace: "mcp__builtin"}, {namespace: "MCP__Builtin"}]) {
+                        const mcp = await api(selector);
+                        if (mcp.includes(hyphenCall) || mcp.includes("tools.mcp__other__builtin(") ||
+                            mcp.includes("tools.mcp__builtin__list(") !== hasMcp ||
+                            mcp.startsWith("// no namespace or tool named") === hasMcp) {
+                            throw new Error(mcp);
+                        }
+                    }
+                    if (all.includes("tools.mcp__builtin__list(")) throw new Error(all);
+                    const loose = await api("other.builtin");
+                    if (!loose.includes("tools.mcp__other__builtin(")) throw new Error(loose);
+                    for (const [key, callee, output] of [
+                        ["foo-bar", hyphenCall, "string"],
+                        ["foo_bar", underscoreCall, "number"],
+                        ["3d", 'tools["3d"](args:', "unknown"],
+                    ]) {
+                        const described = await describeTool(key);
+                        if (described?.name !== key ||
+                            !described.declaration.includes(callee) ||
+                            !described.declaration.endsWith(`Promise<${output}>;`)) {
+                            throw new Error(JSON.stringify(described));
+                        }
+                    }
+                    const alias = await describeTool("standalone_tool");
+                    if (alias?.name !== "standalone-tool" || !alias.declaration.includes('tools["standalone-tool"](') ||
+                        (await describeTool("ambiguous_tool")) !== undefined) {
+                        throw new Error("incorrect alias resolution");
+                    }
+                    const called = [await tools["foo-bar"](), await tools.foo_bar(), await tools["3d"]()];
+                    if (called.join(",") !== "foo-bar,7,3d") throw new Error(called.join(","));
+                    return "called exact keys";
+                "#}),
+                ToolContext {
+                    operation_id: Default::default(),
+                    cancellation: Default::default(),
+                },
+                None,
+                fixture,
+            )
+            .await;
+            let output = reply.outcome.tool_content();
+            assert!(!reply.outcome.is_error(), "{output}");
+            assert!(output.contains("called exact keys"), "{output}");
+        }
+    }
+
+    #[test]
     fn metadata_helpers_and_output_truncation_are_available() {
         let reply = run(
             "const found = await searchTools('reconciliation'); if (found[0]?.name !== 'echo') throw new Error('missing referenced tool'); const declaration = (await describeTool('echo')).declaration; if (!declaration.includes('string')) throw new Error('missing referenced type'); text(declaration); return (await describeNamespace('builtin')).tools.length;",
@@ -5438,19 +6323,24 @@ mod tests {
             tool("mcp__b__other", "b".into()),
             tool("read", "native".into()),
         ];
-        let cost = |index: usize| describe(&tools[index]).encode_utf16().count().div_ceil(4);
+        let cost = |index: usize| {
+            inline_declaration(&tools[index])
+                .encode_utf16()
+                .count()
+                .div_ceil(4)
+        };
         let unicode_budget = cost(4) + cost(2) + cost(3) + cost(1);
         assert_eq!(
             inline_declarations(&tools, unicode_budget),
             [4, 1, 2, 3]
-                .map(|index| describe(&tools[index]) + "\n")
+                .map(|index| inline_declaration(&tools[index]) + "\n")
                 .concat()
         );
         let first_round = cost(4) + cost(2) + cost(3);
         assert_eq!(
             inline_declarations(&tools, first_round),
             [4, 2, 3]
-                .map(|index| describe(&tools[index]) + "\n")
+                .map(|index| inline_declaration(&tools[index]) + "\n")
                 .concat()
         );
         assert!(inline_declarations(&tools, 0).is_empty());

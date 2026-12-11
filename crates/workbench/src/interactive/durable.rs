@@ -1,6 +1,6 @@
 //! The terminal view over the Durable companion's line-delimited RPC.
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashSet, VecDeque},
     ffi::OsString,
     io::{BufRead, BufReader, Read},
     process::{Child, ChildStdin, Command, Stdio},
@@ -662,6 +662,15 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
     if view.graphics.enabled() {
         images::query_cell_size()?;
     }
+    // Draw the first regular frame with the resolved palette. Repainting an
+    // already committed provisional frame would clear the terminal scrollback.
+    #[cfg(any(unix, windows))]
+    let wait_for_initial_colors = args.tui_mode == Some(TuiMode::Regular)
+        && terminal.colors.initial_started.is_some()
+        && (theme.uses_terminal_colors() || follows_terminal_appearance(args.theme_setting()));
+    #[cfg(not(any(unix, windows)))]
+    let wait_for_initial_colors = false;
+    let mut deferred_input = VecDeque::new();
     let mut dirty = true;
     let mut last_theme_check = Instant::now();
     let outcome = (|| -> Result<()> {
@@ -696,11 +705,23 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                 dirty |= expire_initial_terminal_colors(&terminal.colors, &mut theme);
             }
             terminal.update_progress(args.settings.terminal_progress() && conversation.busy())?;
-            if dirty {
+            let waiting_for_first_frame =
+                wait_for_initial_colors && crate::ui::theme::terminal_colors_pending();
+            if !waiting_for_first_frame
+                && (dirty || wait_for_initial_colors && !view.regular.started)
+            {
                 view.draw(&args, &theme, conversation.busy(), &keys)?;
             }
+            let event = if !waiting_for_first_frame && !deferred_input.is_empty() {
+                deferred_input.pop_front()
+            } else {
+                input.next(Duration::from_millis(32))?
+            };
             dirty = true;
-            match input.next(Duration::from_millis(32))? {
+            match event {
+                Some(event @ InputEvent::Event(_)) if waiting_for_first_frame => {
+                    deferred_input.push_back(event);
+                }
                 Some(InputEvent::Event(Event::Key(key))) if key.kind != KeyEventKind::Release => {
                     if let Some(action) = viewport_action(&keys, key, args.tui_mode) {
                         view.viewport.navigate(action);
