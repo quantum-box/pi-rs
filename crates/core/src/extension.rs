@@ -1,6 +1,9 @@
 use crate::runtime::time as platform_time;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, RwLock};
+use std::sync::{
+    Arc, RwLock,
+    atomic::{AtomicBool, Ordering},
+};
 
 use serde_json::Value;
 use uuid::Uuid;
@@ -945,17 +948,70 @@ pub enum ContextUserEdit {
 /// A host-owned record of mutable access, retained independently of the wrapper.
 #[derive(Clone, Default)]
 pub struct ContextAccess {
-    assistant_accessed: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    touched: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    user_edits: std::sync::Arc<std::sync::Mutex<Vec<ContextUserEdit>>>,
+    state: Arc<ContextAccessState>,
+    user_edits: Arc<std::sync::Mutex<Vec<ContextUserEdit>>>,
 }
+
+#[derive(Default)]
+struct ContextAccessState {
+    assistant_accessed: AtomicBool,
+    touched: AtomicBool,
+    system_appends: std::sync::Mutex<String>,
+}
+
 impl ContextAccess {
     pub fn assistant_accessed(&self) -> bool {
-        self.assistant_accessed
-            .load(std::sync::atomic::Ordering::Relaxed)
+        self.state.assistant_accessed.load(Ordering::Relaxed)
     }
     pub fn touched(&self) -> bool {
-        self.touched.load(std::sync::atomic::Ordering::Relaxed)
+        self.state.touched.load(Ordering::Relaxed)
+    }
+    pub(crate) fn system_content_append_only(
+        &self,
+        before: Option<&crate::Message>,
+        after: Option<&crate::Message>,
+    ) -> bool {
+        if before == after {
+            return true;
+        }
+        let (
+            Some(crate::Message::System { content: before }),
+            Some(crate::Message::System { content: after }),
+        ) = (before, after)
+        else {
+            return false;
+        };
+        // General access can invalidate assistant replay without editing the system
+        // text. Only the explicit append operations account for the changed suffix.
+        after.strip_prefix(before.as_str()).is_some_and(|suffix| {
+            suffix
+                == self
+                    .state
+                    .system_appends
+                    .lock()
+                    .expect("system appends")
+                    .as_str()
+        })
+    }
+    fn append_system_content(&self, messages: &mut [crate::Message], text: &str) -> bool {
+        let Some(crate::Message::System { content }) = messages.first_mut() else {
+            return false;
+        };
+        self.mark_safe();
+        self.state
+            .system_appends
+            .lock()
+            .expect("system appends")
+            .push_str(text);
+        content.push_str(text);
+        true
+    }
+    fn system_content_mut<'a>(&self, messages: &'a mut [crate::Message]) -> Option<&'a mut String> {
+        self.mark_safe();
+        match messages.first_mut() {
+            Some(crate::Message::System { content }) => Some(content),
+            _ => None,
+        }
     }
     pub fn user_edits(&self) -> Vec<ContextUserEdit> {
         self.user_edits.lock().expect("context edits").clone()
@@ -973,13 +1029,11 @@ impl ContextAccess {
         Ok(())
     }
     fn mark_safe(&self) {
-        self.touched
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.state.touched.store(true, Ordering::Relaxed);
     }
     fn mark_assistant(&self) {
         self.mark_safe();
-        self.assistant_accessed
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.state.assistant_accessed.store(true, Ordering::Relaxed);
     }
 }
 
@@ -1082,12 +1136,15 @@ impl<'a> ContextRequest<'a> {
         self.access.mark_safe();
         &mut self.request.tools
     }
+
+    /// Append text to the leading system message, preserving append intent on an empty prompt.
+    pub fn append_system_content(&mut self, text: &str) -> bool {
+        self.access
+            .append_system_content(&mut self.request.messages, text)
+    }
+
     pub fn system_content_mut(&mut self) -> Option<&mut String> {
-        self.access.mark_safe();
-        match self.request.messages.first_mut() {
-            Some(crate::Message::System { content }) => Some(content),
-            _ => None,
-        }
+        self.access.system_content_mut(&mut self.request.messages)
     }
 }
 impl std::ops::Deref for ContextRequest<'_> {
@@ -1124,12 +1181,13 @@ impl<'a> ContextMessages<'a> {
     pub fn remove_user(&mut self, index: usize) -> ExtensionResult<crate::Message> {
         remove_context_user(self.messages, &self.access, index)
     }
+    /// Append text to the leading system message, preserving append intent on an empty prompt.
+    pub fn append_system_content(&mut self, text: &str) -> bool {
+        self.access.append_system_content(self.messages, text)
+    }
+
     pub fn system_content_mut(&mut self) -> Option<&mut String> {
-        self.access.mark_safe();
-        match self.messages.first_mut() {
-            Some(crate::Message::System { content }) => Some(content),
-            _ => None,
-        }
+        self.access.system_content_mut(self.messages)
     }
 }
 impl std::ops::Deref for ContextMessages<'_> {

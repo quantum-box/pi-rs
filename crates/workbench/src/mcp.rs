@@ -1289,12 +1289,11 @@ impl Extension for McpExtension {
         _: Option<&pi_rs::ExtensionState>,
     ) -> pi_rs::ExtensionResult<pi_rs::ContextChange> {
         if !self.description.is_empty()
-            && let Some(content) = request.system_content_mut()
-        {
-            content.push_str(&format!(
+            && request.append_system_content(&format!(
                 "\n\nMCP server {}: {}",
                 self.server_name, self.description
-            ));
+            ))
+        {
             return Ok(pi_rs::ContextChange::Changed);
         }
         Ok(pi_rs::ContextChange::Unchanged)
