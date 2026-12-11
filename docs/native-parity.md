@@ -1318,6 +1318,19 @@ or replacements over 256 KiB. The terminal's Markdown renderer processes
 Mermaid blocks after the extension chain. The persisted message and model
 context retain their original content.
 
+Extensions can also opt in to the fallback Markdown of visible custom
+messages. Rust extensions implement `handles_custom_markdown_transform` and
+`transform_custom_markdown` with a dedicated `CustomMarkdownTransformContext`.
+The normal Rust hook and its message type enum keep their existing signatures.
+Executable extensions advertise `custom_markdown_transform_hook` and receive
+the existing `transform_markdown` request with `messageType: "custom"`.
+The opt-in is independent of the existing user, assistant and thinking hook.
+The terminal first tries the renderer registered for the custom type. When it
+falls back to Markdown, the same bounded chain receives the joined text blocks
+and content width. Live callbacks omit journal metadata. Reopened history
+supplies the journal ID and timestamp. The fallback body keeps the custom
+message theme. The journal and model context retain the original content.
+
 ### Terminal and native-extension checkpoint
 
 The current implementation passed 41 workspace tests with all features, plus

@@ -1823,6 +1823,20 @@ pub trait Extension: Send + Sync {
         Ok(None)
     }
 
+    /// Opt in to display-only transformations of fallback custom-message Markdown.
+    fn handles_custom_markdown_transform(&self) -> bool {
+        false
+    }
+
+    /// Transform the fallback body of a visible custom message for display.
+    async fn transform_custom_markdown(
+        &self,
+        _markdown: &str,
+        _context: &crate::CustomMarkdownTransformContext,
+    ) -> ExtensionResult<Option<String>> {
+        Ok(None)
+    }
+
     /// Opt in to observing HTTP metadata before consuming a provider response body.
     fn handles_after_provider_response(&self) -> bool {
         false
@@ -2594,14 +2608,16 @@ impl Registry {
 
     /// Snapshot Markdown transformers in extension load order.
     pub fn markdown_transformers(&self) -> crate::MarkdownTransformers {
-        crate::MarkdownTransformers {
-            extensions: self
-                .extensions
-                .iter()
-                .filter(|extension| extension.handles_markdown_transform())
-                .cloned()
-                .collect(),
+        let mut transformers = crate::MarkdownTransformers::default();
+        for extension in &self.extensions {
+            if extension.handles_markdown_transform() {
+                transformers.extensions.push(extension.clone());
+            }
+            if extension.handles_custom_markdown_transform() {
+                transformers.custom_extensions.push(extension.clone());
+            }
         }
+        transformers
     }
 
     /// Whether a registered extension without a source path is a host built-in.
