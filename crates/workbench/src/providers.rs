@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use pi_rs::anthropic::Anthropic;
 use pi_rs::google::Google;
-use pi_rs::ollama::{ModelDetails, Ollama};
+use pi_rs::ollama::{LlamaTemplateThinking, ModelDetails, Ollama};
 use pi_rs::{CacheRetention, Error, Model, ModelRequest, ModelStream, Result};
 use reqwest::header::HeaderMap;
 use serde_json::json;
@@ -691,6 +691,48 @@ impl Deferred {
     }
 }
 
+fn llama_template_thinking(
+    args: &Cli,
+    selected_level: Option<&str>,
+) -> BTreeMap<String, LlamaTemplateThinking> {
+    let endpoint = args.model_endpoint_for(&args.provider, Some(&args.model));
+    let Some(catalog) = args
+        .llama_chat_catalog
+        .as_ref()
+        .filter(|catalog| catalog.matches(args, &args.provider, endpoint))
+    else {
+        return BTreeMap::new();
+    };
+    catalog
+        .models
+        .iter()
+        .filter(|(id, model)| {
+            model.reasoning()
+                && args.model_endpoint_for(&args.provider, Some(id)) == endpoint
+                && args.model_profiles.model_adapter(&args.provider, id) == Adapter::ChatCompletions
+        })
+        .map(|(id, model)| {
+            let other_levels;
+            let level = if id == &args.model {
+                selected_level
+            } else {
+                other_levels = model.thinking_levels();
+                selected_level.map(|level| super::thinking::clamp(level, &other_levels))
+            };
+            let thinking = if let Some(efforts) = model.thinking_efforts() {
+                let active = efforts.active_effort(level);
+                LlamaTemplateThinking::Effort {
+                    enabled: active.is_some(),
+                    effort: active.or_else(|| efforts.off_effort()).map(str::to_owned),
+                }
+            } else {
+                LlamaTemplateThinking::Binary(level.is_some_and(|level| level != "off"))
+            };
+            (id.clone(), thinking)
+        })
+        .collect()
+}
+
 impl Client {
     pub(super) fn uses_final_strict_policy(&self) -> bool {
         match self {
@@ -955,6 +997,7 @@ impl Client {
     ) -> Result<Option<(Client, Option<String>)>> {
         let (mut client, mut headers) = self.resolve_affinity_headers().await?;
         client = match client {
+            Self::Ollama(client) => Self::Ollama(client.for_request_model(model)),
             Self::PiMessages(client) => Self::PiMessages(client.prepare_context(model).await?),
             Self::Bedrock(client) => {
                 let client = client.bind_reasoning_model(model);
@@ -1538,11 +1581,14 @@ impl Client {
                 let compatibility = args
                     .model_profiles
                     .chat_compatibility(&args.provider, configured.as_ref());
-                let reasoning = super::thinking::adopted_reasoning(args);
-                let compatibility = if args.uses_llama_chat_router() && reasoning == Some(true) {
-                    compatibility.with_qwen_chat_template()
+                let (client, reasoning) = if args.uses_llama_chat_router() {
+                    (
+                        client
+                            .with_llama_template_thinking(llama_template_thinking(args, thinking)),
+                        Some(false),
+                    )
                 } else {
-                    compatibility
+                    (client, super::thinking::adopted_reasoning(args))
                 };
                 let default_mistral_strict =
                     mistral && compatibility.supports_strict_mode().is_none();

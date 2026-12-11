@@ -322,16 +322,25 @@ fn configured_llama_chat_router_uses_router_catalog_and_preserves_offline_metada
                 let (socket, _) = read_llama_request(&listener, deadline, line, "llama-fixture");
                 reply_to_llama_request(socket, "application/json", &response.to_string());
             }
-            let (mut socket, _) = read_llama_request(
-                &listener,
-                deadline,
+            let mut routes = vec![
                 "GET /gateway/props?model=org%2Fchat%3Fx%26y%3D%2B+gguf&autoload=false HTTP/1.1",
-                "llama-fixture",
-            );
-            if let Some(template) = template {
-                reply_to_llama_request(socket, "application/json", &template.to_string());
-            } else {
-                write!(socket.get_mut(), "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                "GET /gateway/props?model=asleep&autoload=false HTTP/1.1",
+            ];
+            while !routes.is_empty() {
+                let (index, mut socket, _) =
+                    read_llama_request_one_of(&listener, deadline, &routes, "llama-fixture");
+                let route = routes.swap_remove(index);
+                if route.contains("model=asleep") {
+                    reply_to_llama_request(
+                        socket,
+                        "application/json",
+                        r#"{"chat_template":"plain"}"#,
+                    );
+                } else if let Some(template) = &template {
+                    reply_to_llama_request(socket, "application/json", &template.to_string());
+                } else {
+                    write!(socket.get_mut(), "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                }
             }
         }
         listener
@@ -595,6 +604,11 @@ fn llama_rpc_levels_refresh_a_known_model_that_finishes_sleeping() {
         )
     };
     catalog("sleeping");
+    reply_to_llama_request(
+        request("GET /router/props?model=chat&autoload=false HTTP/1.1"),
+        "application/json",
+        r#"{"chat_template":"plain"}"#,
+    );
 
     let mut stdin = rpc.stdin.take().unwrap();
     writeln!(
@@ -625,6 +639,148 @@ fn llama_rpc_levels_refresh_a_known_model_that_finishes_sleeping() {
     assert_eq!(std::fs::read(&cache).unwrap(), sleeping);
 }
 
+#[test]
+fn live_llama_rpc_uses_the_worker_effective_thinking_level() {
+    use serde_json::{Value, json};
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    for effective in ["low", "high"] {
+        let home = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}/router/v1", listener.local_addr().unwrap());
+        let mut rpc = llama_fixture_command(env!("CARGO_BIN_EXE_pi"), home.path())
+            .env("LLAMA_BASE_URL", endpoint)
+            .env("LLAMA_API_KEY", "router-fixture")
+            .args([
+                "--provider",
+                "llama.cpp",
+                "--model",
+                "chat",
+                "--thinking",
+                "off",
+                "--mode",
+                "rpc",
+                "--no-approve",
+                "--no-tools",
+                "--no-extensions",
+                "--no-mcp",
+                "--model-timeout-secs",
+                "30",
+            ])
+            .arg("--session")
+            .arg(home.path().join("session.jsonl"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = rpc.stdin.take().unwrap();
+        let stdout = rpc.stdout.take().unwrap();
+        let (events, incoming) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let event: Value = serde_json::from_str(&line.unwrap()).unwrap();
+                if events.send(event).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut send = |event: Value| {
+            writeln!(stdin, "{event}").unwrap();
+            stdin.flush().unwrap();
+        };
+        let wait = |description: &str, matches: &dyn Fn(&Value) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                let event = incoming
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap_or_else(|error| panic!("did not receive {description}: {error}"));
+                if matches(&event) {
+                    break event;
+                }
+            }
+        };
+        let deadline = || Instant::now() + Duration::from_secs(15);
+        let models = "GET /router/models HTTP/1.1";
+        let chat = "POST /router/v1/chat/completions HTTP/1.1";
+        let key = "router-fixture";
+        let reply_catalog = |socket, level| {
+            reply_to_llama_request(
+                socket,
+                "application/json",
+                r#"{"data":[{"id":"chat","context_length":8192,"status":{"value":"loaded"}}]}"#,
+            );
+            let props = read_llama_request(
+                &listener,
+                deadline(),
+                "GET /router/props?model=chat&autoload=false HTTP/1.1",
+                key,
+            )
+            .0;
+            reply_to_llama_request(
+                props,
+                "application/json",
+                &json!({"chat_template_caps":{"reasoning_effort_levels":[level]}}).to_string(),
+            );
+        };
+
+        send(json!({"type":"prompt","id":"prompt","message":"First turn"}));
+        let first = loop {
+            let (route, socket, body) =
+                read_llama_request_one_of(&listener, deadline(), &[models, chat], key);
+            if route == 1 {
+                assert_eq!(
+                    body["chat_template_kwargs"],
+                    json!({"enable_thinking":false})
+                );
+                break socket;
+            }
+            reply_catalog(socket, "high");
+        };
+        send(json!({"type":"set_thinking_level","id":"thinking","level":"high"}));
+        reply_catalog(
+            read_llama_request(&listener, deadline(), models, key).0,
+            "high",
+        );
+        reply_catalog(
+            read_llama_request(&listener, deadline(), models, key).0,
+            effective,
+        );
+        let changed = wait("thinking change", &|event| {
+            event["type"] == "thinking_level_changed"
+        });
+        assert_eq!(changed["level"], effective, "{changed}");
+        let result = wait("thinking response", &|event| event["id"] == "thinking");
+        assert_eq!(result["success"], true, "{result}");
+        assert_eq!(result["data"]["level"], effective, "{result}");
+        send(json!({"type":"get_state","id":"state"}));
+        let state = wait("state", &|event| event["id"] == "state");
+        assert_eq!(state["data"]["thinkingLevel"], effective, "{state}");
+        send(json!({"type":"follow_up","id":"next","message":"Second turn"}));
+        let queued = wait("queued follow-up", &|event| event["id"] == "next");
+        assert_eq!(queued["success"], true, "{queued}");
+        reply_to_llama_request(first, "text/event-stream", LLAMA_FIXTURE_COMPLETION);
+        let (second, body) = read_llama_request(&listener, deadline(), chat, key);
+        assert_eq!(
+            body["chat_template_kwargs"],
+            json!({"enable_thinking":true,"reasoning_effort":effective})
+        );
+        assert!(body.get("reasoning_effort").is_none(), "{body}");
+        reply_to_llama_request(second, "text/event-stream", LLAMA_FIXTURE_COMPLETION);
+        let ended = wait("completed prompt", &|event| event["type"] == "agent_end");
+        assert!(ended.get("error").is_none(), "{ended}");
+        send(json!({"type":"shutdown","id":"shutdown"}));
+        let shutdown = wait("shutdown", &|event| event["id"] == "shutdown");
+        assert_eq!(shutdown["success"], true, "{shutdown}");
+        drop(stdin);
+        assert!(rpc.wait().unwrap().success());
+        reader.join().unwrap();
+    }
+}
+
 const LLAMA_FIXTURE_COMPLETION: &str = concat!(
     "data: {\"id\":\"fixture\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Fixture answer\"},\"finish_reason\":null}]}\n\n",
     "data: {\"id\":\"fixture\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
@@ -637,12 +793,30 @@ fn read_llama_request(
     expected: &str,
     expected_key: &str,
 ) -> (std::io::BufReader<std::net::TcpStream>, serde_json::Value) {
+    let (_, socket, body) =
+        read_llama_request_one_of(listener, deadline, &[expected], expected_key);
+    (socket, body)
+}
+
+fn read_llama_request_one_of(
+    listener: &std::net::TcpListener,
+    deadline: std::time::Instant,
+    expected: &[&str],
+    expected_key: &str,
+) -> (
+    usize,
+    std::io::BufReader<std::net::TcpStream>,
+    serde_json::Value,
+) {
     use std::io::{BufRead, Read};
 
-    let mut socket = accept_llama_request(listener, deadline, expected);
+    let mut socket = accept_llama_request(listener, deadline, &expected.join(" or "));
     let mut line = String::new();
     socket.read_line(&mut line).unwrap();
-    assert_eq!(line.trim_end(), expected);
+    let route = expected
+        .iter()
+        .position(|route| *route == line.trim_end())
+        .unwrap_or_else(|| panic!("unexpected request {line:?}, expected {expected:?}"));
     let mut length = 0;
     let mut auth = None;
     loop {
@@ -667,7 +841,7 @@ fn read_llama_request(
     } else {
         serde_json::from_slice(&bytes).unwrap()
     };
-    (socket, body)
+    (route, socket, body)
 }
 
 fn reply_to_llama_request(
@@ -682,6 +856,109 @@ fn reply_to_llama_request(
         body.len()
     )
     .unwrap();
+}
+
+#[test]
+fn llama_chat_dispatch_applies_reported_template_efforts() {
+    use serde_json::json;
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    let home = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}/router/v1", listener.local_addr().unwrap());
+    let props = |levels| json!({"chat_template_caps":{"reasoning_effort_levels":levels}});
+    let cases = [
+        (
+            Some(props(json!(["xhigh", "none", "minimal"]))),
+            "high",
+            Some(json!({"enable_thinking":true,"reasoning_effort":"xhigh"})),
+        ),
+        (
+            None,
+            "off",
+            Some(json!({"enable_thinking":false,"reasoning_effort":"none"})),
+        ),
+        (
+            Some(props(json!(["low"]))),
+            "off",
+            Some(json!({"enable_thinking":false})),
+        ),
+        (
+            Some(props(json!(["none", "unknown", "HIGH"]))),
+            "high",
+            None,
+        ),
+        (
+            Some(json!({
+                "chat_template":"{{ enable_thinking }}",
+                "chat_template_caps":{"reasoning_effort_levels":["none"]}
+            })),
+            "medium",
+            Some(json!({"enable_thinking":true,"preserve_thinking":true})),
+        ),
+    ];
+    let server_cases = cases.clone();
+    let router = std::thread::spawn(move || {
+        for (props, _, expected) in server_cases {
+            let deadline = Instant::now() + Duration::from_secs(12);
+            let request = |line| read_llama_request(&listener, deadline, line, "router-fixture");
+            if let Some(props) = props {
+                reply_to_llama_request(
+                    request("GET /router/models HTTP/1.1").0,
+                    "application/json",
+                    r#"{"data":[{"id":"chat","status":{"value":"sleeping"}}]}"#,
+                );
+                reply_to_llama_request(
+                    request("GET /router/props?model=chat&autoload=false HTTP/1.1").0,
+                    "application/json",
+                    &props.to_string(),
+                );
+            }
+            let (socket, body) = request("POST /router/v1/chat/completions HTTP/1.1");
+            assert_eq!(body["model"], "chat");
+            assert_eq!(
+                body.get("chat_template_kwargs"),
+                expected.as_ref(),
+                "{body}"
+            );
+            assert!(body.get("reasoning_effort").is_none(), "{body}");
+            reply_to_llama_request(socket, "text/event-stream", LLAMA_FIXTURE_COMPLETION);
+        }
+    });
+    for (props, level, _) in cases {
+        let mut command = llama_fixture_command(env!("CARGO_BIN_EXE_pi"), home.path());
+        command
+            .env("LLAMA_BASE_URL", &endpoint)
+            .env("LLAMA_API_KEY", "router-fixture")
+            .args([
+                "--provider",
+                "llama.cpp",
+                "--model",
+                "chat",
+                "--thinking",
+                level,
+                "--no-session",
+                "--no-approve",
+                "--no-tools",
+                "--no-extensions",
+                "--no-mcp",
+                "--print",
+                "--model-timeout-secs",
+                "5",
+            ]);
+        if props.is_none() {
+            command.arg("--offline");
+        }
+        let output = command.arg("Say hello").output().unwrap();
+        assert!(output.status.success(), "{level}: {output:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "Fixture answer"
+        );
+    }
+    router.join().unwrap();
 }
 
 #[test]
@@ -728,17 +1005,27 @@ fn llama_chat_dispatch_uses_the_bound_credential_and_model_limits() {
             }]})
             .to_string(),
         );
-        let (socket, _) = read_llama_request(
-            &listener,
-            deadline,
-            "GET /gateway/props?model=fixture-chat&autoload=false HTTP/1.1",
-            "router-fixture",
-        );
-        reply_to_llama_request(
-            socket,
-            "application/json",
-            &json!({"chat_template":"{% if enable_thinking %}"}).to_string(),
-        );
+        let mut probes = vec![
+            (
+                "GET /gateway/props?model=fixture-chat&autoload=false HTTP/1.1",
+                "{% if enable_thinking %}",
+            ),
+            (
+                "GET /gateway/props?model=zz-other&autoload=false HTTP/1.1",
+                "plain",
+            ),
+        ];
+        while !probes.is_empty() {
+            let routes: Vec<_> = probes.iter().map(|(route, _)| *route).collect();
+            let (index, socket, _) =
+                read_llama_request_one_of(&listener, deadline, &routes, "router-fixture");
+            let (_, template) = probes.swap_remove(index);
+            reply_to_llama_request(
+                socket,
+                "application/json",
+                &json!({"chat_template":template}).to_string(),
+            );
+        }
         for (model, thinking) in [
             ("fixture-chat", Some(true)),
             ("fixture-chat", Some(true)),
@@ -1166,6 +1453,7 @@ fn check_llama_worker_switch(mode: LlamaWorkerSwitch) {
         let (socket, _) = request("GET /router/models HTTP/1.1", "router-fixture");
         if known_loaded {
             catalog(socket, "initial-model", 1024, "sleeping");
+            reply_props(request_props("initial-model"), "plain");
         } else {
             catalog(socket, "initial-model", 8192, "loaded");
             reply_props(request_props("initial-model"), "plain");
@@ -1381,13 +1669,11 @@ fn check_llama_worker_switch(mode: LlamaWorkerSwitch) {
             let unavailable = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
             if let Some(state) = state {
                 catalog(discovery, target, 1024, state);
-                if state == "loaded" {
-                    let mut props = request_props(target);
-                    if let Some(template) = template {
-                        reply_props(props, template);
-                    } else {
-                        props.get_mut().write_all(unavailable).unwrap();
-                    }
+                let mut props = request_props(target);
+                if let Some(template) = template {
+                    reply_props(props, template);
+                } else {
+                    props.get_mut().write_all(unavailable).unwrap();
                 }
             } else {
                 discovery.get_mut().write_all(unavailable).unwrap();
