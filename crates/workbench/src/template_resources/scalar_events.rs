@@ -1,4 +1,4 @@
-//! Inspect scalar syntax after serde_yaml has accepted the frontmatter.
+//! Use libyaml syntax information alongside serde_yaml validation.
 use std::collections::HashMap;
 use std::ffi::CStr;
 use std::marker::PhantomData;
@@ -10,7 +10,9 @@ use pi_rs::{Error, Result};
 use regex::Regex;
 use unsafe_libyaml as unsafe_yaml;
 
+mod anchors;
 mod tab_indent;
+pub(super) use anchors::normalize_anchors;
 pub(super) use tab_indent::repair_implicit_tab_indent;
 
 // YAML 1.2 core numeric spellings used by Pi's yaml parser. Match syntax
@@ -79,6 +81,9 @@ impl<'input> Parser<'input> {
                 raw,
                 input: PhantomData,
             };
+            // Match serde_yaml's UTF-8 mode. Encoding autodetection skips an
+            // initial BOM before the scanner can count it in source marks.
+            unsafe_yaml::yaml_parser_set_encoding(raw, unsafe_yaml::YAML_UTF8_ENCODING);
             unsafe_yaml::yaml_parser_set_input_string(raw, input.as_ptr(), input.len() as u64);
             Some(parser)
         }
@@ -125,24 +130,21 @@ fn inspect<'input>(
     input: &'input str,
 ) -> Result<Option<[Option<Adjustment<'input>>; 2]>> {
     use unsafe_yaml::*;
-    // Autodetection omits an initial BOM from libyaml's byte marks.
-    let syntax = input.strip_prefix('\u{feff}').unwrap_or(input);
     let mut incomplete = false;
     let mut depth = 0;
     let mut root_mapping = false;
     let mut is_key = true;
     let mut field = None;
-    let mut legacy_field = None;
     let mut core_schema = true;
     let mut anchors = HashMap::new();
     let mut result = [None, None];
-    let mut legacy_result = [None, None];
-    let mut redefined_anchor = false;
     loop {
         let Some(event) = parser.next_event() else {
             return Ok(None);
         };
         let raw = &event.0;
+        // SAFETY: union members follow the event tag, and strings remain live
+        // until the event is dropped at the end of this iteration.
         let (scalar, starts_collection) = unsafe {
             match raw.type_ {
                 YAML_DOCUMENT_START_EVENT => {
@@ -150,11 +152,7 @@ fn inspect<'input>(
                     continue;
                 }
                 YAML_DOCUMENT_END_EVENT | YAML_STREAM_END_EVENT => {
-                    return Ok((!incomplete).then_some(if redefined_anchor {
-                        legacy_result
-                    } else {
-                        result
-                    }));
+                    return Ok((!incomplete).then_some(result));
                 }
                 YAML_MAPPING_END_EVENT | YAML_SEQUENCE_END_EVENT => {
                     depth -= 1;
@@ -170,12 +168,10 @@ fn inspect<'input>(
                         raw.data.sequence_start.anchor
                     };
                     if !anchor.is_null() {
-                        redefined_anchor |= anchors
-                            .insert(
-                                CStr::from_ptr(anchor.cast()).to_bytes().to_vec(),
-                                Scalar::default(),
-                            )
-                            .is_some();
+                        anchors.insert(
+                            CStr::from_ptr(anchor.cast()).to_bytes().to_vec(),
+                            Scalar::default(),
+                        );
                     }
                     (Scalar::default(), true)
                 }
@@ -198,13 +194,18 @@ fn inspect<'input>(
                 YAML_SCALAR_EVENT => {
                     let data = raw.data.scalar;
                     let span = raw.start_mark.index as usize..raw.end_mark.index as usize;
-                    let block = matches!(
+                    // Parser::new sets UTF-8 explicitly. Its marks include an
+                    // initial BOM and address this same input for both checks.
+                    let source = input.get(span.clone()).unwrap_or_else(|| {
+                        incomplete = true;
+                        ""
+                    });
+                    let header = matches!(
                         data.style,
                         YAML_LITERAL_SCALAR_STYLE | YAML_FOLDED_SCALAR_STYLE
-                    );
-                    let header = block
-                        .then(|| syntax.get(span.clone()).and_then(block_scalar_header))
-                        .flatten();
+                    )
+                    .then(|| block_scalar_header(source))
+                    .flatten();
                     if let Some((marker, _)) = header
                         && has_unseparated_header_comment(marker)
                     {
@@ -219,12 +220,6 @@ fn inspect<'input>(
                     )) else {
                         return Ok(None);
                     };
-                    let source = input.get(span).unwrap_or_else(|| {
-                        // Keep the old adjustment fallback, but finish checking
-                        // block syntax using the BOM-aware token coordinates.
-                        incomplete = true;
-                        ""
-                    });
                     let tag = if data.tag.is_null() {
                         None
                     } else {
@@ -253,33 +248,21 @@ fn inspect<'input>(
                     } else if tag.is_none() && core_schema && data.style == YAML_PLAIN_SCALAR_STYLE
                     {
                         plain_scalar_adjustment(source, text)
-                    } else if string_tag && block {
-                        let header = if syntax.len() == input.len() {
-                            header
-                        } else {
-                            block_scalar_header(source)
-                        };
+                    } else if string_tag {
                         header.and_then(|(marker, content)| {
-                            block_scalar_adjustment(
-                                marker,
-                                content,
-                                text,
-                                input.get(raw.end_mark.index as usize..)?,
-                            )
+                            block_scalar_adjustment(marker, content, text, input.get(span.end..)?)
                         })
                     } else {
                         None
                     };
                     if !data.anchor.is_null() {
-                        redefined_anchor |= anchors
-                            .insert(
-                                CStr::from_ptr(data.anchor.cast()).to_bytes().to_vec(),
-                                Scalar {
-                                    field,
-                                    adjustment: adjustment.clone(),
-                                },
-                            )
-                            .is_some();
+                        anchors.insert(
+                            CStr::from_ptr(data.anchor.cast()).to_bytes().to_vec(),
+                            Scalar {
+                                field,
+                                adjustment: adjustment.clone(),
+                            },
+                        );
                     }
                     (Scalar { field, adjustment }, false)
                 }
@@ -289,18 +272,8 @@ fn inspect<'input>(
         if root_mapping && depth == 1 {
             if is_key {
                 field = scalar.field;
-                legacy_field = if raw.type_ == YAML_ALIAS_EVENT {
-                    None
-                } else {
-                    field
-                };
-            } else {
-                if let Some(index) = field.take() {
-                    result[index] = scalar.adjustment.clone();
-                }
-                if let Some(index) = legacy_field.take() {
-                    legacy_result[index] = scalar.adjustment;
-                }
+            } else if let Some(index) = field.take() {
+                result[index] = scalar.adjustment;
             }
             is_key = !is_key;
         }
