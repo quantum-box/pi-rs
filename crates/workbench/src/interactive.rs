@@ -5681,46 +5681,47 @@ render_call_id: None,
             for entry in self.streaming_tool_entries() {
                 active.extend(render_entry(&entry));
             }
-            if let Some(picker) = &self.picker {
-                active = picker.render_in_terminal(
-                    theme,
-                    width,
-                    height - editor_region - below.len(),
-                    height,
-                    keys,
-                );
-            }
         }
         let dialog_height = height - editor_region - below.len();
-        let (mut hidden, widgets, modal_cursor) = if let Some(dialog) = self.dialog() {
-            active = dialog.render(theme, width, dialog_height, keys);
-            (0, Vec::new(), dialog.cursor(width, dialog_height))
+        let mut widgets = if self.dialog().is_some() {
+            Vec::new()
         } else {
-            let mut widgets = self.widget_lines(theme, width, pi_rs::WidgetPlacement::AboveEditor);
-            widgets.truncate(dialog_height);
-            let keep = dialog_height.saturating_sub(widgets.len());
-            let hidden = active.len().saturating_sub(keep);
-            let cursor = self
-                .picker
-                .as_ref()
-                .and_then(|picker| picker.input_cursor(width, dialog_height))
-                .and_then(|(row, column)| row.checked_sub(hidden).map(|row| (row, column)))
-                .filter(|(row, _)| *row < keep);
-            (hidden, widgets, cursor)
+            self.widget_lines(theme, width, pi_rs::WidgetPlacement::AboveEditor)
         };
+        widgets.truncate(dialog_height);
+        let keep = dialog_height - widgets.len();
+        let (overlay, modal_cursor) = if let Some(dialog) = self.dialog() {
+            (
+                dialog.render(theme, width, dialog_height, keys),
+                dialog.cursor(width, dialog_height),
+            )
+        } else if let Some(picker) = &self.picker {
+            let mut rows = picker.render_in_terminal(theme, width, dialog_height, height, keys);
+            let clipped = rows.len().saturating_sub(keep);
+            rows.drain(..clipped);
+            let cursor = picker
+                .input_cursor(width, dialog_height)
+                .and_then(|(row, column)| row.checked_sub(clipped).map(|row| (row, column)))
+                .filter(|(row, _)| *row < keep);
+            (rows, cursor)
+        } else {
+            (Vec::new(), None)
+        };
+        let mut hidden = active.len().saturating_sub(keep);
         // Compare against the untrimmed rows: offscreen Markdown changes still
         // need a redraw, even if the editor now leaves more room for the body.
         let transcript = if committing { &pending } else { &active };
-        let live_prefix_changed = !modal && !self.regular.live_prefix_matches(transcript);
+        let live_prefix_changed = !self.regular.live_prefix_matches(transcript);
         let mut live_prefix_len = 0;
-        if !modal && !committing {
+        if !committing {
             // Leave multi-row images in the existing active-image path.
             live_prefix_len = active[..hidden]
                 .iter()
                 .take_while(|line| line.image.is_none())
                 .count();
         }
-        let projected_region = active.len() - hidden + widgets.len() + editor_region + below.len();
+        let projected_region =
+            (active.len() - hidden).max(overlay.len()) + widgets.len() + editor_region + below.len();
         let projected_rows =
             self.regular.committed_rows + pending.len() + live_prefix_len + projected_region;
         let redraw = redraw
@@ -5728,7 +5729,7 @@ render_call_id: None,
             || (args.settings.clear_terminal_on_shrink()
                 && !modal
                 && projected_rows < self.regular.max_rows);
-        if !redraw && !modal && !committing {
+        if !redraw && !committing {
             // More room under a shorter editor does not invalidate matching
             // rows already in scrollback. Keep the mutable region after them.
             let already_written = self.regular.live_prefix.len();
@@ -5736,6 +5737,21 @@ render_call_id: None,
             live_prefix_len = live_prefix_len.max(already_written);
         }
         let live_prefix: Vec<_> = active.drain(..hidden).take(live_prefix_len).collect();
+        if !overlay.is_empty() {
+            // Composite only the mutable body. Popup rows must never become history.
+            let covered = 0..overlay.len();
+            let columns = 0..width;
+            for (row, line) in active.iter_mut().enumerate() {
+                if line
+                    .image
+                    .as_ref()
+                    .is_some_and(|image| image.intersects(row, &covered, &columns))
+                {
+                    line.image = None;
+                }
+            }
+            active.splice(..covered.end.min(active.len()), overlay);
+        }
         active.extend(widgets);
         if !hardware_cursor
             && let Some((row, column)) = modal_cursor
@@ -5798,7 +5814,7 @@ render_call_id: None,
             self.regular.committed_rows += already_written;
             self.regular.live_prefix.clear();
             self.regular.committed = commit_end;
-        } else if !modal {
+        } else {
             for line in &live_prefix[self.regular.live_prefix.len()..] {
                 line.draw(&mut out, width, color_mode)?;
                 queue!(out, Print("\r\n"))?;

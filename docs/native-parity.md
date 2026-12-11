@@ -2120,8 +2120,8 @@ overflowing live text in normal terminal scrollback. If later Markdown
 changes a line above the viewport, regular mode rebuilds the transcript.
 Matching rows are retained when the turn completes. Live overflow stops at
 the first image row, whose placement follows the existing image path.
-Resizing during a live turn with a picker or dialog open rebuilds committed
-history and the modal. Live transcript rows resume when the modal closes.
+Resizing during a live turn rebuilds the transcript and composites any
+picker or dialog over the visible body. Popup rows do not enter scrollback.
 The fullscreen default remains available. Both
 modes passed the same PTY sequence for project trust, quoted prompt expansion,
 model/thinking selection, settings, tools, exports and terminal restoration.
