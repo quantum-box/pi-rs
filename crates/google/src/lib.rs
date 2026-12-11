@@ -1,4 +1,8 @@
-//! Native Google Gemini Generate Content and model catalog support.
+//! Native Google Gemini Generate Content, Interactions and model catalog support.
+
+mod interactions;
+
+pub use interactions::interactions_thinking_levels;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -45,7 +49,8 @@ pub struct Google {
     provider_retry: pi_rs_core::ProviderRetry,
     endpoint: Url,
     vertex: bool,
-    vertex_bearer: Option<HeaderValue>,
+    interactions: bool,
+    bearer: Option<HeaderValue>,
     api_key: HeaderValue,
     provider: Arc<str>,
     replay_scope: Arc<str>,
@@ -99,7 +104,8 @@ impl Google {
             provider_retry: pi_rs_core::ProviderRetry::default(),
             endpoint,
             vertex: false,
-            vertex_bearer: None,
+            interactions: false,
+            bearer: None,
             api_key,
             provider: Arc::from("google"),
             replay_scope: Arc::from("google"),
@@ -123,6 +129,7 @@ impl Google {
     /// Use Vertex AI's publisher model collection with a Cloud API key or access token.
     pub fn with_vertex(mut self, bearer: bool) -> Result<Self> {
         self.vertex = true;
+        self.interactions = false;
         self.probe_context = false;
         if self.provider.as_ref() == "google" {
             self.provider = Arc::from("google-vertex");
@@ -131,28 +138,54 @@ impl Google {
             self.replay_scope =
                 pi_rs_core::endpoint_replay_scope("google-vertex", self.endpoint.as_str()).into();
         }
-        if bearer {
+        self.with_bearer(bearer)
+    }
+
+    /// Use the stateless Gemini Interactions API. With per-user quota enabled,
+    /// the constructor credential is a caller-supplied OAuth access token.
+    pub fn with_interactions(mut self, per_user_quota: bool) -> Result<Self> {
+        self.vertex = false;
+        self.interactions = true;
+        self.probe_context = false;
+        self.with_bearer(per_user_quota)
+    }
+
+    pub fn uses_interactions(&self) -> bool {
+        self.interactions
+    }
+
+    fn with_bearer(mut self, bearer: bool) -> Result<Self> {
+        self.bearer = if bearer {
             let mut auth = HeaderValue::from_str(&format!(
                 "Bearer {}",
                 self.api_key.to_str().unwrap_or_default(),
             ))
-            .map_err(|_| Error::Config("invalid Google Vertex access token".into()))?;
+            .map_err(|_| Error::Config("invalid Google access token".into()))?;
             auth.set_sensitive(true);
-            self.vertex_bearer = Some(auth);
-        }
+            Some(auth)
+        } else {
+            None
+        };
         Ok(self)
     }
 
     fn authenticate(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        let request = match &self.vertex_bearer {
+        let request = match &self.bearer {
             Some(bearer) => request.header(reqwest::header::AUTHORIZATION, bearer.clone()),
             None => request.header("x-goog-api-key", self.api_key.clone()),
         };
-        request.headers(self.headers.clone())
+        let mut headers = self.headers.clone();
+        if self.interactions {
+            headers.remove(reqwest::header::AUTHORIZATION);
+            headers.remove("x-goog-api-key");
+        }
+        request.headers(headers)
     }
 
     fn api(&self) -> ModelApi {
-        if self.vertex {
+        if self.interactions {
+            ModelApi::GoogleInteractions
+        } else if self.vertex {
             ModelApi::GoogleVertex
         } else {
             ModelApi::GoogleGenerativeAi
@@ -228,7 +261,7 @@ impl Google {
     }
 
     pub fn with_context_probe(mut self, enabled: bool) -> Self {
-        self.probe_context = enabled && !self.vertex;
+        self.probe_context = enabled && !self.vertex && !self.interactions;
         self
     }
     pub fn with_thinking(mut self, thinking: Option<&str>) -> Self {
@@ -298,6 +331,11 @@ impl Google {
         declarations: &[pi_rs_core::ToolDeclaration],
         context: &pi_rs_core::ToolDispatchContext,
     ) -> Result<Box<dyn pi_rs_core::PreparedToolDispatch>> {
+        if self.interactions {
+            return Err(Error::Config(
+                "Google Interactions does not support prepared tool dispatch".into(),
+            ));
+        }
         if request.tools.len() != declarations.len()
             || request
                 .tools
@@ -390,6 +428,10 @@ impl Google {
         declarations: &[pi_rs_core::ToolDeclaration],
         context: pi_rs_core::ToolDispatchContext,
     ) -> Result<pi_rs_core::DetailedModelStream> {
+        if self.interactions {
+            pi_rs_core::validate_legacy_tool_declarations(&request, declarations)?;
+            return self.stream_interactions(request).await;
+        }
         let prepared = self.prepare_bound_tool_dispatch(&request, declarations, &context)?;
         pi_rs_core::validate_prepared_tool_dispatch(
             prepared.as_ref(),
@@ -466,6 +508,9 @@ impl Google {
     }
 
     pub fn cached_model(&self, id: &str) -> Option<CatalogEntry> {
+        if self.interactions {
+            return None;
+        }
         self.catalog
             .read()
             .expect("Google catalog")
@@ -474,6 +519,9 @@ impl Google {
     }
 
     pub async fn model(&self, id: &str) -> Option<CatalogEntry> {
+        if self.interactions {
+            return None;
+        }
         let id = model_id(id);
         if !valid_model_id(id) {
             return None;
@@ -494,6 +542,9 @@ impl Google {
     }
 
     pub async fn models(&self) -> Result<Vec<CatalogEntry>> {
+        if self.interactions {
+            return Ok(Vec::new());
+        }
         let mut entries = BTreeMap::new();
         let mut seen = BTreeSet::new();
         let mut page = None::<String>;
@@ -1146,6 +1197,10 @@ impl Model for Google {
         declarations: &[pi_rs_core::ToolDeclaration],
         context: &pi_rs_core::ToolDispatchContext,
     ) -> Result<Option<Box<dyn pi_rs_core::PreparedToolDispatch + 'a>>> {
+        if self.interactions {
+            pi_rs_core::validate_legacy_tool_declarations(request, declarations)?;
+            return Ok(None);
+        }
         Ok(Some(self.prepare_bound_tool_dispatch(
             request,
             declarations,
@@ -1225,7 +1280,13 @@ impl Model for Google {
         }
         pi_rs_core::protected_model_fingerprint(&(
             headers,
-            if self.vertex_bearer.is_some() {
+            if self.interactions {
+                if self.bearer.is_some() {
+                    "google-interactions-quota-v1"
+                } else {
+                    "google-interactions-v1"
+                }
+            } else if self.bearer.is_some() {
                 "google-vertex-adc-v3"
             } else if self.vertex {
                 "google-vertex-v3"
@@ -1244,6 +1305,9 @@ impl Model for Google {
     }
 
     fn estimate_message_tokens(&self, request: &ModelRequest, message: &Message) -> u64 {
+        if self.interactions {
+            return self.estimate_interactions_message_tokens(request, message);
+        }
         let edited_scope =
             pi_rs_core::endpoint_replay_scope(&self.replay_scope, self.endpoint.as_str());
         match message {
@@ -1297,6 +1361,9 @@ impl Google {
         &self,
         mut request: ModelRequest,
     ) -> Result<pi_rs_core::DetailedModelStream> {
+        if self.interactions {
+            return self.stream_interactions(request).await;
+        }
         let tool_call_boundaries = pi_rs_core::model_tool_call_boundaries_requested();
         let model = model_id(&request.model).to_owned();
         if !valid_model_id(&model) {

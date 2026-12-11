@@ -132,14 +132,24 @@ fn parse_template(path: &Path, name: &str, text: &str) -> Result<PromptTemplate>
             _ => fenced,
         };
         let source = fenced.strip_suffix('\n').unwrap_or(fenced);
+        if source.contains('\0') {
+            return Err(Error::Config(
+                "invalid template frontmatter: raw NUL character".into(),
+            ));
+        }
         let yaml = yaml_at_fence(fenced);
+        let normalized_yaml = scalar_events::normalize_anchors(&yaml)
+            .map_err(|error| Error::Config(format!("invalid template frontmatter: {error}")))?;
         let invalid = |error| Error::Config(format!("invalid template frontmatter: {error}"));
-        let (value, source) = match serde_yaml::from_str::<serde_yaml::Value>(&yaml) {
+        let (value, source) = match serde_yaml::from_str::<serde_yaml::Value>(&normalized_yaml) {
             Ok(value) => (value, Cow::Borrowed(source)),
             Err(error) => {
                 let (repaired, source) =
                     scalar_events::repair_implicit_tab_indent(&yaml, source, &error)
                         .ok_or_else(|| invalid(error))?;
+                let repaired = scalar_events::normalize_anchors(&repaired).map_err(|error| {
+                    Error::Config(format!("invalid template frontmatter: {error}"))
+                })?;
                 let value = serde_yaml::from_str(&repaired).map_err(invalid)?;
                 (value, Cow::Owned(source))
             }
