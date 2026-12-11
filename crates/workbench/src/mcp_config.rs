@@ -1507,10 +1507,12 @@ pub(super) async fn inspect_servers(
                 .remote_tool_names()
                 .iter()
                 .map(|tool| {
-                    format!(
-                        "{tool} · {}",
+                    let exposure = if server.demoted_direct_tools().contains(tool) {
+                        "codemode (input schema)"
+                    } else {
                         report_exposure(server.remote_tool_exposure(tool))
-                    )
+                    };
+                    format!("{tool} · {exposure}")
                 })
                 .collect();
         } else if pending.get(&entry.name).is_some_and(|pending| {
