@@ -1,5 +1,6 @@
 //! Terminal presentation over the same journaled CLI used by automation.
 mod autocomplete;
+mod radius_intro;
 
 use std::cell::Cell;
 use std::collections::{BTreeSet, VecDeque};
@@ -1501,8 +1502,115 @@ impl ReasoningDrop {
     }
 }
 
+struct RadiusIntro {
+    started: Instant,
+    exiting: Option<Instant>,
+    offer_login: bool,
+    pressed: bool,
+}
+
+impl RadiusIntro {
+    const EXIT: Duration = Duration::from_millis(2400);
+
+    fn timing(&self, now: Instant) -> radius_intro::Timing {
+        let Some(exiting) = self.exiting else {
+            let elapsed = now.duration_since(self.started);
+            return radius_intro::Timing {
+                logo: elapsed,
+                captions: elapsed,
+                caption_alpha: 1.0,
+            };
+        };
+        let progress = now.duration_since(exiting).as_secs_f64() / Self::EXIT.as_secs_f64();
+        let smooth = |progress: f64| {
+            let progress = progress.clamp(0.0, 1.0);
+            progress * progress * (3.0 - 2.0 * progress)
+        };
+        let captions = exiting.duration_since(self.started);
+        radius_intro::Timing {
+            logo: captions.mul_f64(1.0 - smooth(progress / 0.75)),
+            captions,
+            caption_alpha: 1.0 - smooth(progress / 0.2),
+        }
+    }
+
+    fn input(&mut self, event: &Event, keys: &Keys) -> Option<RadiusIntroAction> {
+        match event {
+            Event::Key(key) if key.kind != KeyEventKind::Release => {
+                if keys.matches("tui.select.cancel", *key) || keys.matches("app.clear", *key) {
+                    return Some(RadiusIntroAction::Close);
+                }
+                if keys.matches("tui.select.confirm", *key) {
+                    return Some(self.confirm());
+                }
+            }
+            Event::Mouse(mouse) => match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left) => self.pressed = true,
+                MouseEventKind::Up(MouseButton::Left) if std::mem::take(&mut self.pressed) => {
+                    return Some(self.confirm());
+                }
+                MouseEventKind::Drag(MouseButton::Left) => self.pressed = false,
+                _ => {}
+            },
+            Event::FocusLost | Event::Resize(..) => self.pressed = false,
+            _ => {}
+        }
+        None
+    }
+
+    fn confirm(&self) -> RadiusIntroAction {
+        if self.offer_login && self.exiting.is_none() {
+            RadiusIntroAction::Login
+        } else {
+            RadiusIntroAction::Close
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RadiusIntroAction {
+    Close,
+    Login,
+}
+
+struct RadiusIntroSave {
+    _running: std::sync::mpsc::Sender<()>,
+    result: std::sync::mpsc::Receiver<Result<()>>,
+}
+
+impl RadiusIntroSave {
+    fn start() -> Result<Self> {
+        let (running, closed) = std::sync::mpsc::channel();
+        let (send, result) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("radius-intro-settings".into())
+            .spawn(move || {
+                loop {
+                    match crate::config::try_save_radius_intro() {
+                        Ok(false) => {
+                            if closed.recv_timeout(Duration::from_millis(200))
+                                != Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                            {
+                                return;
+                            }
+                        }
+                        outcome => {
+                            let _ = send.send(outcome.map(|_| ()));
+                            return;
+                        }
+                    }
+                }
+            })?;
+        Ok(Self {
+            _running: running,
+            result,
+        })
+    }
+}
+
 #[derive(Default)]
 struct View {
+    radius_intro: Option<RadiusIntro>,
     live_model_choices: VecDeque<LiveModelChoice>,
     live_model_applied: Option<Cli>,
     async_transitions: bool,
@@ -4970,6 +5078,40 @@ render_call_id: None,
         (rows, cursor, column + padding)
     }
 
+    fn radius_intro_blocked(&self) -> bool {
+        self.dialog().is_some() || self.picker.is_some() || self.search.is_some()
+    }
+
+    fn start_radius_intro(&mut self, args: &Cli) -> bool {
+        if args.tui_mode == Some(TuiMode::Regular)
+            || self.radius_intro.is_some()
+            || self.radius_intro_blocked()
+        {
+            return false;
+        }
+        let configured = radius_auth::Gateway::configured_origin().is_ok_and(|origin| {
+            args.model_credential_for(
+                &Provider::Radius,
+                radius_auth::model_endpoint(&origin).as_str(),
+            )
+            .is_some_and(|credential| {
+                !matches!(credential, super::model_auth::Credential::Invalid)
+                    && credential
+                        .literal()
+                        .is_none_or(super::model_auth::valid_key)
+            }) || radius_auth::Gateway::configured()
+                .and_then(|gateway| gateway.has_credential())
+                .unwrap_or(false)
+        });
+        self.radius_intro = Some(RadiusIntro {
+            started: Instant::now(),
+            exiting: None,
+            offer_login: !configured,
+            pressed: false,
+        });
+        true
+    }
+
     fn draw(&mut self, args: &Cli, theme: &Theme, busy: bool, keys: &Keys) -> Result<()> {
         let _strike_budget = crate::ui::strike::frame_budget();
         let color_mode = ColorMode::resolve(args.settings.terminal_true_color());
@@ -4979,6 +5121,36 @@ render_call_id: None,
         }
         let (width, height) = terminal::size()?;
         let width = usize::from(width.max(1));
+        if let Some(intro) = &self.radius_intro {
+            let hint = |action| crate::ui::keys::binding_hint(keys.first_binding(action));
+            let lines = radius_intro::frame(
+                width,
+                usize::from(height),
+                intro.timing(Instant::now()),
+                intro.offer_login,
+                &hint("tui.select.confirm"),
+                &hint("tui.select.cancel"),
+                theme,
+            );
+            let stdout = std::io::stdout();
+            let mut output = FrameWriter::new(
+                stdout.lock(),
+                !cfg!(windows),
+                synchronized_updates_supported(),
+            )?;
+            queue!(output, Hide)?;
+            self.graphics.clear_fullscreen_frame(&mut output)?;
+            for row in 0..height {
+                queue!(output, MoveTo(0, row))?;
+                if let Some(line) = lines.get(usize::from(row)) {
+                    line.draw(&mut output, width, color_mode)?;
+                } else {
+                    queue!(output, Clear(ClearType::UntilNewLine))?;
+                }
+            }
+            output.finish()?;
+            return Ok(());
+        }
         self.fullscreen_width = width;
         let scrollbar_mode = args
             .settings
@@ -5935,6 +6107,9 @@ fn slash(
     let rest = rest.trim();
     match name {
         "/help" => view.append(HELP),
+        "/radius" if input.trim() == "/radius" && args.tui_mode != Some(TuiMode::Regular) => {
+            view.start_radius_intro(args);
+        }
         "/hotkeys" => {
             let description = match &view.active_hotkeys {
                 Some(description) => description.clone(),
@@ -7184,6 +7359,9 @@ pub(super) async fn run(
     let mut dirty = true;
     let frame_interval = Duration::from_millis(16);
     let mut last_frame = Instant::now() - frame_interval;
+    let mut radius_startup_checked = false;
+    let mut radius_waiting_for_backend = false;
+    let mut radius_save: Option<RadiusIntroSave> = None;
     let mut last_idle_interrupt: Option<Instant> = None;
     let mut last_clear: Option<Instant> = None;
     let mut theme_watcher = ThemeWatcher::new(&theme);
@@ -7292,7 +7470,10 @@ pub(super) async fn run(
         {
             startup_extensions = Some(view.resources.extensions.clone());
             match Worker::start(&args, &["serve"]) {
-                Ok(active) => worker = Some(active),
+                Ok(active) => {
+                    radius_waiting_for_backend = !radius_startup_checked;
+                    worker = Some(active);
+                }
                 Err(error) => view.append(&error.to_string()),
             }
             dirty = true;
@@ -7559,6 +7740,7 @@ pub(super) async fn run(
             let events: Vec<_> = active.drain_events();
             for mut value in events {
                 if value["type"] == "backend_ready" {
+                    dirty |= std::mem::take(&mut radius_waiting_for_backend);
                     if extension_changelog_session.take().as_ref() == Some(&args.session)
                         && let Ok(packages) =
                             serde_json::from_value::<Vec<_>>(value["extension_packages"].take())
@@ -8042,9 +8224,19 @@ pub(super) async fn run(
         }
         let busy = is_busy(&worker);
         let now = Instant::now();
+        if view.radius_intro.as_ref().is_some_and(|intro| {
+            view.radius_intro_blocked()
+                || intro
+                    .exiting
+                    .is_some_and(|exiting| now.duration_since(exiting) >= RadiusIntro::EXIT)
+        }) {
+            view.radius_intro = None;
+            dirty = true;
+        }
+        let radius_animating = view.radius_intro.is_some();
         view.sync_working_animation(busy, now);
         let refresh_status = busy || view.remote_task.is_some() || view.pending_share.is_some();
-        if (dirty && last_frame.elapsed() >= frame_interval)
+        if ((dirty || radius_animating) && last_frame.elapsed() >= frame_interval)
             || (refresh_status
                 && view
                     .status_refresh_wait(now, last_frame, frame_interval)
@@ -8053,6 +8245,39 @@ pub(super) async fn run(
             view.draw(&args, &theme, busy, &keys)?;
             dirty = false;
             last_frame = Instant::now();
+            if !radius_startup_checked
+                && !args.trust_pending
+                && (!radius_waiting_for_backend || worker.is_none())
+            {
+                radius_startup_checked = true;
+                if args.settings.boolean("radiusIntroShown") != Some(true)
+                    && view.editor.text.is_empty()
+                    && view.draft_images.is_empty()
+                    && !busy
+                    && view.start_radius_intro(&args)
+                {
+                    view.draw(&args, &theme, busy, &keys)?;
+                    last_frame = Instant::now();
+                    match RadiusIntroSave::start() {
+                        Ok(save) => radius_save = Some(save),
+                        Err(error) => {
+                            view.append(&format!(
+                                "Could not save the Radius intro setting: {error}"
+                            ));
+                            dirty = true;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(save) = &radius_save
+            && let Ok(result) = save.result.try_recv()
+        {
+            radius_save = None;
+            if let Err(error) = result {
+                view.append(&format!("Could not save the Radius intro setting: {error}"));
+                dirty = true;
+            }
         }
         #[cfg(any(unix, windows))]
         if let Some(terminal) = &mut _terminal {
@@ -8067,7 +8292,7 @@ pub(super) async fn run(
             }
             dirty |= expire_initial_terminal_colors(&terminal.colors, &mut theme);
         }
-        let input_wait = if dirty {
+        let input_wait = if dirty || radius_animating {
             frame_interval.saturating_sub(last_frame.elapsed())
         } else {
             Duration::from_millis(40)
@@ -8244,6 +8469,29 @@ pub(super) async fn run(
             }
             _ => continue,
         };
+        if let Some(intro) = &mut view.radius_intro {
+            match intro.input(&event, &keys) {
+                Some(RadiusIntroAction::Login) => {
+                    view.radius_intro = None;
+                    if busy {
+                        view.append("Wait for the current operation before changing provider authentication");
+                    } else {
+                        show_radius_methods(&mut view);
+                    }
+                    dirty = true;
+                }
+                Some(RadiusIntroAction::Close) => {
+                    if intro.exiting.replace(Instant::now()).is_some() {
+                        view.radius_intro = None;
+                    }
+                    dirty = true;
+                }
+                None => {}
+            }
+            if !matches!(event, Event::Resize(..) | Event::FocusLost) {
+                continue;
+            }
+        }
         if let Event::Key(key) = &event
             && key.kind != KeyEventKind::Release
             && key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT)
@@ -9333,6 +9581,11 @@ pub(super) async fn run(
                             view.append(&keys.describe());
                         } else if input.trim() == "/debug" {
                             view.show_debug_log(&args, &theme);
+                        } else if input.trim() == "/radius"
+                            && args.tui_mode != Some(TuiMode::Regular)
+                            && view.draft_images.is_empty()
+                        {
+                            view.start_radius_intro(&args);
                         } else if input.trim() == "/changelog" {
                             view.append_entry(Entry::Changelog(changelog::full()));
                         } else if input.trim() == "/settings" {
@@ -9511,6 +9764,7 @@ pub(super) async fn run(
             _ => {}
         }
     }
+    drop(radius_save);
     // Stop terminal input and restore the terminal before any worker teardown,
     // which can block while a running command or extension shuts down.
     #[cfg(unix)]
