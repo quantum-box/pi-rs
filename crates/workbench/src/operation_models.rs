@@ -445,6 +445,11 @@ struct CostTier {
 struct Configured {
     id: String,
     name: Option<String>,
+    // Router discovery attaches presentation metadata at runtime.
+    #[serde(skip_deserializing)]
+    rank: Option<f64>,
+    #[serde(skip_deserializing)]
+    label: Option<String>,
     api: Option<Api>,
     base_url: Option<String>,
     input: Option<Vec<String>>,
@@ -1035,6 +1040,12 @@ impl Entry {
             "input": self.model.input.clone().unwrap_or_else(|| vec!["text".into()]),
             "cost": self.model.cost,
         });
+        if let Some(rank) = self.model.rank {
+            value["rank"] = json!(rank);
+        }
+        if let Some(label) = &self.model.label {
+            value["label"] = json!(label);
+        }
         if let Some(window) = self.model.context_window {
             value["contextWindow"] = json!(window);
         }
@@ -1362,6 +1373,8 @@ fn radius_entries(catalog: &radius_catalog::Catalog, kind: Kind) -> Vec<Entry> {
             model: Configured {
                 id: id.into(),
                 name: Some(name.into()),
+                rank: None,
+                label: None,
                 api: Some(api),
                 base_url: None,
                 input: Some(input.to_vec()),
@@ -2069,7 +2082,8 @@ mod tests {
             "llama.cpp": {
                 "models": [
                     {"id":"chat","type":"classifier","api":"llama-cpp-classify",
-                     "baseUrl":"https://router.example/prefix/v1/v1"},
+                     "baseUrl":"https://router.example/prefix/v1/v1",
+                     "rank":"legacy extra", "label":{"en":"old metadata"}},
                     {"id":"decisions","type":"classifier","api":"typesafe-system-one",
                      "baseUrl":"https://router.example/prefix/v1/v1"},
                     {"id":"other-path","type":"classifier","api":"llama-cpp-classify",
@@ -2091,6 +2105,9 @@ mod tests {
             .iter()
             .filter(|entry| entry.provider == "llama.cpp")
         {
+            let descriptor = entry.descriptor();
+            assert!(descriptor.get("rank").is_none());
+            assert!(descriptor.get("label").is_none());
             let credential = entry.credential_with_env(&keys, env);
             match entry.model.id.as_str() {
                 "chat" | "decisions" => {
