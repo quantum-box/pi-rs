@@ -1080,6 +1080,9 @@ impl McpExtension {
                 connection: connection.clone(),
                 remote_name: definition.name.to_string(),
                 spec,
+                script_output_schema: Some(Arc::new(mcp_script_output_schema(
+                    definition.output_schema.as_deref(),
+                ))),
                 model_declarable,
                 resource: false,
             }));
@@ -1140,6 +1143,7 @@ impl McpExtension {
                         description: description.into(),
                         parameters,
                     },
+                    script_output_schema: None,
                     model_declarable: true,
                     resource: true,
                 }));
@@ -1181,6 +1185,7 @@ impl McpExtension {
                         description: description.into(),
                         parameters,
                     },
+                    script_output_schema: None,
                     model_declarable: true,
                     resource: true,
                 }));
@@ -1303,6 +1308,7 @@ struct McpTool {
     connection: Arc<Connection>,
     remote_name: String,
     spec: ToolSpec,
+    script_output_schema: Option<Arc<Value>>,
     model_declarable: bool,
     resource: bool,
 }
@@ -1377,6 +1383,75 @@ fn publish_page_output(
         return Err(Error::Cancelled);
     }
     Ok(())
+}
+
+fn mcp_script_output_schema(structured_content: Option<&serde_json::Map<String, Value>>) -> Value {
+    let mut structured_content = structured_content
+        .cloned()
+        .map_or_else(|| json!({}), Value::Object);
+    relocate_mcp_output_refs(&mut structured_content);
+    json!({
+        "type": "object",
+        "properties": {
+            "content": {
+                "type": "array",
+                "items": {
+                    "title": "McpContent",
+                    "type": "object",
+                    "properties": {
+                        "type": {"enum": ["text", "image", "audio", "resource_link", "resource"]},
+                        "text": {"type": "string"},
+                        "data": {"type": "string"},
+                        "mimeType": {"type": "string"}
+                    },
+                    "required": ["type"],
+                    "additionalProperties": true
+                }
+            },
+            "structuredContent": structured_content,
+            "isError": {"type": "boolean"}
+        },
+        "required": ["content"],
+        "additionalProperties": true
+    })
+}
+
+fn relocate_mcp_output_refs(schema: &mut Value) {
+    match schema {
+        Value::Array(items) => items.iter_mut().for_each(relocate_mcp_output_refs),
+        Value::Object(fields) => {
+            for (key, value) in fields {
+                match key.as_str() {
+                    "$ref" => {
+                        if let Some(fragment) = value.as_str().and_then(|r| r.strip_prefix('#')) {
+                            let prefix = "#/properties/structuredContent";
+                            if fragment.is_empty() || fragment.starts_with('/') {
+                                *value = Value::String(format!("{prefix}{fragment}"));
+                            } else if let Some(rest) = fragment
+                                .strip_prefix("%2F")
+                                .or_else(|| fragment.strip_prefix("%2f"))
+                            {
+                                *value = Value::String(format!("{prefix}/{rest}"));
+                            }
+                        }
+                    }
+                    "const" | "enum" | "default" | "examples" => {}
+                    "properties" | "patternProperties" | "dependentSchemas" | "dependencies"
+                    | "$defs" | "definitions"
+                        if value.is_object() =>
+                    {
+                        value
+                            .as_object_mut()
+                            .unwrap()
+                            .values_mut()
+                            .for_each(relocate_mcp_output_refs);
+                    }
+                    _ => relocate_mcp_output_refs(value),
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 fn mcp_tool_outcome(mut data: Value) -> Outcome {
@@ -2271,6 +2346,10 @@ impl Tool for McpTool {
     fn spec(&self) -> ToolSpec {
         self.spec.clone()
     }
+    fn script_output_schema(&self) -> Option<Arc<Value>> {
+        self.script_output_schema.clone()
+    }
+
     fn is_model_declarable(&self) -> bool {
         self.model_declarable
     }
@@ -2522,6 +2601,134 @@ mod tests {
     use super::*;
     use rmcp::service::ClientLifecycleMode;
 
+    #[tokio::test]
+    async fn codemode_names_mcp_output_types() {
+        use pi_rs::{Message, ModelEvent, ModelRequest, ModelStream, SessionBuilder, ToolCall};
+
+        struct RequestApi;
+        #[async_trait::async_trait]
+        impl pi_rs::Model for RequestApi {
+            async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
+                let events = if let Some(output) = request.messages.iter().find_map(|message| {
+                    if let Message::Tool { content, .. } = message {
+                        Some(content)
+                    } else {
+                        None
+                    }
+                }) {
+                    assert!(output.contains("Script completed"), "{output}");
+                    assert_eq!(output.matches("type McpContent = ").count(), 1, "{output}");
+                    assert_eq!(
+                        output.matches("content: McpContent[]").count(),
+                        3,
+                        "{output}"
+                    );
+                    assert_eq!(
+                        output.matches("type Entry = { value: string };").count(),
+                        1,
+                        "{output}"
+                    );
+                    assert!(output.contains("entries?: Entry[]"), "{output}");
+                    assert!(
+                        output.contains("entries?: { count?: number }[]"),
+                        "{output}"
+                    );
+                    assert!(
+                        output.contains("entries?: { valid?: boolean }[]"),
+                        "{output}"
+                    );
+                    assert!(output.contains("tools.mcp__fixture__read("), "{output}");
+                    assert!(!output.contains("type Bad title"), "{output}");
+                    assert!(!output.contains("_meta"), "{output}");
+                    assert!(output.contains("legacy renders inline"), "{output}");
+                    vec![
+                        Ok(ModelEvent::Text("done".into())),
+                        Ok(ModelEvent::Complete {
+                            calls: vec![],
+                            usage: None,
+                        }),
+                    ]
+                } else {
+                    vec![Ok(ModelEvent::Complete {
+                        calls: vec![ToolCall {
+                            id: "lookup".into(),
+                            name: "codemode".into(),
+                            arguments: json!({"code": r#"
+                                text(await api("Fixture"));
+                                const legacy = (await describeTool("mcp__fixture__read")).declaration;
+                                if (legacy.includes("type McpContent") || !legacy.includes("structuredContent?")) {
+                                    throw new Error(legacy);
+                                }
+                                text("legacy renders inline");
+                            "#}).to_string(),
+                        }],
+                        usage: None,
+                    })]
+                };
+                Ok(Box::pin(futures_util::stream::iter(events)))
+            }
+        }
+
+        let output_schema = |title: &str, properties: Value, required: Value, reference: &str| {
+            json!({
+                "type": "object",
+                "properties": {"entries": {"type": "array", "items": {"$ref": reference}}},
+                "$defs": {"Entry": {"title": title, "type": "object", "properties": properties, "required": required}},
+            })
+        };
+        let definitions: Vec<_> = [
+            ("read", output_schema("Entry", json!({"value":{"type":"string"}}), json!(["value"]), "#%2F$defs%2FEntry")),
+            ("scan", output_schema("Entry", json!({"count":{"type":"integer"}}), json!([]), "#%2f$defs/Entry")),
+            ("verify", output_schema("Bad title", json!({"valid":{"type":"boolean"}}), json!([]), "#/$defs/Entry")),
+        ]
+        .into_iter()
+        .map(|(name, output)| json!({"name": name, "inputSchema": {"type":"object"}, "outputSchema": output}))
+        .collect();
+        let command = if cfg!(windows) { "python" } else { "python3" };
+        let server = r#"
+import json, sys
+for line in sys.stdin:
+    request = json.loads(line)
+    if "id" not in request:
+        continue
+    reply = {"jsonrpc": "2.0", "id": request["id"]}
+    if request["method"] == "initialize":
+        reply["result"] = {
+            "protocolVersion": request["params"]["protocolVersion"],
+            "serverInfo": {"name": "fixture", "version": "1"},
+            "capabilities": {"tools": {}},
+        }
+    elif request["method"] == "tools/list":
+        reply["result"] = {"tools": json.loads(sys.argv[1])}
+    else:
+        reply["error"] = {"code": -32601, "message": "Method unavailable"}
+    print(json.dumps(reply), flush=True)
+"#;
+        let workspace = tempfile::tempdir().unwrap();
+        let config = serde_json::from_value(json!({
+            "command": command,
+            "args": ["-c", server, json!(definitions).to_string()]
+        }))
+        .unwrap();
+        let mcp = Arc::new(
+            McpExtension::connect("fixture", &config, workspace.path())
+                .await
+                .unwrap(),
+        );
+        let mut session = SessionBuilder::new(Arc::new(RequestApi), "fixture")
+            .extension(Arc::new(pi_rs_extensions::codemode::Codemode::default()))
+            .unwrap()
+            .extension(mcp.clone())
+            .unwrap()
+            .in_memory()
+            .unwrap();
+        assert_eq!(
+            session.prompt("Look up the MCP types").await.unwrap(),
+            "done"
+        );
+        mcp.close().await;
+    }
+
     #[test]
     fn schema_declaration_checks_property_names_but_skips_literal_data() {
         for (name, expected) in [
@@ -2691,6 +2898,7 @@ mod tests {
                 description: "fixture".into(),
                 parameters: json!({"type":"object"}),
             },
+            script_output_schema: None,
             model_declarable: true,
             resource: false,
         };
@@ -3329,6 +3537,7 @@ mod tests {
                 description: "fixture".into(),
                 parameters: json!({"type":"object"}),
             },
+            script_output_schema: None,
             model_declarable: true,
             resource: false,
         };
