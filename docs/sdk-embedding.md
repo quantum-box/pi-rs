@@ -471,6 +471,24 @@ and reopen callbacks as model cycling. Capability policy, client authorization,
 and any application-wide default persistence belong to the host.
 [Pinned Pi thinking-level implementation](https://github.com/earendil-works/pi/blob/db79712854e5154f48f10564c3f235abadfcefdc/packages/coding-agent/src/core/agent-session.ts#L2782-L2857)
 
+### Subscribe to effective thinking level changes
+
+Use `AgentSession::subscribe_thinking_level_changes()` before changing the
+thinking level or model. The dedicated subscription returns a serializable
+`ThinkingLevelChanged { level }` for each change committed by an SDK selection,
+including a model switch that changes the effective level. The SDK publishes
+before selection hooks and supports subscribers in sessions without extensions.
+A clamp to the current level and a rejected selection produce no update.
+After a binding is revoked during a journal write, an authorized replacement
+is compared with the effective level in use before the revocation.
+
+Tauri hosts can forward the event over an IPC channel and Rust hosts targeting
+WASM can consume the same subscription. Read the active selection for initial
+display and after restoring a branch. If the receiver falls behind the 32-event
+buffer and reports `Lagged`, take a fresh subscription and read the active
+selection under the same host session lock. After the session closes or is
+dropped, the receiver can drain buffered updates before it reports `Closed`.
+
 ## Package settings and resource snapshots
 
 A native host can apply the package selection from one Pi settings declaration
