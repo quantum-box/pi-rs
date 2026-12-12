@@ -4926,6 +4926,12 @@ render_call_id: None,
         self.request_started = None;
         self.phase = None;
     }
+    fn expire_flash(&mut self) -> bool {
+        self.flash
+            .take_if(|(_, at)| at.elapsed() >= Duration::from_secs(2))
+            .is_some()
+    }
+
     fn copy_selected_text(&mut self, text: &str) {
         let message = match sessions::copy_text(text) {
             Ok(()) => "Copied!".to_owned(),
@@ -4955,6 +4961,15 @@ render_call_id: None,
     }
 
     fn fullscreen_mouse(&mut self, event: MouseEvent, args: &Cli) -> bool {
+        self.fullscreen_mouse_with_copy(event, args, Self::copy_selected_text)
+    }
+
+    fn fullscreen_mouse_with_copy(
+        &mut self,
+        event: MouseEvent,
+        args: &Cli,
+        copy: impl FnOnce(&mut Self, &str),
+    ) -> bool {
         if self.picker.is_some() || self.dialog().is_some() {
             return false;
         }
@@ -5056,7 +5071,7 @@ render_call_id: None,
                     && args.settings.boolean("fullscreenCopyOnSelect") != Some(false)
                     && let Some(text) = self.mouse.text()
                 {
-                    self.copy_selected_text(&text);
+                    copy(self, &text);
                 }
             }
             _ => return false,
@@ -8225,14 +8240,7 @@ pub(super) async fn run(
             dirty = true;
         }
         dirty |= view.poll_clipboard();
-        if view
-            .flash
-            .as_ref()
-            .is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(2))
-        {
-            view.flash = None;
-            dirty = true;
-        }
+        dirty |= view.expire_flash();
         if view
             .scrollbar_activity
             .is_some_and(|at| at.elapsed() >= Duration::from_secs(1))
