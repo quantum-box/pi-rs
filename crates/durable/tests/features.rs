@@ -5775,7 +5775,14 @@ async fn prototype_compaction_retry_survives_process_kill() {
             );
             let event = rpc.until(|frame| frame["type"] == "durable_compaction_retry");
             assert_eq!(event["operationId"], before["active_manual_compaction"]);
-            assert_eq!(event["window"], json!({"from":from, "at":at}));
+            assert_eq!(
+                event["window"]["attempt"],
+                before["phase"][phase]["retry"]["retries_scheduled"]
+            );
+            assert_eq!(
+                event["window"],
+                json!({"from":from, "at":at, "attempt":1, "maxAttempts":3})
+            );
             rpc.send(json!({"type":"get_state", "id":"restored"}));
             let state = rpc.until(|frame| frame["id"] == "restored");
             assert_eq!(state["success"], true);
