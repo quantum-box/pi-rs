@@ -1,5 +1,7 @@
 //! Explicit, host-controlled skill metadata snapshots for native SDK hosts.
 use pi_rs::{Error, Result};
+
+use crate::resource_factory::SelectedResourceGrant;
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
@@ -77,7 +79,15 @@ impl SkillReadGrants {
     /// subtree, including through symlinks to locations outside the directory.
     /// Symlinks are followed, and grants are not a filesystem sandbox.
     pub fn load_with_directories(&self, directories: &[PathBuf]) -> Result<SkillResources> {
-        self.load_directories_inner(directories, None)
+        self.load_with_selection(directories, |_, _| {})
+    }
+
+    pub(crate) fn load_with_selection(
+        &self,
+        directories: &[PathBuf],
+        selected: impl FnMut(&Path, SelectedResourceGrant<'_>),
+    ) -> Result<SkillResources> {
+        self.load_directories_inner(directories, None, selected)
     }
 
     /// Resolve relative file and directory grants against an explicit absolute
@@ -90,13 +100,14 @@ impl SkillReadGrants {
         if !base.is_absolute() {
             return Err(Error::Config("skill base must be absolute".into()));
         }
-        self.load_directories_inner(directories, Some(base))
+        self.load_directories_inner(directories, Some(base), |_, _| {})
     }
 
     fn load_directories_inner(
         &self,
         directories: &[PathBuf],
         base: Option<&Path>,
+        mut selected: impl FnMut(&Path, SelectedResourceGrant<'_>),
     ) -> Result<SkillResources> {
         if directories.len() > MAX_SKILL_FILES || self.files.len() > MAX_SKILL_FILES {
             return Err(Error::Config("too many skill paths".into()));
@@ -104,7 +115,11 @@ impl SkillReadGrants {
         let mut files = self.files.clone();
         let mut seen = files
             .iter()
-            .map(|file| resolve_grant(file, base))
+            .map(|file| {
+                let path = resolve_grant(file, base)?;
+                selected(&path, SelectedResourceGrant::File(file));
+                Ok(path)
+            })
             .collect::<Result<HashSet<_>>>()?;
         let mut budget = ScanBudget::default();
         for directory in directories {
@@ -118,10 +133,12 @@ impl SkillReadGrants {
             let mut candidates = scan_skill_directory(&root, &mut budget)?;
             candidates.sort();
             for path in candidates {
-                if seen.insert(resolve_grant(&path, None)?) {
+                let resolved = resolve_grant(&path, None)?;
+                if seen.insert(resolved.clone()) {
                     if files.len() == MAX_SKILL_FILES {
                         return Err(Error::Config("too many skill files".into()));
                     }
+                    selected(&resolved, SelectedResourceGrant::Directory(directory));
                     files.push(path);
                 }
             }
