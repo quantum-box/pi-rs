@@ -7738,7 +7738,11 @@ template. Slash command names use Pi's case-insensitive fuzzy score, with
 matches on bare skill names ordered before matches found through the full
 skill invocation. Equal scores preserve the native resource load order,
 including explicit path order and path-sorted directory scans. Native
-absolute paths with multiple components use file completion.
+absolute paths with multiple components use file completion. An active `@`
+file token takes precedence over slash-name ranking, including after a tab
+or nonbreaking space. Native file completion keeps the `@` prefix in the
+inserted text.
+[Pinned Pi file and slash provider](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/tui/src/autocomplete.ts#L338-L385)
 [Pinned Pi command catalog](https://github.com/earendil-works/pi/blob/8d3d0b452c1f4fabe4bdd277df1a5dc616523fc2/packages/coding-agent/src/core/slash-commands.ts#L19-L43)
 [Pi follow-up autocomplete fix](https://github.com/earendil-works/pi/commit/27157503ed1d5150ac89843e3ba2227654c03f58)
 

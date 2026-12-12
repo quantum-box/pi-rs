@@ -13,7 +13,7 @@ use uuid::Uuid;
 use super::{Cli, Editor, Picker, View, Worker, builtin_candidates, catalog_candidates};
 
 fn token_separator(ch: char) -> bool {
-    ch.is_whitespace() || "，．：；！？（）［］｛｝“”‘’…—、。".contains(ch)
+    pi_whitespace(ch) || "，．：；！？（）［］｛｝“”‘’…—、。".contains(ch)
 }
 
 fn wrapper_end(ch: char) -> Option<char> {
@@ -82,12 +82,18 @@ pub(super) fn path_token_start(prefix: &str) -> usize {
     strip_wrappers(prefix, start)
 }
 
+fn at_file_prefix(prefix: &str) -> bool {
+    prefix[path_token_start(prefix)..].starts_with('@')
+}
+
 pub(super) fn slash_name(prefix: &str) -> bool {
     !prefix.contains('\n')
         && prefix
             .trim_start_matches(pi_whitespace)
             .strip_prefix('/')
             .is_some_and(|name| !name.contains([' ', '/']))
+        // Pi lets an active file token take precedence over the slash name.
+        && !at_file_prefix(prefix)
 }
 
 pub(super) fn command_completion_rank(query: &[String], value: &str) -> Option<(bool, f64)> {
@@ -115,8 +121,7 @@ pub(super) fn natural_builtin(view: &View) -> bool {
     view.editor
         .completion_prefix()
         .is_some_and(|(boundary, prefix)| {
-            boundary == 0 && slash_name(prefix)
-                || prefix[symbol_token_start(prefix)..].starts_with('@')
+            boundary == 0 && slash_name(prefix) || at_file_prefix(prefix)
         })
 }
 
@@ -465,6 +470,9 @@ impl View {
             return true;
         }
         let line = prefix.rsplit('\n').next().unwrap_or_default();
+        if at_file_prefix(line) {
+            return true;
+        }
         let Some(trigger) = line[symbol_token_start(line)..].chars().next() else {
             return false;
         };
@@ -844,6 +852,84 @@ mod tests {
         // The same key arriving after the reply bypasses the pending queue.
         assert_eq!(view.dynamic_autocomplete.defer_input(x.clone()), Some(x));
         assert!(view.dynamic_autocomplete.next_input().is_none());
+    }
+
+    #[test]
+    fn at_file_completion_precedes_slash_name_ranking() {
+        use super::super::{complete_input, complete_natural_input};
+        use crate::ui::keys::Keys;
+        use crate::ui::theme::Theme;
+        use clap::Parser;
+
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("report.md"), "").unwrap();
+        std::fs::write(directory.path().join("annual notes.md"), "").unwrap();
+        let mut args = Cli::parse_from(["pi"]);
+        args.workspace = directory.path().to_owned();
+        let mut view = View::default();
+
+        for (before, token, completed) in [
+            ("/model\t", "@rep", "@report.md"),
+            ("/model\u{a0}", "@rep", "@report.md"),
+            ("/model\u{202f}", "@rep", "@report.md"),
+            ("/model\u{feff}", "@rep", "@report.md"),
+            ("/model，", "@rep", "@report.md"),
+            ("/model=", "@rep", "@report.md"),
+            ("/model\t(", "@\"annual n", "@\"annual notes.md\""),
+        ] {
+            view.editor.replace(format!("{before}{token} RIGHT"));
+            view.editor.cursor = before.len() + token.len();
+            complete_natural_input(&args, &mut view);
+            let picker = view.picker.take().expect("file suggestions");
+            for name in ["dark", "light"] {
+                let theme = Theme::load(name, &[], directory.path(), false, false).unwrap();
+                let rows = picker.render(&theme, 80, 10, &Keys::default());
+                assert!(
+                    rows.iter().any(|row| {
+                        row.background == Some(theme.color("selectedBg"))
+                            && row.spans.iter().any(|span| {
+                                span.text == completed && span.color == theme.color("accent")
+                            })
+                    }),
+                    "{before:?}"
+                );
+            }
+
+            complete_input(&args, &mut view);
+            assert_eq!(view.editor.text, format!("{before}{completed} RIGHT"));
+            assert_eq!(view.editor.cursor, before.len() + completed.len());
+        }
+    }
+
+    #[test]
+    fn delegated_at_file_completion_precedes_slash_name_ranking() {
+        use clap::Parser;
+
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("report.md"), "").unwrap();
+        let mut args = Cli::parse_from(["pi"]);
+        args.workspace = directory.path().to_owned();
+        let mut view = View::default();
+
+        for separator in ['\t', '\u{a0}', '='] {
+            view.editor.replace(format!("/model{separator}@rep"));
+            assert!(!slash_name(&view.editor.text));
+            assert!(view.has_autocomplete_trigger());
+
+            let reply = view.delegated_fallback(
+                &args,
+                &AutocompleteCall::GetSuggestions {
+                    draft: view.autocomplete_draft(),
+                    force: false,
+                },
+            );
+            let Some(AutocompleteReply::Suggestions { prefix, items }) = reply else {
+                panic!("expected file suggestions after {separator:?}");
+            };
+            assert_eq!(prefix, "@rep");
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].value, "@report.md");
+        }
     }
 
     #[test]
