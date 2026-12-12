@@ -27,32 +27,46 @@ struct Models {
     data: Vec<Model>,
 }
 
+enum PriorQuantization {
+    Incomplete,
+    Existing,
+}
+
+type PreviousQuantizations = BTreeMap<String, PriorQuantization>;
+
 impl Models {
-    fn previous_quantizations(self, id: &str) -> BTreeSet<String> {
-        let explicit = id.contains(':');
-        self.data
-            .into_iter()
-            .filter(|model| {
-                model.matches_quantization(id)
-                    && (!explicit
-                        || (model.source.as_deref() == Some("cache")
-                            && !model.status.failed
-                            && model.download_complete()))
-            })
-            .map(|model| model.id)
-            .collect()
+    fn previous_quantizations(&self, id: &str) -> PreviousQuantizations {
+        let mut previous = PreviousQuantizations::new();
+        for model in &self.data {
+            let Some(tag) = model.quantization_for(id) else {
+                continue;
+            };
+            let tag = tag.to_ascii_uppercase();
+            let cached = model.source.as_deref() == Some("cache");
+            if cached && model.status.value == "incomplete" {
+                previous.entry(tag).or_insert(PriorQuantization::Incomplete);
+            } else if !id.contains(':')
+                || (cached && !model.status.failed && model.download_complete())
+            {
+                // A bare request does not identify the tag. An already active
+                // sibling could finish independently of this request.
+                previous.insert(tag, PriorQuantization::Existing);
+            }
+        }
+        previous
     }
 
-    fn has_new_completed_quantization(&self, id: &str, previous: &BTreeSet<String>) -> bool {
-        // An explicit tag may have been cached in another case before POST.
-        // Its continued presence cannot confirm this download.
-        if id.contains(':') && !previous.is_empty() {
-            return false;
-        }
+    fn has_new_completed_quantization(&self, id: &str, previous: &PreviousQuantizations) -> bool {
         let mut candidates = self.data.iter().filter(|model| {
+            let Some(tag) = model.quantization_for(id) else {
+                return false;
+            };
             model.source.as_deref() == Some("cache")
-                && model.matches_quantization(id)
-                && !previous.contains(&model.id)
+                && match previous.get(&tag.to_ascii_uppercase()) {
+                    None => true,
+                    Some(PriorQuantization::Incomplete) => model.status.value != "incomplete",
+                    Some(PriorQuantization::Existing) => false,
+                }
         });
         candidates
             .next()
@@ -108,18 +122,21 @@ impl Model {
         )
     }
 
-    fn matches_quantization(&self, id: &str) -> bool {
-        let Some((repo, tag)) = self.id.split_once(':') else {
-            return false;
-        };
+    fn quantization_for(&self, id: &str) -> Option<&str> {
+        let (repo, tag) = self.id.split_once(':')?;
+        if tag.is_empty() {
+            return None;
+        }
         // llama.cpp uppercases the quantization when it lists a cached GGUF.
-        !tag.is_empty()
-            && match id.split_once(':') {
-                Some((repository, quantization)) => {
-                    repo == repository && tag.eq_ignore_ascii_case(quantization)
-                }
-                None => repo == id,
+        match id.split_once(':') {
+            Some((repository, quantization))
+                if repo == repository && tag.eq_ignore_ascii_case(quantization) =>
+            {
+                Some(tag)
             }
+            None if repo == id => Some(tag),
+            _ => None,
+        }
     }
 
     fn selectable(&self, autoload: bool) -> bool {
@@ -634,7 +651,7 @@ impl<'a> RouterModels<'a> {
         id: &str,
         timeout: Duration,
         events: &tokio::sync::watch::Receiver<DownloadEvents>,
-        previous: &BTreeSet<String>,
+        previous: &PreviousQuantizations,
     ) -> Result<DownloadOutcome> {
         let models = self.list(timeout, false).await?;
         let target = models.data.iter().find(|model| model.id == id);
@@ -1108,7 +1125,7 @@ mod tests {
         let router = RouterModels::new(&client, &root, Some("fixture"));
         let (_events, observed) = tokio::sync::watch::channel(DownloadEvents::default());
 
-        let previous = BTreeSet::from(["org/selected:Q8_0".into()]);
+        let previous = PreviousQuantizations::from([("Q8_0".into(), PriorQuantization::Existing)]);
         for _ in 0..3 {
             let result = router
                 .pause_download("org/selected", TIMEOUT, &observed, &previous)
@@ -1131,8 +1148,8 @@ mod tests {
         }
         let explicit = "org/selected:q4_k_m";
         for before in [
-            BTreeSet::new(),
-            BTreeSet::from(["org/selected:Q4_K_M".into()]),
+            PreviousQuantizations::new(),
+            PreviousQuantizations::from([("Q4_K_M".into(), PriorQuantization::Existing)]),
         ] {
             let result = router
                 .pause_download(explicit, TIMEOUT, &observed, &before)
@@ -1143,7 +1160,7 @@ mod tests {
         }
         assert_eq!(
             router
-                .pause_download(explicit, TIMEOUT, &observed, &BTreeSet::new())
+                .pause_download(explicit, TIMEOUT, &observed, &PreviousQuantizations::new())
                 .await
                 .unwrap(),
             DownloadOutcome::Downloaded
@@ -1225,15 +1242,20 @@ mod tests {
 
     #[tokio::test]
     async fn polling_confirms_a_new_cached_quantization_after_sse_disconnects() {
-        check_polled_download("org/selected").await;
+        check_polled_download("org/selected", false).await;
+    }
+
+    #[tokio::test]
+    async fn polling_confirms_a_resumed_bare_repository_after_sse_disconnects() {
+        check_polled_download("org/selected", true).await;
     }
 
     #[tokio::test]
     async fn polling_matches_the_cached_uppercase_tag_after_sse_disconnects() {
-        check_polled_download("org/selected:q4_k_m").await;
+        check_polled_download("org/selected:q4_k_m", false).await;
     }
 
-    async fn check_polled_download(id: &'static str) {
+    async fn check_polled_download(id: &'static str, resume: bool) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let root =
             Url::parse(&format!("http://{}/router", listener.local_addr().unwrap())).unwrap();
@@ -1241,7 +1263,12 @@ mod tests {
             let sibling = json!({
                 "id":"org/selected:Q8_0","source":"cache","status":{"value":"unloaded"}
             });
-            let initial = json!({"data":[sibling.clone()]});
+            let mut initial = json!({"data":[sibling.clone()]});
+            if resume {
+                initial["data"].as_array_mut().unwrap().push(json!({
+                    "id":"org/selected:Q4_K_M","source":"cache","status":{"value":"incomplete"}
+                }));
+            }
             let (stream, request, body) = download_request(&listener).await;
             assert_eq!(
                 (request.as_str(), body),
@@ -1329,10 +1356,15 @@ mod tests {
             ],
         ] {
             let models: Models = serde_json::from_value(json!({"data":data})).unwrap();
-            assert!(!models.has_new_completed_quantization(id, &BTreeSet::new()));
+            assert!(!models.has_new_completed_quantization(id, &PreviousQuantizations::new()));
         }
         let models: Models = serde_json::from_value(json!({"data":[complete]})).unwrap();
-        assert!(models.has_new_completed_quantization("org/selected:Q4_k_M", &BTreeSet::new()));
+        assert!(
+            models.has_new_completed_quantization(
+                "org/selected:Q4_k_M",
+                &PreviousQuantizations::new()
+            )
+        );
         for (initial, expected) in [
             (complete, false),
             (row("org/selected:Q4_k_M", "cache", "loaded", false), false),
@@ -1351,7 +1383,7 @@ mod tests {
     #[test]
     fn canonical_completion_requires_a_unique_new_completed_cache_row() {
         let row = |id, source, status, failed| json!({"id":id,"source":source,"status":{"value":status,"failed":failed}});
-        let previous = BTreeSet::from(["org/selected:Q8_0".into()]);
+        let previous = PreviousQuantizations::from([("Q8_0".into(), PriorQuantization::Existing)]);
         let existing = row("org/selected:Q8_0", "cache", "unloaded", false);
         let completed = row("org/selected:Q4_K_M", "cache", "unloaded", false);
         for (data, expected) in [
@@ -1395,6 +1427,39 @@ mod tests {
             let models: Models = serde_json::from_value(json!({"data":data})).unwrap();
             assert_eq!(
                 models.has_new_completed_quantization("org/selected", &previous),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn bare_download_counts_a_resumed_tag_but_ignores_unchanged_partial_siblings() {
+        let id = "org/selected";
+        let row = |tag, status| {
+            json!({
+                "id":format!("{id}:{tag}"),"source":"cache","status":{"value":status}
+            })
+        };
+        let partial = row("Q4_K_M", "incomplete");
+        let before: Models = serde_json::from_value(json!({"data":[
+            partial, row("Q8_0", "downloading"), row("q6_k", "unloaded")
+        ]}))
+        .unwrap();
+        let previous = before.previous_quantizations(id);
+        let completed = row("Q4_K_M", "unloaded");
+        let fresh = row("Q5_K_M", "loaded");
+        for (data, expected) in [
+            (vec![partial.clone()], false),
+            (vec![row("Q8_0", "unloaded")], false),
+            (vec![row("Q6_K", "unloaded")], false),
+            (vec![row("Q4_K_M", "downloading")], false),
+            (vec![completed.clone()], true),
+            (vec![partial, fresh.clone()], true),
+            (vec![completed, fresh], false),
+        ] {
+            let models: Models = serde_json::from_value(json!({"data":data})).unwrap();
+            assert_eq!(
+                models.has_new_completed_quantization(id, &previous),
                 expected
             );
         }

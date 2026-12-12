@@ -7259,9 +7259,12 @@ confirmation starts the router download with `POST /models` and the exact
 model ID. The picker follows selected-model SSE events and polls catalog status.
 Catalog polls update the displayed progress when the router provides it.
 Workbench records the catalog before starting the download and reloads it on
-completion. If a bare repository ID disappears, a single new completed cache
-row for that repository can confirm completion. For an explicit quantization,
-the repository must match exactly and the tag can differ in letter case.
+completion. If a bare repository ID disappears, a single newly completed
+cache row for that repository can confirm completion. This includes a
+previously incomplete quantization that finished after the download resumed.
+An unchanged partial file or a sibling already downloading before the request
+cannot confirm it. For an explicit quantization, the repository must match
+exactly and the tag can differ in letter case.
 Only a single matching cache entry that became complete after the request
 can confirm a missing ID. Requests and SSE events use the original model ID.
 Escape opens a stop confirmation for the current download. Workbench checks
