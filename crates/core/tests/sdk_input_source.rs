@@ -165,7 +165,7 @@ async fn sdk_input_source_reaches_direct_prompt_hooks() {
         ]
     );
     assert!(seen.iter().all(|event| event.streaming_behavior.is_none()));
-    assert_eq!(seen[1].images, [attachment.clone()]);
+    assert_eq!(seen[1].images.as_slice(), std::slice::from_ref(&attachment));
     assert_eq!(seen[3].images, [attachment]);
 }
 
