@@ -8352,6 +8352,10 @@ fn llama_idle_model_selection_refreshes_thinking_after_sleep() {
                 r#"{"data":[{"id":"chat","status":{"value":"sleeping"}}]}"#,
             ),
             (
+                "/router/props?model=chat&autoload=false",
+                r#"{"chat_template":"plain"}"#,
+            ),
+            (
                 "/router/models",
                 r#"{"data":[{"id":"chat","status":{"value":"loaded"}}]}"#,
             ),
