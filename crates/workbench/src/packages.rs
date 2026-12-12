@@ -1,5 +1,7 @@
 //! Native Rust package installation and resource discovery.
-use pi_rs_workbench::package_filter::{self, normalize_filter_home, normalize_filter_path};
+use pi_rs_workbench::package_filter::{
+    self, ResourceLocation, normalize_filter_home, normalize_filter_path,
+};
 use pi_rs_workbench::package_install::cli::{
     self as package_install, InstallSource, PreparedPackage, Runner, display_source,
     is_git_commit_prefix, key, resolve_git_commit,
@@ -317,12 +319,6 @@ fn resources_for(args: &Cli, transient: bool) -> Result<PackageResources> {
     resolve_package_resources(args, transient, false)
 }
 
-#[derive(PartialEq, Eq)]
-enum ResourceLocation {
-    WithinPackage(PathBuf),
-    BuiltExecutable(std::ffi::OsString),
-    External(PathBuf),
-}
 #[derive(Default)]
 struct ResourceSelections {
     entries: Vec<(PathBuf, bool, String, ResourceLocation)>,
@@ -336,13 +332,7 @@ impl ResourceSelections {
         root: &Path,
         extension: bool,
     ) -> bool {
-        let relative = match path.strip_prefix(root) {
-            Ok(relative) => ResourceLocation::WithinPackage(relative.to_path_buf()),
-            Err(_) if extension => ResourceLocation::BuiltExecutable(
-                path.file_name().unwrap_or(path.as_os_str()).to_os_string(),
-            ),
-            Err(_) => ResourceLocation::External(path.to_path_buf()),
-        };
+        let relative = ResourceLocation::from_path(path, path.strip_prefix(root).ok(), extension);
         if !self
             .entries
             .iter()

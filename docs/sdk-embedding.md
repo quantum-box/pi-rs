@@ -57,6 +57,72 @@ candidates for separate host approval. Candidate discovery stays inside the
 approved resource root and staged generation. Installation never runs a candidate,
 writes Pi settings, or reloads a session.
 
+## Configured package installation and reload
+
+Use `plan_configured_packages` when the host wants to read package
+resources using its user and project settings. Pass settings layers that
+the host already read and admitted, its approved local roots, and a
+`ConfiguredPackageApproval` for each exact installation it approves.
+An installation approval binds the original settings source and its scope
+to a native `PackageSource`. The host supplies the resolved full Git commit
+or exact Cargo version when the declaration uses a moving selector.
+
+The planner preserves project precedence and reports excluded declarations.
+A project delta applies to its user base and can mask the same relative file
+or compiled executable across later generations of the same package.
+Both an SSH URL and `git:git@host:team/repo@ref` can select a Git
+package. For the shorthand, pass `git@host:team/repo` as the approval's
+`PackageSource::Git` URL and the resolved commit separately. The package
+identity can group HTTPS, SSH URLs, and home-relative shorthand declarations.
+Absolute shorthand paths keep their own package identity. Installation and
+the cache key keep the approved path spelling. A cache miss for either SSH spelling
+requires the host to supply `GIT_SSH_COMMAND` with the approved Git tool.
+Plan construction reads no files. The next step uses the host's cache and
+tool permissions and asks the host to approve resource reads from each
+installed root, including symlink targets.
+
+```rust,ignore
+let plan = plan_configured_packages(
+    user_settings,
+    approved_project_settings,
+    home.as_deref(),
+    &approved_local_roots,
+    &approved_installations,
+)?;
+let prepared = prepare_configured_packages(
+    &plan,
+    &cache,
+    &tool_permissions,
+    approve_installed_resource_reads,
+).await?;
+let mut replacement = factory.load_with_prepared_package_resource_provenance(
+    &direct_grants,
+    &theme_directories,
+    &approved_extension_grants,
+    &prepared,
+    home.as_deref(),
+)?;
+```
+
+Report `prepared.excluded` to the host before adopting the snapshot. A
+staging error returns no grants. Installations already completed remain
+reusable in the cache. Run the synchronous resource scan off the UI thread.
+The replacement contains a package snapshot and ordered loaded-file records.
+The records identify the winning direct or approved extension grant, or the
+prepared package root that supplied the file. Exact host and extension files
+precede package files, which precede resource directory scans.
+Use `replacement.0.extension_candidates` when selecting the executables the
+host will separately authorize for its registry.
+
+Prepare the registry update from `replacement.0.resources.reload_update`.
+Under the host's session lock, check that the current session identity and
+settings revision match the ones used to prepare the replacement. Pass the
+whole pair as the host state to
+`session.reload_with_host_state(&update, &mut current, &mut replacement)`.
+At acceptance the session swaps the snapshot and its records together.
+Refresh the UI from the installed pair even if lifecycle completion returns
+an error after acceptance.
+
 ## Classifier calls
 
 Install a host-owned `Arc<dyn Classifier>` with `SessionBuilder::classifier`
@@ -833,10 +899,10 @@ supplies its origin. A skill skipped by the loader has no entry. An empty
 template that loads successfully is included. Duplicate-name and validation
 errors still reject the snapshot.
 
-For a profile that also loads packages, use `with_extension_grants` with
-the package-aware factory. Its path provenance describes the inputs to the
-loaders. Loaded-file provenance above applies to direct host and approved
-extension grants.
+For a profile with prepared configured packages, use
+`load_with_prepared_package_resource_provenance` to include loaded package
+files in the same records. The package path-provenance APIs describe inputs
+to the loaders and executable candidates.
 
 Rebuild approvals from the current discovery result on reload. Prepare the
 replacement snapshot off the UI thread. Under the app's session lock, confirm
