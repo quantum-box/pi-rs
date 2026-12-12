@@ -797,7 +797,9 @@ run's saved reply with `run(None, run_id, ...)` or `resume()` emits no new
 settlement, even when an extension queues a message for the next turn.
 Retrying an interrupted replay also skips publication. Processing a queued
 follow-up, finishing an interrupted turn-end callback, or compacting a saved
-answer still publishes a settlement. Recovery may use a fresh run ID.
+answer still publishes a settlement. Reconciling an interrupted summary
+also counts as work, even if the summary is skipped without a new model
+request. Recovery may use a fresh run ID.
 
 Use `SessionControl::wait_for_idle()`
 to wait for the SDK operation, including standalone compaction or tree navigation.

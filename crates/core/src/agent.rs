@@ -528,7 +528,7 @@ fn dispatch_legacy_event(event: Notification<'_>, observer: &mut Observer<'_>) {
 
 enum DriveReply {
     Saved(String),
-    Generated(String),
+    Advanced(String),
 }
 
 struct DriveStart {
@@ -1458,21 +1458,11 @@ impl Agent<'_> {
                             replayed_reply = can_replay
                                 && !in_process_continuation
                                 && !session.records()[run_start..].iter().any(|record| {
-                                    // Recovering a boundary or compacting an old
-                                    // answer is new work even if the text is saved.
-                                    matches!(
-                                        record.event,
-                                        Event::TurnEndBoundaryApplied { .. }
-                                            | Event::ModelRequested { .. }
-                                            | Event::Compacted { .. }
-                                    ) || matches!(
-                                        &record.event,
-                                        Event::SourceEntry { format, .. } if format == "pi-rs:silent-overflow"
-                                    )
+                                    matches!(record.event, Event::TurnEndBoundaryApplied { .. })
                                 });
                             answer
                         }
-                        DriveReply::Generated(answer) => answer,
+                        DriveReply::Advanced(answer) => answer,
                     })
                 }
                 Err(error) => Err(error),
@@ -2340,6 +2330,10 @@ impl Agent<'_> {
             .flatten()
             .filter(|_| !trigger_unanswered && !force_request)
         {
+            // A saved answer can still require a summary or reconciliation of
+            // an interrupted one. Observe writes here, excluding start hooks
+            // that only enqueue a message for a future turn.
+            let before_compaction = session.records().len();
             if recovering_compaction {
                 self.compact_silent_overflow(session, run_id, &states, cancel, observer, followups).await?;
             }
@@ -2347,7 +2341,11 @@ impl Agent<'_> {
                 if !recovering_compaction {
                     self.compact_silent_overflow(session, run_id, &states, cancel, observer, followups).await?;
                 }
-                return Ok(DriveReply::Saved(answer));
+                return Ok(if session.records().len() == before_compaction {
+                    DriveReply::Saved(answer)
+                } else {
+                    DriveReply::Advanced(answer)
+                });
             }
         } else if !recovering_compaction && !session.branch().iter().any(|record| {
             matches!(
@@ -3381,7 +3379,7 @@ impl Agent<'_> {
                             session, run_id, &states, cancel, observer, followups,
                         )
                         .await?;
-                    return Ok(DriveReply::Generated(answer));
+                    return Ok(DriveReply::Advanced(answer));
                 }
             }
         }

@@ -18608,13 +18608,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn saved_reply_with_fresh_overflow_compaction_publishes_one_settlement() {
-        struct OverflowModel(AtomicUsize);
+    async fn saved_reply_with_fresh_or_interrupted_compaction_publishes_one_settlement() {
+        struct OverflowModel {
+            calls: AtomicUsize,
+            interrupt: bool,
+            summary_started: tokio::sync::Notify,
+        }
 
         #[async_trait::async_trait]
         impl Model for OverflowModel {
             async fn stream(&self, _: ModelRequest) -> Result<ModelStream> {
-                let index = self.0.fetch_add(1, Ordering::SeqCst);
+                let index = self.calls.fetch_add(1, Ordering::SeqCst);
+                if index == 2 && self.interrupt {
+                    self.summary_started.notify_one();
+                    return std::future::pending().await;
+                }
                 let text = ["history", "answer", "summary"][index];
                 Ok(Box::pin(futures_util::stream::iter([
                     Ok(ModelEvent::Text(text.into())),
@@ -18629,62 +18637,85 @@ mod tests {
             }
         }
 
-        let model = Arc::new(OverflowModel(AtomicUsize::new(0)));
-        let mut session = SessionBuilder::new(model.clone(), "fixture")
-            .limits(Limits {
-                model_requests: 2,
-                context_window: Some(1000),
-                output_tokens_per_request: 16,
-                compaction_tokens: Some(crate::CompactionTokens {
-                    reserve_tokens: Some(0),
-                    keep_recent_tokens: None,
-                }),
-                ..Limits::default()
-            })
-            .in_memory()
-            .unwrap();
-        let control = session.controls();
-        control.set_auto_compaction_enabled(false).unwrap();
-        let mut observe = |_: Notification<'_>| {};
-        session
-            .run(Some("old".into()), Uuid::new_v4(), &mut observe)
-            .await
-            .unwrap();
-        let mut settlements = session.subscribe_run_settlement();
-        let run_id = Uuid::new_v4();
-        let expected = RunSettlement {
-            run_id,
-            aborted: false,
-        };
-        assert_eq!(
+        for interrupt in [false, true] {
+            let model = Arc::new(OverflowModel {
+                calls: AtomicUsize::new(0),
+                interrupt,
+                summary_started: tokio::sync::Notify::new(),
+            });
+            let mut session = SessionBuilder::new(model.clone(), "fixture")
+                .limits(Limits {
+                    model_requests: 2,
+                    context_window: Some(1000),
+                    output_tokens_per_request: 16,
+                    compaction_tokens: Some(crate::CompactionTokens {
+                        reserve_tokens: Some(0),
+                        keep_recent_tokens: None,
+                    }),
+                    ..Limits::default()
+                })
+                .in_memory()
+                .unwrap();
+            let control = session.controls();
+            control.set_auto_compaction_enabled(false).unwrap();
+            let mut observe = |_: Notification<'_>| {};
             session
-                .run(Some("new".into()), run_id, &mut observe)
+                .run(Some("old".into()), Uuid::new_v4(), &mut observe)
                 .await
-                .unwrap(),
-            "answer"
-        );
-        assert_eq!(settlements.try_recv().unwrap(), expected);
-        assert_eq!(model.0.load(Ordering::SeqCst), 2);
+                .unwrap();
+            let mut settlements = session.subscribe_run_settlement();
+            let run_id = Uuid::new_v4();
+            let expected = RunSettlement {
+                run_id,
+                aborted: false,
+            };
+            assert_eq!(
+                session
+                    .run(Some("new".into()), run_id, &mut observe)
+                    .await
+                    .unwrap(),
+                "answer"
+            );
+            assert_eq!(settlements.try_recv().unwrap(), expected);
+            assert_eq!(model.calls.load(Ordering::SeqCst), 2);
 
-        control.set_auto_compaction_enabled(true).unwrap();
-        assert_eq!(
-            session.run(None, run_id, &mut observe).await.unwrap(),
-            "answer"
-        );
-        assert_eq!(model.0.load(Ordering::SeqCst), 3);
-        assert!(session.journal().unwrap().records().iter().any(|record| {
+            control.set_auto_compaction_enabled(true).unwrap();
+            if interrupt {
+                platform_time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::select! {
+                    result = Box::pin(session.run(None, run_id, &mut observe)) => panic!("expected pending summary, got {result:?}"),
+                    _ = model.summary_started.notified() => {}
+                }
+            }).await.unwrap();
+                assert_eq!(
+                    settlements.try_recv(),
+                    Err(broadcast::error::TryRecvError::Empty)
+                );
+                assert_eq!(session.resume().await.unwrap(), "answer");
+                assert!(session.journal().unwrap().records().iter().any(|record| {
+                matches!(&record.event, crate::Event::SourceEntry { format, .. } if format == "pi-rs:silent-overflow-skipped-v1")
+            }));
+            } else {
+                assert_eq!(
+                    session.run(None, run_id, &mut observe).await.unwrap(),
+                    "answer"
+                );
+                assert_eq!(model.calls.load(Ordering::SeqCst), 3);
+                assert!(session.journal().unwrap().records().iter().any(|record| {
             matches!(&record.event, crate::Event::Compacted { summary, .. } if summary == "summary")
         }));
-        assert_eq!(settlements.try_recv().unwrap(), expected);
-        assert_eq!(
-            session.run(None, run_id, &mut observe).await.unwrap(),
-            "answer"
-        );
-        assert_eq!(model.0.load(Ordering::SeqCst), 3);
-        assert_eq!(
-            settlements.try_recv(),
-            Err(broadcast::error::TryRecvError::Empty)
-        );
+            }
+            assert_eq!(settlements.try_recv().unwrap(), expected);
+            assert_eq!(
+                session.run(None, run_id, &mut observe).await.unwrap(),
+                "answer"
+            );
+            assert_eq!(model.calls.load(Ordering::SeqCst), 3);
+            assert_eq!(
+                settlements.try_recv(),
+                Err(broadcast::error::TryRecvError::Empty)
+            );
+        }
     }
 
     #[tokio::test]
