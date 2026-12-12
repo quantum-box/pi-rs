@@ -371,8 +371,31 @@ pub enum ModelToolCallUpdate {
     },
 }
 
+struct SessionActivity {
+    run: crate::agent::RunStatus,
+    compaction: crate::agent::CompactionStatus,
+}
+
+type SessionActivitySlot = Arc<Mutex<Option<Arc<SessionActivity>>>>;
+
+struct RegisteredActivity {
+    slot: SessionActivitySlot,
+    handles: Arc<SessionActivity>,
+}
+
+impl Drop for RegisteredActivity {
+    fn drop(&mut self) {
+        let mut activity = self.slot.lock().expect("SDK session activity");
+        if activity
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &self.handles))
+        {
+            *activity = None;
+        }
+    }
+}
+
 struct SessionEvents {
-    compaction_status: crate::agent::CompactionStatus,
     regular: broadcast::Sender<SessionEvent>,
     compaction: broadcast::WeakSender<Arc<CompactionEvent>>,
     // In-flight observers can outlive close. Only the session owns these senders.
@@ -382,11 +405,15 @@ struct SessionEvents {
 }
 
 impl SessionEvents {
-    async fn with_compaction_events<T>(&self, future: impl Future<Output = T>) -> T {
+    async fn with_compaction_events<T>(
+        &self,
+        activity: &RegisteredActivity,
+        future: impl Future<Output = T>,
+    ) -> T {
         COMPACTION_EVENTS
             .scope(
                 RefCell::new(CompactionPublication {
-                    status: self.compaction_status.clone(),
+                    status: activity.handles.compaction.clone(),
                     manual_activity: None,
                     sender: self.compaction.clone(),
                     active: None,
@@ -398,11 +425,15 @@ impl SessionEvents {
             .await
     }
 
-    async fn with_run_events<T>(&self, future: impl Future<Output = T>) -> T {
+    async fn with_run_events<T>(
+        &self,
+        activity: &RegisteredActivity,
+        future: impl Future<Output = T>,
+    ) -> T {
         // Keep the nested run future off the browser's limited WASM stack.
         #[cfg(target_arch = "wasm32")]
         let future = Box::pin(future);
-        self.with_compaction_events(future).await
+        self.with_compaction_events(activity, future).await
     }
 
     fn assistant_content_target(
@@ -1343,13 +1374,13 @@ pub struct SessionControl {
     scope: Option<IdleInputScope>,
     owner: Arc<SessionOwner>,
     input: mpsc::Sender<crate::AgentInput>,
-    active: Arc<Mutex<Option<CancellationToken>>>,
+    active: ActiveRunSlot,
     // Reload spans two admissions. Keep it cancellable without making cloned
     // input controls interpret the handoff as a streaming model operation.
-    reload_active: Arc<Mutex<Option<CancellationToken>>>,
+    reload_active: ActiveRunSlot,
     shutdown: CancellationToken,
+    activity: SessionActivitySlot,
     auto_compaction: crate::AutoCompactionControl,
-    compaction_status: crate::agent::CompactionStatus,
     retry: crate::RetryControl,
     input_hooks: Arc<Mutex<InputHooks>>,
     input_order: Arc<InputAdmission>,
@@ -1562,7 +1593,7 @@ impl SessionControl {
         let Ok(_guard) = self.scoped_guard() else {
             return;
         };
-        self.compaction_status.abort_compaction();
+        let _ = self.with_active_activity(|activity| activity.compaction.abort_compaction());
     }
 
     pub fn set_compaction_tokens(&self, settings: crate::CompactionTokens) -> Result<()> {
@@ -1583,7 +1614,56 @@ impl SessionControl {
         if self.input.is_closed() {
             return Err(Error::Config("session is closed".into()));
         }
-        Ok(self.compaction_status.is_compacting())
+        Ok(self
+            .with_active_activity(|activity| activity.compaction.is_compacting())
+            .unwrap_or(false))
+    }
+
+    /// Whether an agent run is active, including preflight and continuations.
+    ///
+    /// This can be read while a prompt owns the journal. It clears before the
+    /// settled lifecycle hook and when a running future is dropped.
+    pub fn is_streaming(&self) -> Result<bool> {
+        let _guard = self.scoped_guard()?;
+        if self.owner.closed.is_cancelled() || self.input.is_closed() {
+            return Err(Error::Config("session is closed".into()));
+        }
+        Ok(self
+            .with_active_activity(|activity| activity.run.is_active())
+            .unwrap_or(false))
+    }
+
+    /// Whether the session has no active run, compaction, or tree transition.
+    pub fn is_idle(&self) -> Result<bool> {
+        let _guard = self.scoped_guard()?;
+        if self.owner.closed.is_cancelled() || self.input.is_closed() {
+            return Err(Error::Config("session is closed".into()));
+        }
+        Ok(self
+            .with_active_activity(|activity| {
+                !activity.run.is_active() && !activity.compaction.is_compacting()
+            })
+            .unwrap_or(true))
+    }
+
+    fn with_active_activity<T>(&self, operation: impl FnOnce(&SessionActivity) -> T) -> Option<T> {
+        self.activity
+            .lock()
+            .expect("SDK session activity")
+            .as_deref()
+            .map(operation)
+    }
+
+    fn register_activity(&self, journal: &Session) -> RegisteredActivity {
+        let handles = Arc::new(SessionActivity {
+            run: journal.run_status.clone(),
+            compaction: journal.compaction_status.clone(),
+        });
+        *self.activity.lock().expect("SDK session activity") = Some(handles.clone());
+        RegisteredActivity {
+            slot: self.activity.clone(),
+            handles,
+        }
     }
 
     pub async fn steer(&self, content: impl Into<String>) -> Result<Uuid> {
@@ -1815,7 +1895,7 @@ impl SessionControl {
             children,
             host: host.clone(),
             states: states.clone(),
-            cancellation: active.token.clone(),
+            cancellation: active.token.as_ref().clone(),
             lifetime: CancellationToken::new(),
             gate: Arc::new(Mutex::new(())),
             depth: 0,
@@ -1867,16 +1947,20 @@ impl SessionControl {
                 system_prompt: &config.system_prompt,
                 limits: config.limits,
             };
+            let activity = self.register_activity(&journal);
             let result = events
-                .with_run_events(agent.run_correlated_with_tool_calls(
-                    &mut journal,
-                    trigger_id,
-                    None,
-                    &mut inputs,
-                    &active.token,
-                    &mut |event| emit_run_event(&events, self, &event),
-                    &events.model_tool_calls,
-                ))
+                .with_run_events(
+                    &activity,
+                    agent.run_correlated_with_tool_calls(
+                        &mut journal,
+                        trigger_id,
+                        None,
+                        &mut inputs,
+                        &active.token,
+                        &mut |event| emit_run_event(&events, self, &event),
+                        &events.model_tool_calls,
+                    ),
+                )
                 .await;
             let final_inputs = active.finish_inputs(&mut journal, &mut inputs, &mut observe);
             result?;
@@ -2640,9 +2724,7 @@ impl SessionBuilder {
         let (assistant_content, _) = broadcast::channel(64);
         let (compaction_events, _) = broadcast::channel(32);
         let (model_tool_calls, _) = broadcast::channel(64);
-        let compaction_status = session.compaction_status.clone();
         let events = Arc::new(SessionEvents {
-            compaction_status: compaction_status.clone(),
             compaction: compaction_events.downgrade(),
             regular: broadcast::channel(64).0,
             tool_progress: tool_progress.downgrade(),
@@ -2703,8 +2785,8 @@ impl SessionBuilder {
                 active: Arc::new(Mutex::new(None)),
                 reload_active: Arc::new(Mutex::new(None)),
                 shutdown: CancellationToken::new(),
+                activity: Arc::new(Mutex::new(None)),
                 auto_compaction,
-                compaction_status,
                 retry,
                 input_hooks,
                 input_order: Arc::new(InputAdmission::default()),
@@ -4662,6 +4744,7 @@ impl AgentSession {
         let input = self.input.clone();
         let mut input_queue = input.lock().await;
         let active = self.begin_run();
+        let activity = self.control.register_activity(&journal);
         let events = self.events.as_ref().expect("open session").clone();
         let agent = Agent {
             model: self.model.as_ref(),
@@ -4830,6 +4913,8 @@ impl AgentSession {
         }
         let final_inputs = active.finish_inputs(&mut journal, &mut input_queue, &mut observer);
         let result = result.and(final_inputs);
+        drop(activity);
+        drop(active);
         if let Err(error) = result {
             drop(input_queue);
             drop(journal);
@@ -5014,16 +5099,20 @@ impl AgentSession {
             system_prompt: &self.system_prompt,
             limits: self.limits.clone(),
         };
+        let activity = self.control.register_activity(&journal);
         let result = events
-            .with_run_events(agent.run_correlated_with_tool_calls(
-                &mut journal,
-                trigger_id,
-                None,
-                &mut input_queue,
-                &active.token,
-                &mut |event| emit_run_event(&events, &self.control, &event),
-                &events.model_tool_calls,
-            ))
+            .with_run_events(
+                &activity,
+                agent.run_correlated_with_tool_calls(
+                    &mut journal,
+                    trigger_id,
+                    None,
+                    &mut input_queue,
+                    &active.token,
+                    &mut |event| emit_run_event(&events, &self.control, &event),
+                    &events.model_tool_calls,
+                ),
+            )
             .await;
         let final_inputs = active.finish_inputs(&mut journal, &mut input_queue, &mut observe);
         let answer = result?;
@@ -5578,6 +5667,7 @@ impl AgentSession {
             && !self.registry.extensions.is_empty()
         {
             let journal = self.journal_async().await;
+            let _activity = self.control.register_activity(&journal);
             let agent = Agent {
                 model: self.model.as_ref(),
                 model_name: &self.model_name,
@@ -5736,6 +5826,7 @@ impl AgentSession {
             system_prompt: &config.system_prompt,
             limits: config.limits.clone(),
         };
+        let activity = self.control.register_activity(&journal);
         let run = async {
             if prepare && self.registry.has_input_hooks() {
                 let event = crate::InputEvent {
@@ -5775,6 +5866,9 @@ impl AgentSession {
                 input = Some(prepared.text);
                 images = (!prepared.images.is_empty()).then_some(prepared.images);
             }
+            // The image path publishes the initial message before entering
+            // the core run. Its async lifecycle hooks are part of that run.
+            let _image_activity = images.as_ref().map(|_| journal.run_status.begin());
             if let Some(images) = images {
                 agent
                     .resolve_prior_turn_end(&mut journal, run_id, &active.token, &mut observe)
@@ -5807,7 +5901,8 @@ impl AgentSession {
                 )
                 .await
         };
-        let mut result = events.with_run_events(run).await;
+        let mut result = events.with_run_events(&activity, run).await;
+        drop(activity);
         let final_inputs = active.finish_inputs(&mut journal, &mut input_queue, &mut observe);
         if result.is_ok()
             && let Err(error) = final_inputs
@@ -5929,8 +6024,9 @@ impl AgentSession {
             emit(&events, &event);
         };
         let first_record = journal.records().len();
+        let activity = self.control.register_activity(&journal);
         let result = events
-            .with_compaction_events(async {
+            .with_compaction_events(&activity, async {
                 let result = agent
                     .compact_with_host_and_inputs(
                         &mut journal,
@@ -5946,6 +6042,8 @@ impl AgentSession {
                 result.and(final_inputs)
             })
             .await;
+        drop(activity);
+        drop(active);
         drop(input_queue);
         drop(journal);
         let triggered = self.drain_idle_triggers().await.map(|_| ());
@@ -5990,8 +6088,9 @@ impl AgentSession {
             emit(&events, &event);
         };
         let first_record = journal.records().len();
+        let activity = self.control.register_activity(&journal);
         let result = events
-            .with_compaction_events(async {
+            .with_compaction_events(&activity, async {
                 let result = match keep_turns {
                     Some(keep_turns) => {
                         agent
@@ -6025,6 +6124,8 @@ impl AgentSession {
                 result.and(final_inputs)
             })
             .await;
+        drop(activity);
+        drop(active);
         drop(input_queue);
         drop(journal);
         let triggered = self.drain_idle_triggers().await.map(|_| ());
@@ -6184,7 +6285,7 @@ impl AgentSession {
             .reload_active
             .lock()
             .expect("session control")
-            .as_ref()
+            .as_deref()
             .unwrap_or(&self.control.shutdown)
             .child_token();
         ActiveRun::register(&self.control.active, token)
@@ -6410,16 +6511,31 @@ async fn prepare_idle_input_with_host(
         }
     }
 }
+type ActiveRunSlot = Arc<Mutex<Option<Arc<CancellationToken>>>>;
+
 struct ActiveRun {
-    token: CancellationToken,
-    state: Arc<Mutex<Option<CancellationToken>>>,
+    token: Arc<CancellationToken>,
+    state: ActiveRunSlot,
 }
 impl ActiveRun {
-    fn register(state: &Arc<Mutex<Option<CancellationToken>>>, token: CancellationToken) -> Self {
+    fn register(state: &ActiveRunSlot, token: CancellationToken) -> Self {
+        let token = Arc::new(token);
         *state.lock().expect("session control") = Some(token.clone());
         Self {
             token,
             state: state.clone(),
+        }
+    }
+
+    fn unregister(&self, state: &mut Option<Arc<CancellationToken>>) -> bool {
+        if state
+            .as_ref()
+            .is_some_and(|token| Arc::ptr_eq(token, &self.token))
+        {
+            *state = None;
+            true
+        } else {
+            false
         }
     }
 
@@ -6432,8 +6548,11 @@ impl ActiveRun {
         let first_record = session.records().len();
         let result = {
             let mut state = self.state.lock().expect("session control");
-            *state = None;
-            crate::agent::queue_inputs(session, inputs, &mut |_| {})
+            if self.unregister(&mut state) {
+                crate::agent::queue_inputs(session, inputs, &mut |_| {})
+            } else {
+                Ok(())
+            }
         };
         for record in &session.records()[first_record..] {
             observer(Notification::Committed(record));
@@ -6444,7 +6563,7 @@ impl ActiveRun {
 impl Drop for ActiveRun {
     fn drop(&mut self) {
         self.token.cancel();
-        *self.state.lock().expect("session control") = None;
+        self.unregister(&mut self.state.lock().expect("session control"));
     }
 }
 fn send_assistant_content(
@@ -6643,6 +6762,19 @@ mod tests {
     use super::*;
     use crate::{ModelEvent, ModelStream, ToolHost};
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn dropping_replaced_input_admission_keeps_the_current_operation() {
+        let slot: ActiveRunSlot = Arc::new(Mutex::new(None));
+        let previous = ActiveRun::register(&slot, CancellationToken::new());
+        let current = ActiveRun::register(&slot, CancellationToken::new());
+
+        drop(previous);
+
+        let state = slot.lock().unwrap();
+        assert!(Arc::ptr_eq(state.as_ref().unwrap(), &current.token));
+        assert!(!current.token.is_cancelled());
+    }
 
     #[tokio::test]
     async fn sdk_host_wrappers_forward_prevalidated_batches_and_honor_scope() {
