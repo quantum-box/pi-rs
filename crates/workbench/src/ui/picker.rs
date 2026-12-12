@@ -8,7 +8,10 @@ use super::{
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
 use std::{collections::BTreeMap, path::PathBuf};
 use unicode_segmentation::UnicodeSegmentation;
+#[cfg(test)]
 use unicode_width::UnicodeWidthStr;
+
+use super::cell_width::{grapheme_width, text_width};
 
 #[derive(Clone)]
 pub enum Selection {
@@ -1331,7 +1334,7 @@ impl Picker {
         let title = truncate(
             title.trim(),
             width
-                .saturating_sub(2 + prefix.width() + right.width() + 2)
+                .saturating_sub(2 + text_width(prefix) + text_width(&right) + 2)
                 .max(10),
         );
         let active = self.active_session.as_ref().is_some_and(|active| {
@@ -1351,7 +1354,7 @@ impl Picker {
         let mut title_span = super::render::Span::themed(title.clone(), theme, color);
         title_span.bold = selected;
         let spacing = width
-            .saturating_sub(2 + prefix.width() + title.width() + right.width())
+            .saturating_sub(2 + text_width(prefix) + text_width(&title) + text_width(&right))
             .max(1);
         Line {
             spans: vec![
@@ -1399,7 +1402,7 @@ impl Picker {
     fn field_heading(&self, width: usize, height: usize) -> Option<FieldHeading> {
         let (prefix, editor) = self.input_field()?;
         let text = InputText::new(editor);
-        if width.saturating_sub(prefix.width()) < text.minimum_width().max(2) {
+        if width.saturating_sub(text_width(&prefix)) < text.minimum_width().max(2) {
             let title =
                 (height > 1).then(|| clip_completion(prefix.trim_end_matches(" · "), width));
             let (input, cursor) = text.window("", width);
@@ -1428,7 +1431,7 @@ impl Picker {
                 .map(|column| (usize::from(field.title.is_some()), column));
         }
         let prefix = self.tree_input_prefix()?;
-        let column = prefix.width() + super::render::clean(&self.query.text).width();
+        let column = text_width(&prefix) + text_width(&super::render::clean(&self.query.text));
         Some((0, column.min(width - 1)))
     }
 
@@ -1598,12 +1601,12 @@ impl Picker {
                 };
                 let marker = if tree.active_path.contains(&id) { 2 } else { 0 };
                 let anchor = prefix.width().saturating_add(marker);
-                let text_width = tree
+                let body_width = tree
                     .description_spans(id, item, theme, index == self.selected)
                     .iter()
-                    .map(|span| span.text.width())
+                    .map(|span| text_width(&span.text))
                     .sum::<usize>();
-                max_body = max_body.max(anchor.saturating_add(text_width));
+                max_body = max_body.max(anchor.saturating_add(body_width));
                 if index == self.selected {
                     selected_anchor = Some(anchor);
                 }
@@ -1622,7 +1625,7 @@ impl Picker {
         };
         let completion_column = items
             .iter()
-            .map(|item| item.label.width() + 2)
+            .map(|item| text_width(&item.label) + 2)
             .max()
             .unwrap_or(12)
             .clamp(12, 32);
@@ -1630,7 +1633,7 @@ impl Picker {
             (self.title == "Settings" || self.is_toggle_settings_submenu()).then(|| {
                 self.items
                     .iter()
-                    .map(|item| settings_label_parts(&item.label).0.width())
+                    .map(|item| text_width(settings_label_parts(&item.label).0))
                     .max()
                     .unwrap_or(0)
                     .min(36)
@@ -1686,7 +1689,7 @@ impl Picker {
                     theme,
                     "accent",
                 )];
-                let prefix_columns = prefix_text.width();
+                let prefix_columns = text_width(&prefix_text);
                 spans.push(super::render::Span::themed(prefix_text, theme, "dim"));
                 spans.extend(slice_tree_spans(
                     &suffix,
@@ -1720,8 +1723,9 @@ impl Picker {
                 let normalized = description.as_deref().map(normalize_completion_description);
                 let column = completion_column.min(width.saturating_sub(6)).max(1);
                 let primary = clip_completion(&item.label, column.saturating_sub(2).max(1));
-                let spacing = column.saturating_sub(primary.width()).max(1);
-                let remaining = width.saturating_sub(2 + primary.width() + spacing + 2);
+                let primary_width = text_width(&primary);
+                let spacing = column.saturating_sub(primary_width).max(1);
+                let remaining = width.saturating_sub(2 + primary_width + spacing + 2);
                 if width > 40
                     && remaining > 10
                     && normalized.as_ref().is_some_and(|s| !s.is_empty())
@@ -1918,16 +1922,16 @@ fn render_settings_row(
 ) -> Line {
     let (label, value) = settings_label_parts(label);
     let prefix = clip_completion(if selected { "→ " } else { "  " }, width);
-    let available = width.saturating_sub(prefix.width());
-    let label_width = label.width();
+    let available = width.saturating_sub(text_width(&prefix));
+    let label_width = text_width(label);
     let aligned_padding = column.saturating_sub(label_width) + 2;
-    let padding = if label_width + aligned_padding + value.width() <= available {
+    let padding = if label_width + aligned_padding + text_width(value) <= available {
         aligned_padding
     } else {
         2
     };
     let label = clip_completion(&format!("{label}{}", " ".repeat(padding)), available);
-    let value_width = available.saturating_sub(label.width());
+    let value_width = available.saturating_sub(text_width(&label));
     Line {
         spans: vec![
             Span::themed(prefix, theme, "accent"),
@@ -2066,21 +2070,21 @@ impl InputText {
         // Draw the cursor after the whole grapheme without changing that offset.
         let joined_width = graphemes
             .next_if(|(start, _)| *start < offset)
-            .map_or(0, |(_, grapheme)| grapheme.width());
+            .map_or(0, |(_, grapheme)| grapheme_width(grapheme));
         let at_cursor = graphemes
-            .map(|(start, grapheme)| (start, grapheme.width()))
+            .map(|(start, grapheme)| (start, grapheme_width(grapheme)))
             .find(|&(_, width)| width > 0);
         let at_end = at_cursor.is_none();
         let (start, grapheme_width) = at_cursor.unwrap_or_else(|| {
             let last_visible = text
                 .graphemes(true)
                 .rev()
-                .map(UnicodeWidthStr::width)
+                .map(grapheme_width)
                 .find(|&width| width > 0)
                 .unwrap_or_default();
             (text.len(), last_visible)
         });
-        let cursor = text[..start].width();
+        let cursor = text_width(&text[..start]);
         Self {
             text,
             cursor,
@@ -2099,7 +2103,7 @@ impl InputText {
     }
 
     fn window(&self, prefix: &str, width: usize) -> (String, Option<usize>) {
-        let prefix_width = prefix.width();
+        let prefix_width = text_width(prefix);
         let available = width.saturating_sub(prefix_width);
         if available == 0 {
             return (clip_completion(prefix, width), None);
@@ -2110,7 +2114,7 @@ impl InputText {
         let first_column = self
             .cursor
             .saturating_sub(scroll_width / 2)
-            .min(self.text.width().saturating_sub(scroll_width))
+            .min(text_width(&self.text).saturating_sub(scroll_width))
             // A centered window can clip the grapheme under the cursor.
             .max(cursor_end.saturating_sub(scroll_width))
             .min(self.cursor);
@@ -2125,7 +2129,7 @@ impl InputText {
             if start_column >= first_column {
                 break;
             }
-            start_column += grapheme.width();
+            start_column += grapheme_width(grapheme);
             first_byte += grapheme.len();
         }
         let visible = clip_completion(&self.text[first_byte..], scroll_width);
@@ -2316,7 +2320,7 @@ fn slice_tree_spans(
         let mut piece = span.clone();
         piece.text.clear();
         for grapheme in span.text.graphemes(true) {
-            let next = column.saturating_add(grapheme.width());
+            let next = column.saturating_add(grapheme_width(grapheme));
             if column >= start && column < end && next <= end {
                 piece.text.push_str(grapheme);
             }
@@ -2697,7 +2701,7 @@ fn clip_completion(text: &str, width: usize) -> String {
     let mut result = String::new();
     let mut used = 0;
     for grapheme in text.graphemes(true) {
-        let next = grapheme.width();
+        let next = grapheme_width(grapheme);
         if used + next > width {
             break;
         }
@@ -2708,16 +2712,17 @@ fn clip_completion(text: &str, width: usize) -> String {
 }
 
 fn truncate(text: &str, width: usize) -> String {
-    if text.width() <= width {
+    if text_width(text) <= width {
         return text.into();
     }
     let mut result = String::new();
     let mut used = 0;
     for grapheme in text.graphemes(true) {
-        if used + grapheme.width() > width.saturating_sub(1) {
+        let cells = grapheme_width(grapheme);
+        if used + cells > width.saturating_sub(1) {
             break;
         }
-        used += grapheme.width();
+        used += cells;
         result.push_str(grapheme);
     }
     result.push('…');

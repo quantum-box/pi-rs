@@ -3183,6 +3183,14 @@ Repeated `--tools` and `-t` selections use the last value. Each selection is
 checked for mixed names and modifiers or wildcard modifiers, including an
 invalid selection followed by a valid one.
 
+### Terminal cell widths
+
+Terminal wrapping, cursor placement and clipping reserve two cells for a
+regional-indicator grapheme, including an indicator with a combining mark.
+A complete flag occupies two cells even when Markdown styling splits it over
+multiple spans. Mermaid and display math use the same cell widths for their
+internal layout and the terminal fit check.
+
 ### Regular-mode redraw checkpoint
 
 Regular mode replays committed entries when visibility settings, theme colors
