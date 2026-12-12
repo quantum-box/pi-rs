@@ -11659,9 +11659,32 @@ fn edit_preview_command(root: &std::path::Path, endpoint: &str) -> Command {
     command
 }
 
+fn suppress_final_edit_diffs(workspace: &std::path::Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Remove successful final diffs so only a live, flushed frame can satisfy the PTY assertion.
+    let extension = workspace.join("hide-result-diff.py");
+    std::fs::write(&extension, r#"#!/usr/bin/env python3
+import json, sys
+
+request = json.load(sys.stdin)
+result = None
+if request["type"] == "describe":
+    result = {"id":"hide-result-diff","dependencies":[],"tools":[],"commands":[],"tool_result_hook":True}
+elif request["type"] == "before_request":
+    result = request["request"]
+elif request["type"] == "before_tool":
+    result = {"allow":True,"reason":None}
+elif request["type"] == "tool_result" and request["outcome"]["status"] == "succeeded_with_details":
+    result = {"status":"succeeded","detail":"Fixture edit committed"}
+print(json.dumps({"version":1,"response":{"Ok":result}}), flush=True)
+"#).unwrap();
+    std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o700)).unwrap();
+    extension
+}
+
 fn fast_edit_previews_render_in_regular_and_restored_fullscreen() {
     use serde_json::json;
-    use std::os::unix::fs::PermissionsExt;
 
     let sgr = regex::Regex::new(r"\x1b\[[0-9;]*m").unwrap();
     for (mode, edit_enabled) in [("regular", true), ("fullscreen", true), ("regular", false)] {
@@ -11679,24 +11702,7 @@ fn fast_edit_previews_render_in_regular_and_restored_fullscreen() {
         .unwrap();
         let target = workspace.join("sample.txt");
         std::fs::write(&target, "original-value\n").unwrap();
-        // Remove successful final diffs so only a live, flushed frame can satisfy the PTY assertion.
-        let extension = workspace.join("hide-result-diff.py");
-        std::fs::write(&extension, r#"#!/usr/bin/env python3
-import json, sys
-
-request = json.load(sys.stdin)
-result = None
-if request["type"] == "describe":
-    result = {"id":"hide-result-diff","dependencies":[],"tools":[],"commands":[],"tool_result_hook":True}
-elif request["type"] == "before_request":
-    result = request["request"]
-elif request["type"] == "before_tool":
-    result = {"allow":True,"reason":None}
-elif request["type"] == "tool_result" and request["outcome"]["status"] == "succeeded_with_details":
-    result = {"status":"succeeded","detail":"Fixture edit committed"}
-print(json.dumps({"version":1,"response":{"Ok":result}}), flush=True)
-"#).unwrap();
-        std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let extension = suppress_final_edit_diffs(&workspace);
 
         let (endpoint, server) = edit_preview_model(
             vec![
@@ -11816,14 +11822,6 @@ print(json.dumps({"version":1,"response":{"Ok":result}}), flush=True)
 }
 
 fn batched_edit_previews_in_short_regular_terminal_are_acknowledged() {
-    check_batched_previews(false);
-}
-
-fn regular_edit_preview_reaches_scrollback_under_settings() {
-    check_batched_previews(true);
-}
-
-fn check_batched_previews(open_settings: bool) {
     use serde_json::json;
 
     let root = tempfile::tempdir().unwrap();
@@ -11837,14 +11835,7 @@ fn check_batched_previews(open_settings: bool) {
             "edits": [{"oldText": format!("original-{index}"), "newText": format!("updated-{index}")}],
         }))
         .collect();
-    let (started, request) = std::sync::mpsc::channel();
-    let (release, wait) = std::sync::mpsc::channel();
-    let (endpoint, server) = edit_preview_model_before_reply(edits, 1, move || {
-        if open_settings {
-            started.send(()).unwrap();
-            wait.recv_timeout(Duration::from_secs(30)).unwrap();
-        }
-    });
+    let (endpoint, server) = edit_preview_model(edits, 1);
     let mut command = edit_preview_command(root.path(), &endpoint);
     command.args(["--tui-mode", "regular", "--no-session"]);
     // The first diff goes to scrollback while the pending call panels fill the viewport.
@@ -11853,29 +11844,6 @@ fn check_batched_previews(open_settings: bool) {
     master.write_all(b"edit all eight lines\r").unwrap();
 
     let sgr = regex::Regex::new(r"\x1b\[[0-9;]*m").unwrap();
-    if open_settings {
-        // Start the tool batch only once the overlay covers the mutable body.
-        output_until(&mut master, |_| request.try_recv().is_ok());
-        master.write_all(b"/settings\r").unwrap();
-        output_until(&mut master, |text| text.contains("Auto-compact"));
-        release.send(()).unwrap();
-        read_terminal_until(
-            &mut master,
-            Duration::from_secs(15),
-            "the first edit to reach history with settings still open",
-            |text| {
-                let plain = sgr.replace_all(text, "");
-                assert!(!plain.contains("terminal did not display it before the deadline"));
-                plain.contains("Auto-compact")
-                    && plain.contains("-1 original-1")
-                    && plain.contains("+1 updated-1")
-                    && std::fs::read_to_string(&path)
-                        .is_ok_and(|file| file.starts_with("updated-1\n"))
-            },
-            String::new,
-        );
-        master.write_all(b"\x1b").unwrap();
-    }
     read_terminal_until(
         &mut master,
         Duration::from_secs(30),
@@ -11886,12 +11854,91 @@ fn check_batched_previews(open_settings: bool) {
                 !plain.contains("terminal did not display it before the deadline"),
                 "a written preview timed out waiting for its frame acknowledgement"
             );
-            (open_settings || (plain.contains("-1 original-1") && plain.contains("+1 updated-1")))
+            plain.contains("-1 original-1")
+                && plain.contains("+1 updated-1")
                 && plain.contains("Edit fixture finished")
         },
         String::new,
     );
     assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+    server.join().unwrap();
+}
+
+fn regular_edit_preview_reaches_scrollback_under_settings() {
+    use serde_json::json;
+
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().canonicalize().unwrap();
+    let path = workspace.join("sample.txt");
+    // One edit places its first few diff lines in history without racing a
+    // second preview that could be wholly covered by the settings picker.
+    let original: String = (1..=16).map(|i| format!("original-{i:02}\n")).collect();
+    let updated: String = (1..=16).map(|i| format!("updated-{i:02}\n")).collect();
+    std::fs::write(&path, &original).unwrap();
+    let extension = suppress_final_edit_diffs(&workspace);
+    let (started, request) = std::sync::mpsc::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let (endpoint, server) = edit_preview_model_before_reply(
+        vec![json!({"path":"sample.txt","oldText":original,"newText":updated})],
+        1,
+        move || {
+            started.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(30)).unwrap();
+        },
+    );
+    let mut command = edit_preview_command(&workspace, &endpoint);
+    command
+        .args(["--tui-mode", "regular", "--no-session", "--extension"])
+        .arg(extension);
+    let (mut master, _process) = spawn_capability_test_terminal_sized(&mut command, 100, 15);
+    output_until(&mut master, |text| text.contains("Ctrl+O"));
+    master.write_all(b"edit the sample\r").unwrap();
+    read_terminal_until(
+        &mut master,
+        Duration::from_secs(30),
+        "model request",
+        |_| request.try_recv().is_ok(),
+        String::new,
+    );
+    master.write_all(b"/settings\r").unwrap();
+    output_until(&mut master, |text| {
+        completed_frame(text, |frame| frame.contains("Auto-compact"))
+    });
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    release.send(()).unwrap();
+    let check_timeout = |plain: &str| {
+        assert!(
+            !plain.contains("terminal did not display it before the deadline"),
+            "a preview in scrollback was not acknowledged"
+        );
+    };
+    read_terminal_until(
+        &mut master,
+        Duration::from_secs(30),
+        "a live edit preview in history with settings still open",
+        |text| {
+            check_timeout(&completion_terminal_text(text));
+            completed_frame(text, |frame| {
+                let plain = completion_terminal_text(frame);
+                plain.contains("Auto-compact")
+                    && plain.contains("original-01")
+                    && plain.contains("updated-01")
+            }) && std::fs::read_to_string(&path).is_ok_and(|contents| contents == updated)
+        },
+        String::new,
+    );
+    master.write_all(b"\x1b").unwrap();
+    read_terminal_until(
+        &mut master,
+        Duration::from_secs(30),
+        "settlement after closing the settings picker",
+        |text| {
+            let plain = completion_terminal_text(text);
+            check_timeout(&plain);
+            plain.contains("Edit fixture finished")
+        },
+        String::new,
+    );
     server.join().unwrap();
 }
 

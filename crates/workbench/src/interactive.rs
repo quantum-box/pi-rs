@@ -5266,6 +5266,24 @@ render_call_id: None,
         true
     }
 
+    fn apply_regular_overlay(active: &mut Vec<Line>, overlay: Vec<Line>, width: usize) {
+        if !overlay.is_empty() {
+            // Composite only the mutable body. Popup rows must never become history.
+            let covered = 0..overlay.len();
+            let columns = 0..width;
+            for (row, line) in active.iter_mut().enumerate() {
+                if line
+                    .image
+                    .as_ref()
+                    .is_some_and(|image| image.intersects(row, &covered, &columns))
+                {
+                    line.image = None;
+                }
+            }
+            active.splice(..covered.end.min(active.len()), overlay);
+        }
+    }
+
     fn take_presented_edit_previews<'a>(
         entries: &mut [Entry],
         lines: impl IntoIterator<Item = &'a Line>,
@@ -6044,21 +6062,7 @@ render_call_id: None,
             live_prefix_len = live_prefix_len.max(already_written);
         }
         let live_prefix: Vec<_> = active.drain(..hidden).take(live_prefix_len).collect();
-        if !overlay.is_empty() {
-            // Composite only the mutable body. Popup rows must never become history.
-            let covered = 0..overlay.len();
-            let columns = 0..width;
-            for (row, line) in active.iter_mut().enumerate() {
-                if line
-                    .image
-                    .as_ref()
-                    .is_some_and(|image| image.intersects(row, &covered, &columns))
-                {
-                    line.image = None;
-                }
-            }
-            active.splice(..covered.end.min(active.len()), overlay);
-        }
+        Self::apply_regular_overlay(&mut active, overlay, width);
         active.extend(widgets);
         if !hardware_cursor
             && let Some((row, column)) = modal_cursor
@@ -16932,6 +16936,36 @@ exit {exit}
         assert!(
             matches!(view.lines[0], Entry::Tool { ref output, finished: true, .. } if output == "done")
         );
+    }
+
+    #[test]
+    fn covered_edit_preview_waits_until_a_row_is_presented() {
+        use super::*;
+
+        let operation = uuid::Uuid::new_v4();
+        let mut view = View::default();
+        view.receive(&json!({"type":"record","record":{"event":{"type":"assistant","invocations":[
+            {"operation_id":operation.to_string(),"call":{"id":"call","name":"edit","arguments":"{}"}}
+        ]}}}));
+        view.receive(&json!({
+            "type":"internal_edit_preview","operationId":operation.to_string(),
+            "text":"-1 before\n+1 after","awaitFrame":true
+        }));
+        let theme = crate::ui::theme::Theme::system();
+        let render = |view: &View| view.lines[0].render(&theme, 80, false, true, Default::default());
+        let mut active = render(&view);
+        assert!(active.iter().any(|line| line.edit_preview_frame == Some(operation)));
+        let overlay = vec![Line::default(); active.len()];
+        View::apply_regular_overlay(&mut active, overlay, 80);
+        assert!(View::take_presented_edit_previews(&mut view.lines, &active).is_empty());
+
+        let uncovered = render(&view);
+        assert_eq!(
+            View::take_presented_edit_previews(&mut view.lines, &uncovered),
+            BTreeSet::from([operation])
+        );
+        let next = render(&view);
+        assert!(View::take_presented_edit_previews(&mut view.lines, &next).is_empty());
     }
 
     #[test]
