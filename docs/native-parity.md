@@ -2193,8 +2193,14 @@ eligible route, and key commands remain outside this factory.
 
 ### Regular terminal checkpoint
 
-`--tui-mode regular` (or `tuiMode` in settings) keeps completed messages in
-normal terminal scrollback. The fullscreen default remains available. Both
+`--tui-mode regular` (or `tuiMode` in settings) keeps completed messages and
+overflowing live text in normal terminal scrollback. If later Markdown
+changes a line above the viewport, regular mode rebuilds the transcript.
+Matching rows are retained when the turn completes. Live overflow stops at
+the first image row, whose placement follows the existing image path.
+Resizing during a live turn with a picker or dialog open rebuilds committed
+history and the modal. Live transcript rows resume when the modal closes.
+The fullscreen default remains available. Both
 modes passed the same PTY sequence for project trust, quoted prompt expansion,
 model/thinking selection, settings, tools, exports and terminal restoration.
 Display options, theme changes and terminal resizing now redraw the retained
@@ -3176,6 +3182,14 @@ final export leaves any earlier input and the destination untouched.
 Repeated `--tools` and `-t` selections use the last value. Each selection is
 checked for mixed names and modifiers or wildcard modifiers, including an
 invalid selection followed by a valid one.
+
+### Terminal cell widths
+
+Terminal wrapping, cursor placement and clipping reserve two cells for a
+regional-indicator grapheme, including an indicator with a combining mark.
+A complete flag occupies two cells even when Markdown styling splits it over
+multiple spans. Mermaid and display math use the same cell widths for their
+internal layout and the terminal fit check.
 
 ### Regular-mode redraw checkpoint
 
