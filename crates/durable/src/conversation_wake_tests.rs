@@ -29,6 +29,57 @@ fn wake(store: &Store, c: &Conversation, now: i64) -> ConversationWake {
     conversation_wake(store, c.id, now).unwrap()
 }
 #[test]
+fn model_retry_window_reopens_with_its_original_start_and_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let store = Store::open(&path).unwrap();
+    let mut c = conversation();
+    let error = pi_rs_core::Error::RetryableModel("503 overloaded".into());
+    assert_eq!(
+        c.retry_state.failed(
+            RetryPolicy::default(),
+            Failure::from_error(&error).unwrap(),
+            100
+        ),
+        Decision::WaitUntil(2_100)
+    );
+    c.phase = Phase::FailedModel {
+        turns: 0,
+        request_id: Uuid::new_v4(),
+        reason: error.to_string(),
+        decision: ModelFailureDecision::Retry,
+    };
+    assert_eq!(c.model_retry_backoff(), None);
+
+    c.phase = Phase::RetryWait { turns: 0 };
+    save(&store, &c);
+    drop(store);
+    let store = Store::open(&path).unwrap();
+    let load = || {
+        let entry = store.get(&Harness::key(c.id)).unwrap().unwrap();
+        serde_json::from_slice::<Conversation>(&entry.value).unwrap()
+    };
+    let mut restored = load();
+    assert_eq!(
+        restored.model_retry_backoff(),
+        Some(ModelRetryBackoff {
+            from_ms: 100,
+            at_ms: 2_100,
+        })
+    );
+    assert_eq!(
+        wake(&store, &restored, 2_099),
+        ConversationWake::Parked { at: Some(2_100) }
+    );
+    assert_eq!(restored.retry_state.poll(2_100), Decision::Ready);
+    restored.phase = Phase::ModelReady { turns: 0 };
+    save(&store, &restored);
+    let ready = load();
+    assert_eq!(ready.model_retry_backoff(), None);
+    assert_eq!(wake(&store, &ready, 2_100), ConversationWake::Ready);
+}
+
+#[test]
 fn persisted_phases_deadlines_signals_and_recovery() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
@@ -40,14 +91,14 @@ fn persisted_phases_deadlines_signals_and_recovery() {
     save(&store, &c);
     assert_eq!(wake(&store, &c, 0), ConversationWake::Ready);
     c.phase = Phase::RetryWait { turns: 0 };
-    c.retry_state.deadline_ms = Some(100);
+    c.retry_state.state.deadline_ms = Some(100);
     save(&store, &c);
     assert_eq!(
         wake(&store, &c, 99),
         ConversationWake::Parked { at: Some(100) }
     );
     assert_eq!(wake(&store, &c, 100), ConversationWake::Ready);
-    c.retry_state.deadline_ms = None;
+    c.retry_state.state.deadline_ms = None;
     save(&store, &c);
     assert_eq!(wake(&store, &c, 100), ConversationWake::Unknown);
     c.phase = Phase::ToolGateSleeping {
@@ -188,7 +239,7 @@ async fn runtime_wake_combines_deadlines_and_preserves_unknown_states() {
     let store = owner.scheduler.harness.owner.store();
     let mut sleeping = conversation();
     sleeping.phase = Phase::RetryWait { turns: 0 };
-    sleeping.retry_state.deadline_ms = Some(100);
+    sleeping.retry_state.state.deadline_ms = Some(100);
     save(store, &sleeping);
     let mut uncertain = conversation();
     uncertain.abort_requested = true;
@@ -269,7 +320,7 @@ async fn subscription_initial_changes_unknown_and_shutdown() {
     );
     uncertain.abort_requested = false;
     uncertain.phase = Phase::RetryWait { turns: 0 };
-    uncertain.retry_state.deadline_ms = Some(100);
+    uncertain.retry_state.state.deadline_ms = Some(100);
     save(store, &uncertain);
     assert_eq!(
         next_wake(&mut rx).await,
@@ -560,7 +611,7 @@ async fn dropping_one_subscription_leaves_other_subscriptions_running() {
     drop(first);
     let mut c = conversation();
     c.phase = Phase::RetryWait { turns: 0 };
-    c.retry_state.deadline_ms = Some(100);
+    c.retry_state.state.deadline_ms = Some(100);
     save(owner.scheduler.harness.owner.store(), &c);
     assert_eq!(
         next_wake(&mut rx2).await,
@@ -609,8 +660,8 @@ async fn runtime_wake_retries_overlapping_conversation_commits() {
     let mut second = conversation();
     first.phase = Phase::RetryWait { turns: 0 };
     second.phase = Phase::RetryWait { turns: 0 };
-    first.retry_state.deadline_ms = Some(100);
-    second.retry_state.deadline_ms = Some(300);
+    first.retry_state.state.deadline_ms = Some(100);
+    second.retry_state.state.deadline_ms = Some(300);
     let store_owner = owner.scheduler.harness.owner.clone();
     let write = |first: &Conversation, second: &Conversation| {
         vec![
@@ -625,8 +676,8 @@ async fn runtime_wake_retries_overlapping_conversation_commits() {
         ]
     };
     let a = write(&first, &second);
-    first.retry_state.deadline_ms = Some(300);
-    second.retry_state.deadline_ms = Some(200);
+    first.retry_state.state.deadline_ms = Some(300);
+    second.retry_state.state.deadline_ms = Some(200);
     let b = write(&first, &second);
     store_owner.store().commit(&[], &a).unwrap();
     let (trigger, wait_for_trigger) = std::sync::mpsc::sync_channel::<()>(1);

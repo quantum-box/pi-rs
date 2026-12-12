@@ -6,7 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, VecDeque};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::backend::{TranscriptMarkdownContext, TranscriptMarkdownKind};
 use crate::config::NoticeKind;
@@ -704,7 +704,7 @@ struct RegularLayout {
 struct RegularState {
     committed: usize,
     committed_rows: usize,
-    // Text already written above the mutable region, but still subject to
+    // Rows already written above the mutable region, but still subject to
     // streaming Markdown, tool updates, or changes to the layout.
     live_prefix: Vec<Line>,
     live_cache_warm: Option<usize>,
@@ -720,7 +720,7 @@ impl RegularState {
     fn live_prefix_matches(&self, rows: &[Line]) -> bool {
         rows.get(..self.live_prefix.len()).is_some_and(|prefix| {
             prefix.iter().zip(&self.live_prefix).all(|(row, previous)| {
-                row.image.is_none()
+                row.image == previous.image
                     && row.background == previous.background
                     && row.spans == previous.spans
             })
@@ -1752,6 +1752,7 @@ struct View {
     history_index: Option<usize>,
     request_started: Option<Instant>,
     phase: Option<&'static str>,
+    durable_retry_deadline_ms: Option<u64>,
     shell_running: bool,
     queue_restores: std::collections::HashMap<uuid::Uuid, bool>,
 }
@@ -2593,6 +2594,9 @@ impl View {
         }
     }
     fn working_phase(&self) -> &'static str {
+        if self.durable_retry_deadline_ms.is_some() {
+            return "再試行待ち";
+        }
         match (
             self.tree_navigation.map(|(_, summarize)| summarize),
             self.phase,
@@ -2610,6 +2614,7 @@ impl View {
         !self.shell_running
             && self.tree_navigation.is_none()
             && !self.summarizing
+            && self.durable_retry_deadline_ms.is_none()
             && self.phase != Some("再試行待ち")
     }
 
@@ -2621,6 +2626,15 @@ impl View {
         } else {
             working.animation_started = None;
         }
+    }
+
+    fn durable_retry_seconds(&self) -> Option<u128> {
+        let deadline = self.durable_retry_deadline_ms?;
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        Some(u128::from(deadline).saturating_sub(now_ms).div_ceil(1_000))
     }
 
     fn working_status(
@@ -2658,7 +2672,11 @@ impl View {
         };
         let separator = if frame.is_empty() { "" } else { " " };
         let mut label = format!("{frame}{separator}{message}");
-        let mut suffix = format!("{:.1}s ", elapsed.as_secs_f32());
+        let mut suffix = if let Some(seconds) = self.durable_retry_seconds() {
+            format!("{seconds}s ")
+        } else {
+            format!("{:.1}s ", elapsed.as_secs_f32())
+        };
         if let Some(key) = interrupt {
             use std::fmt::Write;
             let label = crate::ui::keys::binding_hint(Some(key));
@@ -2751,6 +2769,16 @@ impl View {
             keys.interrupt_binding(|key| self.draft_receives_interrupt(args, keys, key)),
         );
         format!("{working}{other}")
+    }
+
+    fn input_border(&self, status: &str, width: usize, theme: &Theme) -> Line {
+        let rule = "─".repeat(width.saturating_sub(text_width(status)));
+        if self.durable_retry_deadline_ms.is_none() {
+            return Line::themed(&format!("{status}{rule}"), theme, "border");
+        }
+        let mut line = Line::themed(status, theme, "warning");
+        line.spans.extend(Line::themed(&rule, theme, "border").spans);
+        line
     }
 
     fn status_refresh_wait(
@@ -5033,6 +5061,12 @@ render_call_id: None,
         self.request_started = None;
         self.phase = None;
     }
+    fn expire_flash(&mut self) -> bool {
+        self.flash
+            .take_if(|(_, at)| at.elapsed() >= Duration::from_secs(2))
+            .is_some()
+    }
+
     fn copy_selected_text(&mut self, text: &str) {
         let message = match sessions::copy_text(text) {
             Ok(()) => "Copied!".to_owned(),
@@ -5062,6 +5096,15 @@ render_call_id: None,
     }
 
     fn fullscreen_mouse(&mut self, event: MouseEvent, args: &Cli) -> bool {
+        self.fullscreen_mouse_with_copy(event, args, Self::copy_selected_text)
+    }
+
+    fn fullscreen_mouse_with_copy(
+        &mut self,
+        event: MouseEvent,
+        args: &Cli,
+        copy: impl FnOnce(&mut Self, &str),
+    ) -> bool {
         if self.picker.is_some() || self.dialog().is_some() {
             return false;
         }
@@ -5163,7 +5206,7 @@ render_call_id: None,
                     && args.settings.boolean("fullscreenCopyOnSelect") != Some(false)
                     && let Some(text) = self.mouse.text()
                 {
-                    self.copy_selected_text(&text);
+                    copy(self, &text);
                 }
             }
             _ => return false,
@@ -5558,16 +5601,8 @@ render_call_id: None,
         }
         let border_row = height - prompt_height - 2 - footer.len() - below.len();
         queue!(out, MoveTo(0, border_row as u16))?;
-        Line::themed(
-            &format!(
-                "{}{}",
-                status,
-                "─".repeat(width.saturating_sub(text_width(&status)))
-            ),
-            theme,
-            "border",
-        )
-        .draw(&mut out, width, color_mode)?;
+        self.input_border(&status, width, theme)
+            .draw(&mut out, width, color_mode)?;
         for (row, line) in prompt.iter().enumerate() {
             queue!(out, MoveTo(0, (border_row + 1 + row) as u16))?;
             let mut line = Line::themed(line, theme, "text");
@@ -5846,14 +5881,15 @@ render_call_id: None,
             code_block_indent: Some(args.settings.code_block_indent()),
             ..self.base_transcript_options(args, false)
         };
-        let width = usize::from(terminal::size()?.0.max(1));
+        let (width, height) = terminal::size()?;
+        let width = usize::from(width.max(1));
         let mut out = std::io::stdout().lock();
         queue!(out, MoveToColumn(0), Print("\r\n"))?;
         for entry in &self.lines {
             for line in entry.render(theme, width, self.expand_tools, !self.hide_thinking, output) {
                 line.draw(&mut out, width, color_mode)?;
                 self.graphics
-                    .paint(&line, &mut out, usize::MAX, usize::MAX)?;
+                    .paint_history(&line, &mut out, usize::from(height))?;
                 queue!(out, Print("\r\n"))?;
             }
         }
@@ -5871,13 +5907,14 @@ render_call_id: None,
     ) -> Result<()> {
         let (width, height) = terminal::size()?;
         let width = usize::from(width.max(1));
-        let height = usize::from(height.max(7));
+        let screen_rows = usize::from(height.max(1));
+        let height = screen_rows.max(7);
         let hardware_cursor = args.settings.show_hardware_cursor();
         let base_output = self.base_transcript_options(args, false);
         let layout = RegularLayout {
             color_mode,
             width,
-            height,
+            height: screen_rows,
             cell: images::cell_dimensions(),
             theme: theme.clone(),
             expand_tools: self.expand_tools,
@@ -5971,46 +6008,43 @@ render_call_id: None,
             for entry in self.streaming_tool_entries() {
                 active.extend(render_entry(&entry));
             }
-            if let Some(picker) = &self.picker {
-                active = picker.render_in_terminal(
-                    theme,
-                    width,
-                    height - editor_region - below.len(),
-                    height,
-                    keys,
-                );
-            }
         }
         let dialog_height = height - editor_region - below.len();
-        let (mut hidden, widgets, modal_cursor) = if let Some(dialog) = self.dialog() {
-            active = dialog.render(theme, width, dialog_height, keys);
-            (0, Vec::new(), dialog.cursor(width, dialog_height))
+        let mut widgets = if self.dialog().is_some() {
+            Vec::new()
         } else {
-            let mut widgets = self.widget_lines(theme, width, pi_rs::WidgetPlacement::AboveEditor);
-            widgets.truncate(dialog_height);
-            let keep = dialog_height.saturating_sub(widgets.len());
-            let hidden = active.len().saturating_sub(keep);
-            let cursor = self
-                .picker
-                .as_ref()
-                .and_then(|picker| picker.input_cursor(width, dialog_height))
-                .and_then(|(row, column)| row.checked_sub(hidden).map(|row| (row, column)))
-                .filter(|(row, _)| *row < keep);
-            (hidden, widgets, cursor)
+            self.widget_lines(theme, width, pi_rs::WidgetPlacement::AboveEditor)
         };
+        widgets.truncate(dialog_height);
+        let keep = dialog_height - widgets.len();
+        let (overlay, modal_cursor) = if let Some(dialog) = self.dialog() {
+            (
+                dialog.render(theme, width, dialog_height, keys),
+                dialog.cursor(width, dialog_height),
+            )
+        } else if let Some(picker) = &self.picker {
+            let mut rows = picker.render_in_terminal(theme, width, dialog_height, height, keys);
+            let clipped = rows.len().saturating_sub(keep);
+            rows.drain(..clipped);
+            let cursor = picker
+                .input_cursor(width, dialog_height)
+                .and_then(|(row, column)| row.checked_sub(clipped).map(|row| (row, column)))
+                .filter(|(row, _)| *row < keep);
+            (rows, cursor)
+        } else {
+            (Vec::new(), None)
+        };
+        let mut hidden = active.len().saturating_sub(keep);
         // Compare against the untrimmed rows: offscreen Markdown changes still
         // need a redraw, even if the editor now leaves more room for the body.
         let transcript = if committing { &pending } else { &active };
-        let live_prefix_changed = !modal && !self.regular.live_prefix_matches(transcript);
+        let live_prefix_changed = !self.regular.live_prefix_matches(transcript);
         let mut live_prefix_len = 0;
-        if !modal && !committing {
-            // Leave multi-row images in the existing active-image path.
-            live_prefix_len = active[..hidden]
-                .iter()
-                .take_while(|line| line.image.is_none())
-                .count();
+        if !committing {
+            live_prefix_len = images::history_boundary(&active, hidden);
         }
-        let projected_region = active.len() - hidden + widgets.len() + editor_region + below.len();
+        let projected_region =
+            (active.len() - hidden).max(overlay.len()) + widgets.len() + editor_region + below.len();
         let projected_rows =
             self.regular.committed_rows + pending.len() + live_prefix_len + projected_region;
         let redraw = redraw
@@ -6018,7 +6052,7 @@ render_call_id: None,
             || (args.settings.clear_terminal_on_shrink()
                 && !modal
                 && projected_rows < self.regular.max_rows);
-        if !redraw && !modal && !committing {
+        if !redraw && !committing {
             // More room under a shorter editor does not invalidate matching
             // rows already in scrollback. Keep the mutable region after them.
             let already_written = self.regular.live_prefix.len();
@@ -6026,6 +6060,21 @@ render_call_id: None,
             live_prefix_len = live_prefix_len.max(already_written);
         }
         let live_prefix: Vec<_> = active.drain(..hidden).take(live_prefix_len).collect();
+        if !overlay.is_empty() {
+            // Composite only the mutable body. Popup rows must never become history.
+            let covered = 0..overlay.len();
+            let columns = 0..width;
+            for (row, line) in active.iter_mut().enumerate() {
+                if line
+                    .image
+                    .as_ref()
+                    .is_some_and(|image| image.intersects(row, &covered, &columns))
+                {
+                    line.image = None;
+                }
+            }
+            active.splice(..covered.end.min(active.len()), overlay);
+        }
         active.extend(widgets);
         if !hardware_cursor
             && let Some((row, column)) = modal_cursor
@@ -6071,7 +6120,7 @@ render_call_id: None,
             {
                 line.draw(&mut out, width, color_mode)?;
                 self.graphics
-                    .paint(&line, &mut out, usize::MAX, usize::MAX)?;
+                    .paint_history(&line, &mut out, screen_rows)?;
                 queue!(out, Print("\r\n"))?;
                 self.regular.committed_rows += 1;
             }
@@ -6081,16 +6130,17 @@ render_call_id: None,
             for line in &pending[already_written..] {
                 line.draw(&mut out, width, color_mode)?;
                 self.graphics
-                    .paint(line, &mut out, usize::MAX, usize::MAX)?;
+                    .paint_history(line, &mut out, screen_rows)?;
                 queue!(out, Print("\r\n"))?;
                 self.regular.committed_rows += 1;
             }
             self.regular.committed_rows += already_written;
             self.regular.live_prefix.clear();
             self.regular.committed = commit_end;
-        } else if !modal {
+        } else {
             for line in &live_prefix[self.regular.live_prefix.len()..] {
                 line.draw(&mut out, width, color_mode)?;
+                self.graphics.paint_history(line, &mut out, screen_rows)?;
                 queue!(out, Print("\r\n"))?;
             }
             self.regular.live_prefix = live_prefix;
@@ -6116,16 +6166,8 @@ render_call_id: None,
             queue!(out, Print("\r\n"))?;
         }
         let status = self.border_status(args, busy, Instant::now(), width, keys);
-        Line::themed(
-            &format!(
-                "{}{}",
-                status,
-                "─".repeat(width.saturating_sub(text_width(&status)))
-            ),
-            theme,
-            "border",
-        )
-        .draw(&mut out, width, color_mode)?;
+        self.input_border(&status, width, theme)
+            .draw(&mut out, width, color_mode)?;
         queue!(out, Print("\r\n"))?;
         for (row, line) in prompt.iter().enumerate() {
             let mut line = Line::themed(line, theme, "text");
@@ -6355,19 +6397,15 @@ fn slash(
         "/fork" if rest.is_empty() => {
             let session = args.open_session()?;
             let items: Vec<_> = session
-                .branch()
-                .iter()
-                .filter_map(|record| match &record.event {
-                    pi_rs::Event::User { content, .. }
-                    | pi_rs::Event::UserWithImages { content, .. } => Some(Item {
-                        label: format!(
-                            "{} {}",
-                            record.id,
-                            content.chars().take(90).collect::<String>()
-                        ),
-                        selection: Selection::Fork(record.id),
-                    }),
-                    _ => None,
+                .fork_messages()?
+                .into_iter()
+                .map(|message| Item {
+                    label: format!(
+                        "{} {}",
+                        message.entry_id,
+                        message.text.chars().take(90).collect::<String>()
+                    ),
+                    selection: Selection::Fork(message.entry_id),
                 })
                 .collect();
             if items.is_empty() {
@@ -6389,16 +6427,46 @@ fn slash(
                     .iter()
                     .find(|record| record.id == target)
                     .ok_or_else(|| Error::Config("invalid fork record".into()))?;
-                let (pi_rs::Event::User { content, .. }
-                | pi_rs::Event::UserWithImages { content, .. }) = &record.event
-                else {
-                    return Err(Error::Config("fork must select a user message".into()));
+                // Imported choices identify the source entry. Read the original
+                // input from its conversion and fork before the source itself.
+                let input_record = match &record.event {
+                    pi_rs::Event::SourceEntry { format, entry }
+                        if format == "pi"
+                            && entry["type"] == "message"
+                            && entry["message"]["role"] == "user" =>
+                    {
+                        let id = super::rpc_entries::editable_record(&session, record.id)?;
+                        session
+                            .records()
+                            .iter()
+                            .find(|record| record.id == id)
+                            .ok_or_else(|| Error::Config("invalid fork record".into()))?
+                    }
+                    _ => record,
+                };
+                let (content, images) = match &input_record.event {
+                    pi_rs::Event::User { content, .. } => {
+                        // Pi imports store images in the next event in this conversion.
+                        let image_record = session
+                            .records()
+                            .get(input_record.id as usize)
+                            .filter(|next| next.parent == Some(input_record.id));
+                        let images = match image_record.map(|next| &next.event) {
+                            Some(pi_rs::Event::UserImages { images }) => images.as_slice(),
+                            _ => &[],
+                        };
+                        (content.as_str(), images)
+                    }
+                    pi_rs::Event::UserWithImages {
+                        content, images, ..
+                    } => (content.as_str(), images.as_slice()),
+                    _ => return Err(Error::Config("fork must select a user message".into())),
                 };
                 (
                     record.id,
                     pi_rs::ForkPosition::Before,
                     record.parent.unwrap_or(1),
-                    Some(content.clone()),
+                    Some((content, images)),
                 )
             } else {
                 (
@@ -6424,14 +6492,16 @@ fn slash(
                 &destination,
                 &args.workspace,
             )?;
+            let input = input.map(|(content, images)| (content.to_owned(), images.to_vec()));
             drop(session);
             args.session = destination;
             args.restore_session_model(&args.open_session()?)?;
             view.restore(args)?;
             view.clear_extension_chrome();
             args.session_transition = Some(pi_rs::SessionStartReason::Fork);
-            if let Some(input) = input {
-                view.editor.replace(input);
+            if let Some((content, images)) = input {
+                view.editor.replace(content);
+                view.draft_images = images;
             }
         }
         "/export" => {
@@ -8341,14 +8411,7 @@ pub(super) async fn run(
             dirty = true;
         }
         dirty |= view.poll_clipboard();
-        if view
-            .flash
-            .as_ref()
-            .is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(2))
-        {
-            view.flash = None;
-            dirty = true;
-        }
+        dirty |= view.expire_flash();
         if view
             .scrollbar_activity
             .is_some_and(|at| at.elapsed() >= Duration::from_secs(1))
@@ -13151,7 +13214,7 @@ fn builtin_candidates(
     command_names: bool,
 ) -> Option<EditorCandidates> {
     enum CompletionSource {
-        Builtin,
+        Builtin(&'static str),
         Skill,
         Prompt(Option<String>),
         QuotedDirectory(String),
@@ -13168,35 +13231,44 @@ fn builtin_candidates(
     let start = boundary + start_in_prefix;
     let mut candidates = if command {
         [
-            "/help",
-            "/hotkeys",
-            "/new",
-            "/resume",
-            "/session",
-            "/model",
-            "/scoped-models",
-            "/login",
-            "/logout",
-            "/compact",
-            "/tree",
-            "/checkout",
-            "/quit",
-            "/extensions",
-            "/extension",
-            "/notes",
-            "/todo",
-            "/plan",
-            "/review",
-            "/theme",
-            "/settings",
-            "/debug",
-            "/bug",
-            "/changelog",
-            "/reload",
+            ("/settings", "Open the settings menu"),
+            ("/model", "<provider/model> — Select a model"),
+            ("/tree", "Navigate and switch session branches"),
+            ("/thinking", "<level> — Select a thinking level"),
+            ("/scoped-models", "Choose models for Ctrl+P cycling"),
+            ("/export", "Export the session as HTML or JSONL"),
+            ("/import", "Import a Pi JSONL session"),
+            ("/share", "Share the session through Radius or GitHub Gist"),
+            ("/bug", "<description> — Report an issue with pi-rs"),
+            ("/copy", "Copy the last assistant message"),
+            ("/name", "Set the session display name"),
+            ("/session", "Show session details and statistics"),
+            ("/changelog", "Show changes in recent releases"),
+            ("/hotkeys", "Show keyboard shortcuts"),
+            ("/fork", "Fork from an earlier user message"),
+            ("/clone", "Duplicate the session at the current position"),
+            ("/trust", "Save a project trust decision"),
+            ("/login", "<provider> — Configure provider authentication"),
+            ("/logout", "Remove saved provider authentication"),
+            ("/new", "Start a new session"),
+            ("/compact", "Compact the current conversation"),
+            ("/resume", "Resume another session"),
+            ("/reload", "Reload keybindings, resources, and extensions"),
+            ("/quit", "Exit pi-rs"),
+            ("/help", "Show common commands and controls"),
+            ("/checkout", "Switch to a session entry"),
+            ("/extensions", "List loaded extensions"),
+            ("/extension", "Run an extension command"),
+            ("/notes", "Read or edit session notes"),
+            ("/todo", "Show or update the task list"),
+            ("/plan", "Start, accept, or discard a plan"),
+            ("/review", "Start a review"),
+            ("/theme", "Select a terminal theme"),
+            ("/debug", "Show diagnostic information"),
         ]
         .into_iter()
-        .filter(|name| name.starts_with(word))
-        .map(|name| (name.to_owned(), CompletionSource::Builtin))
+        .filter(|(name, _)| name.starts_with(word))
+        .map(|(name, description)| (name.to_owned(), CompletionSource::Builtin(description)))
         .collect::<Vec<_>>()
     } else {
         let file_word = word.strip_prefix('@').unwrap_or(word);
@@ -13288,6 +13360,7 @@ fn builtin_candidates(
         .into_iter()
         .map(|(value, source)| {
             let (label, description) = match source {
+                CompletionSource::Builtin(description) => (None, Some(description.to_owned())),
                 CompletionSource::Prompt(description) => (None, description),
                 CompletionSource::QuotedDirectory(label) => (Some(label), None),
                 _ => (None, None),
@@ -16923,6 +16996,32 @@ exit {exit}
     }
 
     #[test]
+    fn builtin_completion_covers_every_upstream_command() {
+        use super::*;
+        use clap::Parser;
+        let args = Cli::parse_from(["pi"]);
+        let mut view = View::default();
+        view.editor.replace("/".into());
+        let (_, suggestions) = builtin_candidates(&args, &view.editor, &view.resources, true)
+            .expect("built-in command suggestions");
+        // Upstream's BUILTIN_SLASH_COMMANDS at 8d3d0b452.
+        for command in [
+            "/settings", "/model", "/tree", "/thinking", "/scoped-models", "/export",
+            "/import", "/share", "/bug", "/copy", "/name", "/session", "/changelog",
+            "/hotkeys", "/fork", "/clone", "/trust", "/login", "/logout", "/new",
+            "/compact", "/resume", "/reload", "/quit",
+        ] {
+            let found = suggestions.iter().find(|item| item.value == command)
+                .unwrap_or_else(|| panic!("missing built-in command {command}"));
+            assert!(found.description.as_deref().is_some_and(|text| !text.is_empty()));
+        }
+
+        view.editor.replace("/think".into());
+        complete_input(&args, &mut view);
+        assert_eq!(view.editor.text, "/thinking");
+    }
+
+    #[test]
     fn builtin_completion_never_uses_same_named_template_metadata() {
         use super::*;
         use clap::Parser;
@@ -16956,6 +17055,7 @@ exit {exit}
             .flat_map(|line| line.spans.iter().map(|span| span.text.as_str()))
             .collect::<String>();
         assert!(rendered.contains("/model"));
+        assert!(rendered.contains("<provider/model> — Select a model"));
         assert!(!rendered.contains("<wrong>"));
         assert!(!rendered.contains("Wrong template"));
         let input = picker.input(
@@ -16966,7 +17066,7 @@ exit {exit}
             &keys,
         );
         assert!(
-            matches!(input, crate::ui::picker::Input::Select(crate::ui::picker::Selection::Completion { text, description: None, .. }) if text == "/model")
+            matches!(input, crate::ui::picker::Input::Select(crate::ui::picker::Selection::Completion { text, .. }) if text == "/model")
         );
     }
 

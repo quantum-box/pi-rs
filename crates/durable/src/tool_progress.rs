@@ -339,6 +339,17 @@ impl ToolHost for ProgressHost {
     async fn call(&self, name: &str, arguments: Value) -> Outcome {
         self.inner.call(name, arguments).await
     }
+    async fn call_with_key(
+        &self,
+        key: &str,
+        name: &str,
+        arguments: Value,
+        cancellation: CancellationToken,
+    ) -> Outcome {
+        self.inner
+            .call_with_key(key, name, arguments, cancellation)
+            .await
+    }
     fn cancellation_safe_calls(&self) -> bool {
         self.inner.cancellation_safe_calls()
     }
