@@ -1800,6 +1800,15 @@ servers and connections without an acknowledged subscription keep polling at
 model request boundaries. Loopback checks covered notifications on both
 transports and changes discovered through legacy HTTP polling.
 
+For a retired connection, pi-rs cancels its rmcp service and gives cleanup up
+to five seconds once it holds the service lock. Catalog refresh closes old
+connections in the background. On Windows, both stdio launch paths use a
+kill-on-close Job Object for the process tree. Upstream Pi's stdio transport
+closes its local output pipes after about 2.5 seconds by default and uses a
+Windows process-tree cleanup hook at host exit.
+[Pi close deadline](https://github.com/earendil-works/pi/commit/11fa0516c3abbc78c00f62109d44adcc3277aa4b)
+[Pi Windows cleanup](https://github.com/earendil-works/pi/commit/06034b15523137598092473f9b1847827dad9357).
+
 OAuth HTTP calls that receive a typed 403 scope challenge can request consent
 in the terminal or RPC UI. After consent, the browser requests the union of
 the existing and required scopes with the saved client and callback. The
@@ -2184,8 +2193,14 @@ eligible route, and key commands remain outside this factory.
 
 ### Regular terminal checkpoint
 
-`--tui-mode regular` (or `tuiMode` in settings) keeps completed messages in
-normal terminal scrollback. The fullscreen default remains available. Both
+`--tui-mode regular` (or `tuiMode` in settings) keeps completed messages and
+overflowing live text in normal terminal scrollback. If later Markdown
+changes a line above the viewport, regular mode rebuilds the transcript.
+Matching rows are retained when the turn completes. Live overflow stops at
+the first image row, whose placement follows the existing image path.
+Resizing during a live turn with a picker or dialog open rebuilds committed
+history and the modal. Live transcript rows resume when the modal closes.
+The fullscreen default remains available. Both
 modes passed the same PTY sequence for project trust, quoted prompt expansion,
 model/thinking selection, settings, tools, exports and terminal restoration.
 Display options, theme changes and terminal resizing now redraw the retained
