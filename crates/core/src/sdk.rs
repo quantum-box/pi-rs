@@ -2742,6 +2742,7 @@ impl SessionBuilder {
             compaction_events: Some(compaction_events),
             model_tool_calls: Some(model_tool_calls),
             thinking_level_changes: Some(thinking_level_changes),
+            thinking_level_before_revocation: None,
             control: SessionControl {
                 scope: None,
                 owner,
@@ -2799,6 +2800,8 @@ pub struct AgentSession {
     compaction_events: Option<broadcast::Sender<Arc<CompactionEvent>>>,
     model_tool_calls: Option<broadcast::Sender<Arc<ModelToolCallEvent>>>,
     thinking_level_changes: Option<broadcast::Sender<ThinkingLevelChanged>>,
+    // Keep the last effective level while a specific journal binding is revoked.
+    thinking_level_before_revocation: Option<(Uuid, String)>,
     closed: bool,
     close_shutdown: Option<tokio::sync::oneshot::Receiver<Result<()>>>,
     reload_shutdown: Option<tokio::sync::oneshot::Receiver<ReloadShutdown>>,
@@ -3554,12 +3557,18 @@ impl AgentSession {
         } = selection;
         let provider = provider.as_deref();
         let count = journal.records().len();
-        let thinking_change = self
-            .thinking_level_changes
+        let previous_level = self
+            .thinking_level_before_revocation
             .as_ref()
-            .filter(|sender| sender.receiver_count() != 0)
-            .map(|sender| (sender, committed_thinking_level(journal)));
-        let revoked = if let (Some(provider), Some(thinking)) = (provider, thinking) {
+            .filter(|(binding_id, _)| {
+                !self.model_identity_resolved
+                    && journal.model_binding_id_at(journal.head()) == Some(*binding_id)
+            })
+            .map_or_else(
+                || committed_thinking_level(journal),
+                |(_, level)| level.clone(),
+            );
+        let revoked_binding = if let (Some(provider), Some(thinking)) = (provider, thinking) {
             let exact = CycledModelSelection {
                 id: Uuid::new_v4(),
                 provider: provider.into(),
@@ -3573,7 +3582,7 @@ impl AgentSession {
                 false,
                 || journal.select_cycled_model(&exact, thinking_only),
             )?;
-            revoked
+            revoked.then_some(exact.id)
         } else {
             let replaces_selected_client =
                 journal.model_identity_at(journal.head()).is_some_and(
@@ -3601,7 +3610,7 @@ impl AgentSession {
                     client.clone(),
                 )?;
             }
-            false
+            None
         };
         if count != journal.records().len()
             && let (Some(events), Some(record)) = (&self.events, journal.records().last())
@@ -3611,14 +3620,20 @@ impl AgentSession {
         self.model = client.clone();
         self.model_name = name.clone();
         self.model_provider = provider.map(str::to_owned);
-        self.model_identity_resolved = !revoked;
+        self.model_identity_resolved = revoked_binding.is_none();
         self.refresh_run_config();
-        if revoked {
+        if let Some(binding_id) = revoked_binding {
+            self.thinking_level_before_revocation = Some((binding_id, previous_level));
             return Err(Error::Config(
                 "model client was revoked during selection".into(),
             ));
         }
-        if let Some((sender, previous_level)) = thinking_change {
+        self.thinking_level_before_revocation = None;
+        if let Some(sender) = self
+            .thinking_level_changes
+            .as_ref()
+            .filter(|sender| sender.receiver_count() != 0)
+        {
             let level = committed_thinking_level(journal);
             if level != previous_level {
                 let _ = sender.send(ThinkingLevelChanged { level });

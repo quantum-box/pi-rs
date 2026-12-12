@@ -1,9 +1,10 @@
 use std::sync::{Arc, Mutex};
 
 use pi_rs_core::{
-    Extension, ExtensionState, LifecycleEvent, Model, ModelCycleDirection, ModelCycleEntry,
-    ModelRequest, ModelStream, SessionBuilder, SessionEvent, ThinkingLevelBinding,
-    ThinkingLevelCapabilities, ThinkingLevelChanged,
+    Error, Event, Extension, ExtensionState, LifecycleEvent, MemoryStore, Model,
+    ModelCycleDirection, ModelCycleEntry, ModelRequest, ModelStream, Record, Registry, Session,
+    SessionBuilder, SessionEvent, SessionStore, ThinkingLevelBinding, ThinkingLevelCapabilities,
+    ThinkingLevelChanged,
 };
 use tokio::sync::broadcast::{Receiver, error::TryRecvError};
 
@@ -106,6 +107,116 @@ async fn emits_only_effective_changes_without_extensions() {
     assert_eq!(changes.try_recv().unwrap().level, "off");
     session.set_model(Arc::new(UnusedModel), "fourth").unwrap();
     assert_eq!(changes.try_recv(), Err(TryRecvError::Empty));
+}
+
+struct RevokingStore {
+    inner: MemoryStore,
+    registry: Registry,
+    session_id: Option<uuid::Uuid>,
+}
+
+impl SessionStore for RevokingStore {
+    fn load(&mut self) -> pi_rs_core::Result<Vec<Record>> {
+        self.inner.load()
+    }
+
+    fn supports_record_metadata(&self) -> bool {
+        true
+    }
+
+    fn append(&mut self, record: &Record) -> pi_rs_core::Result<()> {
+        self.append_with_metadata(record, None)
+    }
+
+    fn append_with_metadata(
+        &mut self,
+        record: &Record,
+        metadata: Option<&serde_json::Value>,
+    ) -> pi_rs_core::Result<()> {
+        self.inner.append_with_metadata(record, metadata)?;
+        match &record.event {
+            Event::Created { session_id } => self.session_id = Some(*session_id),
+            Event::ModelSelected { model, .. } if model == "revoked" => {
+                self.registry
+                    .remove_session_branch_models(self.session_id.unwrap());
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn recovery_compares_with_the_level_before_revocation() {
+    for recovery_level in ["low", "high"] {
+        let registry = Registry::default();
+        let journal = Session::with_store(RevokingStore {
+            inner: MemoryStore::default(),
+            registry: registry.clone(),
+            session_id: None,
+        })
+        .unwrap();
+        let mut session = builder().registry(registry).build(journal).unwrap();
+        let mut changes = session.subscribe_thinking_level_changes();
+        session
+            .set_thinking_level(CAPABILITIES, "high", bind)
+            .await
+            .unwrap();
+        assert_eq!(changes.try_recv().unwrap().level, "high");
+
+        let models = [
+            ("first", "high"),
+            ("revoked", "low"),
+            ("restored", recovery_level),
+            ("next", recovery_level),
+        ]
+        .map(|(model, level)| ModelCycleEntry {
+            provider: "fixture",
+            model,
+            thinking: Some(level),
+        });
+        let bind_model = |_: &str, _: &str, level: &str| {
+            Ok((Arc::new(UnusedModel) as Arc<dyn Model>, level.to_owned()))
+        };
+
+        let error = session
+            .cycle_model(ModelCycleDirection::Forward, &models, &[], None, bind_model)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            Error::Config(message) if message == "model client was revoked during selection"
+        ));
+        assert_eq!(
+            session.journal().unwrap().model_selection(),
+            Some(("revoked".into(), Some("low".into())))
+        );
+        assert!(session.model_provider().is_err());
+        assert_eq!(changes.try_recv(), Err(TryRecvError::Empty));
+
+        let restored = session
+            .cycle_model(ModelCycleDirection::Forward, &models, &[], None, bind_model)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (restored.model.as_str(), restored.thinking.as_str()),
+            ("restored", recovery_level)
+        );
+        assert_eq!(session.model_provider().unwrap(), Some("fixture"));
+        if recovery_level == "low" {
+            assert_eq!(changes.try_recv().unwrap().level, "low");
+        }
+        assert_eq!(changes.try_recv(), Err(TryRecvError::Empty));
+
+        let next = session
+            .cycle_model(ModelCycleDirection::Forward, &models, &[], None, bind_model)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.model, "next");
+        assert_eq!(changes.try_recv(), Err(TryRecvError::Empty));
+    }
 }
 
 struct FailingHook(Mutex<Receiver<ThinkingLevelChanged>>);

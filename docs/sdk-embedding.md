@@ -479,6 +479,8 @@ thinking level or model. The dedicated subscription returns a serializable
 including a model switch that changes the effective level. The SDK publishes
 before selection hooks and supports subscribers in sessions without extensions.
 A clamp to the current level and a rejected selection produce no update.
+After a binding is revoked during a journal write, an authorized replacement
+is compared with the effective level in use before the revocation.
 
 Tauri hosts can forward the event over an IPC channel and Rust hosts targeting
 WASM can consume the same subscription. Read the active selection for initial
