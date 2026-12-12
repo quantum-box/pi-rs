@@ -601,8 +601,10 @@ It reflects earlier submissions and queue controls that the session has
 processed. A read advances neither the journal nor the queue, and results do
 not require an event subscription.
 
-From the host, use `session.queue_snapshot()` while idle. An outstanding live
-query is cancelled when its operation ends before the owner can answer it.
+From the host, use `session.queue_snapshot()` while idle. Live reads are
+available during model operations that service the control channel. Operations
+such as tree navigation return an availability error. An outstanding live query
+is cancelled when its operation ends before the owner can answer it.
 Inside a scoped idle callback, the read includes earlier committed callback
 input. Buffered host input appears after the owner drains the control channel.
 [Pi's queue accessors](https://github.com/earendil-works/pi/blob/8d3d0b452c1f4fabe4bdd277df1a5dc616523fc2/packages/coding-agent/src/core/agent-session.ts#L2657-L2680)
