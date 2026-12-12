@@ -3742,8 +3742,9 @@ fn emit_json_usage_entry(args: &Cli, notification: &Notification<'_>) {
     });
     match entries {
         Ok(entries) => {
+            let id = record.id.to_string();
             for entry in entries.into_iter().filter(|entry| {
-                entry["type"] == "usage" && entry["id"] == record.id.to_string()
+                entry["type"] == "usage" && entry["id"].as_str() == Some(id.as_str())
             }) {
                 output(json!({"type":"entry_appended","entry":entry}));
             }
