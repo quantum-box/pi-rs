@@ -2,7 +2,7 @@
 mod autocomplete;
 mod radius_intro;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, VecDeque};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -22,8 +22,8 @@ use crate::ui::{
         TreeFilter,
     },
     render::{
-        CustomEntryPresentation, Entry, Line, SummaryKind, ToolPart, TranscriptMarkdown,
-        TranscriptOptions,
+        CustomEntryPresentation, Entry, Line, StreamingMarkdownCache, SummaryKind, ToolPart,
+        TranscriptMarkdown, TranscriptOptions,
     },
     theme::{Theme, ThemeWatcher},
     transcript_search::Search,
@@ -1678,6 +1678,8 @@ struct View {
     markdown_pending: Option<MarkdownPending>,
     markdown_assistant: Option<TranscriptMarkdown>,
     markdown_thinking: Option<TranscriptMarkdown>,
+    assistant_markdown_cache: RefCell<StreamingMarkdownCache>,
+    thinking_markdown_cache: RefCell<StreamingMarkdownCache>,
     picker: Option<Picker>,
     theme_settings: Option<ThemeSettings>,
     theme_refresh_requested: bool,
@@ -1749,7 +1751,7 @@ fn append_indexed(
     consistent: &mut bool,
     index: u64,
     delta: &str,
-) {
+) -> bool {
     let append = *consistent
         && items
             .last_key_value()
@@ -1761,6 +1763,7 @@ fn append_indexed(
         *combined = items.values().cloned().collect();
         *consistent = true;
     }
+    append
 }
 
 impl View {
@@ -3286,7 +3289,13 @@ impl View {
         }
     }
 
+    fn clear_streaming_markdown_cache(&mut self) {
+        self.assistant_markdown_cache.get_mut().clear();
+        self.thinking_markdown_cache.get_mut().clear();
+    }
+
     fn clear_markdown_renderings(&mut self) -> bool {
+        self.clear_streaming_markdown_cache();
         self.markdown_pending = None;
         let assistant = self.markdown_assistant.take();
         let thinking = self.markdown_thinking.take();
@@ -3510,6 +3519,34 @@ impl View {
             .filter(|cached| cached.original == *text)
             .cloned()
             .unwrap_or_else(|| text.clone().into())
+    }
+
+    fn render_live_markdown(
+        &self,
+        args: &Cli,
+        theme: &Theme,
+        width: usize,
+        thinking: bool,
+    ) -> Vec<Line> {
+        let text = self.streaming_markdown(thinking);
+        let (entry, cache) = if thinking {
+            (
+                Entry::Thinking {
+                    text,
+                    expanded: self.thinking_expanded,
+                },
+                &self.thinking_markdown_cache,
+            )
+        } else {
+            (Entry::Assistant(text), &self.assistant_markdown_cache)
+        };
+        entry.render_streaming(
+            theme,
+            width,
+            !self.hide_thinking,
+            self.transcript_options(args, true),
+            &mut cache.borrow_mut(),
+        )
     }
 
     fn set_shell_progress_notice(tool_name: &str, update: &Value, parts: &mut Vec<ToolPart>) {
@@ -3817,6 +3854,7 @@ impl View {
 
     fn set_hide_thinking(&mut self, hidden: bool) {
         self.hide_thinking = hidden;
+        self.thinking_markdown_cache.get_mut().clear();
         self.thinking_expanded = None;
         for entry in &mut self.lines {
             if let Entry::Thinking { expanded, .. } = entry {
@@ -4706,6 +4744,7 @@ render_call_id: None,
             }
             Some("summary_request_start") => {
                 self.summarizing = true;
+                self.clear_streaming_markdown_cache();
                 self.thinking.clear();
                 self.thinking_expanded = None;
                 self.thinking_items.clear();
@@ -4741,7 +4780,9 @@ render_call_id: None,
             Some("reasoning_delta") if !self.summarizing => {
                 let delta = value["delta"].as_str().unwrap_or_default();
                 if let Some(index) = value["reasoningIndex"].as_u64() {
-                    append_indexed(&mut self.thinking_items, &mut self.thinking, &mut self.thinking_items_consistent, index, delta);
+                    if !append_indexed(&mut self.thinking_items, &mut self.thinking, &mut self.thinking_items_consistent, index, delta) {
+                        self.thinking_markdown_cache.get_mut().clear();
+                    }
                 } else { self.thinking.push_str(delta); self.thinking_items_consistent = false; }
             }
             Some("reasoning_item_start") if !self.summarizing => {
@@ -4750,7 +4791,11 @@ render_call_id: None,
             Some("reasoning_item_end") if !self.summarizing => {
                 if let (Some(index), Some(content)) = (value["index"].as_u64(), value["content"].as_str()) {
                     self.thinking_items.insert(index, content.to_owned());
-                    self.thinking = self.thinking_items.values().cloned().collect();
+                    let thinking = self.thinking_items.values().cloned().collect();
+                    if self.thinking != thinking {
+                        self.thinking_markdown_cache.get_mut().clear();
+                        self.thinking = thinking;
+                    }
                     self.thinking_items_consistent = true;
                 }
             }
@@ -4758,21 +4803,29 @@ render_call_id: None,
                 if let Some(index) = value["index"].as_u64() { self.text_items.entry(index).or_default(); }
             }
             Some("text_item_delta") if !self.summarizing => {
-                if let (Some(index), Some(delta)) = (value["index"].as_u64(), value["delta"].as_str()) {
-                    append_indexed(&mut self.text_items, &mut self.streaming, &mut self.text_items_consistent, index, delta);
+                if let (Some(index), Some(delta)) = (value["index"].as_u64(), value["delta"].as_str())
+                    && !append_indexed(&mut self.text_items, &mut self.streaming, &mut self.text_items_consistent, index, delta)
+                {
+                    self.assistant_markdown_cache.get_mut().clear();
                 }
             }
             Some("text_item_end") if !self.summarizing => {
                 if let (Some(index), Some(content)) = (value["index"].as_u64(), value["content"].as_str()) {
                     self.text_items.insert(index, content.to_owned());
-                    self.streaming = self.text_items.values().cloned().collect();
+                    let streaming = self.text_items.values().cloned().collect();
+                    if self.streaming != streaming {
+                        self.assistant_markdown_cache.get_mut().clear();
+                        self.streaming = streaming;
+                    }
                     self.text_items_consistent = true;
                 }
             }
             Some("text_delta") if !self.summarizing => {
                 let delta = value["delta"].as_str().unwrap_or_default();
                 if let Some(index) = value["textIndex"].as_u64() {
-                    append_indexed(&mut self.text_items, &mut self.streaming, &mut self.text_items_consistent, index, delta);
+                    if !append_indexed(&mut self.text_items, &mut self.streaming, &mut self.text_items_consistent, index, delta) {
+                        self.assistant_markdown_cache.get_mut().clear();
+                    }
                 } else { self.streaming.push_str(delta); self.text_items_consistent = false; }
             }
             Some("mcp_server") => self.append(&format!(
@@ -4803,6 +4856,7 @@ render_call_id: None,
                         }
                     }
                     Some("model_requested") => {
+                        self.clear_streaming_markdown_cache();
                         self.streaming_tools.clear();
                         self.markdown_assistant = None;
                         self.markdown_thinking = None;
@@ -4813,6 +4867,7 @@ render_call_id: None,
                         self.phase = Some("モデル応答待ち");
                     }
                     Some("assistant") => {
+                        self.clear_streaming_markdown_cache();
                         self.streaming_tools.clear();
                         self.streaming.clear();
                         self.text_items.clear();
@@ -4906,6 +4961,7 @@ render_call_id: None,
         }
     }
     fn settle(&mut self) {
+        self.clear_streaming_markdown_cache();
         self.summarizing = false;
         self.thinking_items.clear();
         self.text_items.clear();
@@ -5315,19 +5371,7 @@ render_call_id: None,
         }
         if !self.thinking.is_empty() {
             let start = lines.len();
-            lines.extend(
-                Entry::Thinking {
-                    text: self.streaming_markdown(true),
-                    expanded: self.thinking_expanded,
-                }
-                .render(
-                    theme,
-                    body_width,
-                    false,
-                    !self.hide_thinking,
-                    self.transcript_options(args, true),
-                ),
-            );
+            lines.extend(self.render_live_markdown(args, theme, body_width, true));
             if lines.len() > start {
                 panels.push((
                     start..lines.len().saturating_sub(1),
@@ -5336,13 +5380,7 @@ render_call_id: None,
             }
         }
         if !self.streaming.is_empty() {
-            lines.extend(Entry::Assistant(self.streaming_markdown(false)).render(
-                theme,
-                body_width,
-                false,
-                true,
-                self.transcript_options(args, true),
-            ));
+            lines.extend(self.render_live_markdown(args, theme, body_width, false));
         }
         for entry in self.streaming_tool_entries() {
             lines.extend(entry.render(
@@ -5880,26 +5918,8 @@ render_call_id: None,
             .flat_map(render_entry)
             .collect();
         if !committing {
-            active.extend(
-                Entry::Thinking {
-                    text: self.streaming_markdown(true),
-                    expanded: self.thinking_expanded,
-                }
-                .render(
-                    theme,
-                    width,
-                    false,
-                    !self.hide_thinking,
-                    self.transcript_options(args, true),
-                ),
-            );
-            active.extend(Entry::Assistant(self.streaming_markdown(false)).render(
-                theme,
-                width,
-                false,
-                true,
-                self.transcript_options(args, true),
-            ));
+            active.extend(self.render_live_markdown(args, theme, width, true));
+            active.extend(self.render_live_markdown(args, theme, width, false));
             for entry in self.streaming_tool_entries() {
                 active.extend(render_entry(&entry));
             }
@@ -14934,6 +14954,42 @@ mod tests {
         assert_eq!(view.thinking, "summaryother");
         view.settle();
         assert!(view.thinking_items.is_empty());
+    }
+
+    #[test]
+    fn streaming_markdown_isolated_by_role_and_cleared_on_session_restore() {
+        use clap::Parser;
+
+        let args = Cli::parse_from(["pi", "--offline"]);
+        let theme = Theme::parse(include_str!("../assets/themes/dark.json"), None).unwrap();
+        let mut view = View::default();
+        let prefix = "First *stable* paragraph\n\n\nSecond *stable* paragraph\n\n\nTail";
+        view.receive(&json!({"type": "text_delta", "delta": prefix}));
+        view.receive(&json!({"type": "reasoning_delta", "delta": prefix}));
+        view.render_live_markdown(&args, &theme, 80, false);
+        view.render_live_markdown(&args, &theme, 80, true);
+        assert_eq!(view.assistant_markdown_cache.borrow().retained_blocks(), 2);
+        assert_eq!(view.thinking_markdown_cache.borrow().retained_blocks(), 2);
+        view.render_live_markdown(&args, &theme, 80, false);
+        view.render_live_markdown(&args, &theme, 80, true);
+        assert_eq!(view.assistant_markdown_cache.borrow().hits, 2);
+        assert_eq!(view.thinking_markdown_cache.borrow().hits, 2);
+        view.receive(&json!({"type": "text_delta", "delta": " continues"}));
+        view.receive(&json!({"type": "reasoning_delta", "delta": " develops"}));
+        view.render_live_markdown(&args, &theme, 80, false);
+        view.render_live_markdown(&args, &theme, 80, true);
+        assert_eq!(view.assistant_markdown_cache.borrow().hits, 2);
+        assert_eq!(view.thinking_markdown_cache.borrow().hits, 2);
+
+        view.receive(&json!({"type": "text_item_end", "index": 0, "content": "Replacement"}));
+        assert_eq!(view.assistant_markdown_cache.borrow().retained_blocks(), 0);
+        assert_eq!(view.thinking_markdown_cache.borrow().retained_blocks(), 2);
+
+        let directory = tempfile::tempdir().unwrap();
+        let session = Session::open(directory.path().join("another.jsonl")).unwrap();
+        view.restore_session(&args, &session).unwrap();
+        assert_eq!(view.assistant_markdown_cache.borrow().retained_blocks(), 0);
+        assert_eq!(view.thinking_markdown_cache.borrow().retained_blocks(), 0);
     }
 
     #[test]

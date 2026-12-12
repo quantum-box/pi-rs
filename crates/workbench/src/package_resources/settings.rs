@@ -1,4 +1,4 @@
-//! A lexical plan for explicitly authorized local package settings.
+//! Lexical plans for explicitly authorized package settings.
 use std::borrow::Cow;
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::path::{Path, PathBuf};
@@ -10,6 +10,12 @@ use super::{MAX_PATHS, PackageReadGrant, PackageResourceFilters, validate_direct
 use crate::package_filter::{normalize_filter_home, normalize_filter_path};
 use crate::package_pattern::comparable_path;
 
+mod configured;
+pub use configured::{
+    ConfiguredPackageApproval, ConfiguredPackagePlan, ConfiguredPackageSlot,
+    ConfiguredPackageTarget, plan_configured_packages,
+};
+
 /// One host-supplied settings layer. For Pi layouts, use the agent directory
 /// for the user base and the workspace's `.pi` directory for the project base.
 #[derive(Clone, Copy, Debug)]
@@ -19,7 +25,7 @@ pub struct PackageSettingsLayer<'a> {
 }
 
 /// Identifies a declaration's position in the caller's inputs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PackageSettingsScope {
     Project,
     User,
@@ -33,6 +39,14 @@ pub enum PackageSourceExclusion {
     HomeRequired,
     /// The resolved lexical path has no matching approved root.
     UnapprovedRoot,
+    /// The retained remote declaration has no exact approval for its scope and spelling.
+    UnapprovedInstall,
+    /// A scoped install approval disagrees with the declared source or exact selector.
+    InstallApprovalMismatch,
+    /// The remote declaration could not be parsed as an install source.
+    InvalidInstallSource,
+    /// The first matching user target is unavailable for the project delta.
+    DeltaBaseUnavailable,
 }
 
 /// A declaration excluded before any package can be inspected.
@@ -78,34 +92,15 @@ pub fn resolve_local_package_grants(
     home: Option<&Path>,
     approved_roots: &[PathBuf],
 ) -> Result<PackageSettingsPlan> {
-    let layers = project
-        .map(|layer| (PackageSettingsScope::Project, layer))
-        .into_iter()
-        .chain(std::iter::once((PackageSettingsScope::User, user)));
-    for (_, layer) in layers.clone() {
-        validate_directory_path(layer.base, "package settings base")?;
-    }
-    if let Some(home) = home {
-        validate_directory_path(home, "package settings home")?;
-    }
-    let mut approved = BTreeMap::new();
-    for root in approved_roots {
-        validate_directory_path(root, "approved package root")?;
-        approved.entry(package_identity(root)).or_insert(root);
-    }
+    let layers = checked_layers(user, project, home)?;
+    let approved = approved_root_lookup(approved_roots)?;
 
     let mut excluded = Vec::new();
     let mut selected: Vec<(&PathBuf, &Value)> = Vec::new();
     let mut seen = BTreeMap::new();
     for (scope, layer) in layers {
         for (index, declaration) in layer.packages.iter().enumerate() {
-            let source = declaration
-                .as_str()
-                .or_else(|| declaration.get("source").and_then(Value::as_str))
-                .filter(|source| !source.trim().is_empty())
-                .ok_or_else(|| {
-                    Error::Config(format!("{scope:?} package {index} needs a source"))
-                })?;
+            let source = declaration_source(scope, index, declaration)?;
             let identity = match local_source_path(source, layer.base, home)? {
                 SourcePath::Local(path) => package_identity(&path),
                 SourcePath::Excluded(reason) => {
@@ -156,6 +151,46 @@ pub fn resolve_local_package_grants(
         })
         .collect::<Result<_>>()?;
     Ok(PackageSettingsPlan { grants, excluded })
+}
+
+fn checked_layers<'a>(
+    user: PackageSettingsLayer<'a>,
+    project: Option<PackageSettingsLayer<'a>>,
+    home: Option<&Path>,
+) -> Result<impl Iterator<Item = (PackageSettingsScope, PackageSettingsLayer<'a>)> + Clone + use<'a>>
+{
+    let layers = project
+        .map(|layer| (PackageSettingsScope::Project, layer))
+        .into_iter()
+        .chain(std::iter::once((PackageSettingsScope::User, user)));
+    for (_, layer) in layers.clone() {
+        validate_directory_path(layer.base, "package settings base")?;
+    }
+    if let Some(home) = home {
+        validate_directory_path(home, "package settings home")?;
+    }
+    Ok(layers)
+}
+
+fn approved_root_lookup(roots: &[PathBuf]) -> Result<BTreeMap<PackageIdentity, &PathBuf>> {
+    let mut approved = BTreeMap::new();
+    for root in roots {
+        validate_directory_path(root, "approved package root")?;
+        approved.entry(package_identity(root)).or_insert(root);
+    }
+    Ok(approved)
+}
+
+fn declaration_source(
+    scope: PackageSettingsScope,
+    index: usize,
+    declaration: &Value,
+) -> Result<&str> {
+    declaration
+        .as_str()
+        .or_else(|| declaration.get("source").and_then(Value::as_str))
+        .filter(|source| !source.trim().is_empty())
+        .ok_or_else(|| Error::Config(format!("{scope:?} package {index} needs a source")))
 }
 
 enum SourcePath {
@@ -232,7 +267,7 @@ fn local_source_path(source: &str, base: &Path, home: Option<&Path>) -> Result<S
     Ok(SourcePath::Local(path))
 }
 
-#[derive(Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
 enum PackageIdentity {
     Lexical(PathBuf),
     Exact(std::ffi::OsString),

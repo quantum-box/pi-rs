@@ -210,6 +210,7 @@ impl Conversation {
                 .and_then(|value| Uuid::parse_str(value).ok())
             && self.history_pending_answers.remove(&id)
         {
+            view.clear_streaming_markdown_cache();
             view.streaming.clear();
             return;
         }
@@ -221,6 +222,7 @@ impl Conversation {
                 .and_then(|value| Uuid::parse_str(value).ok())
             && self.history_assistant_messages.remove(&id)
         {
+            view.clear_streaming_markdown_cache();
             view.streaming.clear();
             return;
         }
@@ -236,6 +238,7 @@ impl Conversation {
                     .is_some_and(|id| self.history_tool_invocations.contains(&id))
             })
         {
+            view.clear_streaming_markdown_cache();
             view.streaming.clear();
             return;
         }
@@ -268,6 +271,7 @@ impl Conversation {
                         if let Some(session) = event["data"]["sessionId"].as_str()
                             && view.session_name.as_deref() != Some(session)
                         {
+                            view.clear_streaming_markdown_cache();
                             if view.session_name.is_some() {
                                 self.copy_request = None;
                             }
@@ -361,10 +365,18 @@ impl Conversation {
                 append_message(view, &event["message"]);
                 view.viewport.follow();
             }
+            Some("message_start") if event["message"]["role"] == "assistant" => {
+                view.clear_streaming_markdown_cache();
+            }
             Some("message_update") if event["message"]["role"] == "assistant" => {
-                view.streaming = message_text(&event["message"]);
+                let text = message_text(&event["message"]);
+                if !text.starts_with(&view.streaming) {
+                    view.assistant_markdown_cache.get_mut().clear();
+                }
+                view.streaming = text;
             }
             Some("message_end") if event["message"]["role"] == "assistant" => {
+                view.clear_streaming_markdown_cache();
                 view.streaming.clear();
                 append_message(view, &event["message"]);
                 if let Some(error) = event["message"]["errorMessage"].as_str() {
@@ -401,6 +413,7 @@ impl Conversation {
                 )
                 && sequence <= watermark
             {
+                view.clear_streaming_markdown_cache();
                 view.streaming.clear();
                 continue;
             }
