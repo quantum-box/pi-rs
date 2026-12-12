@@ -2999,11 +2999,12 @@ fn read_requests(
                             )
                         },
                     );
-                    control_response(
-                        request["type"].as_str().unwrap_or_default(),
-                        request.get("id").cloned(),
-                        result,
-                    );
+                    let command = request["type"].as_str().unwrap_or_default();
+                    if command == "get_entries" && matches!(&result, Err(Error::Config(_))) {
+                        output(super::rpc::response_value(&request, result.map(Some)));
+                    } else {
+                        control_response(command, request.get("id").cloned(), result);
+                    }
                 }
                 Request::GetShareContext { id, session } => {
                     let mut ready = share_ready.clone();
