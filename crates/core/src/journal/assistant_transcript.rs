@@ -120,6 +120,12 @@ impl Session {
         let mut last_model = None;
         for record in branch {
             match &record.event {
+                Event::ModelRequested {
+                    request_id: Some(request_id),
+                    ..
+                } => {
+                    completions.remove(&(record.run_id, *request_id));
+                }
                 Event::ModelFinished {
                     request_id,
                     metadata,
@@ -128,13 +134,14 @@ impl Session {
                 } => {
                     completions.insert((record.run_id, *request_id), (metadata, *failure));
                 }
-                Event::Assistant { request_id, .. }
-                    if record.id >= retain_from && !matches!(edits.get(&record.id), Some(None)) =>
-                {
-                    // Only match completions already on this assistant's ancestry.
+                Event::Assistant { request_id, .. } => {
+                    // An omitted or compacted reply still consumes its completion.
                     let completion =
-                        request_id.and_then(|id| completions.get(&(record.run_id, id)).copied());
-                    if completion.is_none_or(|(_, failure)| failure.is_none()) {
+                        request_id.and_then(|id| completions.remove(&(record.run_id, id)));
+                    if record.id >= retain_from
+                        && !matches!(edits.get(&record.id), Some(None))
+                        && completion.is_none_or(|(_, failure)| failure.is_none())
+                    {
                         last_model =
                             completion.and_then(|(metadata, _)| metadata.resolved_model.as_ref());
                     }

@@ -14591,6 +14591,81 @@ mod tests {
         );
     }
 
+    #[test]
+    fn sdk_last_response_model_does_not_reuse_a_completion() {
+        use crate::{Event, ModelMetadata, UsageReport};
+
+        let id = Uuid::new_v4();
+        let request = || Event::ModelRequested {
+            model: "selected".into(),
+            messages: 1,
+            tools: 0,
+            max_output_tokens: 1,
+            request_id: Some(id),
+            context_head: None,
+            context_sha256: None,
+            context_transformed: None,
+            context_configuration_sha256: None,
+            tool_decision: None,
+        };
+        let finish = |model| Event::ModelFinished {
+            request_id: id,
+            metadata: ModelMetadata {
+                resolved_model: Some(response_identity(model)),
+                ..Default::default()
+            },
+            usage: UsageReport::Unconfirmed,
+            failure: None,
+            partial: String::new(),
+            reply: None,
+        };
+        let assistant = || Event::Assistant {
+            content: "response".into(),
+            invocations: vec![],
+            usage: None,
+            request_id: Some(id),
+        };
+
+        for run_id in [Some(Uuid::new_v4()), None] {
+            let session = SessionBuilder::new(Arc::new(EchoModel(AtomicUsize::new(0))), "selected")
+                .in_memory()
+                .unwrap();
+            let mut journal = session.journal().unwrap();
+            journal.set_run_id(run_id);
+            journal.append(request()).unwrap();
+            journal.append(finish("first")).unwrap();
+            journal.append(assistant()).unwrap();
+            assert_eq!(
+                journal.last_response_model(),
+                Some(&response_identity("first"))
+            );
+
+            journal.append(request()).unwrap();
+            journal.append(assistant()).unwrap();
+            assert_eq!(journal.last_response_model(), None);
+
+            // Even a completion with no assistant must expire at a new request for this ID.
+            journal.append(request()).unwrap();
+            journal.append(finish("unconsumed")).unwrap();
+            journal.append(request()).unwrap();
+            journal.append(assistant()).unwrap();
+            assert_eq!(journal.last_response_model(), None);
+
+            journal.append(request()).unwrap();
+            journal.append(finish("new")).unwrap();
+            let reply = journal.append(assistant()).unwrap().id;
+            assert_eq!(
+                journal.last_response_model(),
+                Some(&response_identity("new"))
+            );
+
+            journal.edit_context(reply, None).unwrap();
+            journal.append(assistant()).unwrap();
+            drop(journal);
+            assert_eq!(session.last_response_model().unwrap(), None);
+        }
+    }
+
     fn assert_response_model(session: &AgentSession, name: &str) {
         assert_eq!(
             session.last_response_model().unwrap(),
