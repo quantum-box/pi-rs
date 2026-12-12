@@ -86,7 +86,7 @@ pub enum AgentInput {
     },
     /// Persist external model usage through the session owner.
     AppendUsage {
-        record: crate::UsageRecord,
+        record: Box<crate::UsageRecord>,
         session_id: Option<Uuid>,
         run: crate::CancellationToken,
         callback: Option<crate::CancellationToken>,

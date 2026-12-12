@@ -9557,7 +9557,7 @@ impl AgentInput {
         tokio::pin!(ended);
         let (reply, response) = tokio::sync::oneshot::channel();
         let input = Self::AppendUsage {
-            record,
+            record: Box::new(record),
             session_id,
             run: run.clone(),
             callback: callback.cloned(),
@@ -9639,7 +9639,11 @@ pub(crate) fn queue_input(
                 let _ = reply.send(Err(Error::Cancelled));
                 return Ok(());
             }
-            let result = CallbackWrite::usage(record, None).persist(session, observer, false);
+            let result = CallbackWrite::Usage {
+                record,
+                scope: None,
+            }
+            .persist(session, observer, false);
             if result.is_err() && session.ensure_writable().is_ok() {
                 let _ = reply.send(result);
                 return Ok(());
