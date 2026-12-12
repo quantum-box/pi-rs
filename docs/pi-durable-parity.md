@@ -182,6 +182,8 @@ Upstream was rechecked at commit `04fd0897e4df737cd8422bc99085d6953da804ec` on 2
 
 **Session info entries:** Durable display names follow upstream's append-only `session_info` behavior. The SDK flattens line breaks and permits clearing a name. RPC `set_session_name` requires a nonempty name and projects it through `get_state.sessionName`. Combined session history pages interleave messages and name changes in commit order. Forks inherit the name at the selected cut, including cuts at original session-info entries. Names do not enter the model transcript.
 
+**Session labels:** The SDK appends label changes to the same ordered session history as messages and session-info entries. Each change has its own ID and timestamp. Passing an empty label clears the bookmark, and unknown or out-of-branch targets are rejected. Forks preserve the latest resolved labels of retained entries, including clears made after the chosen cut. The original label records remain in Durable history. As in upstream, a label can target a label record, but such bookmarks are not inherited by a fork because label records are excluded from the retained path. Name and label changes never enter the model transcript.
+
 **Defined session documents:** The same checked host transaction can read and
 change current-only documents shared through an enrolled session. Forks
 inherit membership and read the same current value. Changing membership or
