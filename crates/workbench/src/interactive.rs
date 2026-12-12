@@ -700,6 +700,13 @@ struct RegularLayout {
     output: TranscriptOptions<'static>,
     code_block_indent: String,
 }
+
+struct RegularOverlay {
+    widgets: Vec<Line>,
+    rows: Vec<Line>,
+    cursor: Option<(usize, usize)>,
+}
+
 #[derive(Default)]
 struct RegularState {
     committed: usize,
@@ -5854,6 +5861,51 @@ render_call_id: None,
         Ok(())
     }
 
+    fn regular_overlay(
+        &self,
+        theme: &Theme,
+        width: usize,
+        dialog_height: usize,
+        terminal_height: usize,
+        keys: &Keys,
+    ) -> RegularOverlay {
+        if let Some(dialog) = self.dialog() {
+            return RegularOverlay {
+                widgets: Vec::new(),
+                rows: dialog.render(theme, width, dialog_height, keys),
+                cursor: dialog.cursor(width, dialog_height),
+            };
+        }
+
+        let mut widgets = self.widget_lines(theme, width, pi_rs::WidgetPlacement::AboveEditor);
+        let minimum_rows = self.picker.as_ref().map_or(0, Picker::minimum_visible_rows);
+        widgets.truncate(dialog_height.saturating_sub(minimum_rows));
+        let keep = dialog_height - widgets.len();
+        let (rows, cursor) = if let Some(picker) = &self.picker {
+            let picker_height = if minimum_rows > 0 {
+                keep
+            } else {
+                dialog_height
+            };
+            let mut rows =
+                picker.render_in_terminal(theme, width, picker_height, terminal_height, keys);
+            let clipped = rows.len().saturating_sub(keep);
+            rows.drain(..clipped);
+            let cursor = picker
+                .input_cursor(width, picker_height)
+                .and_then(|(row, column)| row.checked_sub(clipped).map(|row| (row, column)))
+                .filter(|(row, _)| *row < keep);
+            (rows, cursor)
+        } else {
+            (Vec::new(), None)
+        };
+        RegularOverlay {
+            widgets,
+            rows,
+            cursor,
+        }
+    }
+
     fn draw_regular(
         &mut self,
         args: &Cli,
@@ -5955,30 +6007,12 @@ render_call_id: None,
             }
         }
         let dialog_height = height - editor_region - below.len();
-        let mut widgets = if self.dialog().is_some() {
-            Vec::new()
-        } else {
-            self.widget_lines(theme, width, pi_rs::WidgetPlacement::AboveEditor)
-        };
-        widgets.truncate(dialog_height);
+        let RegularOverlay {
+            widgets,
+            rows: overlay,
+            cursor: modal_cursor,
+        } = self.regular_overlay(theme, width, dialog_height, height, keys);
         let keep = dialog_height - widgets.len();
-        let (overlay, modal_cursor) = if let Some(dialog) = self.dialog() {
-            (
-                dialog.render(theme, width, dialog_height, keys),
-                dialog.cursor(width, dialog_height),
-            )
-        } else if let Some(picker) = &self.picker {
-            let mut rows = picker.render_in_terminal(theme, width, dialog_height, height, keys);
-            let clipped = rows.len().saturating_sub(keep);
-            rows.drain(..clipped);
-            let cursor = picker
-                .input_cursor(width, dialog_height)
-                .and_then(|(row, column)| row.checked_sub(clipped).map(|row| (row, column)))
-                .filter(|(row, _)| *row < keep);
-            (rows, cursor)
-        } else {
-            (Vec::new(), None)
-        };
         let mut hidden = active.len().saturating_sub(keep);
         // Compare against the untrimmed rows: offscreen Markdown changes still
         // need a redraw, even if the editor now leaves more room for the body.
@@ -7782,7 +7816,8 @@ pub(super) async fn run(
                     }
                     if models.is_empty()
                         && !matches!(&intent, ModelListIntent::Select { query }
-                            if super::model_selection::qualified_model(query, &args.model_profiles).is_some())
+                            if !args.model_scope.is_empty()
+                                || super::model_selection::qualified_model(query, &args.model_profiles).is_some())
                     {
                         if let Some(mut state) = view.thinking_settings.take() {
                             state
@@ -7851,35 +7886,28 @@ pub(super) async fn run(
                 }
                 Ok(Err(error)) => {
                     view.model_list = None;
-                    if let ModelListIntent::Select { query } = &intent
-                        && super::model_selection::qualified_model(query, &args.model_profiles)
-                            .is_some()
-                    {
-                        let models = view.available_models.clone();
-                        if let Err(error) = finish_model_selector(
-                            &mut args,
-                            &mut view,
-                            worker.as_mut(),
-                            models,
-                            query.clone(),
-                        ) {
-                            view.append(&error.to_string());
-                        }
-                    } else if let Some(mut state) = view.thinking_settings.take() {
-                        state.parent.show_feedback(Err(error.to_string()));
-                        view.picker = Some(state.parent);
-                    } else {
-                        view.append(&error.to_string());
-                    }
+                    model_discovery_failed(
+                        &mut args,
+                        &mut view,
+                        worker.as_mut(),
+                        &intent,
+                        &error.to_string(),
+                    );
                     dirty = true;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     view.model_list = None;
-                    if let Some(mut state) = view.thinking_settings.take() {
-                        state
-                            .parent
-                            .show_feedback(Err("Model discovery stopped".into()));
-                        view.picker = Some(state.parent);
+                    if view.thinking_settings.is_some()
+                        || matches!(&intent, ModelListIntent::Select { .. } if !args.model_scope.is_empty())
+                    {
+                        model_discovery_failed(
+                            &mut args,
+                            &mut view,
+                            worker.as_mut(),
+                            &intent,
+                            "Model discovery stopped",
+                        );
+                        dirty = true;
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
@@ -9188,23 +9216,12 @@ pub(super) async fn run(
                             view.picker = Some(picker);
                         }
                         Input::Save(selection) => {
-                            let result = match selection {
-                                Selection::Model(model) => select_model_input(
-                                    &mut args,
-                                    &mut view,
-                                    worker.as_mut(),
-                                    &model,
-                                    true,
-                                ),
-                                Selection::Thinking(thinking) => select_thinking_input(
-                                    &mut args,
-                                    &mut view,
-                                    worker.as_mut(),
-                                    &thinking,
-                                    true,
-                                ),
-                                _ => Ok(()),
-                            };
+                            let result = save_picker_selection(
+                                selection,
+                                &mut args,
+                                &mut view,
+                                worker.as_mut(),
+                            );
                             if let Err(error) = result {
                                 picker.show_feedback(Err(error.to_string()));
                                 view.picker = Some(picker);
@@ -10432,6 +10449,32 @@ fn exact_model_query(
     Ok(Some((first.0, first.1.to_owned())))
 }
 
+fn model_discovery_failed(
+    args: &mut Cli,
+    view: &mut View,
+    worker: Option<&mut Worker>,
+    intent: &ModelListIntent,
+    failure: &str,
+) {
+    let has_scope = !args.model_scope.is_empty();
+    if let ModelListIntent::Select { query } = intent
+        && (has_scope
+            || super::model_selection::qualified_model(query, &args.model_profiles).is_some())
+    {
+        let models = view.available_models.clone();
+        if let Err(error) = finish_model_selector(args, view, worker, models, query.clone()) {
+            view.append(&error.to_string());
+        } else if has_scope && let Some(picker) = &mut view.picker {
+            picker.show_feedback(Err(failure.to_owned()));
+        }
+    } else if let Some(mut state) = view.thinking_settings.take() {
+        state.parent.show_feedback(Err(failure.to_owned()));
+        view.picker = Some(state.parent);
+    } else {
+        view.append(failure);
+    }
+}
+
 fn finish_model_selector(
     args: &mut Cli,
     view: &mut View,
@@ -10440,7 +10483,6 @@ fn finish_model_selector(
     query: String,
 ) -> Result<()> {
     let exact = exact_model_query(args, &query, &models);
-    let presentation = model_picker_presentation(args, &models);
     view.available_models.clone_from(&models);
     if let Some((provider, model)) = exact? {
         return select_model(
@@ -10456,17 +10498,67 @@ fn finish_model_selector(
         );
     }
 
-    let provider =
-        super::model_selection::qualified_model(&query, &args.model_profiles).map(|(provider, _)| provider);
-    let mut picker = Picker::select_models(models, presentation, query.clone());
-    if let Some(provider) = provider
-        && !picker.focus_model_provider(provider.id())
-    {
-        // A qualified ID outside the catalog can still target a native custom route.
-        return select_model_input(args, view, worker, &query, false);
+    let provider = super::model_selection::qualified_model(&query, &args.model_profiles)
+        .map(|(provider, _)| provider);
+    let scoped_models: Vec<_> = args
+        .model_scope
+        .iter()
+        .map(super::model_selection::ScopedChoice::qualified)
+        .collect();
+    let mut presentation = model_picker_presentation(args, &models);
+    presentation.extend(model_picker_presentation(args, &scoped_models));
+    let current = view.model_choice(args);
+    let current = format!("{}/{}", current.provider.id(), current.model);
+    let mut picker = Picker::select_models(models, presentation, query.clone())
+        .with_model_picker_scope(scoped_models, current);
+    if let Some(provider) = provider {
+        let provider = provider.id();
+        // Keep qualified queries working across providers when the active scope has no match.
+        let has_match = picker.focus_model_provider(provider)
+            || (picker.toggle_model_picker_scope() && picker.focus_model_provider(provider));
+        if !has_match {
+            // A qualified ID outside the catalog can still target a native custom route.
+            return select_model_input(args, view, worker, &query, false);
+        }
     }
     view.picker = Some(picker);
     Ok(())
+}
+
+fn save_picker_selection(
+    selection: Selection,
+    args: &mut Cli,
+    view: &mut View,
+    worker: Option<&mut Worker>,
+) -> Result<()> {
+    match selection {
+        Selection::Model(model) => select_model_row(args, view, worker, &model, true),
+        Selection::Thinking(thinking) => select_thinking_input(args, view, worker, &thinking, true),
+        _ => Ok(()),
+    }
+}
+
+fn select_model_row(
+    args: &mut Cli,
+    view: &mut View,
+    worker: Option<&mut Worker>,
+    reference: &str,
+    save_default: bool,
+) -> Result<()> {
+    let (provider, model) =
+        super::model_selection::qualified_model(reference, &view.model_choice(args).model_profiles)
+            .ok_or_else(|| Error::Config(format!("Unknown model provider in {reference:?}")))?;
+    select_model(
+        args,
+        view,
+        worker,
+        provider,
+        super::model_selection::Choice {
+            model: model.to_owned(),
+            thinking: None,
+        },
+        save_default,
+    )
 }
 
 fn select_model_input(
@@ -12095,7 +12187,7 @@ fn select(
             slash(&format!("/fork {id}"), args, view, Some(worker))?;
         }
         Selection::Model(model) => {
-            select_model_input(args, view, worker.as_mut(), &model, false)?;
+            select_model_row(args, view, worker.as_mut(), &model, false)?;
         }
         Selection::Completion {
             range,
@@ -13616,6 +13708,202 @@ mod tests {
                 picker.input(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &keys),
                 Input::Select(Selection::Model(model)) if model == expected
             ), "{query}");
+        }
+    }
+
+    #[test]
+    fn model_picker_tab_uses_the_running_scope_without_editing_it() {
+        use super::*;
+        use clap::Parser;
+
+        let mut args = Cli::parse_from([
+            "pi",
+            "--offline",
+            "--provider",
+            "ollama",
+            "--model",
+            "current",
+        ]);
+        args.model_scope = vec![
+            super::super::model_selection::ScopedChoice {
+                provider: super::super::Provider::Ollama,
+                model: "scoped-first".into(),
+                thinking: Some("high".into()),
+            },
+            super::super::model_selection::ScopedChoice {
+                provider: super::super::Provider::Ollama,
+                model: "current".into(),
+                thinking: Some("low".into()),
+            },
+        ];
+        let expected_scope = ["ollama/scoped-first:high", "ollama/current:low"];
+        let catalog = ["ollama/all-only", "ollama/current", "ollama/scoped-first"]
+            .map(str::to_owned)
+            .to_vec();
+        let mut view = View::default();
+        finish_model_selector(&mut args, &mut view, None, catalog.clone(), String::new()).unwrap();
+        let picker = view.picker.as_mut().unwrap();
+        let keys = Keys::default();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+        for (navigation, expected) in [
+            (KeyCode::Up, "ollama/scoped-first"),
+            (KeyCode::Tab, "ollama/current"),
+            (KeyCode::Up, "ollama/all-only"),
+            (KeyCode::Tab, "ollama/current"),
+        ] {
+            assert!(matches!(
+                picker.input(key(navigation), &keys),
+                Input::Continue
+            ));
+            assert!(matches!(
+                picker.input(key(KeyCode::Enter), &keys),
+                Input::Select(Selection::Model(model)) if model == expected
+            ));
+        }
+        assert_eq!(view.available_models, catalog);
+        assert_eq!(
+            args.model_scope
+                .iter()
+                .map(super::super::model_selection::ScopedChoice::pattern)
+                .collect::<Vec<_>>(),
+            expected_scope
+        );
+        assert_eq!(args.model, "current");
+    }
+
+    #[test]
+    fn model_picker_enter_and_save_keep_unlisted_literal_tags() {
+        use super::*;
+        use clap::Parser;
+
+        const CHILD: &str = "PI_RS_TEST_LITERAL_PICKER_ROW";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "interactive::tests::model_picker_enter_and_save_keep_unlisted_literal_tags",
+                ])
+                .env("PI_RS_HOME", home.path())
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let home = super::super::config::agent_dir();
+        let keys = Keys::default();
+        for (action, save) in [("tui.select.confirm", false), ("app.models.save", true)] {
+            let mut args = Cli::parse_from([
+                "pi",
+                "--offline",
+                "--provider",
+                "ollama",
+                "--model",
+                "before",
+            ]);
+            args.workspace = home.clone();
+            args.session = home.join(if save { "save.jsonl" } else { "enter.jsonl" });
+            args.model_scope = vec![super::super::model_selection::ScopedChoice {
+                provider: super::super::Provider::Ollama,
+                model: "example:high".into(),
+                thinking: None,
+            }];
+            let mut view = View::default();
+            finish_model_selector(
+                &mut args,
+                &mut view,
+                None,
+                vec!["ollama/example".into()],
+                String::new(),
+            )
+            .unwrap();
+            let mut picker = view.picker.take().unwrap();
+            let input = picker.input(keys.first_binding(action).unwrap(), &keys);
+            match (input, save) {
+                (Input::Select(selection), false) => select(
+                    selection,
+                    &mut args,
+                    &mut view,
+                    &mut Theme::system(),
+                    &mut None,
+                )
+                .unwrap(),
+                (Input::Save(selection), true) => {
+                    save_picker_selection(selection, &mut args, &mut view, None).unwrap()
+                }
+                _ => panic!("model picker did not dispatch {action}"),
+            }
+            assert_eq!(args.provider, super::super::Provider::Ollama);
+            assert_eq!(args.model, "example:high");
+            let settings = home.join("settings.json");
+            if save {
+                let value: Value =
+                    serde_json::from_slice(&std::fs::read(settings).unwrap()).unwrap();
+                assert_eq!(value["defaultProvider"], "ollama");
+                assert_eq!(value["defaultModel"], "example:high");
+            } else {
+                assert!(!settings.exists());
+            }
+        }
+    }
+
+    #[test]
+    fn model_discovery_failure_opens_the_running_scope() {
+        use super::*;
+        use clap::Parser;
+
+        let mut args = Cli::parse_from(["pi", "--offline"]);
+        args.model_scope = vec![super::super::model_selection::ScopedChoice {
+            provider: super::super::Provider::Ollama,
+            model: "scoped-only".into(),
+            thinking: None,
+        }];
+        let keys = Keys::default();
+        let enter = keys.first_binding("tui.select.confirm").unwrap();
+        let tab = keys.first_binding("tui.input.tab").unwrap();
+        for catalog in [vec![], vec!["ollama/cached".to_owned()]] {
+            let mut view = View {
+                available_models: catalog.clone(),
+                ..View::default()
+            };
+            model_discovery_failed(
+                &mut args,
+                &mut view,
+                None,
+                &ModelListIntent::Select {
+                    query: String::new(),
+                },
+                "catalog unavailable",
+            );
+            let mut picker = view.picker.take().unwrap();
+            assert!(
+                picker
+                    .render(&Theme::system(), 80, 10, &keys)
+                    .iter()
+                    .any(|line| line
+                        .spans
+                        .iter()
+                        .any(|span| span.text == "catalog unavailable"))
+            );
+            assert!(
+                matches!(picker.input(enter, &keys), Input::Select(Selection::Model(model)) if model == "ollama/scoped-only")
+            );
+            picker.input(tab, &keys);
+            match (picker.input(enter, &keys), catalog.first()) {
+                (Input::Continue, None) => (),
+                (Input::Select(Selection::Model(model)), Some(cached)) => {
+                    assert_eq!(&model, cached)
+                }
+                _ => panic!("fallback picker did not preserve the cached catalog"),
+            }
         }
     }
 
@@ -18381,6 +18669,128 @@ exit {exit}
         assert!(view.clear_extension_chrome());
         assert!(view.extension_chrome.header.is_none());
         assert!(!view.clear_extension_chrome());
+    }
+
+    #[test]
+    fn regular_resume_picker_reserves_rows_before_widgets() {
+        use super::*;
+
+        let theme = Theme::system();
+        let keys = Keys::default();
+        let directory = tempfile::tempdir().unwrap();
+        let selected_path = directory.path().join("b.jsonl");
+        std::fs::write(&selected_path, "").unwrap();
+        let mut picker = Picker::sessions(
+            vec![
+                Item {
+                    label: "test-first".into(),
+                    selection: Selection::Resume(directory.path().join("a.jsonl")),
+                },
+                Item {
+                    label: "test-second".into(),
+                    selection: Selection::Resume(selected_path.clone()),
+                },
+            ],
+            directory.path().join("active.jsonl"),
+            Default::default(),
+        );
+        picker.paste("test");
+        picker.input(keys.first_binding("tui.select.down").unwrap(), &keys);
+        picker.input(keys.first_binding("tui.editor.cursorLeft").unwrap(), &keys);
+        let mut view = View {
+            picker: Some(picker),
+            ..Default::default()
+        };
+        let press = |view: &mut View, action| {
+            view.picker
+                .as_mut()
+                .unwrap()
+                .input(keys.first_binding(action).unwrap(), &keys)
+        };
+        assert!(
+            view.ui_request(&json!({
+                "id": uuid::Uuid::new_v4(), "method": "setWidget", "widgetKey": "fixture",
+                "widgetLines": ["widget one", "widget two", "widget three"],
+                "widgetPlacement": "aboveEditor",
+            }))
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(
+            view.widget_lines(&theme, 16, pi_rs::WidgetPlacement::AboveEditor)
+                .len(),
+            3
+        );
+
+        for height in [2, 3, 4] {
+            let RegularOverlay {
+                widgets,
+                mut rows,
+                cursor,
+            } = view.regular_overlay(&theme, 16, height, 7, &keys);
+            assert_eq!(widgets.len(), height - 2);
+            assert_eq!(rows.len(), 2);
+            assert_eq!(cursor, Some((0, 3)));
+            rows[0].mark_cursor(3);
+            assert!(
+                rows[0]
+                    .spans
+                    .iter()
+                    .any(|span| span.inverse && span.text == "t")
+            );
+            assert_eq!(rows[1].background, Some(theme.color("selectedBg")));
+            assert!(
+                rows[1]
+                    .spans
+                    .iter()
+                    .any(|span| span.text.contains("test-second"))
+            );
+        }
+        assert!(matches!(
+            press(&mut view, "tui.select.confirm"),
+            Input::Select(Selection::Resume(path)) if path == selected_path
+        ));
+
+        assert!(matches!(
+            press(&mut view, "app.session.delete"),
+            Input::Continue
+        ));
+        let RegularOverlay {
+            widgets,
+            rows,
+            cursor,
+        } = view.regular_overlay(&theme, 16, 3, 7, &keys);
+        assert_eq!(widgets.len(), 1);
+        assert!(cursor.is_none());
+        assert_eq!(rows[0].spans[0].text, "Delete b.jsonl?");
+        assert!(matches!(
+            press(&mut view, "tui.select.confirm"),
+            Input::Select(Selection::DeleteSession(path)) if path == selected_path
+        ));
+
+        assert!(matches!(
+            press(&mut view, "tui.select.cancel"),
+            Input::Continue
+        ));
+        assert!(matches!(
+            press(&mut view, "app.session.rename"),
+            Input::Continue
+        ));
+        view.picker.as_mut().unwrap().paste("renamed");
+        let RegularOverlay {
+            widgets,
+            rows,
+            cursor,
+        } = view.regular_overlay(&theme, 16, 3, 7, &keys);
+        assert_eq!(widgets.len(), 1);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].spans[0].text, "Rename session");
+        assert_eq!(rows[1].spans[0].text, "renamed");
+        assert_eq!(cursor, Some((1, 7)));
+        assert!(matches!(
+            press(&mut view, "tui.select.confirm"),
+            Input::Select(Selection::RenameSession(path, name)) if path == selected_path && name == "renamed"
+        ));
     }
 
     #[test]

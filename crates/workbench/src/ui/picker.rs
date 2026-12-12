@@ -195,6 +195,7 @@ pub struct Picker {
     session_documents: std::collections::BTreeMap<PathBuf, super::session_search::Document>,
     tree: Option<TreeState>,
     model_scope: Option<ModelScope>,
+    model_picker_scope: Option<ModelPickerScope>,
     model_presentation: Option<BTreeMap<String, ModelPickerMetadata>>,
 }
 
@@ -202,6 +203,12 @@ pub(crate) struct ModelPickerMetadata {
     pub name: Option<String>,
     pub label: Option<String>,
     pub rank: f64,
+}
+
+struct ModelPickerScope {
+    alternate_items: Vec<Item>,
+    current_model: String,
+    scoped: bool,
 }
 
 struct ModelScope {
@@ -260,6 +267,7 @@ impl Picker {
             session_documents: Default::default(),
             tree: None,
             model_scope: None,
+            model_picker_scope: None,
             model_presentation: None,
         }
     }
@@ -357,7 +365,27 @@ impl Picker {
                 .text
                 .extend(text.chars().filter(|character| !character.is_control()));
         }
-        self.apply_search_focus(tree_focus);
+        if self.active_session.is_some() {
+            self.update_session_search_selection();
+        } else {
+            self.apply_search_focus(tree_focus);
+        }
+    }
+
+    fn update_session_search_selection(&mut self) {
+        self.selected = if self.query.text.trim().is_empty() {
+            self.selected.min(self.matches().len().saturating_sub(1))
+        } else {
+            0
+        };
+    }
+
+    fn edit_session_search(&mut self, key: KeyEvent, keys: &Keys) {
+        let previous = self.query.text.clone();
+        edit_input(&mut self.query, key, keys);
+        if self.query.text != previous {
+            self.update_session_search_selection();
+        }
     }
 
     fn tree_filter_focus(&self) -> Option<u64> {
@@ -504,17 +532,39 @@ impl Picker {
         presentation: BTreeMap<String, ModelPickerMetadata>,
         query: String,
     ) -> Self {
-        let items = models
-            .into_iter()
-            .map(|model| Item {
-                label: model.clone(),
-                selection: Selection::Model(model),
-            })
-            .collect();
         Self {
             model_presentation: Some(presentation),
-            ..Self::new("Select model", items).with_input_query(query)
+            ..Self::new("Select model", model_items(models)).with_input_query(query)
         }
+    }
+
+    pub(crate) fn with_model_picker_scope(mut self, models: Vec<String>, current: String) -> Self {
+        if !models.is_empty() {
+            self.model_picker_scope = Some(ModelPickerScope {
+                alternate_items: model_items(models),
+                current_model: current,
+                scoped: false,
+            });
+            self.toggle_model_picker_scope();
+        }
+        self
+    }
+
+    pub(crate) fn toggle_model_picker_scope(&mut self) -> bool {
+        let Some(scope) = &mut self.model_picker_scope else {
+            return false;
+        };
+        std::mem::swap(&mut self.items, &mut scope.alternate_items);
+        scope.scoped = !scope.scoped;
+        self.selected = if self.query.text.is_empty() {
+            self.items
+                .iter()
+                .position(|item| matches!(&item.selection, Selection::Model(id) if id == &scope.current_model))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        true
     }
 
     pub(crate) fn scoped_models(
@@ -578,7 +628,7 @@ impl Picker {
             && !self.query.text.is_empty()
         {
             self.query.set_value(String::new());
-            self.selected = 0;
+            self.selected = self.selected.min(self.matches().len().saturating_sub(1));
             return Some(Input::Continue);
         }
         if keys.matches("app.models.save", key) {
@@ -673,9 +723,25 @@ impl Picker {
         Self {
             active_session: Some(active),
             named_sessions: named,
-            ..Self::new("Resume session", items)
+            ..Self::new("Resume session", items).with_input_query(String::new())
         }
     }
+    fn is_session_picker(&self) -> bool {
+        self.active_session.is_some()
+    }
+
+    fn is_model_picker(&self) -> bool {
+        self.model_presentation.is_some() && self.model_scope.is_none()
+    }
+
+    pub(crate) fn minimum_visible_rows(&self) -> usize {
+        if self.is_session_picker() || self.is_model_picker() {
+            2
+        } else {
+            0
+        }
+    }
+
     pub fn set_session_documents(
         &mut self,
         documents: std::collections::BTreeMap<PathBuf, super::session_search::Document>,
@@ -997,6 +1063,10 @@ impl Picker {
         {
             return input;
         }
+        if self.is_model_picker() && keys.matches("tui.input.tab", key) {
+            self.toggle_model_picker_scope();
+            return Input::Continue;
+        }
         let cancel = keys.matches("tui.select.cancel", key);
         let confirm = activate
             || keys.matches("tui.select.confirm", key)
@@ -1070,20 +1140,21 @@ impl Picker {
                 .matches()
                 .get(self.selected)
                 .map(|item| item.selection.clone());
-            if let Some(Selection::Resume(path)) = selected {
-                if keys.matches("app.session.rename", key) {
+            if keys.matches("app.session.rename", key) {
+                if let Some(Selection::Resume(path)) = selected {
                     let name = self
                         .session_documents
                         .get(&path)
                         .map_or("", |doc| doc.name());
                     self.action_input.set_value(name.to_owned());
                     self.session_action = Some(SessionAction::Rename(path));
-                    return Input::Continue;
                 }
-                if keys.matches("app.session.delete", key)
-                    || (self.query.text.is_empty()
-                        && keys.matches("app.session.deleteNoninvasive", key))
-                {
+                return Input::Continue;
+            }
+            let delete = keys.matches("app.session.delete", key);
+            let delete_if_empty = keys.matches("app.session.deleteNoninvasive", key);
+            if delete || (delete_if_empty && self.query.text.is_empty()) {
+                if let Some(Selection::Resume(path)) = selected {
                     if path.canonicalize().ok()
                         == self
                             .active_session
@@ -1094,8 +1165,12 @@ impl Picker {
                     } else {
                         self.session_action = Some(SessionAction::Delete(path));
                     }
-                    return Input::Continue;
                 }
+                return Input::Continue;
+            }
+            if delete_if_empty {
+                self.edit_session_search(key, keys);
+                return Input::Continue;
             }
         }
         if self.session_action.is_none() && self.tree.is_some() {
@@ -1207,15 +1282,23 @@ impl Picker {
             return Input::Cancel;
         }
         let tree = self.tree.is_some();
+        let sessions = self.active_session.is_some();
         if keys.matches("tui.select.up", key) {
-            self.selected = self
-                .selected
-                .checked_sub(1)
-                .unwrap_or(count.saturating_sub(1));
+            self.selected = if sessions {
+                self.selected.saturating_sub(1)
+            } else {
+                self.selected
+                    .checked_sub(1)
+                    .unwrap_or(count.saturating_sub(1))
+            };
             return Input::Continue;
         }
         if keys.matches("tui.select.down", key) {
-            self.selected = (self.selected + 1) % count.max(1);
+            self.selected = if sessions {
+                (self.selected + 1).min(count.saturating_sub(1))
+            } else {
+                (self.selected + 1) % count.max(1)
+            };
             return Input::Continue;
         }
         if keys.matches("tui.select.pageUp", key)
@@ -1228,6 +1311,10 @@ impl Picker {
             || (tree && keys.matches("tui.editor.cursorRight", key))
         {
             self.selected = (self.selected + self.page_size.get()).min(count.saturating_sub(1));
+            return Input::Continue;
+        }
+        if sessions {
+            self.edit_session_search(key, keys);
             return Input::Continue;
         }
         if self.input_search {
@@ -1403,8 +1490,13 @@ impl Picker {
         let (prefix, editor) = self.input_field()?;
         let text = InputText::new(editor);
         if width.saturating_sub(text_width(&prefix)) < text.minimum_width().max(2) {
+            let minimum = if self.session_action.is_some() {
+                1
+            } else {
+                self.minimum_visible_rows().max(1)
+            };
             let title =
-                (height > 1).then(|| clip_completion(prefix.trim_end_matches(" · "), width));
+                (height > minimum).then(|| clip_completion(prefix.trim_end_matches(" · "), width));
             let (input, cursor) = text.window("", width);
             Some(FieldHeading {
                 title,
@@ -1447,6 +1539,12 @@ impl Picker {
         terminal_height: usize,
         keys: &Keys,
     ) -> Vec<Line> {
+        let sessions = self.is_session_picker();
+        let reserve_search = self.minimum_visible_rows() > 0;
+        if height == 0 && reserve_search {
+            self.mouse_layout.set((0, 0, 0, 0));
+            return Vec::new();
+        }
         let hint = |action| keys.hint(action);
         let field = self.field_heading(width, height);
         if let Some(action) = &self.session_action {
@@ -1493,6 +1591,31 @@ impl Picker {
                 _ => Line::themed(&format!("{prefix}{}", self.query.text), theme, "accent"),
             }]
         };
+        if let Some(scope) = &self.model_picker_scope
+            && lines.len() + 2 < height
+        {
+            let mut spans = vec![
+                Span::themed("Scope: ", theme, "muted"),
+                Span::themed("all", theme, if scope.scoped { "muted" } else { "accent" }),
+                Span::themed(" | ", theme, "muted"),
+                Span::themed(
+                    "scoped",
+                    theme,
+                    if scope.scoped { "accent" } else { "muted" },
+                ),
+            ];
+            if keys.first_binding("tui.input.tab").is_some() {
+                spans.push(Span::themed(
+                    format!(" · {} scope", hint("tui.input.tab")),
+                    theme,
+                    "muted",
+                ));
+            }
+            lines.push(Line {
+                spans,
+                ..Line::default()
+            });
+        }
         let items_row = lines.len();
         if self.input_search && height <= items_row {
             self.mouse_layout.set((0, 0, height, items_row));
@@ -1551,13 +1674,21 @@ impl Picker {
                 prefixes[row.index] = row.prefix;
             }
         }
-        let mut available = height
-            .saturating_sub(
-                2 + items_row
-                    + usize::from(self.feedback.is_some())
-                    + usize::from(self.active_session.is_some())
-                    + description_lines.len(),
-            )
+        // Keep the focused query and a result visible before spending rows on feedback or hints.
+        let room = height.saturating_sub(items_row);
+        let feedback = self
+            .feedback
+            .as_ref()
+            .filter(|_| !reserve_search || room > 1);
+        let minimum_results = if sessions { items.len().clamp(1, 2) } else { 1 };
+        let hints = if reserve_search {
+            room.saturating_sub(minimum_results + usize::from(feedback.is_some()))
+                .min(2)
+        } else {
+            2
+        };
+        let mut available = room
+            .saturating_sub(hints + usize::from(feedback.is_some()) + description_lines.len())
             .max(1);
         if let Some(limit) = self.completion_limit {
             available = available.min(limit);
@@ -1567,7 +1698,7 @@ impl Picker {
         }
         const SETTINGS_MAX_ROWS: usize = 10;
         let scrolling = (settings && items.len() > available.min(SETTINGS_MAX_ROWS))
-            || (self.active_session.is_some() && items.len() > available);
+            || (sessions && items.len() > available && available > minimum_results);
         if scrolling {
             available = available.saturating_sub(1).max(1);
         }
@@ -1803,14 +1934,14 @@ impl Picker {
             ));
         }
         lines.extend(description_lines);
-        if let Some(feedback) = &self.feedback {
+        if let Some(feedback) = feedback {
             let (message, role) = match feedback {
                 Ok(message) => (message, "dim"),
                 Err(message) => (message, "error"),
             };
             lines.push(Line::themed(message, theme, role));
         }
-        if self.active_session.is_some() {
+        if sessions && hints == 2 {
             lines.push(Line::themed(
                 &format!(
                     "{} · {} · Tab scope · Ctrl+N named · Ctrl+P paths",
@@ -1904,9 +2035,21 @@ impl Picker {
                 hint("tui.select.cancel"),
             )
         };
-        lines.push(Line::themed(&hint, theme, "dim"));
+        if !reserve_search || hints > 0 {
+            lines.push(Line::themed(&hint, theme, "dim"));
+        }
         lines
     }
+}
+
+fn model_items(models: Vec<String>) -> Vec<Item> {
+    models
+        .into_iter()
+        .map(|model| Item {
+            label: model.clone(),
+            selection: Selection::Model(model),
+        })
+        .collect()
 }
 
 fn settings_label_parts(label: &str) -> (&str, &str) {
@@ -2868,6 +3011,220 @@ mod tests {
             picker.input(delete, &keys);
             assert!(picker.query.text.is_empty());
         }
+    }
+
+    #[test]
+    fn shifted_deletion_edits_the_query_and_tree_filter() {
+        let keys = Keys::default();
+        let mut picker = Picker::select_models(vec![], Default::default(), "ab".into());
+        for (key, chord, expected) in [
+            ("shift+backspace", "end", "a"),
+            ("shift+delete", "left", "a"),
+        ] {
+            picker.query.set_value("ab".into());
+            picker.input(keys::parse(chord).unwrap(), &keys);
+            picker.input(keys::parse(key).unwrap(), &keys);
+            assert_eq!(picker.query.text, expected, "{key}");
+        }
+
+        let mut tree = Picker::tree(
+            vec![Item {
+                label: "ab".into(),
+                selection: Selection::Checkout(1),
+            }],
+            [(1, (None, TreeEntryKind::User))].into(),
+            Default::default(),
+            1,
+            TreeFilter::Default,
+        );
+        tree.paste("ab");
+        tree.input(keys::parse("shift+backspace").unwrap(), &keys);
+        assert_eq!(tree.query.text, "a");
+        assert!(matches!(
+            tree.input(keys::parse("enter").unwrap(), &keys),
+            Input::Select(Selection::Checkout(1))
+        ));
+    }
+
+    fn resume_fixture() -> Picker {
+        Picker::sessions(
+            ["axb-first", "axb-second"]
+                .into_iter()
+                .map(|label| Item {
+                    label: label.into(),
+                    selection: Selection::Resume(PathBuf::from(format!("{label}.jsonl"))),
+                })
+                .collect(),
+            "active.jsonl".into(),
+            Default::default(),
+        )
+    }
+
+    #[test]
+    fn resume_search_edits_at_the_cursor_and_keeps_session_shortcuts() {
+        let mut keys = Keys::default();
+        keys.set_test_binding("tui.editor.undo", "ctrl+-");
+        let mut picker = resume_fixture();
+        for chord in ["a", "b", "left", "x", "down", "left"] {
+            picker.input(keys::parse(chord).unwrap(), &keys);
+        }
+        assert_eq!(picker.query.text, "axb");
+        assert_eq!(picker.selected, 1);
+        let theme = Theme::system();
+        let prefix = text_width("Resume session · ");
+        let (row, column) = picker.input_cursor(80, 8).unwrap();
+        assert_eq!((row, column), (0, prefix + 1));
+        let mut lines = picker.render(&theme, 80, 8, &keys);
+        lines[row].mark_cursor(column);
+        assert!(
+            lines[row]
+                .spans
+                .iter()
+                .any(|span| span.inverse && span.text == "x")
+        );
+        assert!(matches!(
+            picker.input(keys::parse("enter").unwrap(), &keys),
+            Input::Select(Selection::Resume(path)) if path == PathBuf::from("axb-second.jsonl")
+        ));
+
+        picker.paste("z");
+        assert_eq!(picker.query.text, "azxb");
+        assert!(picker.matches().is_empty());
+        picker.input(keys::parse("ctrl+d").unwrap(), &keys);
+        assert_eq!(picker.query.text, "azxb");
+        assert!(picker.session_action.is_none());
+        picker.input(keys::parse("ctrl+-").unwrap(), &keys);
+        assert_eq!(picker.query.text, "axb");
+        assert_eq!(picker.selected, 0);
+    }
+
+    #[test]
+    fn short_resume_picker_keeps_the_search_cursor_and_selected_row() {
+        let mut picker = resume_fixture();
+        let keys = Keys::default();
+        let theme = Theme::system();
+        picker.paste("axb");
+        picker.input(keys::parse("down").unwrap(), &keys);
+        picker.input(keys::parse("left").unwrap(), &keys);
+
+        for height in [2, 3, 4] {
+            let mut lines = picker.render_in_terminal(&theme, 16, height, 7, &keys);
+            assert!(lines.len() <= height);
+            let (row, column) = picker.input_cursor(16, height).unwrap();
+            assert_eq!(column, 2);
+            lines[row].mark_cursor(column);
+            assert!(
+                lines[row]
+                    .spans
+                    .iter()
+                    .any(|span| span.inverse && span.text == "b")
+            );
+            assert!(lines.iter().skip(row + 1).any(|line| {
+                line.background == Some(theme.color("selectedBg"))
+                    && line
+                        .spans
+                        .iter()
+                        .any(|span| span.text.contains("axb-second"))
+            }));
+            assert!(!lines.iter().any(|line| {
+                line.spans
+                    .iter()
+                    .any(|span| span.text.contains("(2/2)") || span.text.contains("Tab scope"))
+            }));
+        }
+    }
+
+    #[test]
+    fn short_model_picker_prioritizes_search_and_selection_over_feedback() {
+        let keys = Keys::default();
+        let theme = Theme::system();
+        let mut picker = Picker::select_models(vec![], Default::default(), "scop".into())
+            .with_model_picker_scope(
+                vec!["ollama/scoped-only".into()],
+                "ollama/scoped-only".into(),
+            );
+        picker.input(keys::parse("left").unwrap(), &keys);
+
+        for feedback in [false, true] {
+            if feedback {
+                picker.show_feedback(Err("catalog offline".into()));
+            }
+            for height in [2, 3, 4] {
+                let mut rows = picker.render_in_terminal(&theme, 16, height, 7, &keys);
+                assert_eq!(rows.len(), height);
+                let (row, column) = picker.input_cursor(16, height).unwrap();
+                rows[row].mark_cursor(column);
+                assert!(
+                    rows[row]
+                        .spans
+                        .iter()
+                        .any(|span| span.inverse && span.text == "p")
+                );
+                assert_eq!(rows[row + 1].background, Some(theme.color("selectedBg")));
+                assert!(
+                    rows[row + 1]
+                        .spans
+                        .iter()
+                        .any(|span| span.text == "scoped-only")
+                );
+                assert_eq!(
+                    rows.iter().any(|line| line.spans.iter().any(|span| {
+                        span.text == "catalog offline" && span.color == theme.color("error")
+                    })),
+                    feedback && height == 4,
+                );
+                assert_eq!(
+                    rows.iter().any(|line| line
+                        .spans
+                        .iter()
+                        .any(|span| span.text.contains("Type to search"))),
+                    !feedback && height == 4,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn resume_arrows_stop_at_the_first_and_last_row() {
+        let mut picker = resume_fixture();
+        let keys = Keys::default();
+        for (chords, expected) in [
+            (&["up"][..], "axb-first.jsonl"),
+            (&["down", "down"][..], "axb-second.jsonl"),
+        ] {
+            for chord in chords {
+                picker.input(keys::parse(chord).unwrap(), &keys);
+            }
+            assert!(matches!(
+                picker.input(keys::parse("enter").unwrap(), &keys),
+                Input::Select(Selection::Resume(path)) if path == PathBuf::from(expected)
+            ));
+        }
+
+        picker.paste("no matches");
+        for chord in ["up", "down"] {
+            picker.input(keys::parse(chord).unwrap(), &keys);
+            assert_eq!(picker.selected, 0);
+        }
+
+        let mut other = Picker::new(
+            "Choose",
+            vec![
+                Item {
+                    label: "first".into(),
+                    selection: Selection::Fork(1),
+                },
+                Item {
+                    label: "second".into(),
+                    selection: Selection::Fork(2),
+                },
+            ],
+        );
+        other.input(keys::parse("up").unwrap(), &keys);
+        assert!(matches!(
+            other.input(keys::parse("enter").unwrap(), &keys),
+            Input::Select(Selection::Fork(2))
+        ));
     }
 
     #[test]
@@ -4030,6 +4387,65 @@ mod tests {
 
         picker.input(keys::parse("escape").unwrap(), &bindings);
         assert_eq!(picker.query.text, "fix");
+    }
+
+    #[test]
+    fn model_scope_toggle_preserves_query_and_uses_the_effective_binding() {
+        let mut keys = Keys::default();
+        keys.set_test_binding("tui.input.tab", "ctrl+space");
+        let catalog = ["ollama/chat-a", "ollama/chat-b"]
+            .map(str::to_owned)
+            .to_vec();
+        let mut picker = Picker::select_models(catalog, Default::default(), "chat".into())
+            .with_model_picker_scope(vec!["ollama/chat-b".into()], "ollama/chat-b".into());
+        let theme = Theme::system();
+
+        picker.input(keys::parse("left").unwrap(), &keys);
+        picker.input(keys::parse("tab").unwrap(), &keys);
+        assert_eq!(picker.matches().len(), 1);
+        let lines = picker.render(&theme, 80, 8, &keys);
+        assert_eq!(lines[1].spans[1].color, theme.color("muted"));
+        assert_eq!(lines[1].spans[3].color, theme.color("accent"));
+        assert!(lines[1].spans[4].text.contains(&keys.hint("tui.input.tab")));
+
+        picker.input(keys::parse("ctrl+space").unwrap(), &keys);
+        assert_eq!(picker.matches().len(), 2);
+        assert_eq!(picker.query.text, "chat");
+        assert_eq!(picker.query.cursor, 3);
+        let lines = picker.render(&theme, 80, 8, &keys);
+        assert_eq!(lines[1].spans[1].color, theme.color("accent"));
+        assert_eq!(lines[1].spans[3].color, theme.color("muted"));
+        assert!(matches!(
+            picker.input(keys::parse("enter").unwrap(), &keys),
+            Input::Select(Selection::Model(model)) if model == "ollama/chat-a"
+        ));
+    }
+
+    #[test]
+    fn scoped_models_ctrl_c_keeps_the_row_when_restoring_the_full_list() {
+        let keys = Keys::default();
+        let catalog = ["ollama/chat-a", "ollama/chat-b"]
+            .map(str::to_owned)
+            .to_vec();
+        let mut picker =
+            Picker::scoped_models("ollama", catalog.clone(), catalog, Default::default());
+        picker.paste("chat");
+        picker.input(keys::parse("down").unwrap(), &keys);
+        assert_eq!(picker.selected, 1);
+        assert!(matches!(
+            picker.input(keys::parse("ctrl+c").unwrap(), &keys),
+            Input::Continue
+        ));
+        assert!(picker.query.text.is_empty());
+        assert!(matches!(
+            picker.input(keys::parse("enter").unwrap(), &keys),
+            Input::UpdateModelScope { save: false }
+        ));
+        assert_eq!(picker.model_scope().unwrap().1, ["ollama/chat-a"]);
+        assert!(matches!(
+            picker.input(keys::parse("ctrl+c").unwrap(), &keys),
+            Input::Cancel
+        ));
     }
 
     #[test]
