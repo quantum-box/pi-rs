@@ -387,6 +387,64 @@ async fn branch_summary_abort_preserves_the_branch_and_leaves_later_prompts_runn
 }
 
 #[derive(Default)]
+struct CancellingSummaryPreparation(std::sync::Mutex<Option<pi_rs_core::SessionControl>>);
+
+#[async_trait::async_trait]
+impl Model for CancellingSummaryPreparation {
+    async fn prepare_context<'a>(
+        &'a self,
+        request: &ModelRequest,
+    ) -> pi_rs_core::Result<Option<Arc<dyn Model + 'a>>> {
+        if matches!(request.messages.first(), Some(Message::System { content })
+            if content.starts_with("Summarize the supplied conversation for use as context."))
+        {
+            self.0
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .abort_branch_summary();
+            return Err(Error::Model(
+                "fixture preparation error after cancellation".into(),
+            ));
+        }
+        Ok(None)
+    }
+
+    async fn stream(&self, request: ModelRequest) -> pi_rs_core::Result<ModelStream> {
+        Fixture::default().stream(request).await
+    }
+}
+
+#[tokio::test]
+async fn accepted_branch_summary_abort_takes_precedence_over_preparation_error() {
+    let model = Arc::new(CancellingSummaryPreparation::default());
+    let mut session = SessionBuilder::new(model.clone(), "fixture")
+        .in_memory()
+        .unwrap();
+    *model.0.lock().unwrap() = Some(session.controls());
+    session.prompt("first branch turn").await.unwrap();
+    let selected = session.journal().unwrap().head();
+    session.prompt("abandoned turn").await.unwrap();
+    let head = session.journal().unwrap().head();
+
+    let result = session
+        .navigate_tree(
+            selected,
+            TreeNavigationOptions {
+                summary: Some(BranchSummaryOptions {
+                    instructions: None,
+                    reserve_tokens: 1024,
+                }),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+    assert_eq!(session.journal().unwrap().head(), head);
+}
+
+#[derive(Default)]
 struct NestedSummary {
     inner_finished: Gate,
 }

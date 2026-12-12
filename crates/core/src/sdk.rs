@@ -4781,19 +4781,23 @@ impl AgentSession {
                 tree_resolution,
             )
             .await;
-        if result.is_ok()
-            || journal.records()[first_record..].iter().any(|record| {
-                matches!(
-                    &record.event,
-                    crate::Event::BranchModelSelected { .. }
-                        | crate::Event::BranchSummary {
-                            target: Some(_),
-                            ..
-                        }
-                        | crate::Event::Checkout { .. }
-                )
-            })
-        {
+        let transition_committed = journal.records()[first_record..].iter().any(|record| {
+            matches!(
+                &record.event,
+                crate::Event::BranchModelSelected { .. }
+                    | crate::Event::BranchSummary {
+                        target: Some(_),
+                        ..
+                    }
+                    | crate::Event::Checkout { .. }
+            )
+        });
+        // The agent has released the branch cancellation slot. Prefer a
+        // cancellation accepted during preparation over a simultaneous error.
+        if result.is_err() && !transition_committed && active.token.is_cancelled() {
+            result = Err(Error::Cancelled);
+        }
+        if result.is_ok() || transition_committed {
             *self.control.input_hooks.lock().expect("SDK input hooks") =
                 InputHooks::new(&self.registry, &journal);
             if !revoked.load(std::sync::atomic::Ordering::SeqCst)
