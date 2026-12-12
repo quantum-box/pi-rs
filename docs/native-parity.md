@@ -3248,6 +3248,13 @@ Forking returns the selected user text and starts its copy before that message.
 Source journals remain intact. `get_entries` accepts a native record ID in
 `since`; entries and tree nodes retain the native journal schema.
 
+The native `AgentSession::fork_messages` SDK method and RPC
+`get_fork_messages` use the same journal projection, matching Pi's all-branch
+fork picker. They use the source ID for each imported user entry, retain text
+from mixed text and image inputs, and omit empty and image-only entries. The
+SDK uses a numeric journal ID for `fork_with_hooks`; RPC preserves its
+string `entryId` format.
+
 During an RPC prompt, `set_thinking_level` records each effective change in
 the session journal before the success response, including while waiting for
 a tool, an MCP catalog refresh, or a turn-end hook. The extension hook starts

@@ -3022,6 +3022,16 @@ impl AgentSession {
     pub fn get_last_assistant_text(&self) -> Result<Option<String>> {
         Ok(self.journal()?.last_assistant_text())
     }
+    /// List fork choices in journal order across all branches.
+    ///
+    /// Each choice contains original user text and the entry ID to pass to
+    /// [Self::fork_with_hooks]. Image-only and empty messages are omitted.
+    /// Returns an error if the session is closed or its journal is busy.
+    pub fn fork_messages(&self) -> Result<Vec<crate::ForkMessage>> {
+        self.ensure_open()?;
+        self.journal()?.fork_messages()
+    }
+
     /// Usage and message counts across the complete durable session.
     pub fn statistics(&self) -> Result<crate::SessionStats> {
         Ok(self.journal()?.statistics())
@@ -14066,6 +14076,77 @@ mod tests {
                 }),
             ])))
         }
+    }
+
+    #[tokio::test]
+    async fn sdk_fork_messages_use_original_text_across_reopened_branches() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.jsonl");
+        let builder = || SessionBuilder::new(Arc::new(EchoModel(AtomicUsize::new(0))), "fork");
+        let session = builder().open(&path).unwrap();
+        let image = crate::ImageContent {
+            data: "aW1hZ2U=".into(),
+            mime_type: "image/png".into(),
+        };
+        let expected = {
+            let mut journal = session.journal().unwrap();
+            journal
+                .append_user_with_images("root".into(), vec![], None)
+                .unwrap();
+            let root = journal.head();
+            let first = journal
+                .append(crate::Event::User {
+                    content: "  ".into(),
+                    input_id: None,
+                })
+                .unwrap()
+                .id;
+            journal
+                .append_user_with_images(String::new(), vec![image.clone()], None)
+                .unwrap();
+            journal.checkout(root).unwrap();
+            journal
+                .append_user_with_images("second branch".into(), vec![image], None)
+                .unwrap();
+            let second = journal.head();
+            journal
+                .edit_context(second, Some(crate::ContextContent::Text("edited".into())))
+                .unwrap();
+            assert!(session.fork_messages().is_err());
+            [
+                crate::ForkMessage {
+                    entry_id: root,
+                    text: "root".into(),
+                },
+                crate::ForkMessage {
+                    entry_id: first,
+                    text: "  ".into(),
+                },
+                crate::ForkMessage {
+                    entry_id: second,
+                    text: "second branch".into(),
+                },
+            ]
+        };
+        drop(session);
+
+        let mut session = builder().open(&path).unwrap();
+        assert_eq!(session.fork_messages().unwrap(), expected);
+        assert_eq!(
+            serde_json::to_value(&expected[2]).unwrap(),
+            serde_json::json!({"entryId":expected[2].entry_id, "text":"second branch"})
+        );
+
+        let mut fork = session
+            .fork_with_hooks(expected[2].entry_id, crate::ForkPosition::Before, None)
+            .await
+            .unwrap();
+        assert_eq!(fork.fork_messages().unwrap().len(), 1);
+        assert_eq!(fork.fork_messages().unwrap()[0].text, "root");
+        assert_eq!(session.fork_messages().unwrap(), expected);
+        fork.close().await.unwrap();
+        session.close().await.unwrap();
+        assert!(session.fork_messages().is_err());
     }
 
     #[tokio::test]

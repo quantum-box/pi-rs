@@ -470,6 +470,16 @@ pub struct Record {
     pub event: Event,
 }
 
+/// A user message that a host can select as the starting point for a fork.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForkMessage {
+    /// The source journal ID accepted by the SDK's fork operations.
+    pub entry_id: u64,
+    /// The original user text, with image content omitted.
+    pub text: String,
+}
+
 impl Record {
     /// Whether this record and its metadata encode an SDK thinking-only change.
     pub fn is_sdk_thinking_selection(&self, metadata: &serde_json::Value) -> bool {
@@ -1592,6 +1602,41 @@ impl Session {
 
     pub fn records(&self) -> &[Record] {
         &self.records
+    }
+
+    /// List original, nonempty user text in journal order across all branches.
+    pub fn fork_messages(&self) -> Result<Vec<ForkMessage>> {
+        let conversion_counts = self.validated_pi_conversion_counts()?;
+        let mut converted_through = 0;
+        let mut messages = Vec::new();
+        for record in &self.records {
+            if record.id <= converted_through {
+                continue;
+            }
+            let event = if let Some(&count) = conversion_counts.get(&record.id) {
+                // Use the visible source ID and read its verified native text.
+                // The derived records must not become separate choices.
+                converted_through = record.id + count;
+                if count == 0
+                    || !matches!(&record.event, Event::SourceEntry { entry, .. }
+                        if entry["type"] == "message" && entry["message"]["role"] == "user")
+                {
+                    continue;
+                }
+                &self.records[record.id as usize].event
+            } else {
+                &record.event
+            };
+            if let Event::User { content, .. } | Event::UserWithImages { content, .. } = event
+                && !content.is_empty()
+            {
+                messages.push(ForkMessage {
+                    entry_id: record.id,
+                    text: content.clone(),
+                });
+            }
+        }
+        Ok(messages)
     }
 
     pub fn branch(&self) -> Vec<&Record> {
