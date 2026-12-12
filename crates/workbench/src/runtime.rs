@@ -156,7 +156,12 @@ impl Runtime {
                     &mut |event| {
                         if let Some(observer) = &mut observer {
                             observer(event);
-                        } else {
+                        } else if !matches!(
+                            event,
+                            pi_rs::Notification::Committed(record)
+                                if matches!(record.event, pi_rs::Event::UsageRecorded { .. })
+                        ) {
+                            // Share preparation records usage only in its in-memory copy.
                             super::observe(event, args.trace);
                         }
                     },

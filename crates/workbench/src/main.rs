@@ -3576,6 +3576,7 @@ async fn execute(
     let inputs = std::iter::once(input).chain(follow_up_prompts.into_iter().map(Some));
     for (index, mut input) in inputs.enumerate() {
         let mut images = std::mem::take(&mut initial_images);
+        let mut input_trigger = None;
         let mut stream = (args.mode == Some(OutputMode::Json)).then(|| {
             if pi_style_invocation && !args.trace {
                 rpc_events::Stream::compact_json()
@@ -3638,28 +3639,36 @@ async fn execute(
                     _ = cancel.cancelled() => return Err(Error::Cancelled),
                     result = registry.prepare_input_in_session(event, &mut session, &mut observer) => result?,
                 };
-                let Some(prepared) = prepared else {
-                    run_pending_custom_trigger(&args, &runtime, &mut session, &mut observer).await?;
+                if let Some(prepared) = prepared {
+                    *prompt = prepared.text;
+                    images = prepared.images;
+                } else if let Some(run_id) = session.pending_custom_trigger() {
+                    input_trigger = Some(run_id);
+                    input = None;
+                    images = Vec::new();
+                } else {
                     continue;
-                };
-                *prompt = prepared.text;
-                images = prepared.images;
+                }
             }
-            if let Some(expanded) = runtime.resources.expand(prompt) {
+            if let Some(prompt) = &mut input
+                && let Some(expanded) = runtime.resources.expand(prompt)
+            {
                 *prompt = expanded;
             }
             }
         }
-        let run_id = if index == 0 {
-            args.run_id.or_else(|| {
-                input.is_none().then(|| {
-                    session.pending_extension_boundary_run()
-                        .or_else(|| session.pending_before_agent_start_run())
-                }).flatten()
-            })
-        } else {
-            None
-        }.unwrap_or_else(Uuid::new_v4);
+        let run_id = input_trigger.or_else(|| {
+            if index == 0 {
+                args.run_id.or_else(|| {
+                    input.is_none().then(|| {
+                        session.pending_extension_boundary_run()
+                            .or_else(|| session.pending_before_agent_start_run())
+                    }).flatten()
+                })
+            } else {
+                None
+            }
+        }).unwrap_or_else(Uuid::new_v4);
         let image_record = if images.is_empty() {
             None
         } else {

@@ -15260,11 +15260,19 @@ else:
         if let Some(server) = server {
             server.join().unwrap();
         }
+        let stdout = String::from_utf8(result.stdout).unwrap();
+        let events: Vec<Value> = stdout
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        if name == "input_then_run" {
+            assert!(events.iter().any(|event| event["type"] == "agent_start"));
+            assert!(events.iter().any(|event| event["type"] == "agent_settled"
+                && event["aborted"].as_bool() == Some(false)));
+        }
         entries.extend(
-            String::from_utf8(result.stdout)
-                .unwrap()
-                .lines()
-                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            events
+                .into_iter()
                 .filter(is_usage)
                 .map(|event| event["entry"].clone()),
         );
