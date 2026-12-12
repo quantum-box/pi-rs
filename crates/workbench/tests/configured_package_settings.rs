@@ -86,6 +86,127 @@ fn project_delta_keeps_vetoes_across_package_generations() {
 }
 
 #[cfg(unix)]
+#[test]
+fn loaded_package_provenance_keeps_grant_precedence_and_receipt_candidates() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use pi_rs_workbench::extension_resources::{
+        ExtensionResourceAccess::{Directory, File},
+        ExtensionResourceCandidate, ExtensionResourceGrant,
+        ExtensionResourceKind::PromptTemplate,
+    };
+    use pi_rs_workbench::resource_factory::LoadedResourceOrigin::{Extension, Host, Package};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("package");
+    let prompts = root.join("prompts");
+    fs::create_dir_all(&prompts).unwrap();
+    let host_file = prompts.join("host.md");
+    let extension_file = prompts.join("extension.md");
+    let package_file = prompts.join("package.md");
+    let directory_file = prompts.join("directory.md");
+    for path in [&host_file, &extension_file, &package_file, &directory_file] {
+        fs::write(path, "template body").unwrap();
+    }
+    let empty_skill = root.join("skills/empty/SKILL.md");
+    fs::create_dir_all(empty_skill.parent().unwrap()).unwrap();
+    fs::write(&empty_skill, "").unwrap();
+
+    let compiled = temp.path().join("compiled-addon");
+    let marker = temp.path().join("executed");
+    fs::write(&compiled, "#!/bin/sh\n: > \"${0%/*}/executed\"\n").unwrap();
+    fs::set_permissions(&compiled, fs::Permissions::from_mode(0o755)).unwrap();
+    let prepared = PreparedConfiguredPackages {
+        slots: vec![PreparedPackageSlot {
+            scope: PackageSettingsScope::User,
+            index: 0,
+            group: 0,
+            grant: PackageReadGrant {
+                directory: root.clone(),
+                filters: PackageResourceFilters {
+                    prompts: Some(vec!["-prompts/directory.md".into()]),
+                    ..Default::default()
+                },
+            },
+            filter_root: None,
+            extension_candidates: Some(vec![compiled.clone()]),
+        }],
+        excluded: Vec::new(),
+    };
+    let mut direct = ResourceReadGrants::default();
+    direct.templates.files.push(host_file.clone());
+    let grant = |path, access| ExtensionResourceGrant {
+        candidate: ExtensionResourceCandidate {
+            extension_id: "fixture".into(),
+            extension_source: Some(temp.path().join("fixture-extension")),
+            kind: PromptTemplate,
+            path,
+        },
+        access,
+    };
+    let approved = [
+        grant(host_file.clone(), File),
+        grant(extension_file.clone(), File),
+        grant(prompts, Directory),
+    ];
+
+    let factory = ResourceFactory::default();
+    let (snapshot, loaded) = factory
+        .load_with_prepared_package_resource_provenance(&direct, &[], &approved, &prepared, None)
+        .unwrap();
+    let (merged_grants, directories) = direct.with_extension_grants(&[], &approved);
+    let (legacy, selections) = factory
+        .load_with_prepared_package_settings(&merged_grants, &directories, &prepared, None)
+        .unwrap();
+    assert_eq!(snapshot, legacy);
+    assert_eq!(snapshot.extension_candidates, [compiled]);
+    assert_eq!(selections.skills[0].path, empty_skill);
+    assert!(snapshot.resources.skills.skills.is_empty());
+    assert!(loaded.iter().all(|file| file.kind == PromptTemplate));
+    assert_eq!(
+        loaded
+            .iter()
+            .map(|file| (file.name.as_str(), file.path.as_path(), &file.origin))
+            .collect::<Vec<_>>(),
+        [
+            (
+                "host",
+                host_file.as_path(),
+                &Host {
+                    grant_path: host_file.clone(),
+                    access: File
+                }
+            ),
+            (
+                "extension",
+                extension_file.as_path(),
+                &Extension(approved[1].clone())
+            ),
+            (
+                "package",
+                package_file.as_path(),
+                &Package { grant_root: root }
+            ),
+            (
+                "directory",
+                directory_file.as_path(),
+                &Extension(approved[2].clone())
+            ),
+        ]
+    );
+
+    fs::write(&package_file, [0xff]).unwrap();
+    let error = factory
+        .load_with_prepared_package_resource_provenance(&direct, &[], &approved, &prepared, None)
+        .unwrap_err();
+    let legacy_error = factory
+        .load_with_prepared_package_settings(&merged_grants, &directories, &prepared, None)
+        .unwrap_err();
+    assert_eq!(error.to_string(), legacy_error.to_string());
+    assert!(!marker.exists());
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn approved_local_install_uses_the_configured_spelling_for_absolute_filters() {
     use pi_rs_workbench::package_install::{PackageInstallPermissions, PackageSource};

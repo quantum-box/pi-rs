@@ -9154,8 +9154,15 @@ The native SDK also requires the host's SSH command on a cache miss.
 `prepare_configured_packages` installs or reuses exact host-approved sources.
 It requires host approval of resource reads after acquisition, then
 `ResourceFactory::load_with_prepared_package_settings` loads the snapshot and
-filters manifest and receipt candidates. A host can apply this snapshot and
-its authorized registry to an idle session at the reload acceptance point.
+filters manifest and receipt candidates.
+`ResourceFactory::load_with_prepared_package_resource_provenance` combines
+the same prepared package resources with direct and approved extension grants
+and reports the winning grant of each loaded skill, template and theme.
+Package records identify the approved root that contributed the file.
+Executable candidates still require separate authorization. After comparing
+the session identity and settings revision, a host can use
+`AgentSession::reload_with_host_state` to apply its authorized registry and
+swap the snapshot and loaded-file records together at reload acceptance.
 The native SDK delegates settings access, tool permissions, symlink-target
 reads, and executable authorization to the host.
 [Pinned Pi package resolution and reload inputs](https://github.com/earendil-works/pi/blob/82edea440bb6a49224ea92cad8bf2fdd1caee2f1/packages/coding-agent/src/core/package-manager.ts#L1464-L1569)

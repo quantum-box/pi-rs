@@ -61,6 +61,8 @@ pub enum LoadedResourceOrigin {
     },
     /// A candidate proposed by an extension and approved by the host.
     Extension(ExtensionResourceGrant),
+    /// A file selected from a prepared configured package's approved root.
+    Package { grant_root: PathBuf },
 }
 
 /// A successfully loaded skill, prompt template, or theme and its origin.
@@ -83,6 +85,19 @@ pub(crate) enum SelectedResourceGrant<'a> {
 pub struct PackageResourceSnapshot {
     pub resources: ResourceSnapshot,
     pub extension_candidates: Vec<PathBuf>,
+}
+
+impl PackageResourceSnapshot {
+    fn from_load(resources: ResourceSnapshot, provenance: &PackageResourceProvenance) -> Self {
+        Self {
+            resources,
+            extension_candidates: provenance
+                .extension_candidates
+                .iter()
+                .map(|entry| entry.path.clone())
+                .collect(),
+        }
+    }
 }
 
 impl ResourceFactory {
@@ -119,38 +134,91 @@ impl ResourceFactory {
         theme_directories: &[PathBuf],
         approved: &[ExtensionResourceGrant],
     ) -> Result<(ResourceSnapshot, Vec<LoadedResource>)> {
+        self.load_with_tracked_grants(grants, theme_directories, approved, None)
+            .map(|(snapshot, loaded)| (snapshot.resources, loaded))
+    }
+
+    /// Load a prepared configured package snapshot with host and approved
+    /// extension grants and report the winning origin of each loaded resource.
+    ///
+    /// Selection matches combining the extension grants first and then calling
+    /// [`Self::load_with_prepared_package_settings`]. Host and extension file
+    /// grants precede package files, which precede resource directory scans.
+    /// The records follow snapshot order within skills, templates and themes.
+    /// Executable candidates are returned for separate approval.
+    pub fn load_with_prepared_package_resource_provenance(
+        &self,
+        grants: &ResourceReadGrants,
+        theme_directories: &[PathBuf],
+        approved: &[ExtensionResourceGrant],
+        prepared: &PreparedConfiguredPackages,
+        home: Option<&Path>,
+    ) -> Result<(PackageResourceSnapshot, Vec<LoadedResource>)> {
+        self.load_with_tracked_grants(grants, theme_directories, approved, Some((prepared, home)))
+    }
+
+    fn load_with_tracked_grants(
+        &self,
+        grants: &ResourceReadGrants,
+        theme_directories: &[PathBuf],
+        approved: &[ExtensionResourceGrant],
+        prepared: Option<(&PreparedConfiguredPackages, Option<&Path>)>,
+    ) -> Result<(PackageResourceSnapshot, Vec<LoadedResource>)> {
+        use ExtensionResourceAccess::{Directory, File};
         use ExtensionResourceKind::{PromptTemplate, Skill, Theme};
 
-        let mut extensions = HashMap::new();
-        let (grants, theme_directories) =
+        let mut grant_origins = HashMap::new();
+        let (mut grants, theme_directories) =
             grants.merge_extension_grants(theme_directories, approved, |grant| {
                 let candidate = &grant.candidate;
-                extensions.insert(
+                grant_origins.insert(
                     (candidate.kind, grant.access, candidate.path.as_path()),
-                    grant,
+                    LoadedResourceOrigin::Extension(grant.clone()),
                 );
             });
         validate_grants(&grants, &theme_directories)?;
+        let mut package_provenance = PackageResourceProvenance::default();
+        if let Some((prepared, home)) = prepared {
+            package_provenance =
+                PackageResourcePaths::discover_prepared_with_provenance(prepared, home)?;
+            merge_package_file_grants(&mut grants, &mut package_provenance);
+            for (kind, selections) in [
+                (Skill, &package_provenance.skills),
+                (PromptTemplate, &package_provenance.prompts),
+                (Theme, &package_provenance.themes),
+            ] {
+                for selection in selections {
+                    if let ResourcePathOrigin::Package { grant_root } = &selection.origin {
+                        grant_origins.insert(
+                            (kind, File, selection.path.as_path()),
+                            LoadedResourceOrigin::Package {
+                                grant_root: grant_root.clone(),
+                            },
+                        );
+                    }
+                }
+            }
+        }
 
         let mut origins = HashMap::<_, HashMap<_, _>>::new();
         let snapshot =
             self.load_paths_with_selection(&grants, &theme_directories, |kind, path, grant| {
                 let (access, grant_path) = match grant {
-                    SelectedResourceGrant::File(path) => (ExtensionResourceAccess::File, path),
-                    SelectedResourceGrant::Directory(path) => {
-                        (ExtensionResourceAccess::Directory, path)
-                    }
+                    SelectedResourceGrant::File(path) => (File, path),
+                    SelectedResourceGrant::Directory(path) => (Directory, path),
                 };
                 origins
                     .entry(kind)
                     .or_default()
                     .entry(path.to_path_buf())
-                    .or_insert_with(|| match extensions.get(&(kind, access, grant_path)) {
-                        Some(grant) => LoadedResourceOrigin::Extension((*grant).clone()),
-                        None => LoadedResourceOrigin::Host {
-                            grant_path: grant_path.to_path_buf(),
-                            access,
-                        },
+                    .or_insert_with(|| {
+                        grant_origins
+                            .get(&(kind, access, grant_path))
+                            .cloned()
+                            .unwrap_or_else(|| LoadedResourceOrigin::Host {
+                                grant_path: grant_path.to_path_buf(),
+                                access,
+                            })
                     });
             })?;
 
@@ -181,7 +249,10 @@ impl ResourceFactory {
                     .map(|item| record(Theme, item.name(), item.path())),
             )
             .collect();
-        Ok((snapshot, loaded))
+        Ok((
+            PackageResourceSnapshot::from_load(snapshot, &package_provenance),
+            loaded,
+        ))
     }
 
     /// Add skill, template and theme files from explicitly granted local
@@ -255,17 +326,9 @@ impl ResourceFactory {
         mut provenance: PackageResourceProvenance,
     ) -> Result<(PackageResourceSnapshot, PackageResourceProvenance)> {
         let mut grants = grants.clone();
-        merge_file_grants(&mut grants.skills.files, &mut provenance.skills);
-        merge_file_grants(&mut grants.templates.files, &mut provenance.prompts);
-        merge_file_grants(&mut grants.themes.files, &mut provenance.themes);
-        let snapshot = PackageResourceSnapshot {
-            resources: self.load_paths(&grants, theme_directories)?,
-            extension_candidates: provenance
-                .extension_candidates
-                .iter()
-                .map(|entry| entry.path.clone())
-                .collect(),
-        };
+        merge_package_file_grants(&mut grants, &mut provenance);
+        let resources = self.load_paths(&grants, theme_directories)?;
+        let snapshot = PackageResourceSnapshot::from_load(resources, &provenance);
         Ok((snapshot, provenance))
     }
 
@@ -339,6 +402,15 @@ fn validate_grants(grants: &ResourceReadGrants, theme_directories: &[PathBuf]) -
         }
     }
     Ok(())
+}
+
+fn merge_package_file_grants(
+    grants: &mut ResourceReadGrants,
+    provenance: &mut PackageResourceProvenance,
+) {
+    merge_file_grants(&mut grants.skills.files, &mut provenance.skills);
+    merge_file_grants(&mut grants.templates.files, &mut provenance.prompts);
+    merge_file_grants(&mut grants.themes.files, &mut provenance.themes);
 }
 
 fn merge_file_grants(grants: &mut Vec<PathBuf>, selected: &mut Vec<ResourcePathSelection>) {

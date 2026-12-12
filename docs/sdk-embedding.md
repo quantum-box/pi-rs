@@ -95,9 +95,10 @@ let prepared = prepare_configured_packages(
     &tool_permissions,
     approve_installed_resource_reads,
 ).await?;
-let (snapshot, provenance) = factory.load_with_prepared_package_settings(
+let mut replacement = factory.load_with_prepared_package_resource_provenance(
     &direct_grants,
     &theme_directories,
+    &approved_extension_grants,
     &prepared,
     home.as_deref(),
 )?;
@@ -106,11 +107,21 @@ let (snapshot, provenance) = factory.load_with_prepared_package_settings(
 Report `prepared.excluded` to the host before adopting the snapshot. A
 staging error returns no grants. Installations already completed remain
 reusable in the cache. Run the synchronous resource scan off the UI thread.
-Use `snapshot.extension_candidates` when selecting the executables the host
-will separately authorize for its registry. With an existing session,
-prepare `ResourceSnapshot::reload_update` and use
-`AgentSession::reload_with_host_state` under the host's session lock after
-checking the current session identity and settings revision.
+The replacement contains a package snapshot and ordered loaded-file records.
+The records identify the winning direct or approved extension grant, or the
+prepared package root that supplied the file. Exact host and extension files
+precede package files, which precede resource directory scans.
+Use `replacement.0.extension_candidates` when selecting the executables the
+host will separately authorize for its registry.
+
+Prepare the registry update from `replacement.0.resources.reload_update`.
+Under the host's session lock, check that the current session identity and
+settings revision match the ones used to prepare the replacement. Pass the
+whole pair as the host state to
+`session.reload_with_host_state(&update, &mut current, &mut replacement)`.
+At acceptance the session swaps the snapshot and its records together.
+Refresh the UI from the installed pair even if lifecycle completion returns
+an error after acceptance.
 
 ## Classifier calls
 
@@ -877,10 +888,10 @@ supplies its origin. A skill skipped by the loader has no entry. An empty
 template that loads successfully is included. Duplicate-name and validation
 errors still reject the snapshot.
 
-For a profile that also loads packages, use `with_extension_grants` with
-the package-aware factory. Its path provenance describes the inputs to the
-loaders. Loaded-file provenance above applies to direct host and approved
-extension grants.
+For a profile with prepared configured packages, use
+`load_with_prepared_package_resource_provenance` to include loaded package
+files in the same records. The package path-provenance APIs describe inputs
+to the loaders and executable candidates.
 
 Rebuild approvals from the current discovery result on reload. Prepare the
 replacement snapshot off the UI thread. Under the app's session lock, confirm

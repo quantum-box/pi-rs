@@ -86,7 +86,9 @@ mod unix {
             ConfiguredPackageApproval, PackageSettingsLayer, PackageSettingsScope,
             plan_configured_packages, prepare_configured_packages,
         };
-        use pi_rs_workbench::resource_factory::{ResourceFactory, ResourceReadGrants};
+        use pi_rs_workbench::resource_factory::{
+            LoadedResourceOrigin, ResourceFactory, ResourceReadGrants,
+        };
         use serde_json::json;
 
         #[derive(Default)]
@@ -181,9 +183,13 @@ mod unix {
 
         let factory = ResourceFactory::default();
         let grants = ResourceReadGrants::default();
-        let mut current = factory.load_with_packages(&grants, &[], &[]).unwrap();
+        let mut current = (
+            factory.load_with_packages(&grants, &[], &[]).unwrap(),
+            Vec::new(),
+        );
         let model = std::sync::Arc::new(Capture::default());
         let mut session = current
+            .0
             .resources
             .apply(
                 pi_rs::SessionBuilder::new(model.clone(), "fixture"),
@@ -198,17 +204,22 @@ mod unix {
         let id = session.session_id().unwrap();
         let previous = session.messages().unwrap();
 
-        let (mut replacement, provenance) = factory
+        let (legacy, provenance) = factory
             .load_with_prepared_package_settings(&grants, &[], &cached, None)
             .unwrap();
-        assert_eq!(replacement.resources.templates.len(), 1);
+        let mut replacement = factory
+            .load_with_prepared_package_resource_provenance(&grants, &[], &[], &cached, None)
+            .unwrap();
+        assert_eq!(replacement.0, legacy);
+        assert_eq!(replacement.0.resources.templates.len(), 1);
         assert_eq!(
-            replacement.resources.templates[0].body,
+            replacement.0.resources.templates[0].body,
             "approved review template"
         );
-        assert!(replacement.extension_candidates.is_empty());
+        assert!(replacement.0.extension_candidates.is_empty());
         assert!(provenance.extension_candidates.is_empty());
         let update = replacement
+            .0
             .resources
             .reload_update(pi_rs::Registry::default(), "after", workspace, None)
             .unwrap();
@@ -218,8 +229,17 @@ mod unix {
             .unwrap();
         assert_eq!(session.session_id().unwrap(), id);
         assert_eq!(session.messages().unwrap(), previous);
-        assert_eq!(current.resources.templates[0].name, "review");
-        assert!(replacement.resources.templates.is_empty());
+        assert_eq!(current.0.resources.templates[0].name, "review");
+        assert_eq!(current.1.len(), 1);
+        assert_eq!(current.1[0].path, current.0.resources.templates[0].path);
+        assert_eq!(
+            current.1[0].origin,
+            LoadedResourceOrigin::Package {
+                grant_root: cached.slots[0].grant.directory.clone()
+            }
+        );
+        assert!(replacement.0.resources.templates.is_empty());
+        assert!(replacement.1.is_empty());
         session.prompt("after reload").await.unwrap();
         let requests = model.0.lock().unwrap();
         assert!(requests[1].messages.iter().any(|message| {
