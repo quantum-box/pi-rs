@@ -93,6 +93,16 @@ unmapped extended level returns `MissingMapping`. The exact model and level
 lookup returns `UnknownModel` or `UnknownLevel`, and a wire format that cannot
 represent the mapping returns `UnsupportedMapping`.
 
+For an exact OpenAI Chat Completions route, use
+`snapshot.bind_thinking_with_sampling(provider, model, level)` to opt into
+`samplingParams` and `samplingParamsByThinkingLevel` from the granted file.
+Model overrides merge per field and per level. The selected Pi level's
+parameters overlay the base parameters even when the route maps that level to
+a different wire effort. Invalid sampling or managed request fields, including
+thinking, chat templates, gateway routing, and model fallbacks, cause binding
+to fail before a request starts. The ordinary `bind_thinking` keeps its
+existing behavior, and other adapters use their ordinary binding.
+
 The host can provide this client in the binding callbacks for
 [model cycling](https://github.com/quantum-box/pi-rs/pull/833) and
 [thinking selection](https://github.com/quantum-box/pi-rs/pull/846). Pass the
@@ -300,6 +310,43 @@ and reopen callbacks as model cycling. Capability policy, client authorization,
 and any application-wide default persistence belong to the host.
 [Pinned Pi thinking-level implementation](https://github.com/earendil-works/pi/blob/db79712854e5154f48f10564c3f235abadfcefdc/packages/coding-agent/src/core/agent-session.ts#L2782-L2857)
 
+## Package settings and resource snapshots
+
+A native host can apply the package selection from one Pi settings declaration
+to a local directory it authorizes. Supply the resolved package root and pass
+the declaration as a JSON string or object. The resource factory combines the
+selected files with directly granted resources.
+
+```rust,ignore
+use pi_rs_workbench::{
+    package_resources::{PackageReadGrant, PackageResourceFilters},
+    resource_factory::{ResourceFactory, ResourceReadGrants},
+};
+
+let package = PackageReadGrant {
+    directory: approved_package_root,
+    filters: PackageResourceFilters::from_settings(&package_declaration)?,
+};
+let (snapshot, selected) = ResourceFactory::default().load_with_package_filters(
+    &ResourceReadGrants::default(),
+    &[],
+    &[package],
+    approved_home.as_deref(),
+)?;
+```
+
+An omitted resource kind follows the package manifest when autoload is enabled.
+An empty filter array disables that kind. A declaration with
+`autoload: false` applies only its matching entries, so a project delta can
+precede a user declaration for the same root. An explicit disable masks the
+same package path in later grants. Direct file grants are independent of
+those filters. The optional home directory makes `~/` patterns available.
+
+Use the Tauri Rust backend's blocking worker for file discovery. The host
+resolves or installs package sources and chooses which extension candidates
+to authorize. The returned snapshot and its provenance can be offered to the
+host's reload flow once they have both been validated.
+
 ## Native state and Tauri
 
 The [native host example](../examples/native_sdk_host.rs) demonstrates shared
@@ -339,12 +386,41 @@ those settings. This constructor neither reloads resources nor switches sessions
 
 To offer live reload, a native host can expose a command that selects a
 host-prepared `RegistryUpdate` and calls `AgentSession::reload` under the same
-managed session lock used for prompts. The mock IPC fixture uses a command with
-no webview arguments. It verifies that the next prompt uses the host's
-replacement tools and base prompt while retaining the session and its history.
+managed session lock used for prompts. The mock IPC fixture calls
+`reload_with_host_state` from a command with no webview arguments. It verifies
+that the next prompt uses the host's replacement tools and base prompt while
+retaining the session and its history.
 Ordinary builders can reuse shared extension instances. An owned reload claims
 the active and replacement instances for that session and its forks. Use fresh
 instances for each independent session that will reload.
+
+When the app also displays templates, skills, themes, or package provenance,
+keep them with the session in managed state. Load and validate the authorized
+replacement resources on a blocking worker. Use
+`ResourceSnapshot::reload_update` to prepare the prompt and an already
+authorized extension registry. Before committing, acquire the same state lock
+used for prompts and recheck that the candidate matches the current session
+and settings revision. Use `try_lock` to report a busy session immediately.
+
+```rust,ignore
+let (result, installed_resources) = {
+    let ActiveSession { session, resources, .. } = &mut *state;
+    let result = session
+        .reload_with_host_state(&update, resources, &mut prepared_resources)
+        .await;
+    (result, resources.clone())
+};
+drop(state);
+refresh_resources(&installed_resources);
+result?;
+```
+
+At acceptance the session installs the registry and prompt and swaps the two
+resource values. The old resource snapshot moves into `prepared_resources`.
+Admission failure leaves both values in place. A cancelled or failed shutdown
+or startup hook can be reported after acceptance, so read the installed state
+when refreshing the UI. Once accepted, dropping the reload future still
+leaves the session and host snapshot on the same revision.
 
 Closing requests SDK shutdown before waiting for the session lock. The SDK
 cancels the active run and makes later run tokens inherit cancellation; ordinary
@@ -561,6 +637,38 @@ provider detailed stream directly can opt in to boundaries with
 `with_model_tool_call_boundaries` and inspect `tool_call_end_ref`.
 The Rust API builds for wasm32. The JavaScript browser
 wrapper exposes completed prompt and resume results.
+
+## Extension-discovered resources
+
+After session startup or an accepted registry reload, call
+`AgentSession::start` to finish any pending startup hooks. Then invoke
+`AgentSession::discover_extension_resources`. The SDK runs the registered hooks against the
+active session's extension state and returns their proposed paths and source
+identities. The host supplies the workspace and approval policy.
+
+```rust,ignore
+let reported = session.discover_extension_resources(&event).await?;
+let discovered = resolve_extension_resources(&event, &reported, home.as_deref())?;
+let approved = approve_discovered_resources(discovered.candidates);
+let (grants, theme_directories) =
+    direct_grants.with_extension_grants(&direct_theme_directories, &approved);
+let snapshot = factory.load_with_theme_directories(&grants, &theme_directories)?;
+```
+
+Import `resolve_extension_resources` and the approval types from
+`pi_rs_workbench::extension_resources`. Path resolution is lexical and fits
+the approval step before any resource is opened. Each approved
+`ExtensionResourceGrant` records a candidate and the file or directory
+access the host selected. Review directory scans and symlink targets using
+the same policy as direct grants. Keep the approved proposals with the
+snapshot if the app displays extension provenance. Use the combined grants
+with the normal package-aware factory when the profile also loads packages.
+
+Rebuild approvals from the current discovery result on reload. Prepare the
+replacement snapshot off the UI thread. Under the app's session lock, confirm
+the session and settings revision still match before applying the replacement
+prompt and publishing the snapshot. A failed resource load leaves the
+previous snapshot usable.
 
 ## Native HTML export
 

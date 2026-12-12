@@ -1,4 +1,4 @@
-// Run with: node browser-sdk.cjs <wasm-bindgen web output dir> <Chrome executable>
+// Run with: node browser-sdk.cjs <wasm-bindgen web output dir> <Chrome executable | --manual>
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -8,10 +8,14 @@ const { once } = require('node:events');
 (async () => {
   const dir = process.argv[2];
   const chrome = process.argv[3];
-  if (!dir || !chrome) throw Error('expected bindings directory and Chrome path');
+  if (!dir || !chrome) throw Error('expected bindings directory and Chrome path or --manual');
+  const manual = chrome === '--manual';
+  const outcome = Promise.withResolvers();
   const requests = [];
   let aborted = false;
   let resumeRequests = 0;
+  const summaryRequests = [];
+  let summaryAborted = false;
   const api = http.createServer((req, res) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Headers', 'authorization,content-type');
@@ -20,11 +24,24 @@ const { once } = require('node:events');
     let body = ''; req.on('data', b => body += b); req.on('end', () => {
       const request = JSON.parse(body); request._auth = req.headers.authorization; requests.push(request);
       const last = request.messages.filter(m => m.role === 'user').at(-1)?.content;
-      if (last === 'test tool') { const tool = request.messages.find(m => m.role === 'tool'); res.end(JSON.stringify(tool ? {text:'result ' + tool.content} : {text:'',calls:[{id:'call-1',name:'add_numbers',arguments:'{\"a\":2,\"b\":3}'}]})); }
+      if (last?.startsWith('<conversation>') && last.includes('browser-summary-')) {
+        summaryRequests.push(request);
+        if (last.endsWith('browser-summary-hold')) {
+          res.on('close', () => { if (!res.writableEnded) summaryAborted = true; });
+          res.writeHead(200, {'content-type': 'application/json'}).flushHeaders();
+        } else if (last.endsWith('browser-summary-reject')) {
+          res.end(JSON.stringify({calls:[{id:'unauthorized-summary-call', name:'add_numbers', arguments:'{}'}]}));
+        } else {
+          res.end(JSON.stringify({text:'Abandoned browser work summary'}));
+        }
+      }
+      else if (last === 'test tool') { const tool = request.messages.find(m => m.role === 'tool'); res.end(JSON.stringify(tool ? {text:'result ' + tool.content} : {text:'',calls:[{id:'call-1',name:'add_numbers',arguments:'{\"a\":2,\"b\":3}'}]})); }
       else if (last === 'resume me' && ++resumeRequests === 1) { setTimeout(() => { if (!res.destroyed) res.end(JSON.stringify({text:'too late'})); }, 5000); }
       else if (last === 'resume me') { res.end(JSON.stringify({text:'resumed'})); }
       else if (last === 'malformed') { res.end('{}'); }
       else if (last === 'fail me') { res.writeHead(403).end('private'); }
+      else if (last === 'tree original') { res.end(JSON.stringify({text:'original branch answer'})); }
+      else if (last === 'tree revised') { res.end(JSON.stringify({text:'revised branch answer'})); }
       else if (last === 'cancel me' || last === 'timeout me') {
         res.on('close', () => { if (!res.writableEnded) aborted = true; });
         setTimeout(() => { if (!res.destroyed) res.end(JSON.stringify({text:'too late'})); }, 3000);
@@ -39,7 +56,33 @@ const { once } = require('node:events');
   const html = `<!doctype html><body>RUNNING<script type="module">
 import init, {BrowserSession} from '/pkg/pi_rs_browser_sdk.js';
 const assert = (x, msg) => { if (!x) throw Error(msg); };
+const report = async result => {
+  document.body.textContent = result;
+  await fetch('/outcome', { method: 'POST', body: result });
+};
 const reject = async (p, part) => { let err; try { await p; } catch(e) { err = e; } assert(err && String(err).includes(part), String(err)); };
+const holdForkLock = key => {
+  const originalRequest = LockManager.prototype.request;
+  let acquired;
+  let resume;
+  const entered = new Promise(resolve => { acquired = resolve; });
+  const paused = new Promise(resolve => { resume = resolve; });
+  LockManager.prototype.request = function(name, options, callback) {
+    if (name !== 'pi-rs:session:' + key) return originalRequest.apply(this, arguments);
+    return originalRequest.call(this, name, options, async lock => {
+      acquired();
+      await paused;
+      return callback(lock);
+    });
+  };
+  return {
+    entered,
+    release() {
+      LockManager.prototype.request = originalRequest;
+      resume();
+    },
+  };
+};
 try {
   await init(); const base = ${JSON.stringify(origin)};
   if (sessionStorage.getItem('reloaded') === 'resuming') {
@@ -52,11 +95,26 @@ try {
     assert(await resumed.resume() === 'resumed', 'interrupted run did not resume');
     assert(JSON.parse(resumed.messages()).some(m => m.content === 'resumed'), 'resumed answer not stored');
     await resumed.close(); resumed.free();
-    document.body.textContent = 'PASS';
+    await report('PASS');
   } else if (sessionStorage.getItem('reloaded')) {
     const restored = await BrowserSession.open('test', base + '/gateway', 'test-model', 'secret', 1500);
     assert(JSON.parse(restored.messages()).some(m => m.content === 'after timeout'), 'restored after page reload');
     await restored.close(); restored.free();
+    const branch = await BrowserSession.open('tree', base + '/gateway', 'test-model', 'secret', 1500);
+    const restoredTree = JSON.parse(branch.tree());
+    assert(restoredTree.headId === sessionStorage.getItem('tree-head'), 'selected head restored after page reload');
+    assert(restoredTree.entries.some(e => e.event.type === 'assistant' && e.event.content === 'revised branch answer'), 'inactive branch restored after page reload');
+    const restoredMessages = JSON.parse(branch.messages());
+    assert(restoredMessages.some(m => m.content === 'original branch answer') && !restoredMessages.some(m => m.content === 'tree revised'), 'selected context restored after page reload');
+    await branch.close(); branch.free();
+    const child = await BrowserSession.open('fork-at', base + '/gateway', 'test-model', 'secret', 1500);
+    assert(child.tree() === sessionStorage.getItem('fork-tree'), 'fork IDs and history restored after page reload');
+    assert(JSON.parse(child.messages()).some(m => m.content === 'tree child continuation'), 'fork accepted its own prompt');
+    await child.close(); child.free();
+    const metadata = await BrowserSession.open('tree-metadata', base + '/gateway', 'test-model', 'secret', 5000);
+    assert(metadata.tree() === sessionStorage.getItem('tree-metadata'), 'labels, timestamps and summary restored after page reload');
+    assert(await metadata.prompt('tree metadata after reload') === 'answer two', 'summary context supports a later prompt');
+    await metadata.close(); metadata.free();
     const crash = await BrowserSession.open('crash', base + '/gateway', 'test-model', 'secret', 1500);
     crash.prompt('resume me').catch(() => {});
     while (!(await (await fetch('/resume-started')).json())) await new Promise(r => setTimeout(r, 20));
@@ -89,10 +147,17 @@ try {
   messages = JSON.parse(session.messages());
   assert(messages.some(m => m.content === 'first') && messages.some(m => m.content === 'answer one'), 'restored messages');
   assert(await session.prompt('second') === 'answer two', 'second answer');
+  const busyTarget = JSON.parse(session.tree()).headId;
   const immediate = session.prompt('never sent'); session.cancel();
   await reject(immediate, 'cancel');
   const pending = session.prompt('cancel me');
   while (!(await (await fetch('/cancel-started')).json())) await new Promise(r => setTimeout(r, 20));
+  await reject(Promise.resolve().then(() => session.tree()), 'busy');
+  await reject(session.navigate_tree(busyTarget), 'busy');
+  await reject(session.set_label(busyTarget, 'busy'), 'busy');
+  await reject(session.navigate_tree_with_summary(busyTarget), 'busy');
+  await reject(session.fork(busyTarget, 'fork-busy', 'at'), 'busy');
+  assert(localStorage.getItem('pi-rs:session:fork-busy') === null, 'busy fork created a destination');
   await reject(session.close(), 'busy');
   session.cancel();
   await reject(pending, 'cancel');
@@ -118,12 +183,176 @@ try {
   assert(await toolSession.prompt('test tool') === 'result 5', 'tool execution result');
   assert(JSON.parse(toolSession.messages()).some(m => m.role === 'tool' && m.content === '5'), 'tool result saved');
   await toolSession.close(); toolSession.free();
+  const branch = await BrowserSession.open('tree', base + '/gateway', 'test-model', 'secret', 1500);
+  await branch.prompt('tree first');
+  assert(await branch.prompt('tree original') === 'original branch answer', 'original branch response');
+  const beforeNavigation = branch.tree();
+  const original = JSON.parse(beforeNavigation);
+  const originalUser = original.entries.find(e => e.event.type === 'user' && e.event.content === 'tree original');
+  const originalAnswer = original.entries.find(e => e.event.type === 'assistant' && e.event.content === 'original branch answer');
+  assert(originalUser && originalAnswer && original.entries.some(e => e.id === original.headId), 'tree entry IDs and head');
+  await reject(branch.navigate_tree('invalid'), 'invalid tree entry ID');
+  await reject(branch.navigate_tree('18446744073709551615'), 'invalid checkout target');
+  const cancelledNavigation = branch.navigate_tree(originalUser.id);
+  branch.cancel();
+  await reject(cancelledNavigation, 'cancel');
+  assert(branch.tree() === beforeNavigation, 'rejected navigation changed the tree');
+  assert(await branch.navigate_tree(originalUser.id) === 'tree original', 'selected user returned editor text');
+  assert(JSON.parse(branch.tree()).headId === originalUser.parentId, 'selected user moved to its parent');
+  const rewound = JSON.parse(branch.messages());
+  assert(rewound.some(m => m.content === 'tree first') && !rewound.some(m => m.content === 'tree original'), 'selected user was excluded from active context');
+  assert(await branch.prompt('tree revised') === 'revised branch answer', 'revised branch response');
+  const forked = JSON.parse(branch.tree());
+  const entriesById = new Map(forked.entries.map(e => [e.id, e]));
+  let revisedChild = forked.entries.find(e => e.event.type === 'user' && e.event.content === 'tree revised');
+  while (revisedChild && revisedChild.parentId !== originalUser.parentId) {
+    revisedChild = entriesById.get(revisedChild.parentId);
+  }
+  assert(revisedChild && revisedChild.id !== originalUser.id, 'new prompt created a sibling branch');
+  assert(forked.entries.some(e => e.id === originalAnswer.id), 'tree retained the inactive branch');
+  assert(await branch.navigate_tree(originalAnswer.id) === undefined, 'assistant navigation returned no editor text');
+  const returned = JSON.parse(branch.tree());
+  assert(returned.headId === originalAnswer.id && returned.entries.length === forked.entries.length, 'navigation restored the original branch without adding a tree node');
+  const samePosition = branch.tree();
+  assert(await branch.navigate_tree(originalAnswer.id) === undefined && branch.tree() === samePosition, 'active assistant navigation was a no-op');
+  const revisedAnswer = returned.entries.find(e => e.event.type === 'assistant' && e.event.content === 'revised branch answer');
+  assert(revisedAnswer, 'inactive answer is selectable');
+  await reject(branch.fork(revisedAnswer.id, 'fork-invalid'), 'requires a user entry');
+  await reject(branch.fork('18446744073709551615', 'fork-invalid', 'at'), 'invalid fork entry ID');
+  await reject(branch.fork(revisedAnswer.id, 'fork-invalid', 'invalid'), 'invalid fork position');
+  await reject(branch.fork(revisedAnswer.id, '', 'at'), 'invalid session key');
+  assert(localStorage.getItem('pi-rs:session:fork-invalid') === null, 'invalid fork created a destination');
+  const cancelledFork = branch.fork(revisedAnswer.id, 'fork-cancelled', 'at');
+  branch.cancel();
+  await reject(cancelledFork, 'cancel');
+  assert(localStorage.getItem('pi-rs:session:fork-cancelled') === null, 'cancelled fork created a destination');
+  const cancelledGate = holdForkLock('fork-cancel-during-lock');
+  const cancelledInFlight = branch.fork(revisedAnswer.id, 'fork-cancel-during-lock', 'at');
+  await cancelledGate.entered;
+  try {
+    await reject(branch.close(), 'busy');
+    branch.cancel();
+  } finally { cancelledGate.release(); }
+  await reject(cancelledInFlight, 'cancel');
+  assert(branch.tree() === samePosition, 'cancelling a fork changed the source journal');
+  assert(localStorage.getItem('pi-rs:session:fork-cancel-during-lock') === null, 'cancelling during lock acquisition published a fork');
+  const cancelledDestination = await BrowserSession.open('fork-cancel-during-lock', base + '/gateway', 'test-model', 'secret', 1500);
+  await cancelledDestination.close(); cancelledDestination.free();
+  const disposedSource = await BrowserSession.open('fork-disposed-source', base + '/gateway', 'test-model', 'secret', 1500);
+  const disposedGate = holdForkLock('fork-disposed-destination');
+  const disposedInFlight = disposedSource.fork(JSON.parse(disposedSource.tree()).headId, 'fork-disposed-destination', 'at');
+  await disposedGate.entered;
+  try { disposedSource.free(); }
+  finally { disposedGate.release(); }
+  await reject(disposedInFlight, 'cancel');
+  assert(localStorage.getItem('pi-rs:session:fork-disposed-destination') === null, 'free during lock acquisition published a fork');
+  for (const key of ['fork-disposed-source', 'fork-disposed-destination']) {
+    let reopened;
+    const deadline = Date.now() + 3000;
+    while (!reopened && Date.now() < deadline) {
+      try { reopened = await BrowserSession.open(key, base + '/gateway', 'test-model', 'secret', 1500); }
+      catch (error) { if (!String(error).includes('already open')) throw error; await new Promise(resolve => setTimeout(resolve, 20)); }
+    }
+    assert(reopened, 'freeing an active fork did not release the lock for ' + key);
+    await reopened.close(); reopened.free();
+  }
+  const lockedDestination = await BrowserSession.open('fork-locked', base + '/gateway', 'test-model', 'secret', 1500);
+  const existing = localStorage.getItem('pi-rs:session:fork-locked');
+  await reject(branch.fork(revisedAnswer.id, 'fork-locked', 'at'), 'already open');
+  await lockedDestination.close(); lockedDestination.free();
+  await reject(branch.fork(revisedAnswer.id, 'fork-locked', 'at'), 'already exists');
+  assert(localStorage.getItem('pi-rs:session:fork-locked') === existing, 'fork overwrote an existing destination');
+  Storage.prototype.setItem = function(key, value) {
+    if (key === 'pi-rs:session:fork-at') throw new DOMException('quota', 'QuotaExceededError');
+    return originalSetItem.call(this, key, value);
+  };
+  try { await reject(branch.fork(revisedAnswer.id, 'fork-at', 'at'), 'storage write failed'); }
+  finally { Storage.prototype.setItem = originalSetItem; }
+  assert(localStorage.getItem('pi-rs:session:fork-at') === null, 'failed fork left a partial journal');
+  assert(await branch.fork(revisedAnswer.id, 'fork-at', 'at') === undefined, 'fork at an inactive assistant');
+  const child = await BrowserSession.open('fork-at', base + '/gateway', 'test-model', 'secret', 1500);
+  const childTree = JSON.parse(child.tree());
+  const sourceId = returned.entries.find(e => e.event.type === 'created').event.session_id;
+  const childId = childTree.entries.find(e => e.event.type === 'created').event.session_id;
+  assert(childId !== sourceId, 'fork must have its own session identity');
+  assert(!childTree.entries.some(e => e.event.content === 'tree original'), 'fork retained an unrelated sibling');
+  assert(JSON.parse(child.messages()).some(m => m.content === 'revised branch answer'), 'fork retained the selected assistant');
+  await child.prompt('tree child continuation');
+  sessionStorage.setItem('fork-tree', child.tree());
+  await child.close(); child.free();
+  assert(await branch.fork(originalUser.id, 'fork-before') === 'tree original', 'fork before a user returned draft text');
+  const earlier = await BrowserSession.open('fork-before', base + '/gateway', 'test-model', 'secret', 1500);
+  const earlierMessages = JSON.parse(earlier.messages());
+  assert(earlierMessages.some(m => m.content === 'tree first') && !earlierMessages.some(m => m.content === 'tree original'), 'fork before excludes the selected user entry');
+  await earlier.close(); earlier.free();
+  assert(branch.tree() === samePosition, 'fork operations changed the source journal');
+  sessionStorage.setItem('tree-head', returned.headId);
+  await branch.close(); branch.free();
+  const metadata = await BrowserSession.open_demo('tree-metadata', base + '/gateway', 'test-model', 'secret', 5000);
+  await metadata.prompt('metadata shared history');
+  await metadata.prompt('metadata selected draft');
+  const target = JSON.parse(metadata.tree()).entries.find(e => e.event.type === 'user' && e.event.content === 'metadata selected draft');
+  await metadata.navigate_tree(target.id);
+  await metadata.prompt('metadata abandoned history');
+  const metadataEntry = id => JSON.parse(metadata.tree()).entries.find(e => e.id === id);
+  const originalMetadataMessages = metadata.messages();
+  const beforeLabel = metadata.tree();
+  await reject(metadata.set_label('none', 'bad'), 'invalid label target');
+  await reject(metadata.set_label('18446744073709551615', 'bad'), 'invalid label target');
+  assert(metadata.tree() === beforeLabel, 'invalid label changed the journal');
+  await metadata.set_label(target.id, '  ');
+  assert(metadataEntry(target.id).label === '  ', 'whitespace label was trimmed');
+  await metadata.set_label(target.id, '');
+  assert(!('label' in metadataEntry(target.id)) && !('labelTimestamp' in metadataEntry(target.id)), 'empty label did not clear the bookmark');
+  await metadata.set_label(target.id, 'remove');
+  await metadata.set_label(target.id);
+  assert(!('label' in metadataEntry(target.id)), 'omitting a label did not clear it');
+  await metadata.set_label(target.id, 'selected draft');
+  assert(metadataEntry(target.id).label === 'selected draft' && Number.isFinite(Date.parse(metadataEntry(target.id).labelTimestamp)), 'inactive label or timestamp missing');
+  assert(metadata.messages() === originalMetadataMessages, 'labeling an inactive entry changed the active conversation');
+
+  await reject(metadata.navigate_tree_with_summary(target.id, 'browser-summary-reject'), 'branch summary attempted a tool call');
+  const heldSummary = metadata.navigate_tree_with_summary(target.id, 'browser-summary-hold');
+  while (!(await (await fetch('/summary-started')).json())) await new Promise(r => setTimeout(r, 20));
+  await reject(metadata.close(), 'busy');
+  metadata.cancel();
+  await reject(heldSummary, 'cancel');
+  const afterCancelledSummary = JSON.parse(metadata.tree());
+  assert(metadata.messages() === originalMetadataMessages && !afterCancelledSummary.entries.some(e => e.event.type === 'branch_summary'), 'failed summary changed the active branch');
+  const summary = await metadata.navigate_tree_with_summary(target.id, 'browser-summary-focus', true);
+  assert(summary.editorText === 'metadata selected draft' && typeof summary.summaryEntryId === 'string', 'summary did not return the draft or entry ID');
+  const summaryEntry = metadataEntry(summary.summaryEntryId);
+  assert(summaryEntry.event.type === 'branch_summary' && summaryEntry.event.summary === 'Abandoned browser work summary' && summaryEntry.parentId === target.parentId, 'summary appeared at the wrong branch point');
+  assert(JSON.parse(metadata.tree()).headId === summary.summaryEntryId, 'summary is not the new active head');
+  const noChange = metadata.tree();
+  const noSummary = await metadata.navigate_tree_with_summary(summary.summaryEntryId, 'browser-summary-noop');
+  assert(Object.keys(noSummary).length === 0 && metadata.tree() === noChange, 'navigating to the active summary generated more text');
+  await metadata.set_label(summary.summaryEntryId, 'handoff');
+  const summaryLabel = metadataEntry(summary.summaryEntryId);
+  await metadata.fork(summary.summaryEntryId, 'tree-summary-fork', 'at');
+  const summaryFork = await BrowserSession.open('tree-summary-fork', base + '/gateway', 'test-model', 'secret', 5000);
+  assert(JSON.parse(summaryFork.tree()).entries.some(e => e.event.summary === summaryEntry.event.summary && e.label === 'handoff' && e.labelTimestamp === summaryLabel.labelTimestamp), 'fork did not retain summary label and timestamp');
+  await summaryFork.close(); summaryFork.free();
+  sessionStorage.setItem('tree-metadata', metadata.tree());
+  await metadata.close(); metadata.free();
   sessionStorage.setItem('reloaded', 'yes');
   location.reload();
   }
-} catch(e) { document.body.textContent = 'FAIL ' + String(e) + ' ' + (e.stack || ''); }
+} catch(e) { await report('FAIL ' + String(e) + ' ' + (e.stack || '')); }
 </script></body>`;
   const site = http.createServer((req, res) => {
+    if (req.method === 'POST' && req.url === '/outcome') {
+      let result = '';
+      req.setEncoding('utf8');
+      req.on('data', chunk => {
+        result += chunk;
+        if (result.length > 65536) req.destroy();
+      });
+      req.on('end', () => {
+        res.writeHead(204).end(() => outcome.resolve(result));
+      });
+      return;
+    }
     if (req.url === '/contend') {
       res.setHeader('content-type', 'text/html');
       res.end(`<!doctype html><script type="module">import init,{BrowserSession} from '/pkg/pi_rs_browser_sdk.js'; try { await init(); const session = await BrowserSession.open('test', ${JSON.stringify(origin)} + '/gateway', 'test-model', '', 1500); await session.close(); session.free(); parent.postMessage('unexpected', location.origin); } catch (e) { parent.postMessage(String(e).includes('already open') ? 'locked' : String(e), location.origin); }</script>`);
@@ -131,6 +360,7 @@ try {
     }
     if (req.url === '/resume-started') { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(resumeRequests > 0)); return; }
     if (req.url === '/cancel-started') { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(requests.some(r => r.messages.some(m => m.content === 'cancel me')))); return; }
+    if (req.url === '/summary-started') { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(summaryRequests.some(r => r.messages.some(m => m.content.endsWith('browser-summary-hold'))))); return; }
     if (req.url === '/') { res.setHeader('content-type', 'text/html'); res.end(html); return; }
     const name = path.basename(req.url);
     const file = req.url.includes('/snippets/') ? path.join(dir, req.url.slice('/pkg/'.length)) : path.join(dir, name);
@@ -139,44 +369,63 @@ try {
     res.end(fs.readFileSync(file));
   });
   site.listen(0, '127.0.0.1'); await once(site, 'listening');
-  const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-browser-fetch-'));
+  const siteUrl = `http://127.0.0.1:${site.address().port}/`;
+  const profile = manual ? null : fs.mkdtempSync(path.join(os.tmpdir(), 'pi-browser-sdk-'));
+  let child;
+  let childClosed;
+  let timer;
+  let stderr = '';
   try {
-    const args = ['--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check', `--user-data-dir=${profile}`, '--remote-debugging-port=0', 'about:blank'];
-    // GitHub-hosted Ubuntu runners cannot create Chrome's user namespace sandbox.
-    if (process.env.PI_FETCH_CHROME_NO_SANDBOX === '1') args.unshift('--no-sandbox');
-    const child = spawn(chrome, args, {stdio:['ignore','ignore','pipe']});
-    let stderr = '';
-    const endpoint = await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(Error('Chrome debugging endpoint timeout')), 10000);
-      child.stderr.on('data', chunk => {
-        stderr += chunk;
-        const match = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
-        if (match) { clearTimeout(timer); resolve(match[1]); }
-      });
-      child.on('exit', () => { clearTimeout(timer); reject(Error('Chrome exited: ' + stderr)); });
-    });
-    try {
-      const socket = new WebSocket(endpoint); await once(socket, 'open');
-      let next = 0; const pending = new Map();
-      socket.addEventListener('message', event => { const message = JSON.parse(event.data); if (message.id && pending.has(message.id)) { const {resolve, reject} = pending.get(message.id); pending.delete(message.id); message.error ? reject(Error(message.error.message)) : resolve(message.result); } });
-      const send = (method, params = {}, sessionId) => new Promise((resolve, reject) => { const id = ++next; pending.set(id, {resolve, reject}); socket.send(JSON.stringify({id, method, params, sessionId})); });
-      const target = await send('Target.createTarget', {url: `http://127.0.0.1:${site.address().port}/`});
-      const {sessionId} = await send('Target.attachToTarget', {targetId:target.targetId, flatten:true});
-      let text = ''; const deadline = Date.now() + 45000;
-      while (Date.now() < deadline) {
-        const response = await send('Runtime.evaluate', {expression:'document.body?.textContent || ""', returnByValue:true}, sessionId);
-        text = response.result.value || '';
-        if (text === 'PASS' || text.startsWith('FAIL ')) break;
-        await new Promise(resolve => setTimeout(resolve, 50));
+    if (manual) {
+      console.log(`Open the SDK test in your browser: ${siteUrl}`);
+    } else {
+      const args = ['--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check', `--user-data-dir=${profile}`, siteUrl];
+      // GitHub-hosted Ubuntu runners cannot create Chrome's user namespace sandbox.
+      if (process.env.PI_FETCH_CHROME_NO_SANDBOX === '1') args.unshift('--no-sandbox');
+      child = spawn(chrome, args, {stdio:['ignore', 'ignore', 'pipe']});
+      child.stderr.setEncoding('utf8');
+      child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-4096); });
+      childClosed = new Promise(resolve => child.once('close', resolve));
+      child.once('error', outcome.reject);
+      child.once('exit', (code, signal) => outcome.reject(Error(`Chrome exited: ${code ?? signal}\n${stderr}`)));
+    }
+    const timeout = manual ? 120000 : 45000;
+    timer = setTimeout(() => outcome.reject(Error(`browser test did not report a result\n${stderr}`)), timeout);
+    const result = await outcome.promise;
+    if (result !== 'PASS') throw Error(`browser failed: ${result}`);
+    if (requests.some(r => r.messages.some(m => m.content === 'never sent'))) throw Error('pre-start cancellation dispatched a request');
+    if (resumeRequests !== 2) throw Error('interrupted request was not resumed exactly once');
+    if (requests.some(r => r._auth !== 'Bearer secret')) throw Error('gateway authorization header missing');
+    if (requests.length < 4 || !requests[1].messages.some(m => m.content === 'first') || !requests[1].messages.some(m => m.content === 'answer one')) throw Error('restored context was not sent to gateway');
+    const revised = requests.find(r => r.messages.filter(m => m.role === 'user').at(-1)?.content === 'tree revised');
+    if (!revised?.messages.some(m => m.content === 'tree first') || revised.messages.some(m => m.content === 'tree original' || m.content === 'original branch answer')) throw Error('gateway received the wrong branch context');
+    const continued = requests.find(r => r.messages.filter(m => m.role === 'user').at(-1)?.content === 'tree child continuation');
+    if (!continued?.messages.some(m => m.content === 'revised branch answer') || continued.messages.some(m => m.content === 'tree original')) throw Error('gateway received the wrong fork context');
+    if (summaryRequests.length !== 3 || !summaryAborted || summaryRequests.some(r => r.tools.length !== 0)) throw Error('unexpected summary calls, cancellation, or tool declarations');
+    const summaryPrompt = summaryRequests[2].messages.filter(m => m.role === 'user').at(-1).content;
+    if (!summaryPrompt.includes('metadata abandoned history') || summaryPrompt.includes('metadata shared history') || summaryPrompt.includes('metadata selected draft') || summaryPrompt.includes('Additional focus')) throw Error('summary request included the wrong context or instructions');
+    const afterSummary = requests.find(r => r.messages.some(m => m.content === 'tree metadata after reload'));
+    if (!afterSummary?.messages.some(m => m.content.includes('Abandoned browser work summary')) || afterSummary.messages.some(m => m.content === 'metadata abandoned history' || m.content === 'metadata selected draft')) throw Error('restored summary did not replace the abandoned branch context');
+    if (requests.some(r => r.messages.some(m => m.call_id === 'unauthorized-summary-call'))) throw Error('summary executed a tool call');
+    if (!aborted) throw Error('cancel did not abort network request');
+    console.log(`browser SDK ${manual ? 'manual-browser' : 'Chrome'} integration passed (restore, lock, cancellation, Fetch, tree navigation, forks, labels and summaries)`);
+  } finally {
+    clearTimeout(timer);
+    if (child) {
+      const killTimer = setTimeout(() => child.kill('SIGKILL'), 2000);
+      child.kill('SIGTERM');
+      try {
+        await childClosed;
+      } finally {
+        clearTimeout(killTimer);
       }
-      socket.close();
-      if (text !== 'PASS') throw Error(`browser failed: ${text}`);
-      if (requests.some(r => r.messages.some(m => m.content === 'never sent'))) throw Error('pre-start cancellation dispatched a request');
-      if (resumeRequests !== 2) throw Error('interrupted request was not resumed exactly once');
-      if (requests.some(r => r._auth !== 'Bearer secret')) throw Error('gateway authorization header missing');
-      if (requests.length < 4 || !requests[1].messages.some(m => m.content === 'first') || !requests[1].messages.some(m => m.content === 'answer one')) throw Error('restored context was not sent to gateway');
-      if (!aborted) throw Error('cancel did not abort network request');
-    } finally { child.kill('SIGKILL'); await once(child, 'close'); }
-    console.log('browser SDK Chrome integration passed (restore, lock, cancellation and Fetch)');
-  } finally { api.closeAllConnections(); site.closeAllConnections(); api.close(); site.close(); fs.rmSync(profile, {recursive:true, force:true}); }
+    }
+    api.closeAllConnections();
+    site.closeAllConnections();
+    api.close();
+    site.close();
+    if (profile) {
+      await fs.promises.rm(profile, {recursive:true, force:true, maxRetries:5, retryDelay:100});
+    }
+  }
 })().catch(e => { console.error(e); process.exitCode = 1; });

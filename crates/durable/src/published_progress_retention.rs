@@ -400,7 +400,24 @@ mod tests {
             original.records
         );
         inline::sweep(store, &mut after, inline::Scope::Tools, 100, 20).unwrap();
-        inline::sweep(store, &mut after, inline::Scope::Tools, 120, 20).unwrap();
+        // Expire the inline tool frame after Observer captured its page. The
+        // reader must return that page, and a later read sees the tombstone.
+        let owner = harness.owner.clone();
+        crate::runtime::PROGRESS_PAGE_READ_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                inline::sweep(
+                    owner.store(),
+                    &mut Vec::new(),
+                    inline::Scope::Tools,
+                    120,
+                    20,
+                )
+                .unwrap();
+            }));
+        });
+        let raced = harness.progress_history(&start, limit).unwrap();
+        assert_eq!(raced.records, original.records);
+        assert_eq!(raced.next, original.next);
         inline::sweep_tool_attempts(store, &mut after_attempts, 100, 20).unwrap();
         inline::sweep_tool_attempts(store, &mut after_attempts, 119, 20).unwrap();
         assert_eq!(

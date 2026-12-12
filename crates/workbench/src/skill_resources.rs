@@ -1,6 +1,6 @@
 //! Explicit, host-controlled skill metadata snapshots for native SDK hosts.
 use pi_rs::{Error, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 const MAX_SKILL_FILES: usize = 128;
@@ -69,7 +69,8 @@ impl SkillReadGrants {
     /// Recursively load explicitly granted absolute skill directories. A
     /// directory containing an unignored `SKILL.md` is a skill root and its
     /// descendants are not returned. Only root-level legacy `.md` files are
-    /// included. Hidden entries, `node_modules`, and files ignored by local
+    /// included. A path already selected as a file or by an earlier directory
+    /// is skipped. Hidden entries, `node_modules`, and files ignored by local
     /// `.gitignore`, `.ignore`, or `.fdignore` are skipped. Ignore files are
     /// read with file and aggregate limits; malformed rules fail the snapshot.
     /// A directory grant authorizes enumeration and reading ignore files in its
@@ -101,6 +102,10 @@ impl SkillReadGrants {
             return Err(Error::Config("too many skill paths".into()));
         }
         let mut files = self.files.clone();
+        let mut seen = files
+            .iter()
+            .map(|file| resolve_grant(file, base))
+            .collect::<Result<HashSet<_>>>()?;
         let mut budget = ScanBudget::default();
         for directory in directories {
             let root = resolve_grant(directory, base)?;
@@ -112,10 +117,14 @@ impl SkillReadGrants {
             }
             let mut candidates = scan_skill_directory(&root, &mut budget)?;
             candidates.sort();
-            if files.len().saturating_add(candidates.len()) > MAX_SKILL_FILES {
-                return Err(Error::Config("too many skill files".into()));
+            for path in candidates {
+                if seen.insert(resolve_grant(&path, None)?) {
+                    if files.len() == MAX_SKILL_FILES {
+                        return Err(Error::Config("too many skill files".into()));
+                    }
+                    files.push(path);
+                }
             }
-            files.extend(candidates);
         }
         SkillReadGrants { files }.load_inner(base)
     }

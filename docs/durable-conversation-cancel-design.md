@@ -618,6 +618,18 @@ fixture. Both experimental features remain opt-in because of the scan limits
 measured above and the requirement to have a pre-migration backup to restore
 a database for the standard build.
 
+A further isolated rehearsal on macOS used the checked-in synthetic stores
+from old `a587016` and `7f5fd45` binaries, at parked, cancel-claimed, and
+cancel-receipted boundaries. All six produced matching v4 and restored cuts;
+the rehearsal's simulated legacy SQL writer was rejected on v4. With both
+experimental features, the migrated copies preserved the original evidence,
+required reconciliation for these incompatible registrations, and kept the
+old cancel and abort callback counts at zero. A separate `216a7eb` second-park
+store completed its recorded continuation on the migrated v4 copy and on the
+restored standard copy. The manual tests consume only isolated copies.
+Remaining validation covers live-service recovery, other old binaries,
+Windows, and production-scale performance.
+
 Run the ignored fixture against a new temporary directory on Unix.
 
 ```sh
@@ -636,4 +648,46 @@ PI_GRAPH_REHEARSAL_MODE=reject run_runtime_rehearsal
 PI_GRAPH_REHEARSAL_MODE=migrated run_runtime_rehearsal \
   --features experimental-graph-scope,experimental-graph-revision
 PI_GRAPH_REHEARSAL_MODE=restored run_runtime_rehearsal
+```
+
+The checked-in stores can also exercise both sides of unsafe park recovery.
+Make an isolated copy of each input before running the rehearsal.
+
+```sh
+rehearsal_root=$(mktemp -d)
+graph_features=experimental-graph-scope,experimental-graph-revision
+legacy_fixtures=crates/durable/tests/fixtures
+
+run_store_rehearsal() {
+  source_copy="$rehearsal_root/input-$(basename "$1")"
+  cp "$1" "$source_copy"
+  cargo run --locked -p durable-store --features "$graph_features" \
+    --bin durable-graph-rehearsal -- "$source_copy" "$2"
+}
+
+for source in "$legacy_fixtures"/park-cancel-cross-version/*.sqlite3; do
+  name=$(basename "$source" .sqlite3)
+  run_store_rehearsal "$source" "$rehearsal_root/$name"
+done
+run_store_rehearsal "$legacy_fixtures/unsafe_first_park_216a.sqlite" "$rehearsal_root/first"
+run_store_rehearsal "$legacy_fixtures/unsafe_second_park_216a.sqlite" "$rehearsal_root/second"
+
+run_graph_test() {
+  variant="$1"
+  shift
+  if [ "$variant" = migrated ]; then
+    PI_GRAPH_REHEARSAL_VARIANT="$variant" \
+      cargo test --locked -p pi-rs-durable --features "$graph_features" "$@"
+  else
+    PI_GRAPH_REHEARSAL_VARIANT="$variant" cargo test --locked -p pi-rs-durable "$@"
+  fi
+}
+for variant in migrated restored; do
+  PI_GRAPH_REHEARSAL_CROSS_ROOT="$rehearsal_root" run_graph_test "$variant" --lib \
+    rehearsed_cross_version_park_cancel_stores_preserve_evidence -- --ignored
+  PI_GRAPH_REHEARSAL_DIR="$rehearsal_root/first" run_graph_test "$variant" \
+    --test unsafe_async_park rehearsal_legacy_unsafe_park_still_requires_reconciliation -- --ignored --exact
+  PI_GRAPH_REHEARSAL_DIR="$rehearsal_root/second" run_graph_test "$variant" \
+    --test unsafe_async_park rehearsal_second_park_uses_bound_prior_checkpoint -- --ignored --exact
+done
 ```
