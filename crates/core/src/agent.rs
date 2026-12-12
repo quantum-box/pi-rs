@@ -1141,7 +1141,7 @@ impl Agent<'_> {
                         succeeded: false,
                         error: Some(&message),
                     });
-                    break;
+                    return Err(error);
                 }
             };
             session.set_run_id(Some(trigger_id));
@@ -1161,19 +1161,16 @@ impl Agent<'_> {
                 Err(error) => {
                     drop(activity);
                     session.set_run_id(None);
-                    let error = if let Some(return_to) = handoff {
+                    let restoration = handoff.map_or(Ok(()), |return_to| {
                         finish_tree_handoff(session, return_to, observer)
-                            .err()
-                            .unwrap_or(error)
-                    } else {
-                        error
-                    };
-                    let message = error.to_string();
+                    });
+                    let message = restoration.as_ref().err().unwrap_or(&error).to_string();
                     observer(Notification::RunEnded {
                         run_id: trigger_id,
                         succeeded: false,
                         error: Some(&message),
                     });
+                    restoration?;
                     break;
                 }
             };
@@ -1192,7 +1189,7 @@ impl Agent<'_> {
             };
             let _ = AGENT_ACTIVITY_CALLBACK.try_with(|callback| callback(true));
             let mut completion = RunCompletion::default();
-            let mut trigger_result = branch_agent
+            let trigger_result = branch_agent
                 .run_turns(
                     session,
                     trigger_id,
@@ -1208,7 +1205,7 @@ impl Agent<'_> {
                 .await;
             drop(activity);
             session.set_run_id(None);
-            if let Some(return_to) = handoff {
+            let restoration = if let Some(return_to) = handoff {
                 handoff_head = session.head();
                 if completion
                     .settlement
@@ -1216,19 +1213,24 @@ impl Agent<'_> {
                 {
                     handoff_triggers.extend(completion.settled_triggers);
                 }
-                if let Err(error) = finish_tree_handoff(session, return_to, observer) {
-                    trigger_result = Err(error);
-                }
-            }
+                finish_tree_handoff(session, return_to, observer)
+            } else {
+                Ok(())
+            };
             if let (Some(events), Some(settlement)) = (run_events, completion.settlement) {
                 events.publish_settlement(settlement);
             }
-            let trigger_error = trigger_result.as_ref().err().map(ToString::to_string);
+            let trigger_error = restoration
+                .as_ref()
+                .err()
+                .or(trigger_result.as_ref().err())
+                .map(ToString::to_string);
             observer(Notification::RunEnded {
                 run_id: trigger_id,
-                succeeded: trigger_result.is_ok(),
+                succeeded: trigger_error.is_none(),
                 error: trigger_error.as_deref(),
             });
+            restoration?;
             if trigger_result.is_err() {
                 break;
             }

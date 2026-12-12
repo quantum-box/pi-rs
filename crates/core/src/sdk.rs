@@ -18119,6 +18119,63 @@ mod tests {
         }
     }
 
+    fn seed_settled_handoff(journal: &mut Session) -> (Uuid, Uuid, u64) {
+        journal.select_model("model-A", None).unwrap();
+        journal
+            .append_user_with_images("branch A".into(), vec![], None)
+            .unwrap();
+        let resumed = Uuid::new_v4();
+        let unrelated = Uuid::new_v4();
+        let message = crate::CustomMessage {
+            custom_type: "tree".into(),
+            content: crate::ContextContent::Text("resume here".into()),
+            display: false,
+            details: None,
+        };
+        journal
+            .append(crate::Event::CustomMessageQueued {
+                input: crate::QueuedCustomMessage {
+                    id: unrelated,
+                    message: crate::CustomMessage {
+                        content: crate::ContextContent::Text("unrelated branch trigger".into()),
+                        ..message.clone()
+                    },
+                    delivery: crate::CustomMessageDelivery::TriggerTurn,
+                },
+            })
+            .unwrap();
+        journal
+            .append(crate::Event::TreeMessageQueued {
+                input: crate::QueuedCustomMessage {
+                    id: resumed,
+                    message: message.clone(),
+                    delivery: crate::CustomMessageDelivery::TriggerTurn,
+                },
+            })
+            .unwrap();
+        journal.set_run_id(Some(resumed));
+        journal
+            .append(crate::Event::Run {
+                state: crate::RunState::Running,
+                initial: None,
+            })
+            .unwrap();
+        journal
+            .append(crate::Event::CustomMessageDelivered {
+                id: resumed,
+                message,
+            })
+            .unwrap();
+        journal.set_run_id(None);
+        journal.checkout(1).unwrap();
+        journal.select_model("model-B", None).unwrap();
+        journal
+            .append_user_with_images("branch B".into(), vec![], None)
+            .unwrap();
+        let selected = journal.head();
+        (resumed, unrelated, selected)
+    }
+
     #[tokio::test]
     async fn settled_hook_trigger_drains_on_its_tree_handoff_branch() {
         for state in [
@@ -18127,59 +18184,7 @@ mod tests {
             crate::RunState::Cancelled,
         ] {
             let mut journal = Session::with_store(MemoryStore::default()).unwrap();
-            journal.select_model("model-A", None).unwrap();
-            journal
-                .append_user_with_images("branch A".into(), vec![], None)
-                .unwrap();
-            let resumed = Uuid::new_v4();
-            let unrelated = Uuid::new_v4();
-            let message = crate::CustomMessage {
-                custom_type: "tree".into(),
-                content: crate::ContextContent::Text("resume here".into()),
-                display: false,
-                details: None,
-            };
-            journal
-                .append(crate::Event::CustomMessageQueued {
-                    input: crate::QueuedCustomMessage {
-                        id: unrelated,
-                        message: crate::CustomMessage {
-                            content: crate::ContextContent::Text("unrelated branch trigger".into()),
-                            ..message.clone()
-                        },
-                        delivery: crate::CustomMessageDelivery::TriggerTurn,
-                    },
-                })
-                .unwrap();
-            journal
-                .append(crate::Event::TreeMessageQueued {
-                    input: crate::QueuedCustomMessage {
-                        id: resumed,
-                        message: message.clone(),
-                        delivery: crate::CustomMessageDelivery::TriggerTurn,
-                    },
-                })
-                .unwrap();
-            journal.set_run_id(Some(resumed));
-            journal
-                .append(crate::Event::Run {
-                    state: crate::RunState::Running,
-                    initial: None,
-                })
-                .unwrap();
-            journal
-                .append(crate::Event::CustomMessageDelivered {
-                    id: resumed,
-                    message,
-                })
-                .unwrap();
-            journal.set_run_id(None);
-            journal.checkout(1).unwrap();
-            journal.select_model("model-B", None).unwrap();
-            journal
-                .append_user_with_images("branch B".into(), vec![], None)
-                .unwrap();
-            let selected = journal.head();
+            let (resumed, unrelated, selected) = seed_settled_handoff(&mut journal);
 
             let origin = Arc::new(SettledHandoffModel {
                 resumed,
@@ -18260,6 +18265,242 @@ mod tests {
             assert_eq!(session.model_name(), "model-B");
             assert_eq!(session.prompt("selected branch").await.unwrap(), "model-B");
         }
+    }
+
+    #[tokio::test]
+    async fn nested_hook_handoff_write_failure_reaches_start_and_reopen_restores_selection() {
+        struct FailingCheckoutStore {
+            persisted: Arc<Mutex<MemoryStore>>,
+            handoffs: usize,
+            return_to: Option<u64>,
+            fail_on_return: bool,
+        }
+
+        impl crate::SessionStore for FailingCheckoutStore {
+            fn load(&mut self) -> Result<Vec<crate::Record>> {
+                self.persisted.lock().unwrap().load()
+            }
+
+            fn append(&mut self, record: &crate::Record) -> Result<()> {
+                self.append_with_metadata(record, None)
+            }
+
+            fn supports_record_metadata(&self) -> bool {
+                true
+            }
+
+            fn append_with_metadata(
+                &mut self,
+                record: &crate::Record,
+                metadata: Option<&serde_json::Value>,
+            ) -> Result<()> {
+                match record.event {
+                    crate::Event::TreeTriggerHandoff { return_to, .. } => {
+                        self.handoffs += 1;
+                        if self.handoffs == 2 {
+                            self.return_to = Some(return_to);
+                        }
+                    }
+                    crate::Event::Checkout { target }
+                        if self.return_to.is_some_and(|return_to| {
+                            (target == return_to) == self.fail_on_return
+                        }) =>
+                    {
+                        return Err(Error::Session(
+                            "fixture nested checkout write failed".into(),
+                        ));
+                    }
+                    _ => {}
+                }
+                self.persisted
+                    .lock()
+                    .unwrap()
+                    .append_with_metadata(record, metadata)
+            }
+        }
+
+        for fail_on_return in [false, true] {
+            let persisted = Arc::new(Mutex::new(MemoryStore::default()));
+            let mut journal = Session::with_store(FailingCheckoutStore {
+                persisted: persisted.clone(),
+                handoffs: 0,
+                return_to: None,
+                fail_on_return,
+            })
+            .unwrap();
+            let (_, _, selected) = seed_settled_handoff(&mut journal);
+            let mut session = SessionBuilder::new(Arc::new(NamedBranchModel("model-B")), "model-B")
+                .branch_model("model-A", Arc::new(NamedBranchModel("model-A")))
+                .unwrap()
+                .extension(Arc::new(TriggerFromLifecycle {
+                    settled: true,
+                    fired: std::sync::atomic::AtomicBool::new(false),
+                }))
+                .unwrap()
+                .build(journal)
+                .unwrap();
+
+            let error = platform_time::timeout(std::time::Duration::from_secs(3), session.start())
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert!(
+                matches!(error, Error::Session(message) if message == "fixture nested checkout write failed")
+            );
+            let journal = session.journal().unwrap();
+            assert!(journal.ensure_writable().is_err());
+            assert_eq!(
+                journal
+                    .pending_tree_trigger_handoff()
+                    .map(|(_, target)| target),
+                Some(selected)
+            );
+            assert_eq!(
+                journal.model_selection().unwrap().0,
+                if fail_on_return { "model-A" } else { "model-B" }
+            );
+            drop(journal);
+            drop(session);
+
+            // Reopen from the store's accepted records, independent of the
+            // failed session's in-memory record list and head.
+            let (records, metadata) = {
+                let mut store = persisted.lock().unwrap();
+                (
+                    crate::SessionStore::load(&mut *store).unwrap(),
+                    crate::SessionStore::load_record_metadata(&mut *store).unwrap(),
+                )
+            };
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("failed-handoff.jsonl");
+            Session::from_records_with_metadata(records, metadata)
+                .unwrap()
+                .export_jsonl(&path)
+                .unwrap();
+            let restored = Session::open(&path).unwrap();
+            assert_eq!(restored.head(), selected);
+            assert_eq!(restored.model_selection().unwrap().0, "model-B");
+            assert!(restored.pending_tree_trigger_handoff().is_none());
+            assert!(restored.pending_custom_trigger().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn nested_settled_hook_triggers_follow_journal_fifo_on_the_handoff_branch() {
+        struct QueueOnSettlement(AtomicUsize);
+        #[async_trait::async_trait]
+        impl Extension for QueueOnSettlement {
+            fn id(&self) -> &str {
+                "queue-on-settlement"
+            }
+
+            fn handles_lifecycle(&self) -> bool {
+                true
+            }
+
+            fn handles_session_lifecycle(&self) -> bool {
+                true
+            }
+
+            async fn lifecycle_with_host(
+                &self,
+                event: &crate::LifecycleEvent,
+                _: Option<&crate::ExtensionState>,
+                host: Arc<dyn crate::ToolHost>,
+            ) -> crate::ExtensionResult<()> {
+                if matches!(event, crate::LifecycleEvent::AgentSettled { .. }) {
+                    let messages: &[&str] = match self.0.fetch_add(1, Ordering::SeqCst) {
+                        0 => &["trigger A", "trigger B"],
+                        1 => &["trigger C"],
+                        _ => &[],
+                    };
+                    for &text in messages {
+                        host.send_message(
+                            crate::CustomMessage {
+                                custom_type: "settled-trigger".into(),
+                                content: crate::ContextContent::Text(text.into()),
+                                display: false,
+                                details: None,
+                            },
+                            crate::CustomMessageDelivery::TriggerTurn,
+                        )
+                        .await?;
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        struct FifoModel(Mutex<Vec<Vec<Message>>>);
+        #[async_trait::async_trait]
+        impl Model for FifoModel {
+            async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
+                assert_eq!(request.model, "model-A");
+                let mut requests = self.0.lock().unwrap();
+                let reply = ["root reply", "reply A", "reply B", "reply C"][requests.len()];
+                requests.push(request.messages);
+                Ok(Box::pin(futures_util::stream::iter([
+                    Ok(ModelEvent::Text(reply.into())),
+                    Ok(ModelEvent::Complete {
+                        calls: vec![],
+                        usage: None,
+                    }),
+                ])))
+            }
+        }
+
+        let mut journal = Session::with_store(MemoryStore::default()).unwrap();
+        let (_, _, selected) = seed_settled_handoff(&mut journal);
+        let origin = Arc::new(FifoModel(Mutex::new(Vec::new())));
+        let mut session = SessionBuilder::new(Arc::new(NamedBranchModel("model-B")), "model-B")
+            .branch_model("model-A", origin.clone())
+            .unwrap()
+            .extension(Arc::new(QueueOnSettlement(AtomicUsize::new(0))))
+            .unwrap()
+            .build(journal)
+            .unwrap();
+        platform_time::timeout(std::time::Duration::from_secs(3), session.start())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let expected: &[&[&str]] = &[
+            &["branch A", "resume here"],
+            &["branch A", "resume here", "root reply", "trigger A"],
+            &[
+                "branch A",
+                "resume here",
+                "root reply",
+                "trigger A",
+                "reply A",
+                "trigger B",
+            ],
+            &[
+                "branch A",
+                "resume here",
+                "root reply",
+                "trigger A",
+                "reply A",
+                "trigger B",
+                "reply B",
+                "trigger C",
+            ],
+        ];
+        let requests = origin.0.lock().unwrap();
+        assert_eq!(requests.len(), expected.len());
+        for (request, expected) in requests.iter().zip(expected) {
+            let context: Vec<_> = request
+                .iter()
+                .filter_map(|message| match message {
+                    Message::User { content } | Message::Assistant { content, .. } => {
+                        Some(content.as_str())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(context.as_slice(), *expected);
+        }
+        assert_eq!(session.journal().unwrap().head(), selected);
     }
 
     #[tokio::test]
