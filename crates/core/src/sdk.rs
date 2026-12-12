@@ -18385,8 +18385,13 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn nested_settled_hook_triggers_follow_journal_fifo_on_the_handoff_branch() {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum HandoffReplyFailure {
+        Provider,
+        Usage,
+    }
+
+    async fn check_nested_settled_hook_fifo(failure: Option<HandoffReplyFailure>) {
         struct QueueOnSettlement(AtomicUsize);
         #[async_trait::async_trait]
         impl Extension for QueueOnSettlement {
@@ -18431,14 +18436,21 @@ mod tests {
             }
         }
 
-        struct FifoModel(Mutex<Vec<Vec<Message>>>);
+        struct FifoModel {
+            requests: Mutex<Vec<Vec<Message>>>,
+            failure: Option<HandoffReplyFailure>,
+        }
         #[async_trait::async_trait]
         impl Model for FifoModel {
             async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
                 assert_eq!(request.model, "model-A");
-                let mut requests = self.0.lock().unwrap();
-                let reply = ["root reply", "reply A", "reply B", "reply C"][requests.len()];
+                let mut requests = self.requests.lock().unwrap();
+                let index = requests.len();
                 requests.push(request.messages);
+                if index == 1 && self.failure.is_some() {
+                    return Err(Error::Model("fixture provider failure".into()));
+                }
+                let reply = ["root reply", "reply A", "reply B", "reply C"][index];
                 Ok(Box::pin(futures_util::stream::iter([
                     Ok(ModelEvent::Text(reply.into())),
                     Ok(ModelEvent::Complete {
@@ -18447,11 +18459,22 @@ mod tests {
                     }),
                 ])))
             }
+            async fn record_usage(&self, _: Uuid, _: &crate::UsageReport) -> Result<()> {
+                if self.failure == Some(HandoffReplyFailure::Usage)
+                    && self.requests.lock().unwrap().len() == 2
+                {
+                    return Err(Error::Model("fixture usage settlement failure".into()));
+                }
+                Ok(())
+            }
         }
 
         let mut journal = Session::with_store(MemoryStore::default()).unwrap();
         let (_, _, selected) = seed_settled_handoff(&mut journal);
-        let origin = Arc::new(FifoModel(Mutex::new(Vec::new())));
+        let origin = Arc::new(FifoModel {
+            requests: Mutex::new(Vec::new()),
+            failure,
+        });
         let mut session = SessionBuilder::new(Arc::new(NamedBranchModel("model-B")), "model-B")
             .branch_model("model-A", origin.clone())
             .unwrap()
@@ -18464,29 +18487,22 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        let expected: &[&[&str]] = &[
-            &["branch A", "resume here"],
-            &["branch A", "resume here", "root reply", "trigger A"],
-            &[
-                "branch A",
-                "resume here",
-                "root reply",
-                "trigger A",
-                "reply A",
-                "trigger B",
-            ],
-            &[
-                "branch A",
-                "resume here",
-                "root reply",
-                "trigger A",
-                "reply A",
-                "trigger B",
-                "reply B",
-                "trigger C",
-            ],
-        ];
-        let requests = origin.0.lock().unwrap();
+        let root = vec!["branch A", "resume here"];
+        let mut a = root.clone();
+        a.extend(["root reply", "trigger A"]);
+        let mut expected = vec![root, a.clone()];
+        let usage_failed = failure == Some(HandoffReplyFailure::Usage);
+        if !usage_failed {
+            let mut b = a;
+            if failure.is_none() {
+                b.push("reply A");
+            }
+            b.push("trigger B");
+            let mut c = b.clone();
+            c.extend(["reply B", "trigger C"]);
+            expected.extend([b, c]);
+        }
+        let requests = origin.requests.lock().unwrap();
         assert_eq!(requests.len(), expected.len());
         for (request, expected) in requests.iter().zip(expected) {
             let context: Vec<_> = request
@@ -18498,9 +18514,77 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            assert_eq!(context.as_slice(), *expected);
+            assert_eq!(context, expected);
         }
-        assert_eq!(session.journal().unwrap().head(), selected);
+
+        let journal = session.journal().unwrap();
+        assert_eq!(journal.head(), selected);
+        assert_eq!(journal.model_selection().unwrap().0, "model-B");
+        assert!(journal.pending_tree_trigger_handoff().is_none());
+        let queued = journal.records().iter().filter(|record| {
+            matches!(&record.event, crate::Event::CustomMessageQueued { input } if input.message.custom_type == "settled-trigger")
+        }).count();
+        assert_eq!(queued, 3);
+        let delivered: Vec<_> = journal
+            .records()
+            .iter()
+            .filter_map(|record| match &record.event {
+                crate::Event::CustomMessageDelivered { id, message }
+                    if message.custom_type == "settled-trigger" =>
+                {
+                    let crate::ContextContent::Text(text) = &message.content else {
+                        panic!("expected text trigger")
+                    };
+                    Some((*id, text.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+        let expected_deliveries: &[&str] = if usage_failed {
+            &["trigger A"]
+        } else {
+            &["trigger A", "trigger B", "trigger C"]
+        };
+        assert_eq!(
+            delivered
+                .iter()
+                .map(|(_, text)| *text)
+                .collect::<Vec<_>>()
+                .as_slice(),
+            expected_deliveries,
+        );
+        let a = delivered[0].0;
+        let a_state = journal
+            .records()
+            .iter()
+            .rev()
+            .find_map(|record| match record.event {
+                crate::Event::Run { state, .. } if record.run_id == Some(a) => Some(state),
+                _ => None,
+            });
+        assert_eq!(
+            a_state,
+            Some(if failure.is_some() {
+                crate::RunState::Failed
+            } else {
+                crate::RunState::Completed
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn nested_settled_hook_triggers_follow_journal_fifo_on_the_handoff_branch() {
+        check_nested_settled_hook_fifo(None).await;
+    }
+
+    #[tokio::test]
+    async fn settled_provider_failure_preserves_remaining_handoff_fifo() {
+        check_nested_settled_hook_fifo(Some(HandoffReplyFailure::Provider)).await;
+    }
+
+    #[tokio::test]
+    async fn usage_settlement_failure_stops_remaining_handoff_fifo() {
+        check_nested_settled_hook_fifo(Some(HandoffReplyFailure::Usage)).await;
     }
 
     #[tokio::test]

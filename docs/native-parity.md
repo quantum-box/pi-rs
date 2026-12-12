@@ -6736,9 +6736,13 @@ separate run on the same temporary branch after settlement is published.
 The native drain carries only the triggers queued by the settled hook and
 runs them in journal order. If a hook queues A and B and A's settled hook
 queues C, native runs A, B, C. Pi awaits each deferred action through its own
-settlement before advancing, so Pi runs A, C, B. Pending ordinary triggers
-remain local to their journal branch. Journal failures entering or restoring
-a handoff reach the caller, and reopen repairs the interrupted handoff.
+settlement before advancing, so Pi runs A, C, B. If A was delivered and
+settles after an ordinary provider reply failure, the native drain still
+runs B and C without restarting A. Abort, pre-delivery errors, and unresolved
+work retain their usual stop behavior. Pending ordinary triggers remain local
+to their journal branch. Journal failures entering or restoring a handoff reach
+the caller, and reopen repairs the interrupted handoff.
+[Pi provider failure handling](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/agent/src/agent.ts#L533-L557)
 [Pi settled callback ordering](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L1166-L1188)
 [Pi run completion](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L2029-L2048)
 
