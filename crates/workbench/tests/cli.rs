@@ -6340,6 +6340,8 @@ async fn headless_streams_delimit_retried_model_attempts() {
         ("rpc", 2, false),
         ("rpc", 1, true),
     ] {
+        let check_compaction = mode == "rpc" && rejects == 1 && !abort_retry;
+        let (finish_compaction, compaction_gate) = tokio::sync::oneshot::channel();
         let root = tempfile::tempdir().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
@@ -6354,12 +6356,19 @@ async fn headless_streams_delimit_retried_model_attempts() {
             root.path().join("settings.json"),
             json!({"retry":{"enabled":true,"maxRetries":1,
                 "baseDelayMs":if abort_retry { 60000 } else { 0 },
-                "provider":{"maxRetries":0}}})
+                "provider":{"maxRetries":0}},
+                "compaction":{"keepRecentTokens":1}})
             .to_string(),
         )
         .unwrap();
         let server = tokio::spawn(async move {
-            for attempt in 0..if abort_retry { 1 } else { 2 } {
+            let mut compaction_gate = Some(compaction_gate);
+            let requests = if abort_retry {
+                1
+            } else {
+                2 + usize::from(check_compaction)
+            };
+            for attempt in 0..requests {
                 let (mut socket, _) =
                     tokio::time::timeout(Duration::from_secs(30), listener.accept())
                         .await
@@ -6382,6 +6391,9 @@ async fn headless_streams_delimit_retried_model_attempts() {
                     }
                 }
                 request.read_exact(&mut vec![0; length]).await.unwrap();
+                if attempt == 2 {
+                    compaction_gate.take().unwrap().await.unwrap();
+                }
                 let (status, content_type, body) = if attempt < rejects {
                     (
                         "503 Service Unavailable",
@@ -6451,6 +6463,18 @@ async fn headless_streams_delimit_retried_model_attempts() {
                     input
                         .as_mut()
                         .expect("RPC stdin")
+                        .write_all(b"{\"id\":\"retry-state\",\"type\":\"get_state\"}\n")
+                        .await
+                        .unwrap();
+                }
+                if kind == "response" && event["id"] == "retry-state" {
+                    assert_eq!(event["success"], true, "{event}");
+                    assert_eq!(event["data"]["isStreaming"], true, "{event}");
+                    assert_eq!(event["data"]["isCompacting"], false, "{event}");
+                    assert!(event["data"].get("_streamRequestId").is_none(), "{event}");
+                    input
+                        .as_mut()
+                        .expect("RPC stdin")
                         .write_all(b"{\"id\":\"cancel-retry\",\"type\":\"abort_retry\"}\n")
                         .await
                         .unwrap();
@@ -6478,6 +6502,56 @@ async fn headless_streams_delimit_retried_model_attempts() {
                     && (!abort_retry || acknowledged_abort)
                 {
                     break;
+                }
+            }
+            if let Some(input) = input.as_mut() {
+                let mut next = async |key: &str, value: &str| {
+                    loop {
+                        let line = output.next_line().await.unwrap().expect("RPC stdout");
+                        let event: Value = serde_json::from_str(&line).unwrap();
+                        if event[key] == value {
+                            break event;
+                        }
+                    }
+                };
+                input
+                    .write_all(b"{\"id\":\"settled-state\",\"type\":\"get_state\"}\n")
+                    .await
+                    .unwrap();
+                let state = next("id", "settled-state").await;
+                assert_eq!(state["success"], true, "{state}");
+                assert_eq!(state["data"]["isStreaming"], false, "{state}");
+                assert_eq!(state["data"]["isCompacting"], false, "{state}");
+
+                if check_compaction {
+                    input
+                        .write_all(b"{\"id\":\"compact\",\"type\":\"compact\"}\n")
+                        .await
+                        .unwrap();
+                    let start = next("type", "compaction_start").await;
+                    assert_eq!(start["reason"], "manual", "{start}");
+                    input
+                        .write_all(b"{\"id\":\"compaction-state\",\"type\":\"get_state\"}\n")
+                        .await
+                        .unwrap();
+                    let state = next("id", "compaction-state").await;
+                    assert_eq!(state["success"], true, "{state}");
+                    assert_eq!(state["data"]["isStreaming"], false, "{state}");
+                    assert_eq!(state["data"]["isCompacting"], true, "{state}");
+                    finish_compaction.send(()).unwrap();
+                    let end = next("type", "compaction_end").await;
+                    assert_eq!(end["reason"], "manual", "{end}");
+                    let compact = next("id", "compact").await;
+                    assert_eq!(compact["success"], true, "{compact}");
+
+                    input
+                        .write_all(b"{\"id\":\"compacted-state\",\"type\":\"get_state\"}\n")
+                        .await
+                        .unwrap();
+                    let state = next("id", "compacted-state").await;
+                    assert_eq!(state["success"], true, "{state}");
+                    assert_eq!(state["data"]["isStreaming"], false, "{state}");
+                    assert_eq!(state["data"]["isCompacting"], false, "{state}");
                 }
             }
         })

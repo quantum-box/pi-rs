@@ -194,12 +194,7 @@ pub(super) fn run(
                 acknowledge(&mut pending_inputs, &event);
                 match event["type"].as_str() {
                     Some("agent_preparing") => live_prompt = true,
-                    Some("agent_settled") => {
-                        live_prompt = false;
-                        active.retrying = false;
-                    }
-                    Some("auto_retry_start") => active.retrying = true,
-                    Some("auto_retry_end" | "request") => active.retrying = false,
+                    Some("agent_settled") => live_prompt = false,
                     Some("compaction_start") => active.compacting = true,
                     Some("compaction_end") => active.compacting = false,
                     Some("bash_execution_end") => active.bashing = false,
@@ -2120,7 +2115,13 @@ pub(super) fn snapshot_command(name: &str) -> bool {
 }
 
 fn state_flags(args: &Cli, worker: &Option<Worker>) -> Result<Value> {
-    let mut state = json!({"isStreaming":worker.as_ref().is_some_and(|worker| (worker.operation_busy()) && !worker.compacting && !worker.retrying),"isCompacting":worker.as_ref().is_some_and(|worker| worker.busy && worker.compacting),"isBashRunning":worker.as_ref().is_some_and(|worker| worker.bashing),"model":model_value(args, &args.provider, &args.model),"thinkingLevel":args.thinking.as_deref().unwrap_or("off")});
+    let mut state = json!({
+        "isStreaming": worker.as_ref().is_some_and(|worker| worker.operation_busy() && !worker.compacting),
+        "isCompacting": worker.as_ref().is_some_and(|worker| worker.busy && worker.compacting),
+        "isBashRunning": worker.as_ref().is_some_and(|worker| worker.bashing),
+        "model": model_value(args, &args.provider, &args.model),
+        "thinkingLevel": args.thinking.as_deref().unwrap_or("off"),
+    });
     if !args.no_session {
         state["sessionFile"] = json!(args.session);
     }
