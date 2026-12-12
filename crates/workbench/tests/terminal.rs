@@ -1409,9 +1409,9 @@ fn llama_status_picker_reads_configured_router_and_cancels_in_flight() {
     });
 
     master.write_all(b"/llama\r").unwrap();
-    requested.recv_timeout(Duration::from_secs(3)).unwrap();
+    // Keep reading terminal output until the picker is visible and the request is held.
     output_until(&mut master, |text| {
-        text.contains("Reading llama.cpp router catalog")
+        text.contains("Reading llama.cpp router catalog") && requested.try_recv().is_ok()
     });
     master.write_all(b"\x1b").unwrap();
     // Keep draining the PTY while confirming the stream closes before its timeout.
