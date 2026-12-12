@@ -36,6 +36,12 @@ pub enum Selection {
         id: String,
     },
     CancelLlamaChange,
+    LlamaDownloadInput,
+    LlamaSearch,
+    LlamaSearchResult(String),
+    ConfirmLlamaDownload(String),
+    LlamaStopDownload,
+    ConfirmLlamaStopDownload,
     Completion {
         range: std::ops::Range<usize>,
         label: Option<String>,

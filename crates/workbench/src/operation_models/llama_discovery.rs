@@ -27,10 +27,59 @@ struct Models {
     data: Vec<Model>,
 }
 
+enum PriorQuantization {
+    Incomplete,
+    Existing,
+}
+
+type PreviousQuantizations = BTreeMap<String, PriorQuantization>;
+
+impl Models {
+    fn previous_quantizations(&self, id: &str) -> PreviousQuantizations {
+        let mut previous = PreviousQuantizations::new();
+        for model in &self.data {
+            let Some(tag) = model.quantization_for(id) else {
+                continue;
+            };
+            let tag = tag.to_ascii_uppercase();
+            let cached = model.source.as_deref() == Some("cache");
+            if cached && model.status.value == "incomplete" {
+                previous.entry(tag).or_insert(PriorQuantization::Incomplete);
+            } else if !id.contains(':')
+                || (cached && !model.status.failed && model.download_complete())
+            {
+                // A bare request does not identify the tag. An already active
+                // sibling could finish independently of this request.
+                previous.insert(tag, PriorQuantization::Existing);
+            }
+        }
+        previous
+    }
+
+    fn has_new_completed_quantization(&self, id: &str, previous: &PreviousQuantizations) -> bool {
+        let mut candidates = self.data.iter().filter(|model| {
+            let Some(tag) = model.quantization_for(id) else {
+                return false;
+            };
+            model.source.as_deref() == Some("cache")
+                && match previous.get(&tag.to_ascii_uppercase()) {
+                    None => true,
+                    Some(PriorQuantization::Incomplete) => model.status.value != "incomplete",
+                    Some(PriorQuantization::Existing) => false,
+                }
+        });
+        candidates
+            .next()
+            .is_some_and(|model| !model.status.failed && model.download_complete())
+            && candidates.next().is_none()
+    }
+}
+
 #[derive(Deserialize)]
 struct Model {
     id: String,
     status: Status,
+    progress: Option<Value>,
     source: Option<String>,
     architecture: Option<Architecture>,
     meta: Option<Meta>,
@@ -64,6 +113,30 @@ struct Meta {
 impl Model {
     fn is_loaded(&self) -> bool {
         matches!(self.status.value.as_str(), "loaded" | "sleeping")
+    }
+
+    fn download_complete(&self) -> bool {
+        matches!(
+            self.status.value.as_str(),
+            "unloaded" | "loaded" | "sleeping"
+        )
+    }
+
+    fn quantization_for(&self, id: &str) -> Option<&str> {
+        let (repo, tag) = self.id.split_once(':')?;
+        if tag.is_empty() {
+            return None;
+        }
+        // llama.cpp uppercases the quantization when it lists a cached GGUF.
+        match id.split_once(':') {
+            Some((repository, quantization))
+                if repo == repository && tag.eq_ignore_ascii_case(quantization) =>
+            {
+                Some(tag)
+            }
+            None if repo == id => Some(tag),
+            _ => None,
+        }
     }
 
     fn selectable(&self, autoload: bool) -> bool {
@@ -188,9 +261,9 @@ fn classify_sources(models: &[Model]) -> Vec<Presentation<Arc<str>>> {
                     .windows(2)
                     .filter(move |args| args[0] == flag)
                     .map(move |args| PresetRepo {
-                        label: Arc::clone(label.get_or_insert_with(|| {
-                            format!("{prefix} {}", model.id).into()
-                        })),
+                        label: Arc::clone(
+                            label.get_or_insert_with(|| format!("{prefix} {}", model.id).into()),
+                        ),
                         repo: args[1].to_lowercase(),
                     })
             })
@@ -348,13 +421,17 @@ impl<'a> RouterModels<'a> {
         }
     }
 
-    async fn list(&self, timeout: Duration) -> Result<Models> {
-        let request = router_request(self.client.get(self.endpoint.clone()), self.key)?;
+    async fn list(&self, timeout: Duration, reload: bool) -> Result<Models> {
+        let mut endpoint = self.endpoint.clone();
+        if reload {
+            endpoint.query_pairs_mut().append_pair("reload", "1");
+        }
+        let request = router_request(self.client.get(endpoint), self.key)?;
         read_json(request.timeout(timeout)).await
     }
 
-    pub(super) async fn status(&self) -> Result<Vec<LlamaRouterModelStatus>> {
-        let models = self.list(TIMEOUT).await?;
+    pub(super) async fn status(&self, reload: bool) -> Result<Vec<LlamaRouterModelStatus>> {
+        let models = self.list(TIMEOUT, reload).await?;
         let sources = classify_sources(&models.data);
         let mut rows: Vec<_> = models.data.into_iter().zip(sources).collect();
         sort_models(&mut rows);
@@ -395,17 +472,30 @@ impl<'a> RouterModels<'a> {
             Unload => "unload",
         };
         let request_timeout = timeout.min(Duration::from_secs(15));
-        let request = self.client.post(llama_cpp::endpoint(&self.endpoint, route));
-        let request = router_request(request, self.key)?
-            .timeout(request_timeout)
-            .header("content-type", "application/json")
-            .body(serde_json::to_vec(&json!({ "model": id }))?);
         let (events, observed) = tokio::sync::watch::channel(LoadStatus::Pending);
+        let watcher = self.watch_model(id, |payload| {
+            if matches!(
+                payload["event"].as_str(),
+                Some("model_status" | "status_change")
+            ) && let Some(status) = payload["data"]["status"].as_str()
+            {
+                events.send_replace(match status {
+                    "loaded" => LoadStatus::Loaded,
+                    "unloaded" => LoadStatus::Unloaded,
+                    _ => LoadStatus::Pending,
+                });
+            }
+        });
 
         let wait = async {
-            checked_response(request).await?;
+            self.post(
+                llama_cpp::endpoint(&self.endpoint, route),
+                id,
+                request_timeout,
+            )
+            .await?;
             loop {
-                let models = self.list(request_timeout).await?;
+                let models = self.list(request_timeout, false).await?;
                 let target = models.data.iter().find(|model| model.id == id);
                 match action {
                     Unload => {
@@ -444,7 +534,7 @@ impl<'a> RouterModels<'a> {
             tokio::pin!(wait);
             tokio::select! {
                 biased;
-                _ = self.watch_load(id, &events), if action == Load => wait.await,
+                _ = watcher, if action == Load => wait.await,
                 result = &mut wait => result,
             }
         })
@@ -457,11 +547,156 @@ impl<'a> RouterModels<'a> {
         })?
     }
 
-    async fn watch_load(
+    async fn post(&self, endpoint: Url, id: &str, timeout: Duration) -> Result<()> {
+        let request = router_request(self.client.post(endpoint), self.key)?
+            .timeout(timeout)
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(&json!({ "model": id }))?);
+        checked_response(request).await?;
+        Ok(())
+    }
+
+    pub(super) async fn download_and_wait(
         &self,
         id: &str,
-        observed: &tokio::sync::watch::Sender<LoadStatus>,
-    ) -> Result<()> {
+        timeout: Duration,
+        mut stop: tokio::sync::oneshot::Receiver<()>,
+        progress: &tokio::sync::watch::Sender<String>,
+    ) -> Result<DownloadOutcome> {
+        // The start response does not include the resolved quantization. A
+        // cached sibling present before POST is not evidence of completion.
+        let previous = self.list(timeout, false).await?.previous_quantizations(id);
+        let (events, observed) = tokio::sync::watch::channel(DownloadEvents::default());
+        let watcher = self.watch_model(id, |payload| {
+            let terminal = match payload["event"].as_str() {
+                Some("download_finished") => DownloadEvent::Finished,
+                Some("download_failed") if payload["data"]["stopped"].as_bool() == Some(true) => {
+                    DownloadEvent::Stopped
+                }
+                Some("download_failed") => DownloadEvent::Failed,
+                Some("download_progress") => {
+                    events.send_modify(|event| event.started = true);
+                    download_progress(&payload["data"], progress);
+                    return;
+                }
+                _ => return,
+            };
+            events.send_modify(|event| event.terminal = Some(terminal));
+        });
+
+        let wait = async {
+            self.post(self.endpoint.clone(), id, timeout).await?;
+            let polling = async {
+                let mut polls = 0;
+                let mut saw_downloading = false;
+                loop {
+                    let models = self.list(timeout, false).await?;
+                    polls += 1;
+                    let target = models.data.iter().find(|model| model.id == id);
+                    let event = *observed.borrow();
+                    let downloading =
+                        target.is_some_and(|model| model.status.value == "downloading");
+                    if let Some(outcome) = event.outcome(target)?
+                        && (outcome != DownloadOutcome::Downloaded || !downloading)
+                    {
+                        return Ok(outcome);
+                    }
+                    if let Some(model) = target {
+                        let observed_download = event.started || saw_downloading || polls >= 2;
+                        match model.status.value.as_str() {
+                            "downloading" => {
+                                saw_downloading = true;
+                                if let Some(value) = &model.progress {
+                                    download_progress(value, progress);
+                                }
+                            }
+                            "incomplete" if observed_download => {
+                                return Ok(DownloadOutcome::Incomplete);
+                            }
+                            _ if observed_download && model.download_complete() => {
+                                return Ok(DownloadOutcome::Downloaded);
+                            }
+                            _ => {}
+                        }
+                    } else if models.has_new_completed_quantization(id, &previous) {
+                        return Ok(DownloadOutcome::Downloaded);
+                    }
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+            };
+            tokio::pin!(polling);
+            tokio::select! {
+                biased;
+                result = &mut polling => result,
+                result = &mut stop => {
+                    if result.is_err() {
+                        return polling.await;
+                    }
+                    tokio::time::timeout(timeout, self.pause_download(id, timeout, &observed, &previous))
+                        .await
+                        .map_err(|_| Error::Model("Timed out stopping the llama.cpp download".into()))?
+                }
+            }
+        };
+        tokio::pin!(wait);
+        tokio::select! {
+            biased;
+            _ = watcher => wait.await,
+            result = &mut wait => result,
+        }
+    }
+
+    async fn pause_download(
+        &self,
+        id: &str,
+        timeout: Duration,
+        events: &tokio::sync::watch::Receiver<DownloadEvents>,
+        previous: &PreviousQuantizations,
+    ) -> Result<DownloadOutcome> {
+        let models = self.list(timeout, false).await?;
+        let target = models.data.iter().find(|model| model.id == id);
+        if let Some(outcome) = events.borrow().outcome(target)? {
+            return Ok(outcome);
+        }
+        match target.map(|model| model.status.value.as_str()) {
+            Some("downloading") => {}
+            Some("incomplete") => return Ok(DownloadOutcome::Incomplete),
+            _ if target.is_some_and(Model::download_complete)
+                || (target.is_none() && models.has_new_completed_quantization(id, previous)) =>
+            {
+                return Ok(DownloadOutcome::Downloaded);
+            }
+            _ => {
+                return Err(Error::Model(
+                    "No active download for the exact model ID".into(),
+                ));
+            }
+        }
+        // The unload endpoint can resolve aliases. Send this POST only for an
+        // exact catalog ID that a fresh read still reports as downloading.
+        self.post(llama_cpp::endpoint(&self.endpoint, "unload"), id, timeout)
+            .await?;
+        loop {
+            let models = self.list(timeout, false).await?;
+            let target = models.data.iter().find(|model| model.id == id);
+            if let Some(outcome) = events.borrow().outcome(target)? {
+                return Ok(outcome);
+            }
+            if let Some(model) = target {
+                if model.status.value == "incomplete" {
+                    return Ok(DownloadOutcome::Stopped);
+                }
+                if model.download_complete() {
+                    return Ok(DownloadOutcome::Downloaded);
+                }
+            } else if models.has_new_completed_quantization(id, previous) {
+                return Ok(DownloadOutcome::Downloaded);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    async fn watch_model(&self, id: &str, mut on_event: impl FnMut(&Value)) -> Result<()> {
         let endpoint = llama_cpp::endpoint(&self.endpoint, "sse");
         let response =
             checked_response(router_request(self.client.get(endpoint), self.key)?).await?;
@@ -477,23 +712,73 @@ impl<'a> RouterModels<'a> {
             let Ok(payload) = serde_json::from_str::<Value>(&event.data) else {
                 continue;
             };
-            if payload["model"].as_str() != Some(id)
-                || !matches!(
-                    payload["event"].as_str(),
-                    Some("model_status" | "status_change")
-                )
-            {
-                continue;
-            }
-            if let Some(status) = payload["data"]["status"].as_str() {
-                observed.send_replace(match status {
-                    "loaded" => LoadStatus::Loaded,
-                    "unloaded" => LoadStatus::Unloaded,
-                    _ => LoadStatus::Pending,
-                });
+            if payload["model"].as_str() == Some(id) {
+                on_event(&payload);
             }
         }
         Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DownloadEvent {
+    Finished,
+    Failed,
+    Stopped,
+}
+
+#[derive(Clone, Copy, Default)]
+struct DownloadEvents {
+    started: bool,
+    terminal: Option<DownloadEvent>,
+}
+
+impl DownloadEvents {
+    fn outcome(self, target: Option<&Model>) -> Result<Option<DownloadOutcome>> {
+        if matches!(self.terminal, Some(DownloadEvent::Stopped)) {
+            return Ok(Some(DownloadOutcome::Stopped));
+        }
+        if matches!(self.terminal, Some(DownloadEvent::Failed))
+            || target.is_some_and(|model| model.status.failed)
+        {
+            return Err(Error::Model("llama.cpp download failed".into()));
+        }
+        Ok(matches!(self.terminal, Some(DownloadEvent::Finished))
+            .then_some(DownloadOutcome::Downloaded))
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum DownloadOutcome {
+    Downloaded,
+    Stopped,
+    Incomplete,
+}
+
+fn download_progress(data: &Value, progress: &tokio::sync::watch::Sender<String>) {
+    let files = data["progress"].as_object().or_else(|| data.as_object());
+    let Some(files) = files else {
+        return;
+    };
+    let (done, total) = files
+        .values()
+        .filter_map(|file| Some((file["done"].as_u64()?, file["total"].as_u64()?)))
+        .fold((0_u64, 0_u64), |(done, total), (next_done, next_total)| {
+            (
+                done.saturating_add(next_done),
+                total.saturating_add(next_total),
+            )
+        });
+    if total > 0 {
+        let percent = (100 * u128::from(done.min(total))) / u128::from(total);
+        let update = format!("{percent}% · {done} / {total} bytes");
+        progress.send_if_modified(|current| {
+            if *current == update {
+                return false;
+            }
+            *current = update;
+            true
+        });
     }
 }
 
@@ -734,6 +1019,452 @@ mod tests {
     use serde_json::json;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+    async fn download_request(
+        listener: &tokio::net::TcpListener,
+    ) -> (BufReader<tokio::net::TcpStream>, String, Option<Value>) {
+        let (socket, _) = tokio::time::timeout(TIMEOUT, listener.accept())
+            .await
+            .expect("expected a router request")
+            .unwrap();
+        let mut stream = BufReader::new(socket);
+        let mut request = String::new();
+        stream.read_line(&mut request).await.unwrap();
+        let mut line = String::new();
+        let mut length = 0;
+        let mut authorized = false;
+        loop {
+            line.clear();
+            assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            authorized |= line
+                .trim_end()
+                .eq_ignore_ascii_case("authorization: Bearer fixture");
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        assert!(authorized);
+        let mut body = vec![0; length];
+        stream.read_exact(&mut body).await.unwrap();
+        let body = (!body.is_empty()).then(|| serde_json::from_slice(&body).unwrap());
+        (stream, request.trim_end().to_owned(), body)
+    }
+
+    async fn download_reply(
+        mut stream: BufReader<tokio::net::TcpStream>,
+        status: &str,
+        body: &Value,
+    ) {
+        let body = body.to_string();
+        stream
+            .write_all(
+                format!(
+                    "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len(),
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn pauses_only_an_exact_downloading_id_and_accepts_incomplete_after_the_stop() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let root =
+            Url::parse(&format!("http://{}/router", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move {
+            let get = "GET /router/models HTTP/1.1";
+            let alias = json!({
+                "id":"org/other", "aliases":["org/selected"], "status":{"value":"loaded"}
+            });
+            let row = |status| json!({"id":"org/selected","status":{"value":status}});
+            let sibling = |quantization, status| {
+                json!({
+                    "id": format!("org/selected:{quantization}"),
+                    "source":"cache",
+                    "status":{"value":status}
+                })
+            };
+            for (expected, expected_body, response) in [
+                (get, None, json!({"data":[alias]})),
+                (
+                    get,
+                    None,
+                    json!({"data":[sibling("Q4_K_M", "downloading")]}),
+                ),
+                (get, None, json!({"data":[sibling("Q8_0", "unloaded")]})),
+                (get, None, json!({"data":[sibling("Q4_K_M", "unloaded")]})),
+                (get, None, json!({"data":[row("loaded")]})),
+                (get, None, json!({"data":[row("incomplete")]})),
+                (get, None, json!({"data":[row("downloading")]})),
+                (
+                    "POST /router/models/unload HTTP/1.1",
+                    Some(json!({"model":"org/selected"})),
+                    json!({}),
+                ),
+                (get, None, json!({"data":[row("incomplete")]})),
+                (
+                    get,
+                    None,
+                    json!({"data":[sibling("Q4_K_M", "downloading")]}),
+                ),
+                (get, None, json!({"data":[sibling("Q4_K_M", "unloaded")]})),
+                (get, None, json!({"data":[sibling("Q4_K_M", "unloaded")]})),
+            ] {
+                let (stream, request, body) = download_request(&listener).await;
+                assert_eq!((request.as_str(), body), (expected, expected_body));
+                download_reply(stream, "200 OK", &response).await;
+            }
+        });
+        let client = Client::builder().no_proxy().build().unwrap();
+        let router = RouterModels::new(&client, &root, Some("fixture"));
+        let (_events, observed) = tokio::sync::watch::channel(DownloadEvents::default());
+
+        let previous = PreviousQuantizations::from([("Q8_0".into(), PriorQuantization::Existing)]);
+        for _ in 0..3 {
+            let result = router
+                .pause_download("org/selected", TIMEOUT, &observed, &previous)
+                .await;
+            assert!(
+                matches!(result, Err(Error::Model(message)) if message.contains("exact model ID"))
+            );
+        }
+        for expected in [
+            DownloadOutcome::Downloaded,
+            DownloadOutcome::Downloaded,
+            DownloadOutcome::Incomplete,
+            DownloadOutcome::Stopped,
+        ] {
+            let result = router
+                .pause_download("org/selected", TIMEOUT, &observed, &previous)
+                .await
+                .unwrap();
+            assert_eq!(result, expected);
+        }
+        let explicit = "org/selected:q4_k_m";
+        for before in [
+            PreviousQuantizations::new(),
+            PreviousQuantizations::from([("Q4_K_M".into(), PriorQuantization::Existing)]),
+        ] {
+            let result = router
+                .pause_download(explicit, TIMEOUT, &observed, &before)
+                .await;
+            assert!(
+                matches!(result, Err(Error::Model(message)) if message.contains("exact model ID"))
+            );
+        }
+        assert_eq!(
+            router
+                .pause_download(explicit, TIMEOUT, &observed, &PreviousQuantizations::new())
+                .await
+                .unwrap(),
+            DownloadOutcome::Downloaded
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn incomplete_download_without_sse_never_completes() {
+        check_incomplete_download("org/selected", json!({"data":[]})).await;
+    }
+
+    #[tokio::test]
+    async fn unchanged_uppercase_cache_without_sse_never_confirms_a_new_download() {
+        let initial = json!({"data":[
+            {"id":"org/selected:Q4_K_M","source":"cache","status":{"value":"unloaded"}}
+        ]});
+        check_incomplete_download("org/selected:q4_k_m", initial).await;
+    }
+
+    async fn check_incomplete_download(id: &'static str, initial: Value) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let root =
+            Url::parse(&format!("http://{}/router", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, request, body) = download_request(&listener).await;
+            assert_eq!(
+                (request.as_str(), body),
+                ("GET /router/models HTTP/1.1", None)
+            );
+            download_reply(stream, "200 OK", &initial).await;
+            let mut watch = download_request(&listener).await;
+            let mut start = download_request(&listener).await;
+            if watch.1.starts_with("POST ") {
+                std::mem::swap(&mut watch, &mut start);
+            }
+            assert_eq!(
+                (watch.1.as_str(), watch.2),
+                ("GET /router/models/sse HTTP/1.1", None)
+            );
+            assert_eq!(
+                (start.1.as_str(), start.2),
+                ("POST /router/models HTTP/1.1", Some(json!({"model":id})))
+            );
+            download_reply(watch.0, "404 Not Found", &json!({})).await;
+            download_reply(start.0, "200 OK", &json!({})).await;
+            let incomplete = json!({"data":[
+                {"id":id,"status":{"value":"incomplete"}},
+                {"id":"org/other","status":{"value":"loaded"}}
+            ]});
+            let snapshots = if id.contains(':') {
+                vec![&initial, &initial, &incomplete]
+            } else {
+                vec![&incomplete, &incomplete]
+            };
+            for snapshot in snapshots {
+                let (stream, request, body) = download_request(&listener).await;
+                assert_eq!(
+                    (request.as_str(), body),
+                    ("GET /router/models HTTP/1.1", None)
+                );
+                download_reply(stream, "200 OK", snapshot).await;
+            }
+        });
+        let client = Client::builder().no_proxy().build().unwrap();
+        let router = RouterModels::new(&client, &root, Some("fixture"));
+        let (_stop, stopped) = tokio::sync::oneshot::channel();
+        let (progress, _updates) = tokio::sync::watch::channel(String::new());
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            router.download_and_wait(id, TIMEOUT, stopped, &progress),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result, DownloadOutcome::Incomplete);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn polling_confirms_a_new_cached_quantization_after_sse_disconnects() {
+        check_polled_download("org/selected", false).await;
+    }
+
+    #[tokio::test]
+    async fn polling_confirms_a_resumed_bare_repository_after_sse_disconnects() {
+        check_polled_download("org/selected", true).await;
+    }
+
+    #[tokio::test]
+    async fn polling_matches_the_cached_uppercase_tag_after_sse_disconnects() {
+        check_polled_download("org/selected:q4_k_m", false).await;
+    }
+
+    async fn check_polled_download(id: &'static str, resume: bool) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let root =
+            Url::parse(&format!("http://{}/router", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move {
+            let sibling = json!({
+                "id":"org/selected:Q8_0","source":"cache","status":{"value":"unloaded"}
+            });
+            let mut initial = json!({"data":[sibling.clone()]});
+            if resume {
+                initial["data"].as_array_mut().unwrap().push(json!({
+                    "id":"org/selected:Q4_K_M","source":"cache","status":{"value":"incomplete"}
+                }));
+            }
+            let (stream, request, body) = download_request(&listener).await;
+            assert_eq!(
+                (request.as_str(), body),
+                ("GET /router/models HTTP/1.1", None)
+            );
+            download_reply(stream, "200 OK", &initial).await;
+
+            let mut watch = download_request(&listener).await;
+            let mut start = download_request(&listener).await;
+            if watch.1.starts_with("POST ") {
+                std::mem::swap(&mut watch, &mut start);
+            }
+            assert_eq!(
+                (watch.1.as_str(), watch.2),
+                ("GET /router/models/sse HTTP/1.1", None)
+            );
+            assert_eq!(
+                (start.1.as_str(), start.2),
+                ("POST /router/models HTTP/1.1", Some(json!({"model":id})))
+            );
+            // Deliver progress and close before sending a terminal event.
+            let event = format!(
+                "data: {}\n\n",
+                json!({"model":id,"event":"download_progress","data":{}}),
+            );
+            watch.0.get_mut().write_all(format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{event}",
+                event.len(),
+            ).as_bytes()).await.unwrap();
+            drop(watch.0);
+            download_reply(start.0, "200 OK", &json!({"success":true})).await;
+
+            for snapshot in [
+                initial,
+                json!({"data":[sibling.clone(), {
+                    "id":"org/selected:Q4_K_M","source":"cache","status":{"value":"unloaded"}
+                }, {
+                    "id":id,"source":"cache","status":{"value":"downloading"},
+                    "progress":{"weights-1":{"done":10,"total":30},"weights-2":{"done":26,"total":70}}
+                }]}),
+                json!({"data":[sibling, {
+                    "id":"org/selected:Q4_K_M","source":"cache","status":{"value":"unloaded"}
+                }]}),
+            ] {
+                let (stream, request, body) = download_request(&listener).await;
+                assert_eq!(
+                    (request.as_str(), body),
+                    ("GET /router/models HTTP/1.1", None)
+                );
+                download_reply(stream, "200 OK", &snapshot).await;
+            }
+        });
+        let client = Client::builder().no_proxy().build().unwrap();
+        let router = RouterModels::new(&client, &root, Some("fixture"));
+        let (_stop, stopped) = tokio::sync::oneshot::channel();
+        let (progress, updates) = tokio::sync::watch::channel("Starting download…".into());
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            router.download_and_wait(id, TIMEOUT, stopped, &progress),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(outcome, DownloadOutcome::Downloaded);
+        assert_eq!(updates.borrow().as_str(), "36% · 36 / 100 bytes");
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn only_completed_cache_rows_can_match_quantization_casing() {
+        let id = "org/selected:q4_k_m";
+        let cached = "org/selected:Q4_K_M";
+        let row = |id, source, status, failed| json!({"id":id,"source":source,"status":{"value":status,"failed":failed}});
+        let complete = row(cached, "cache", "unloaded", false);
+        for data in [
+            vec![row("Org/selected:Q4_K_M", "cache", "unloaded", false)],
+            vec![row("org/selected:Q8_0", "cache", "unloaded", false)],
+            vec![row(cached, "preset", "unloaded", false)],
+            vec![row(cached, "cache", "unloaded", true)],
+            vec![row(cached, "cache", "downloading", false)],
+            vec![row(cached, "cache", "incomplete", false)],
+            vec![
+                complete.clone(),
+                row("org/selected:Q4_k_m", "cache", "loaded", false),
+            ],
+        ] {
+            let models: Models = serde_json::from_value(json!({"data":data})).unwrap();
+            assert!(!models.has_new_completed_quantization(id, &PreviousQuantizations::new()));
+        }
+        let models: Models = serde_json::from_value(json!({"data":[complete]})).unwrap();
+        assert!(
+            models.has_new_completed_quantization(
+                "org/selected:Q4_k_M",
+                &PreviousQuantizations::new()
+            )
+        );
+        for (initial, expected) in [
+            (complete, false),
+            (row("org/selected:Q4_k_M", "cache", "loaded", false), false),
+            (row(cached, "cache", "incomplete", false), true),
+            (row(cached, "cache", "downloading", false), true),
+            (row("org/selected:Q8_0", "cache", "unloaded", false), true),
+        ] {
+            let before: Models = serde_json::from_value(json!({"data":[initial]})).unwrap();
+            assert_eq!(
+                models.has_new_completed_quantization(id, &before.previous_quantizations(id)),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_completion_requires_a_unique_new_completed_cache_row() {
+        let row = |id, source, status, failed| json!({"id":id,"source":source,"status":{"value":status,"failed":failed}});
+        let previous = PreviousQuantizations::from([("Q8_0".into(), PriorQuantization::Existing)]);
+        let existing = row("org/selected:Q8_0", "cache", "unloaded", false);
+        let completed = row("org/selected:Q4_K_M", "cache", "unloaded", false);
+        for (data, expected) in [
+            (vec![existing.clone()], false),
+            (
+                vec![row("org/selected-other:Q4", "cache", "unloaded", false)],
+                false,
+            ),
+            (
+                vec![row("org/selected:", "cache", "unloaded", false)],
+                false,
+            ),
+            (
+                vec![row("org/selected:Q4", "preset", "unloaded", false)],
+                false,
+            ),
+            (
+                vec![row("org/selected:Q4", "cache", "unloaded", true)],
+                false,
+            ),
+            (
+                vec![row("org/selected:Q4", "cache", "incomplete", false)],
+                false,
+            ),
+            (
+                vec![
+                    completed.clone(),
+                    row("org/selected:Q5", "cache", "unloaded", false),
+                ],
+                false,
+            ),
+            (
+                vec![
+                    completed.clone(),
+                    row("org/selected:Q5", "cache", "downloading", false),
+                ],
+                false,
+            ),
+            (vec![completed, existing], true),
+        ] {
+            let models: Models = serde_json::from_value(json!({"data":data})).unwrap();
+            assert_eq!(
+                models.has_new_completed_quantization("org/selected", &previous),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn bare_download_counts_a_resumed_tag_but_ignores_unchanged_partial_siblings() {
+        let id = "org/selected";
+        let row = |tag, status| {
+            json!({
+                "id":format!("{id}:{tag}"),"source":"cache","status":{"value":status}
+            })
+        };
+        let partial = row("Q4_K_M", "incomplete");
+        let before: Models = serde_json::from_value(json!({"data":[
+            partial, row("Q8_0", "downloading"), row("q6_k", "unloaded")
+        ]}))
+        .unwrap();
+        let previous = before.previous_quantizations(id);
+        let completed = row("Q4_K_M", "unloaded");
+        let fresh = row("Q5_K_M", "loaded");
+        for (data, expected) in [
+            (vec![partial.clone()], false),
+            (vec![row("Q8_0", "unloaded")], false),
+            (vec![row("Q6_K", "unloaded")], false),
+            (vec![row("Q4_K_M", "downloading")], false),
+            (vec![completed.clone()], true),
+            (vec![partial, fresh.clone()], true),
+            (vec![completed, fresh], false),
+        ] {
+            let models: Models = serde_json::from_value(json!({"data":data})).unwrap();
+            assert_eq!(
+                models.has_new_completed_quantization(id, &previous),
+                expected
+            );
+        }
+    }
+
     #[test]
     fn related_cache_rows_share_preset_source_labels() {
         let preset = "large-preset".repeat(2_048);
@@ -889,7 +1620,10 @@ mod tests {
         done.send(()).unwrap();
         assert!(fixture.await.unwrap() >= 3, "expected a poll and a refresh");
         let feedback = catalog.feedback.unwrap().unwrap_err().to_string();
-        assert!(feedback.contains("router operation timed out"), "{feedback}");
+        assert!(
+            feedback.contains("router operation timed out"),
+            "{feedback}"
+        );
         assert!(feedback.contains("may still finish"), "{feedback}");
         assert_eq!(catalog.rows[0].id, "fixture-model");
         assert_eq!(catalog.rows[0].status, "loaded");

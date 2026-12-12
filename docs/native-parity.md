@@ -7268,12 +7268,41 @@ finish an accepted operation. Router failure status and exit codes appear in
 the picker. **Refresh status** and **Retry** fetch a fresh catalog. Escape
 before confirmation returns to the catalog. During a request it stops
 waiting locally. The native picker keeps its refresh, retry, and stop
-controls independent of the selected chat model. External download
-management and template-based thinking discovery remain separate.
+controls independent of the selected chat model.
 
-Like Pi, the explicit command can contact the router in offline mode.
-Plain HTTP loopback requests connect directly. HTTPS requests use the
-configured proxy settings. Redirects are disabled.
+**Download GGUF by repository** accepts `owner/repo` or
+`owner/repo:quant`. **Search Hugging Face** submits a public GGUF search
+and opens the selected repository in the same editable input. A separate
+confirmation starts the router download with `POST /models` and the exact
+model ID. The picker follows selected-model SSE events and polls catalog status.
+Catalog polls update the displayed progress when the router provides it.
+Workbench records the catalog before starting the download and reloads it on
+completion. If a bare repository ID disappears, a single newly completed
+cache row for that repository can confirm completion. This includes a
+previously incomplete quantization that finished after the download resumed.
+An unchanged partial file or a sibling already downloading before the request
+cannot confirm it. For an explicit quantization, the repository must match
+exactly and the tag can differ in letter case.
+Only a single matching cache entry that became complete after the request
+can confirm a missing ID. Requests and SSE events use the original model ID.
+Escape opens a stop confirmation for the current download. Workbench checks
+the exact model ID in a fresh catalog and sends `POST /models/unload` only
+while that row is `downloading`.
+The router retains partial files when it pauses a download. Workbench
+recognizes the stopped SSE result or the `incomplete` row after a confirmed
+stop. An `incomplete` row on its own is reported as incomplete.
+
+The router uses its own Hub access to fetch files. The optional `HF_TOKEN`
+environment value authenticates search on `https://huggingface.co` and stays
+separate from router credentials. Native search runs on submit. Live search
+as you type, Hub token file discovery, repository details, quantization
+recommendations and sizes, and gated-repository prompts remain upstream-only.
+Enter a known quantization in the repository field. Template-based thinking
+discovery also remains separate.
+
+Like Pi, the explicit command can contact the router in offline mode. Public
+Hub searches require online mode. Plain HTTP loopback requests connect directly.
+HTTPS requests use the configured proxy settings. Redirects are disabled.
 
 [llama.cpp router API](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md#router-mode)
 

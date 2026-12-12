@@ -729,6 +729,7 @@ impl RegularState {
 }
 
 enum LocalEditor {
+    LlamaHubInput { search: bool },
     Setting(String),
     BranchSummary(u64),
     ProviderKey(super::Provider),
@@ -8901,6 +8902,9 @@ pub(super) async fn run(
                     match dialog.input(key, &keys) {
                         Some(pi_rs::UiResponse::Text(text)) => {
                             let result = match &mut editor {
+                                LocalEditor::LlamaHubInput { search } => {
+                                    view.llama.submit_input(&args, &mut view.picker, &text, *search)
+                                }
                                 LocalEditor::Setting(name) => serde_json::from_str(&text)
                                     .map_err(Error::from)
                                     .and_then(|value| {
@@ -9219,6 +9223,27 @@ pub(super) async fn run(
                         }
                         Input::Select(selection) => {
                             view.tree_confirmation = None;
+                            match selection {
+                                Selection::LlamaDownloadInput | Selection::LlamaSearch => {
+                                    view.picker = Some(picker);
+                                    llama::edit(
+                                        &mut view,
+                                        matches!(selection, Selection::LlamaSearch),
+                                        None,
+                                    );
+                                    continue;
+                                }
+                                Selection::LlamaSearchResult(id) => {
+                                    view.picker = Some(picker);
+                                    llama::edit(&mut view, false, Some(id));
+                                    continue;
+                                }
+                                Selection::LlamaStopDownload => {
+                                    view.llama.confirm_stop(&mut view.picker, picker);
+                                    continue;
+                                }
+                                _ => {}
+                            }
                             if let Selection::LlamaStatus {
                                 id,
                                 action: Some(action),
@@ -12056,6 +12081,12 @@ fn select(
             view.llama.start(args, &mut view.picker, Some((action, id)));
         }
         Selection::CancelLlamaChange => view.llama.back(&mut view.picker),
+        Selection::ConfirmLlamaDownload(id) => view.llama.download(args, &mut view.picker, id),
+        Selection::ConfirmLlamaStopDownload => view.llama.stop_download(&mut view.picker),
+        Selection::LlamaDownloadInput
+        | Selection::LlamaSearch
+        | Selection::LlamaSearchResult(_)
+        | Selection::LlamaStopDownload => {}
         Selection::RenameSession(path, name) => {
             let path = args.canonical_resume_path(path);
             let mut session = open_picker_session(args, &path)?;
