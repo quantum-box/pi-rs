@@ -132,6 +132,8 @@ jobs:
           cmd-format: rustup run stable {0}
           key: terminal-libtest
       - name: Compare terminal runner with stable libtest
+        env:
+          CARGO_BUILD_BUILD_DIR: ${{ github.workspace }}/target/terminal-intermediates
         run: cargo +stable test --locked -p pi-rs-workbench --test terminal -- terminal_runner_ --test-threads=1
 
   tauri-sdk-fixture:
