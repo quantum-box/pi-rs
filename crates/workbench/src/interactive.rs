@@ -700,6 +700,13 @@ struct RegularLayout {
     output: TranscriptOptions<'static>,
     code_block_indent: String,
 }
+
+struct RegularOverlay {
+    widgets: Vec<Line>,
+    rows: Vec<Line>,
+    cursor: Option<(usize, usize)>,
+}
+
 #[derive(Default)]
 struct RegularState {
     committed: usize,
@@ -5819,6 +5826,51 @@ render_call_id: None,
         Ok(())
     }
 
+    fn regular_overlay(
+        &self,
+        theme: &Theme,
+        width: usize,
+        dialog_height: usize,
+        terminal_height: usize,
+        keys: &Keys,
+    ) -> RegularOverlay {
+        if let Some(dialog) = self.dialog() {
+            return RegularOverlay {
+                widgets: Vec::new(),
+                rows: dialog.render(theme, width, dialog_height, keys),
+                cursor: dialog.cursor(width, dialog_height),
+            };
+        }
+
+        let mut widgets = self.widget_lines(theme, width, pi_rs::WidgetPlacement::AboveEditor);
+        let minimum_rows = self.picker.as_ref().map_or(0, Picker::minimum_search_rows);
+        widgets.truncate(dialog_height.saturating_sub(minimum_rows));
+        let keep = dialog_height - widgets.len();
+        let (rows, cursor) = if let Some(picker) = &self.picker {
+            let picker_height = if minimum_rows > 0 || picker.is_session_picker() {
+                keep
+            } else {
+                dialog_height
+            };
+            let mut rows =
+                picker.render_in_terminal(theme, width, picker_height, terminal_height, keys);
+            let clipped = rows.len().saturating_sub(keep);
+            rows.drain(..clipped);
+            let cursor = picker
+                .input_cursor(width, picker_height)
+                .and_then(|(row, column)| row.checked_sub(clipped).map(|row| (row, column)))
+                .filter(|(row, _)| *row < keep);
+            (rows, cursor)
+        } else {
+            (Vec::new(), None)
+        };
+        RegularOverlay {
+            widgets,
+            rows,
+            cursor,
+        }
+    }
+
     fn draw_regular(
         &mut self,
         args: &Cli,
@@ -5920,35 +5972,12 @@ render_call_id: None,
             }
         }
         let dialog_height = height - editor_region - below.len();
-        let mut widgets = if self.dialog().is_some() {
-            Vec::new()
-        } else {
-            self.widget_lines(theme, width, pi_rs::WidgetPlacement::AboveEditor)
-        };
-        widgets.truncate(dialog_height);
+        let RegularOverlay {
+            widgets,
+            rows: overlay,
+            cursor: modal_cursor,
+        } = self.regular_overlay(theme, width, dialog_height, height, keys);
         let keep = dialog_height - widgets.len();
-        let (overlay, modal_cursor) = if let Some(dialog) = self.dialog() {
-            (
-                dialog.render(theme, width, dialog_height, keys),
-                dialog.cursor(width, dialog_height),
-            )
-        } else if let Some(picker) = &self.picker {
-            let picker_height = if picker.is_session_picker() {
-                keep
-            } else {
-                dialog_height
-            };
-            let mut rows = picker.render_in_terminal(theme, width, picker_height, height, keys);
-            let clipped = rows.len().saturating_sub(keep);
-            rows.drain(..clipped);
-            let cursor = picker
-                .input_cursor(width, picker_height)
-                .and_then(|(row, column)| row.checked_sub(clipped).map(|row| (row, column)))
-                .filter(|(row, _)| *row < keep);
-            (rows, cursor)
-        } else {
-            (Vec::new(), None)
-        };
         let mut hidden = active.len().saturating_sub(keep);
         // Compare against the untrimmed rows: offscreen Markdown changes still
         // need a redraw, even if the editor now leaves more room for the body.
@@ -18592,6 +18621,75 @@ exit {exit}
         assert!(view.clear_extension_chrome());
         assert!(view.extension_chrome.header.is_none());
         assert!(!view.clear_extension_chrome());
+    }
+
+    #[test]
+    fn regular_resume_picker_reserves_rows_before_widgets() {
+        use super::*;
+
+        let theme = Theme::system();
+        let keys = Keys::default();
+        let mut picker = Picker::sessions(
+            ["test-first", "test-second"]
+                .into_iter()
+                .map(|label| Item {
+                    label: label.into(),
+                    selection: Selection::Resume(PathBuf::from(format!("{label}.jsonl"))),
+                })
+                .collect(),
+            PathBuf::from("active.jsonl"),
+            Default::default(),
+        );
+        picker.paste("test");
+        picker.input(keys.first_binding("tui.select.down").unwrap(), &keys);
+        picker.input(keys.first_binding("tui.editor.cursorLeft").unwrap(), &keys);
+        let mut view = View {
+            picker: Some(picker),
+            ..Default::default()
+        };
+        assert!(
+            view.ui_request(&json!({
+                "id": uuid::Uuid::new_v4(), "method": "setWidget", "widgetKey": "fixture",
+                "widgetLines": ["widget one", "widget two", "widget three"],
+                "widgetPlacement": "aboveEditor",
+            }))
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(
+            view.widget_lines(&theme, 16, pi_rs::WidgetPlacement::AboveEditor)
+                .len(),
+            3
+        );
+
+        for height in [2, 3, 4] {
+            let RegularOverlay {
+                widgets,
+                mut rows,
+                cursor,
+            } = view.regular_overlay(&theme, 16, height, 7, &keys);
+            assert_eq!(widgets.len(), height - 2);
+            assert_eq!(rows.len(), 2);
+            assert_eq!(cursor, Some((0, 3)));
+            rows[0].mark_cursor(3);
+            assert!(
+                rows[0]
+                    .spans
+                    .iter()
+                    .any(|span| span.inverse && span.text == "t")
+            );
+            assert_eq!(rows[1].background, Some(theme.color("selectedBg")));
+            assert!(
+                rows[1]
+                    .spans
+                    .iter()
+                    .any(|span| span.text.contains("test-second"))
+            );
+        }
+        assert!(matches!(
+            view.picker.as_mut().unwrap().input(keys.first_binding("tui.select.confirm").unwrap(), &keys),
+            Input::Select(Selection::Resume(path)) if path == PathBuf::from("test-second.jsonl")
+        ));
     }
 
     #[test]

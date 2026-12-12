@@ -730,6 +730,18 @@ impl Picker {
         self.active_session.is_some()
     }
 
+    fn is_model_picker(&self) -> bool {
+        self.model_presentation.is_some() && self.model_scope.is_none()
+    }
+
+    pub(crate) fn minimum_search_rows(&self) -> usize {
+        if self.session_action.is_none() && (self.is_session_picker() || self.is_model_picker()) {
+            2
+        } else {
+            0
+        }
+    }
+
     pub fn set_session_documents(
         &mut self,
         documents: std::collections::BTreeMap<PathBuf, super::session_search::Document>,
@@ -1051,10 +1063,7 @@ impl Picker {
         {
             return input;
         }
-        if self.model_presentation.is_some()
-            && self.model_scope.is_none()
-            && keys.matches("tui.input.tab", key)
-        {
+        if self.is_model_picker() && keys.matches("tui.input.tab", key) {
             self.toggle_model_picker_scope();
             return Input::Continue;
         }
@@ -1481,11 +1490,7 @@ impl Picker {
         let (prefix, editor) = self.input_field()?;
         let text = InputText::new(editor);
         if width.saturating_sub(text_width(&prefix)) < text.minimum_width().max(2) {
-            let minimum = if self.is_session_picker() && self.session_action.is_none() {
-                2
-            } else {
-                1
-            };
+            let minimum = self.minimum_search_rows().max(1);
             let title =
                 (height > minimum).then(|| clip_completion(prefix.trim_end_matches(" · "), width));
             let (input, cursor) = text.window("", width);
@@ -1531,7 +1536,8 @@ impl Picker {
         keys: &Keys,
     ) -> Vec<Line> {
         let sessions = self.is_session_picker();
-        if sessions && height == 0 {
+        let reserve_search = self.minimum_search_rows() > 0;
+        if height == 0 && (sessions || reserve_search) {
             self.mouse_layout.set((0, 0, 0, 0));
             return Vec::new();
         }
@@ -1664,14 +1670,19 @@ impl Picker {
                 prefixes[row.index] = row.prefix;
             }
         }
-        // A short session picker needs room for the query and result rows before its hints.
+        // Keep the focused query and a result visible before spending rows on feedback or hints.
         let room = height.saturating_sub(items_row);
-        let feedback = self.feedback.as_ref().filter(|_| !sessions || room > 1);
-        let minimum_session_rows = items.len().clamp(1, 2);
-        let session_hints = room
-            .saturating_sub(minimum_session_rows + usize::from(feedback.is_some()))
-            .min(2);
-        let hints = if sessions { session_hints } else { 2 };
+        let feedback = self
+            .feedback
+            .as_ref()
+            .filter(|_| !reserve_search || room > 1);
+        let minimum_results = if sessions { items.len().clamp(1, 2) } else { 1 };
+        let hints = if reserve_search {
+            room.saturating_sub(minimum_results + usize::from(feedback.is_some()))
+                .min(2)
+        } else {
+            2
+        };
         let mut available = room
             .saturating_sub(hints + usize::from(feedback.is_some()) + description_lines.len())
             .max(1);
@@ -1683,7 +1694,7 @@ impl Picker {
         }
         const SETTINGS_MAX_ROWS: usize = 10;
         let scrolling = (settings && items.len() > available.min(SETTINGS_MAX_ROWS))
-            || (sessions && items.len() > available && available > minimum_session_rows);
+            || (sessions && items.len() > available && available > minimum_results);
         if scrolling {
             available = available.saturating_sub(1).max(1);
         }
@@ -1926,7 +1937,7 @@ impl Picker {
             };
             lines.push(Line::themed(message, theme, role));
         }
-        if sessions && session_hints == 2 {
+        if sessions && hints == 2 {
             lines.push(Line::themed(
                 &format!(
                     "{} · {} · Tab scope · Ctrl+N named · Ctrl+P paths",
@@ -2020,7 +2031,7 @@ impl Picker {
                 hint("tui.select.cancel"),
             )
         };
-        if !sessions || session_hints > 0 {
+        if !reserve_search || hints > 0 {
             lines.push(Line::themed(&hint, theme, "dim"));
         }
         lines
@@ -3116,6 +3127,45 @@ mod tests {
                     .iter()
                     .any(|span| span.text.contains("(2/2)") || span.text.contains("Tab scope"))
             }));
+        }
+    }
+
+    #[test]
+    fn short_model_picker_prioritizes_search_and_selection_over_feedback() {
+        let keys = Keys::default();
+        let theme = Theme::system();
+        let mut picker = Picker::select_models(vec![], Default::default(), "scop".into())
+            .with_model_picker_scope(
+                vec!["ollama/scoped-only".into()],
+                "ollama/scoped-only".into(),
+            );
+        picker.show_feedback(Err("catalog offline".into()));
+        picker.input(keys::parse("left").unwrap(), &keys);
+
+        for height in [2, 3, 4] {
+            let mut rows = picker.render_in_terminal(&theme, 16, height, 7, &keys);
+            assert_eq!(rows.len(), height);
+            let (row, column) = picker.input_cursor(16, height).unwrap();
+            rows[row].mark_cursor(column);
+            assert!(
+                rows[row]
+                    .spans
+                    .iter()
+                    .any(|span| span.inverse && span.text == "p")
+            );
+            assert_eq!(rows[row + 1].background, Some(theme.color("selectedBg")));
+            assert!(
+                rows[row + 1]
+                    .spans
+                    .iter()
+                    .any(|span| span.text == "scoped-only")
+            );
+            assert_eq!(
+                rows.iter().any(|line| line.spans.iter().any(|span| {
+                    span.text == "catalog offline" && span.color == theme.color("error")
+                })),
+                height == 4
+            );
         }
     }
 
