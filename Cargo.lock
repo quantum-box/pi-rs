@@ -3150,6 +3150,7 @@ dependencies = [
  "aws-smithy-http-client",
  "aws-smithy-runtime-api",
  "base64 0.22.1",
+ "cap-std",
  "chrono",
  "clap",
  "crossterm",
