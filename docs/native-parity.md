@@ -9019,10 +9019,17 @@ direct and package resources. An identical path found through more than one
 grant is loaded at its first position. Separate files with the same name
 follow the existing collision rules. Grants include symlink targets.
 
-Upstream Pi extends the default loader with the paths returned by the active
-extension runner and rebuilds the prompt. Native SDK hosts authorize paths,
-keep the transient provenance and apply the new snapshot themselves.
-[Pinned Pi resource discovery](https://github.com/earendil-works/pi/blob/0483b4a8b3fb5188731ffc6c953a319cb372638a/packages/coding-agent/src/core/agent-session.ts#L3517-L3558)
+Upstream Pi extends the default loader with paths from the active extension
+runner, annotates the loaded resources with source information and rebuilds
+the prompt. Native SDK hosts authorize paths and apply the new snapshot.
+`ResourceFactory::load_with_resource_provenance` returns the snapshot and
+ordered records for its loaded skills, templates and themes. Each record
+identifies the loaded file and the winning direct or approved extension
+grant, including the directory when a scan found the file. The original
+selection order and collision rules apply. This API reports loaded files
+from direct and extension grants. Package path provenance and executable
+candidate discovery remain separate.
+[Pinned Pi resource loader](https://github.com/earendil-works/pi/blob/82edea440bb6a49224ea92cad8bf2fdd1caee2f1/packages/coding-agent/src/core/resource-loader.ts#L888)
 
 ### Combined native SDK resource snapshots
 

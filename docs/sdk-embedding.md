@@ -712,9 +712,11 @@ identities. The host supplies the workspace and approval policy.
 let reported = session.discover_extension_resources(&event).await?;
 let discovered = resolve_extension_resources(&event, &reported, home.as_deref())?;
 let approved = approve_discovered_resources(discovered.candidates);
-let (grants, theme_directories) =
-    direct_grants.with_extension_grants(&direct_theme_directories, &approved);
-let snapshot = factory.load_with_theme_directories(&grants, &theme_directories)?;
+let (snapshot, loaded) = factory.load_with_resource_provenance(
+    &direct_grants,
+    &direct_theme_directories,
+    &approved,
+)?;
 ```
 
 Import `resolve_extension_resources` and the approval types from
@@ -722,15 +724,28 @@ Import `resolve_extension_resources` and the approval types from
 the approval step before any resource is opened. Each approved
 `ExtensionResourceGrant` records a candidate and the file or directory
 access the host selected. Review directory scans and symlink targets using
-the same policy as direct grants. Keep the approved proposals with the
-snapshot if the app displays extension provenance. Use the combined grants
-with the normal package-aware factory when the profile also loads packages.
+the same policy as direct grants.
+
+`loaded` contains each successfully loaded skill, prompt template and theme
+in that order, with the same order as the snapshot within each kind. Each
+entry carries the loaded name and file path plus the host file or directory
+grant, or the approved extension grant with its ID and any source path.
+Exact-file grants come before directory scans. Within each kind and
+access mode, host grants come first. The first grant that selects a path
+supplies its origin. A skill skipped by the loader has no entry. An empty
+template that loads successfully is included. Duplicate-name and validation
+errors still reject the snapshot.
+
+For a profile that also loads packages, use `with_extension_grants` with
+the package-aware factory. Its path provenance describes the inputs to the
+loaders. Loaded-file provenance above applies to direct host and approved
+extension grants.
 
 Rebuild approvals from the current discovery result on reload. Prepare the
 replacement snapshot off the UI thread. Under the app's session lock, confirm
 the session and settings revision still match before applying the replacement
-prompt and publishing the snapshot. A failed resource load leaves the
-previous snapshot usable.
+prompt and publishing the snapshot with its loaded-file records. A failed
+resource load leaves the previous snapshot usable.
 
 ## Native HTML export
 
