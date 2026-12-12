@@ -1,5 +1,6 @@
 //! Native extension dialogs use the same editor and keybindings as the prompt.
 use super::{
+    cell_width::text_width,
     editor::Editor,
     keys::{self, Keys},
     render::{Line, Span, wrap},
@@ -9,7 +10,6 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use pi_rs::{Error, Result, UiRequest, UiResponse};
 use std::borrow::Cow;
 use std::cell::Cell;
-use unicode_width::UnicodeWidthStr;
 use uuid::Uuid;
 
 pub struct Dialog {
@@ -315,7 +315,7 @@ impl Dialog {
             .map_or(0, |line| {
                 line.spans
                     .iter()
-                    .map(|span| UnicodeWidthStr::width(span.text.as_str()))
+                    .map(|span| text_width(&span.text))
                     .sum::<usize>()
             })
             .min(width.saturating_sub(1));
