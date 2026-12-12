@@ -798,10 +798,11 @@ mod tests {
     #[tokio::test]
     async fn router_change_times_out_while_successful_polls_remain_nonterminal() {
         use clap::Parser;
+        use std::io::ErrorKind::{ConnectionAborted, ConnectionReset};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let root = Url::parse(&format!("http://{}/prefix", listener.local_addr().unwrap()))
-            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let root = Url::parse(&format!("http://{address}/prefix")).unwrap();
         let (done, mut finished) = tokio::sync::oneshot::channel();
         let fixture = tokio::spawn(async move {
             let mut requests = 0;
@@ -812,7 +813,19 @@ mod tests {
                 };
                 let mut stream = BufReader::new(stream);
                 let mut line = String::new();
-                stream.read_line(&mut line).await.unwrap();
+                // The deadline can drop a later poll between connect and its first byte.
+                // Keep serving the refresh without counting that socket as a request.
+                match stream.read_line(&mut line).await {
+                    Ok(0) if requests >= 2 => continue,
+                    Err(error)
+                        if requests >= 2
+                            && line.is_empty()
+                            && matches!(error.kind(), ConnectionAborted | ConnectionReset) =>
+                    {
+                        continue;
+                    }
+                    result => assert_ne!(result.unwrap(), 0),
+                }
                 let (route, response) = if requests == 0 {
                     ("POST /prefix/models/unload HTTP/1.1", r#"{"success":true}"#)
                 } else {
@@ -854,6 +867,10 @@ mod tests {
                     .await
                     .unwrap();
                 requests += 1;
+                if requests == 2 {
+                    // Exercise a poll cancelled after connect, before its GET reaches the router.
+                    drop(tokio::net::TcpStream::connect(address).await.unwrap());
+                }
             }
         });
 
