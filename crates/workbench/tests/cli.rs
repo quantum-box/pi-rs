@@ -4062,13 +4062,23 @@ fn rpc_input_hooks_receive_empty_and_whitespace_messages() {
         &extension,
         r##"#!/usr/bin/env python3
 import json, os, sys
-request = json.load(sys.stdin)
+duplex = '--pi-rs-extension-v1' not in sys.argv
+frame = json.loads(sys.stdin.readline()) if duplex else None
+request = frame['request'] if duplex else json.load(sys.stdin)
 if request['type'] == 'describe':
-    result = {'id':'empty-input', 'dependencies':[], 'commands':[], 'tools':[], 'input_hook':True}
+    result = {'id':'empty-input', 'dependencies':[], 'commands':[], 'tools':[], 'input_hook':True, 'input_hook_host_calls':True}
 elif request['type'] == 'input':
     event = request['event']
     with open(os.path.join(os.environ['PI_RS_HOME'], 'input-events.jsonl'), 'a') as log:
         log.write(json.dumps(event) + '\n')
+    if event['text'] == '':
+        assert frame['has_usage_records']
+        usage = {'input':1,'output':0,'cacheRead':0,'cacheWrite':0,'totalTokens':1,
+                 'cost':{'input':0,'output':0,'cacheRead':0,'cacheWrite':0,'total':0}}
+        record = {'kind':'input','provider':'fixture','model':'child',
+                  'note':event.get('streamingBehavior', 'idle'),'usage':usage}
+        print(json.dumps({'type':'append_usage','record':record}),flush=True)
+        assert json.loads(sys.stdin.readline()) == {'Ok':None}
     if event['text'] in ('', ' '):
         result = {'action':'handled'}
     elif event['text'] in ('\t', '\n'):
@@ -4079,7 +4089,7 @@ elif request['type'] in ('context', 'before_request'):
     result = request['request']
 else:
     result = None
-print(json.dumps({'version':1, 'response':{'Ok':result}}))
+print(json.dumps({'type':'complete','response':{'Ok':result}} if duplex else {'version':1,'response':{'Ok':result}}))
 "##,
     )
     .unwrap();
@@ -4097,12 +4107,14 @@ print(json.dumps({'version':1, 'response':{'Ok':result}}))
         Some(server_stop.0.clone()),
     );
     let mut release = ReleaseOnDrop(Some(release));
+    let path = root.path().join("session.jsonl");
     let mut child = KillOnDrop(Some(
         Command::new(env!("CARGO_BIN_EXE_pi"))
             .current_dir(root.path())
             .env("PI_RS_HOME", root.path())
+            .arg("--session")
+            .arg(&path)
             .args([
-                "--no-session",
                 "--no-mcp",
                 "--no-trust",
                 "--endpoint",
@@ -4267,6 +4279,27 @@ print(json.dumps({'version':1, 'response':{'Ok':result}}))
         ["", " ", "\t", "", "", "", "", "\n", "  ", "", ""]
     );
     assert!(events.iter().all(|event| event["source"] == "rpc"));
+    let session = Session::open_existing(&path).unwrap();
+    let notes: Vec<_> = session
+        .records()
+        .iter()
+        .filter_map(|entry| match &entry.event {
+            pi_rs::Event::UsageRecorded { record } => record.note.as_deref(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        notes,
+        [
+            "idle",
+            "steer",
+            "follow_up",
+            "steer",
+            "follow_up",
+            "idle",
+            "idle"
+        ]
+    );
 }
 
 #[cfg(unix)]
@@ -5131,21 +5164,32 @@ fn rpc_notifies_native_extensions_of_actual_model_and_thinking_changes() {
     let extension = directory.path().join("selection.py");
     std::fs::write(&extension, r##"#!/usr/bin/env python3
 import json, os, socket, sys
-request = json.load(sys.stdin)
+duplex = '--pi-rs-extension-v1' not in sys.argv
+frame = json.loads(sys.stdin.readline()) if duplex else None
+request = frame['request'] if duplex else json.load(sys.stdin)
 if request['type'] == 'describe':
-    result = {'id':'selection', 'dependencies':[], 'commands':[], 'tools':[], 'lifecycle_hook':True, 'model_selection_hook':True}
+    result = {'id':'selection', 'dependencies':[], 'commands':[], 'tools':[], 'lifecycle_hook':True, 'session_lifecycle_hook':True, 'model_selection_hook':True, 'lifecycle_host_calls':True}
 elif request['type'] == 'lifecycle':
     if request['event']['type'] == 'thinking_level_select' and request['event']['level'] == 'low':
         with socket.create_connection(('127.0.0.1', int(os.environ['SELECTION_GATE_PORT'])), timeout=15) as gate:
             assert gate.recv(1) == b'R'
-    with open(os.path.join(os.environ['PI_RS_HOME'], 'events.jsonl'), 'a') as log:
-        log.write(json.dumps(request['event']) + '\n')
+    note = request['event']['type']
+    if note in ('thinking_level_select', 'model_select', 'session_shutdown'):
+        assert frame['has_usage_records']
+        usage = {'input':1,'output':0,'cacheRead':0,'cacheWrite':0,'totalTokens':1,
+                 'cost':{'input':0,'output':0,'cacheRead':0,'cacheWrite':0,'total':0}}
+        record = {'kind':'lifecycle','provider':'fixture','model':'child','note':note,'usage':usage}
+        print(json.dumps({'type':'append_usage','record':record}),flush=True)
+        assert json.loads(sys.stdin.readline()) == {'Ok':None}
+        with open(os.path.join(os.environ['PI_RS_HOME'], 'events.jsonl'), 'a') as log:
+            log.write(json.dumps(request['event']) + '\n')
     result = None
 else:
     result = None
-print(json.dumps({'version':1, 'response':{'Ok':result}}))
+print(json.dumps({'type':'complete','response':{'Ok':result}} if duplex else {'version':1,'response':{'Ok':result}}))
 "##).unwrap();
     std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = directory.path().join("session.jsonl");
     let mut child = Command::new(env!("CARGO_BIN_EXE_pi"))
         .current_dir(directory.path())
         .env("PI_RS_HOME", directory.path())
@@ -5153,10 +5197,11 @@ print(json.dumps({'version':1, 'response':{'Ok':result}}))
             "SELECTION_GATE_PORT",
             gate.local_addr().unwrap().port().to_string(),
         )
+        .arg("--session")
+        .arg(&path)
         .args([
             "--mode",
             "rpc",
-            "--no-session",
             "--no-mcp",
             "--no-trust",
             "--offline",
@@ -5262,7 +5307,7 @@ print(json.dumps({'version':1, 'response':{'Ok':result}}))
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(events.len(), 4, "{events:?}");
+    assert_eq!(events.len(), 5, "{events:?}");
     assert_eq!(
         events[0],
         json!({"type":"thinking_level_select", "level":"low", "previousLevel":"off"})
@@ -5279,6 +5324,26 @@ print(json.dumps({'version':1, 'response':{'Ok':result}}))
     assert_eq!(events[3]["previousModel"]["id"], "beta");
     assert_eq!(events[3]["model"]["id"], "gamma");
     assert_eq!(events[3]["source"], "set");
+    assert_eq!(events[4]["type"], "session_shutdown");
+    let session = Session::open_existing(&path).unwrap();
+    let notes: Vec<_> = session
+        .records()
+        .iter()
+        .filter_map(|entry| match &entry.event {
+            pi_rs::Event::UsageRecorded { record } => record.note.as_deref(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        notes,
+        [
+            "thinking_level_select",
+            "model_select",
+            "thinking_level_select",
+            "model_select",
+            "session_shutdown",
+        ]
+    );
 }
 
 #[cfg(unix)]

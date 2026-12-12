@@ -134,14 +134,28 @@ impl Processor {
                 .expect("session snapshot")
                 .records
                 .clone();
-            let states = Session::from_records(records)?.extension_states();
+            let (session_id, managed, states) = {
+                let session = Session::from_records(records)?;
+                (session.session_id(), session.host_binding().is_some(), session.extension_states())
+            };
             let event = InputEvent {
                 text: message.input.content,
                 images: message.images,
                 source,
                 streaming_behavior: streaming.then_some(message.input.kind),
             };
-            let Some(prepared) = self.registry.prepare_input(event, &states).await? else {
+            let prepared = if !managed {
+                self.registry.prepare_queued_input(
+                    event,
+                    &states,
+                    self.inputs.clone(),
+                    session_id,
+                    pi_rs::CancellationToken::new(),
+                ).await?
+            } else {
+                self.registry.prepare_input(event, &states).await?
+            };
+            let Some(prepared) = prepared else {
                 return Ok(None);
             };
             message.input.content = prepared.text;
@@ -265,6 +279,7 @@ impl Processor {
         }
         let registry = self.registry.clone();
         let snapshot = self.snapshot.clone();
+        let inputs = self.inputs.clone();
         let timeout = self.lifecycle_timeout;
         let trace = self.trace;
         tokio::spawn(async move {
@@ -278,12 +293,18 @@ impl Processor {
                 let records = snapshot.lock().expect("session snapshot").records.clone();
                 match Session::from_records(records) {
                     Ok(session) if session.host_binding().is_none() => {
-                        pi_rs::notify_extension_lifecycle(
+                        let session_id = session.session_id();
+                        let inputs = &inputs;
+                        pi_rs::notify_extension_lifecycle_with_usage(
                             &registry,
                             pi_rs::LifecycleEvent::SessionInfoChanged { name: Some(name) },
                             &session.extension_states(),
                             timeout,
                             &mut |event| crate::observe(event, trace),
+                            false,
+                            |usage, scope| async move {
+                                AgentInput::request_usage(inputs, usage, Some(session_id), &scope, None).await
+                            },
                         )
                         .await;
                     }

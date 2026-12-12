@@ -9533,6 +9533,48 @@ fn reply_to_control<T>(result: Result<T>, reply: oneshot::Sender<Result<T>>) -> 
     }
 }
 impl AgentInput {
+    /// Ask the owner of the session to commit usage before acknowledging a callback.
+    #[doc(hidden)]
+    pub async fn request_usage(
+        inputs: &tokio::sync::mpsc::Sender<Self>,
+        record: crate::UsageRecord,
+        session_id: Option<Uuid>,
+        run: &CancellationToken,
+        callback: Option<&CancellationToken>,
+    ) -> crate::ExtensionResult<()> {
+        let ended = async {
+            tokio::select! {
+                _ = run.cancelled() => {}
+                _ = async {
+                    if let Some(callback) = callback {
+                        callback.cancelled().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {}
+            }
+        };
+        tokio::pin!(ended);
+        let (reply, response) = tokio::sync::oneshot::channel();
+        let input = Self::AppendUsage {
+            record,
+            session_id,
+            run: run.clone(),
+            callback: callback.cloned(),
+            reply,
+        };
+        tokio::select! {
+            biased;
+            _ = &mut ended => return Err("extension callback has ended".into()),
+            sent = inputs.send(input) => sent.map_err(|_| "session is closed".to_owned())?,
+        }
+        tokio::select! {
+            biased;
+            result = response => result.map_err(|_| "usage recording response lost".to_owned())?.map_err(|error| error.to_string()),
+            _ = &mut ended => Err("extension callback has ended".into()),
+        }
+    }
+
     /// Apply one message or queue control from an embedding application's event loop.
     pub fn apply(self, session: &mut Session, observer: &mut Observer<'_>) -> Result<()> {
         if let AgentInput::EnqueueCustom { message, reply } = self {
@@ -9580,6 +9622,7 @@ pub(crate) fn queue_input(
         }
         AgentInput::AppendUsage {
             record,
+            session_id,
             run,
             callback,
             reply,
@@ -9587,7 +9630,8 @@ pub(crate) fn queue_input(
             if reply.is_closed() {
                 return Ok(());
             }
-            if run.is_cancelled()
+            if session_id.is_some_and(|id| id != session.session_id())
+                || run.is_cancelled()
                 || callback
                     .as_ref()
                     .is_some_and(CancellationToken::is_cancelled)

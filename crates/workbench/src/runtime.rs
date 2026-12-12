@@ -869,16 +869,6 @@ impl Runtime {
         self.refresh_read_image_policy(args);
         Ok(())
     }
-    pub async fn session_lifecycle(
-        &self,
-        args: &Cli,
-        session: &Session,
-        event: pi_rs::LifecycleEvent,
-    ) {
-        self.session_lifecycle_failed(args, session, event, |_| true)
-            .await;
-    }
-
     async fn session_lifecycle_failed(
         &self,
         args: &Cli,

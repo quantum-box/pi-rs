@@ -9437,8 +9437,10 @@ an optional note, and contributes to session statistics and the model
 breakdown across branches. It is excluded from model context and message
 counts. Pi-compatible entry streams expose its `usage` type and report the
 new entry through `entry_appended`. RPC dispatches startup hooks when its first
-worker-backed request starts the worker. The native footer and `/session` include
-totals from all branches, including provider attempts recorded during retries.
+worker-backed request starts the worker. Workbench input hooks can record usage
+for queued inputs, and lifecycle hooks can record usage during model and thinking
+selection or session shutdown. The native footer and `/session` include totals
+from all branches, including provider attempts recorded during retries.
 Native HTML exports show usage for the selected branch. Consecutive `cache_warm` entries
 with the same note share a cache warming notice, including native and imported
 entries. Regular terminal mode starts a new notice once an earlier one is part

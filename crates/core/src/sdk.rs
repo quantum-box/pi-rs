@@ -1430,25 +1430,13 @@ pub struct SessionControl {
     tool_timeout: std::time::Duration,
 }
 
-struct InputMessageHost {
-    classifier: Option<Arc<dyn crate::Classifier>>,
-    input: mpsc::Sender<crate::AgentInput>,
-    run: CancellationToken,
-    callback: Option<CancellationToken>,
-}
-
-impl InputMessageHost {
-    async fn usage_scope_ended(&self) {
-        tokio::select! {
-            _ = self.run.cancelled() => {}
-            _ = async {
-                match &self.callback {
-                    Some(callback) => callback.cancelled().await,
-                    None => std::future::pending().await,
-                }
-            } => {}
-        }
-    }
+pub(crate) struct InputMessageHost {
+    pub(crate) classifier: Option<Arc<dyn crate::Classifier>>,
+    pub(crate) input: mpsc::Sender<crate::AgentInput>,
+    pub(crate) session_id: Option<Uuid>,
+    pub(crate) custom_messages: bool,
+    pub(crate) run: CancellationToken,
+    pub(crate) callback: Option<CancellationToken>,
 }
 
 #[async_trait::async_trait]
@@ -1472,6 +1460,8 @@ impl crate::ToolHost for InputMessageHost {
         Some(Arc::new(Self {
             classifier: self.classifier.clone(),
             input: self.input.clone(),
+            session_id: self.session_id,
+            custom_messages: self.custom_messages,
             run: self.run.clone(),
             callback: Some(lifetime),
         }))
@@ -1486,30 +1476,21 @@ impl crate::ToolHost for InputMessageHost {
                 .is_some_and(CancellationToken::is_cancelled)
     }
     async fn append_usage(&self, record: crate::UsageRecord) -> crate::ExtensionResult<()> {
-        let (reply, response) = tokio::sync::oneshot::channel();
-        let input = crate::AgentInput::AppendUsage {
+        crate::AgentInput::request_usage(
+            &self.input,
             record,
-            run: self.run.clone(),
-            callback: self.callback.clone(),
-            reply,
-        };
-        tokio::select! {
-            biased;
-            _ = self.usage_scope_ended() => return Err("extension callback has ended".into()),
-            sent = self.input.send(input) => sent.map_err(|_| "session is closed".to_owned())?,
-        }
-        tokio::select! {
-            biased;
-            result = response => result.map_err(|_| "usage recording response lost".to_owned())?.map_err(|error| error.to_string()),
-            _ = self.usage_scope_ended() => Err("extension callback has ended".into()),
-        }
+            self.session_id,
+            &self.run,
+            self.callback.as_ref(),
+        )
+        .await
     }
 
     fn tools(&self) -> Vec<crate::ToolSpec> {
         Vec::new()
     }
     fn supports_custom_messages(&self) -> bool {
-        true
+        self.custom_messages
     }
     async fn call(&self, _: &str, _: serde_json::Value) -> crate::Outcome {
         crate::Outcome::Skipped("tool calls unavailable in input hooks".into())
@@ -1519,6 +1500,9 @@ impl crate::ToolHost for InputMessageHost {
         message: crate::CustomMessage,
         delivery: crate::CustomMessageDelivery,
     ) -> crate::ExtensionResult<()> {
+        if !self.supports_custom_messages() {
+            return Err("custom messages are unavailable for this input callback".into());
+        }
         crate::journal::validate_custom_message(&message).map_err(|error| error.to_string())?;
         let delivery = if delivery == crate::CustomMessageDelivery::TriggerTurn {
             crate::CustomMessageDelivery::Steer
@@ -1772,6 +1756,8 @@ impl SessionControl {
                         crate::extension::prepare_input_with_host(&hooks.extensions, event, &hooks.states, Arc::new(InputMessageHost {
                             input: self.input.clone(),
                             classifier: hooks.classifier.clone(),
+                            session_id: None,
+                            custom_messages: true,
                             run: active_token.as_ref().expect("active operation").clone(),
                             callback: None,
                         })).await
@@ -2288,6 +2274,8 @@ impl SessionControl {
                     Arc::new(InputMessageHost {
                         input: self.input.clone(),
                         classifier: registry.classifier.clone(),
+                        session_id: None,
+                        custom_messages: true,
                         run: run.expect("active operation acknowledged rename"),
                         callback: None,
                     })

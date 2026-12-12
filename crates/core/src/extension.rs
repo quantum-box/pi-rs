@@ -3705,6 +3705,27 @@ impl Registry {
         .await?
     }
 
+    /// Run queued input hooks while the owner of the session services usage writes.
+    #[doc(hidden)]
+    pub async fn prepare_queued_input(
+        &self,
+        event: InputEvent,
+        states: &ExtensionStates,
+        inputs: tokio::sync::mpsc::Sender<crate::AgentInput>,
+        session_id: uuid::Uuid,
+        run: CancellationToken,
+    ) -> Result<Option<InputEvent>> {
+        let host = Arc::new(crate::sdk::InputMessageHost {
+            classifier: self.classifier.clone(),
+            input: inputs,
+            session_id: Some(session_id),
+            custom_messages: false,
+            run,
+            callback: None,
+        });
+        self.prepare_input_with_host(event, states, host).await
+    }
+
     pub(crate) async fn prepare_input_with_host(
         &self,
         event: InputEvent,

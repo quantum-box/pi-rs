@@ -434,17 +434,20 @@ type UsageRequest = (
     tokio::sync::oneshot::Sender<crate::ExtensionResult<()>>,
 );
 
-/// Run a frontend startup hook while the caller commits requested usage to its journal.
+/// Deliver a lifecycle event while its caller commits usage through the session owner.
 #[doc(hidden)]
-pub async fn notify_session_start_with_usage(
+pub async fn notify_with_usage<Fut>(
     registry: &Registry,
     event: LifecycleEvent,
     states: &ExtensionStates,
     timeout: Duration,
     observer: &mut Observer<'_>,
     with_ui: bool,
-    mut append: impl FnMut(crate::UsageRecord) -> crate::ExtensionResult<()> + Send,
-) {
+    mut append: impl FnMut(crate::UsageRecord, crate::CancellationToken) -> Fut + Send,
+) -> LifecycleNotificationOutcome
+where
+    Fut: std::future::Future<Output = crate::ExtensionResult<()>> + Send,
+{
     let (sender, mut requests) = tokio::sync::mpsc::channel::<UsageRequest>(32);
     let mut include = |_: &str| true;
     let ui = if with_ui { registry.ui.as_ref() } else { None };
@@ -461,11 +464,17 @@ pub async fn notify_session_start_with_usage(
     loop {
         tokio::select! {
             biased;
-            _ = &mut future => break,
+            outcome = &mut future => return outcome,
             Some((record, scope, reply)) = requests.recv() => {
-                if !reply.is_closed() && !scope.is_cancelled() {
-                    let _ = reply.send(append(record));
+                if reply.is_closed() || scope.is_cancelled() {
+                    continue;
                 }
+                let result = tokio::select! {
+                    biased;
+                    outcome = &mut future => return outcome,
+                    result = append(record, scope) => result,
+                };
+                let _ = reply.send(result);
             }
         }
     }

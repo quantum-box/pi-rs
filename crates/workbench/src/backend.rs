@@ -330,6 +330,7 @@ type AdoptedModel = (Cli, super::image_policy::WorkbenchModel, bool);
 
 struct LiveModelRun {
     id: Uuid,
+    session_id: Uuid,
     args: Cli,
     control: pi_rs::LiveModelControl,
     rpc_adopted: Option<Arc<Mutex<Option<AdoptedModel>>>>,
@@ -341,9 +342,10 @@ struct LiveModelRun {
 }
 
 impl LiveModelRun {
-    fn new(args: &Cli, rpc: bool) -> Self {
+    fn new(args: &Cli, rpc: bool, session_id: Uuid) -> Self {
         Self {
             id: Uuid::new_v4(),
+            session_id,
             args: args.clone(),
             control: pi_rs::LiveModelControl::default(),
             rpc_adopted: rpc.then(|| Arc::new(Mutex::new(None))),
@@ -398,6 +400,13 @@ struct SessionSnapshot {
 }
 
 impl SessionSnapshot {
+    fn session_id(&self) -> Uuid {
+        match self.records[0].event {
+            pi_rs::Event::Created { session_id } => session_id,
+            _ => unreachable!("sessions always start with a creation record"),
+        }
+    }
+
     fn new(records: Vec<pi_rs::Record>, emit_entries: bool) -> Self {
         let mut entries = emit_entries.then(super::rpc_entries::Cursor::default);
         let mut replay = pi_rs::pi_import::StreamVerifier::new();
@@ -1206,7 +1215,9 @@ async fn run_worker(
     let (share_ready, share_receiver) = tokio::sync::watch::channel(false);
     let rpc_selection = (args.mode == Some(super::OutputMode::Rpc)
         && runtime.registry.has_model_selection_hooks())
-    .then(|| RpcSelectionHooks::start(runtime.registry.clone(), args.tool_timeout(), args.trace));
+    .then(|| RpcSelectionHooks::start(
+        runtime.registry.clone(), inputs.clone(), args.tool_timeout(), args.trace,
+    ));
     let rpc_selection_hooks = rpc_selection.as_ref().map(|(hooks, _)| hooks);
     read_requests(
         commands,
@@ -1254,7 +1265,7 @@ async fn run_worker(
         .await;
     }
     super::startup_ready(&mut ready);
-    notify_startup_lifecycle(
+    notify_session_lifecycle(
         &args,
         &runtime,
         &snapshot,
@@ -1350,31 +1361,9 @@ async fn run_worker(
                 input = queued.recv() => match input {
                     Some(input) => {
                         cache.clear(&args.session, "conversation context changed");
-                        let mut replies = Vec::new();
-                        let result = args.open_session().and_then(|mut session| {
-                            if session.host_binding().is_some() { return Err(Error::Session("managed session queue controls require its host".into())); }
-                            refresh_snapshot(&snapshot, &session);
-                            let mut observer = |event: pi_rs::Notification<'_>| observe_snapshot(event, args.trace, &snapshot);
-                            let capacity = queued.max_capacity();
-                            let pending = std::iter::from_fn(|| queued.try_recv().ok()).take(capacity);
-                            let mut starts_run = false;
-                            for input in std::iter::once(input).chain(pending) {
-                                match input {
-                                    AgentInput::Enqueue { message, reply } => {
-                                        let result = AgentInput::from(message).apply(&mut session, &mut observer);
-                                        replies.push((reply, result));
-                                    }
-                                    input => {
-                                        starts_run |= matches!(input, AgentInput::Message(_));
-                                        input.apply(&mut session, &mut observer)?;
-                                    }
-                                }
-                            }
-                            Ok((starts_run && !session.queued_inputs().is_empty(), pending_worker_run(&session)))
-                        });
-                        for (reply, result) in replies {
-                            let _ = reply.send(result);
-                        }
+                        let capacity = queued.max_capacity();
+                        let pending = std::iter::from_fn(|| queued.try_recv().ok()).take(capacity);
+                        let result = apply_idle_inputs(&args, &snapshot, std::iter::once(input).chain(pending));
                         match result {
                             Ok((_, Some(run_id))) => (Request::TriggerCustom { run_id }, false),
                             Ok((true, None)) => (Request::Prompt { content: None, images: vec![], queued_only: true, require_command: false, rpc: false, id: None, rpc_operation: None }, false),
@@ -1478,6 +1467,7 @@ async fn run_worker(
                 notify_session_lifecycle(
                     &args,
                     &runtime,
+                    &snapshot,
                     LifecycleEvent::SessionInfoChanged { name },
                 )
                 .await;
@@ -1494,14 +1484,28 @@ async fn run_worker(
                     LifecycleEvent::ModelSelect { .. } | LifecycleEvent::ThinkingLevelSelect { .. }
                 )
             {
-                let states = session.extension_states();
                 if let Some(hooks) = rpc_selection_hooks {
                     let thinking = matches!(event, LifecycleEvent::ThinkingLevelSelect { .. });
-                    let result = match hooks.enqueue(event, states) {
+                    let result = match hooks.enqueue(event, session.extension_states(), session.session_id()) {
                         Ok(_) if thinking => Ok(()),
-                        Ok(completion) => tokio::select! {
-                            result = completion => result.unwrap_or(Err(Error::Cancelled)),
-                            _ = wait_for_stopping(&stopping) => Err(Error::Cancelled),
+                        Ok(mut completion) => loop {
+                            // A model selection can wait for an earlier thinking callback.
+                            // Keep the idle journal owner draining requests until both settle.
+                            tokio::select! {
+                                result = &mut completion => break result.unwrap_or(Err(Error::Cancelled)),
+                                _ = wait_for_stopping(&stopping) => break Err(Error::Cancelled),
+                                Some(input) = queued.recv() => {
+                                    let capacity = queued.max_capacity();
+                                    let pending = std::iter::from_fn(|| queued.try_recv().ok()).take(capacity);
+                                    match apply_idle_inputs(&args, &snapshot, std::iter::once(input).chain(pending)) {
+                                        Ok((starts_run, trigger)) => {
+                                            continue_queue |= starts_run;
+                                            pending_discovery_trigger = trigger;
+                                        }
+                                        Err(error) => output(json!({"type":"error","message":error.to_string()})),
+                                    }
+                                }
+                            }
                         },
                         Err(error) => Err(error),
                     };
@@ -1512,21 +1516,8 @@ async fn run_worker(
                     output(notification);
                     continue;
                 }
-                let mut observer =
-                    |notification: pi_rs::Notification<'_>| observe(notification, args.trace);
                 tokio::select! {
-                    _ = async {
-                        if args.terminal_managed_worker {
-                            pi_rs::notify_extension_lifecycle_filtered_with_ui(
-                                &runtime.registry, event, &states, args.tool_timeout(),
-                                &mut observer, |_| true,
-                            ).await;
-                        } else {
-                            pi_rs::notify_extension_lifecycle(
-                                &runtime.registry, event, &states, args.tool_timeout(), &mut observer,
-                            ).await;
-                        }
-                    } => (),
+                    _ = notify_session_lifecycle(&args, &runtime, &snapshot, event) => (),
                     _ = wait_for_stopping(&stopping) => (),
                 }
             }
@@ -1553,6 +1544,7 @@ async fn run_worker(
                 notify_session_lifecycle(
                     &args,
                     &runtime,
+                    &snapshot,
                     LifecycleEvent::SessionShutdown {
                         reason: SessionShutdownReason::Resume,
                         target_session_file: Some(session.clone()),
@@ -1582,7 +1574,7 @@ async fn run_worker(
             refresh_snapshot(&snapshot, &args.open_session()?);
             if switched {
                 ui.refresh_themes(&base_theme_paths);
-                notify_startup_lifecycle(
+                notify_session_lifecycle(
                     &args,
                     &runtime,
                     &snapshot,
@@ -1678,6 +1670,7 @@ async fn run_worker(
         let mut agent_preflight = false;
         let mut compact_result = serde_json::Value::Null;
         let cancel = CancellationToken::new();
+        let session_id = snapshot.lock().expect("session snapshot").session_id();
         let (live_model, rpc_operation) = {
             let mut state = active.lock().expect("worker control");
             state.token = Some(cancel.clone());
@@ -1710,7 +1703,7 @@ async fn run_worker(
             }
             state.live_model = (rpc_agent
                 || (args.terminal_managed_worker && matches!(&request, Request::Prompt { .. })))
-            .then(|| LiveModelRun::new(&args, rpc_agent));
+            .then(|| LiveModelRun::new(&args, rpc_agent, session_id));
             if scheduled {
                 state.queued = state.queued.saturating_sub(1);
             }
@@ -2332,7 +2325,7 @@ async fn run_worker(
         if let Request::SessionInfoChanged { session, name } = request
             && session == args.session
         {
-            notify_session_lifecycle(&args, &runtime, LifecycleEvent::SessionInfoChanged { name })
+            notify_session_lifecycle(&args, &runtime, &snapshot, LifecycleEvent::SessionInfoChanged { name })
                 .await;
         }
     }
@@ -2344,7 +2337,21 @@ async fn run_worker(
     }
     if let Some((hooks, task)) = rpc_selection {
         let forced = active.lock().expect("worker control").force_shutdown;
-        hooks.finish(task, forced, &selection_interrupt).await;
+        let finish = hooks.finish(task, forced, &selection_interrupt);
+        tokio::pin!(finish);
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut finish => break,
+                Some(input) = queued.recv() => {
+                    if matches!(input, AgentInput::AppendUsage { .. })
+                        && let Err(error) = apply_idle_inputs(&args, &snapshot, std::iter::once(input))
+                    {
+                        output(json!({"type":"error","message":error.to_string()}));
+                    }
+                }
+            }
+        }
     }
     let (reason, target_session_file) = active
         .lock()
@@ -2355,6 +2362,7 @@ async fn run_worker(
     notify_session_lifecycle(
         &args,
         &runtime,
+        &snapshot,
         LifecycleEvent::SessionShutdown {
             reason,
             target_session_file,
@@ -2380,6 +2388,39 @@ async fn prepare_worker_mcp(
     }
 }
 
+fn apply_idle_inputs(
+    args: &Cli,
+    snapshot: &Mutex<SessionSnapshot>,
+    inputs: impl IntoIterator<Item = AgentInput>,
+) -> Result<(bool, Option<Uuid>)> {
+    let mut replies = Vec::new();
+    let result = args.open_session().and_then(|mut session| {
+        if session.host_binding().is_some() {
+            return Err(Error::Session("managed session queue controls require its host".into()));
+        }
+        refresh_snapshot(snapshot, &session);
+        let mut observer = |event: pi_rs::Notification<'_>| observe_snapshot(event, args.trace, snapshot);
+        let mut starts_run = false;
+        for input in inputs {
+            match input {
+                AgentInput::Enqueue { message, reply } => {
+                    let result = AgentInput::from(message).apply(&mut session, &mut observer);
+                    replies.push((reply, result));
+                }
+                input => {
+                    starts_run |= matches!(input, AgentInput::Message(_));
+                    input.apply(&mut session, &mut observer)?;
+                }
+            }
+        }
+        Ok((starts_run && !session.queued_inputs().is_empty(), pending_worker_run(&session)))
+    });
+    for (reply, result) in replies {
+        let _ = reply.send(result);
+    }
+    result
+}
+
 fn pending_worker_run(session: &Session) -> Option<Uuid> {
     if session.host_binding().is_some() {
         return None;
@@ -2390,15 +2431,23 @@ fn pending_worker_run(session: &Session) -> Option<Uuid> {
         .or_else(|| session.pending_custom_trigger())
 }
 
-async fn notify_startup_lifecycle(
+async fn notify_session_lifecycle(
     args: &Cli,
     runtime: &runtime::Runtime,
     snapshot: &Mutex<SessionSnapshot>,
     event: LifecycleEvent,
 ) {
-    if !runtime.registry.has_session_lifecycle_hooks() {
+    let selection = matches!(event, LifecycleEvent::ModelSelect { .. } | LifecycleEvent::ThinkingLevelSelect { .. });
+    let has_hooks = if selection {
+        runtime.registry.has_model_selection_hooks()
+    } else {
+        runtime.registry.has_session_lifecycle_hooks()
+    };
+    if !has_hooks {
         return;
     }
+    let with_ui = args.terminal_managed_worker
+        && !matches!(event, LifecycleEvent::SessionShutdown { .. });
     let session = match Session::snapshot(&args.session) {
         Ok(session) => session,
         Err(error) => {
@@ -2410,17 +2459,17 @@ async fn notify_startup_lifecycle(
         return;
     }
     let session_id = session.session_id();
-    pi_rs::notify_session_start_with_usage(
+    pi_rs::notify_extension_lifecycle_with_usage(
         &runtime.registry,
         event,
         &session.extension_states(),
         args.tool_timeout(),
         &mut |event| observe(event, args.trace),
-        args.terminal_managed_worker,
-        |usage| {
+        with_ui,
+        |usage, _| std::future::ready((|| {
             let mut journal = args.open_session().map_err(|error| error.to_string())?;
             if journal.session_id() != session_id || journal.host_binding().is_some() {
-                return Err("session changed during the startup callback".into());
+                return Err("session changed during the lifecycle callback".into());
             }
             if snapshot.lock().expect("session snapshot").records.len() != journal.records().len() {
                 refresh_snapshot(snapshot, &journal);
@@ -2429,22 +2478,8 @@ async fn notify_startup_lifecycle(
             drop(journal);
             observe_snapshot(pi_rs::Notification::Committed(&record), args.trace, snapshot);
             Ok(())
-        },
+        })()),
     ).await;
-}
-
-async fn notify_session_lifecycle(args: &Cli, runtime: &runtime::Runtime, event: LifecycleEvent) {
-    if !runtime.registry.has_session_lifecycle_hooks() {
-        return;
-    }
-    let session = match Session::snapshot(&args.session) {
-        Ok(session) => session,
-        Err(error) => {
-            output(json!({"type":"error","message":error.to_string()}));
-            return;
-        }
-    };
-    runtime.session_lifecycle(args, &session, event).await;
 }
 
 fn cancel_active(active: &Mutex<ControlState>) {
@@ -3521,6 +3556,7 @@ async fn select_live_model(
             .to_owned();
         let level = args.thinking.as_deref().unwrap_or("off").to_owned();
         let adopted = adopted.clone();
+        let session_id = live.session_id;
         let hooks = hooks.cloned();
         live.control.submit_thinking(selection, move |result| {
             control_response(
@@ -3536,6 +3572,7 @@ async fn select_live_model(
                                 previous_level,
                             },
                             states,
+                            session_id,
                         )?);
                     }
                     Ok(serde_json::Value::Null)
@@ -3571,6 +3608,7 @@ const RPC_SELECTION_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 struct RpcSelectionNotification {
     event: LifecycleEvent,
     states: pi_rs::ExtensionStates,
+    session_id: Uuid,
     done: oneshot::Sender<Result<()>>,
 }
 
@@ -3580,6 +3618,7 @@ struct RpcSelectionHooks(mpsc::UnboundedSender<Option<RpcSelectionNotification>>
 impl RpcSelectionHooks {
     fn start(
         registry: pi_rs::Registry,
+        inputs: mpsc::Sender<AgentInput>,
         timeout: std::time::Duration,
         trace: bool,
     ) -> (Self, tokio::task::JoinHandle<()>) {
@@ -3588,17 +3627,23 @@ impl RpcSelectionHooks {
             while let Some(Some(RpcSelectionNotification {
                 event,
                 states,
+                session_id,
                 done,
             })) = receiver.recv().await
             {
                 let model = matches!(event, LifecycleEvent::ModelSelect { .. });
                 let mut observer = |event: pi_rs::Notification<'_>| observe(event, trace);
-                let notify = pi_rs::notify_extension_lifecycle_with_outcome(
+                let inputs = &inputs;
+                let notify = pi_rs::notify_extension_lifecycle_with_usage(
                     &registry,
                     event,
                     &states,
                     timeout,
                     &mut observer,
+                    false,
+                    |usage, scope| async move {
+                        AgentInput::request_usage(inputs, usage, Some(session_id), &scope, None).await
+                    },
                 );
                 let result = if model {
                     if !matches!(
@@ -3625,12 +3670,14 @@ impl RpcSelectionHooks {
         &self,
         event: LifecycleEvent,
         states: pi_rs::ExtensionStates,
+        session_id: Uuid,
     ) -> Result<oneshot::Receiver<Result<()>>> {
         let (done, completion) = oneshot::channel();
         self.0
             .send(Some(RpcSelectionNotification {
                 event,
                 states,
+                session_id,
                 done,
             }))
             .map_err(|_| Error::Cancelled)?;
