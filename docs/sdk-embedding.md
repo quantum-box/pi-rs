@@ -687,6 +687,22 @@ credential, and network policies. The SDK's session state is not a sandbox.
 See [Tauri's state guide](https://v2.tauri.app/develop/state-management/) and
 [command guide](https://v2.tauri.app/develop/calling-rust/).
 
+### Extension event subscriptions
+
+Call `session.has_extension_handlers("tool_execution_update")` to check
+whether a registered extension opted into intermediate tool results.
+`Registry::has_extension_handlers` also works before building a session.
+Queries use exact, case-sensitive Pi event names and reflect the current
+registry after registration or reload. They do not deliver an event, start
+a model request or count host subscriptions such as `subscribe_tool_progress`.
+
+Native capabilities can cover several events. For example, the tool
+lifecycle flag covers start and end. Progress additionally requires
+the update flag on the same extension. Unknown names and implicit legacy
+callbacks without a subscription flag (`context`, `before_provider_request`)
+return false. Use this information for display only. Keep all hook dispatch
+and policy checks enabled, including legacy tool callbacks.
+
 ### Live tool results
 
 Subscribe with `AgentSession::subscribe_tool_progress()` before starting work.

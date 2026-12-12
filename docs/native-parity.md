@@ -1078,6 +1078,14 @@ changes rerender the active presentation with the host theme. Live tool
 calls render progressively parsed arguments and execution updates render
 partial content before the committed result.
 
+Like Pi's [handler lookup](https://github.com/earendil-works/pi/blob/9fc4b72cf86c6892f46a59965e93e4f67f563bfd/packages/coding-agent/src/core/agent-session.ts#L4630-L4632),
+`AgentSession::has_extension_handlers` and `Registry::has_extension_handlers`
+query declared subscriptions by exact event name without invoking handlers.
+Pi stores per-event callbacks. Rust uses the extension's opt-in flags,
+including grouped lifecycle events. The query excludes implicit legacy
+methods without flags and SDK broadcast receivers. Tool progress requires
+all three opt-ins on one extension, matching lifecycle dispatch.
+
 Rust SDK hosts can opt in to live `tool_execution_update` payloads with
 `AgentSession::subscribe_tool_progress()`. Direct and control-triggered runs
 forward the scheduler's partial results, including parent call IDs for nested
