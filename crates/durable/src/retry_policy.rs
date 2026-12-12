@@ -37,6 +37,49 @@ pub struct RetryState {
     pub deadline_ms: Option<u64>,
 }
 
+/// The persisted timing of the delay before a generation retries, in Unix milliseconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModelRetryBackoff {
+    pub from_ms: u64,
+    pub at_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct ConversationModelRetry {
+    #[serde(flatten)]
+    pub state: RetryState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    started_at_ms: Option<u64>,
+}
+
+impl ConversationModelRetry {
+    pub fn failed(&mut self, policy: RetryPolicy, failure: Failure<'_>, now_ms: u64) -> Decision {
+        let pending = self.state.deadline_ms.is_some();
+        let decision = self.state.failed(policy, failure, now_ms);
+        if !pending && matches!(decision, Decision::WaitUntil(_)) {
+            self.started_at_ms = Some(now_ms);
+        }
+        decision
+    }
+
+    pub fn poll(&mut self, now_ms: u64) -> Decision {
+        let decision = self.state.poll(now_ms);
+        if decision == Decision::Ready {
+            self.started_at_ms = None;
+        }
+        decision
+    }
+
+    pub fn backoff(&self) -> Option<ModelRetryBackoff> {
+        let at_ms = self.state.deadline_ms?;
+        Some(ModelRetryBackoff {
+            // Older databases know when the retry is due but have no start time.
+            from_ms: self.started_at_ms.unwrap_or(at_ms),
+            at_ms,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decision {
     Stop,
@@ -420,6 +463,43 @@ mod tests {
             assert_eq!(state.poll(deadline), Decision::Stop);
         }
         assert_eq!(state.failed(policy, failure("503"), 14100), Decision::Stop);
+    }
+
+    #[test]
+    fn retry_window_preserves_legacy_deadline_and_existing_reader() {
+        let legacy = r#"{"retries_scheduled":1,"deadline_ms":2100}"#;
+        let mut stored: ConversationModelRetry = serde_json::from_str(legacy).unwrap();
+        assert_eq!(serde_json::to_string(&stored).unwrap(), legacy);
+        assert_eq!(
+            stored.backoff(),
+            Some(ModelRetryBackoff {
+                from_ms: 2_100,
+                at_ms: 2_100,
+            })
+        );
+        assert_eq!(stored.poll(2_100), Decision::Ready);
+        assert_eq!(stored.backoff(), None);
+
+        let policy = RetryPolicy::default();
+        assert_eq!(
+            stored.failed(policy, failure("503 overloaded"), 2_200),
+            Decision::WaitUntil(6_200)
+        );
+        assert_eq!(
+            stored.failed(policy, failure("503 overloaded"), 2_300),
+            Decision::WaitUntil(6_200)
+        );
+        let encoded = serde_json::to_string(&stored).unwrap();
+        let legacy_reader: RetryState = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(legacy_reader.deadline_ms, Some(6_200));
+        let restored: ConversationModelRetry = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(
+            restored.backoff(),
+            Some(ModelRetryBackoff {
+                from_ms: 2_200,
+                at_ms: 6_200,
+            })
+        );
     }
 
     #[test]

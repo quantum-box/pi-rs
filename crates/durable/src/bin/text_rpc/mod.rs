@@ -9,6 +9,7 @@ use std::time::Duration;
 use pi_rs_core::{CancellationToken, Invocation, Message, Outcome, ToolCall};
 use pi_rs_durable::images::{BuiltinImageProcessor, UserImageAdmission};
 use pi_rs_durable::progress;
+use pi_rs_durable::retry_policy::ModelRetryBackoff;
 use pi_rs_durable::runtime::{
     AdmissionError, AdmissionOptions, CommittedViewCursor, Conversation, ConversationStatusView,
     Error, InputMode, OnAbort, QueueMode, Scheduler, Status, Submission, SubmissionKind,
@@ -37,6 +38,7 @@ struct Turn {
     assistant_open: bool,
     emitted_failures: HashSet<Uuid>,
     foreground_subagents: Vec<Uuid>,
+    retry_backoff: Option<ModelRetryBackoff>,
 }
 
 impl Turn {
@@ -52,6 +54,7 @@ impl Turn {
             assistant_open: false,
             emitted_failures: HashSet::new(),
             foreground_subagents: Vec::new(),
+            retry_backoff: None,
         };
         turn.emit_user(input)?;
         Ok(turn)
@@ -202,6 +205,17 @@ impl Turn {
         Ok(())
     }
 
+    fn update_retry_backoff(&mut self, backoff: Option<ModelRetryBackoff>) -> io::Result<()> {
+        if self.retry_backoff != backoff {
+            emit(&json!({
+                "type": "durable_model_retry",
+                "window": backoff.map(|retry| json!({"from": retry.from_ms, "at": retry.at_ms})),
+            }))?;
+            self.retry_backoff = backoff;
+        }
+        Ok(())
+    }
+
     fn end(&mut self, text: &str, failure: Option<&str>) -> io::Result<()> {
         if !self.assistant_open || !text.starts_with(&self.partial) {
             self.begin_attempt(None)?;
@@ -223,6 +237,7 @@ impl Turn {
         failure: Option<String>,
     ) -> io::Result<()> {
         self.update_foreground_subagents(Vec::new())?;
+        self.update_retry_backoff(None)?;
         self.emit_retried_attempts(state)?;
         let status = state
             .submissions
@@ -328,7 +343,9 @@ pub(super) async fn run(
         .running_submission()
         .map(|input| {
             seen.insert(input.id);
-            Turn::start(input)
+            let mut turn = Turn::start(input)?;
+            turn.update_retry_backoff(state.model_retry_backoff())?;
+            Ok::<_, io::Error>(turn)
         })
         .transpose()?;
     let mut tools = if model.has_coding_tools {
@@ -512,6 +529,9 @@ async fn respond(
             });
             if let Some(name) = state.session_name() {
                 data["sessionName"] = json!(name);
+            }
+            if let Some(backoff) = state.model_retry_backoff() {
+                data["durableModelRetry"] = json!({"from": backoff.from_ms, "at": backoff.at_ms});
             }
             Some(data)
         }).map_err(|error| error.to_string()),
@@ -825,6 +845,7 @@ fn publish_turns(
                 turn.update_foreground_subagents(view.foreground_subagents.clone())?;
             }
             turn.emit_retried_attempts(state)?;
+            turn.update_retry_backoff(state.model_retry_backoff())?;
             if let Some(request_id) = state.model_request_id(turn.submission)
                 && let Some(progress::State::Running(partial)) =
                     view.and_then(|view| view.live.as_ref())
