@@ -13998,12 +13998,17 @@ mod tests {
         struct BilledModel;
         #[async_trait::async_trait]
         impl pi_rs::Model for BilledModel {
-            async fn stream(&self, _: pi_rs::ModelRequest) -> Result<pi_rs::ModelStream> {
+            async fn stream(&self, request: pi_rs::ModelRequest) -> Result<pi_rs::ModelStream> {
+                let routed = request.model == "routed";
                 Ok(Box::pin(futures_util::stream::iter([
                     Ok(ModelEvent::Metadata(ModelMetadata {
-                        resolved_model: Some(ResolvedModelIdentity {
+                        resolved_model: (!routed).then(|| ResolvedModelIdentity {
                             provider: "fixture".into(),
-                            model: "chat".into(),
+                            model: request.model.clone(),
+                        }),
+                        replay_identity: routed.then(|| ResolvedModelIdentity {
+                            provider: pi_rs::endpoint_replay_scope("llama.cpp", "http://fixture"),
+                            model: request.model,
                         }),
                         cost_usd: json!(0.25).as_number().cloned(),
                         ..Default::default()
@@ -14023,20 +14028,21 @@ mod tests {
         let mut session = Session::open(&args.session).unwrap();
         let root = session.head();
         let registry = pi_rs::Registry::default();
-        let agent = pi_rs::Agent {
-            model: &BilledModel,
-            model_name: "chat",
-            registry: &registry,
-            system_prompt: "",
-            limits: pi_rs::Limits::default(),
-        };
         let mut view = View::default();
         let mut leaves = Vec::new();
-        for branch in [1u64, 2] {
+        for (branch, provider, model) in [(1u64, "external", "child"), (2, "llama.cpp", "routed")] {
             if branch == 2 {
                 session.checkout(root).unwrap();
+                session.record_request_identity(provider, model).unwrap();
                 view.restore_session(&args, &session).unwrap();
             }
+            let agent = pi_rs::Agent {
+                model: &BilledModel,
+                model_name: if branch == 1 { "chat" } else { model },
+                registry: &registry,
+                system_prompt: "",
+                limits: pi_rs::Limits::default(),
+            };
             let (_sender, mut inputs) = tokio::sync::mpsc::channel(1);
             agent.run_with_events(
                 &mut session, Some(format!("branch {branch}")), &mut inputs,
@@ -14047,7 +14053,7 @@ mod tests {
                 },
             ).await.unwrap();
             let record = session.append_usage(serde_json::from_value(json!({
-                "kind":"delegate","provider":"external","model":"child","note":"accounting only",
+                "kind":"delegate","provider":provider,"model":model,"note":"accounting only",
                 "usage":{"input":branch * 10,"output":branch * 20,"cacheRead":branch * 30,
                          "cacheWrite":branch * 40,"totalTokens":branch * 100,
                          "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":branch}}
@@ -14071,8 +14077,9 @@ mod tests {
             assert_eq!(summary["cost"], 3.5);
             let Entry::Notice(breakdown) = &view.lines[before + 2] else { panic!("missing model totals"); };
             assert_eq!(serde_json::from_str::<Value>(breakdown).unwrap(), json!([
-                {"key":"external/child","tokens":300,"cost":3.0},
-                {"key":"fixture/chat","tokens":20,"cost":0.5},
+                {"key":"llama.cpp/routed","tokens":210,"cost":2.25},
+                {"key":"external/child","tokens":100,"cost":1.0},
+                {"key":"fixture/chat","tokens":10,"cost":0.25},
             ]));
         };
         assert_session_totals(&mut view, &mut args);

@@ -1,4 +1,5 @@
 //! Local session presentation, snapshot exports, and independent branch copies.
+use std::cell::OnceCell;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -304,6 +305,7 @@ fn billed_model_key(
     session: &Session,
     record: &Record,
     summary_requests: &std::collections::HashSet<uuid::Uuid>,
+    projection: &OnceCell<super::rpc_messages::Projection>,
 ) -> String {
     let identity = match &record.event {
         Event::UsageRecorded { record } => return model_key(&record.provider, &record.model),
@@ -331,6 +333,15 @@ fn billed_model_key(
             if summary_requests.contains(request_id) {
                 return "Tools/summaries".into();
             }
+            if metadata.resolved_model.is_none() {
+                let records = session.records();
+                if let Some(requested) = projection
+                    .get_or_init(|| super::rpc_messages::Projection::new(records))
+                    .requested(records, *request_id)
+                {
+                    return model_key(requested.provider, requested.model);
+                }
+            }
             metadata.resolved_model.as_ref()
         }
         Event::CacheWarm { metadata, .. } => metadata.resolved_model.as_ref(),
@@ -356,8 +367,13 @@ pub(super) fn usage_breakdown(session: &Session, summary: &SessionSummary) -> Ve
         total.tokens = total.tokens.saturating_add(tokens);
         total.cost = pi_rs::add_reported_cost(total.cost, cost);
     };
+    let projection = OnceCell::new();
     for usage in session.billed_usage() {
-        add(billed_model_key(session, usage.record, &summary_requests), usage.tokens, usage.cost.unwrap_or_default());
+        add(
+            billed_model_key(session, usage.record, &summary_requests, &projection),
+            usage.tokens,
+            usage.cost.unwrap_or_default(),
+        );
     }
     if let Some(operations) = &summary.operation_usage {
         add("Tools/summaries".into(), operations.total_tokens, operations.cost.total);

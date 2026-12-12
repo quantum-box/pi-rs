@@ -26,9 +26,9 @@ impl<'a> MetadataSource<'a> {
 }
 
 #[derive(Clone, Copy)]
-struct ModelIdentity<'a> {
-    provider: &'a str,
-    model: &'a str,
+pub(super) struct ModelIdentity<'a> {
+    pub(super) provider: &'a str,
+    pub(super) model: &'a str,
 }
 
 #[derive(Clone, Copy)]
@@ -428,7 +428,7 @@ impl Projection {
         }
     }
 
-    fn requested<'a>(&self, records: &'a [Record], id: Uuid) -> Option<ModelIdentity<'a>> {
+    pub(super) fn requested<'a>(&self, records: &'a [Record], id: Uuid) -> Option<ModelIdentity<'a>> {
         let request = *self.requests.get(&id)?;
         let Event::ModelRequested { model, .. } = &records[request as usize - 1].event else {
             return None;
