@@ -88,8 +88,7 @@ pub(crate) fn legacy_imported_completion_cost(
 }
 
 /// Recover a cost from components in a validated legacy Pi usage entry.
-#[doc(hidden)]
-pub fn legacy_usage_cost(usage: &Value) -> Option<f64> {
+fn legacy_usage_cost(usage: &Value) -> Option<f64> {
     let cost = usage.get("cost")?;
     if cost.get("total").is_some()
         || !["input", "output", "cacheRead", "cacheWrite"]

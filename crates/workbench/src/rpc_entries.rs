@@ -28,98 +28,12 @@ struct Position {
 
 pub(super) struct Entries {
     values: Vec<Value>,
-    native_codemode_results: HashSet<usize>,
+
     leaf: Option<String>,
     validation_error: Option<String>,
 }
 
-#[derive(serde::Serialize)]
-pub(super) struct ModelUsageTotal {
-    key: String,
-    cost: f64,
-    tokens: u64,
-}
-
-fn attributed_usage(entry: &Value) -> Option<(String, &Value)> {
-    let (key, usage) = match entry["type"].as_str() {
-        Some("usage") => (
-            format!(
-                "{}/{}",
-                entry["provider"].as_str().unwrap_or_default(),
-                entry["model"].as_str().unwrap_or_default()
-            ),
-            &entry["usage"],
-        ),
-        Some("message") if entry["message"]["role"] == "assistant" => {
-            let message = &entry["message"];
-            (
-                format!(
-                    "{}/{}",
-                    message["provider"].as_str().unwrap_or_default(),
-                    message["responseModel"]
-                        .as_str()
-                        .or_else(|| message["model"].as_str())
-                        .unwrap_or_default()
-                ),
-                &message["usage"],
-            )
-        }
-        Some("message") if entry["message"]["role"] == "toolResult" => {
-            ("Tools/summaries".into(), &entry["message"]["usage"])
-        }
-        Some("compaction" | "branch_summary") => ("Tools/summaries".into(), &entry["usage"]),
-        _ => return None,
-    };
-    usage.is_object().then_some((key, usage))
-}
-
 impl Entries {
-    pub(super) fn usage_breakdown(&self, summary: &super::sessions::SessionSummary) -> Vec<ModelUsageTotal> {
-        let mut indices = HashMap::new();
-        let mut totals: Vec<ModelUsageTotal> = Vec::new();
-        for (entry_index, entry) in self.values.iter().enumerate() {
-            let Some((key, usage)) = attributed_usage(entry) else {
-                continue;
-            };
-            let index = *indices.entry(key.clone()).or_insert_with(|| {
-                totals.push(ModelUsageTotal {
-                    key,
-                    tokens: 0,
-                    cost: 0.0,
-                });
-                totals.len() - 1
-            });
-            let total = &mut totals[index];
-            let components = || {
-                ["input", "output", "cacheRead", "cacheWrite"].into_iter().fold(0u64, |sum, field| {
-                    sum.saturating_add(usage[field].as_u64().unwrap_or_default())
-                })
-            };
-            let tokens = if self.native_codemode_results.contains(&entry_index) {
-                usage["totalTokens"].as_u64().unwrap_or_else(components)
-            } else {
-                components()
-            };
-            total.tokens = total.tokens.saturating_add(tokens);
-            let cost = usage["cost"]["total"].as_f64().or_else(|| {
-                self.validation_error.is_none().then(|| pi_rs::pi_import::legacy_usage_cost(usage)).flatten()
-            });
-            total.cost += cost.unwrap_or_default();
-        }
-        let other_tokens = summary.total_tokens.saturating_sub(
-            totals.iter().fold(0_u64, |sum, entry| sum.saturating_add(entry.tokens)),
-        );
-        let other_cost = summary.cost - totals.iter().map(|entry| entry.cost).sum::<f64>();
-        // A billed attempt can be journaled without a corresponding Pi session entry.
-        let other_cost = if other_cost > f64::EPSILON * summary.cost.abs().max(1.0) { other_cost } else { 0.0 };
-        if other_tokens > 0 || other_cost > 0.0 {
-            totals.push(ModelUsageTotal { key: "Other recorded usage".into(), cost: other_cost, tokens: other_tokens });
-        }
-        totals.retain(|total| total.cost > 0.0 || total.tokens > 0);
-        totals.sort_by(|a, b| b.cost.total_cmp(&a.cost));
-        totals
-    }
-
     pub(super) fn apply_message_counts(&self, stats: &mut pi_rs::SessionStats) {
         stats.total_messages = 0;
         stats.user_messages = 0;
@@ -232,33 +146,22 @@ impl Entries {
             Err(error) => {
                 return Self {
                     values: Vec::new(),
-                    native_codemode_results: HashSet::new(),
+
                     leaf: None,
                     validation_error: Some(error.to_string()),
                 };
             }
         };
         cursor.set_verified_counts(&counts);
-        let mut values = Vec::new();
-        let mut native_codemode_results = HashSet::new();
-        for record in session.records() {
-            for entry in cursor.append(
-                session.records(),
-                record,
-                Some(MetadataSource::Session(session)),
-                None,
-            ) {
-                if matches!(record.event, Event::ToolFinished { .. } | Event::ToolReconciled { .. })
-                    && entry["message"]["toolName"] == "codemode"
-                {
-                    native_codemode_results.insert(values.len());
-                }
-                values.push(entry);
-            }
-        }
+        let values = session
+            .records()
+            .iter()
+            .flat_map(|record| {
+                cursor.append(session.records(), record, Some(MetadataSource::Session(session)), None)
+            })
+            .collect();
         Self {
             values,
-            native_codemode_results,
             leaf: wire_id(cursor.positions[session.head() as usize].visible),
             validation_error: None,
         }
@@ -2305,7 +2208,7 @@ mod tests {
         assert_eq!(session.current_messages().len(), 1);
         assert_eq!(session.statistics().tokens.total, 200);
         let summary = super::super::sessions::summary(std::path::Path::new("usage.jsonl"), &session);
-        let breakdown = Entries::new(&session).usage_breakdown(&summary);
+        let breakdown = super::super::sessions::usage_breakdown(&session, &summary);
         assert_eq!(
             serde_json::to_value(breakdown).unwrap(),
             json!([
@@ -2378,7 +2281,7 @@ mod tests {
     #[test]
     fn forking_accepts_only_visible_user_message_entries() {
         let entries = Entries {
-            native_codemode_results: HashSet::new(),
+
             values: vec![
                 json!({"id":"1","type":"custom_message","content":"text"}),
                 json!({"id":"2","type":"message","message":{"role":"user","content":[]}}),
@@ -2512,7 +2415,7 @@ mod tests {
                     .push(json!({"id":index.to_string(),"parentId":"root","timestamp":timestamp}));
             }
             let tree = Entries {
-                native_codemode_results: HashSet::new(),
+
                 values,
                 leaf: None,
                 validation_error: None,
@@ -2543,7 +2446,7 @@ mod tests {
             values.push(json!({"id":index.to_string(),"parentId":"root","timestamp":timestamp}));
         }
         let tree = Entries {
-            native_codemode_results: HashSet::new(),
+
             values,
             leaf: None,
             validation_error: None,
@@ -2596,7 +2499,7 @@ mod tests {
     #[test]
     fn tree_exposes_orphan_and_self_parented_entries_as_roots() {
         let entries = Entries {
-            native_codemode_results: HashSet::new(),
+
             values: vec![
                 json!({"id":"root","parentId":null}),
                 json!({"id":"orphan","parentId":"missing"}),

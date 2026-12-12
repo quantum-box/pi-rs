@@ -8040,6 +8040,9 @@ impl CallbackWrite {
         reply: oneshot::Sender<crate::ExtensionResult<()>>,
     ) -> Result<()> {
         let usage = matches!(self, Self::Usage(_));
+        if usage && reply.is_closed() {
+            return Ok(());
+        }
         let result = self.persist(session, observer, idle);
         crate::extension::acknowledge_write(
             result,
@@ -13967,6 +13970,23 @@ mod tree_tests {
         .unwrap();
         record.note = note;
         record
+    }
+
+    #[test]
+    fn dropped_usage_acknowledgement_leaves_no_billing_record() {
+        let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+        let head = session.head();
+        let (reply, response) = oneshot::channel();
+        drop(response);
+        CallbackWrite::Usage(Box::new(command_usage(None)))
+            .acknowledge(
+                &mut session,
+                &mut |_| panic!("unexpected commit"),
+                false,
+                reply,
+            )
+            .unwrap();
+        assert_eq!(session.head(), head);
     }
 
     #[test]

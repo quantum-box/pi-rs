@@ -289,6 +289,84 @@ pub fn summary(path: &Path, session: &Session) -> SessionSummary {
     summary
 }
 
+#[derive(Serialize)]
+pub(super) struct ModelUsageTotal {
+    key: String,
+    cost: f64,
+    tokens: u64,
+}
+
+fn model_key(provider: &str, model: &str) -> String {
+    format!("{provider}/{model}")
+}
+
+fn billed_model_key(
+    session: &Session,
+    record: &Record,
+    summary_requests: &std::collections::HashSet<uuid::Uuid>,
+) -> String {
+    let identity = match &record.event {
+        Event::UsageRecorded { record } => return model_key(&record.provider, &record.model),
+        Event::ModelFinished { request_id, metadata, .. } => {
+            let source = record.parent.filter(|parent| record.run_id.is_none() && parent.checked_add(1) == Some(record.id))
+                .and_then(|parent| session.records().get(parent.saturating_sub(1) as usize));
+            if let Some(Event::SourceEntry { format, entry }) = source.map(|source| &source.event)
+                && format == "pi"
+            {
+                let key = match (entry["type"].as_str(), entry["message"]["role"].as_str()) {
+                    (Some("usage"), _) => Some(model_key(entry["provider"].as_str().unwrap_or_default(), entry["model"].as_str().unwrap_or_default())),
+                    (Some("message"), Some("assistant")) => {
+                        let message = &entry["message"];
+                        Some(model_key(message["provider"].as_str().unwrap_or_default(),
+                            message["responseModel"].as_str().or_else(|| message["model"].as_str()).unwrap_or_default()))
+                    }
+                    (Some("message"), Some("toolResult")) | (Some("compaction" | "branch_summary"), _) =>
+                        Some("Tools/summaries".to_owned()),
+                    _ => None,
+                };
+                if let Some(key) = key {
+                    return key;
+                }
+            }
+            if summary_requests.contains(request_id) {
+                return "Tools/summaries".into();
+            }
+            metadata.resolved_model.as_ref()
+        }
+        Event::CacheWarm { metadata, .. } => metadata.resolved_model.as_ref(),
+        Event::Compacted { .. } | Event::BranchSummary { .. } => return "Tools/summaries".into(),
+        _ => None,
+    };
+    identity.map_or_else(|| "Other recorded usage".into(), |identity| model_key(&identity.provider, &identity.model))
+}
+
+pub(super) fn usage_breakdown(session: &Session, summary: &SessionSummary) -> Vec<ModelUsageTotal> {
+    let records = session.records();
+    let summary_requests = records.iter().filter_map(|record| {
+        record.summary_usage(records).and_then(|(_, metadata)| metadata.map(|metadata| metadata.request_id))
+    }).collect();
+    let mut totals: Vec<ModelUsageTotal> = Vec::new();
+    let mut indices = std::collections::HashMap::new();
+    let mut add = |key: String, tokens: u64, cost: f64| {
+        let index = *indices.entry(key.clone()).or_insert_with(|| {
+            totals.push(ModelUsageTotal { key, cost:0.0, tokens:0 });
+            totals.len() - 1
+        });
+        let total = &mut totals[index];
+        total.tokens = total.tokens.saturating_add(tokens);
+        total.cost += cost;
+    };
+    for usage in session.billed_usage() {
+        add(billed_model_key(session, usage.record, &summary_requests), usage.tokens, usage.cost.unwrap_or_default());
+    }
+    if let Some(operations) = &summary.operation_usage {
+        add("Tools/summaries".into(), operations.total_tokens, operations.cost.total);
+    }
+    totals.retain(|entry| entry.tokens > 0 || entry.cost > 0.0);
+    totals.sort_by(|a,b| b.cost.total_cmp(&a.cost));
+    totals
+}
+
 pub fn fork(
     session: &Session,
     source: &Path,

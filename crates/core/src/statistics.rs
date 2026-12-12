@@ -15,28 +15,45 @@ pub struct SessionStats {
     pub tokens: TokenTotals,
     pub cost: Option<f64>,
 }
-struct Accounting {
-    stats: SessionStats,
-    reported_cost: f64,
+/// One journal record that contributed to session billing.
+#[doc(hidden)]
+pub struct BilledUsage<'a> {
+    pub record: &'a crate::Record,
+    pub tokens: u64,
+    pub cost: Option<f64>,
 }
 
-impl Accounting {
+struct Accounting<'a> {
+    stats: SessionStats,
+    reported_cost: f64,
+    billed: Option<Vec<BilledUsage<'a>>>,
+}
+
+impl<'a> Accounting<'a> {
     fn add_usage(
         &mut self,
+        record: &'a crate::Record,
         usage: crate::Usage,
         metadata: Option<&crate::ModelMetadata>,
         recovered_cost: Option<f64>,
     ) {
-        self.stats.tokens.add(usage, metadata);
+        let tokens = self.stats.tokens.add(usage, metadata);
         let cost = metadata
             .and_then(|metadata| metadata.cost_usd.as_ref())
             .and_then(serde_json::Number::as_f64)
             .or(recovered_cost)
             .filter(|cost| cost.is_finite() && *cost >= 0.0);
-        self.add_cost(cost);
+        self.record_billing(record, tokens, cost);
     }
 
-    fn add_cost(&mut self, cost: Option<f64>) {
+    fn record_billing(&mut self, record: &'a crate::Record, tokens: u64, cost: Option<f64>) {
+        if let Some(billed) = &mut self.billed {
+            billed.push(BilledUsage {
+                record,
+                tokens,
+                cost,
+            });
+        }
         if let Some(cost) = cost {
             self.reported_cost += cost;
         }
@@ -59,7 +76,7 @@ pub struct TokenTotals {
     pub total: u64,
 }
 impl TokenTotals {
-    fn add(&mut self, usage: crate::Usage, metadata: Option<&crate::ModelMetadata>) {
+    fn add(&mut self, usage: crate::Usage, metadata: Option<&crate::ModelMetadata>) -> u64 {
         let cache_read = metadata
             .and_then(|value| value.cached_input_tokens)
             .unwrap_or(0);
@@ -73,10 +90,10 @@ impl TokenTotals {
             usage.output_tokens,
             cache_read,
             cache_write,
-        );
+        )
     }
 
-    fn add_counts(&mut self, input: u64, output: u64, cache_read: u64, cache_write: u64) {
+    fn add_counts(&mut self, input: u64, output: u64, cache_read: u64, cache_write: u64) -> u64 {
         self.input = self.input.saturating_add(input);
         self.output = self.output.saturating_add(output);
         self.cache_read = self.cache_read.saturating_add(cache_read);
@@ -86,6 +103,10 @@ impl TokenTotals {
             .saturating_add(self.output)
             .saturating_add(self.cache_read)
             .saturating_add(self.cache_write);
+        input
+            .saturating_add(output)
+            .saturating_add(cache_read)
+            .saturating_add(cache_write)
     }
 }
 
@@ -93,7 +114,8 @@ fn statistics<'a>(
     session: &Session,
     records: impl Iterator<Item = &'a crate::Record> + Clone,
     selected_branch: bool,
-) -> Accounting {
+    collect_billing: bool,
+) -> Accounting<'a> {
     let measured: std::collections::BTreeMap<_, _> = records
         .clone()
         .filter_map(|record| match &record.event {
@@ -121,6 +143,7 @@ fn statistics<'a>(
             ..SessionStats::default()
         },
         reported_cost: 0.0,
+        billed: collect_billing.then(Vec::new),
     };
     let legacy_costs: std::collections::BTreeMap<_, _> = measured
         .iter()
@@ -134,11 +157,11 @@ fn statistics<'a>(
     let verified = (!legacy_costs.is_empty())
         .then(|| crate::pi_import::validate_conversions(session, &legacy_sources).ok())
         .flatten();
-    for (id, (usage, metadata, _)) in &measured {
+    for (id, (usage, metadata, record)) in &measured {
         let recovered_cost = legacy_costs.get(id).and_then(|(source, cost)| {
             (verified.as_ref()?.get(source).copied()? > 0).then_some(*cost)
         });
-        accounting.add_usage(*usage, Some(metadata), recovered_cost);
+        accounting.add_usage(record, *usage, Some(metadata), recovered_cost);
     }
     let mut pending_summary = None;
     for record in records {
@@ -162,7 +185,7 @@ fn statistics<'a>(
                 if let Some(usage) = usage
                     && request_id.is_none_or(|id| !measured.contains_key(&id))
                 {
-                    accounting.add_usage(*usage, None, None);
+                    accounting.add_usage(record, *usage, None, None);
                 }
                 pending_summary = None;
             }
@@ -188,20 +211,22 @@ fn statistics<'a>(
                     accounting.stats.cost = None;
                 }
             }
-            Event::UsageRecorded { record } => {
-                let usage = &record.usage;
-                accounting.stats.tokens.add_counts(
+            Event::UsageRecorded {
+                record: usage_record,
+            } => {
+                let usage = &usage_record.usage;
+                let tokens = accounting.stats.tokens.add_counts(
                     usage.input,
                     usage.output,
                     usage.cache_read,
                     usage.cache_write,
                 );
-                accounting.add_cost(usage.cost.total.as_f64());
+                accounting.record_billing(record, tokens, usage.cost.total.as_f64());
             }
             Event::CacheWarm {
                 usage, metadata, ..
             } => {
-                accounting.add_usage(*usage, Some(metadata), None);
+                accounting.add_usage(record, *usage, Some(metadata), None);
             }
             Event::Compacted { .. } | Event::BranchSummary { .. } => {
                 // An unlinked, physically adjacent completion can be from an
@@ -220,6 +245,7 @@ fn statistics<'a>(
                         });
                     if !counted {
                         accounting.add_usage(
+                            record,
                             usage,
                             details.as_ref().map(|details| &details.metadata),
                             None,
@@ -245,18 +271,28 @@ pub struct ContextUsage {
 impl Session {
     /// Durable totals across all branches and compacted history, as in Pi.
     pub fn statistics(&self) -> SessionStats {
-        statistics(self, self.records().iter(), false).stats
+        statistics(self, self.records().iter(), false, false).stats
     }
 
     /// Session statistics and the subtotal of recorded costs, even if other costs are unknown.
     pub fn statistics_with_reported_cost(&self) -> (SessionStats, f64) {
-        let accounting = statistics(self, self.records().iter(), false);
+        let accounting = statistics(self, self.records().iter(), false, false);
         (accounting.stats, accounting.reported_cost)
+    }
+
+    /// Usage behind the session totals, in journal order for presentation.
+    #[doc(hidden)]
+    pub fn billed_usage(&self) -> Vec<BilledUsage<'_>> {
+        let mut billed = statistics(self, self.records().iter(), false, true)
+            .billed
+            .expect("requested billing records");
+        billed.sort_unstable_by_key(|usage| usage.record.id);
+        billed
     }
 
     /// Totals for the selected branch, including its compacted history.
     pub fn branch_statistics(&self) -> SessionStats {
-        statistics(self, self.branch().into_iter(), true).stats
+        statistics(self, self.branch().into_iter(), true, false).stats
     }
 
     /// Current branch usage for a known context window. Zero means unknown.

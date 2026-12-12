@@ -3718,7 +3718,8 @@ impl View {
                 {
                     if let Some(cost) = cost {
                         *previous_cost = Some(previous_cost.unwrap_or_default() + cost);
-                        self.regular.redraw |= index < self.regular.committed;
+                        self.regular.redraw |= index < self.regular.committed
+                            && args.settings.notices().shows(NoticeKind::CacheWarming);
                     }
                 } else {
                     self.append_entry(Entry::CacheWarm { cost, note: note.map(str::to_owned) });
@@ -4120,7 +4121,12 @@ impl View {
             self.complete_queue_restore(value, args.tui_mode);
             return;
         }
+        let parent_totals = value.get("review_child_session").map(|_| (self.tokens, self.usage_cost));
         self.receive(&value);
+        if let Some((tokens, cost)) = parent_totals {
+            self.tokens = tokens;
+            self.usage_cost = cost;
+        }
         if value["type"] == "record"
             && (matches!(
                 value["record"]["event"]["type"].as_str(),
@@ -4142,27 +4148,33 @@ impl View {
                     && value["record"]["event"]["entry"]["type"] == "usage"))
             && let Ok(record) = serde_json::from_value::<pi_rs::Record>(value["record"].take())
         {
-            match &record.event {
-                pi_rs::Event::UsageRecorded { record } => {
-                    self.tokens = self
-                        .tokens
-                        .saturating_add(record.usage.input_with_cache())
-                        .saturating_add(record.usage.output);
-                    self.usage_cost += record.usage.cost.total.as_f64().unwrap_or_default();
+            if parent_totals.is_none() {
+                match &record.event {
+                    pi_rs::Event::UsageRecorded { record } => {
+                        self.tokens = self
+                            .tokens
+                            .saturating_add(record.usage.input_with_cache())
+                            .saturating_add(record.usage.output);
+                        self.usage_cost += record.usage.cost.total.as_f64().unwrap_or_default();
+                    }
+                    pi_rs::Event::CacheWarm { metadata, .. }
+                    | pi_rs::Event::ModelFinished {
+                        metadata,
+                        usage: pi_rs::UsageReport::Measured { .. },
+                        ..
+                    } => {
+                        self.usage_cost += metadata
+                            .cost_usd
+                            .as_ref()
+                            .and_then(serde_json::Number::as_f64)
+                            .unwrap_or_default();
+                    }
+                    _ => {}
                 }
-                pi_rs::Event::CacheWarm { metadata, .. }
-                | pi_rs::Event::ModelFinished {
-                    metadata,
-                    usage: pi_rs::UsageReport::Measured { .. },
-                    ..
-                } => {
-                    self.usage_cost += metadata
-                        .cost_usd
-                        .as_ref()
-                        .and_then(serde_json::Number::as_f64)
-                        .unwrap_or_default();
+                if let Some((usage, None)) = record.summary_usage(&[]) {
+                    // Model-backed summaries carry the already-accounted request's metadata.
+                    self.tokens = self.tokens.saturating_add(usage.input_tokens).saturating_add(usage.output_tokens);
                 }
-                _ => {}
             }
             if let pi_rs::Event::CustomMessage { message }
             | pi_rs::Event::CustomMessageDelivered { message, .. } = &record.event
@@ -4174,10 +4186,6 @@ impl View {
             }
             if matches!(record.event, pi_rs::Event::ModelRequested { .. }) {
                 self.cache_stats.select_provider(args.provider.id());
-            }
-            if let Some((usage, None)) = record.summary_usage(&[]) {
-                // Model-backed summaries carry the already-accounted request's metadata.
-                self.tokens = self.tokens.saturating_add(usage.input_tokens).saturating_add(usage.output_tokens);
             }
             self.add_summary(&record, None);
             self.show_summary_billing(&record, &[]);
@@ -6232,10 +6240,9 @@ fn slash(
         }
         "/session" => {
             let session = Session::snapshot(&args.session)?;
-            let entries = super::rpc_entries::Entries::new(&session);
             let summary = sessions::summary(&args.session, &session);
             view.append(&serde_json::to_string_pretty(&summary)?);
-            let breakdown = entries.usage_breakdown(&summary);
+            let breakdown = sessions::usage_breakdown(&session, &summary);
             if !breakdown.is_empty() {
                 view.append("Usage by model");
                 view.append(&serde_json::to_string_pretty(&breakdown)?);
@@ -13827,6 +13834,9 @@ mod tests {
                 timestamp: None, run_id: None, event,
             };
             view.receive_worker(json!({"type":"record","record":record}), &mut args);
+            if matches!(record.event, pi_rs::Event::ModelFinished { .. }) {
+                view.receive_worker(json!({"type":"record","record":record, "review_child_session":"child"}), &mut args);
+            }
             records.push(record);
         }
         assert_eq!((view.tokens, view.usage_cost), (26, 0.375));
@@ -13867,6 +13877,9 @@ mod tests {
             matches!(&record.event, pi_rs::Event::SourceEntry { entry, .. } if entry["id"] == "w")
         }).unwrap();
         view.receive_worker(json!({"type":"record","record":imported}), &mut args);
+        assert!(!args.settings.notices().shows(NoticeKind::CacheWarming));
+        view.regular.committed = view.lines.len();
+        view.regular.redraw = false;
 
         let built_in = session.record_cache_warm_with_note(
             session.session_id(), session.head(),
@@ -13874,6 +13887,7 @@ mod tests {
             Usage { input_tokens: 5, output_tokens: 1 }, Some("shared".into()),
         ).unwrap().unwrap();
         view.receive_worker(json!({"type":"record","record":built_in}), &mut args);
+        assert!(!view.regular.redraw);
 
         for (note, cost) in [("shared", 0.5), ("distinct", 0.25)] {
             let record = session.append_usage(serde_json::from_value(json!({

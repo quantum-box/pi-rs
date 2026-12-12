@@ -3668,7 +3668,7 @@ mod tests {
         assert_eq!(reopened.statistics().cost, Some(0.5));
         let summary = super::super::sessions::summary(&path, &reopened);
         assert_eq!(summary.cost, 0.5);
-        let breakdown = super::super::rpc_entries::Entries::new(&reopened).usage_breakdown(&summary);
+        let breakdown = super::super::sessions::usage_breakdown(&reopened, &summary);
         assert_eq!(serde_json::to_value(breakdown).unwrap(), json!([{"key":"/","cost":0.5,"tokens":11}]));
         assert!(pi_rs_workbench::session_html::render(&reopened).contains("Cost: $0.500"));
         drop(reopened);
@@ -3692,13 +3692,14 @@ mod tests {
                    "content":[{"type":"toolCall","id":"call","name":"codemode","arguments":{}}]}}),
             json!({"type":"message","id":"t","parentId":"a","message":{
                 "role":"toolResult","toolCallId":"call","toolName":"codemode","content":"done",
-                "usage":{"input":1,"output":3,"cacheRead":1,"cacheWrite":0,"totalTokens":9,"cost":{"total":0.125}}
+                "usage":{"input":1,"output":3,"cacheRead":1,"cacheWrite":0,"totalTokens":9,"cost":{"total":-0.125}}
             }}),
         ]).unwrap();
         let summary = super::super::sessions::summary(std::path::Path::new("fixture.jsonl"), &session);
         assert_eq!(summary.total_tokens, 5);
-        let breakdown = super::super::rpc_entries::Entries::new(&session).usage_breakdown(&summary);
-        assert_eq!(serde_json::to_value(breakdown).unwrap(), json!([{"key":"Tools/summaries","tokens":5,"cost":0.125}]));
+        assert_eq!(summary.cost, 0.0);
+        let breakdown = super::super::sessions::usage_breakdown(&session, &summary);
+        assert_eq!(serde_json::to_value(breakdown).unwrap(), json!([{"key":"Tools/summaries","tokens":5,"cost":0.0}]));
     }
 
     #[test]

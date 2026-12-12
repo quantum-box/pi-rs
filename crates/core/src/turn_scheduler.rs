@@ -3275,10 +3275,9 @@ impl Agent<'_> {
                         }
                     },
                 },
-                Some(message) = progress.recv() => match message { TurnProgress::Event(event) => observer(Notification::ToolProgress(&event)), TurnProgress::Write((input, reply)) => { let result = input.persist(session, observer, false).map_err(|error| error.to_string()); let _ = reply.send(result); }, TurnProgress::Flush(reply) => { let _ = reply.send(()); } },
+                Some(message) = progress.recv() => match message { TurnProgress::Event(event) => observer(Notification::ToolProgress(&event)), TurnProgress::Write((input, reply)) => { let _ = input.acknowledge(session, observer, false, reply); }, TurnProgress::Flush(reply) => { let _ = reply.send(()); } },
                 Some((message, reply)) = lifecycle_messages.recv() => {
-                    let result = message.persist(session, observer, false).map_err(|error| error.to_string());
-                    let _ = reply.send(result);
+                    let _ = message.acknowledge(session, observer, false, reply);
                 },
                 control = crate::LiveModelControl::ready(live_model.as_ref()) => {
                     control.commit_pending(session, observer);
@@ -3292,10 +3291,7 @@ impl Agent<'_> {
             match message {
                 TurnProgress::Event(event) => observer(Notification::ToolProgress(&event)),
                 TurnProgress::Write((input, reply)) => {
-                    let result = input
-                        .persist(session, observer, false)
-                        .map_err(|error| error.to_string());
-                    let _ = reply.send(result);
+                    let _ = input.acknowledge(session, observer, false, reply);
                 }
                 TurnProgress::Flush(reply) => {
                     let _ = reply.send(());

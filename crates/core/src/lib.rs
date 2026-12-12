@@ -83,6 +83,8 @@ pub use provider_retry::ProviderRetry;
 pub use resource::Resource;
 pub use retry::*;
 pub use sdk::*;
+#[doc(hidden)]
+pub use statistics::BilledUsage;
 pub use statistics::{ContextUsage, SessionStats, TokenTotals};
 pub use strict_tool_schema::{
     EffectiveToolDeclaration, EffectiveToolSampling, STRICT_TOOL_NORMALIZATION_VERSION,
