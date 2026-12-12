@@ -7530,11 +7530,7 @@ pub(crate) fn resolved_overflow_recovery(session: &Session, run_id: Uuid) -> Opt
     let epoch = overflow_recovery_epoch(&branch, run_id);
     let marker = last_overflow_recovery_marker(epoch, run_id)?;
     let start = epoch[marker];
-    let following = &epoch[marker + 1..];
-    let end = overflow_recovery_end(start, following)?;
-    if later_recovery_request(end, following) {
-        return None;
-    }
+    overflow_recovery_end(start, &epoch[marker + 1..])?;
     let Event::SourceEntry { format, .. } = &start.event else {
         return None;
     };
@@ -7569,7 +7565,17 @@ fn overflow_recovery_epoch<'a>(branch: &'a [&'a Record], run_id: Uuid) -> &'a [&
                 }
         })
         .map_or(0, |index| index + 1);
-    &branch[start..]
+    let epoch = &branch[start..];
+    if let Some(index) = last_overflow_recovery_marker(epoch, run_id)
+        && let following = &epoch[index + 1..]
+        && let Some(end) = overflow_recovery_end(epoch[index], following)
+        && later_recovery_request(end, following)
+    {
+        // A later request in the same run belongs to a new continuation.
+        // It can overflow before its own recovery marker is written.
+        return &following[following.partition_point(|record| record.id <= end.id)..];
+    }
+    epoch
 }
 
 fn overflow_recovery_attempted(session: &Session, run_id: Uuid) -> bool {
@@ -7940,11 +7946,7 @@ fn overflow_recovery_state(session: &Session, run_id: Uuid) -> Option<OverflowRe
         }
         let summary_started = following.iter().any(|record| record.run_id == Some(run_id)
             && matches!(record.event, Event::ModelRequested { .. }));
-        let end = overflow_recovery_end(marker, following);
-        if end.is_some_and(|end| later_recovery_request(end, following)) {
-            return None;
-        }
-        let aborted = end.is_some();
+        let aborted = overflow_recovery_ended(marker, following);
         return Some(OverflowRecoveryState { request_id, started: true, compacted: compacted_at.is_some(), summary_started, aborted });
     }
     let request_id = branch
@@ -11876,6 +11878,7 @@ mod tree_tests {
                 if before_dispatch { 1 } else { 2 }
             );
             if silent {
+                let continuation_id = Uuid::new_v4();
                 reopened.set_run_id(Some(run_id));
                 reopened
                     .append(Event::ModelRequested {
@@ -11883,7 +11886,7 @@ mod tree_tests {
                         messages: 1,
                         tools: 0,
                         max_output_tokens: 16,
-                        request_id: Some(Uuid::new_v4()),
+                        request_id: Some(continuation_id),
                         context_head: None,
                         context_sha256: None,
                         context_transformed: None,
@@ -11892,6 +11895,23 @@ mod tree_tests {
                     })
                     .unwrap();
                 assert!(resolved_overflow_recovery(&reopened, run_id).is_none());
+                reopened
+                    .append(Event::ModelFinished {
+                        request_id: continuation_id,
+                        metadata: ModelMetadata {
+                            finish_reason: Some("pi-rs:context-overflow".into()),
+                            ..Default::default()
+                        },
+                        usage: UsageReport::Unconfirmed,
+                        failure: Some(ModelFailure::Failed),
+                        partial: String::new(),
+                        reply: None,
+                    })
+                    .unwrap();
+                assert_eq!(
+                    resumable_compaction_run(&reopened),
+                    Some((run_id, Some("fixture".into()), false))
+                );
             }
         }
     }
@@ -11935,6 +11955,8 @@ mod tree_tests {
             system_prompt: "",
             limits: Limits {
                 context_window: Some(1000),
+                model_requests: 2,
+                output_tokens_per_request: 16,
                 compaction_tokens: Some(crate::CompactionTokens {
                     reserve_tokens: Some(0),
                     keep_recent_tokens: None,
