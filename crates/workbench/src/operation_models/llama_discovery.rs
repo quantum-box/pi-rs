@@ -1,15 +1,20 @@
 use super::{
-    Api, Configured, Cost, Entry, LlamaCachePolicy, RESPONSE_LIMIT, llama_cpp, operation_endpoints,
+    Api, Configured, Cost, Entry, LlamaCachePolicy, LlamaRouterAction, LlamaRouterModelStatus,
+    RESPONSE_LIMIT, llama_cpp, operation_endpoints,
 };
 use crate::model_auth::{Credential, Keys, valid_key};
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
+    sync::Arc,
     time::Duration,
 };
 
-use reqwest::{Client, Url};
+use eventsource_stream::Eventsource;
+use futures_util::StreamExt;
+use pi_rs::{Error, Result};
+use reqwest::{Client, RequestBuilder, Response, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -37,6 +42,7 @@ struct Status {
     value: String,
     #[serde(default)]
     failed: bool,
+    exit_code: Option<i32>,
     #[serde(default)]
     args: Vec<String>,
 }
@@ -129,35 +135,36 @@ impl Model {
 }
 
 #[derive(Default, Deserialize, Serialize)]
-struct Presentation {
+struct Presentation<L = String> {
     rank: Option<u8>,
-    label: Option<String>,
+    label: Option<L>,
 }
 
-impl Presentation {
-    fn named(rank: u8, label: impl Into<String>) -> Self {
+impl<L> Presentation<L> {
+    fn named(rank: u8, label: L) -> Self {
         Self {
             rank: Some(rank),
-            label: Some(label.into()),
+            label: Some(label),
         }
-    }
-
-    fn related_preset(rank: u8, relation: &str, preset: &str, budget: &mut usize) -> Self {
-        let label_length = relation.len() + 1 + preset.len();
-        let Some(remaining) = budget.checked_sub(label_length) else {
-            return Self::named(rank, "hf cache");
-        };
-        *budget = remaining;
-        Self::named(rank, format!("{relation} {preset}"))
     }
 }
 
-struct PresetRepo<'a> {
-    preset: &'a str,
+impl Presentation<Arc<str>> {
+    fn related_preset(rank: u8, label: &Arc<str>, budget: &mut usize) -> Self {
+        let Some(remaining) = budget.checked_sub(label.len()) else {
+            return Self::named(rank, "hf cache".into());
+        };
+        *budget = remaining;
+        Self::named(rank, Arc::clone(label))
+    }
+}
+
+struct PresetRepo {
+    label: Arc<str>,
     repo: String,
 }
 
-impl PresetRepo<'_> {
+impl PresetRepo {
     fn contains(&self, id: &str) -> bool {
         if self.repo.contains(':') {
             id == self.repo
@@ -168,42 +175,45 @@ impl PresetRepo<'_> {
     }
 }
 
-fn classify_sources(models: &[Model]) -> Vec<Presentation> {
-    let preset_repos = |flag| {
+fn classify_sources(models: &[Model]) -> Vec<Presentation<Arc<str>>> {
+    let preset_repos = |flag, prefix| {
         models
             .iter()
             .filter(|model| model.source.as_deref() == Some("preset"))
             .flat_map(|model| {
+                let mut label = None;
                 model
                     .status
                     .args
                     .windows(2)
                     .filter(move |args| args[0] == flag)
                     .map(move |args| PresetRepo {
-                        preset: &model.id,
+                        label: Arc::clone(label.get_or_insert_with(|| {
+                            format!("{prefix} {}", model.id).into()
+                        })),
                         repo: args[1].to_lowercase(),
                     })
             })
             .collect::<Vec<_>>()
     };
-    let repos = preset_repos("--hf-repo");
-    let drafts = preset_repos("--hf-repo-draft");
+    let repos = preset_repos("--hf-repo", "hf cache · same repo as");
+    let drafts = preset_repos("--hf-repo-draft", "hf cache · draft for");
     // A single preset can describe many cache rows. Keep the derived
     // presentation strings within the same byte budget as the catalog.
     let mut label_budget = RESPONSE_LIMIT;
     models
         .iter()
         .map(|model| match model.source.as_deref() {
-            Some("preset") => Presentation::named(0, "preset"),
-            Some("models_dir") => Presentation::named(0, "models-dir"),
+            Some("preset") => Presentation::named(0, "preset".into()),
+            Some("models_dir") => Presentation::named(0, "models-dir".into()),
             Some("cache") => {
                 let id = model.id.to_lowercase();
                 if let Some(repo) = repos.iter().find(|repo| repo.contains(&id)) {
-                    Presentation::related_preset(2, "hf cache · same repo as", repo.preset, &mut label_budget)
+                    Presentation::related_preset(2, &repo.label, &mut label_budget)
                 } else if let Some(draft) = drafts.iter().find(|draft| draft.contains(&id)) {
-                    Presentation::related_preset(3, "hf cache · draft for", draft.preset, &mut label_budget)
+                    Presentation::related_preset(3, &draft.label, &mut label_budget)
                 } else {
-                    Presentation::named(1, "hf cache")
+                    Presentation::named(1, "hf cache".into())
                 }
             }
             _ => Presentation {
@@ -316,6 +326,177 @@ pub(super) fn configured_server(
     Some((environment_root?, environment_key()))
 }
 
+pub(super) struct RouterModels<'a> {
+    client: &'a Client,
+    endpoint: Url,
+    key: Option<&'a str>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoadStatus {
+    Loaded,
+    Unloaded,
+    Pending,
+}
+
+impl<'a> RouterModels<'a> {
+    pub(super) fn new(client: &'a Client, root: &Url, key: Option<&'a str>) -> Self {
+        Self {
+            client,
+            endpoint: llama_cpp::endpoint(root, "models"),
+            key,
+        }
+    }
+
+    async fn list(&self, timeout: Duration) -> Result<Models> {
+        let request = router_request(self.client.get(self.endpoint.clone()), self.key)?;
+        read_json(request.timeout(timeout)).await
+    }
+
+    pub(super) async fn status(&self) -> Result<Vec<LlamaRouterModelStatus>> {
+        let models = self.list(TIMEOUT).await?;
+        let sources = classify_sources(&models.data);
+        let mut rows: Vec<_> = models.data.into_iter().zip(sources).collect();
+        sort_models(&mut rows);
+        Ok(rows
+            .into_iter()
+            .map(|(model, source)| {
+                let action = if model.is_loaded() {
+                    Some(LlamaRouterAction::Unload)
+                } else if model.status.value == "unloaded" {
+                    Some(LlamaRouterAction::Load)
+                } else {
+                    None
+                };
+                LlamaRouterModelStatus {
+                    id: model.id,
+                    status: if model.status.failed {
+                        format!("{} (failed)", model.status.value)
+                    } else {
+                        model.status.value
+                    },
+                    source: source.label,
+                    action,
+                }
+            })
+            .collect())
+    }
+
+    pub(super) async fn change_and_wait(
+        &self,
+        action: LlamaRouterAction,
+        id: &str,
+        timeout: Duration,
+    ) -> Result<()> {
+        use LlamaRouterAction::{Load, Unload};
+
+        let route = match action {
+            Load => "load",
+            Unload => "unload",
+        };
+        let request_timeout = timeout.min(Duration::from_secs(15));
+        let request = self.client.post(llama_cpp::endpoint(&self.endpoint, route));
+        let request = router_request(request, self.key)?
+            .timeout(request_timeout)
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(&json!({ "model": id }))?);
+        let (events, observed) = tokio::sync::watch::channel(LoadStatus::Pending);
+
+        let wait = async {
+            checked_response(request).await?;
+            loop {
+                let models = self.list(request_timeout).await?;
+                let target = models.data.iter().find(|model| model.id == id);
+                match action {
+                    Unload => {
+                        if target.is_none_or(|model| model.status.value == "unloaded") {
+                            return Ok(());
+                        }
+                    }
+                    Load => {
+                        let event = *observed.borrow();
+                        if target.is_some_and(|model| model.status.value == "loaded")
+                            || (target.is_none() && event == LoadStatus::Loaded)
+                        {
+                            return Ok(());
+                        }
+                        if target.is_some_and(|model| model.status.failed)
+                            || event == LoadStatus::Unloaded
+                        {
+                            let message =
+                                target.and_then(|model| model.status.exit_code).map_or_else(
+                                    || "llama.cpp model failed to load".into(),
+                                    |code| format!("llama.cpp model exited with code {code}"),
+                                );
+                            return Err(Error::Model(message));
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(if action == Load {
+                    250
+                } else {
+                    100
+                }))
+                .await;
+            }
+        };
+        tokio::time::timeout(timeout, async {
+            tokio::pin!(wait);
+            tokio::select! {
+                biased;
+                _ = self.watch_load(id, &events), if action == Load => wait.await,
+                result = &mut wait => result,
+            }
+        })
+        .await
+        .map_err(|_| {
+            Error::Model(
+                "llama.cpp router operation timed out. The router may still finish the request."
+                    .into(),
+            )
+        })?
+    }
+
+    async fn watch_load(
+        &self,
+        id: &str,
+        observed: &tokio::sync::watch::Sender<LoadStatus>,
+    ) -> Result<()> {
+        let endpoint = llama_cpp::endpoint(&self.endpoint, "sse");
+        let response =
+            checked_response(router_request(self.client.get(endpoint), self.key)?).await?;
+        let mut bytes = 0usize;
+        let mut events = response
+            .bytes_stream()
+            .take_while(|chunk| {
+                bytes += chunk.as_ref().map_or(0, |bytes| bytes.len());
+                std::future::ready(bytes <= RESPONSE_LIMIT)
+            })
+            .eventsource();
+        while let Some(Ok(event)) = events.next().await {
+            let Ok(payload) = serde_json::from_str::<Value>(&event.data) else {
+                continue;
+            };
+            if payload["model"].as_str() != Some(id)
+                || !matches!(
+                    payload["event"].as_str(),
+                    Some("model_status" | "status_change")
+                )
+            {
+                continue;
+            }
+            if let Some(status) = payload["data"]["status"].as_str() {
+                observed.send_replace(match status {
+                    "loaded" => LoadStatus::Loaded,
+                    "unloaded" => LoadStatus::Unloaded,
+                    _ => LoadStatus::Pending,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(super) async fn catalogue(
     client: Option<&Client>,
     root: &Url,
@@ -417,7 +598,7 @@ async fn discover(
     key: Option<&str>,
     stored: &[Classifier],
 ) -> Option<Vec<Classifier>> {
-    let models = get_json::<Models>(client, root, "models", key).await?;
+    let models = get_json::<Models>(client, root, "models", key).await.ok()?;
     let autoload = if models
         .data
         .iter()
@@ -425,6 +606,7 @@ async fn discover(
     {
         get_json::<Value>(client, root, "props", key)
             .await
+            .ok()
             .is_some_and(|props| props["models_autoload"] == true)
     } else {
         false
@@ -440,9 +622,28 @@ async fn discover(
         .zip(sources)
         .filter(|(model, _)| model.selectable(autoload))
         .collect();
+    sort_models(&mut selectable);
+    Some(
+        selectable
+            .into_iter()
+            .map(|(model, presentation)| {
+                let cached = cached_models.get(model.id.as_str()).copied();
+                model.classifier(
+                    cached,
+                    Presentation {
+                        rank: presentation.rank,
+                        label: presentation.label.as_deref().map(str::to_owned),
+                    },
+                )
+            })
+            .collect(),
+    )
+}
+
+fn sort_models<L>(models: &mut [(Model, Presentation<L>)]) {
     let locale = crate::locale::select(|name| std::env::var(name).ok());
     let collator = crate::locale::collator(&locale).ok();
-    selectable.sort_by(|(left, left_source), (right, right_source)| {
+    models.sort_by(|(left, left_source), (right, right_source)| {
         right
             .is_loaded()
             .cmp(&left.is_loaded())
@@ -454,15 +655,6 @@ async fn discover(
                 )
             })
     });
-    Some(
-        selectable
-            .into_iter()
-            .map(|(model, presentation)| {
-                let cached = cached_models.get(model.id.as_str()).copied();
-                model.classifier(cached, presentation)
-            })
-            .collect(),
-    )
 }
 
 async fn get_json<T: serde::de::DeserializeOwned>(
@@ -470,44 +662,70 @@ async fn get_json<T: serde::de::DeserializeOwned>(
     root: &Url,
     route: &str,
     key: Option<&str>,
-) -> Option<T> {
-    let mut request = client
-        .get(llama_cpp::endpoint(root, route))
-        .timeout(TIMEOUT);
-    if let Some(key) = key {
-        request = request.bearer_auth(key);
+) -> Result<T> {
+    let request = router_request(client.get(llama_cpp::endpoint(root, route)), key)?;
+    read_json(request.timeout(TIMEOUT)).await
+}
+
+fn router_request(request: RequestBuilder, key: Option<&str>) -> Result<RequestBuilder> {
+    match key {
+        Some(key) if !valid_key(key) => Err(Error::Config("Invalid llama.cpp credential".into())),
+        Some(key) => Ok(request.bearer_auth(key)),
+        None => Ok(request),
     }
-    let mut response = request.send().await.ok()?.error_for_status().ok()?;
+}
+
+fn request_error(error: reqwest::Error) -> Error {
+    if error.is_timeout() {
+        Error::Model("llama.cpp router request timed out".into())
+    } else {
+        Error::Model("Could not read the llama.cpp router response".into())
+    }
+}
+
+async fn checked_response(request: RequestBuilder) -> Result<Response> {
+    let response = request.send().await.map_err(request_error)?;
+    if !response.status().is_success() {
+        return Err(Error::Model(format!(
+            "llama.cpp router returned HTTP {}",
+            response.status().as_u16()
+        )));
+    }
+    Ok(response)
+}
+
+async fn read_json<T: serde::de::DeserializeOwned>(request: RequestBuilder) -> Result<T> {
+    let mut response = checked_response(request).await?;
+    let oversized = || Error::Model("llama.cpp router response exceeded the size limit".into());
     if response
         .content_length()
         .is_some_and(|size| size > RESPONSE_LIMIT as u64)
     {
-        return None;
+        return Err(oversized());
     }
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.ok()? {
+    while let Some(chunk) = response.chunk().await.map_err(request_error)? {
         if body.len() + chunk.len() > RESPONSE_LIMIT {
-            return None;
+            return Err(oversized());
         }
         body.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&body).ok()
+    serde_json::from_slice(&body)
+        .map_err(|_| Error::Model("Server did not return a llama.cpp router catalog".into()))
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
     fn repeated_preset_labels_use_the_source_label_budget() {
-        let preset = "example";
-        let relation = "hf cache · same repo as";
-        let label = format!("{relation} {preset}");
+        let label: Arc<str> = "hf cache · same repo as example".into();
         let mut budget = label.len();
 
-        let first = super::Presentation::related_preset(2, relation, preset, &mut budget);
-        assert_eq!(first.label.as_deref(), Some(label.as_str()));
+        let first = super::Presentation::related_preset(2, &label, &mut budget);
+        assert_eq!(first.label.as_deref(), Some(label.as_ref()));
         assert_eq!(budget, 0);
 
-        let later = super::Presentation::related_preset(2, relation, preset, &mut budget);
+        let later = super::Presentation::related_preset(2, &label, &mut budget);
         assert_eq!(later.label.as_deref(), Some("hf cache"));
         assert_eq!(later.rank, Some(2));
     }
@@ -515,6 +733,32 @@ mod tests {
     use super::*;
     use serde_json::json;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    #[test]
+    fn related_cache_rows_share_preset_source_labels() {
+        let preset = "large-preset".repeat(2_048);
+        let models: Models = serde_json::from_value(json!({"data": [
+            {"id":preset,"source":"preset","status":{"value":"unloaded","args":[
+                "--hf-repo","org/one","--hf-repo","org/two","--hf-repo-draft","org/draft",
+            ]}},
+            {"id":"org/one:q4","source":"cache","status":{"value":"unloaded"}},
+            {"id":"org/two:q8","source":"cache","status":{"value":"unloaded"}},
+            {"id":"org/draft:q4","source":"cache","status":{"value":"unloaded"}},
+            {"id":"org/draft:q8","source":"cache","status":{"value":"unloaded"}},
+        ]}))
+        .unwrap();
+        let sources = classify_sources(&models.data);
+
+        for (first, second, prefix) in [
+            (1, 2, "hf cache · same repo as"),
+            (3, 4, "hf cache · draft for"),
+        ] {
+            let first = sources[first].label.as_ref().unwrap();
+            let second = sources[second].label.as_ref().unwrap();
+            assert_eq!(first.as_ref(), format!("{prefix} {preset}"));
+            assert!(Arc::ptr_eq(first, second));
+        }
+    }
 
     #[test]
     fn saved_router_credential_overrides_environment_without_crossing_endpoints() {
@@ -549,6 +793,106 @@ mod tests {
         let (root, key) = configured_server(&Keys::default(), env).unwrap();
         assert_eq!(root.as_str(), "https://env.example/");
         assert!(matches!(key, Some(Credential::Literal(key)) if key == "env-key"));
+    }
+
+    #[tokio::test]
+    async fn router_change_times_out_while_successful_polls_remain_nonterminal() {
+        use clap::Parser;
+        use std::io::ErrorKind::{ConnectionAborted, ConnectionReset};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let root = Url::parse(&format!("http://{address}/prefix")).unwrap();
+        let (done, mut finished) = tokio::sync::oneshot::channel();
+        let fixture = tokio::spawn(async move {
+            let mut requests = 0;
+            loop {
+                let (stream, _) = tokio::select! {
+                    _ = &mut finished => return requests,
+                    connection = listener.accept() => connection.unwrap(),
+                };
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                // The deadline can drop a later poll between connect and its first byte.
+                // Keep serving the refresh without counting that socket as a request.
+                match stream.read_line(&mut line).await {
+                    Ok(0) if requests >= 2 => continue,
+                    Err(error)
+                        if requests >= 2
+                            && line.is_empty()
+                            && matches!(error.kind(), ConnectionAborted | ConnectionReset) =>
+                    {
+                        continue;
+                    }
+                    result => assert_ne!(result.unwrap(), 0),
+                }
+                let (route, response) = if requests == 0 {
+                    ("POST /prefix/models/unload HTTP/1.1", r#"{"success":true}"#)
+                } else {
+                    (
+                        "GET /prefix/models HTTP/1.1",
+                        r#"{"data":[{"id":"fixture-model","status":{"value":"loaded"}}]}"#,
+                    )
+                };
+                assert_eq!(line.trim_end(), route);
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                if requests == 0 {
+                    let mut body = vec![0; length];
+                    stream.read_exact(&mut body).await.unwrap();
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(&body).unwrap(),
+                        json!({"model":"fixture-model"})
+                    );
+                }
+                stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                            response.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                requests += 1;
+                if requests == 2 {
+                    // Exercise a poll cancelled after connect, before its GET reaches the router.
+                    drop(tokio::net::TcpStream::connect(address).await.unwrap());
+                }
+            }
+        });
+
+        let args = crate::Cli::parse_from(["pi", "--model-timeout-secs", "1"]);
+        let router = super::super::LlamaRouter {
+            root,
+            credential: None,
+        };
+        let catalog = tokio::time::timeout(
+            Duration::from_secs(4),
+            router.catalog(&args, Some((LlamaRouterAction::Unload, "fixture-model"))),
+        )
+        .await
+        .expect("configured operation timeout did not stop polling")
+        .unwrap();
+        done.send(()).unwrap();
+        assert!(fixture.await.unwrap() >= 3, "expected a poll and a refresh");
+        let feedback = catalog.feedback.unwrap().unwrap_err().to_string();
+        assert!(feedback.contains("router operation timed out"), "{feedback}");
+        assert!(feedback.contains("may still finish"), "{feedback}");
+        assert_eq!(catalog.rows[0].id, "fixture-model");
+        assert_eq!(catalog.rows[0].status, "loaded");
     }
 
     #[tokio::test]

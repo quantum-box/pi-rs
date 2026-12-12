@@ -6,7 +6,7 @@ use super::{
     theme::Theme,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 use unicode_segmentation::UnicodeSegmentation;
 #[cfg(test)]
 use unicode_width::UnicodeWidthStr;
@@ -24,6 +24,18 @@ pub enum Selection {
     EditBranchSummary(u64),
     Fork(u64),
     Model(String),
+    LlamaStatus {
+        id: String,
+        status: String,
+        source: Option<Arc<str>>,
+        action: Option<crate::operation_models::LlamaRouterAction>,
+    },
+    RefreshLlamaStatus,
+    ConfirmLlamaChange {
+        action: crate::operation_models::LlamaRouterAction,
+        id: String,
+    },
+    CancelLlamaChange,
     Completion {
         range: std::ops::Range<usize>,
         label: Option<String>,
@@ -1713,6 +1725,38 @@ impl Picker {
                     theme,
                     width,
                 ));
+                continue;
+            }
+            if let Selection::LlamaStatus { status, source, .. } = &item.selection {
+                let selected = index == self.selected;
+                let role = if selected { "accent" } else { "text" };
+                let prefix = if selected { "› " } else { "  " };
+                let primary_width = width.saturating_sub(2).saturating_mul(2) / 3;
+                let primary = clip_completion(&item.label, primary_width);
+                let detail_width = width.saturating_sub(5 + text_width(&primary));
+                let mut detail = clip_completion(status, detail_width);
+                if let Some(source) = source
+                    && detail.len() == status.len()
+                {
+                    let remaining = detail_width.saturating_sub(text_width(&detail));
+                    detail.push_str(&clip_completion(" · ", remaining));
+                    if remaining >= 3 {
+                        detail.push_str(&clip_completion(source, remaining - 3));
+                    }
+                }
+                lines.push(Line {
+                    spans: vec![
+                        Span::themed(prefix, theme, role),
+                        Span::themed(primary, theme, role),
+                        Span::themed(
+                            format!(" · {detail}"),
+                            theme,
+                            if selected { "accent" } else { "muted" },
+                        ),
+                    ],
+                    background: selected.then(|| theme.color("selectedBg")),
+                    image: None,
+                });
                 continue;
             }
             if let Selection::Completion { description, .. } = &item.selection {
