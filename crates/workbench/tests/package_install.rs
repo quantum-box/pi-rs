@@ -80,6 +80,154 @@ mod unix {
         approved: PackageInstallPermissions,
     }
 
+    #[tokio::test]
+    async fn configured_registry_settings_install_filter_and_reload_one_sdk_session() {
+        use pi_rs_workbench::package_resources::{
+            ConfiguredPackageApproval, PackageSettingsLayer, PackageSettingsScope,
+            plan_configured_packages, prepare_configured_packages,
+        };
+        use pi_rs_workbench::resource_factory::{ResourceFactory, ResourceReadGrants};
+        use serde_json::json;
+
+        #[derive(Default)]
+        struct Capture(std::sync::Mutex<Vec<pi_rs::ModelRequest>>);
+
+        #[async_trait::async_trait]
+        impl pi_rs::Model for Capture {
+            async fn stream(
+                &self,
+                request: pi_rs::ModelRequest,
+            ) -> pi_rs::Result<pi_rs::ModelStream> {
+                self.0.lock().unwrap().push(request);
+                Ok(Box::pin(futures_util::stream::iter([
+                    Ok(pi_rs::ModelEvent::Text("fixture".into())),
+                    Ok(pi_rs::ModelEvent::Complete {
+                        calls: Vec::new(),
+                        usage: None,
+                    }),
+                ])))
+            }
+        }
+
+        let fixture = Registry::new();
+        let workspace = fixture._fixture.path();
+        let prompts = workspace.join("registry/prompts");
+        fs::create_dir(&prompts).unwrap();
+        fs::write(prompts.join("masked.md"), "filtered from the project").unwrap();
+        fs::write(prompts.join("review.md"), "approved review template").unwrap();
+        fs::write(fixture.events.join("release"), "").unwrap();
+
+        let source = "cargo:example@1.2.3";
+        let user = [json!({"source": source, "extensions": []})];
+        let project = [json!({
+            "source": "cargo:example@9.9.9",
+            "autoload": false,
+            "prompts": ["-prompts/masked.md"]
+        })];
+        let plan = plan_configured_packages(
+            PackageSettingsLayer {
+                base: workspace,
+                packages: &user,
+            },
+            Some(PackageSettingsLayer {
+                base: workspace,
+                packages: &project,
+            }),
+            None,
+            &[],
+            &[ConfiguredPackageApproval {
+                scope: PackageSettingsScope::User,
+                configured_source: source.into(),
+                source: Registry::source(),
+            }],
+        )
+        .unwrap();
+        assert!(plan.excluded.is_empty());
+        assert_eq!(plan.slots.len(), 2);
+        let prepared =
+            prepare_configured_packages(&plan, &fixture.cache, &fixture.approved, |installed| {
+                assert_eq!(installed.source, Registry::source());
+                assert_eq!(installed.executable_candidates.len(), 1);
+                true
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(fixture.events.join("calls")).unwrap(),
+            "install\n"
+        );
+        assert!(
+            prepare_configured_packages(
+                &plan,
+                &fixture.cache,
+                &PackageInstallPermissions::default(),
+                |_| false,
+            )
+            .await
+            .is_err()
+        );
+        let cached = prepare_configured_packages(
+            &plan,
+            &fixture.cache,
+            &PackageInstallPermissions::default(),
+            |_| true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            cached.slots[0].grant.directory,
+            prepared.slots[0].grant.directory
+        );
+
+        let factory = ResourceFactory::default();
+        let grants = ResourceReadGrants::default();
+        let mut current = factory.load_with_packages(&grants, &[], &[]).unwrap();
+        let model = std::sync::Arc::new(Capture::default());
+        let mut session = current
+            .resources
+            .apply(
+                pi_rs::SessionBuilder::new(model.clone(), "fixture"),
+                "before",
+                workspace,
+                None,
+            )
+            .unwrap()
+            .in_memory()
+            .unwrap();
+        session.prompt("before reload").await.unwrap();
+        let id = session.session_id().unwrap();
+        let previous = session.messages().unwrap();
+
+        let (mut replacement, provenance) = factory
+            .load_with_prepared_package_settings(&grants, &[], &cached, None)
+            .unwrap();
+        assert_eq!(replacement.resources.templates.len(), 1);
+        assert_eq!(
+            replacement.resources.templates[0].body,
+            "approved review template"
+        );
+        assert!(replacement.extension_candidates.is_empty());
+        assert!(provenance.extension_candidates.is_empty());
+        let update = replacement
+            .resources
+            .reload_update(pi_rs::Registry::default(), "after", workspace, None)
+            .unwrap();
+        session
+            .reload_with_host_state(&update, &mut current, &mut replacement)
+            .await
+            .unwrap();
+        assert_eq!(session.session_id().unwrap(), id);
+        assert_eq!(session.messages().unwrap(), previous);
+        assert_eq!(current.resources.templates[0].name, "review");
+        assert!(replacement.resources.templates.is_empty());
+        session.prompt("after reload").await.unwrap();
+        let requests = model.0.lock().unwrap();
+        assert!(requests[1].messages.iter().any(|message| {
+            matches!(message, pi_rs::Message::System { content } if content.starts_with("after"))
+        }));
+        assert!(!fixture.events.join("described").exists());
+    }
+
     impl Registry {
         fn new() -> Self {
             let fixture = tempfile::tempdir().unwrap();
@@ -474,8 +622,16 @@ exec "$@"
         );
     }
 
-    #[tokio::test]
-    async fn git_checkout_uses_exact_commit_and_reuses_without_git() {
+    struct GitFixture {
+        directory: tempfile::TempDir,
+        repository: PathBuf,
+        cache: PathBuf,
+        git: PathBuf,
+        environment: BTreeMap<OsString, OsString>,
+        first: String,
+    }
+
+    fn git_fixture() -> GitFixture {
         let fixture = tempfile::tempdir().unwrap();
         let home = fixture.path().join("home");
         let repository = fixture.path().join("repo");
@@ -513,7 +669,13 @@ exec "$@"
         };
         git_init(&["init", "-q", "--template="]);
         fs::write(repository.join("pi-package.json"), r#"{"version":"1.0.0"}"#).unwrap();
-        git_init(&["add", "pi-package.json"]);
+        fs::create_dir(repository.join("prompts")).unwrap();
+        fs::write(
+            repository.join("prompts/guide.md"),
+            "from the approved commit",
+        )
+        .unwrap();
+        git_init(&["add", "pi-package.json", "prompts/guide.md"]);
         let commit = || {
             git_init(&[
                 "-c",
@@ -531,6 +693,26 @@ exec "$@"
         git_init(&["add", "pi-package.json"]);
         commit();
 
+        GitFixture {
+            directory: fixture,
+            repository,
+            cache,
+            git,
+            environment,
+            first,
+        }
+    }
+
+    #[tokio::test]
+    async fn git_checkout_uses_exact_commit_and_reuses_without_git() {
+        let GitFixture {
+            directory: fixture,
+            repository,
+            cache,
+            git,
+            environment,
+            first,
+        } = git_fixture();
         let source = PackageSource::Git {
             url: reqwest::Url::from_file_path(dunce::canonicalize(&repository).unwrap())
                 .unwrap()
@@ -554,9 +736,175 @@ exec "$@"
         assert_eq!(result.version.as_deref(), Some("1.0.0"));
         assert_eq!(
             result,
-            install_or_reuse(source, &cache, &PackageInstallPermissions::default())
-                .await
-                .unwrap()
+            install_or_reuse(
+                source.clone(),
+                &cache,
+                &PackageInstallPermissions::default()
+            )
+            .await
+            .unwrap()
         );
+
+        use pi_rs_workbench::package_resources::{
+            ConfiguredPackageApproval, PackageSettingsLayer, PackageSettingsScope,
+            plan_configured_packages, prepare_configured_packages,
+        };
+        use pi_rs_workbench::resource_factory::{ResourceFactory, ResourceReadGrants};
+
+        let PackageSource::Git { url, commit } = &source else {
+            unreachable!("Git fixture source");
+        };
+        let configured_source = format!("git:{url}#{commit}");
+        let user = [serde_json::json!(&configured_source)];
+        let plan = plan_configured_packages(
+            PackageSettingsLayer {
+                base: fixture.path(),
+                packages: &user,
+            },
+            None,
+            None,
+            &[],
+            &[ConfiguredPackageApproval {
+                scope: PackageSettingsScope::User,
+                configured_source,
+                source,
+            }],
+        )
+        .unwrap();
+        assert!(plan.excluded.is_empty());
+        let prepared = prepare_configured_packages(
+            &plan,
+            &cache,
+            &PackageInstallPermissions::default(),
+            |installed| installed.commit.as_deref() == Some(first.as_str()),
+        )
+        .await
+        .unwrap();
+        let (snapshot, _) = ResourceFactory::default()
+            .load_with_prepared_package_settings(
+                &ResourceReadGrants::default(),
+                &[],
+                &prepared,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            snapshot.resources.templates[0].body,
+            "from the approved commit"
+        );
+    }
+
+    #[tokio::test]
+    async fn scp_git_preserves_relative_repository_and_reuses_pinned_checkout() {
+        const URL: &str = "git@fixture.invalid:team/repo";
+        const SSH_COMMAND: &str = r#""$SCP_FIXTURE_SSH""#;
+        let GitFixture {
+            directory,
+            repository,
+            cache,
+            git,
+            mut environment,
+            first,
+        } = git_fixture();
+
+        let guard = directory.path().join("guarded-git");
+        let ssh = directory.path().join("fixture-ssh");
+        let attempts = directory.path().join("git-attempts");
+        let requests = directory.path().join("ssh-requests");
+        write_executable(
+            &guard,
+            r#"#!/bin/sh
+set -eu
+: >> "$SCP_FIXTURE_ATTEMPTS"
+test "${GIT_SSH_COMMAND-}" = '"$SCP_FIXTURE_SSH"'
+# Require the SDK's SSH-only transport before invoking the real Git tool.
+test "${GIT_ALLOW_PROTOCOL-}" = ssh
+exec "$SCP_FIXTURE_GIT" "$@"
+"#,
+        );
+        write_executable(
+            &ssh,
+            r#"#!/bin/sh
+set -eu
+test "$#" -eq 2
+test "$1" = git@fixture.invalid
+test "$2" = "git-upload-pack 'team/repo'"
+printf '%s\n' "$2" >> "$SCP_FIXTURE_REQUESTS"
+exec "$SCP_FIXTURE_GIT" -c uploadpack.allowReachableSHA1InWant=true upload-pack "$SCP_FIXTURE_REPOSITORY"
+"#,
+        );
+        environment.extend([
+            ("SCP_FIXTURE_GIT".into(), git.into_os_string()),
+            ("SCP_FIXTURE_REPOSITORY".into(), repository.into_os_string()),
+            (
+                "SCP_FIXTURE_ATTEMPTS".into(),
+                attempts.clone().into_os_string(),
+            ),
+            (
+                "SCP_FIXTURE_REQUESTS".into(),
+                requests.clone().into_os_string(),
+            ),
+            ("SCP_FIXTURE_SSH".into(), ssh.into_os_string()),
+            ("GIT_SSH_VARIANT".into(), "simple".into()),
+        ]);
+        let source = PackageSource::Git {
+            url: URL.into(),
+            commit: first.clone(),
+        };
+        let mut permissions = PackageInstallPermissions {
+            allow_fetch: true,
+            git: Some(PackageTool {
+                program: guard,
+                environment,
+            }),
+            ..Default::default()
+        };
+
+        let error = tokio::time::timeout(
+            TIMEOUT,
+            install_or_reuse(source.clone(), &cache, &permissions),
+        )
+        .await
+        .unwrap()
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("host-configured GIT_SSH_COMMAND"), "{error}");
+        assert!(!attempts.exists());
+        assert!(!requests.exists());
+
+        permissions
+            .git
+            .as_mut()
+            .unwrap()
+            .environment
+            .insert("GIT_SSH_COMMAND".into(), SSH_COMMAND.into());
+        let installed = tokio::time::timeout(
+            TIMEOUT,
+            install_or_reuse(source.clone(), &cache, &permissions),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(installed.source, source);
+        assert_eq!(installed.commit.as_deref(), Some(first.as_str()));
+        assert_eq!(installed.version.as_deref(), Some("1.0.0"));
+        let config = fs::read_to_string(installed.root.join(".git/config")).unwrap();
+        assert!(
+            config
+                .lines()
+                .any(|line| line.trim() == format!("url = {URL}"))
+        );
+        let before_reuse = fs::read_to_string(&requests).unwrap();
+        assert!(!before_reuse.is_empty());
+
+        let reused = tokio::time::timeout(
+            TIMEOUT,
+            install_or_reuse(source, &cache, &PackageInstallPermissions::default()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(reused, installed);
+        assert_eq!(fs::read_to_string(&requests).unwrap(), before_reuse);
     }
 }

@@ -9,8 +9,8 @@ use crate::extension_resources::{
 };
 use crate::package_pattern::comparable_path;
 use crate::package_resources::{
-    PackageReadGrant, PackageResourcePaths, PackageResourceProvenance, ResourcePathOrigin,
-    ResourcePathSelection,
+    PackageReadGrant, PackageResourcePaths, PackageResourceProvenance, PreparedConfiguredPackages,
+    ResourcePathOrigin, ResourcePathSelection,
 };
 use crate::prompt_resources::{
     ContextReadGrants, ContextResources, ExplicitPromptResourceFactory, PromptReadGrants,
@@ -229,6 +229,22 @@ impl ResourceFactory {
     ) -> Result<(PackageResourceSnapshot, PackageResourceProvenance)> {
         validate_grants(grants, theme_directories)?;
         let provenance = PackageResourcePaths::discover_filtered_with_provenance(packages, home)?;
+        self.load_package_paths(grants, theme_directories, provenance)
+    }
+
+    /// Load the host-approved generations prepared from configured settings.
+    /// A matched project delta keeps its precedence across package generations.
+    /// Installed executable candidates come from the installation receipt and
+    /// pass through the settings filters. Execution requires separate approval.
+    pub fn load_with_prepared_package_settings(
+        &self,
+        grants: &ResourceReadGrants,
+        theme_directories: &[PathBuf],
+        prepared: &PreparedConfiguredPackages,
+        home: Option<&Path>,
+    ) -> Result<(PackageResourceSnapshot, PackageResourceProvenance)> {
+        validate_grants(grants, theme_directories)?;
+        let provenance = PackageResourcePaths::discover_prepared_with_provenance(prepared, home)?;
         self.load_package_paths(grants, theme_directories, provenance)
     }
 
