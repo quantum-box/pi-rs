@@ -1,4 +1,4 @@
-//! Inspect scalar syntax after serde_yaml has accepted the frontmatter.
+//! Use libyaml syntax information alongside serde_yaml validation.
 use std::collections::HashMap;
 use std::ffi::CStr;
 use std::marker::PhantomData;
@@ -6,8 +6,14 @@ use std::mem::MaybeUninit;
 use std::slice;
 use std::sync::LazyLock;
 
+use pi_rs::{Error, Result};
 use regex::Regex;
 use unsafe_libyaml as unsafe_yaml;
+
+mod anchors;
+mod tab_indent;
+pub(super) use anchors::normalize_anchors;
+pub(super) use tab_indent::repair_implicit_tab_indent;
 
 // YAML 1.2 core numeric spellings used by Pi's yaml parser. Match syntax
 // without converting to a Rust number, which would impose Rust's range.
@@ -35,7 +41,7 @@ pub(super) enum Adjustment<'input> {
     DropFenceNewline { decoded: String },
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Scalar<'input> {
     field: Option<usize>,
     adjustment: Option<Adjustment<'input>>,
@@ -43,14 +49,14 @@ struct Scalar<'input> {
 
 /// Inspect the original fence-free source, without the compatibility newline
 /// supplied to serde_yaml. Missing syntax information leaves its values intact.
-pub(super) fn adjustments(input: &str) -> [Option<Adjustment<'_>>; 2] {
+pub(super) fn adjustments(input: &str) -> Result<[Option<Adjustment<'_>>; 2]> {
     if input.is_empty() {
-        return [None, None];
+        return Ok([None, None]);
     }
     let Some(mut parser) = Parser::new(input) else {
-        return [None, None];
+        return Ok([None, None]);
     };
-    inspect(&mut parser, input).unwrap_or_default()
+    Ok(inspect(&mut parser, input)?.unwrap_or_default())
 }
 
 struct Parser<'input> {
@@ -75,8 +81,23 @@ impl<'input> Parser<'input> {
                 raw,
                 input: PhantomData,
             };
+            // Match serde_yaml's UTF-8 mode. Encoding autodetection skips an
+            // initial BOM before the scanner can count it in source marks.
+            unsafe_yaml::yaml_parser_set_encoding(raw, unsafe_yaml::YAML_UTF8_ENCODING);
             unsafe_yaml::yaml_parser_set_input_string(raw, input.as_ptr(), input.len() as u64);
             Some(parser)
+        }
+    }
+
+    fn next_event(&mut self) -> Option<Event> {
+        let mut event = MaybeUninit::uninit();
+        // SAFETY: the parser and its borrowed input are live, and a
+        // successful parse initializes the event owned by the guard.
+        unsafe {
+            if unsafe_yaml::yaml_parser_parse(self.raw, event.as_mut_ptr()).fail {
+                return None;
+            }
+            Some(Event(event.assume_init()))
         }
     }
 }
@@ -107,8 +128,9 @@ impl Drop for Event {
 fn inspect<'input>(
     parser: &mut Parser<'input>,
     input: &'input str,
-) -> Option<[Option<Adjustment<'input>>; 2]> {
+) -> Result<Option<[Option<Adjustment<'input>>; 2]>> {
     use unsafe_yaml::*;
+    let mut incomplete = false;
     let mut depth = 0;
     let mut root_mapping = false;
     let mut is_key = true;
@@ -117,23 +139,21 @@ fn inspect<'input>(
     let mut anchors = HashMap::new();
     let mut result = [None, None];
     loop {
-        let mut event = MaybeUninit::uninit();
-        // SAFETY: the parser and its borrowed source are live, and success
-        // initializes the event. Union members below follow the event tag.
-        let event = unsafe {
-            if yaml_parser_parse(parser.raw, event.as_mut_ptr()).fail {
-                return None;
-            }
-            Event(event.assume_init())
+        let Some(event) = parser.next_event() else {
+            return Ok(None);
         };
         let raw = &event.0;
+        // SAFETY: union members follow the event tag, and strings remain live
+        // until the event is dropped at the end of this iteration.
         let (scalar, starts_collection) = unsafe {
             match raw.type_ {
                 YAML_DOCUMENT_START_EVENT => {
                     core_schema = raw.data.document_start.version_directive.is_null();
                     continue;
                 }
-                YAML_DOCUMENT_END_EVENT | YAML_STREAM_END_EVENT => return Some(result),
+                YAML_DOCUMENT_END_EVENT | YAML_STREAM_END_EVENT => {
+                    return Ok((!incomplete).then_some(result));
+                }
                 YAML_MAPPING_END_EVENT | YAML_SEQUENCE_END_EVENT => {
                     depth -= 1;
                     continue;
@@ -148,34 +168,64 @@ fn inspect<'input>(
                         raw.data.sequence_start.anchor
                     };
                     if !anchor.is_null() {
-                        anchors.insert(CStr::from_ptr(anchor.cast()).to_bytes().to_vec(), None);
+                        anchors.insert(
+                            CStr::from_ptr(anchor.cast()).to_bytes().to_vec(),
+                            Scalar::default(),
+                        );
                     }
                     (Scalar::default(), true)
                 }
                 YAML_ALIAS_EVENT => {
                     let name = CStr::from_ptr(raw.data.alias.anchor.cast()).to_bytes();
-                    // Keep SDK behavior for alias keys. Only direct metadata
-                    // keys opt in to correction, but their values may be aliases.
-                    let adjustment = anchors.get(name).cloned().flatten();
-                    (
-                        Scalar {
-                            field: None,
-                            adjustment,
-                        },
-                        false,
-                    )
+                    let mut scalar = anchors.get(name).cloned().unwrap_or_default();
+                    // Preserve the SDK's existing interpretation of `*k:`;
+                    // Pi rejects that ambiguous spelling. A separated colon
+                    // or explicit key is valid in both parsers.
+                    // unsafe-libyaml advances mark.index by UTF-8 byte widths.
+                    if root_mapping
+                        && depth == 1
+                        && is_key
+                        && input.as_bytes().get(raw.end_mark.index as usize) == Some(&b':')
+                    {
+                        scalar.field = None;
+                    }
+                    (scalar, false)
                 }
                 YAML_SCALAR_EVENT => {
                     let data = raw.data.scalar;
-                    let text = std::str::from_utf8(slice::from_raw_parts(
+                    let span = raw.start_mark.index as usize..raw.end_mark.index as usize;
+                    // Parser::new sets UTF-8 explicitly. Its marks include an
+                    // initial BOM and address this same input for both checks.
+                    let source = input.get(span.clone()).unwrap_or_else(|| {
+                        incomplete = true;
+                        ""
+                    });
+                    let header = matches!(
+                        data.style,
+                        YAML_LITERAL_SCALAR_STYLE | YAML_FOLDED_SCALAR_STYLE
+                    )
+                    .then(|| block_scalar_header(source))
+                    .flatten();
+                    if let Some((marker, _)) = header
+                        && has_unseparated_header_comment(marker)
+                    {
+                        return Err(Error::Config(
+                            "invalid template frontmatter: block scalar header comment requires whitespace"
+                                .into(),
+                        ));
+                    }
+                    let Ok(text) = std::str::from_utf8(slice::from_raw_parts(
                         data.value,
                         data.length as usize,
-                    ))
-                    .ok()?;
-                    let source =
-                        input.get(raw.start_mark.index as usize..raw.end_mark.index as usize)?;
-                    let string_tag = data.tag.is_null()
-                        || CStr::from_ptr(data.tag.cast()).to_bytes() == b"tag:yaml.org,2002:str";
+                    )) else {
+                        return Ok(None);
+                    };
+                    let tag = if data.tag.is_null() {
+                        None
+                    } else {
+                        Some(CStr::from_ptr(data.tag.cast()).to_bytes())
+                    };
+                    let string_tag = matches!(tag, None | Some(b"tag:yaml.org,2002:str"));
                     let field = if string_tag {
                         match text {
                             "description" => Some(0),
@@ -185,25 +235,33 @@ fn inspect<'input>(
                     } else {
                         None
                     };
-                    let adjustment = if data.tag.is_null()
-                        && core_schema
-                        && data.style == YAML_PLAIN_SCALAR_STYLE
+                    let binary_tag = b"tag:yaml.org,2002:binary";
+                    // Pi percent-decodes a tag handle's suffix but keeps a
+                    // verbatim URI byte-for-byte. An escaped verbatim URI
+                    // must not become binary just because libyaml expands it.
+                    let is_binary = tag == Some(binary_tag)
+                        && verbatim_tag(source).is_none_or(|uri| uri == binary_tag);
+                    let adjustment = if is_binary {
+                        // Pi resolves this tag to binary data. Metadata only
+                        // uses strings, so no base64 decoding is needed here.
+                        Some(Adjustment::NonString)
+                    } else if tag.is_none() && core_schema && data.style == YAML_PLAIN_SCALAR_STYLE
                     {
                         plain_scalar_adjustment(source, text)
-                    } else if string_tag
-                        && matches!(
-                            data.style,
-                            YAML_LITERAL_SCALAR_STYLE | YAML_FOLDED_SCALAR_STYLE
-                        )
-                    {
-                        keep_block_scalar(source, text, &input[raw.end_mark.index as usize..])
+                    } else if string_tag {
+                        header.and_then(|(marker, content)| {
+                            block_scalar_adjustment(marker, content, text, input.get(span.end..)?)
+                        })
                     } else {
                         None
                     };
                     if !data.anchor.is_null() {
                         anchors.insert(
                             CStr::from_ptr(data.anchor.cast()).to_bytes().to_vec(),
-                            adjustment.clone(),
+                            Scalar {
+                                field,
+                                adjustment: adjustment.clone(),
+                            },
                         );
                     }
                     (Scalar { field, adjustment }, false)
@@ -238,27 +296,32 @@ fn plain_scalar_adjustment<'input>(source: &'input str, text: &str) -> Option<Ad
     None
 }
 
-fn keep_block_scalar<'input>(
-    source: &'input str,
+fn block_scalar_adjustment<'input>(
+    marker: &'input str,
+    content: &'input str,
     decoded: &str,
     remaining_input: &str,
 ) -> Option<Adjustment<'input>> {
-    let (header, content) = source.split_once('\n')?;
-    let marker = header.split_ascii_whitespace().find(|token| {
-        !token.starts_with('&') && !matches!(*token, "!!str" | "!<tag:yaml.org,2002:str>")
-    })?;
     let flags = marker.strip_prefix(['|', '>'])?;
-    if !matches!(
-        flags.as_bytes(),
-        [b'+'] | [b'+', b'1'..=b'9'] | [b'1'..=b'9', b'+']
-    ) || content.is_empty()
-    {
+    if content.is_empty() {
         return None;
     }
+    let keep = matches!(
+        flags.as_bytes(),
+        [b'+'] | [b'+', b'1'..=b'9'] | [b'1'..=b'9', b'+']
+    );
     if content.bytes().all(|byte| matches!(byte, b' ' | b'\n')) {
-        // Pi keeps line breaks from a nonempty all-space scalar span.
-        let count = content.bytes().filter(|&byte| byte == b'\n').count();
-        return Some(Adjustment::BlankLines(count.max(1)));
+        // Pi keeps line breaks from a nonempty all-space scalar span
+        // only for keep-chomp. Clip and strip yield an empty string.
+        let count = if keep {
+            content.bytes().filter(|&byte| byte == b'\n').count().max(1)
+        } else {
+            0
+        };
+        return Some(Adjustment::BlankLines(count));
+    }
+    if !keep {
+        return None;
     }
 
     let final_line = if remaining_input.is_empty() {
@@ -278,4 +341,46 @@ fn keep_block_scalar<'input>(
         });
     }
     None
+}
+
+fn verbatim_tag(source: &str) -> Option<&[u8]> {
+    let token = source
+        .lines()
+        .flat_map(|line| {
+            line.split_ascii_whitespace()
+                .take_while(|token| !token.starts_with('#'))
+        })
+        .find(|token| !token.starts_with('&'))?;
+    Some(token.strip_prefix("!<")?.strip_suffix('>')?.as_bytes())
+}
+
+// The event already identifies a literal or folded string scalar. Its source
+// span can start at an anchor or tag, possibly followed by intervening comments.
+fn block_scalar_header(mut source: &str) -> Option<(&str, &str)> {
+    while !source.is_empty() {
+        let (line, tail) = source.split_once('\n').unwrap_or((source, ""));
+        if let Some(token) = line
+            .split_ascii_whitespace()
+            .find(|token| !token.starts_with(['&', '!']))
+            && !token.starts_with('#')
+        {
+            return Some((token, tail));
+        }
+        source = tail;
+    }
+    None
+}
+
+fn has_unseparated_header_comment(marker: &str) -> bool {
+    let Some((marker, _)) = marker.split_once('#') else {
+        return false;
+    };
+    let Some(flags) = marker.strip_prefix(['|', '>']) else {
+        return false;
+    };
+    // Only the legal indicator and chomp flags can touch the comment.
+    matches!(
+        flags.as_bytes(),
+        [] | [b'+' | b'-' | b'1'..=b'9'] | [b'+' | b'-', b'1'..=b'9'] | [b'1'..=b'9', b'+' | b'-']
+    )
 }

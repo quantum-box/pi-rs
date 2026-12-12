@@ -3,11 +3,11 @@
 //!
 //! An unsupported or incomplete expression returns `None` so the caller can
 //! retain the original Markdown, including delimiters.
+use super::cell_width::text_width;
 use super::{
     math_data as data,
     math_layout::{self, LayoutNode, MARKER_END, MARKER_START, PROTECTED_SPACE},
 };
-use unicode_width::UnicodeWidthStr;
 
 const NAMED_START: char = '\u{f0004}';
 const NAMED_END: char = '\u{f0005}';
@@ -817,7 +817,7 @@ impl<'a, 'n> Parser<'a, 'n> {
         let rows = self.environment_cells(body);
         let max_width = rows
             .iter()
-            .map(|row| UnicodeWidthStr::width(case_value(row)))
+            .map(|row| text_width(case_value(row)))
             .max()
             .unwrap_or(0);
         let mut contents = Vec::new();
@@ -836,7 +836,7 @@ impl<'a, 'n> Parser<'a, 'n> {
                         .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
                 })
             });
-            let padding = max_width.saturating_sub(UnicodeWidthStr::width(value));
+            let padding = max_width.saturating_sub(text_width(value));
             contents.push(format!(
                 "{value}{}{condition_prefix}{condition}",
                 PROTECTED_SPACE.to_string().repeat(padding),
@@ -884,7 +884,7 @@ impl<'a, 'n> Parser<'a, 'n> {
             .map(|column| {
                 matrix
                     .iter()
-                    .map(|row| UnicodeWidthStr::width(row.get(column).map_or("", String::as_str)))
+                    .map(|row| text_width(row.get(column).map_or("", String::as_str)))
                     .max()
                     .unwrap_or(0)
             })
@@ -897,9 +897,9 @@ impl<'a, 'n> Parser<'a, 'n> {
                         let cell = row.get(column).map_or("", String::as_str);
                         format!(
                             "{cell}{}",
-                            PROTECTED_SPACE.to_string().repeat(
-                                widths[column].saturating_sub(UnicodeWidthStr::width(cell))
-                            )
+                            PROTECTED_SPACE
+                                .to_string()
+                                .repeat(widths[column].saturating_sub(text_width(cell)))
                         )
                     })
                     .collect::<Vec<_>>()
@@ -996,6 +996,22 @@ mod tests {
         assert_eq!(render(r"x+\unknown{y}", false), None);
         assert_eq!(render(r"\frac{1", false), None);
     }
+    #[test]
+    fn regional_indicator_review_fraction_bar_matches_numerator() {
+        for (label, columns) in [
+            ("🇯", 2),
+            ("🇯\u{301}", 2),
+            ("🇯🇵", 2),
+            ("界", 2),
+            ("e\u{301}", 1),
+        ] {
+            let formula = format!(r"\frac{{\text{{{label}}}}}{{x}}");
+            let rendered = render(&formula, true).unwrap();
+            let rows: Vec<_> = rendered.lines().map(str::trim).collect();
+            assert_eq!(rows, [label, &"─".repeat(columns), "x"], "{rendered:?}");
+        }
+    }
+
     #[test]
     fn display_fraction_uses_stacked_layout() {
         assert_eq!(

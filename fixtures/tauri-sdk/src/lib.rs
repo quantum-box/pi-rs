@@ -298,6 +298,10 @@ mod tests {
             }
         }
 
+        fn script_output_schema(&self) -> Option<Arc<serde_json::Value>> {
+            Some(Arc::new(serde_json::json!({"type":"string"})))
+        }
+
         async fn invoke(
             &self,
             _: serde_json::Value,
@@ -318,6 +322,58 @@ mod tests {
                 .unwrap();
             pi_rs_core::Outcome::Succeeded("final".into())
         }
+    }
+
+    #[tauri::command]
+    async fn tool_inventory(
+        state: tauri::State<'_, AppState>,
+    ) -> Result<serde_json::Value, String> {
+        let session = state.session.lock().await;
+        let session = session.as_ref().ok_or("session closed")?;
+        let schemas = session
+            .script_output_schemas()
+            .into_iter()
+            .map(|(name, schema)| (name, Arc::unwrap_or_clone(schema)))
+            .collect::<serde_json::Map<_, _>>();
+        Ok(serde_json::json!({
+            "active": session.active_tool_names(),
+            "callable": session.callable_tool_names(),
+            "outputSchemas": schemas,
+        }))
+    }
+
+    #[test]
+    fn mock_ipc_reads_programmatic_tools_without_advertising_them() {
+        let mut session = SessionBuilder::new(Arc::new(ProgressFixture), "fixture")
+            .extension(Arc::new(ProgressFixture))
+            .unwrap()
+            .in_memory()
+            .unwrap();
+        session.set_active_tools([]).unwrap();
+        let app = tauri::test::mock_builder()
+            .manage(session_state_from_session(session))
+            .invoke_handler(tauri::generate_handler![tool_inventory, commands::close])
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let invoke = |command| {
+            tauri::test::get_ipc_response(&webview, request(command, serde_json::json!({})))
+        };
+        assert_eq!(
+            invoke("tool_inventory")
+                .unwrap()
+                .deserialize::<serde_json::Value>()
+                .unwrap(),
+            serde_json::json!({
+                "active": [],
+                "callable": ["preview"],
+                "outputSchemas": {"preview": {"type":"string"}},
+            })
+        );
+        invoke("close").unwrap();
+        assert_eq!(invoke("tool_inventory").unwrap_err(), "session closed");
     }
 
     #[test]
@@ -396,19 +452,40 @@ mod tests {
         );
     }
 
+    #[derive(Debug, PartialEq, Eq)]
+    struct HostResourceProfile {
+        display_name: &'static str,
+        resource_names: &'static [&'static str],
+    }
+
+    struct HostProfiles {
+        current: Arc<HostResourceProfile>,
+        prepared: Arc<HostResourceProfile>,
+        update: RegistryUpdate,
+    }
+
     #[tauri::command]
     async fn reload_host_profile(
         state: tauri::State<'_, AppState>,
-        profile: tauri::State<'_, RegistryUpdate>,
+        profiles: tauri::State<'_, Mutex<HostProfiles>>,
     ) -> Result<(), String> {
+        // Combined readers and reloads lock the session before the host profile.
         let mut session = state.session.lock().await;
         if *state.closing.borrow() {
             return Err("session is closing".into());
         }
-        session
+        let session = session
             .as_mut()
-            .ok_or_else(|| "session is closed".to_owned())?
-            .reload(profile.inner())
+            .ok_or_else(|| "session is closed".to_owned())?;
+        let mut profiles = profiles.lock().await;
+        let HostProfiles {
+            current,
+            prepared,
+            update,
+        } = &mut *profiles;
+        let mut replacement = prepared.clone();
+        session
+            .reload_with_host_state(update, current, &mut replacement)
             .await
             .map_err(|error| error.to_string())
     }
@@ -460,16 +537,28 @@ mod tests {
             .system_prompt("host before prompt")
             .in_memory()
             .unwrap();
+        let before_profile = Arc::new(HostResourceProfile {
+            display_name: "Host before",
+            resource_names: &["before-template"],
+        });
+        let after_profile = Arc::new(HostResourceProfile {
+            display_name: "Host after",
+            resource_names: &["after-template", "after-theme"],
+        });
         let app = tauri::test::mock_builder()
             .manage(session_state_from_session(session))
-            .manage(RegistryUpdate {
-                registry: Registry::compose(
-                    vec![Arc::new(ProfileExtension("host_after_tool"))],
-                    &Default::default(),
-                )
-                .unwrap(),
-                system_prompt: Some("host after prompt".into()),
-            })
+            .manage(Mutex::new(HostProfiles {
+                current: before_profile.clone(),
+                prepared: after_profile.clone(),
+                update: RegistryUpdate {
+                    registry: Registry::compose(
+                        vec![Arc::new(ProfileExtension("host_after_tool"))],
+                        &Default::default(),
+                    )
+                    .unwrap(),
+                    system_prompt: Some("host after prompt".into()),
+                },
+            }))
             .invoke_handler(tauri::generate_handler![
                 commands::prompt,
                 reload_host_profile,
@@ -488,8 +577,16 @@ mod tests {
                 let state = app.state::<AppState>();
                 let session = state.session.lock().await;
                 let session = session.as_ref().unwrap();
+                let profiles = app.state::<Mutex<HostProfiles>>();
+                let profiles = profiles.lock().await;
                 let head = session.journal().unwrap().head();
-                (session.session_id().unwrap(), head)
+                (
+                    (session.session_id().unwrap(), head),
+                    (
+                        profiles.current.clone(),
+                        session.configured_system_prompt().to_owned(),
+                    ),
+                )
             })
         };
 
@@ -499,16 +596,45 @@ mod tests {
                 .unwrap(),
             "fixture answer"
         );
-        let before_reload = checkpoint();
+        let (history, before_reload) = checkpoint();
+        assert_eq!(before_reload, (before_profile, "host before prompt".into()));
+
+        let mut fork = tauri::async_runtime::block_on(async {
+            let state = app.state::<AppState>();
+            let session = state.session.lock().await;
+            session.as_ref().unwrap().fork_at(history.1).unwrap()
+        });
+        let rejection = tauri::test::get_ipc_response(
+            &webview,
+            request("reload_host_profile", serde_json::json!({})),
+        );
+        assert!(
+            rejection
+                .unwrap_err()
+                .as_str()
+                .unwrap()
+                .contains("close sessions sharing these extension connections before reloading")
+        );
+        let (rejected_history, rejected_profile) = checkpoint();
+        assert_eq!(rejected_history, history);
+        assert_eq!(rejected_profile, before_reload);
+        tauri::async_runtime::block_on(fork.close()).unwrap();
+        drop(fork);
+
         // Extra IPC keys cannot override the profile managed by the native host.
         invoke(
             "reload_host_profile",
             serde_json::json!({
                 "extensionPath": "/webview-chosen/extension",
                 "systemPrompt": "webview override",
+                "displayName": "webview override",
+                "resourceNames": ["/webview-chosen/template"],
             }),
         );
-        assert_eq!(checkpoint(), before_reload);
+        assert_eq!(
+            checkpoint(),
+            (history, (after_profile, "host after prompt".into()))
+        );
         assert_eq!(
             invoke("prompt", serde_json::json!({"text":"after reload"}))
                 .deserialize::<String>()

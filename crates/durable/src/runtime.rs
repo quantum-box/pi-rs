@@ -11,7 +11,16 @@ use crate::{
         CompletedGeneration, GenerationProgress, collect_generation_with_metadata, model_request,
     },
     recovery::{ReplayPolicy, ToolRecovery, UncertainPolicy, recover_tool},
-    retry_policy::{Decision, Failure, RetryPolicy, RetryState, StopReason, is_context_overflow},
+    retry_policy::{
+        ConversationModelRetry, Decision, Failure, ModelRetryBackoff, RetryPolicy, StopReason,
+        is_context_overflow,
+    },
+};
+pub use durable_store::fork_snapshot_packing::{
+    ForkSnapshotPackingCursor, ForkSnapshotPackingPage,
+};
+pub use durable_store::transcript_packing::{
+    PackingCursor as TranscriptPackingCursor, PackingPage as TranscriptPackingPage,
 };
 use durable_store::{
     Check, Expected, Mutation,
@@ -47,6 +56,27 @@ type ResolvedOccurrences = (
     std::collections::HashSet<Uuid>,
 );
 type ResolvedCompactionTarget = (Vec<Message>, (usize, usize));
+type TranscriptRender = (
+    Vec<Message>,
+    std::collections::BTreeMap<usize, crate::transcript::MessageContentBlocks>,
+    Vec<Option<Uuid>>,
+);
+
+fn physical_render_id(cursor: &crate::transcript::Cursor, ordinal: usize) -> Result<Uuid, Error> {
+    use sha2::{Digest, Sha256};
+    let (entry, sequence) = cursor
+        .entry_identity()
+        .ok_or(crate::transcript::Error::Corrupt)?;
+    let mut hash = Sha256::new();
+    hash.update(b"pi-rs durable transcript render identity\0");
+    hash.update(entry.as_bytes());
+    hash.update(sequence.to_be_bytes());
+    hash.update((ordinal as u64).to_be_bytes());
+    let bytes = hash.finalize();
+    Ok(Uuid::from_bytes(
+        bytes[..16].try_into().expect("SHA-256 has 16 bytes"),
+    ))
+}
 
 #[cfg(test)]
 #[path = "summary_worker_tests.rs"]
@@ -906,6 +936,14 @@ pub enum WithdrawResult {
     Settled,
     NotFound,
 }
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct PartialContextProof {
+    request_id: Uuid,
+    generation: Uuid,
+    context_sha256: [u8; 32],
+    submission: Uuid,
+}
+
 /// A persisted interrupted partial, for display only; it is never sent to a model.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AbortedGeneration {
@@ -1432,6 +1470,10 @@ pub struct Conversation {
     pub application_writes: Vec<ApplicationWrite>,
     #[serde(default)]
     pub aborted_generations: Vec<AbortedGeneration>,
+    // New interrupted attempts can be selected for display only while their
+    // exact context is unchanged. Missing legacy proofs are never inferred.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    partial_context_proof: Option<PartialContextProof>,
     #[serde(default)]
     pub resets: Vec<crate::reset::Reset>,
     #[serde(default)]
@@ -1461,7 +1503,7 @@ pub struct Conversation {
     #[serde(default)]
     auto_compaction_attempted: bool,
     #[serde(default)]
-    retry_state: RetryState,
+    retry_state: ConversationModelRetry,
     #[serde(default)]
     overflow_compaction_attempted: bool,
     #[serde(default)]
@@ -2317,7 +2359,7 @@ pub fn conversation_wake(
         }
         Phase::Blocked { .. } if c.nested_resume.is_some() => Unknown,
         Phase::FailedIdle | Phase::Blocked { .. } => Parked { at: None },
-        Phase::RetryWait { .. } => match c.retry_state.deadline_ms {
+        Phase::RetryWait { .. } => match c.retry_state.state.deadline_ms {
             Some(at) if at <= i64::MAX as u64 => deadline(at as i64),
             _ => Unknown,
         },
@@ -2399,6 +2441,60 @@ pub fn conversation_wake(
 }
 
 impl Conversation {
+    fn partial_context_proof(
+        &self,
+        request_id: Uuid,
+        submission: Uuid,
+    ) -> Option<PartialContextProof> {
+        use sha2::{Digest, Sha256};
+        struct HashWriter(Sha256);
+        impl std::io::Write for HashWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.update(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let generation = self.context_generation?;
+        let mut digest = HashWriter(Sha256::new());
+        serde_json::to_writer(&mut digest, &(&self.messages, &self.content_blocks)).ok()?;
+        Some(PartialContextProof {
+            request_id,
+            generation,
+            context_sha256: digest.0.finalize().into(),
+            submission,
+        })
+    }
+
+    fn record_partial_context(&mut self, request_id: Uuid, submission: Option<Uuid>, text: &str) {
+        if !pi_rs_core::trim_ecmascript_whitespace(text).is_empty() {
+            self.partial_context_proof =
+                submission.and_then(|id| self.partial_context_proof(request_id, id));
+        }
+    }
+
+    /// Latest nonempty interrupted output proven to belong to this exact
+    /// context. It is display-only and never becomes a model input message.
+    /// Older records without context proof are not guessed.
+    pub fn latest_proven_interrupted_text(&self) -> Option<&str> {
+        let partial =
+            self.aborted_generations.iter().rev().find(|partial| {
+                !pi_rs_core::trim_ecmascript_whitespace(&partial.text).is_empty()
+            })?;
+        let proof = self.partial_context_proof.as_ref()?;
+        let context = self.partial_context_proof(Uuid::nil(), Uuid::nil())?;
+        if partial.request_id != proof.request_id
+            || partial.submission != Some(proof.submission)
+            || proof.generation != context.generation
+            || proof.context_sha256 != context.context_sha256
+        {
+            return None;
+        }
+        Some(pi_rs_core::trim_ecmascript_whitespace(&partial.text))
+    }
+
     /// Identity of the current model context, changed when it is compacted or reset.
     pub fn context_generation(&self) -> Option<Uuid> {
         self.context_generation
@@ -2572,6 +2668,29 @@ impl Conversation {
     /// The current display name. A blank session-info entry clears it.
     pub fn session_name(&self) -> Option<&str> {
         self.session_info.as_ref()?.name.as_deref()
+    }
+
+    /// Identity of the active model attempt whose already-published text may
+    /// be copied, including while its completed response awaits accounting.
+    pub fn copyable_model_request_id(&self, submission: Uuid) -> Option<Uuid> {
+        if self.abort_requested || self.running_submission()?.id != submission {
+            return None;
+        }
+        match self.phase {
+            Phase::ModelRunning { request_id, .. } | Phase::Accounting { request_id, .. } => {
+                Some(request_id)
+            }
+            _ => None,
+        }
+    }
+
+    /// Observe the scheduled window while the conversation waits to retry generation.
+    /// A legacy backoff without a recorded start returns its deadline for both times.
+    pub fn model_retry_backoff(&self) -> Option<ModelRetryBackoff> {
+        if !matches!(self.phase, Phase::RetryWait { .. }) {
+            return None;
+        }
+        self.retry_state.backoff()
     }
 
     /// Current model request identity for a submission placed in this run.
@@ -3485,11 +3604,15 @@ pub enum ProgressHistoryChange {
         request_id: Uuid,
         state: Box<crate::progress::State>,
     },
+    /// A previously published running partial whose retention period elapsed.
+    ExpiredGeneration { request_id: Uuid },
     Tool {
         attempt: ToolAttempt,
         state: crate::tool_progress::State,
         partial_is_null: bool,
     },
+    /// An ordinary tool report whose inline payload was retired.
+    ExpiredTool { attempt: ToolAttempt },
     /// A committed checkpointable tool report. A park or wake may end the
     /// live attempt without producing another report.
     CheckpointableTool {
@@ -3521,6 +3644,8 @@ pub(crate) struct ProgressHistoryRecord {
     changes: Vec<ProgressHistoryChange>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     checkpointable: Option<crate::published_progress_retention::Reference>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    generation: Option<crate::published_progress_retention::generation::Reference>,
 }
 
 impl ProgressHistoryRecord {
@@ -3534,10 +3659,55 @@ impl ProgressHistoryRecord {
                 self.version == 2
                     && self.conversation == conversation
                     && self.changes.is_empty()
+                    && self.generation.is_none()
                     && !reference.task.is_nil()
                     && !reference.attempt.is_nil()
             })
             .ok_or_else(|| Error::Invalid("invalid checkpointable progress history record".into()))
+    }
+
+    pub(crate) fn published_generation(
+        conversation: Uuid,
+        reference: crate::published_progress_retention::generation::Reference,
+    ) -> Self {
+        Self {
+            version: 3,
+            conversation,
+            changes: Vec::new(),
+            checkpointable: None,
+            generation: Some(reference),
+        }
+    }
+
+    pub(crate) fn generation_reference(
+        &self,
+        conversation: Uuid,
+    ) -> Result<&crate::published_progress_retention::generation::Reference, Error> {
+        self.generation
+            .as_ref()
+            .filter(|reference| {
+                self.version == 3
+                    && self.conversation == conversation
+                    && self.changes.is_empty()
+                    && self.checkpointable.is_none()
+                    && !reference.request_id.is_nil()
+            })
+            .ok_or_else(|| Error::Invalid("invalid generation progress history record".into()))
+    }
+
+    pub(crate) fn inline_progress_change(
+        &self,
+        conversation: Uuid,
+    ) -> Option<&ProgressHistoryChange> {
+        if self.version == 1
+            && self.conversation == conversation
+            && self.checkpointable.is_none()
+            && self.generation.is_none()
+            && let [change] = self.changes.as_slice()
+        {
+            return Some(change);
+        }
+        None
     }
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -3546,6 +3716,11 @@ pub struct ProgressHistoryFrame {
     /// Database-local store commit containing this entire record.
     pub commit_sequence: u64,
     pub changes: Vec<ProgressHistoryChange>,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PROGRESS_PAGE_READ_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
 fn decode_progress_history_frame(
@@ -3561,6 +3736,7 @@ fn decode_progress_history_frame(
     }
     let changes = match event.version {
         1 if event.checkpointable.is_none()
+            && event.generation.is_none()
             && !event.changes.is_empty()
             && event.changes.len() <= 2 =>
         {
@@ -3586,6 +3762,39 @@ fn decode_progress_history_frame(
                     attempt: reference.attempt,
                 },
             }]
+        }
+        3 => {
+            let reference = event.generation_reference(conversation)?;
+            let partial = crate::published_progress_retention::generation::read(
+                store,
+                conversation,
+                position,
+                commit_sequence,
+                reference,
+            )?;
+            let request_id = reference.request_id;
+            vec![match partial {
+                Some(partial) => ProgressHistoryChange::Generation {
+                    request_id,
+                    state: Box::new(crate::progress::State::Running(partial)),
+                },
+                None => ProgressHistoryChange::ExpiredGeneration { request_id },
+            }]
+        }
+        4 if event.checkpointable.is_none()
+            && event.generation.is_none()
+            && match event.changes.as_slice() {
+                [ProgressHistoryChange::ExpiredGeneration { request_id }] => !request_id.is_nil(),
+                [ProgressHistoryChange::ExpiredTool { attempt }] => {
+                    !attempt.operation_id.is_nil() && !attempt.attempt_id.is_nil()
+                }
+                [ProgressHistoryChange::ExpiredCheckpointableTool { task, attempt }] => {
+                    !task.is_nil() && !attempt.is_nil()
+                }
+                _ => false,
+            } =>
+        {
+            event.changes
         }
         _ => return Err(Error::Invalid("invalid progress history record".into())),
     };
@@ -3996,17 +4205,28 @@ impl MergedProgressListener {
     }
 }
 
-const MAX_PROGRESS_HISTORY_BYTES: usize = 2 * 1024 * 1024 + 8192;
-fn prepare_progress_history(
+pub(crate) const MAX_PROGRESS_HISTORY_BYTES: usize = 2 * 1024 * 1024 + 8192;
+pub(crate) fn prepare_progress_history(
     store: &durable_store::Store,
     conversation: Uuid,
     changes: Vec<ProgressHistoryChange>,
 ) -> Result<crate::observer::Append, Error> {
+    use crate::published_progress_retention::generation as retention;
+    let mut pending_enable = None;
+    if let [ProgressHistoryChange::Generation { request_id, state }] = changes.as_slice()
+        && let crate::progress::State::Running(partial) = state.as_ref()
+    {
+        if retention::enabled(store)? {
+            return retention::prepare(store, conversation, *request_id, partial);
+        }
+        pending_enable = Some(retention::unconfigured_check());
+    }
     let record = ProgressHistoryRecord {
         version: 1,
         conversation,
         changes,
         checkpointable: None,
+        generation: None,
     };
     let value = serde_json::to_value(record)?;
     if serde_json::to_vec(&value)?.len() > MAX_PROGRESS_HISTORY_BYTES {
@@ -4014,7 +4234,10 @@ fn prepare_progress_history(
             "progress history event exceeds size limit".into(),
         ));
     }
-    Ok(crate::observer::Observer::progress_history(store, conversation).prepare_append(&value)?)
+    let mut append =
+        crate::observer::Observer::progress_history(store, conversation).prepare_append(&value)?;
+    append.checks.extend(pending_enable);
+    Ok(append)
 }
 
 /// Stage a report in the same commit as its attempt-local snapshot.
@@ -4034,6 +4257,7 @@ pub(crate) fn prepare_checkpointable_progress_history(
             conversation,
             changes: Vec::new(),
             checkpointable: Some(reference),
+            generation: None,
         };
         let observer = crate::observer::Observer::progress_history(store, conversation);
         let mut append = observer.prepare_append(&serde_json::to_value(record)?)?;
@@ -4084,6 +4308,12 @@ pub struct UnifiedHistoryCommit {
         crate::document::Address,
         crate::document::DocumentOperationFrame,
     )>,
+    /// Invalidated addresses of latest-only conversation documents. Read their
+    /// current value separately. Old payloads and operations are not retained.
+    pub latest_document_changes: Vec<crate::document::Address>,
+    /// Invalidated addresses in the conversation's current shared session.
+    /// Only commits since the current membership began are visible.
+    pub session_document_changes: Vec<crate::document::Address>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -4157,6 +4387,7 @@ pub struct Harness {
     // Shared only inside this Harness family; no identity or secret is persisted.
     provider_adapter_pin: Arc<std::sync::Mutex<Option<Arc<dyn crate::model::ProviderAdapter>>>>,
     summary_provider: Option<SummaryProviderIdentity>,
+    summary_scan_cache: Arc<std::sync::Mutex<crate::summary_store::SummaryScanCache>>,
     extensions: Arc<std::sync::RwLock<crate::extension::Registry>>,
     extension_selection_gate: Arc<std::sync::Mutex<()>>,
     extension_start_gates: Arc<crate::extension::SelectionStartGates>,
@@ -4973,7 +5204,7 @@ impl crate::session_transaction::SessionTransaction<'_> {
             c.active = Some(id);
             c.messages.push(Message::User { content });
             c.auto_compaction_attempted = false;
-            c.retry_state = RetryState::default();
+            c.retry_state = ConversationModelRetry::default();
             c.overflow_compaction_attempted = false;
             c.phase = Phase::ModelReady { turns: 0 };
             if !c.held_inputs.is_empty() {
@@ -5171,7 +5402,7 @@ impl crate::session_transaction::SessionTransaction<'_> {
         c.failure_continuation_inputs.clear();
         c.active = Some(id);
         c.auto_compaction_attempted = false;
-        c.retry_state = RetryState::default();
+        c.retry_state = ConversationModelRetry::default();
         c.overflow_compaction_attempted = false;
         c.phase = Phase::ModelReady { turns: 0 };
         self.table_written = true;
@@ -5724,6 +5955,14 @@ impl Harness {
     /// Acquire ownership and recover persisted phases without executing them.
     /// This lets an operator inspect blocked or failing conversations.
     pub fn open_paused(path: impl AsRef<Path>, options: Options) -> Result<Self, Error> {
+        Self::open_paused_checked(path, options, |_| Ok(()))
+    }
+
+    fn open_paused_checked(
+        path: impl AsRef<Path>,
+        options: Options,
+        check: impl FnOnce(&Self) -> Result<(), Error>,
+    ) -> Result<Self, Error> {
         if options.restart_limit == 0 || options.max_turns == 0 {
             return Err(Error::Invalid("limits must be positive".into()));
         }
@@ -5760,6 +5999,7 @@ impl Harness {
             provider_adapter: None,
             provider_adapter_pin: Arc::new(std::sync::Mutex::new(None)),
             summary_provider: None,
+            summary_scan_cache: Arc::new(std::sync::Mutex::new(Default::default())),
             extensions: Arc::new(std::sync::RwLock::new(crate::extension::Registry::default())),
             extension_selection_gate: Arc::new(std::sync::Mutex::new(())),
             extension_start_gates: Arc::new(crate::extension::SelectionStartGates::default()),
@@ -5779,6 +6019,7 @@ impl Harness {
             activity: Default::default(),
             clock: Arc::new(wall_time_millis),
         };
+        check(&harness)?;
         harness.recover()?;
         Ok(harness)
     }
@@ -5791,6 +6032,7 @@ impl Harness {
             provider_adapter: self.provider_adapter.clone(),
             provider_adapter_pin: self.provider_adapter_pin.clone(),
             summary_provider: self.summary_provider.clone(),
+            summary_scan_cache: self.summary_scan_cache.clone(),
             extensions: self.extensions.clone(),
             extension_selection_gate: self.extension_selection_gate.clone(),
             extension_start_gates: self.extension_start_gates.clone(),
@@ -6835,7 +7077,7 @@ impl Harness {
     fn read_transcript_blocks(
         &self,
         id: Uuid,
-        mut cursor: crate::transcript::Cursor,
+        cursor: crate::transcript::Cursor,
     ) -> Result<
         (
             Vec<Message>,
@@ -6843,6 +7085,19 @@ impl Harness {
         ),
         Error,
     > {
+        let (messages, blocks, _) =
+            self.read_transcript_blocks_and_render_ids(id, cursor, false)?;
+        Ok((messages, blocks))
+    }
+
+    // These IDs are only for reconciling rendered events, never authorization.
+    // A physical entry and its batch index distinguish even equal payloads.
+    fn read_transcript_blocks_and_render_ids(
+        &self,
+        id: Uuid,
+        mut cursor: crate::transcript::Cursor,
+        include_render_ids: bool,
+    ) -> Result<TranscriptRender, Error> {
         let transcript = crate::transcript::Transcript::new(self.owner.store(), id);
         let mut parts = Vec::new();
         loop {
@@ -6869,6 +7124,7 @@ impl Harness {
         let mut messages: Vec<Message> = Vec::new();
         let mut blocks: std::collections::BTreeMap<usize, crate::transcript::MessageContentBlocks> =
             std::collections::BTreeMap::new();
+        let mut render_ids = Vec::new();
         for (position, change, bindings) in parts.into_iter().rev() {
             if let TranscriptChange::ForkCut {
                 messages: next,
@@ -6876,7 +7132,7 @@ impl Harness {
                 ..
             } = &change
             {
-                let resolved = self.resolved_occurrences(id, position)?;
+                let resolved = self.resolved_occurrences(id, position.clone())?;
                 if resolved.iter().map(|(m, _)| m).ne(next.iter())
                     || next.len() >= messages.len()
                     || next.as_slice() != &messages[..next.len()]
@@ -6901,6 +7157,9 @@ impl Harness {
                 if expected != stored {
                     return Err(crate::transcript::Error::Corrupt.into());
                 }
+                if include_render_ids {
+                    render_ids.truncate(next.len());
+                }
                 messages = next.clone();
             } else if let TranscriptChange::ReplaceCompacted {
                 messages: next,
@@ -6912,7 +7171,7 @@ impl Harness {
                 if bindings.is_some() {
                     return Err(crate::transcript::Error::Corrupt.into());
                 }
-                let resolved = self.resolved_occurrences(id, position)?;
+                let resolved = self.resolved_occurrences(id, position.clone())?;
                 if resolved.iter().map(|(m, _)| m).ne(next.iter())
                     || *system_end > *first_kept
                     || *first_kept > messages.len()
@@ -6933,12 +7192,25 @@ impl Harness {
                         return Err(crate::transcript::Error::Corrupt.into());
                     }
                 }
+                if include_render_ids {
+                    let summary = physical_render_id(&position, *system_end)?;
+                    let mut projected = render_ids[..*system_end].to_vec();
+                    projected.push(Some(summary));
+                    projected.extend_from_slice(&render_ids[*first_kept..]);
+                    render_ids = projected;
+                }
                 messages = next.clone();
             } else {
                 let (part, base, metadata) = change.parts()?;
                 if base {
                     messages.clear();
                     blocks.clear();
+                    render_ids.clear();
+                }
+                if include_render_ids {
+                    for ordinal in 0..part.len() {
+                        render_ids.push(Some(physical_render_id(&position, ordinal)?));
+                    }
                 }
                 let offset = messages.len();
                 if let Some(bindings) = bindings {
@@ -6954,7 +7226,7 @@ impl Harness {
                 messages.extend(part);
             }
         }
-        Ok((messages, blocks))
+        Ok((messages, blocks, render_ids))
     }
     fn expand_event(&self, id: Uuid, value: &mut serde_json::Value) -> Result<(), Error> {
         if let Some(reference) = value.get_mut("_transcript").map(std::mem::take) {
@@ -7763,7 +8035,7 @@ impl Harness {
         }
         final_state.run_failure = failure;
         final_state.auto_compaction_attempted = false;
-        final_state.retry_state = RetryState::default();
+        final_state.retry_state = ConversationModelRetry::default();
         final_state.overflow_compaction_attempted = false;
         final_state.phase = Phase::ModelReady { turns: 0 };
         self.prepare_conversation_save_impl(
@@ -9301,6 +9573,7 @@ impl Harness {
             manual_compactions: vec![],
             active_manual_compaction: None,
             aborted_generations: vec![],
+            partial_context_proof: None,
             resets: vec![],
             pending_resets: vec![],
             pending_reset_blocks: Default::default(),
@@ -9315,7 +9588,7 @@ impl Harness {
             held_inputs: BTreeSet::new(),
             answer_ids: HashMap::new(),
             auto_compaction_attempted: false,
-            retry_state: RetryState::default(),
+            retry_state: ConversationModelRetry::default(),
             overflow_compaction_attempted: false,
             compaction_return_turns: None,
             active: None,
@@ -9375,6 +9648,7 @@ impl Harness {
             write.request_id = None;
         }
         state.aborted_generations.clear();
+        state.partial_context_proof = None;
         state.resets.clear();
         state.pending_resets.clear();
         state.pending_reset_blocks.clear();
@@ -9382,7 +9656,7 @@ impl Harness {
         state.input_modes.clear();
         state.answer_ids.clear();
         state.auto_compaction_attempted = false;
-        state.retry_state = RetryState::default();
+        state.retry_state = ConversationModelRetry::default();
         state.overflow_compaction_attempted = false;
         state.compaction_return_turns = None;
         state.phase = Phase::Idle;
@@ -9503,10 +9777,11 @@ impl Harness {
             write.request_id = None;
         }
         state.aborted_generations.clear();
+        state.partial_context_proof = None;
         state.input_modes.clear();
         state.answer_ids.clear();
         state.auto_compaction_attempted = false;
-        state.retry_state = RetryState::default();
+        state.retry_state = ConversationModelRetry::default();
         state.overflow_compaction_attempted = false;
         state.compaction_return_turns = None;
         state.phase = Phase::Idle;
@@ -9933,6 +10208,7 @@ impl Harness {
             manual_compactions: vec![],
             active_manual_compaction: None,
             aborted_generations: vec![],
+            partial_context_proof: None,
             resets: serde_json::from_value(
                 point
                     .documents
@@ -9965,7 +10241,7 @@ impl Harness {
             held_inputs: BTreeSet::new(),
             answer_ids: HashMap::new(),
             auto_compaction_attempted: false,
-            retry_state: RetryState::default(),
+            retry_state: ConversationModelRetry::default(),
             overflow_compaction_attempted: false,
             compaction_return_turns: None,
             active: None,
@@ -11758,6 +12034,22 @@ impl Harness {
             }
         }
     }
+    /// Display-only identifiers aligned with the captured transcript. They do
+    /// not establish provenance for fork or other authorization decisions.
+    pub fn message_render_ids(&self, state: &Conversation) -> Result<Vec<Option<Uuid>>, Error> {
+        let Some(cursor) = state.transcript.clone() else {
+            return Ok(vec![None; state.messages.len()]);
+        };
+        let (messages, _, ids) =
+            self.read_transcript_blocks_and_render_ids(state.id, cursor, true)?;
+        if messages != state.messages {
+            return Err(Error::Invalid(
+                "conversation transcript does not match snapshot".into(),
+            ));
+        }
+        Ok(ids)
+    }
+
     pub fn conversation(&self, id: Uuid) -> Result<Conversation, Error> {
         self.load(id).map(|x| {
             let mut state = x.0;
@@ -11896,7 +12188,7 @@ impl Harness {
         })
     }
 
-    fn committed_view_frame(&self, id: Uuid, position: u64) -> Result<CommittedViewFrame, Error> {
+    fn committed_view_record(&self, id: Uuid, position: u64) -> Result<serde_json::Value, Error> {
         if position == 0 {
             return Err(Error::Invalid(
                 "committed view cursor has no snapshot".into(),
@@ -11920,7 +12212,7 @@ impl Harness {
         {
             return Err(Error::Invalid("unproven committed view transaction".into()));
         }
-        let mut value: serde_json::Value = serde_json::from_slice(&event.value)?;
+        let value: serde_json::Value = serde_json::from_slice(&event.value)?;
         let snapshot: serde_json::Value = serde_json::from_slice(&fork.value)?;
         if snapshot["version"] != 1
             || snapshot["conversation_id"] != serde_json::json!(id)
@@ -11954,6 +12246,11 @@ impl Harness {
                 "inconsistent committed view snapshot".into(),
             ));
         }
+        Ok(value)
+    }
+
+    fn committed_view_frame(&self, id: Uuid, position: u64) -> Result<CommittedViewFrame, Error> {
+        let mut value = self.committed_view_record(id, position)?;
         self.expand_event(id, &mut value)?;
         Ok(CommittedViewFrame {
             cursor: CommittedViewCursor {
@@ -12920,7 +13217,7 @@ impl Harness {
         }
         continuation.run_failure = failure;
         continuation.auto_compaction_attempted = false;
-        continuation.retry_state = RetryState::default();
+        continuation.retry_state = ConversationModelRetry::default();
         continuation.overflow_compaction_attempted = false;
         continuation.phase = Phase::ModelReady { turns: 0 };
         if continuation
@@ -14829,10 +15126,18 @@ impl Harness {
         &self,
         registry: crate::task_scheduler::Registry,
     ) -> Result<crate::task_driver::Driver, Error> {
-        let driver = crate::task_driver::Driver::start_with_harness(
-            self.attach_tasks(registry)?,
-            self.worker(),
-        );
+        self.start_tasks_with_foreground_parent(registry, None)
+    }
+    fn start_tasks_with_foreground_parent(
+        &self,
+        registry: crate::task_scheduler::Registry,
+        parent: Option<Uuid>,
+    ) -> Result<crate::task_driver::Driver, Error> {
+        let mut scheduler = self.attach_tasks(registry)?;
+        if let Some(parent) = parent {
+            scheduler.restrict_foreground_dispatch(parent)?;
+        }
+        let driver = crate::task_driver::Driver::start_with_harness(scheduler, self.worker());
         *self.task_driver.lock().map_err(|_| Error::Failed)? = Some(driver.weak());
         Ok(driver)
     }
@@ -14874,7 +15179,8 @@ impl Harness {
 
     /// Read at most `limit` complete commits in the captured range. Observation
     /// and application records are snapshots. Document operation and progress
-    /// frames advance the same cursor, including commits without a snapshot.
+    /// frames and latest-only document invalidations advance the same cursor,
+    /// including commits without a snapshot.
     pub fn unified_history(
         &self,
         cursor: &UnifiedHistoryCursor,
@@ -14906,23 +15212,61 @@ impl Harness {
             cursor.through,
             limit.get() + 1,
         )?;
-        // Both sources read the same immutable range. If a sequence is in the
+        let latest_prefix =
+            crate::document::session_current::conversation_prefix(cursor.conversation);
+        let latest_documents = store.scoped_put_commit_positions(
+            &latest_prefix,
+            cursor.after,
+            cursor.through,
+            limit.get() + 1,
+        )?;
+        let session_documents = crate::document::session_current::SessionHistoryScope::capture(
+            store,
+            cursor.conversation,
+            cursor.after,
+            cursor.through,
+            limit.get() + 1,
+        )?;
+        // All sources read the same immutable range. If a sequence is in the
         // first N merged frames, it must be in the first N of each component
         // where it occurs, so the merged page cannot split a commit.
+        #[derive(Default)]
+        struct CommitSources {
+            records: Vec<durable_store::KeyedEntry>,
+            document_revision: Option<u64>,
+            latest_documents: bool,
+            session_documents: bool,
+        }
         let mut frames: std::collections::BTreeMap<_, _> = records
             .into_iter()
-            .map(|(sequence, records)| (sequence, (records, None)))
+            .map(|(sequence, records)| {
+                (
+                    sequence,
+                    CommitSources {
+                        records,
+                        ..CommitSources::default()
+                    },
+                )
+            })
             .collect();
         for (sequence, revision) in document_commits {
-            frames.entry(sequence).or_default().1 = Some(revision);
+            frames.entry(sequence).or_default().document_revision = Some(revision);
+        }
+        for sequence in latest_documents {
+            frames.entry(sequence).or_default().latest_documents = true;
+        }
+        if let Some((_, positions)) = &session_documents {
+            for &sequence in positions {
+                frames.entry(sequence).or_default().session_documents = true;
+            }
         }
         let has_more = frames.len() > limit.get();
         let mut commits = Vec::with_capacity(frames.len().min(limit.get()));
-        for (sequence, (records, document_commit)) in frames.into_iter().take(limit.get()) {
+        for (sequence, sources) in frames.into_iter().take(limit.get()) {
             let mut snapshots = Vec::new();
             let mut applications = None;
             let mut progress = Vec::new();
-            for (key, entry) in records {
+            for (key, entry) in sources.records {
                 if key == app_key {
                     if applications.is_some() {
                         return Err(Error::Invalid("duplicate application snapshot".into()));
@@ -14963,7 +15307,7 @@ impl Harness {
                     });
                 }
             }
-            let documents = if let Some(revision) = document_commit {
+            let documents = if let Some(revision) = sources.document_revision {
                 let changes = store.conversation_document_changes_at_commit(
                     &scope,
                     task_documents,
@@ -14974,13 +15318,38 @@ impl Harness {
             } else {
                 Vec::new()
             };
+            let latest_document_changes = if sources.latest_documents {
+                store
+                    .scoped_put_keys_at_commit(&latest_prefix, sequence)?
+                    .iter()
+                    .map(|key| {
+                        crate::document::session_current::conversation_address(
+                            cursor.conversation,
+                            key,
+                        )
+                    })
+                    .collect::<Result<_, _>>()?
+            } else {
+                Vec::new()
+            };
+            let session_document_changes = match &session_documents {
+                Some((scope, _)) if sources.session_documents => {
+                    scope.addresses(store, sequence)?
+                }
+                _ => Vec::new(),
+            };
             commits.push(UnifiedHistoryCommit {
                 sequence,
                 snapshots,
                 applications,
                 progress,
                 documents,
+                latest_document_changes,
+                session_document_changes,
             });
+        }
+        if let Some((scope, _)) = session_documents {
+            scope.validate(store)?;
         }
         let mut next = cursor.clone();
         if let Some(last) = commits.last() {
@@ -15612,6 +15981,45 @@ impl Harness {
         }
     }
 
+    /// Capture the upper version of an explicit history-packing pass.
+    pub fn transcript_packing_start(&self) -> Result<TranscriptPackingCursor, Error> {
+        Ok(self.subagent_store()?.transcript_packing_start()?)
+    }
+
+    /// Pack one bounded page of immutable transcript entries.
+    pub fn pack_transcript_history(
+        &self,
+        cursor: &TranscriptPackingCursor,
+        limit: std::num::NonZeroUsize,
+    ) -> Result<TranscriptPackingPage, Error> {
+        Ok(self
+            .subagent_store()?
+            .pack_transcript_history(cursor, limit.get())?)
+    }
+
+    /// Begin a packing pass after fork snapshot keys have aged past the
+    /// specified window. Its eligible boundary survives process restarts.
+    pub fn fork_snapshot_packing_due(
+        &self,
+        retain_for: Duration,
+    ) -> Result<Option<ForkSnapshotPackingCursor>, Error> {
+        let retain_ms = u64::try_from(retain_for.as_millis())
+            .map_err(|_| Error::Invalid("invalid fork snapshot retention".into()))?;
+        Ok(self
+            .subagent_store()?
+            .fork_snapshot_packing_due(unix_ms(), retain_ms)?)
+    }
+
+    pub fn pack_fork_snapshot_history(
+        &self,
+        cursor: &ForkSnapshotPackingCursor,
+        limit: std::num::NonZeroUsize,
+    ) -> Result<ForkSnapshotPackingPage, Error> {
+        Ok(self
+            .subagent_store()?
+            .pack_fork_snapshot_history(cursor, limit.get())?)
+    }
+
     /// Reclaim at most `limit` attempt-local progress snapshots for a settled
     /// task. The caller chooses which terminal tasks to retain for inspection.
     /// Repeat while a full batch is returned. Published transcript, results,
@@ -15708,26 +16116,25 @@ impl Harness {
         self.load(cursor.conversation)?;
         let observer =
             crate::observer::Observer::progress_history(self.owner.store(), cursor.conversation);
-        let page = observer.read(crate::observer::Cursor(cursor.position), limit)?;
+        let page = observer.read_entries(crate::observer::Cursor(cursor.position), limit)?;
+        #[cfg(test)]
+        PROGRESS_PAGE_READ_HOOK.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook();
+            }
+        });
         let records = page
             .records
             .into_iter()
             .map(|record| -> Result<_, Error> {
                 let key = observer.record_key(record.cursor);
-                let entry = self
-                    .owner
-                    .store()
-                    .get(&key)?
-                    .ok_or_else(|| Error::Invalid("missing progress history record".into()))?;
+                let entry = record.entry;
                 if entry.value.len() > MAX_PROGRESS_HISTORY_BYTES {
                     return Err(Error::Invalid(
                         "progress history event exceeds size limit".into(),
                     ));
                 }
                 let persisted: serde_json::Value = serde_json::from_slice(&entry.value)?;
-                if persisted != record.value {
-                    return Err(Error::Invalid("changed progress history record".into()));
-                }
                 let commit_sequence = self
                     .owner
                     .store()
@@ -15774,7 +16181,9 @@ impl Harness {
     }
 
     /// Poll committed replacement and terminal events for one attempt. Cursors
-    /// are exclusive and scoped to this attempt and database.
+    /// are exclusive and scoped to this attempt and database. The inline
+    /// retention opt-in exposes retired running reports with `expired: true`
+    /// and no partial at their original cursor.
     pub fn tool_progress_events(
         &self,
         attempt_id: Uuid,
@@ -16734,7 +17143,7 @@ impl Harness {
                 });
                 state.content_blocks.insert(index, binding);
                 state.auto_compaction_attempted = false;
-                state.retry_state = RetryState::default();
+                state.retry_state = ConversationModelRetry::default();
                 state.overflow_compaction_attempted = false;
                 state.phase = Phase::ModelReady { turns: 0 };
                 if !state.held_inputs.is_empty() {
@@ -17266,7 +17675,7 @@ impl Harness {
                     content: content.clone(),
                 });
                 c.auto_compaction_attempted = false;
-                c.retry_state = RetryState::default();
+                c.retry_state = ConversationModelRetry::default();
                 c.overflow_compaction_attempted = false;
                 c.phase = Phase::ModelReady { turns: 0 };
                 if !c.held_inputs.is_empty() {
@@ -17433,7 +17842,7 @@ impl Harness {
             c.failure_continuation_inputs.clear();
             c.active = Some(sid);
             c.auto_compaction_attempted = false;
-            c.retry_state = RetryState::default();
+            c.retry_state = ConversationModelRetry::default();
             c.overflow_compaction_attempted = false;
             c.phase = Phase::ModelReady { turns: 0 };
             let merge = self.merge_admissions;
@@ -18136,7 +18545,7 @@ impl Harness {
                 })
                 .collect();
             let (summary_checks, summary_mutations) =
-                crate::summary_store::SummaryStore::new(store)
+                crate::summary_store::SummaryStore::with_cache(store, &self.summary_scan_cache)
                     .prepare_owned_abort(&conversations, &pending_writes)
                     .map_err(|error| {
                         if matches!(error, crate::summary_store::Error::Store(_)) {
@@ -18443,6 +18852,7 @@ impl Harness {
                             .iter()
                             .any(|entry| entry.request_id == request_id)
                     {
+                        c.record_partial_context(request_id, c.active, &partial.text);
                         c.aborted_generations.push(AbortedGeneration {
                             request_id,
                             text: partial.text.clone(),
@@ -19677,9 +20087,12 @@ impl Harness {
             }
         }
         // Keep the conversation marked until all owned cleanup has finished.
-        let summaries = crate::summary_store::SummaryStore::new(self.owner.store())
-            .list()
-            .map_err(|e| Error::Invalid(format!("summary abort lookup: {e}")))?;
+        let summaries = crate::summary_store::SummaryStore::with_cache(
+            self.owner.store(),
+            &self.summary_scan_cache,
+        )
+        .list()
+        .map_err(|e| Error::Invalid(format!("summary abort lookup: {e}")))?;
         if let Some(summary) = summaries.into_iter().find(|s| {
             s.operation.session_id() == c.id
                 && s.operation.is_live_owned()
@@ -19781,16 +20194,18 @@ impl Harness {
                     .iter()
                     .any(|p| p.request_id == request_id)
             {
+                let submission = match c.phase {
+                    Phase::ModelRunning { .. }
+                    | Phase::AbandonedModel { .. }
+                    | Phase::FailedModel { .. }
+                    | Phase::Accounting { .. } => c.active,
+                    _ => None,
+                };
+                c.record_partial_context(request_id, submission, &partial.text);
                 c.aborted_generations.push(AbortedGeneration {
                     request_id,
                     text: partial.text.clone(),
-                    submission: match c.phase {
-                        Phase::ModelRunning { .. }
-                        | Phase::AbandonedModel { .. }
-                        | Phase::FailedModel { .. }
-                        | Phase::Accounting { .. } => c.active,
-                        _ => None,
-                    },
+                    submission,
                     terminal: true,
                 });
             }
@@ -20667,7 +21082,7 @@ impl Harness {
                         return Ok(());
                     }
                     c.auto_compaction_attempted = false;
-                    c.retry_state = RetryState::default();
+                    c.retry_state = ConversationModelRetry::default();
                     c.overflow_compaction_attempted = false;
                     c.phase = Phase::ModelReady { turns: 0 };
                     // This placement has no external work in flight. If a
@@ -21256,7 +21671,7 @@ impl Harness {
                             session_id: id,
                             request_id,
                             turn: turns,
-                            retries: c.retry_state.retries_scheduled,
+                            retries: c.retry_state.state.retries_scheduled,
                             restarts,
                         };
                         let mut body = fenced_poll(
@@ -21409,6 +21824,7 @@ impl Harness {
                                     .iter()
                                     .any(|entry| entry.request_id == request_id)
                             {
+                                c.record_partial_context(request_id, c.active, &progress.text);
                                 c.aborted_generations.push(AbortedGeneration {
                                     request_id,
                                     text: progress.text.clone(),
@@ -21657,7 +22073,7 @@ impl Harness {
                         self.save(&c, Expected::Version(version))?;
                         continue;
                     }
-                    c.retry_state = RetryState::default();
+                    c.retry_state = ConversationModelRetry::default();
                     c.overflow_compaction_attempted = false;
                     if response.is_truncated() && !response.calls.is_empty() {
                         c.messages.push(response.assistant_message());
@@ -24578,6 +24994,11 @@ pub struct Scheduler {
     foreground_worker: Option<tokio::task::JoinHandle<()>>,
     progress_retention: Option<tokio::task::JoinHandle<Result<(), Error>>>,
     published_progress_retention: Option<tokio::task::JoinHandle<Result<(), Error>>>,
+    fork_snapshot_packing: Option<tokio::task::JoinHandle<Result<(), Error>>>,
+    transcript_packing: Option<tokio::task::JoinHandle<Result<(), Error>>>,
+    published_generation_retention: Option<tokio::task::JoinHandle<Result<(), Error>>>,
+    inline_generation_retention: Option<tokio::task::JoinHandle<Result<(), Error>>>,
+    inline_tool_progress_retention: Option<tokio::task::JoinHandle<Result<(), Error>>>,
     reporter_error: Arc<std::sync::Mutex<Option<String>>>,
     worker_errors: Arc<std::sync::Mutex<HashMap<Uuid, String>>>,
     summary_tasks: HashMap<Uuid, SummaryTask>,
@@ -24805,196 +25226,224 @@ impl Scheduler {
             return Err(Error::Failed);
         }
         let store = owner.store();
-        let snapshot = store.list_prefixes(&[
-            crate::task_store::PREFIX,
-            crate::ownership_edge::PREFIX,
-            b"runtime/conversation/",
-            crate::summary_store::PREFIX,
-        ])?;
-        let mut records = Vec::new();
-        let mut edges = Vec::new();
-        let mut snapshots = HashMap::new();
-        let mut summaries = Vec::new();
-        for (key, entry) in snapshot {
-            if key.starts_with(crate::task_store::PREFIX) {
-                records.push(
-                    crate::task_store::decode(&key, entry)
-                        .map_err(|e| Error::Invalid(format!("task list: {e}")))?,
-                );
-            } else if key.starts_with(crate::ownership_edge::PREFIX) {
-                edges.push(
-                    crate::ownership_edge::decode(&key, entry)
-                        .map_err(|e| Error::Invalid(format!("ownership edges: {e}")))?,
-                );
-            } else if key.starts_with(crate::summary_store::PREFIX) {
-                summaries.push(
-                    crate::summary_store::decode_entry(&key, entry)
-                        .map_err(|e| Error::Invalid(format!("summary idle lookup: {e}")))?,
-                );
-            } else {
-                snapshots.insert(key, entry);
-            }
-        }
-        let by_id: HashMap<_, _> = records.iter().map(|r| (r.task.id(), r)).collect();
-        let all_roots = root.is_none();
-        let mut conversations = VecDeque::new();
-        if let Some(root) = root {
-            conversations.push_back(root);
-        } else {
-            let owned: HashSet<_> = edges.iter().map(|edge| edge.edge.child).collect();
-            for (key, entry) in &snapshots {
-                let conversation: Conversation = serde_json::from_slice(&entry.value)?;
-                if *key != Harness::key(conversation.id) {
-                    return Err(Error::Invalid("conversation identity mismatch".into()));
-                }
-                if !owned.contains(&conversation.id) {
-                    conversations.push_back(conversation.id);
-                }
-            }
-        }
-        let mut tasks = VecDeque::new();
-        let mut seen_conversations = HashSet::new();
-        let mut seen_tasks = HashSet::new();
-        let mut background_tasks = VecDeque::new();
-        let mut background_conversations = VecDeque::new();
-        let mut busy = false;
-        let mut tasks_pending = false;
-        while !conversations.is_empty() || !tasks.is_empty() {
-            while let Some(id) = conversations.pop_front() {
-                if !seen_conversations.insert(id) {
-                    continue;
-                }
-                let entry = snapshots.get(&Harness::key(id)).ok_or(Error::NotFound)?;
-                let conversation: Conversation = serde_json::from_slice(&entry.value)?;
-                busy |= conversation.is_idle_wait_busy() || conversation.abort_requested;
-                busy |= summaries.iter().any(|summary| {
-                    summary.operation.auto_place()
-                        && summary.operation.session_id() == id
-                        && (summary.operation.is_live_owned()
-                            || self
-                                .summary_tasks
-                                .get(&summary.operation.id())
-                                .is_some_and(|task| !task.join.is_finished()))
-                });
-                for record in &records {
-                    if record.task.owner() == &TaskOwner::Conversation(id) {
-                        if record.task.is_background() {
-                            background_tasks.push_back(record.task.id());
-                        } else {
-                            tasks.push_back(record.task.id());
-                        }
-                    }
-                }
-            }
-            while let Some(id) = tasks.pop_front() {
-                if !seen_tasks.insert(id) {
-                    continue;
-                }
-                let record = by_id.get(&id).ok_or(Error::NotFound)?;
-                tasks_pending |= !record.task.is_terminal();
-                for child in &records {
-                    if child.task.owner() == &TaskOwner::Task(id) {
-                        if child.task.is_background() {
-                            background_tasks.push_back(child.task.id());
-                        } else {
-                            tasks.push_back(child.task.id());
-                        }
-                    }
-                }
-                for edge in edges.iter().filter(|edge| edge.edge.task == id) {
-                    if edge.edge.task_owner != *record.task.owner() {
-                        return Err(Error::Invalid("ownership edge owner mismatch".into()));
-                    }
-                    if edge.edge.mode == Mode::Foreground {
-                        conversations.push_back(edge.edge.child);
-                    } else {
-                        background_conversations.push_back(edge.edge.child);
-                    }
-                }
-            }
-        }
-        if all_roots {
-            // Distinguish deliberately excluded background subtrees from broken
-            // ownership chains. An unresolved foreground chain must not make a
-            // harness-wide idle wait succeed.
-            for edge in &edges {
-                let record = by_id.get(&edge.edge.task).ok_or(Error::NotFound)?;
-                if edge.edge.task_owner != *record.task.owner()
-                    || !snapshots.contains_key(&Harness::key(edge.edge.child))
-                {
-                    return Err(Error::Invalid("invalid ownership edge".into()));
-                }
-            }
-            // An orphaned background task remains outside ordinary idle, but
-            // a cyclic ownership chain is not evidence of a valid boundary.
-            for record in records.iter().filter(|record| record.task.is_background()) {
-                let mut current = TaskOwner::Task(record.task.id());
-                let mut chain = Vec::new();
-                loop {
-                    if chain.contains(&current) {
-                        return Err(Error::Invalid("cyclic ownership graph".into()));
-                    }
-                    chain.push(current.clone());
-                    match current {
-                        TaskOwner::Task(id) => match by_id.get(&id) {
-                            Some(parent) => current = parent.task.owner().clone(),
-                            None => break,
+        crate::summary_store::SummaryStore::with_cache(store, &self.harness.summary_scan_cache)
+            .with_cached_read(
+                &self.harness.summary_scan_cache,
+                |error| Error::Invalid(format!("summary idle lookup: {error}")),
+                true,
+                |snapshot, mut summaries, _| -> Result<(bool, bool), Error> {
+                    let mut records = Vec::new();
+                    let mut edges = Vec::new();
+                    let mut snapshots = HashMap::new();
+                    let unlimited = i64::MAX as usize;
+                    snapshot.visit_prefixes_bounded(
+                        &[
+                            (crate::task_store::PREFIX, unlimited, unlimited),
+                            (crate::ownership_edge::PREFIX, unlimited, unlimited),
+                            (b"runtime/conversation/", unlimited, unlimited),
+                        ],
+                        |key, entry| -> Result<(), Error> {
+                            if key.starts_with(crate::task_store::PREFIX) {
+                                records.push(
+                                    crate::task_store::decode(&key, entry)
+                                        .map_err(|e| Error::Invalid(format!("task list: {e}")))?,
+                                );
+                            } else if key.starts_with(crate::ownership_edge::PREFIX) {
+                                edges.push(crate::ownership_edge::decode(&key, entry).map_err(
+                                    |e| Error::Invalid(format!("ownership edges: {e}")),
+                                )?);
+                            } else {
+                                snapshots.insert(key, entry);
+                            }
+                            Ok(())
                         },
-                        TaskOwner::Conversation(id) => {
-                            match edges.iter().find(|edge| edge.edge.child == id) {
-                                Some(edge) => current = TaskOwner::Task(edge.edge.task),
-                                None => break,
+                    )?;
+                    for (&id, task) in &self.summary_tasks {
+                        if task.join.is_finished()
+                            || summaries.iter().any(|s| s.operation.id() == id)
+                        {
+                            continue;
+                        }
+                        let key = crate::summary_store::SummaryStore::key(id);
+                        if let Some(entry) = snapshot
+                            .get_bounded(&key, crate::summary_store::MAX_DISCOVERY_RECORD_BYTES)?
+                        {
+                            let record = crate::summary_store::decode_entry(&key, entry)
+                                .map_err(|e| Error::Invalid(format!("summary idle lookup: {e}")))?;
+                            record
+                                .operation
+                                .is_terminal_for_scan()
+                                .map_err(|e| Error::Invalid(format!("summary idle lookup: {e}")))?;
+                            summaries.push(record);
+                        }
+                    }
+                    let by_id: HashMap<_, _> = records.iter().map(|r| (r.task.id(), r)).collect();
+                    let all_roots = root.is_none();
+                    let mut conversations = VecDeque::new();
+                    if let Some(root) = root {
+                        conversations.push_back(root);
+                    } else {
+                        let owned: HashSet<_> = edges.iter().map(|edge| edge.edge.child).collect();
+                        for (key, entry) in &snapshots {
+                            let conversation: Conversation = serde_json::from_slice(&entry.value)?;
+                            if *key != Harness::key(conversation.id) {
+                                return Err(Error::Invalid(
+                                    "conversation identity mismatch".into(),
+                                ));
+                            }
+                            if !owned.contains(&conversation.id) {
+                                conversations.push_back(conversation.id);
                             }
                         }
                     }
-                }
-                background_tasks.push_back(record.task.id());
-            }
-            let mut background_seen_tasks = HashSet::new();
-            let mut background_seen_conversations = HashSet::new();
-            while !background_tasks.is_empty() || !background_conversations.is_empty() {
-                while let Some(id) = background_tasks.pop_front() {
-                    if !background_seen_tasks.insert(id) {
-                        continue;
-                    }
-                    for child in &records {
-                        if child.task.owner() == &TaskOwner::Task(id) {
-                            background_tasks.push_back(child.task.id());
+                    let mut tasks = VecDeque::new();
+                    let mut seen_conversations = HashSet::new();
+                    let mut seen_tasks = HashSet::new();
+                    let mut background_tasks = VecDeque::new();
+                    let mut background_conversations = VecDeque::new();
+                    let mut busy = false;
+                    let mut tasks_pending = false;
+                    while !conversations.is_empty() || !tasks.is_empty() {
+                        while let Some(id) = conversations.pop_front() {
+                            if !seen_conversations.insert(id) {
+                                continue;
+                            }
+                            let entry = snapshots.get(&Harness::key(id)).ok_or(Error::NotFound)?;
+                            let conversation: Conversation = serde_json::from_slice(&entry.value)?;
+                            busy |=
+                                conversation.is_idle_wait_busy() || conversation.abort_requested;
+                            busy |= summaries.iter().any(|summary| {
+                                summary.operation.auto_place()
+                                    && summary.operation.session_id() == id
+                                    && (summary.operation.is_live_owned()
+                                        || self
+                                            .summary_tasks
+                                            .get(&summary.operation.id())
+                                            .is_some_and(|task| !task.join.is_finished()))
+                            });
+                            for record in &records {
+                                if record.task.owner() == &TaskOwner::Conversation(id) {
+                                    if record.task.is_background() {
+                                        background_tasks.push_back(record.task.id());
+                                    } else {
+                                        tasks.push_back(record.task.id());
+                                    }
+                                }
+                            }
+                        }
+                        while let Some(id) = tasks.pop_front() {
+                            if !seen_tasks.insert(id) {
+                                continue;
+                            }
+                            let record = by_id.get(&id).ok_or(Error::NotFound)?;
+                            tasks_pending |= !record.task.is_terminal();
+                            for child in &records {
+                                if child.task.owner() == &TaskOwner::Task(id) {
+                                    if child.task.is_background() {
+                                        background_tasks.push_back(child.task.id());
+                                    } else {
+                                        tasks.push_back(child.task.id());
+                                    }
+                                }
+                            }
+                            for edge in edges.iter().filter(|edge| edge.edge.task == id) {
+                                if edge.edge.task_owner != *record.task.owner() {
+                                    return Err(Error::Invalid(
+                                        "ownership edge owner mismatch".into(),
+                                    ));
+                                }
+                                if edge.edge.mode == Mode::Foreground {
+                                    conversations.push_back(edge.edge.child);
+                                } else {
+                                    background_conversations.push_back(edge.edge.child);
+                                }
+                            }
                         }
                     }
-                    for edge in edges.iter().filter(|edge| edge.edge.task == id) {
-                        background_conversations.push_back(edge.edge.child);
-                    }
-                }
-                while let Some(id) = background_conversations.pop_front() {
-                    if !background_seen_conversations.insert(id) {
-                        continue;
-                    }
-                    for record in &records {
-                        if record.task.owner() == &TaskOwner::Conversation(id) {
+                    if all_roots {
+                        // Distinguish deliberately excluded background subtrees from broken
+                        // ownership chains. An unresolved foreground chain must not make a
+                        // harness-wide idle wait succeed.
+                        for edge in &edges {
+                            let record = by_id.get(&edge.edge.task).ok_or(Error::NotFound)?;
+                            if edge.edge.task_owner != *record.task.owner()
+                                || !snapshots.contains_key(&Harness::key(edge.edge.child))
+                            {
+                                return Err(Error::Invalid("invalid ownership edge".into()));
+                            }
+                        }
+                        // An orphaned background task remains outside ordinary idle, but
+                        // a cyclic ownership chain is not evidence of a valid boundary.
+                        for record in records.iter().filter(|record| record.task.is_background()) {
+                            let mut current = TaskOwner::Task(record.task.id());
+                            let mut chain = Vec::new();
+                            loop {
+                                if chain.contains(&current) {
+                                    return Err(Error::Invalid("cyclic ownership graph".into()));
+                                }
+                                chain.push(current.clone());
+                                match current {
+                                    TaskOwner::Task(id) => match by_id.get(&id) {
+                                        Some(parent) => current = parent.task.owner().clone(),
+                                        None => break,
+                                    },
+                                    TaskOwner::Conversation(id) => {
+                                        match edges.iter().find(|edge| edge.edge.child == id) {
+                                            Some(edge) => current = TaskOwner::Task(edge.edge.task),
+                                            None => break,
+                                        }
+                                    }
+                                }
+                            }
                             background_tasks.push_back(record.task.id());
                         }
+                        let mut background_seen_tasks = HashSet::new();
+                        let mut background_seen_conversations = HashSet::new();
+                        while !background_tasks.is_empty() || !background_conversations.is_empty() {
+                            while let Some(id) = background_tasks.pop_front() {
+                                if !background_seen_tasks.insert(id) {
+                                    continue;
+                                }
+                                for child in &records {
+                                    if child.task.owner() == &TaskOwner::Task(id) {
+                                        background_tasks.push_back(child.task.id());
+                                    }
+                                }
+                                for edge in edges.iter().filter(|edge| edge.edge.task == id) {
+                                    background_conversations.push_back(edge.edge.child);
+                                }
+                            }
+                            while let Some(id) = background_conversations.pop_front() {
+                                if !background_seen_conversations.insert(id) {
+                                    continue;
+                                }
+                                for record in &records {
+                                    if record.task.owner() == &TaskOwner::Conversation(id) {
+                                        background_tasks.push_back(record.task.id());
+                                    }
+                                }
+                            }
+                        }
+                        if records.iter().any(|record| {
+                            !record.task.is_terminal()
+                                && !seen_tasks.contains(&record.task.id())
+                                && !background_seen_tasks.contains(&record.task.id())
+                        }) || snapshots.keys().any(|key| {
+                            serde_json::from_slice::<Conversation>(&snapshots[key].value)
+                                .map(|conversation| {
+                                    !seen_conversations.contains(&conversation.id)
+                                        && !background_seen_conversations.contains(&conversation.id)
+                                })
+                                .unwrap_or(true)
+                        }) {
+                            return Err(Error::Invalid(
+                                "unreachable foreground ownership graph".into(),
+                            ));
+                        }
                     }
-                }
-            }
-            if records.iter().any(|record| {
-                !record.task.is_terminal()
-                    && !seen_tasks.contains(&record.task.id())
-                    && !background_seen_tasks.contains(&record.task.id())
-            }) || snapshots.keys().any(|key| {
-                serde_json::from_slice::<Conversation>(&snapshots[key].value)
-                    .map(|conversation| {
-                        !seen_conversations.contains(&conversation.id)
-                            && !background_seen_conversations.contains(&conversation.id)
-                    })
-                    .unwrap_or(true)
-            }) {
-                return Err(Error::Invalid(
-                    "unreachable foreground ownership graph".into(),
-                ));
-            }
-        }
-        Ok((busy || tasks_pending, tasks_pending))
+                    Ok((busy || tasks_pending, tasks_pending))
+                },
+            )
     }
     /// Must be called inside a Tokio runtime. Recovers and schedules all
     /// persisted conversations, including work admitted by an earlier owner.
@@ -25015,6 +25464,28 @@ impl Scheduler {
         adapter: Arc<dyn crate::model::ProviderAdapter>,
     ) -> Result<Self, Error> {
         Self::open_paused_configured(path, options, Some(adapter))
+    }
+
+    /// Validate the selected saved conversation after acquiring ownership and
+    /// before recovering any conversations or scheduling work.
+    pub fn open_paused_validating_conversation(
+        path: impl AsRef<Path>,
+        options: Options,
+        adapter: Option<Arc<dyn crate::model::ProviderAdapter>>,
+        id: Uuid,
+        check: impl FnOnce(&Conversation) -> Result<(), Error>,
+    ) -> Result<Self, Error> {
+        tokio::runtime::Handle::try_current()
+            .map_err(|_| Error::Invalid("scheduler requires a Tokio runtime".into()))?;
+        let mut harness = Harness::open_paused_checked(path, options, |harness| {
+            check(&harness.conversation(id)?)
+        })?;
+        if let Some(adapter) = adapter {
+            harness.install_provider_adapter(adapter)?;
+        }
+        let mut scheduler = Self::with_harness(harness, None, Vec::new());
+        scheduler.start_reporter();
+        Ok(scheduler)
     }
 
     fn open_paused_configured(
@@ -25316,46 +25787,28 @@ impl Scheduler {
             ))?;
         }
         let foreground_receiver = if let Some((parent, config, allowed_tools)) = foreground {
-            validate_allowed_tools(&allowed_tools)?;
-            harness.conversation(parent)?;
-            let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
-            let mut worker = harness.worker();
-            worker.extensions =
-                Arc::new(std::sync::RwLock::new(crate::extension::Registry::default()));
-            let (extension, handler) = crate::foreground_subagent::extension(
-                worker,
+            let tasks = tasks.as_mut().ok_or_else(|| {
+                Error::Invalid("foreground extension requires task driver".into())
+            })?;
+            Some(Self::configure_foreground(
+                &harness,
+                tasks,
                 parent,
                 config,
                 allowed_tools,
-                sender,
-            );
-            if !tasks
-                .as_mut()
-                .ok_or_else(|| Error::Invalid("foreground extension requires task driver".into()))?
-                .register_shared(crate::foreground_subagent::KIND, true, handler)
-            {
-                return Err(Error::Invalid(
-                    "foreground task kind already registered".into(),
-                ));
-            }
-            tasks.as_mut().expect("task registry checked").set_abort(
-                crate::foreground_subagent::KIND,
-                |_: &crate::task::Task| {
-                    Ok(crate::task_scheduler::Step::Succeed(
-                        serde_json::Value::Null,
-                    ))
-                },
-            );
-            harness.install_extension(extension)?;
-            Some(receiver)
+                false,
+            )?)
         } else {
             None
         };
         let ids = harness.conversations()?;
         let (summaries, summary_blocked) = if let Some(identity) = &summary_provider {
-            crate::summary_store::SummaryStore::new(harness.owner.store())
-                .discover(identity)
-                .map_err(|e| Error::Invalid(format!("summary discovery: {e}")))?
+            crate::summary_store::SummaryStore::with_cache(
+                harness.owner.store(),
+                &harness.summary_scan_cache,
+            )
+            .discover(identity)
+            .map_err(|e| Error::Invalid(format!("summary discovery: {e}")))?
         } else {
             (Vec::new(), Vec::new())
         };
@@ -25386,6 +25839,141 @@ impl Scheduler {
         scheduler.start_reporter();
         Ok((scheduler, driver))
     }
+    fn configure_foreground(
+        harness: &Harness,
+        tasks: &mut crate::task_scheduler::Registry,
+        parent: Uuid,
+        config: Config,
+        allowed_tools: Option<Vec<String>>,
+        paused: bool,
+    ) -> Result<tokio::sync::mpsc::UnboundedReceiver<Uuid>, Error> {
+        use crate::foreground_subagent::{self, Binding, KIND};
+
+        validate_config(&config)?;
+        validate_allowed_tools(&allowed_tools)?;
+        harness.conversation(parent)?;
+        let mut bindings = HashMap::from([(
+            parent,
+            Binding {
+                parent,
+                config,
+                allowed_tools,
+            },
+        )]);
+        // The driver validates pending task bindings across the store. Recover
+        // each binding from its saved adapter identity, even when the paused
+        // host will only schedule the selected conversation.
+        for id in harness.conversations()? {
+            if id == parent {
+                continue;
+            }
+            let (conversation, _) = harness.load(id)?;
+            let Phase::TaskPending {
+                identity: Some(identity),
+                ..
+            } = conversation.phase
+            else {
+                continue;
+            };
+            if identity.kind != KIND
+                || !conversation
+                    .extensions
+                    .contains(&foreground_subagent::extension_name(id))
+            {
+                continue;
+            }
+            let binding: Binding = serde_json::from_value(
+                identity
+                    .direct_binding()
+                    .cloned()
+                    .ok_or_else(|| Error::Invalid("foreground task binding missing".into()))?,
+            )?;
+            if binding.parent != id {
+                return Err(Error::Invalid(
+                    "foreground task owner binding mismatch".into(),
+                ));
+            }
+            validate_config(&binding.config)?;
+            validate_allowed_tools(&binding.allowed_tools)?;
+            bindings.insert(id, binding);
+        }
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut worker = harness.worker();
+        worker.extensions = Arc::new(std::sync::RwLock::new(crate::extension::Registry::default()));
+        let handler = foreground_subagent::handler(
+            worker,
+            bindings.clone(),
+            paused.then_some(parent),
+            sender,
+        );
+        if !tasks.register_shared(KIND, true, handler.clone()) {
+            return Err(Error::Invalid(
+                "foreground task kind already registered".into(),
+            ));
+        }
+        tasks.set_abort(crate::foreground_subagent::KIND, |_: &crate::task::Task| {
+            Ok(crate::task_scheduler::Step::Succeed(
+                serde_json::Value::Null,
+            ))
+        });
+        for binding in bindings.values() {
+            harness.install_extension(foreground_subagent::extension(binding, handler.clone()))?;
+        }
+        Ok(receiver)
+    }
+
+    /// Install a parent-bound foreground extension on a paused scheduler
+    /// before submitting or resuming any conversation. The host selects the
+    /// extension on the parent and must keep the returned driver running.
+    pub fn start_foreground_subagent(
+        &mut self,
+        parent: Uuid,
+        config: Config,
+        allowed_tools: Option<Vec<String>>,
+    ) -> Result<crate::task_driver::Driver, Error> {
+        if self.foreground_worker.is_some()
+            || !self.tasks.is_empty()
+            || self
+                .harness
+                .task_driver
+                .lock()
+                .map_err(|_| Error::Failed)?
+                .as_ref()
+                .and_then(|driver| driver.upgrade())
+                .is_some()
+        {
+            return Err(Error::Invalid(
+                "foreground subagent setup requires a paused scheduler before task dispatch".into(),
+            ));
+        }
+        // A task already waiting for its child's receipt will not invoke its
+        // handler on startup, so it cannot enqueue the child on the new channel.
+        let state = self.harness.conversation(parent)?;
+        let child = match state.phase {
+            Phase::TaskPending { task, .. } if !state.abort_requested => {
+                crate::foreground_subagent::waiting_child(&self.harness, parent, task)?
+            }
+            _ => None,
+        };
+        let mut tasks = crate::task_scheduler::Registry::default();
+        let receiver = Self::configure_foreground(
+            &self.harness,
+            &mut tasks,
+            parent,
+            config,
+            allowed_tools,
+            true,
+        )?;
+        let driver = self
+            .harness
+            .start_tasks_with_foreground_parent(tasks, Some(parent))?;
+        self.start_foreground_worker(receiver);
+        if let Some(child) = child {
+            self.schedule(child);
+        }
+        Ok(driver)
+    }
+
     fn with_harness(
         harness: Harness,
         summary_provider: Option<SummaryProviderIdentity>,
@@ -25404,6 +25992,11 @@ impl Scheduler {
             foreground_worker: None,
             progress_retention: None,
             published_progress_retention: None,
+            fork_snapshot_packing: None,
+            transcript_packing: None,
+            published_generation_retention: None,
+            inline_generation_retention: None,
+            inline_tool_progress_retention: None,
             reporter_error: Arc::new(std::sync::Mutex::new(None)),
         }
     }
@@ -25582,6 +26175,50 @@ impl Scheduler {
     pub fn view_status(&self, id: Uuid) -> Result<ConversationStatusView, Error> {
         self.harness.view_status(id)
     }
+    /// Stable identities aligned with this exact conversation snapshot.
+    pub fn message_render_ids(&self, state: &Conversation) -> Result<Vec<Option<Uuid>>, Error> {
+        self.harness.message_render_ids(state)
+    }
+
+    /// Resolve identities at the authenticated observation boundary, not the
+    /// latest conversation boundary, which may already have been compacted.
+    pub fn committed_message_render_ids(
+        &self,
+        frame: &CommittedViewFrame,
+    ) -> Result<Vec<Option<Uuid>>, Error> {
+        let verified = self
+            .harness
+            .committed_view_frame(frame.cursor.conversation, frame.cursor.position)?;
+        if verified.value != frame.value {
+            return Err(Error::Invalid(
+                "committed observation does not match its cursor".into(),
+            ));
+        }
+        let mut key = b"durable/observer/".to_vec();
+        key.extend_from_slice(frame.cursor.conversation.as_bytes());
+        key.extend_from_slice(b"/r");
+        key.extend_from_slice(&frame.cursor.position.to_be_bytes());
+        let entry = self
+            .harness
+            .owner
+            .store()
+            .get(&key)?
+            .ok_or(Error::NotFound)?;
+        let value: serde_json::Value = serde_json::from_slice(&entry.value)?;
+        let cursor = serde_json::from_value(value["_transcript"].clone())?;
+        let (occurrences, _, ids) = self.harness.read_transcript_blocks_and_render_ids(
+            frame.cursor.conversation,
+            cursor,
+            true,
+        )?;
+        let messages: Vec<Message> = serde_json::from_value(frame.value["messages"].clone())?;
+        if occurrences != messages {
+            return Err(Error::Invalid(
+                "observation transcript does not match snapshot".into(),
+            ));
+        }
+        Ok(ids)
+    }
     pub fn tool_progress_events(
         &self,
         attempt_id: Uuid,
@@ -25614,6 +26251,25 @@ impl Scheduler {
             conversation: id,
             position: head.0,
         })
+    }
+    /// Read authenticated submission statuses without expanding the transcript.
+    pub fn committed_view_submissions(
+        &self,
+        cursor: &CommittedViewCursor,
+    ) -> Result<Vec<Submission>, Error> {
+        let value = self
+            .harness
+            .committed_view_record(cursor.conversation, cursor.position)?;
+        Ok(serde_json::from_value(value["submissions"].clone())?)
+    }
+
+    /// Read one authenticated committed observation by its exact position.
+    pub fn committed_view_at(
+        &self,
+        cursor: &CommittedViewCursor,
+    ) -> Result<CommittedViewFrame, Error> {
+        self.harness
+            .committed_view_frame(cursor.conversation, cursor.position)
     }
     /// Read the next committed view without waiting for a future observation.
     pub fn next_committed_view(
@@ -25801,6 +26457,33 @@ impl Scheduler {
         self.harness
             .prune_finished_checkpointable_progress(task, limit)
     }
+    pub fn transcript_packing_start(&self) -> Result<TranscriptPackingCursor, Error> {
+        self.harness.transcript_packing_start()
+    }
+
+    pub fn pack_transcript_history(
+        &self,
+        cursor: &TranscriptPackingCursor,
+        limit: std::num::NonZeroUsize,
+    ) -> Result<TranscriptPackingPage, Error> {
+        self.harness.pack_transcript_history(cursor, limit)
+    }
+
+    pub fn fork_snapshot_packing_due(
+        &self,
+        retain_for: Duration,
+    ) -> Result<Option<ForkSnapshotPackingCursor>, Error> {
+        self.harness.fork_snapshot_packing_due(retain_for)
+    }
+
+    pub fn pack_fork_snapshot_history(
+        &self,
+        cursor: &ForkSnapshotPackingCursor,
+        limit: std::num::NonZeroUsize,
+    ) -> Result<ForkSnapshotPackingPage, Error> {
+        self.harness.pack_fork_snapshot_history(cursor, limit)
+    }
+
     pub fn progress_history_from_now(
         &self,
         conversation: Uuid,
@@ -26845,9 +27528,12 @@ impl Scheduler {
             .clone()
             .ok_or_else(|| Error::Invalid("summary provider identity is not configured".into()))?;
         if auto_place {
-            crate::summary_store::SummaryStore::new(self.harness.owner.store())
-                .ensure_creation_capacity()
-                .map_err(|e| self.summary_store_error(e))?;
+            crate::summary_store::SummaryStore::with_cache(
+                self.harness.owner.store(),
+                &self.harness.summary_scan_cache,
+            )
+            .ensure_creation_capacity()
+            .map_err(|e| self.summary_store_error(e))?;
         }
         let (state, version) = self.harness.load_for_summary_placement(conversation)?;
         let busy_ok = allow_busy
@@ -27179,10 +27865,17 @@ impl Scheduler {
         let cancel = self.reporter_cancel.clone();
         self.progress_retention = Some(tokio::spawn(async move {
             let mut after = Vec::new();
+            let mut after_orphans = Vec::new();
             while !cancel.is_cancelled() {
                 crate::progress_retention::sweep(
                     reader.owner.store(),
                     &mut after,
+                    unix_ms(),
+                    retain_ms,
+                )?;
+                crate::progress_retention::sweep_orphaned_observations(
+                    reader.owner.store(),
+                    &mut after_orphans,
                     unix_ms(),
                     retain_ms,
                 )?;
@@ -27227,6 +27920,198 @@ impl Scheduler {
                     unix_ms(),
                     retain_ms,
                 )?;
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(interval) => (),
+                }
+            }
+            Ok(())
+        }));
+        Ok(())
+    }
+
+    /// Losslessly pack aged fork evidence in bounded background passes.
+    /// Reattach after reopening to resume from the last completed page.
+    pub fn start_fork_snapshot_packing(
+        &mut self,
+        retain_for: Duration,
+        interval: Duration,
+    ) -> Result<(), Error> {
+        let retain_ms = u64::try_from(retain_for.as_millis())
+            .ok()
+            .filter(|time| *time > 0)
+            .ok_or_else(|| Error::Invalid("invalid fork snapshot retention".into()))?;
+        if interval.is_zero() || self.fork_snapshot_packing.is_some() {
+            return Err(Error::Invalid(
+                "fork snapshot packing needs a nonzero interval and one worker".into(),
+            ));
+        }
+        let owner = self.harness.owner.clone();
+        let cancel = self.reporter_cancel.clone();
+        self.fork_snapshot_packing = Some(tokio::spawn(async move {
+            while !cancel.is_cancelled() {
+                let owner = owner.clone();
+                tokio::task::spawn_blocking(move || {
+                    owner
+                        .store()
+                        .sweep_fork_snapshot_history(unix_ms(), retain_ms, 4)
+                })
+                .await
+                .map_err(|error| {
+                    Error::Invalid(format!("fork snapshot packing worker: {error}"))
+                })??;
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(interval) => (),
+                }
+            }
+            Ok(())
+        }));
+        Ok(())
+    }
+
+    /// Losslessly pack transcript entries after the observed retention period.
+    /// Reattach after reopening to resume the persisted sweep.
+    pub fn start_transcript_packing(
+        &mut self,
+        retain_for: Duration,
+        interval: Duration,
+    ) -> Result<(), Error> {
+        let retain_ms = u64::try_from(retain_for.as_millis())
+            .ok()
+            .filter(|time| *time > 0)
+            .ok_or_else(|| Error::Invalid("invalid transcript retention".into()))?;
+        if interval.is_zero() || self.transcript_packing.is_some() {
+            return Err(Error::Invalid(
+                "transcript packing needs a nonzero interval and one worker".into(),
+            ));
+        }
+        let owner = self.harness.owner.clone();
+        let cancel = self.reporter_cancel.clone();
+        self.transcript_packing = Some(tokio::spawn(async move {
+            while !cancel.is_cancelled() {
+                let owner = owner.clone();
+                tokio::task::spawn_blocking(move || {
+                    owner
+                        .store()
+                        .sweep_transcript_history(unix_ms(), retain_ms, 4)
+                })
+                .await
+                .map_err(|error| Error::Invalid(format!("transcript packing worker: {error}")))??;
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(interval) => (),
+                }
+            }
+            Ok(())
+        }));
+        Ok(())
+    }
+
+    /// Opt into expiry of newly published running model partials after the
+    /// generation's completion or abort is observed. Reattach after reopening.
+    /// Terminal checkpoints and legacy inline frames keep their original data.
+    pub fn start_published_generation_retention(
+        &mut self,
+        retain_for: Duration,
+        interval: Duration,
+    ) -> Result<(), Error> {
+        use crate::published_progress_retention::generation as retention;
+
+        let retain_ms = u64::try_from(retain_for.as_millis())
+            .ok()
+            .filter(|time| *time > 0)
+            .ok_or_else(|| Error::Invalid("invalid generation progress retention".into()))?;
+        if interval.is_zero() || self.published_generation_retention.is_some() {
+            return Err(Error::Invalid(
+                "generation progress retention needs a nonzero interval and one worker".into(),
+            ));
+        }
+        let reader = self.harness.worker();
+        retention::enable(reader.owner.store())?;
+        let cancel = self.reporter_cancel.clone();
+        self.published_generation_retention = Some(tokio::spawn(async move {
+            let mut after = Vec::new();
+            while !cancel.is_cancelled() {
+                retention::sweep(reader.owner.store(), &mut after, unix_ms(), retain_ms)?;
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(interval) => (),
+                }
+            }
+            Ok(())
+        }));
+        Ok(())
+    }
+
+    /// Retire old inline model partials after observing their terminal state.
+    /// The worker is opt-in and the age observations survive reopen. After
+    /// retirement, history readers must support the inline expiration record.
+    pub fn start_inline_generation_retention(
+        &mut self,
+        retain_for: Duration,
+        interval: Duration,
+    ) -> Result<(), Error> {
+        self.start_inline_progress_retention(
+            crate::published_progress_retention::inline::Scope::Generation,
+            retain_for,
+            interval,
+        )
+    }
+
+    /// Retire inline ordinary and checkpointable tool reports after observing
+    /// their terminal evidence. The collector preserves the terminal records
+    /// and leaves each original progress cursor at the same commit.
+    pub fn start_inline_tool_progress_retention(
+        &mut self,
+        retain_for: Duration,
+        interval: Duration,
+    ) -> Result<(), Error> {
+        self.start_inline_progress_retention(
+            crate::published_progress_retention::inline::Scope::Tools,
+            retain_for,
+            interval,
+        )
+    }
+
+    fn start_inline_progress_retention(
+        &mut self,
+        scope: crate::published_progress_retention::inline::Scope,
+        retain_for: Duration,
+        interval: Duration,
+    ) -> Result<(), Error> {
+        use crate::published_progress_retention::inline::{self, Scope};
+
+        let retain_ms = u64::try_from(retain_for.as_millis())
+            .ok()
+            .filter(|time| *time > 0)
+            .ok_or_else(|| Error::Invalid("invalid inline progress retention".into()))?;
+        let worker = match scope {
+            Scope::Generation => &mut self.inline_generation_retention,
+            Scope::Tools => &mut self.inline_tool_progress_retention,
+        };
+        if interval.is_zero() || worker.is_some() {
+            return Err(Error::Invalid(
+                "inline progress retention needs a nonzero interval and one worker per scope"
+                    .into(),
+            ));
+        }
+        let reader = self.harness.worker();
+        let cancel = self.reporter_cancel.clone();
+        *worker = Some(tokio::spawn(async move {
+            let mut after = Vec::new();
+            let mut after_attempts = Vec::new();
+            while !cancel.is_cancelled() {
+                let now = unix_ms();
+                inline::sweep(reader.owner.store(), &mut after, scope, now, retain_ms)?;
+                if matches!(scope, Scope::Tools) {
+                    inline::sweep_tool_attempts(
+                        reader.owner.store(),
+                        &mut after_attempts,
+                        now,
+                        retain_ms,
+                    )?;
+                }
                 tokio::select! {
                     _ = cancel.cancelled() => break,
                     _ = tokio::time::sleep(interval) => (),
@@ -27526,6 +28411,11 @@ impl Scheduler {
         for worker in [
             self.progress_retention.take(),
             self.published_progress_retention.take(),
+            self.fork_snapshot_packing.take(),
+            self.transcript_packing.take(),
+            self.published_generation_retention.take(),
+            self.inline_generation_retention.take(),
+            self.inline_tool_progress_retention.take(),
         ]
         .into_iter()
         .flatten()
@@ -28200,6 +29090,7 @@ pub(crate) async fn drive_scheduled<'a>(
             Phase::RetryWait { .. } => Duration::from_millis(
                 state
                     .retry_state
+                    .state
                     .deadline_ms
                     .ok_or_else(|| Error::Invalid("retry deadline missing".into()))?
                     .saturating_sub(unix_ms()),
@@ -29432,7 +30323,7 @@ fn apply_failed_run_policy(c: &mut Conversation) {
                 if place_queued(c, true) {
                     c.run_failure = failure;
                     c.auto_compaction_attempted = false;
-                    c.retry_state = RetryState::default();
+                    c.retry_state = ConversationModelRetry::default();
                     c.overflow_compaction_attempted = false;
                     c.phase = Phase::ModelReady { turns: 0 };
                 } else {
@@ -33917,7 +34808,7 @@ mod scheduler_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("db");
         let model = placement_model();
-        let (id, child, ids, expected);
+        let (id, child, ids, expected, expected_render);
         {
             let mut h = Harness::open_paused(&path, options(model.clone())).unwrap();
             id = h.create_conversation(config()).unwrap();
@@ -33941,6 +34832,8 @@ mod scheduler_tests {
             }
             h.save(&c, Expected::Version(version)).unwrap();
             let source = h.conversation(id).unwrap();
+            expected_render = h.message_render_ids(&source).unwrap();
+            assert_ne!(expected_render[0], expected_render[1]);
             expected = h
                 .resolved_occurrences(id, source.transcript.clone().unwrap())
                 .unwrap();
@@ -33955,6 +34848,7 @@ mod scheduler_tests {
                 .unwrap();
             let forked = h.conversation(child).unwrap();
             assert_eq!(forked.messages.len(), 1);
+            assert_eq!(h.message_render_ids(&forked).unwrap(), expected_render[..1]);
             assert_eq!(forked.content_blocks[&0], c.content_blocks[&0]);
             assert_eq!(
                 h.resolved_occurrences(child, forked.transcript.unwrap())
@@ -33970,6 +34864,7 @@ mod scheduler_tests {
         let mut h = Harness::open_paused(&path, options(model)).unwrap();
         let forked = h.conversation(child).unwrap();
         let marker = forked.transcript.clone().unwrap();
+        assert_eq!(h.message_render_ids(&forked).unwrap(), expected_render[..1]);
         assert_eq!(forked.content_blocks[&0].message_id, ids[0]);
         assert_eq!(
             h.resolved_occurrences(child, forked.transcript.unwrap())
@@ -36350,6 +37245,81 @@ mod scheduler_tests {
     }
 
     #[tokio::test]
+    async fn foreground_idle_counts_only_owned_terminal_summary_workers_until_joined() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut scheduler =
+            Scheduler::open_paused(dir.path().join("db"), options(placement_model())).unwrap();
+        let root = scheduler.create_conversation(config()).unwrap();
+        let unrelated = scheduler.create_conversation(config()).unwrap();
+        let id = Uuid::new_v4();
+        let prep = crate::compact::prepare(
+            &[
+                Message::User {
+                    content: "old".into(),
+                },
+                Message::User {
+                    content: "recent".into(),
+                },
+            ],
+            "test",
+            64,
+            0,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let store = scheduler.harness.owner.store();
+        let summaries = crate::summary_store::SummaryStore::new(store);
+        summaries.create(id, root, prep).unwrap();
+        let key = crate::summary_store::SummaryStore::key(id);
+        let entry = store.get(&key).unwrap().unwrap();
+        let mut json: serde_json::Value = serde_json::from_slice(&entry.value).unwrap();
+        json["auto_place"] = serde_json::json!(true);
+        store
+            .commit(
+                &[durable_store::Check {
+                    key: key.clone(),
+                    expected: Expected::Version(entry.version),
+                }],
+                &[durable_store::Mutation::Put {
+                    key,
+                    value: serde_json::to_vec(&json).unwrap(),
+                }],
+            )
+            .unwrap();
+        let record = summaries.get(id).unwrap().unwrap();
+        summaries.begin_abort(id, record.version).unwrap();
+        let record = summaries.get(id).unwrap().unwrap();
+        summaries.finish_abort(id, record.version, None).unwrap();
+        let join = tokio::spawn(async {
+            std::future::pending::<Result<(), crate::summary_worker::Error>>().await
+        });
+        scheduler.summary_tasks.insert(
+            id,
+            SummaryTask {
+                cancel: CancellationToken::new(),
+                join,
+            },
+        );
+        assert_eq!(
+            scheduler.foreground_busy(Some(root)).unwrap(),
+            (true, false)
+        );
+        assert_eq!(
+            scheduler.foreground_busy(Some(unrelated)).unwrap(),
+            (false, false)
+        );
+        let task = scheduler.summary_tasks.remove(&id).unwrap();
+        task.join.abort();
+        let _ = task.join.await;
+        assert_eq!(
+            scheduler.foreground_busy(Some(root)).unwrap(),
+            (false, false)
+        );
+        scheduler.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn idle_wait_includes_pending_reset_at_idle_boundary() {
         let dir = tempfile::tempdir().unwrap();
         let model = Arc::new(GatedModel {
@@ -36825,6 +37795,7 @@ mod scheduler_tests {
             manual_compactions: vec![],
             active_manual_compaction: None,
             aborted_generations: vec![],
+            partial_context_proof: None,
             resets: vec![],
             pending_resets: vec![],
             pending_reset_blocks: Default::default(),
@@ -36839,7 +37810,7 @@ mod scheduler_tests {
             held_inputs: BTreeSet::new(),
             answer_ids: HashMap::new(),
             auto_compaction_attempted: false,
-            retry_state: RetryState::default(),
+            retry_state: ConversationModelRetry::default(),
             overflow_compaction_attempted: false,
             compaction_return_turns: None,
             active: None,
@@ -39545,6 +40516,10 @@ mod scheduler_tests {
             .unwrap();
         let (mut state, version) = h.load(id).unwrap();
         assert_eq!(state.messages, legacy.messages);
+        assert_eq!(
+            h.message_render_ids(&state).unwrap(),
+            vec![None; state.messages.len()]
+        );
         state.messages.push(Message::User {
             content: "new".into(),
         });
@@ -39560,6 +40535,10 @@ mod scheduler_tests {
             content: "new".into(),
         });
         h.save(&state, Expected::Version(version)).unwrap();
+        let migrated = h.conversation(id).unwrap();
+        let render_ids = h.message_render_ids(&migrated).unwrap();
+        assert!(render_ids.iter().all(Option::is_some));
+        assert_ne!(render_ids[0], render_ids[1]);
         let history = h
             .history(
                 id,
@@ -39573,7 +40552,9 @@ mod scheduler_tests {
         );
         drop(h);
         let h = Harness::open_paused(&path, options(model)).unwrap();
-        assert_eq!(h.conversation(id).unwrap().messages, state.messages);
+        let reopened = h.conversation(id).unwrap();
+        assert_eq!(reopened.messages, state.messages);
+        assert_eq!(h.message_render_ids(&reopened).unwrap(), render_ids);
     }
     #[test]
     fn snapshots_and_forks_share_message_storage() {

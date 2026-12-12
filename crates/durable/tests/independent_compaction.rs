@@ -111,6 +111,154 @@ async fn public_api_submits_and_places_a_summary() {
     scheduler.shutdown().await.unwrap();
 }
 
+#[tokio::test]
+async fn terminal_summary_records_preserve_identity_without_exhausting_capacity() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("db");
+    let model = Arc::new(ModelStub::default());
+    let options = || Options {
+        model: model.clone(),
+        tools: vec![],
+        restart_limit: 3,
+        max_turns: 3,
+        uncertain_policy: UncertainPolicy::InterruptedResult,
+    };
+    let provider = || SummaryProviderIdentity {
+        model: "limit-model-v1".into(),
+        settlement: "limit-ledger-v1".into(),
+    };
+    let open = || {
+        Scheduler::open_with_summary_recovery(&db, options(), Default::default(), None, provider())
+            .unwrap()
+    };
+    let mut scheduler = open();
+    let mut operations = Vec::new();
+    for _ in 0..128 {
+        let conversation = scheduler
+            .create_conversation(Config {
+                model: "test".into(),
+                system_prompt: String::new(),
+                max_output_tokens: 64,
+            })
+            .unwrap();
+        for text in ["first", "second"] {
+            scheduler.submit(conversation, None, text.into()).unwrap();
+            scheduler.wait(conversation).await.unwrap();
+        }
+        let id = uuid::Uuid::new_v4();
+        assert!(
+            scheduler
+                .request_idle_independent_compaction(conversation, id, 0)
+                .unwrap()
+        );
+        assert_eq!(
+            scheduler.wait_independent_compaction(id).await.unwrap(),
+            IndependentCompactionStatus::Applied
+        );
+        operations.push((conversation, id));
+    }
+    assert_eq!(model.summaries.load(Ordering::SeqCst), 128);
+    scheduler.shutdown().await.unwrap();
+    let mut scheduler = open();
+    for &(conversation, id) in &operations {
+        assert_eq!(
+            scheduler.independent_compaction_status(id).unwrap(),
+            IndependentCompactionStatus::Applied
+        );
+        let error = scheduler
+            .request_idle_independent_compaction(conversation, id, 0)
+            .unwrap_err();
+        assert!(error.to_string().contains("ID already exists"), "{error}");
+    }
+    let conversation = scheduler
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 64,
+        })
+        .unwrap();
+    for text in ["first", "second"] {
+        scheduler.submit(conversation, None, text.into()).unwrap();
+        scheduler.wait(conversation).await.unwrap();
+    }
+    let new_id = uuid::Uuid::new_v4();
+    assert!(
+        scheduler
+            .request_idle_independent_compaction(conversation, new_id, 0)
+            .unwrap()
+    );
+    assert_eq!(
+        scheduler.wait_independent_compaction(new_id).await.unwrap(),
+        IndependentCompactionStatus::Applied
+    );
+    assert_eq!(model.summaries.load(Ordering::SeqCst), 129);
+    scheduler.shutdown().await.unwrap();
+    if let Some(binary) = std::env::var_os("PI_SUMMARY_OLD_SCHEDULER_TEST_BIN") {
+        let snapshot = || {
+            let conn = rusqlite::Connection::open_with_flags(
+                &db,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            let schema = {
+                let mut stmt = conn
+                    .prepare("SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name")
+                    .unwrap();
+                stmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+            };
+            let mut tables = Vec::new();
+            for (_, name, _, _) in schema.iter().filter(|(kind, _, _, _)| kind == "table") {
+                let query = format!("SELECT * FROM \"{}\"", name.replace('\"', "\"\""));
+                let mut stmt = conn.prepare(&query).unwrap();
+                let columns = stmt.column_count();
+                let mut rows = stmt.query([]).unwrap();
+                let mut values = Vec::new();
+                while let Some(row) = rows.next().unwrap() {
+                    let value = (0..columns)
+                        .map(|n| row.get::<_, rusqlite::types::Value>(n).unwrap())
+                        .collect::<Vec<_>>();
+                    values.push(format!("{value:?}"));
+                }
+                values.sort();
+                tables.push((name.clone(), values));
+            }
+            (schema, tables)
+        };
+        let before = snapshot();
+        let output = std::process::Command::new(binary)
+            .args(["--exact", "old_scheduler_rejects_129_summary_records"])
+            .env("PI_SUMMARY_DOWNGRADE_DB", &db)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "old scheduler probe failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let after = snapshot();
+        assert!(
+            before == after,
+            "old scheduler changed SQLite schema or persisted rows"
+        );
+    }
+    let scheduler = open();
+    assert_eq!(
+        scheduler.independent_compaction_status(new_id).unwrap(),
+        IndependentCompactionStatus::Applied
+    );
+    scheduler.shutdown().await.unwrap();
+}
+
 struct BusyModel {
     gate_next: std::sync::atomic::AtomicBool,
     gate_summary: std::sync::atomic::AtomicBool,
@@ -2697,12 +2845,38 @@ async fn aftertools_summary_kill_child() {
         .submit(conversation, None, "queued".into())
         .unwrap();
     std::fs::write(
-        dir.join("ready"),
+        dir.join("ready.tmp"),
         format!("{conversation} {operation} {child}"),
     )
     .unwrap();
+    std::fs::rename(dir.join("ready.tmp"), dir.join("ready")).unwrap();
     std::future::pending::<()>().await;
 }
+
+fn aftertools_kill_ids(path: &std::path::Path) -> Option<[uuid::Uuid; 3]> {
+    let value = std::fs::read_to_string(path).ok()?;
+    let mut ids = value.split_whitespace().map(uuid::Uuid::parse_str);
+    let result = [ids.next()?.ok()?, ids.next()?.ok()?, ids.next()?.ok()?];
+    ids.next().is_none().then_some(result)
+}
+
+#[test]
+fn aftertools_kill_ready_requires_all_three_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ready");
+    let ids = [
+        uuid::Uuid::new_v4(),
+        uuid::Uuid::new_v4(),
+        uuid::Uuid::new_v4(),
+    ];
+    std::fs::write(&path, "").unwrap();
+    assert!(aftertools_kill_ids(&path).is_none());
+    std::fs::write(&path, format!("{} {}", ids[0], ids[1])).unwrap();
+    assert!(aftertools_kill_ids(&path).is_none());
+    std::fs::write(&path, format!("{} {} {}", ids[0], ids[1], ids[2])).unwrap();
+    assert_eq!(aftertools_kill_ids(&path), Some(ids));
+}
+
 #[tokio::test]
 async fn killed_aftertools_summary_recovers_without_repeating_tool_or_hook() {
     use pi_rs_durable::extension::GenerationEvent;
@@ -2720,7 +2894,7 @@ async fn killed_aftertools_summary_recovers_without_repeating_tool_or_hook() {
     let ready = dir.path().join("ready");
     let found = tokio::time::timeout(std::time::Duration::from_secs(15), async {
         loop {
-            if let Ok(value) = std::fs::read_to_string(&ready) {
+            if let Some(value) = aftertools_kill_ids(&ready) {
                 break value;
             }
             if let Some(status) = child.try_wait().unwrap() {
@@ -2737,10 +2911,6 @@ async fn killed_aftertools_summary_recovers_without_repeating_tool_or_hook() {
     let ids = found.unwrap();
     child.kill().unwrap();
     child.wait().unwrap();
-    let ids: Vec<uuid::Uuid> = ids
-        .split_whitespace()
-        .map(|s| uuid::Uuid::parse_str(s).unwrap())
-        .collect();
     let calls = Arc::new(AtomicUsize::new(0));
     let hooks = Arc::new(AtomicUsize::new(0));
     let (extensions, tasks) = parked_registries(

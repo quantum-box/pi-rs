@@ -37,6 +37,12 @@ impl Tool for FixtureTool {
             parameters: json!({"type":"object"}),
         }
     }
+    fn is_model_declarable(&self) -> bool {
+        self.0 != "script_only"
+    }
+    fn script_output_schema(&self) -> Option<Arc<Value>> {
+        (self.0 != "plain").then(|| Arc::new(json!({"type":"string","title":self.0})))
+    }
     async fn invoke(&self, _: Value, _: ToolContext) -> Outcome {
         Outcome::Succeeded("ok".into())
     }
@@ -124,6 +130,42 @@ async fn registry_and_sdk_report_owners_sources_and_active_selection() {
 }
 
 #[test]
+fn callable_inventory_includes_programmatic_tools_and_tracks_selection_independently() {
+    let mut registry = Registry::default();
+    assert!(registry.callable_tool_names().is_empty());
+    assert!(registry.script_output_schemas().is_empty());
+    registry
+        .register(extension(
+            "provider",
+            vec!["script_only", "plain", "alpha"],
+            None,
+        ))
+        .unwrap();
+    let names = ["alpha", "plain", "script_only"];
+    let schemas = registry.script_output_schemas();
+    assert_eq!(registry.callable_tool_names(), names);
+    assert_eq!(schemas.len(), 2);
+    assert_eq!(
+        *schemas["script_only"],
+        json!({"type":"string","title":"script_only"})
+    );
+    assert_eq!(*schemas["alpha"], json!({"type":"string","title":"alpha"}));
+    let mut session = SessionBuilder::new(Arc::new(UnusedModel), "fixture")
+        .registry(registry)
+        .in_memory()
+        .unwrap();
+    assert_eq!(session.active_tool_names(), ["alpha", "plain"]);
+    session.set_active_tools(["plain".into()]).unwrap();
+    assert_eq!(session.active_tool_names(), ["plain"]);
+    assert_eq!(session.callable_tool_names(), names);
+    assert_eq!(session.script_output_schemas(), schemas);
+    session.set_active_tools([]).unwrap();
+    assert!(session.active_tool_names().is_empty());
+    assert_eq!(session.callable_tool_names(), names);
+    assert_eq!(session.script_output_schemas(), schemas);
+}
+
+#[test]
 fn metadata_tracks_replacement_and_retain_without_stale_owners() {
     let mut registry = Registry::default();
     registry
@@ -151,10 +193,15 @@ fn metadata_tracks_replacement_and_retain_without_stale_owners() {
     assert!(!info[1].active);
     assert!(info[0].active);
     assert_eq!(registry.registered_tool("old"), None);
+    assert_eq!(registry.callable_tool_names(), ["keep", "new"]);
+    assert!(!registry.script_output_schemas().contains_key("old"));
     assert_eq!(registry.registered_tool("new").as_ref(), Some(&info[1]));
     registry.retain_tools(|tool| tool.name == "new");
     assert_eq!(registry.registered_tool_info().len(), 1);
     assert_eq!(registry.registered_tool_info()[0].spec.name, "new");
     assert_eq!(registry.registered_tool("keep"), None);
+    assert_eq!(registry.callable_tool_names(), ["new"]);
+    assert_eq!(registry.script_output_schemas().len(), 1);
+    assert_eq!(registry.script_output_schemas()["new"]["title"], "new");
     assert_eq!(registry.registered_tool("new").as_ref(), Some(&info[1]));
 }

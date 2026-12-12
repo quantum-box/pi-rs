@@ -1,5 +1,6 @@
 use crate::CancellationToken;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 /// Inspect a bounded provider error stream for Pi's permanent account and
@@ -536,6 +537,7 @@ impl Default for RetrySettings {
 pub struct RetryControl {
     settings: Arc<RwLock<RetrySettings>>,
     waiting: Arc<Mutex<Option<CancellationToken>>>,
+    response_attempt: Arc<AtomicU32>,
 }
 impl RetryControl {
     pub fn new(settings: RetrySettings) -> Self {
@@ -560,6 +562,12 @@ impl RetryControl {
             cancel.cancel();
         }
     }
+    pub(crate) fn response_attempt(&self) -> u32 {
+        self.response_attempt.load(Ordering::Relaxed)
+    }
+    pub(crate) fn track_response_attempt(&self) -> ReportedResponseAttempt<'_> {
+        ReportedResponseAttempt(&self.response_attempt)
+    }
     pub(crate) fn begin_wait(&self) -> RetryWait {
         let cancel = CancellationToken::new();
         *self.waiting.lock().expect("retry wait") = Some(cancel.clone());
@@ -567,6 +575,26 @@ impl RetryControl {
             control: self.clone(),
             cancel,
         }
+    }
+}
+
+// Only the agent response loop writes this counter. Summaries share the
+// cancellable wait but have their own retry notifications and attempt budgets.
+pub(crate) struct ReportedResponseAttempt<'a>(&'a AtomicU32);
+
+impl ReportedResponseAttempt<'_> {
+    pub(crate) fn set(&self, attempt: u32) {
+        self.0.store(attempt, Ordering::Relaxed);
+    }
+
+    pub(crate) fn pause(&self) -> u32 {
+        self.0.swap(0, Ordering::Relaxed)
+    }
+}
+
+impl Drop for ReportedResponseAttempt<'_> {
+    fn drop(&mut self) {
+        self.set(0);
     }
 }
 
@@ -1222,27 +1250,35 @@ where
     S: futures_util::Stream<Item = std::result::Result<B, E>>,
     B: AsRef<[u8]>,
 {
+    read_provider_error_body(stream).await.is_some_and(|bytes| {
+        (bytes.is_empty() && empty_is_overflow)
+            || provider_context_overflow_from_bytes(&bytes, true, secrets)
+    })
+}
+
+/// Read a complete, bounded provider error body without logging it.
+#[doc(hidden)]
+pub async fn read_provider_error_body<S, B, E>(stream: S) -> Option<Vec<u8>>
+where
+    S: futures_util::Stream<Item = std::result::Result<B, E>>,
+    B: AsRef<[u8]>,
+{
     use futures_util::StreamExt;
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+    crate::runtime::time::timeout(std::time::Duration::from_secs(2), async {
         futures_util::pin_mut!(stream);
         let mut bytes = Vec::new();
         while let Some(chunk) = stream.next().await {
-            let chunk = match chunk {
-                Ok(chunk) => chunk,
-                Err(_) => return false,
-            };
+            let chunk = chunk.ok()?;
             if bytes.len().saturating_add(chunk.as_ref().len()) > 64 * 1024 {
-                return false;
+                return None;
             }
             bytes.extend_from_slice(chunk.as_ref());
         }
-        if bytes.is_empty() && empty_is_overflow {
-            return true;
-        }
-        provider_context_overflow_from_bytes(&bytes, true, secrets)
+        Some(bytes)
     })
     .await
-    .unwrap_or(false)
+    .ok()
+    .flatten()
 }
 
 #[cfg(test)]

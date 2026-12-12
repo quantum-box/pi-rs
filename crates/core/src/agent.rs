@@ -5,7 +5,7 @@ use crate::runtime::time as platform_time;
 #[path = "turn_scheduler.rs"]
 mod turn_scheduler;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{
     Arc, Mutex, RwLock,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -164,6 +164,32 @@ impl AutoCompactionControl {
 
     pub fn set_token_settings(&self, settings: CompactionTokens) {
         *self.tokens.write().expect("compaction settings") = settings;
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct CompactionStatus(Arc<AtomicUsize>);
+
+impl CompactionStatus {
+    pub(crate) fn same_session(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub(crate) fn is_compacting(&self) -> bool {
+        self.0.load(Ordering::Acquire) != 0
+    }
+
+    pub(crate) fn begin(&self) -> CompactionActivity {
+        self.0.fetch_add(1, Ordering::AcqRel);
+        CompactionActivity(self.0.clone())
+    }
+}
+
+pub(crate) struct CompactionActivity(Arc<AtomicUsize>);
+
+impl Drop for CompactionActivity {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -513,6 +539,7 @@ impl Agent<'_> {
         session: &Session,
         run_id: Uuid,
     ) -> Result<()> {
+        let _activity = session.compaction_status.begin();
         self.settle_recorded_recovery(durable_recovery_usage(session, run_id))
             .await
     }
@@ -2115,6 +2142,9 @@ impl Agent<'_> {
         // restart. Pending replies and saved summaries are charged below when
         // replayed, so exclude them here to avoid charging them twice.
         let pending_id = pending.as_ref().map(|(id, ..)| *id);
+        let mut recovered_activity = overflow_recovery_state(session, run_id)
+            .filter(|state| state.summary_started && !state.compacted)
+            .map(|_| session.compaction_status.begin());
         let mut settled = HashSet::new();
         if !settled_previous_pass {
             for (id, usage, metadata) in durable_recovery_usage(session, run_id) {
@@ -2183,6 +2213,8 @@ impl Agent<'_> {
         // pre-request compaction attempt. It may already have called a provider.
         let mut compacted = crate::before_agent_start::compaction_start(&branch, run_id).is_some()
             || overflow_recovery_state(session, run_id).is_some_and(|state| state.compacted);
+        let retry_control = session.retry_control();
+        let reported_attempt = retry_control.track_response_attempt();
         let mut retry_attempt = 0;
         let mut recovery_marker_created_in_run = false;
         let lifecycle = crate::lifecycle::enabled(self.registry);
@@ -2293,6 +2325,7 @@ impl Agent<'_> {
                                 followups, true,
                             )
                             .await?;
+                        drop(recovered_activity.take());
                         budget -= spent;
                         compacted = true;
                         pending = None;
@@ -2369,6 +2402,7 @@ impl Agent<'_> {
                 }
                 continue;
             }
+            drop(recovered_activity.take());
             let turn_start = |recovered| crate::LifecycleEvent::TurnStart {
                 run_id,
                 turn_index,
@@ -2439,7 +2473,7 @@ impl Agent<'_> {
                     phase: ToolInventoryPhase::RequestPreparation,
                     registry: active.registry,
                 });
-                let (mut request, transformed, transcript) = active
+                let (mut request, transformed, transcript, model_prompt_update) = active
                     .request(
                         session,
                         &states,
@@ -2472,7 +2506,7 @@ impl Agent<'_> {
                         &branch,
                         &sources,
                         start,
-                        &active.registry.tool_specs(),
+                        active.registry,
                         &active.registry.declarations_for_request(&request),
                     );
                     for tool in &mut tools {
@@ -2514,7 +2548,7 @@ impl Agent<'_> {
                     Ok(prepared) => prepared,
                     Err(Error::RetryableModel(message))
                         if session.retry_control().settings().enabled
-                            && retry_attempt < session.retry_control().settings().max_retries
+                            && retry_attempt < retry_control.settings().max_retries
                             && request_index + 1 < active.limits.model_requests =>
                     {
                         if lifecycle && retry_attempt == 0 {
@@ -2532,6 +2566,7 @@ impl Agent<'_> {
                         let control = session.retry_control();
                         let settings = control.settings();
                         retry_attempt += 1;
+                        reported_attempt.set(retry_attempt);
                         let delay_ms = settings.delay_ms(retry_attempt);
                         let retry_wait = control.begin_wait();
                         observer(Notification::Retry(crate::RetryEvent::Start {
@@ -2590,7 +2625,7 @@ impl Agent<'_> {
                     Ok(attempt) => attempt,
                     Err(Error::RetryableModel(message))
                         if session.retry_control().settings().enabled
-                            && retry_attempt < session.retry_control().settings().max_retries
+                            && retry_attempt < retry_control.settings().max_retries
                             && request_index + 1 < active.limits.model_requests =>
                     {
                         if lifecycle && retry_attempt == 0 {
@@ -2608,6 +2643,7 @@ impl Agent<'_> {
                         let control = session.retry_control();
                         let settings = control.settings();
                         retry_attempt += 1;
+                        reported_attempt.set(retry_attempt);
                         let delay_ms = settings.delay_ms(retry_attempt);
                         let retry_wait = control.begin_wait();
                         observer(Notification::Retry(crate::RetryEvent::Start {
@@ -2640,6 +2676,7 @@ impl Agent<'_> {
                     Err(error) => return Err(error),
                 };
                 attempt.transformed |= projected_system;
+                attempt.model_prompt_update = model_prompt_update;
                 let budget_request = attempt.reservation_request();
                 let capacity = session
                     .wait_with_live_model(observer, active.context_capacity(budget_request, cancel))
@@ -2709,6 +2746,7 @@ impl Agent<'_> {
                     if model_summary_available || exceeds {
                         abandon_turn_request_for_summary(session, observer)?;
                     }
+                    let previous_attempt = reported_attempt.pause();
                     let summary = Agent {
                         model: summary_model,
                         limits: active.limits.clone(),
@@ -2756,6 +2794,9 @@ impl Agent<'_> {
                             "context does not fit after compaction produced no summary".into(),
                         ));
                     }
+                    // An optional compaction that produced no summary did not
+                    // replace the pending response retry.
+                    reported_attempt.set(previous_attempt);
                 }
                 let advertised: HashSet<_> = attempt
                     .request
@@ -2805,6 +2846,7 @@ impl Agent<'_> {
                     )
                     .is_ok_and(|retention| has_summary_prefix(session, retention.boundary))
                 {
+                    reported_attempt.set(0);
                     continue;
                 }
                 if let Err(Error::Model(message) | Error::RetryableModel(message)) = &result
@@ -2813,6 +2855,7 @@ impl Agent<'_> {
                     && overflow_recovery_attempted(session, run_id)
                 {
                     publish_exhausted_overflow(
+                        session,
                         "Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model.",
                     );
                 }
@@ -2837,6 +2880,7 @@ impl Agent<'_> {
                         )?;
                     }
                     retry_attempt += 1;
+                    reported_attempt.set(retry_attempt);
                     let delay_ms = settings.delay_ms(retry_attempt);
                     let retry_wait = control.begin_wait();
                     observer(Notification::Retry(crate::RetryEvent::Start {
@@ -2874,6 +2918,7 @@ impl Agent<'_> {
                         final_error: None,
                     }));
                     retry_attempt = 0;
+                    reported_attempt.set(0);
                 }
                 (reply, advertised, allowance)
             };
@@ -2917,6 +2962,7 @@ impl Agent<'_> {
                 && overflow_recovery_attempted(session, run_id)
             {
                 publish_exhausted_overflow(
+                    session,
                     "Truncated response recovery failed after one compact-and-retry attempt.",
                 );
             }
@@ -3133,6 +3179,7 @@ impl Agent<'_> {
                         _ => None,
                     })
                     .unwrap_or((UsageReport::Unconfirmed, ModelMetadata::default()));
+                let _activity = session.compaction_status.begin();
                 session
                     .wait_with_live_model(observer, self.settle_usage(id, &usage, &metadata))
                     .await?;
@@ -3323,6 +3370,7 @@ impl Agent<'_> {
                         self.model_name,
                     )
             {
+                let _activity = session.compaction_status.begin();
                 session
                     .wait_with_live_model(
                         observer,
@@ -3360,6 +3408,7 @@ impl Agent<'_> {
                 }
                 None => None,
             };
+            let _activity = summary_id.map(|_| session.compaction_status.begin());
             if let Some(id) = summary_id {
                 let (usage, metadata) = following
                     .iter()
@@ -3589,8 +3638,9 @@ impl Agent<'_> {
         followups: &mut mpsc::Receiver<T>,
         will_retry: bool,
     ) -> Result<()> {
+        let _activity = session.compaction_status.begin();
         let reason = crate::CompactionTrigger::Overflow;
-        crate::sdk::publish_compaction_update(reason, &AutoCompactionUpdate::Started);
+        crate::sdk::publish_compaction_update(session, reason, &AutoCompactionUpdate::Started);
         notify_auto_compaction(reason, AutoCompactionUpdate::Started, observer);
         let result = self
             .commit_compaction_with_host(
@@ -3625,7 +3675,7 @@ impl Agent<'_> {
             Err(error) => compaction_failed_event(reason, error, cancel),
         };
         let update = auto_compaction_update(session, event, will_retry);
-        crate::sdk::publish_compaction_update(reason, &update);
+        crate::sdk::publish_compaction_update(session, reason, &update);
         notify_auto_compaction(reason, update, observer);
         result.map(|_| ())
     }
@@ -3654,6 +3704,32 @@ impl Agent<'_> {
         Ok(states)
     }
 
+    pub(crate) fn model_prompt_section(&self, id: &str) -> Option<String> {
+        self.registry
+            .host_system_prompt
+            .as_deref()
+            .filter(|host| host.rendered == self.system_prompt)?;
+        let crate::SystemPromptIdentity { name, provider } =
+            self.model.system_prompt_identity(id)?;
+        let escape = |text: &str| {
+            text.replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('"', "&quot;")
+                .replace('\'', "&apos;")
+        };
+        let details = if name == id {
+            format!("provider: {}", escape(&provider))
+        } else {
+            format!("id: {}, provider: {}", escape(id), escape(&provider))
+        };
+        let body = format!(
+            "You are powered by the model {} ({details}).",
+            escape(&name)
+        );
+        Some(crate::journal::wrap_system_prompt_section("model", &body))
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn request(
         &self,
@@ -3668,6 +3744,7 @@ impl Agent<'_> {
         ModelRequest,
         bool,
         Option<crate::journal::SystemTranscriptFallback>,
+        Option<String>,
     )> {
         let branch = session.branch();
         let summary = branch.iter().rev().find_map(|record| match &record.event {
@@ -3688,18 +3765,82 @@ impl Agent<'_> {
         } else {
             None
         };
+        let initial_model_prompt = self.model_prompt_section(self.model_name);
         let (mut system_prompt, tools) = crate::journal::resolve_system_context(
             history,
             self.system_prompt,
             self.registry.active_tool_specs(),
-            section_edits
-                .as_ref()
-                .and(self.registry.host_system_prompt.as_deref()),
+            self.registry
+                .host_system_prompt
+                .as_deref()
+                .filter(|_| section_edits.is_some() || initial_model_prompt.is_some()),
         );
-        if let Some((_, sections)) = &section_edits {
-            system_prompt.apply_sections(sections);
-        }
+        let model_section_edited = section_edits
+            .as_ref()
+            .is_some_and(|(_, edits)| edits.iter().any(|(name, _)| name == "model"));
         let preserve_system_transcript = run_override.is_none();
+        let replay_system_transcript =
+            preserve_system_transcript && purpose == RequestPurpose::Turn;
+        let generate_model_section = preserve_system_transcript && !model_section_edited;
+        let imported_system_history = history.iter().any(|record| {
+            matches!(
+                record.event,
+                Event::SystemCheckpoint { .. }
+                    | Event::Compacted {
+                        system_prompt: Some(_),
+                        ..
+                    }
+            )
+        });
+        // Model checkpoints overlay the host or imported prompt and tool loadout.
+        let checkpoints: Vec<_> = if replay_system_transcript && initial_model_prompt.is_some() {
+            crate::journal::model_prompt_checkpoints(history).collect()
+        } else {
+            Vec::new()
+        };
+        if let Some((_, text)) = checkpoints.last() {
+            system_prompt.set_model_section((*text).into());
+        } else if model_section_edited && let Some(text) = &initial_model_prompt {
+            system_prompt.set_model_section(text.clone());
+        }
+        let conversation_start = 1 + usize::from(summary.is_some());
+        let mut conversation = model_conversation_entries(&branch, session.operations());
+        if let Some(boundary) = before {
+            let mut keep_group = false;
+            conversation.retain(|(source, message)| {
+                if !matches!(message, Message::Tool { .. }) {
+                    keep_group = *source < boundary;
+                }
+                keep_group
+            });
+        }
+        let mut transcript = if replay_system_transcript && imported_system_history {
+            crate::journal::system_transcript(
+                history,
+                &conversation,
+                conversation_start,
+                self.system_prompt,
+                &checkpoints,
+            )
+        } else {
+            crate::journal::SystemTranscript::from_model_checkpoints(
+                &checkpoints,
+                &system_prompt,
+                &conversation,
+                conversation_start,
+            )
+        };
+        if let Some((source, sections)) = &section_edits {
+            system_prompt.apply_sections(sections);
+            if let Some(transcript) = &mut transcript {
+                transcript.append_section_update(
+                    *source,
+                    sections,
+                    &conversation,
+                    conversation_start,
+                );
+            }
+        }
         let mut messages = vec![Message::System {
             content: run_override
                 .clone()
@@ -3711,29 +3852,6 @@ impl Agent<'_> {
                 content: format!("Prior conversation summary (context only):\n{summary}"),
             });
         }
-        let mut conversation = model_conversation_entries(&branch, session.operations());
-        if let Some(boundary) = before {
-            let mut keep_group = false;
-            conversation.retain(|(source, message)| {
-                if !matches!(message, Message::Tool { .. }) {
-                    keep_group = *source < boundary;
-                }
-                keep_group
-            });
-        }
-        let mut transcript = if purpose == RequestPurpose::Turn && preserve_system_transcript {
-            crate::journal::system_transcript(
-                history,
-                &conversation,
-                messages.len(),
-                self.system_prompt,
-            )
-        } else {
-            None
-        };
-        if let (Some(transcript), Some((source, sections))) = (&mut transcript, &section_edits) {
-            transcript.append_section_update(*source, sections, &conversation, messages.len());
-        }
         messages.extend(conversation.into_iter().map(|(_, message)| message));
         if messages.len() == 1 {
             return Err(Error::Session("there is no conversation to resume".into()));
@@ -3744,8 +3862,10 @@ impl Agent<'_> {
             tools,
             max_output_tokens,
         };
-        let transcript = transcript.and_then(|transcript| transcript.apply(&mut request.messages));
-        let original = request.clone();
+        let has_system_transcript = transcript.is_some();
+        let mut transcript =
+            transcript.and_then(|transcript| transcript.apply(&mut request.messages));
+        let mut original = request.clone();
         let invocation = if let Some(run_id) = session.current_run_id()
             && !self.registry.extensions.is_empty()
         {
@@ -3769,6 +3889,7 @@ impl Agent<'_> {
             None
         };
         let live_model = session.live_model.clone();
+        let mut empty_leading_append_only = matches!(original.messages.first(), Some(Message::System { content }) if content.is_empty());
         for extension in &self.registry.extensions {
             let mut portable = portable_request(&request);
             let mut guarded = crate::ContextRequest::new(&mut portable);
@@ -3822,12 +3943,53 @@ impl Agent<'_> {
             };
             let unsafe_access = access.assistant_accessed();
             hook(extension.as_ref(), result)?;
+            empty_leading_append_only = empty_leading_append_only
+                && access
+                    .system_content_append_only(request.messages.first(), guarded.messages.first());
             if !unsafe_access {
                 retain_replay_after_safe_hook(&request, &mut portable, &access.user_edits());
             } else {
                 portable = portable_request(&portable);
             }
             request = portable;
+        }
+        // Context hooks may rewrite the request model. Resolve its identity from the
+        // adapter pinned at this request boundary, even if a new selection is queued.
+        let mut model_prompt_update = None;
+        if generate_model_section
+            && let Some(addendum) = crate::journal::leading_system_addendum(
+                &request.messages,
+                crate::journal::system_messages(&original.messages),
+                empty_leading_append_only,
+            )
+        {
+            let text = if request.model == original.model {
+                initial_model_prompt
+            } else {
+                self.model_prompt_section(&request.model)
+            };
+            if let Some(text) = text
+                && system_prompt.set_model_section(text.clone())
+            {
+                let collapsed = system_prompt.render();
+                if replay_system_transcript {
+                    model_prompt_update = Some(text.clone());
+                }
+                if has_system_transcript {
+                    crate::journal::SystemTranscriptFallback::append_model_update(
+                        &mut transcript,
+                        &mut original.messages,
+                        text,
+                        collapsed,
+                    );
+                    request.messages.extend(original.messages.last().cloned());
+                } else {
+                    request.messages[0] = Message::System {
+                        content: collapsed.clone() + addendum,
+                    };
+                    original.messages[0] = Message::System { content: collapsed };
+                }
+            }
         }
         for extension in &self.registry.extensions {
             if !extension.handles_context_with_system() {
@@ -3886,6 +4048,8 @@ impl Agent<'_> {
             };
             let unsafe_access = access.assistant_accessed();
             hook(extension.as_ref(), result)?;
+            empty_leading_append_only = empty_leading_append_only
+                && access.system_content_append_only(request.messages.first(), guarded.first());
             if !unsafe_access {
                 retain_replay_after_safe_hook(&request, &mut portable, &access.user_edits());
             } else {
@@ -3911,12 +4075,25 @@ impl Agent<'_> {
         }
         request
             .tools
-            .retain(|spec| self.registry.has_tool(&spec.name));
+            .retain(|spec| self.registry.tool_is_model_declarable(&spec.name));
         let transformed = section_edits.is_some()
             || request.model != original.model
             || request.messages != original.messages
             || request.tools != original.tools;
-        Ok((request, transformed, transcript))
+        if model_prompt_update.is_some()
+            && crate::journal::leading_system_addendum(
+                &request.messages,
+                crate::journal::system_messages(&original.messages),
+                empty_leading_append_only,
+            )
+            .is_none()
+        {
+            model_prompt_update = None;
+        }
+        if let Some(transcript) = &mut transcript {
+            transcript.empty_leading_append_only = empty_leading_append_only;
+        }
+        Ok((request, transformed, transcript, model_prompt_update))
     }
 
     fn request_budget_tokens(
@@ -3980,13 +4157,35 @@ impl Agent<'_> {
     async fn prepare_attempt<'a, T: Into<AgentInput> + Send>(
         &'a self,
         session: &mut Session,
-        request: ModelRequest,
+        mut request: ModelRequest,
         retain_reply: bool,
         transformed: bool,
         cancel: &CancellationToken,
         observer: &mut Observer<'_>,
         mut inputs: Option<&mut mpsc::Receiver<T>>,
     ) -> Result<PreparedAttempt<'a>> {
+        if self.model.fit_output_to_context(&request.model)
+            && let Some(window) = self.context_capacity(&request, cancel).await?
+        {
+            let estimated = self.model.estimate_request_tokens(&request);
+            let input = if retain_reply {
+                let configuration = request_configuration_hash(self.model, &request);
+                estimated.max(self.request_budget_tokens(
+                    session,
+                    &request,
+                    session.context_budget_estimate(),
+                    transformed,
+                    configuration.as_deref(),
+                ))
+            } else {
+                estimated
+            };
+            let remaining = u64::from(window).saturating_sub(input) as u32;
+            // A request with no generation room takes the usual compaction path.
+            if remaining >= self.model.minimum_output_tokens().max(1) {
+                request.max_output_tokens = request.max_output_tokens.min(remaining);
+            }
+        }
         let declarations = self.registry.declarations_for_request(&request);
         let request_id = Uuid::new_v4();
         let dispatch_context = crate::ToolDispatchContext {
@@ -4044,6 +4243,7 @@ impl Agent<'_> {
             known_loadout: !transformed,
             configuration,
             thinking_level: None,
+            model_prompt_update: None,
         })
     }
 
@@ -4067,6 +4267,7 @@ impl Agent<'_> {
             known_loadout,
             configuration,
             thinking_level,
+            model_prompt_update,
         } = attempt;
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
@@ -4078,10 +4279,23 @@ impl Agent<'_> {
         if retain_reply
             && known_loadout
             && self.model.uses_tool_transcript(&request.model)
-            && let Some(loadout) =
-                crate::tool_transcript::changed_loadout(&session.branch(), &declarations)
+            && let Some(loadout) = crate::tool_transcript::changed_loadout(
+                &session.branch(),
+                &declarations,
+                self.registry,
+            )
         {
             commit(session, loadout, observer)?;
+        }
+        if let Some(text) = model_prompt_update {
+            commit(
+                session,
+                Event::SourceEntry {
+                    format: crate::journal::MODEL_PROMPT_CHECKPOINT.into(),
+                    entry: serde_json::Value::String(text),
+                },
+                observer,
+            )?;
         }
         let context_head = session.head();
         let context_sha256 = format!("{:x}", Sha256::digest(serde_json::to_vec(&request)?));
@@ -5735,6 +5949,7 @@ impl Agent<'_> {
         let Some(target) = session.tree_navigation_target(selected)? else {
             return Ok(());
         };
+        let activity = session.compaction_status.begin();
         let from = session.head();
         let mut decision = crate::TreeDecision::default();
         if self
@@ -5957,6 +6172,8 @@ impl Agent<'_> {
                 observer,
             )?;
         }
+        // The new context is installed before notifying completion handlers.
+        drop(activity);
         if self
             .registry
             .extensions
@@ -6221,7 +6438,7 @@ impl Agent<'_> {
             Err(error) => {
                 let event =
                     compaction_failed_event(crate::CompactionTrigger::Manual, &error, cancel);
-                publish_compaction_failure(crate::CompactionTrigger::Manual, &event);
+                publish_compaction_failure(session, crate::CompactionTrigger::Manual, &event);
                 let idle = session.current_run_id().is_none();
                 if let Err(notification_error) = crate::lifecycle::notify_session_with_host(
                     self.registry,
@@ -6280,6 +6497,8 @@ impl Agent<'_> {
         inputs: Option<&mut mpsc::Receiver<T>>,
     ) -> Result<Option<(u32, bool, usize)>> {
         let reason = scope.reason;
+        let _activity = (!matches!(reason, crate::CompactionTrigger::Manual))
+            .then(|| session.compaction_status.begin());
         let will_retry = scope.will_retry;
         let cancellation = scope.cancellation;
         let prestart = scope.prestart.is_some();
@@ -6337,7 +6556,7 @@ impl Agent<'_> {
         let publish = progress.reported || matches!(reason, crate::CompactionTrigger::Manual);
         let failed = result.is_err();
         if publish && failed {
-            publish_compaction_failure(reason, &event);
+            publish_compaction_failure(session, reason, &event);
         }
         let reported_event = progress.reported.then(|| event.clone());
         let idle = session.current_run_id().is_none();
@@ -6368,7 +6587,7 @@ impl Agent<'_> {
             }
             let update = auto_compaction_update(session, event, will_retry);
             if !failed {
-                crate::sdk::publish_compaction_update(reason, &update);
+                crate::sdk::publish_compaction_update(session, reason, &update);
             }
             notify_auto_compaction(reason, update, observer);
         }
@@ -6376,7 +6595,7 @@ impl Agent<'_> {
             if result.is_ok() || optional_failure {
                 if !failed && matches!(reason, crate::CompactionTrigger::Manual) {
                     let event = compaction_failed_event(reason, &notification_error, cancellation);
-                    publish_compaction_failure(reason, &event);
+                    publish_compaction_failure(session, reason, &event);
                 }
                 return Err(notification_error);
             }
@@ -6434,7 +6653,7 @@ impl Agent<'_> {
             ));
         }
         if !skip_without_model {
-            progress.start(reason, observer);
+            progress.start(session, reason, observer);
         }
         let (branch_entries, tokens_before) = if has_pre_summary_hook {
             let branch = session.branch();
@@ -6500,7 +6719,7 @@ impl Agent<'_> {
             }
         }
         if let Some(result) = supplied {
-            progress.start(reason, observer);
+            progress.start(session, reason, observer);
             progress.supplied_without_model = true;
             let boundary = result.first_kept_entry.ok_or_else(|| {
                 Error::Config("extension compaction requires a retained branch entry".into())
@@ -6551,7 +6770,7 @@ impl Agent<'_> {
             return Err(Error::Budget);
         }
         abandon_turn_request_for_summary(session, observer)?;
-        let (mut request, transformed, _) = self
+        let (mut request, transformed, _, _) = self
             .request(
                 session,
                 states,
@@ -6646,7 +6865,7 @@ impl Agent<'_> {
                 let attempt = progress.retries as u32;
                 let delay_ms = settings.delay_ms(attempt);
                 let waiting = retry_control.begin_wait();
-                crate::sdk::publish_compaction_event(|| crate::CompactionEvent::RetryScheduled {
+                crate::sdk::publish_compaction_event(session, || crate::CompactionEvent::RetryScheduled {
                     reason, attempt, max_attempts: settings.max_retries, delay_ms,
                     error_message: message.clone(),
                 });
@@ -6672,12 +6891,12 @@ impl Agent<'_> {
                     }
                 }
                 drop(waiting);
-                crate::sdk::publish_compaction_event(|| crate::CompactionEvent::RetryAttemptStarted { reason });
+                crate::sdk::publish_compaction_event(session, || crate::CompactionEvent::RetryAttemptStarted { reason });
             }
         }.await;
         if progress.retries > 0 {
-            crate::sdk::publish_compaction_event(|| crate::CompactionEvent::RetryFinished {
-                reason,
+            crate::sdk::publish_compaction_event(session, || {
+                crate::CompactionEvent::RetryFinished { reason }
             });
         }
         let (reply, allowance) = outcome.inspect_err(|error| {
@@ -7684,10 +7903,15 @@ impl SummaryFailure {
 }
 
 impl SummaryProgress {
-    fn start(&mut self, reason: crate::CompactionTrigger, observer: &mut Observer<'_>) {
+    fn start(
+        &mut self,
+        session: &Session,
+        reason: crate::CompactionTrigger,
+        observer: &mut Observer<'_>,
+    ) {
         if !self.reported && !matches!(reason, crate::CompactionTrigger::Manual) {
             self.reported = true;
-            crate::sdk::publish_compaction_update(reason, &AutoCompactionUpdate::Started);
+            crate::sdk::publish_compaction_update(session, reason, &AutoCompactionUpdate::Started);
             notify_auto_compaction(reason, AutoCompactionUpdate::Started, observer);
         }
     }
@@ -7737,14 +7961,21 @@ fn auto_compaction_update(
     }
 }
 
-fn publish_compaction_failure(reason: crate::CompactionTrigger, event: &crate::LifecycleEvent) {
+fn publish_compaction_failure(
+    session: &Session,
+    reason: crate::CompactionTrigger,
+    event: &crate::LifecycleEvent,
+) {
     if let crate::LifecycleEvent::SessionCompactFailed {
         aborted,
         error_message,
         ..
     } = event
     {
-        crate::sdk::publish_compaction_event(|| crate::CompactionEvent::Ended {
+        if matches!(reason, crate::CompactionTrigger::Manual) {
+            crate::sdk::finish_manual_compaction_activity(session);
+        }
+        crate::sdk::publish_compaction_event(session, || crate::CompactionEvent::Ended {
             reason,
             result: None,
             aborted: *aborted,
@@ -7754,8 +7985,8 @@ fn publish_compaction_failure(reason: crate::CompactionTrigger, event: &crate::L
     }
 }
 
-fn publish_exhausted_overflow(message: &str) {
-    crate::sdk::publish_compaction_event(|| crate::CompactionEvent::Ended {
+fn publish_exhausted_overflow(session: &Session, message: &str) {
+    crate::sdk::publish_compaction_event(session, || crate::CompactionEvent::Ended {
         reason: crate::CompactionTrigger::Overflow,
         result: None,
         aborted: false,
@@ -8242,6 +8473,7 @@ struct NestedHost {
     ui: Option<Arc<dyn crate::ExtensionUi>>,
     requests: mpsc::Sender<Vec<NestedRequest>>,
     specs: Arc<Vec<ToolSpec>>,
+    script_output_schemas: Arc<BTreeMap<String, Arc<serde_json::Value>>>,
     parent_operation: Uuid,
     cancellation: CancellationToken,
     depth: usize,
@@ -8437,6 +8669,9 @@ impl ToolHost for NestedHost {
     fn tools(&self) -> Vec<ToolSpec> {
         self.specs.as_ref().clone()
     }
+    fn script_output_schemas(&self) -> BTreeMap<String, Arc<serde_json::Value>> {
+        self.script_output_schemas.as_ref().clone()
+    }
     fn supports_custom_messages(&self) -> bool {
         self.progress.is_some()
     }
@@ -8567,6 +8802,7 @@ struct PreparedAttempt<'a> {
     known_loadout: bool,
     configuration: Option<String>,
     thinking_level: Option<String>,
+    model_prompt_update: Option<String>,
 }
 
 impl PreparedAttempt<'_> {
@@ -14455,6 +14691,7 @@ mod nested_host_tests {
             progress: None,
             requests,
             specs: Arc::new(vec![]),
+            script_output_schemas: Arc::default(),
             parent_operation: Uuid::new_v4(),
             cancellation: parent.clone(),
             depth: 0,
@@ -14503,6 +14740,7 @@ mod nested_host_tests {
             progress: None,
             requests,
             specs: Arc::new(vec![]),
+            script_output_schemas: Arc::default(),
             parent_operation: Uuid::new_v4(),
             cancellation: cancel.clone(),
             depth: 0,
@@ -14539,6 +14777,7 @@ mod nested_host_tests {
             progress: None,
             requests,
             specs: Arc::new(vec![]),
+            script_output_schemas: Arc::default(),
             parent_operation: Uuid::new_v4(),
             cancellation: CancellationToken::new(),
             depth: 0,
@@ -14574,6 +14813,7 @@ mod nested_host_tests {
             progress: None,
             requests,
             specs: Arc::new(vec![]),
+            script_output_schemas: Arc::default(),
             parent_operation: Uuid::new_v4(),
             cancellation: CancellationToken::new(),
             depth: 0,
@@ -14716,6 +14956,7 @@ mod queue_tests {
 
         struct Route {
             id: &'static str,
+            systems: Arc<std::sync::Mutex<Vec<Vec<String>>>>,
             started: Option<Arc<tokio::sync::Notify>>,
             release: Arc<tokio::sync::Notify>,
             seen: Arc<std::sync::Mutex<Vec<String>>>,
@@ -14723,8 +14964,24 @@ mod queue_tests {
 
         #[async_trait::async_trait]
         impl Model for Route {
+            fn system_prompt_identity(&self, _: &str) -> Option<crate::SystemPromptIdentity> {
+                Some(crate::SystemPromptIdentity {
+                    name: "Shared model".into(),
+                    provider: self.id.into(),
+                })
+            }
+
+            fn supports_mid_conversation_system_messages(&self, _: &str) -> bool {
+                true
+            }
+
             async fn stream(&self, request: ModelRequest) -> Result<crate::ModelStream> {
                 assert_eq!(request.model, "shared-model");
+                self.systems.lock().unwrap().push(
+                    crate::journal::system_messages(&request.messages)
+                        .map(str::to_owned)
+                        .collect(),
+                );
                 self.seen.lock().unwrap().push(self.id.to_owned());
                 if let Some(started) = &self.started {
                     started.notify_one();
@@ -14753,16 +15010,23 @@ mod queue_tests {
         let started = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let systems = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut registry = Registry::default();
+        let prompt = registry.compose_system_prompt(
+            "coding assistant".into(),
+            vec![("cwd".into(), "/fixture".into())],
+        );
         let agent = Agent {
             model: &Route {
                 id: "alpha",
+                systems: systems.clone(),
                 started: Some(started.clone()),
                 release: release.clone(),
                 seen: seen.clone(),
             },
             model_name: "shared-model",
-            registry: &Registry::default(),
-            system_prompt: "",
+            registry: &registry,
+            system_prompt: &prompt,
             limits: Limits::default(),
         };
         let (sender, mut inputs) = mpsc::channel(2);
@@ -14771,6 +15035,7 @@ mod queue_tests {
             control.select(Arc::new(crate::LiveModelSelection {
                 adapter: Arc::new(Route {
                     id: "beta",
+                    systems: systems.clone(),
                     started: None,
                     release: release.clone(),
                     seen: seen.clone(),
@@ -14810,6 +15075,30 @@ mod queue_tests {
         .expect("live selection should settle");
         assert_eq!(result.unwrap(), "beta");
         assert_eq!(*seen.lock().unwrap(), ["alpha", "beta"]);
+        let model_section = |provider| {
+            format!(
+                "<model>\nYou are powered by the model Shared model (id: shared-model, provider: {provider}).\n</model>"
+            )
+        };
+        let first = model_section("alpha");
+        let second = model_section("beta");
+        let leading = format!("coding assistant\n\n{first}\n\n<cwd>\n/fixture\n</cwd>");
+        assert_eq!(
+            *systems.lock().unwrap(),
+            [
+                vec![leading.clone()],
+                vec![
+                    leading,
+                    format!("Updated system prompt section \"model\":\n\n{second}")
+                ],
+            ]
+        );
+        let reopened = Session::from_records(session.records().to_vec()).unwrap();
+        let branch = reopened.branch();
+        let checkpoints = crate::journal::model_prompt_checkpoints(&branch)
+            .map(|(_, text)| text)
+            .collect::<Vec<_>>();
+        assert_eq!(checkpoints, [first, second]);
         let mut provider = None;
         let mut request_providers = Vec::new();
         for record in session.records() {
@@ -16199,7 +16488,7 @@ mod request_privacy_tests {
                     system_prompt: "system",
                     limits: Limits::default(),
                 };
-                let (request, transformed, _) = agent
+                let (request, transformed, _, _) = agent
                     .request(
                         &mut session,
                         &ExtensionStates::default(),
@@ -16297,7 +16586,7 @@ mod request_privacy_tests {
                     notifications.push(serde_json::to_string(request).unwrap());
                 }
             };
-            let (request, transformed, _) = agent
+            let (request, transformed, _, _) = agent
                 .request(
                     &mut session,
                     &ExtensionStates::default(),

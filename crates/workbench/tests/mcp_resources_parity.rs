@@ -143,9 +143,12 @@ async fn http_mcp_resources_and_tool_retries_match_pi() {
                     return;
                 }
                 let result = match request["method"].as_str() {
-                    Some("initialize") => Some(
-                        json!({"protocolVersion":request["params"]["protocolVersion"],"capabilities":{"resources":{},"tools":{}},"serverInfo":{"name":"fixture","version":"1"}}),
-                    ),
+                    Some("initialize") => Some(json!({
+                        "protocolVersion":request["params"]["protocolVersion"],
+                        "capabilities":{"resources":{},"tools":{}},
+                        "serverInfo":{"name":"fixture","version":"1"},
+                        "instructions":"Usage rules:\r\n\r\n Search the fixture. \r\nLater details."
+                    })),
                     Some("tools/list") => Some(
                         json!({"tools":[{"name":"write_fixture","inputSchema":{"type":"object"}}]}),
                     ),
@@ -219,9 +222,10 @@ async fn http_mcp_resources_and_tool_retries_match_pi() {
         }
     });
     let directory = tempfile::tempdir().unwrap();
-    let config: ServerConfig =
-        serde_json::from_value(json!({"url":format!("http://{address}/mcp"),"oauth":false}))
-            .unwrap();
+    let config: ServerConfig = serde_json::from_value(json!({
+        "url":format!("http://{address}/mcp"),"oauth":false,"description":" \t "
+    }))
+    .unwrap();
     let extension = Arc::new(
         McpExtension::connect("fixture", &config, directory.path())
             .await
@@ -450,6 +454,18 @@ async fn http_mcp_resources_and_tool_retries_match_pi() {
         .unwrap();
     let id = {
         let requests = model.0.lock().unwrap();
+        let system_messages: Vec<_> = requests[0]
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                pi_rs::Message::System { content } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            system_messages,
+            ["fixture\n\nMCP server fixture: Search the fixture."]
+        );
         let content = requests[1]
             .messages
             .iter()

@@ -56,6 +56,141 @@ fn legacy_child_batch(
     crate::task_store::OwnedBatch { checks, mutations }
 }
 
+#[tokio::test]
+async fn copyable_attempt_survives_real_pending_usage_settlement() {
+    struct WaitingModel {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+    #[async_trait::async_trait]
+    impl Model for WaitingModel {
+        async fn stream(&self, _: ModelRequest) -> Result<ModelStream, pi_rs_core::Error> {
+            Ok(stream::iter(vec![
+                Ok(ModelEvent::Text("published partial".into())),
+                Ok(ModelEvent::Complete {
+                    calls: vec![],
+                    usage: None,
+                }),
+            ])
+            .boxed())
+        }
+        async fn record_usage(
+            &self,
+            _: Uuid,
+            _: &pi_rs_core::UsageReport,
+        ) -> Result<(), pi_rs_core::Error> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut opts = options();
+    opts.model = Arc::new(WaitingModel {
+        entered: entered.clone(),
+        release: release.clone(),
+    });
+    let mut h = Harness::open_paused(dir.path().join("db"), opts).unwrap();
+    let id = h
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 10,
+        })
+        .unwrap();
+    let submission = h.submit(id, None, "prompt".into()).unwrap();
+    let owner = h.owner.clone();
+    let cancel = CancellationToken::new();
+    {
+        let future = h.drive(id, &cancel);
+        tokio::pin!(future);
+        tokio::select! {
+            result = tokio::time::timeout(Duration::from_secs(10), entered.notified()) => result.expect("accounting did not start"),
+            result = &mut future => panic!("drive finished before accounting: {result:?}"),
+        }
+        let entry = owner.store().get(&Harness::key(id)).unwrap().unwrap();
+        let state: Conversation = serde_json::from_slice(&entry.value).unwrap();
+        let Phase::Accounting { request_id, .. } = state.phase else {
+            panic!("not accounting")
+        };
+        assert_eq!(
+            state.copyable_model_request_id(submission),
+            Some(request_id)
+        );
+        assert_eq!(state.model_request_id(submission), None);
+        assert!(state.messages.is_empty());
+        release.notify_one();
+        future.await.unwrap();
+    }
+    let state = h.conversation(id).unwrap();
+    assert_eq!(state.copyable_model_request_id(submission), None);
+    assert!(state.messages.iter().any(|message| matches!(message, Message::Assistant { content, .. } if content == "published partial")));
+}
+
+#[test]
+fn copyable_attempt_keeps_accounting_identity_and_rejects_abort_or_other_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::open_paused(dir.path().join("db"), options()).unwrap();
+    let id = h
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 10,
+        })
+        .unwrap();
+    let submission = h.submit(id, None, "prompt".into()).unwrap();
+    let mut state = h.conversation(id).unwrap();
+    let request = Uuid::new_v4();
+    state.active = Some(submission);
+    state
+        .submissions
+        .iter_mut()
+        .find(|s| s.id == submission)
+        .unwrap()
+        .status = Status::Running;
+    state.phase = Phase::ModelRunning {
+        turns: 0,
+        request_id: request,
+        restarts: 0,
+    };
+    assert_eq!(state.copyable_model_request_id(submission), Some(request));
+    assert_eq!(state.copyable_model_request_id(Uuid::new_v4()), None);
+    state.phase = Phase::Accounting {
+        turns: 0,
+        request_id: request,
+        response: Box::new(CompletedGeneration {
+            content: "complete".into(),
+            calls: vec![],
+            usage: None,
+            metadata: Default::default(),
+        }),
+    };
+    assert_eq!(state.copyable_model_request_id(submission), Some(request));
+    assert_eq!(state.model_request_id(submission), None);
+    state.abort_requested = true;
+    assert_eq!(state.copyable_model_request_id(submission), None);
+    state.abort_requested = false;
+    state
+        .submissions
+        .iter_mut()
+        .find(|s| s.id == submission)
+        .unwrap()
+        .status = Status::Unanswered {
+        reason: "aborted".into(),
+    };
+    assert_eq!(state.copyable_model_request_id(submission), None);
+    state
+        .submissions
+        .iter_mut()
+        .find(|s| s.id == submission)
+        .unwrap()
+        .status = Status::Running;
+    state.phase = Phase::Idle;
+    assert_eq!(state.copyable_model_request_id(submission), None);
+}
+
 #[test]
 fn display_entry_forks_use_original_commit_and_reopen() {
     use crate::document::{Address, Documents, ForkPolicy, Transaction};
@@ -3370,6 +3505,450 @@ fn session_label_commits_merge_with_an_inflight_worker() {
     assert_eq!(entries.entries.len(), 3);
     assert_eq!(entries.entries[1].id(), change);
     assert_eq!(harness.conversation(id).unwrap().messages.len(), 2);
+}
+
+#[test]
+fn transcript_packing_preserves_saved_labels_and_current_fork_bookmarks() {
+    use std::num::NonZeroUsize;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut harness = Harness::open_paused(&path, options()).unwrap();
+    let id = harness
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 10,
+        })
+        .unwrap();
+    let (mut state, version) = harness.load(id).unwrap();
+    state.messages.push(Message::User {
+        content: "bookmarked paragraph ".repeat(600),
+    });
+    harness.save(&state, Expected::Version(version)).unwrap();
+    let target = harness
+        .session_entries(
+            &harness.session_entries_start(id).unwrap(),
+            NonZeroUsize::MIN,
+        )
+        .unwrap()
+        .entries[0]
+        .id();
+    harness
+        .set_session_label(id, target, Some("initial"))
+        .unwrap();
+    let saved = harness.session_entries_start(id).unwrap();
+    let earlier = harness.fork_by_entry_id(id, target).unwrap();
+    harness
+        .set_session_label(id, target, Some("renamed"))
+        .unwrap();
+    let capture = harness.transcript_packing_start().unwrap();
+    let packed = harness
+        .pack_transcript_history(&capture, NonZeroUsize::new(32).unwrap())
+        .unwrap();
+    assert!(packed.packed > 0 && packed.reclaimed_bytes > 4000);
+    drop(harness);
+    let mut harness = Harness::open_paused(&path, options()).unwrap();
+    let later = harness.fork_by_entry_id(id, target).unwrap();
+    for (cursor, expected) in [
+        (saved, "initial"),
+        (harness.session_entries_start(earlier).unwrap(), "initial"),
+        (harness.session_entries_start(id).unwrap(), "renamed"),
+        (harness.session_entries_start(later).unwrap(), "renamed"),
+    ] {
+        let labels = harness.session_labels(&cursor).unwrap();
+        assert_eq!(labels.len(), 1);
+        assert_eq!(labels[0].target_id, target);
+        assert_eq!(labels[0].label.as_deref(), Some(expected));
+    }
+}
+
+#[test]
+fn packing_keeps_a_runtime_message_cut_forkable_across_reset_and_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.sqlite");
+    let mut harness = Harness::open_paused(&path, options()).unwrap();
+    let id = harness
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 10,
+        })
+        .unwrap();
+    let text = "original content ".repeat(500);
+    let (mut state, version) = harness.load(id).unwrap();
+    state.messages.push(Message::User {
+        content: text.clone(),
+    });
+    harness.save(&state, Expected::Version(version)).unwrap();
+    let message = harness
+        .view_positioned(id, std::num::NonZeroUsize::MIN)
+        .unwrap()
+        .entries
+        .remove(0);
+    let history = message.history.unwrap();
+    let position = message.position;
+    let existing_fork = harness.fork_by_entry_id(id, history.id).unwrap();
+    harness.reset(id, Some("new context".into())).unwrap();
+    let saved_session = harness.session_messages_start(id).unwrap();
+    let before = harness
+        .session_messages(&saved_session, std::num::NonZeroUsize::new(32).unwrap())
+        .unwrap();
+    assert!(before.older.is_none());
+    let expected_session = before.entries;
+    let fork_cursor = harness.session_messages_start(existing_fork).unwrap();
+    let before_fork = harness
+        .session_messages(&fork_cursor, std::num::NonZeroUsize::new(32).unwrap())
+        .unwrap();
+    assert!(before_fork.older.is_none());
+    let expected_fork = before_fork.entries;
+
+    let capture = harness.transcript_packing_start().unwrap();
+    let packed = harness
+        .pack_transcript_history(&capture, std::num::NonZeroUsize::new(16).unwrap())
+        .unwrap();
+    assert!(packed.packed > 0 && packed.reclaimed_bytes > 4_000);
+    drop(harness);
+
+    let mut harness = Harness::open_paused(path, options()).unwrap();
+    let from_saved = harness
+        .view_positioned_page(id, position, std::num::NonZeroUsize::MIN)
+        .unwrap();
+    assert_eq!(from_saved.entries[0].history.as_ref(), Some(&history));
+    let saved_page = harness
+        .session_messages(&saved_session, std::num::NonZeroUsize::new(32).unwrap())
+        .unwrap();
+    assert!(saved_page.older.is_none());
+    assert_eq!(saved_page.entries, expected_session);
+    assert_eq!(
+        saved_page
+            .entries
+            .iter()
+            .filter(|entry| entry.history == history
+                && entry.message
+                    == Message::User {
+                        content: text.clone()
+                    })
+            .count(),
+        1
+    );
+    let new_fork = harness.fork_by_entry_id(id, history.id).unwrap();
+    for branch in [existing_fork, new_fork] {
+        let cursor = harness.session_messages_start(branch).unwrap();
+        let page = harness
+            .session_messages(&cursor, std::num::NonZeroUsize::new(32).unwrap())
+            .unwrap();
+        assert!(page.older.is_none());
+        assert_eq!(page.entries, expected_fork);
+        assert_eq!(
+            page.entries
+                .iter()
+                .filter(|entry| entry.history == history
+                    && entry.message
+                        == Message::User {
+                            content: text.clone()
+                        })
+                .count(),
+            1
+        );
+        assert_eq!(
+            harness.conversation(branch).unwrap().messages,
+            vec![Message::User {
+                content: text.clone()
+            }]
+        );
+    }
+}
+
+#[tokio::test]
+async fn scheduler_transcript_retention_keeps_existing_and_new_forks_readable() {
+    use std::{num::NonZeroUsize, time::Duration};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("aged-history.sqlite");
+    let mut scheduler = Scheduler::open_paused(&path, options()).unwrap();
+    let id = scheduler
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 10,
+        })
+        .unwrap();
+    let original = Message::User {
+        content: "retained transcript ".repeat(512),
+    };
+    let (mut state, version) = scheduler.harness.load(id).unwrap();
+    state.messages.push(original.clone());
+    scheduler
+        .harness
+        .save(&state, Expected::Version(version))
+        .unwrap();
+    let row = scheduler
+        .harness
+        .view_positioned(id, NonZeroUsize::MIN)
+        .unwrap()
+        .entries
+        .remove(0);
+    let history = row.history.unwrap();
+    let old_fork = scheduler.harness.fork_by_entry_id(id, history.id).unwrap();
+    scheduler
+        .harness
+        .reset(id, Some("new context".into()))
+        .unwrap();
+    scheduler
+        .start_transcript_packing(Duration::from_millis(10), Duration::from_millis(5))
+        .unwrap();
+    let raw =
+        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let packed = raw
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM durable_store_entries
+                   WHERE substr(key,1,?1)=?2 AND substr(value,1,1)=X'89')",
+                    rusqlite::params![
+                        b"durable/transcript/entry/".len(),
+                        b"durable/transcript/entry/"
+                    ],
+                    |result| result.get::<_, bool>(0),
+                )
+                .unwrap();
+            if packed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(raw);
+    scheduler.shutdown().await.unwrap();
+
+    let mut harness = Harness::open_paused(&path, options()).unwrap();
+    let page = harness
+        .view_positioned_page(id, row.position, NonZeroUsize::MIN)
+        .unwrap();
+    assert_eq!(page.entries[0].history.as_ref(), Some(&history));
+    let new_fork = harness.fork_by_entry_id(id, history.id).unwrap();
+    for child in [old_fork, new_fork] {
+        assert_eq!(
+            harness.conversation(child).unwrap().messages,
+            std::slice::from_ref(&original)
+        );
+    }
+}
+
+#[test]
+fn aged_fork_snapshot_packing_preserves_saved_forks_and_history_across_reopen() {
+    use std::num::NonZeroUsize;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fork-history.sqlite");
+    let mut harness = Harness::open_paused(&path, options()).unwrap();
+    let system_prompt = "retained system context ".repeat(512);
+    let id = harness
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: system_prompt.clone(),
+            max_output_tokens: 10,
+        })
+        .unwrap();
+    let (mut state, version) = harness.load(id).unwrap();
+    let message = Message::User {
+        content: "archived prompt".into(),
+    };
+    state.messages.push(message.clone());
+    harness.save(&state, Expected::Version(version)).unwrap();
+
+    let store = harness.owner.store();
+    let observation = crate::observer::Observer::new(store, id).head().unwrap();
+    let prefix = format!("runtime/fork/{id}/");
+    let key = format!("{prefix}{:020}", observation.0).into_bytes();
+    let original = store.get(&key).unwrap().unwrap();
+    let revision = store.document_cut(&key).unwrap().unwrap();
+    let sequence = store
+        .commit_for_version(&key, original.version)
+        .unwrap()
+        .unwrap();
+    let first_fork = harness.fork_at(id, observation).unwrap();
+    let captured = harness.session_messages_start(id).unwrap();
+    let before = harness
+        .session_messages(&captured, NonZeroUsize::new(32).unwrap())
+        .unwrap();
+    assert!(before.older.is_none());
+    let expected_session = before.entries;
+    let branch_cursor = harness.session_messages_start(first_fork).unwrap();
+    let before_branch = harness
+        .session_messages(&branch_cursor, NonZeroUsize::new(32).unwrap())
+        .unwrap();
+    assert!(before_branch.older.is_none());
+    let expected_branch = before_branch.entries;
+    let session_matches: Vec<_> = expected_session
+        .iter()
+        .filter(|entry| entry.message == message)
+        .collect();
+    let branch_matches: Vec<_> = expected_branch
+        .iter()
+        .filter(|entry| entry.message == message)
+        .collect();
+    assert_eq!(session_matches.len(), 1);
+    assert_eq!(branch_matches.len(), 1);
+    assert_eq!(session_matches[0].history, branch_matches[0].history);
+    assert!(
+        harness
+            .owner
+            .store()
+            .fork_snapshot_packing_due(100, 20)
+            .unwrap()
+            .is_none()
+    );
+    harness.reset(id, Some("new context".into())).unwrap();
+    let newer = crate::observer::Observer::new(harness.owner.store(), id)
+        .head()
+        .unwrap();
+    let newer_key = format!("{prefix}{:020}", newer.0).into_bytes();
+    drop(harness);
+
+    let harness = Harness::open_paused(&path, options()).unwrap();
+    let store = harness.owner.store();
+    assert!(store.fork_snapshot_packing_due(119, 20).unwrap().is_none());
+    let mut cursor = store.fork_snapshot_packing_due(120, 20).unwrap().unwrap();
+    let mut reclaimed = 0;
+    loop {
+        let page = harness
+            .pack_fork_snapshot_history(&cursor, NonZeroUsize::MIN)
+            .unwrap();
+        assert!(page.examined <= 1);
+        reclaimed += page.reclaimed_bytes;
+        let Some(next) = page.next else { break };
+        cursor = next;
+    }
+    assert!(reclaimed > 8_000);
+    assert_eq!(store.get(&key).unwrap().unwrap(), original);
+    assert_eq!(store.document_cut(&key).unwrap(), Some(revision));
+    assert_eq!(
+        store.commit_for_version(&key, original.version).unwrap(),
+        Some(sequence)
+    );
+    assert!(matches!(
+        store.get_bounded(&key, original.value.len() - 1),
+        Err(durable_store::Error::DocumentFrameTooLarge)
+    ));
+    assert!(
+        store
+            .list(prefix.as_bytes())
+            .unwrap()
+            .contains(&(key.clone(), original.clone()))
+    );
+    assert!(
+        store
+            .list_prefixes(&[prefix.as_bytes()])
+            .unwrap()
+            .contains(&(key.clone(), original.clone()))
+    );
+    assert!(
+        store
+            .prefix_page_bounded(prefix.as_bytes(), b"", 16, 128, 65_536)
+            .unwrap()
+            .contains(&(key.clone(), original.clone()))
+    );
+    assert_eq!(
+        store
+            .page_with_metadata(&key, prefix.as_bytes(), b"", 16)
+            .unwrap()
+            .0,
+        Some(original)
+    );
+
+    let raw =
+        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let is_json = |key: &[u8]| {
+        raw.query_row(
+            "SELECT substr(value, 1, 1)=X'7B' FROM durable_store_entries WHERE key=?1",
+            [key],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap()
+    };
+    assert!(!is_json(&key));
+    assert!(
+        is_json(&newer_key),
+        "writes after the captured version wait for the next window"
+    );
+
+    drop(raw);
+    drop(harness);
+    let mut harness = Harness::open_paused(path, options()).unwrap();
+    let saved = harness
+        .session_messages(&captured, NonZeroUsize::new(32).unwrap())
+        .unwrap();
+    assert!(saved.older.is_none());
+    assert_eq!(saved.entries, expected_session);
+    let replayed_fork = harness.fork_at(id, observation).unwrap();
+    for fork in [first_fork, replayed_fork] {
+        let cursor = harness.session_messages_start(fork).unwrap();
+        let page = harness
+            .session_messages(&cursor, NonZeroUsize::new(32).unwrap())
+            .unwrap();
+        assert!(page.older.is_none());
+        assert_eq!(page.entries, expected_branch);
+        let branch = harness.conversation(fork).unwrap();
+        assert_eq!(branch.config.system_prompt, system_prompt);
+        assert_eq!(branch.messages.as_slice(), std::slice::from_ref(&message));
+    }
+}
+
+#[tokio::test]
+async fn scheduler_packs_aged_fork_snapshots_and_keeps_the_cut_readable() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("automatic-fork-history.sqlite");
+    let mut scheduler = Scheduler::open(&path, options()).unwrap();
+    let system_prompt = "large context ".repeat(1_024);
+    let id = scheduler
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: system_prompt.clone(),
+            max_output_tokens: 10,
+        })
+        .unwrap();
+    scheduler
+        .start_fork_snapshot_packing(
+            std::time::Duration::from_millis(10),
+            std::time::Duration::from_millis(5),
+        )
+        .unwrap();
+    let key = format!("runtime/fork/{id}/{:020}", 1).into_bytes();
+    let raw =
+        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            let packed = raw
+                .query_row(
+                    "SELECT substr(value, 1, 1)=X'89' FROM durable_store_entries WHERE key=?1",
+                    [&key],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap();
+            if packed {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let fork = scheduler.fork_at(id, crate::observer::Cursor(1)).unwrap();
+    assert_eq!(
+        scheduler.conversation(id).unwrap().config.system_prompt,
+        system_prompt
+    );
+    assert_eq!(
+        scheduler.conversation(fork).unwrap().config.system_prompt,
+        system_prompt
+    );
+    scheduler.shutdown().await.unwrap();
 }
 
 #[test]
@@ -8658,4 +9237,358 @@ fn historical_fork_membership_reenrollment_conflicts_at_publication() {
             before
         );
     }
+}
+
+#[test]
+fn proven_interrupted_text_is_display_only_and_context_scoped() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut harness = Harness::open_paused(&path, options()).unwrap();
+    let id = harness
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 64,
+        })
+        .unwrap();
+    let (mut state, version) = harness.load(id).unwrap();
+    state.messages.push(Message::Assistant {
+        content: "answer A".into(),
+        calls: Vec::new(),
+        replay: None,
+    });
+    let request = Uuid::new_v4();
+    let submission = Uuid::new_v4();
+    state.record_partial_context(request, Some(submission), "partial B");
+    state.aborted_generations.push(AbortedGeneration {
+        request_id: request,
+        text: "partial B".into(),
+        submission: Some(submission),
+        terminal: true,
+    });
+    harness.save(&state, Expected::Version(version)).unwrap();
+    drop(harness);
+    let mut harness = Harness::open_paused(&path, options()).unwrap();
+    let saved = harness.conversation(id).unwrap();
+    assert_eq!(saved.latest_proven_interrupted_text(), Some("partial B"));
+    let mut blank_later = saved.clone();
+    let blank_request = Uuid::new_v4();
+    blank_later.record_partial_context(blank_request, Some(submission), "\u{feff}");
+    blank_later.aborted_generations.push(AbortedGeneration {
+        request_id: blank_request,
+        text: "\u{feff}".into(),
+        submission: Some(submission),
+        terminal: true,
+    });
+    assert_eq!(
+        blank_later.latest_proven_interrupted_text(),
+        Some("partial B")
+    );
+    let mut proven_later = blank_later.clone();
+    let newer_request = Uuid::new_v4();
+    proven_later.record_partial_context(newer_request, Some(submission), "newer output");
+    proven_later.aborted_generations.push(AbortedGeneration {
+        request_id: newer_request,
+        text: "newer output".into(),
+        submission: Some(submission),
+        terminal: true,
+    });
+    assert_eq!(
+        proven_later
+            .partial_context_proof
+            .as_ref()
+            .unwrap()
+            .request_id,
+        newer_request
+    );
+    assert_eq!(
+        proven_later.latest_proven_interrupted_text(),
+        Some("newer output")
+    );
+    let mut legacy_later = saved.clone();
+    legacy_later.aborted_generations.push(AbortedGeneration {
+        request_id: Uuid::new_v4(),
+        text: "newer unproven output".into(),
+        submission: Some(Uuid::new_v4()),
+        terminal: true,
+    });
+    assert_eq!(legacy_later.latest_proven_interrupted_text(), None);
+    legacy_later.aborted_generations.last_mut().unwrap().text = "\u{feff}".into();
+    assert_eq!(
+        legacy_later.latest_proven_interrupted_text(),
+        Some("partial B")
+    );
+    let mut changed_blocks = saved.clone();
+    changed_blocks.content_blocks.insert(
+        0,
+        crate::transcript::MessageContentBlocks {
+            message_id: Uuid::new_v4(),
+            blocks: vec![serde_json::json!({"type":"image", "data":"different"})],
+        },
+    );
+    assert_eq!(changed_blocks.latest_proven_interrupted_text(), None);
+    let mut compaction_partial = saved.clone();
+    let compaction_request = Uuid::new_v4();
+    compaction_partial.record_partial_context(compaction_request, None, "compaction output");
+    assert!(compaction_partial.partial_context_proof.is_none());
+    compaction_partial
+        .aborted_generations
+        .push(AbortedGeneration {
+            request_id: compaction_request,
+            text: "compaction output".into(),
+            submission: None,
+            terminal: true,
+        });
+    assert_eq!(compaction_partial.latest_proven_interrupted_text(), None);
+    assert_eq!(
+        saved.messages.len(),
+        1,
+        "partial must stay outside model context"
+    );
+    let fork = harness.fork(id).unwrap();
+    let child = harness.conversation(fork).unwrap();
+    assert_eq!(child.latest_proven_interrupted_text(), None);
+    assert_eq!(child.messages, saved.messages);
+    let (mut state, version) = harness.load(id).unwrap();
+    state.messages.push(Message::Assistant {
+        content: "answer C".into(),
+        calls: Vec::new(),
+        replay: None,
+    });
+    harness.save(&state, Expected::Version(version)).unwrap();
+    assert_eq!(
+        harness
+            .conversation(id)
+            .unwrap()
+            .latest_proven_interrupted_text(),
+        None
+    );
+    let (mut state, version) = harness.load(id).unwrap();
+    let request = Uuid::new_v4();
+    let submission = Uuid::new_v4();
+    state.record_partial_context(request, Some(submission), "partial D");
+    state.aborted_generations.push(AbortedGeneration {
+        request_id: request,
+        text: "partial D".into(),
+        submission: Some(submission),
+        terminal: true,
+    });
+    harness.save(&state, Expected::Version(version)).unwrap();
+    assert_eq!(
+        harness
+            .conversation(id)
+            .unwrap()
+            .latest_proven_interrupted_text(),
+        Some("partial D")
+    );
+    harness.reset(id, Some("new context".into())).unwrap();
+    assert_eq!(
+        harness
+            .conversation(id)
+            .unwrap()
+            .latest_proven_interrupted_text(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn compaction_invalidates_interrupted_context_proof() {
+    struct Summary;
+    #[async_trait::async_trait]
+    impl crate::extension::Hook for Summary {
+        async fn before_compact(
+            &self,
+            _: &crate::extension::CompactionInput,
+            _: &crate::extension::Context<'_>,
+        ) -> Result<crate::extension::BeforeCompact, String> {
+            Ok(crate::extension::BeforeCompact::Summary("compacted".into()))
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut harness = Harness::open_paused(&path, options()).unwrap();
+    harness
+        .install_extension(crate::extension::Extension {
+            name: "summary".into(),
+            hooks: vec![Arc::new(Summary)],
+            ..Default::default()
+        })
+        .unwrap();
+    let id = harness
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 64,
+        })
+        .unwrap();
+    harness
+        .select_extensions(id, vec!["summary".into()])
+        .unwrap();
+    let (mut state, version) = harness.load(id).unwrap();
+    state.messages = vec![
+        Message::User {
+            content: "old".repeat(100),
+        },
+        Message::Assistant {
+            content: "answer A".into(),
+            calls: Vec::new(),
+            replay: None,
+        },
+        Message::User {
+            content: "recent".into(),
+        },
+    ];
+    let request = Uuid::new_v4();
+    let submission = Uuid::new_v4();
+    state.record_partial_context(request, Some(submission), "partial B");
+    state.aborted_generations.push(AbortedGeneration {
+        request_id: request,
+        text: "partial B".into(),
+        submission: Some(submission),
+        terminal: true,
+    });
+    harness.save(&state, Expected::Version(version)).unwrap();
+    assert_eq!(
+        harness
+            .conversation(id)
+            .unwrap()
+            .latest_proven_interrupted_text(),
+        Some("partial B")
+    );
+    assert!(harness.request_compaction(id, 0).unwrap());
+    harness.resume(&CancellationToken::new()).await.unwrap();
+    assert_eq!(
+        harness
+            .conversation(id)
+            .unwrap()
+            .latest_proven_interrupted_text(),
+        None
+    );
+    drop(harness);
+    let harness = Harness::open_paused(&path, options()).unwrap();
+    assert_eq!(
+        harness
+            .conversation(id)
+            .unwrap()
+            .latest_proven_interrupted_text(),
+        None
+    );
+}
+
+#[test]
+fn packing_preserves_session_names_and_history_across_reopen_and_fork() {
+    use std::num::NonZeroUsize;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session-packing.sqlite");
+    let mut harness = Harness::open_paused(&path, options()).unwrap();
+    let id = harness
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 10,
+        })
+        .unwrap();
+    let (mut state, version) = harness.load(id).unwrap();
+    state.messages.push(Message::User {
+        content: "retained history ".repeat(512),
+    });
+    harness.save(&state, Expected::Version(version)).unwrap();
+    let name = harness.set_session_name(id, "Historical name").unwrap();
+    let old_fork = harness.fork_by_entry_id(id, name).unwrap();
+    harness.set_session_name(id, "Current name").unwrap();
+    harness.reset(id, Some("new context".into())).unwrap();
+    let capture = harness.session_entries_start(id).unwrap();
+    let before = harness
+        .session_entries(&capture, NonZeroUsize::new(32).unwrap())
+        .unwrap();
+    assert!(before.older.is_none());
+    let old_cursor = harness.session_entries_start(old_fork).unwrap();
+    let old_before = harness
+        .session_entries(&old_cursor, NonZeroUsize::new(32).unwrap())
+        .unwrap();
+    assert!(old_before.older.is_none());
+    let packing = harness.transcript_packing_start().unwrap();
+    let packed = harness
+        .pack_transcript_history(&packing, NonZeroUsize::new(32).unwrap())
+        .unwrap();
+    assert!(packed.packed > 0);
+    assert_eq!(
+        harness
+            .session_entries(&capture, NonZeroUsize::new(32).unwrap())
+            .unwrap()
+            .entries,
+        before.entries
+    );
+    drop(harness);
+
+    let mut harness = Harness::open_paused(&path, options()).unwrap();
+    assert_eq!(
+        harness.conversation(id).unwrap().session_name(),
+        Some("Current name")
+    );
+    assert_eq!(
+        harness
+            .session_entries(&capture, NonZeroUsize::new(32).unwrap())
+            .unwrap()
+            .entries,
+        before.entries
+    );
+    let new_fork = harness.fork_by_entry_id(id, name).unwrap();
+    for fork in [old_fork, new_fork] {
+        assert_eq!(
+            harness.conversation(fork).unwrap().session_name(),
+            Some("Historical name")
+        );
+        let cursor = harness.session_entries_start(fork).unwrap();
+        let page = harness
+            .session_entries(&cursor, NonZeroUsize::new(32).unwrap())
+            .unwrap();
+        assert!(page.older.is_none());
+        assert_eq!(page.entries, old_before.entries);
+    }
+}
+
+#[test]
+fn paused_validation_rejects_before_recovery_changes_saved_conversation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut harness = Harness::open_paused(&path, options()).unwrap();
+    let id = harness
+        .create_conversation(Config {
+            model: "saved-route".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 64,
+        })
+        .unwrap();
+    let (mut state, version) = harness.load(id).unwrap();
+    state.phase = Phase::ModelRunning {
+        turns: 0,
+        request_id: Uuid::new_v4(),
+        restarts: 0,
+    };
+    harness.save(&state, Expected::Version(version)).unwrap();
+    let before = harness
+        .owner
+        .store()
+        .get(&Harness::key(id))
+        .unwrap()
+        .unwrap();
+    drop(harness);
+    let rejected = Harness::open_paused_checked(&path, options(), |candidate| {
+        let state = candidate.conversation(id)?;
+        assert!(matches!(state.phase, Phase::ModelRunning { .. }));
+        Err(Error::Invalid("profile mismatch".into()))
+    });
+    assert!(matches!(rejected, Err(Error::Invalid(_))));
+    let store = durable_store::Store::open(&path).unwrap();
+    let after = store.get(&Harness::key(id)).unwrap().unwrap();
+    assert_eq!(before.version, after.version);
+    assert_eq!(before.value, after.value);
+    drop(store);
+    let recovered = Harness::open_paused(&path, options()).unwrap();
+    assert!(matches!(
+        recovered.conversation(id).unwrap().phase,
+        Phase::AbandonedModel { .. }
+    ));
 }

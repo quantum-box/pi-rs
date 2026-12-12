@@ -53,6 +53,7 @@ pub(super) enum Credential {
     ChatGpt,
     Codex,
     Copilot,
+    GoogleAiUltra,
     AnthropicOAuth,
     AnthropicFederation(Arc<super::anthropic_federation::Federation>),
     Kimi,
@@ -106,6 +107,7 @@ impl Credential {
             | Self::ChatGpt
             | Self::Codex
             | Self::Copilot
+            | Self::GoogleAiUltra
             | Self::AnthropicOAuth
             | Self::AnthropicFederation(_)
             | Self::Kimi
@@ -123,6 +125,7 @@ impl Credential {
             Self::Bearer(_)
                 | Self::ChatGpt
                 | Self::Copilot
+                | Self::GoogleAiUltra
                 | Self::Kimi
                 | Self::AnthropicOAuth
                 | Self::VertexAdc(_)
@@ -140,6 +143,7 @@ impl Credential {
                 Self::ChatGpt
                     | Self::Codex
                     | Self::Copilot
+                    | Self::GoogleAiUltra
                     | Self::AnthropicOAuth
                     | Self::AnthropicFederation(_)
                     | Self::Kimi
@@ -168,6 +172,11 @@ impl Credential {
                 ));
             }
             Self::VertexAdc(adc) => return adc.access().await,
+            Self::GoogleAiUltra => {
+                return Err(Error::Config(
+                    "Google AI Ultra credentials require the official Interactions route".into(),
+                ));
+            }
             Self::Invalid => return Err(Error::Config("Invalid model credential".into())),
             Self::ChatGpt => {
                 let settings = super::config::Settings::load(&std::env::current_dir()?, false)?;
@@ -279,6 +288,29 @@ impl Keys {
             .into_iter()
             .flatten()
             .filter_map(|(name, entry)| {
+                if name.eq_ignore_ascii_case(pi_rs::google::AI_ULTRA_PROVIDER_ID) {
+                    if name != pi_rs::google::AI_ULTRA_PROVIDER_ID {
+                        return None;
+                    }
+                    let key = if super::google_ai_ultra_auth::has_configured_credential(entry) {
+                        Credential::GoogleAiUltra
+                    } else {
+                        Credential::Invalid
+                    };
+                    return (entry["type"] == "oauth").then(|| {
+                        (
+                            name.clone(),
+                            SavedKey {
+                                endpoint: Some(pi_rs::google::DEFAULT_ENDPOINT.into()),
+                                official_routes: false,
+                                oauth: true,
+                                available_model_ids: None,
+                                key: Some(key),
+                                env: None,
+                            },
+                        )
+                    });
+                }
                 // A pending Radius refresh is not an API key. Radius owns
                 // its recovery and presents it in the OAuth logout picker.
                 if name.eq_ignore_ascii_case("radius")
@@ -540,6 +572,7 @@ impl Keys {
                     },
                 ));
         (entry.endpoint.is_none()
+            && (provider.id() != "llama.cpp" || profiles.llama_router(endpoint).is_none())
             && profiles.has_provider_endpoint(provider, endpoint)
             && cloudflare_match
             && gateway_match)
@@ -884,7 +917,12 @@ pub(super) fn remove(provider: &Provider) -> Result<bool> {
         if kind == Some("api_key")
             || (matches!(
                 provider.id(),
-                "openrouter" | "kimi-coding" | "meta" | "xai" | "anthropic"
+                "openrouter"
+                    | "kimi-coding"
+                    | "meta"
+                    | "xai"
+                    | "anthropic"
+                    | pi_rs::google::AI_ULTRA_PROVIDER_ID
             ) && kind == Some("oauth"))
         {
             data.remove(provider.id());

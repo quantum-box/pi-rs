@@ -176,6 +176,7 @@ impl Policy {
             Adapter::PiMessages => true,
             Adapter::Google
             | Adapter::GoogleVertex
+            | Adapter::GoogleInteractions
             | Adapter::Bedrock
             | Adapter::OpenAiResponses
             | Adapter::AzureResponses

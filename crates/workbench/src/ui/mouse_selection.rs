@@ -3,9 +3,8 @@ use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 
-use super::render::Line;
+use super::{cell_width::grapheme_width, render::Line};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Point {
@@ -107,7 +106,7 @@ impl MouseSelection {
         let mut cell = 0;
         let mut byte = line.len();
         for (offset, glyph) in line.grapheme_indices(true) {
-            cell += glyph.width();
+            cell += grapheme_width(glyph);
             if cell > usize::from(column) {
                 byte = offset;
                 break;
