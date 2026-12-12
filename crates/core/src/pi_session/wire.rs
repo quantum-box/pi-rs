@@ -11,12 +11,22 @@ pub fn tool_duration_ms(metadata: Option<&Value>) -> Option<u64> {
 
 pub fn user_content(content: &str, images: &[crate::ImageContent]) -> Value {
     let mut blocks = vec![json!({"type":"text", "text":content})];
-    blocks.extend(
-        images
-            .iter()
-            .map(|image| json!({"type":"image", "data":image.data, "mimeType":image.mime_type})),
-    );
+    blocks.extend(image_blocks(images));
     json!(blocks)
+}
+
+pub(super) fn append_user_images(content: &mut Value, images: &[crate::ImageContent]) {
+    if let Some(blocks) = content.as_array_mut() {
+        blocks.extend(image_blocks(images));
+    } else {
+        *content = user_content(content.as_str().unwrap_or_default(), images);
+    }
+}
+
+fn image_blocks(images: &[crate::ImageContent]) -> impl Iterator<Item = Value> + '_ {
+    images
+        .iter()
+        .map(|image| json!({"type":"image", "data":image.data, "mimeType":image.mime_type}))
 }
 
 pub fn tool_failed(outcome: &Outcome) -> bool {

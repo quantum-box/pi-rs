@@ -840,7 +840,9 @@ mod tests {
     #[test]
     fn sdk_branch_export_keeps_summary_billing_with_its_own_completion() {
         use super::*;
-        use pi_rs::{ExtensionTreeSummary, ModelMetadata, Usage, UsageReport};
+        use pi_rs::{
+            ExtensionTreeSummary, ModelMetadata, SummaryUsageMetadata, Usage, UsageReport,
+        };
 
         let usage = Usage {
             input_tokens: 40,
@@ -858,6 +860,18 @@ mod tests {
             partial: String::new(),
             reply: None,
         };
+        let extension_summary =
+            |summary: &str, from, target, usage_metadata| Event::BranchSummary {
+                summary: summary.into(),
+                fallback_model: None,
+                extension_summary: Some(ExtensionTreeSummary { details: None }),
+                from: Some(from),
+                target,
+                usage: Some(usage),
+                usage_metadata,
+                read_files: Vec::new(),
+                modified_files: Vec::new(),
+            };
         let sdk = branch_export_session([
             (1, export_user("selected branch")),
             (2, completion(9, 0.125)),
@@ -880,19 +894,38 @@ mod tests {
             (6, completion(27, 0.875)),
             (
                 4,
-                Event::BranchSummary {
-                    summary: "selected extension summary".into(),
-                    fallback_model: None,
-                    extension_summary: Some(ExtensionTreeSummary { details: None }),
-                    from: Some(6),
-                    target: Some(4),
-                    usage: Some(usage),
-                    usage_metadata: None,
-                    read_files: Vec::new(),
-                    modified_files: Vec::new(),
-                },
+                extension_summary("selected extension summary", 6, Some(4), None),
+            ),
+            (8, completion(13, 0.5)),
+            (
+                9,
+                extension_summary("same-branch extension summary", 8, None, None),
+            ),
+            (
+                10,
+                extension_summary(
+                    "explicit extension billing",
+                    10,
+                    None,
+                    Some(Box::new(SummaryUsageMetadata {
+                        request_id: uuid::Uuid::new_v4(),
+                        metadata: ModelMetadata {
+                            cached_input_tokens: Some(17),
+                            cost_usd: serde_json::Number::from_f64(0.25),
+                            ..Default::default()
+                        },
+                    })),
+                ),
             ),
         ]);
+
+        let (rpc_entries, _) = project_entries(&sdk.journal().unwrap()).unwrap();
+        let rpc = rpc_entries
+            .iter()
+            .find(|entry| entry["summary"] == "selected extension summary")
+            .unwrap();
+        assert_eq!(rpc["usage"]["cacheRead"], 27);
+        assert_eq!(rpc["usage"]["cost"]["total"], 0.875);
 
         let (output, entries) = export_entries(&sdk);
         assert_eq!(entries[1]["usage"]["cacheRead"], 9);
@@ -902,6 +935,12 @@ mod tests {
         assert_eq!(entries[2]["usage"]["output"], 5);
         assert_eq!(entries[2]["usage"]["cacheRead"], 0);
         assert_eq!(entries[2]["usage"]["cost"]["total"], 0.0);
+        assert_eq!(entries[3]["summary"], "same-branch extension summary");
+        assert_eq!(entries[3]["usage"]["cacheRead"], 0);
+        assert_eq!(entries[3]["usage"]["cost"]["total"], 0.0);
+        assert_eq!(entries[4]["summary"], "explicit extension billing");
+        assert_eq!(entries[4]["usage"]["cacheRead"], 17);
+        assert_eq!(entries[4]["usage"]["cost"]["total"], 0.25);
         assert!(!output.contains("sibling private prompt"));
     }
 
@@ -1115,6 +1154,119 @@ mod tests {
         );
         sdk.journal().unwrap().checkout(2).unwrap();
         assert_eq!(export_entries(&sdk).1, rpc_entries);
+    }
+
+    #[test]
+    fn sdk_branch_export_appends_native_legacy_images_to_imported_users() {
+        use super::*;
+        use pi_rs::{ImageContent, Message};
+
+        let png = json!({"type":"image","mimeType":"image/png","data":"aQ=="});
+        let gif = json!({"type":"image","mimeType":"image/gif","data":"aw=="});
+        let text = json!({"type":"text","text":"original"});
+        let annotated = json!({"type":"text","text":"original","annotation":{"source":"keep"}});
+        let extra = json!({"type":"text","text":" blocks","annotation":"keep too"});
+        let original_media = json!({"type":"image","mimeType":"image/webp","data":"aA=="});
+        for (content, selected, sibling) in [
+            (json!("original"), json!([text, png]), json!([text, gif])),
+            (
+                json!([annotated, extra]),
+                json!([annotated, extra, png]),
+                json!([annotated, extra, gif]),
+            ),
+            (
+                json!([annotated, original_media]),
+                json!([annotated, original_media]),
+                json!([annotated, original_media]),
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("session.jsonl");
+            let header = json!({"type":"session","version":3,"id":uuid::Uuid::nil()});
+            let original =
+                json!({"role":"user","content":content,"timestamp":123,"extra":{"key":"keep"}});
+            let input =
+                json!({"type":"message","id":"imported","parentId":null,"message":original});
+            std::fs::write(&path, format!("{header}\n{input}\n")).unwrap();
+            let imported = crate::session_import::read(&path).unwrap();
+            let parent = imported.head();
+            let mut records = imported.records().to_vec();
+            let metadata = records
+                .iter()
+                .filter_map(|record| {
+                    imported
+                        .record_metadata(record.id)
+                        .map(|metadata| (record.id, metadata.clone()))
+                })
+                .collect();
+            let mut append = |parent, event| {
+                let id = records.len() as u64 + 1;
+                records.push(Record {
+                    id,
+                    parent: Some(parent),
+                    version: records[0].version,
+                    event,
+                    run_id: None,
+                    timestamp: None,
+                });
+                id
+            };
+            let sidecar = |mime: &str, data: &str| Event::UserImages {
+                images: vec![ImageContent {
+                    mime_type: mime.into(),
+                    data: data.into(),
+                }],
+            };
+            let marker = append(
+                parent,
+                Event::SourceEntry {
+                    format: "fixture:metadata".into(),
+                    entry: Value::Null,
+                },
+            );
+            let attachment = append(marker, sidecar("image/png", "aQ=="));
+            let selected_leaf = append(attachment, sidecar("image/jpeg", "ag=="));
+            append(selected_leaf, Event::Checkout { target: parent });
+            let sibling_leaf = append(parent, sidecar("image/gif", "aw=="));
+            let session = Session::from_records_with_metadata(records, metadata).unwrap();
+            let (rpc_entries, _) = project_entries(&session).unwrap();
+            assert_eq!(rpc_entries.len(), 1);
+            assert_eq!(rpc_entries[0]["message"], original);
+            let sdk = pi_rs::SessionBuilder::new(std::sync::Arc::new(BranchExportModel), "fixture")
+                .build(session)
+                .unwrap();
+
+            for (leaf, expected) in [(selected_leaf, selected), (sibling_leaf, sibling)] {
+                sdk.journal().unwrap().checkout(leaf).unwrap();
+                let messages = sdk.messages().unwrap();
+                let [Message::UserWithImages { images, .. }] = messages.as_slice() else {
+                    panic!("legacy sidecar should be present in the projected conversation");
+                };
+                assert_eq!(images.len(), 1);
+                assert_eq!(
+                    images[0].data,
+                    expected.as_array().unwrap().last().unwrap()["data"]
+                        .as_str()
+                        .unwrap()
+                );
+                let (output, entries) = export_entries(&sdk);
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0]["id"], "imported");
+                let mut expected_message = original.clone();
+                expected_message["content"] = expected;
+                assert_eq!(entries[0]["message"], expected_message);
+                std::fs::write(&path, output).unwrap();
+                let reimported = crate::session_import::read(&path).unwrap();
+                assert_eq!(reimported.current_messages(), messages);
+                let reexported =
+                    pi_rs::SessionBuilder::new(std::sync::Arc::new(BranchExportModel), "fixture")
+                        .build(reimported)
+                        .unwrap();
+                assert_eq!(export_entries(&reexported).1, entries);
+            }
+            sdk.journal().unwrap().checkout(parent).unwrap();
+            assert_eq!(export_entries(&sdk).1[0]["message"], original);
+        }
     }
 
     #[test]

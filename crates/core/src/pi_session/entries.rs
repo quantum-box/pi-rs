@@ -50,7 +50,7 @@ pub(super) fn project_selected_entries(
     };
     cursor.set_verified_counts(conversion_counts);
     let legacy_images = crate::journal::legacy_user_images(branch);
-    let mut entries = Vec::new();
+    let mut entries: Vec<Value> = Vec::new();
     // Keep native record IDs for the wire projection while preventing sibling
     // requests, tool results and source IDs from entering its lookup tables.
     for record in branch {
@@ -64,11 +64,22 @@ pub(super) fn project_selected_entries(
             None,
         );
         if let Some(images) = legacy_images.get(&record.id)
+            && !images.is_empty()
             && let Event::User { content, .. } = &record.event
-            && let Some(entry) = projected.first_mut()
         {
-            // Imported Pi user entries already carry their own content blocks.
-            entry["message"]["content"] = super::wire::user_content(content, images);
+            if let Some(entry) = projected.first_mut() {
+                entry["message"]["content"] = super::wire::user_content(content, images);
+            } else if let Some(source) = record.parent
+                && record.id == source + 1
+                && conversion_counts.get(&source) == Some(&1)
+                && let Some(entry) = entries.last_mut()
+                && entry["type"] == "message"
+                && entry["message"]["role"] == "user"
+            {
+                // A verified text-only Pi user converts to one native User.
+                // The selected sidecar belongs to that user, outside its conversion.
+                super::wire::append_user_images(&mut entry["message"]["content"], images);
+            }
         }
         entries.extend(projected);
     }
@@ -176,9 +187,17 @@ impl Cursor {
             record.sdk_model_binding_thinking(record_metadata(id)?)
         };
         let mut entries = Vec::new();
-        // For branch export, a physically adjacent completion is evidence only
-        // when it is the summary's parent. Explicit billing is already bound.
-        let billing_records = if self.selected_only && record.parent != record.id.checked_sub(1) {
+        // Only model summaries can infer billing in a branch export, and
+        // only from a parent completion. Explicit billing is already bound.
+        let billing_records = if self.selected_only
+            && (record.parent != record.id.checked_sub(1)
+                || matches!(
+                    &record.event,
+                    Event::BranchSummary {
+                        extension_summary: Some(_),
+                        ..
+                    }
+                )) {
             &[][..]
         } else {
             records

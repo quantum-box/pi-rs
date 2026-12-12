@@ -491,7 +491,7 @@ impl Record {
             && self.sdk_model_binding_thinking(metadata).is_some()
     }
 
-    /// Read explicit summary billing, or recover legacy model summary billing from an adjacent completion.
+    /// Read current summary billing, or recover it from an older journal's adjacent completion.
     pub fn summary_usage(&self, records: &[Self]) -> Option<(Usage, Option<SummaryUsageMetadata>)> {
         let (usage, metadata) = match &self.event {
             Event::Compacted {
@@ -507,15 +507,6 @@ impl Record {
             _ => return None,
         };
         let metadata = metadata.as_deref().cloned().or_else(|| {
-            if matches!(
-                self.event,
-                Event::BranchSummary {
-                    extension_summary: Some(_),
-                    ..
-                }
-            ) {
-                return None;
-            }
             let previous = records.get(self.id.checked_sub(2)? as usize)?;
             let (measured, metadata) = SummaryUsageMetadata::from_completion(&previous.event)?;
             (usage == measured).then_some(metadata)
