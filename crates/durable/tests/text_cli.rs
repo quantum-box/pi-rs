@@ -13,6 +13,77 @@ use base64::Engine;
 use serde_json::{Value, json};
 
 #[test]
+fn rpc_reports_persisted_model_retry_window() {
+    use durable_store::{Check, Expected, Mutation, Store};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("retry-wire.sqlite");
+    let endpoint = "http://127.0.0.1:1/v1/responses";
+    let rpc = |args: &[&str]| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_pi-rs-durable"))
+            .env("OPENAI_API_KEY", "fixture-key")
+            .args([
+                "--db",
+                db.to_str().unwrap(),
+                "--endpoint",
+                endpoint,
+                "--rpc",
+            ])
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(
+            child.stdin.take().unwrap(),
+            r#"{{"type":"get_state","id":"state"}}"#
+        )
+        .unwrap();
+        frames(child.wait_with_output().unwrap())
+    };
+    let initial = rpc(&["--model", "fixture"]);
+    let id = initial[0]["data"]["sessionId"].as_str().unwrap();
+    assert!(initial[0]["data"].get("durableModelRetry").is_none());
+
+    // Synthesize only the persisted wait state; this test exercises the RPC
+    // representation, not the model failure or retry execution path.
+    let from = 4_102_444_798_000_u64;
+    let at = 4_102_444_800_000_u64;
+    let key = format!("runtime/conversation/{id}").into_bytes();
+    let store = Store::open(&db).unwrap();
+    let entry = store.get(&key).unwrap().unwrap();
+    let mut state: Value = serde_json::from_slice(&entry.value).unwrap();
+    state["phase"] = json!({"RetryWait": {"turns": 0}});
+    state["retry_state"] = json!({
+        "retries_scheduled": 1,
+        "deadline_ms": at,
+        "started_at_ms": from,
+    });
+    store
+        .commit(
+            &[Check {
+                key: key.clone(),
+                expected: Expected::Version(entry.version),
+            }],
+            &[Mutation::Put {
+                key,
+                value: serde_json::to_vec(&state).unwrap(),
+            }],
+        )
+        .unwrap();
+    drop(store);
+
+    let reopened = rpc(&["--conversation", id]);
+    assert_eq!(reopened[0]["id"], "state");
+    assert_eq!(reopened[0]["success"], true);
+    assert_eq!(
+        reopened[0]["data"]["durableModelRetry"],
+        json!({"from": from, "at": at})
+    );
+}
+
+#[test]
 fn persists_text_conversation_and_rejects_a_changed_provider_route() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -592,6 +663,15 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
         entry["content"][0]["text"] == "deliver after base" && entry["content"][1] == image
     }));
     assert_eq!(image_frames[1]["data"]["disposition"], "started");
+    let retry_events: Vec<_> = image_frames
+        .iter()
+        .filter(|frame| frame["type"] == "durable_model_retry")
+        .collect();
+    assert_eq!(retry_events.len(), 2);
+    let from = retry_events[0]["window"]["from"].as_u64().unwrap();
+    let at = retry_events[0]["window"]["at"].as_u64().unwrap();
+    assert!(at > from);
+    assert!(retry_events[1]["window"].is_null());
     let end = image_frames.last().unwrap();
     assert_eq!(end["messages"][0]["content"][1], image);
     assert_eq!(
