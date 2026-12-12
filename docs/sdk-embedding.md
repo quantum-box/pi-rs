@@ -604,6 +604,14 @@ settings. It changes the decision to schedule later retries. Use
 
 ## Compaction events
 
+Keep a clone of `SessionControl` to read `is_compacting()` while a prompt,
+manual compaction, or tree transition holds the journal. The check covers
+manual and automatic compaction, including summary retries, and tree navigation
+from preparation through the branch switch. It is available without an event
+subscription. The status clears on completion, cancellation, or drop.
+It clears before terminal manual compaction events and before the
+completion callbacks for a tree transition.
+
 Call `AgentSession::subscribe_compaction()` before running a prompt, resuming a
 run, or calling a manual compaction method. It delivers transient
 `CompactionEvent` values through a bounded broadcast channel. Slow subscribers

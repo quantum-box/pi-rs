@@ -754,6 +754,7 @@ impl SessionStore for ClosedStore {
 }
 
 pub struct Session {
+    pub(crate) compaction_status: crate::agent::CompactionStatus,
     auto_compaction: crate::AutoCompactionControl,
     retry: crate::RetryControl,
     pub(crate) live_model: Option<crate::LiveModelControl>,
@@ -778,6 +779,7 @@ impl Session {
     /// independently of the live store.
     pub(crate) fn extension_boundary_snapshot(&self) -> Self {
         Self {
+            compaction_status: Default::default(),
             auto_compaction: self.auto_compaction.clone(),
             retry: self.retry.clone(),
             live_model: None,
@@ -962,6 +964,7 @@ impl Session {
         let head = validated_head(&records)?;
         restore_imported_compaction_prompts(&mut records);
         let mut session = Self {
+            compaction_status: Default::default(),
             auto_compaction: crate::AutoCompactionControl::default(),
             retry: crate::RetryControl::default(),
             live_model: None,

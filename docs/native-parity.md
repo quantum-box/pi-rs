@@ -1065,6 +1065,13 @@ continues to return completed prompt and resume results.
 
 ### SDK compaction events
 
+The SDK's `SessionControl::is_compacting()` mirrors Pi's live status for manual
+and automatic compaction and for tree navigation. Host tasks can read it
+without holding the journal or subscribing to events. It includes summary
+backoff and clears on cancellation or when a pending future is dropped. A
+tree transition clears its status before notifying its completion callbacks.
+[Pi session status](https://github.com/earendil-works/pi/blob/7cf495dd7a90b837afe3ca5eaf35180f561e4b8f/packages/coding-agent/src/core/agent-session.ts#L1753-L1759)
+
 The native SDK exposes live manual, threshold, and overflow compaction on
 `AgentSession::subscribe_compaction()`. Manual start precedes compaction
 preparation. Automatic start follows the native eligibility checks. A successful
