@@ -3880,6 +3880,26 @@ impl Registry {
         self.tools.values().map(|tool| tool.spec.clone()).collect()
     }
 
+    /// Names offered to nested tool calls, ordered by name. Inactive tools
+    /// remain registered for orchestration. Host policies still apply at dispatch.
+    pub fn callable_tool_names(&self) -> Vec<String> {
+        self.tools.keys().cloned().collect()
+    }
+
+    /// Output schemas declared for programmatic calls, keyed by registered name.
+    /// Queries each tool just as the scheduler does when preparing a turn.
+    pub fn script_output_schemas(&self) -> BTreeMap<String, Arc<Value>> {
+        self.tools
+            .iter()
+            .filter_map(|(name, registered)| {
+                registered
+                    .tool
+                    .script_output_schema()
+                    .map(|schema| (name.clone(), schema))
+            })
+            .collect()
+    }
+
     /// Return each registered tool's owner and model-advertisement status.
     /// The result is ordered by tool name and includes inactive tools.
     pub fn registered_tool_info(&self) -> Vec<RegisteredToolInfo> {
