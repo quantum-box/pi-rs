@@ -931,9 +931,17 @@ fn live_thinking_event(
     }
     let selection = pending.take().expect("pending thinking");
     if event["success"] == true {
-        args.thinking = Some(selection.level);
-        emit(json!({"type":"thinking_level_changed","level":args.thinking}))?;
-        response(&selection.request, Ok(None))?;
+        let reported = event["data"]["thinking"].as_str();
+        let level = reported.map_or(selection.level, str::to_owned);
+        let changed = args.thinking.as_deref().unwrap_or("off") != level;
+        args.thinking = Some(level);
+        if changed {
+            emit(json!({"type":"thinking_level_changed","level":args.thinking}))?;
+        }
+        response(
+            &selection.request,
+            Ok(reported.map(|_| json!({"level":args.thinking}))),
+        )?;
     } else {
         let mut event = event.clone();
         event["command"] = selection.request["type"].clone();

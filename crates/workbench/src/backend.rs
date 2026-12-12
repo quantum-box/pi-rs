@@ -3396,6 +3396,11 @@ async fn select_live_model(
             .unwrap_or("off")
             .to_owned();
         let level = args.thinking.as_deref().unwrap_or("off").to_owned();
+        let response = if args.uses_llama_chat_router() {
+            json!({"thinking": level})
+        } else {
+            serde_json::Value::Null
+        };
         let adopted = adopted.clone();
         let hooks = hooks.cloned();
         live.control.submit_thinking(selection, move |result| {
@@ -3414,7 +3419,7 @@ async fn select_live_model(
                             states,
                         )?);
                     }
-                    Ok(serde_json::Value::Null)
+                    Ok(response)
                 }),
             );
         })?;
