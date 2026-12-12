@@ -2809,6 +2809,15 @@ impl pi_rs_core::ToolHost for SealedLeafHost {
         self.0.store(true, std::sync::atomic::Ordering::Release);
         Outcome::Skipped("nested calls are unavailable".into())
     }
+    async fn call_with_key(
+        &self,
+        _: &str,
+        name: &str,
+        arguments: serde_json::Value,
+        _: pi_rs_core::CancellationToken,
+    ) -> Outcome {
+        self.call(name, arguments).await
+    }
 }
 
 /// Sealed task-backed Tool registered in a standalone no-hook host.

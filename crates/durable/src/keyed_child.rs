@@ -532,14 +532,18 @@ mod tests {
                 .update(&current, |t| {
                     t.start()?;
                     t.wait(WaitFor::TypedSleep {
-                        until_millis: Some(if expired { 10 } else { 60_000 }),
+                        until_millis: Some(60_000),
                         signals: vec![token.key("a").unwrap()],
                     })
                 })
                 .unwrap();
             let mut docs = crate::document::TaskDocuments::new(&db, &p.task).unwrap();
+            // The conservative commit fence subtracts one millisecond. Stage
+            // just inside the deadline so the expired case is already fenced
+            // at commit, without depending on a sleep or writer scheduling.
+            let staged_at = if expired { 59_999 } else { 0 };
             assert!(matches!(
-                docs.signal_at(child.id(), &token, "a", json!(1), 0)
+                docs.signal_at(child.id(), &token, "a", json!(1), staged_at)
                     .unwrap(),
                 SignalResult::Delivered
             ));
@@ -551,7 +555,10 @@ mod tests {
             .unwrap();
             let tx = prepare_park_with_documents(&db, &p, cp("parked"), &["a"], docs).unwrap();
             if expired {
-                std::thread::sleep(std::time::Duration::from_millis(30));
+                assert!(tx.checks().iter().any(|check| {
+                    check.key == crate::task_store::key(child.id())
+                        && matches!(check.expected, Expected::VersionBefore(_, at) if at <= std::time::Instant::now())
+                }));
                 assert!(matches!(
                     tx.commit(&db),
                     Err(crate::document::Error::Store(
@@ -578,6 +585,7 @@ mod tests {
                         .is_some()
                 );
             }
+            // Probe the committed receipt independently with a fresh clock.
             let result = tasks
                 .deliver_signal_at(child.id(), &token, "a", json!(1), 0)
                 .unwrap();
