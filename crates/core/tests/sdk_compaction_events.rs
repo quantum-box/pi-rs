@@ -403,6 +403,88 @@ async fn response_retry_attempt_is_cleared_when_overflow_starts_a_summary_retry(
 }
 
 #[tokio::test]
+async fn aborting_threshold_compaction_restores_the_response_retry_attempt() {
+    use pi_rs_core::{Limits, Message, Notification, RetryEvent};
+
+    let model = Arc::new(Fixture {
+        transient_failure_at: Some(2),
+        ..Fixture::default()
+    });
+    let mut session = SessionBuilder::new(model, "fixture")
+        .limits(Limits {
+            context_window: Some(16_384),
+            ..Limits::default()
+        })
+        .in_memory()
+        .unwrap();
+    let control = session.controls();
+    control
+        .set_retry_settings(RetrySettings {
+            enabled: true,
+            max_retries: 1,
+            base_delay_ms: 0,
+            max_agent_delay_ms: 0,
+        })
+        .unwrap();
+    control
+        .set_compaction_tokens(CompactionTokens {
+            reserve_tokens: Some(0),
+            keep_recent_tokens: None,
+        })
+        .unwrap();
+    session.prompt("first history").await.unwrap();
+    session.prompt("second history").await.unwrap();
+
+    let mut summary_aborted = false;
+    let mut observed_resend = false;
+    let mut observe = |event: Notification<'_>| match event {
+        Notification::Retry(RetryEvent::Start { attempt: 1, .. }) => {
+            assert_eq!(control.retry_attempt().unwrap(), 1);
+            control
+                .set_compaction_tokens(CompactionTokens {
+                    reserve_tokens: Some(16_384),
+                    keep_recent_tokens: Some(0),
+                })
+                .unwrap();
+        }
+        Notification::SummaryRequest => {
+            assert_eq!(control.retry_attempt().unwrap(), 0);
+            summary_aborted = true;
+            control.abort_compaction();
+        }
+        Notification::Request(request)
+            if summary_aborted
+                && matches!(request.messages.last(),
+                    Some(Message::User { content }) if content == "retry after compaction") =>
+        {
+            assert_eq!(control.retry_attempt().unwrap(), 1);
+            observed_resend = true;
+        }
+        _ => {}
+    };
+
+    let answer = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.prompt_with_observer("retry after compaction", &mut observe),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(answer, "response");
+    assert!(summary_aborted);
+    assert!(observed_resend);
+    assert_eq!(control.retry_attempt().unwrap(), 0);
+    assert!(
+        !session
+            .journal()
+            .unwrap()
+            .records()
+            .iter()
+            .any(|entry| matches!(entry.event, pi_rs_core::Event::Compacted { .. }))
+    );
+}
+
+#[tokio::test]
 async fn automatic_overflow_recovery_announces_turn_retry_and_exhaustion() {
     let model = Arc::new(Fixture {
         retryable_overflow: Some(2..4),

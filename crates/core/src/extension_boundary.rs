@@ -141,8 +141,9 @@ pub(crate) fn recover_agent_before_settle(
     observer: &mut Observer<'_>,
 ) -> Result<Option<RecoveredBoundary>> {
     let mut activity_started = false;
-    let mut terminal_failure = None;
-    let mut observed_completion = false;
+    let resolved_overflow = crate::agent::resolved_overflow_recovery(session, run_id);
+    let mut observed_completion = resolved_overflow.is_some();
+    let mut terminal_failure = resolved_overflow.and_then(Result::err);
     let recovering_compaction =
         crate::agent::resumable_compaction_run(session).is_some_and(|(id, _, _)| id == run_id);
     for record in session.branch().into_iter().rev() {

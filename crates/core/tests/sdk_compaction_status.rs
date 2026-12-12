@@ -1,10 +1,10 @@
 use std::{fmt::Debug, future::Future, pin::Pin, sync::Arc, time::Duration};
 
 use pi_rs_core::{
-    BranchSummaryOptions, CancellationToken, CompactionTokens, Error, Event, Extension,
-    ExtensionResult, ExtensionState, LifecycleEvent, Limits, Message, Model, ModelEvent,
-    ModelRequest, ModelStream, SessionBuilder, TreeDecision, TreeNavigationOptions,
-    TreePreparation, Usage,
+    AgentSession, BranchSummaryOptions, CancellationToken, CompactionEvent, CompactionTokens,
+    CompactionTrigger, Error, Event, Extension, ExtensionResult, ExtensionState, LifecycleEvent,
+    Limits, Message, Model, ModelEvent, ModelRequest, ModelStream, SessionBuilder, TreeDecision,
+    TreeNavigationOptions, TreePreparation, Usage,
 };
 use tokio::{sync::Notify, time::timeout};
 
@@ -113,8 +113,7 @@ async fn manual_compaction_status_without_event_subscribers() {
     }
 }
 
-#[tokio::test]
-async fn threshold_compaction_clears_before_the_ordinary_request() {
+async fn threshold_fixture() -> (Arc<Fixture>, AgentSession) {
     let model = Arc::new(Fixture::default());
     let mut session = SessionBuilder::new(model.clone(), "fixture")
         .limits(Limits {
@@ -133,7 +132,13 @@ async fn threshold_compaction_clears_before_the_ordinary_request() {
             keep_recent_tokens: Some(0),
         })
         .unwrap();
+    (model, session)
+}
 
+#[tokio::test]
+async fn threshold_compaction_clears_before_the_ordinary_request() {
+    let (model, mut session) = threshold_fixture().await;
+    let control = session.controls();
     let prompt = session.prompt("blocked response");
     tokio::pin!(prompt);
     model.summary.wait(prompt.as_mut()).await;
@@ -145,6 +150,57 @@ async fn threshold_compaction_clears_before_the_ordinary_request() {
     model.response.open();
     timeout(TIMEOUT, prompt).await.unwrap().unwrap();
     assert!(!control.is_compacting().unwrap());
+}
+
+#[tokio::test]
+async fn aborting_prestart_threshold_compaction_keeps_the_prompt_running() {
+    let (model, mut session) = threshold_fixture().await;
+    let control = session.controls();
+    let mut compactions = session.subscribe_compaction();
+    {
+        let prompt = session.prompt("blocked response");
+        tokio::pin!(prompt);
+        model.summary.wait(prompt.as_mut()).await;
+        assert!(control.is_compacting().unwrap());
+        assert!(matches!(
+            &*compactions.try_recv().unwrap(),
+            CompactionEvent::Started {
+                reason: CompactionTrigger::Threshold,
+            }
+        ));
+
+        control.abort_compaction();
+        model.response.wait(prompt.as_mut()).await;
+        assert!(!control.is_compacting().unwrap());
+        assert!(matches!(
+            &*compactions.try_recv().unwrap(),
+            CompactionEvent::Ended {
+                reason: CompactionTrigger::Threshold,
+                result: None,
+                aborted: true,
+                will_retry: false,
+                error_message: None,
+            }
+        ));
+
+        model.response.open();
+        assert_eq!(
+            timeout(TIMEOUT, prompt).await.unwrap().unwrap(),
+            "fixture response"
+        );
+    }
+    assert!(matches!(
+        compactions.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+    assert!(
+        !session
+            .journal()
+            .unwrap()
+            .records()
+            .iter()
+            .any(|record| matches!(record.event, Event::Compacted { .. }))
+    );
 }
 
 #[tokio::test]
@@ -283,6 +339,8 @@ async fn branch_compaction_status_ends_before_the_session_tree_hook() {
 
     model.summary.wait(navigation.as_mut()).await;
     assert!(control.is_compacting().unwrap());
+    control.abort_compaction();
+    assert!(futures_util::poll!(navigation.as_mut()).is_pending());
     model.summary.open();
 
     hooks.completion.wait(navigation.as_mut()).await;
