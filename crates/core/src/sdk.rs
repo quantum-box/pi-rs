@@ -101,6 +101,83 @@ pub enum AssistantContentUpdate {
     ReasoningEnd { content: String },
 }
 
+/// Transient retry phases for a model-generated SDK branch summary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BranchSummaryRetryEvent {
+    Scheduled {
+        attempt: u32,
+        max_attempts: u32,
+        delay_ms: u64,
+        error_message: String,
+    },
+    AttemptStarted,
+    Finished,
+}
+
+tokio::task_local! {
+    static BRANCH_SUMMARY_RETRY_EVENTS: BranchSummaryRetrySink;
+}
+
+struct BranchSummaryRetrySink {
+    status: crate::agent::CompactionStatus,
+    sender: broadcast::WeakSender<BranchSummaryRetryEvent>,
+}
+
+// Capture the sender at the first scheduled retry. It remains available to
+// Drop even if the navigation future is dropped outside the task-local scope.
+#[derive(Default)]
+pub(crate) struct BranchSummaryRetryPublication(
+    Option<broadcast::WeakSender<BranchSummaryRetryEvent>>,
+);
+
+impl BranchSummaryRetryPublication {
+    pub(crate) fn scheduled(
+        &mut self,
+        session: &Session,
+        attempt: u32,
+        max_attempts: u32,
+        delay_ms: u64,
+        message: &str,
+    ) {
+        if self.0.is_none() {
+            self.0 = BRANCH_SUMMARY_RETRY_EVENTS
+                .try_with(|scope| {
+                    scope
+                        .status
+                        .same_session(&session.compaction_status)
+                        .then(|| scope.sender.clone())
+                })
+                .ok()
+                .flatten();
+        }
+        self.publish(|| BranchSummaryRetryEvent::Scheduled {
+            attempt,
+            max_attempts,
+            delay_ms,
+            error_message: message.to_owned(),
+        });
+    }
+
+    pub(crate) fn attempt_started(&self) {
+        self.publish(|| BranchSummaryRetryEvent::AttemptStarted);
+    }
+
+    fn publish(&self, event: impl FnOnce() -> BranchSummaryRetryEvent) {
+        if let Some(sender) = self.0.as_ref().and_then(broadcast::WeakSender::upgrade)
+            && sender.receiver_count() != 0
+        {
+            let _ = sender.send(event());
+        }
+    }
+}
+
+impl Drop for BranchSummaryRetryPublication {
+    fn drop(&mut self) {
+        self.publish(|| BranchSummaryRetryEvent::Finished);
+    }
+}
+
 /// Transient progress of a native SDK compaction.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -2640,6 +2717,7 @@ impl SessionBuilder {
         let (tool_progress, _) = broadcast::channel(32);
         let (assistant_content, _) = broadcast::channel(64);
         let (compaction_events, _) = broadcast::channel(32);
+        let (branch_summary_retry, _) = broadcast::channel(32);
         let (model_tool_calls, _) = broadcast::channel(64);
         let compaction_status = session.compaction_status.clone();
         let events = Arc::new(SessionEvents {
@@ -2696,6 +2774,7 @@ impl SessionBuilder {
             tool_progress: Some(tool_progress),
             assistant_content: Some(assistant_content),
             compaction_events: Some(compaction_events),
+            branch_summary_retry: Some(branch_summary_retry),
             model_tool_calls: Some(model_tool_calls),
             control: SessionControl {
                 scope: None,
@@ -2753,6 +2832,7 @@ pub struct AgentSession {
     tool_progress: Option<broadcast::Sender<Arc<ToolProgressUpdate>>>,
     assistant_content: Option<broadcast::Sender<Arc<AssistantContentEvent>>>,
     compaction_events: Option<broadcast::Sender<Arc<CompactionEvent>>>,
+    branch_summary_retry: Option<broadcast::Sender<BranchSummaryRetryEvent>>,
     model_tool_calls: Option<broadcast::Sender<Arc<ModelToolCallEvent>>>,
     closed: bool,
     close_shutdown: Option<tokio::sync::oneshot::Receiver<Result<()>>>,
@@ -3028,6 +3108,19 @@ impl AgentSession {
     /// The stream retains up to 32 events and closes with this session.
     pub fn subscribe_compaction(&self) -> broadcast::Receiver<Arc<CompactionEvent>> {
         match &self.compaction_events {
+            Some(events) => events.subscribe(),
+            None => broadcast::channel(1).1,
+        }
+    }
+
+    /// Subscribe before navigating with a model-generated branch summary.
+    ///
+    /// A sequence begins only if a retry is scheduled and ends once with
+    /// [BranchSummaryRetryEvent::Finished], including when navigation is dropped.
+    /// The stream retains up to 32 events, reports lag, and closes when the
+    /// session closes or is dropped.
+    pub fn subscribe_branch_summary_retry(&self) -> broadcast::Receiver<BranchSummaryRetryEvent> {
+        match &self.branch_summary_retry {
             Some(events) => events.subscribe(),
             None => broadcast::channel(1).1,
         }
@@ -4771,14 +4864,25 @@ impl AgentSession {
                 BranchSummaryAbort::register(&self.control.branch_summary_active, &active.token)
             }),
         };
-        let mut result = agent
-            .navigate_tree_with_resolution(
-                &mut journal,
-                selected,
-                options,
-                cancellation,
-                &mut observer,
-                tree_resolution,
+        let retry_sink = BranchSummaryRetrySink {
+            status: journal.compaction_status.clone(),
+            sender: self
+                .branch_summary_retry
+                .as_ref()
+                .expect("open session")
+                .downgrade(),
+        };
+        let mut result = BRANCH_SUMMARY_RETRY_EVENTS
+            .scope(
+                retry_sink,
+                agent.navigate_tree_with_resolution(
+                    &mut journal,
+                    selected,
+                    options,
+                    cancellation,
+                    &mut observer,
+                    tree_resolution,
+                ),
             )
             .await;
         let transition_committed = journal.records()[first_record..].iter().any(|record| {
@@ -6055,6 +6159,7 @@ impl AgentSession {
             drop(self.tool_progress.take());
             drop(self.assistant_content.take());
             let compaction_events = self.compaction_events.take();
+            drop(self.branch_summary_retry.take());
             drop(self.model_tool_calls.take());
             self.control.owner.closed.cancel();
             self.control.request_shutdown();
