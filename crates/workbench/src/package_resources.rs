@@ -15,6 +15,12 @@ use crate::package_manifest::{
 
 use crate::package_pattern::{ResourceMatcher, comparable_path, has_extglob, has_path_glob};
 
+mod settings;
+pub use settings::{
+    ExcludedPackageSource, PackageSettingsLayer, PackageSettingsPlan, PackageSettingsScope,
+    PackageSourceExclusion, resolve_local_package_grants,
+};
+
 const MAX_PATHS: usize = 128;
 const MAX_ENTRIES: usize = 10_000;
 const MAX_DEPTH: usize = 64;
@@ -187,7 +193,8 @@ impl PackageResourcePaths {
     /// project delta before its user declaration.
     ///
     /// An optional host-supplied home directory resolves home-relative filter
-    /// paths. Matching never opens paths named by filters. Executable
+    /// paths. Absolute filters also try a safe lexical spelling of the candidate.
+    /// Matching never opens paths named by filters. Executable
     /// discovery does not authorize loading an extension.
     pub fn discover_filtered_with_provenance(
         grants: &[PackageReadGrant],
@@ -283,11 +290,7 @@ impl PackageResourcePaths {
                     candidates,
                     filters.and_then(|filters| filters.patterns(kind)),
                     filters.is_none_or(|filters| filters.autoload),
-                    |path, pattern, exact| {
-                        package_filter::matches_setting(path, root, pattern, exact, || {
-                            home.map(Path::to_owned)
-                        })
-                    },
+                    |path, pattern, exact| matches_setting_filter(path, root, pattern, exact, home),
                 )?;
                 for (index, enabled) in states {
                     let path = &candidates[index];
@@ -307,6 +310,37 @@ impl PackageResourcePaths {
         }
         Ok(paths)
     }
+}
+
+fn matches_setting_filter(
+    path: &Path,
+    root: &Path,
+    pattern: &str,
+    exact: bool,
+    home: Option<&Path>,
+) -> Result<bool> {
+    let (pattern, absolute) =
+        package_filter::resolve_filter_pattern(pattern, exact, || home.map(Path::to_owned))?;
+    let matcher = ResourceMatcher::new(&pattern, exact, false);
+    if matcher.matches(path, root) {
+        return Ok(true);
+    }
+    if !absolute {
+        return Ok(false);
+    }
+    let (Some(lexical_path), Some(lexical_root)) =
+        (settings::lexical_path(path), settings::lexical_path(root))
+    else {
+        return Ok(false);
+    };
+    // Only the matcher sees these aliases. Selection retains the original
+    // paths for resource reads and provenance.
+    let alias = package_filter::normalize_filter_path(&lexical_path);
+    let alias_root = package_filter::normalize_filter_path(&lexical_root);
+    Ok(
+        (alias.as_os_str() != path.as_os_str() || alias_root.as_os_str() != root.as_os_str())
+            && matcher.matches(&alias, &alias_root),
+    )
 }
 
 fn validate_directory_path(path: &Path, description: &str) -> Result<()> {

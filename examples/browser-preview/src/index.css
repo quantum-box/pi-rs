@@ -12,3 +12,10 @@
 .suggestions { padding-bottom: 20px; }
 @media(max-width: 1000px) { .chat { padding: 24px 22px 18px; } }
 @media(max-width: 700px) { .chat { padding: 20px 16px 14px; } .conversation-content { padding: 20px 4px; } }
+
+.composer-tools { display: flex; align-items: center; gap: 8px; }
+.draft-image { position: relative; }
+.draft-image img { width: 54px; height: 54px; border: 1px solid var(--border); border-radius: 7px; object-fit: cover; }
+.draft-image button { position: absolute; top: 2px; right: 2px; background: var(--background); }
+.message-images { display: flex; flex-wrap: wrap; gap: 8px; }
+.message-images img { max-width: min(100%, 260px); max-height: 200px; object-fit: contain; border: 1px solid var(--border); border-radius: 8px; }

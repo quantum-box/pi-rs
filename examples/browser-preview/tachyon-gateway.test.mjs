@@ -166,3 +166,53 @@ test('OpenAI replays reasoning and function calls when the tool result arrives',
   assert.equal(sent[1].input[3].type,'function_call_output');
   assert.equal(sent[1].store,false);
 });
+
+test('OpenAI sends image-only and mixed prompts as ordered Responses input blocks', async () => {
+  const png = {mimeType:'image/png', data:'AAAA'};
+  const jpeg = {mimeType:'image/jpeg', data:'AQID'};
+  const sent = [];
+  const gateway = createGatewayFetch({origin, getProvider:() => 'openai', getOpenAIKey:() => 'test-key', onError:assert.fail, fetchImpl: async (_url, options) => {
+    sent.push(JSON.parse(options.body));
+    return Response.json({status:'completed',output:[{type:'message',role:'assistant',content:[{type:'output_text',text:'image reply'}]}]});
+  }});
+  const response = await gateway(request([
+    {role:'user_with_images', content:'', images:[png]},
+    {role:'assistant', content:'Earlier reply', calls:[]},
+    {role:'user_with_images', content:'Compare these', images:[jpeg,png]},
+  ]));
+  assert.deepEqual(await response.json(), {text:'image reply', calls:[]});
+  assert.deepEqual(sent[0].input, [
+    {role:'user', content:[{type:'input_image', image_url:'data:image/png;base64,AAAA', detail:'auto'}]},
+    {role:'assistant', content:'Earlier reply'},
+    {role:'user', content:[
+      {type:'input_text', text:'Compare these'},
+      {type:'input_image', image_url:'data:image/jpeg;base64,AQID', detail:'auto'},
+      {type:'input_image', image_url:'data:image/png;base64,AAAA', detail:'auto'},
+    ]},
+  ]);
+});
+
+test('other preview routes reject image prompts before contacting their model', async () => {
+  for (const provider of ['tachyon', 'ollama', 'browser']) {
+    const messages = [{role:'user_with_images', content:'hello', images:[{mimeType:'image/png', data:'AAAA'}]}];
+    const errors = [];
+    const gateway = createGatewayFetch({origin, getProvider:() => provider, getToken:() => 'test-token', getLocalModel:() => 'model', onError: message => errors.push(message), fetchImpl:assert.fail});
+    await assert.rejects(gateway(request(messages)), /accept text prompts/);
+    assert.match(errors[0], /OpenAI/);
+  }
+});
+
+test('OpenAI rejects GIF attachments before contacting the API, even when renamed', async () => {
+  const errors = [];
+  const gateway = createGatewayFetch({
+    origin, getProvider:() => 'openai', getOpenAIKey:() => 'test-key',
+    onError: message => errors.push(message), fetchImpl:assert.fail,
+  });
+  const data = 'R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+  for (const mimeType of ['image/gif', 'image/png']) {
+    await assert.rejects(gateway(request([
+      {role:'user_with_images', content:'', images:[{mimeType,data}]},
+    ])), /Invalid image attachment/);
+  }
+  assert.equal(errors.length, 2);
+});

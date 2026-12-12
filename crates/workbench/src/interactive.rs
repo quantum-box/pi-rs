@@ -703,12 +703,27 @@ struct RegularLayout {
 struct RegularState {
     committed: usize,
     committed_rows: usize,
+    // Text already written above the mutable region, but still subject to
+    // streaming Markdown, tool updates, or changes to the layout.
+    live_prefix: Vec<Line>,
     max_rows: usize,
     cursor_row: usize,
     region_height: usize,
     started: bool,
     redraw: bool,
     layout: Option<RegularLayout>,
+}
+
+impl RegularState {
+    fn live_prefix_matches(&self, rows: &[Line]) -> bool {
+        rows.get(..self.live_prefix.len()).is_some_and(|prefix| {
+            prefix.iter().zip(&self.live_prefix).all(|(row, previous)| {
+                row.image.is_none()
+                    && row.background == previous.background
+                    && row.spans == previous.spans
+            })
+        })
+    }
 }
 
 enum LocalEditor {
@@ -5818,6 +5833,7 @@ render_call_id: None,
         let stale_iterm2 = self.graphics.regular_image_protocol() == Some(images::Protocol::Iterm2)
             && self.graphics.protocol() != Some(images::Protocol::Iterm2);
         let redraw = stale_iterm2
+            || (!self.regular.started && !self.regular.live_prefix.is_empty())
             || (self.regular.layout.is_some()
                 && (self.regular.redraw
                     || self.regular.layout.as_ref() != Some(&layout)
@@ -5858,11 +5874,12 @@ render_call_id: None,
         } else {
             self.regular.committed
         };
-        let pending = || {
-            self.lines[self.regular.committed..commit_end]
-                .iter()
-                .flat_map(render_entry)
-        };
+        // Use one rendering for the comparison, shrink check, and output.
+        // A time-bounded Markdown renderer may produce different rows on retry.
+        let pending: Vec<_> = self.lines[self.regular.committed..commit_end]
+            .iter()
+            .flat_map(render_entry)
+            .collect();
         let mut active: Vec<_> = self.lines[commit_end..]
             .iter()
             .flat_map(render_entry)
@@ -5902,22 +5919,51 @@ render_call_id: None,
             }
         }
         let dialog_height = height - editor_region - below.len();
-        let modal_cursor = if let Some(dialog) = self.dialog() {
+        let (mut hidden, widgets, modal_cursor) = if let Some(dialog) = self.dialog() {
             active = dialog.render(theme, width, dialog_height, keys);
-            dialog.cursor(width, dialog_height)
+            (0, Vec::new(), dialog.cursor(width, dialog_height))
         } else {
             let mut widgets = self.widget_lines(theme, width, pi_rs::WidgetPlacement::AboveEditor);
             widgets.truncate(dialog_height);
             let keep = dialog_height.saturating_sub(widgets.len());
             let hidden = active.len().saturating_sub(keep);
-            active.drain(..hidden);
-            active.extend(widgets);
-            self.picker
+            let cursor = self
+                .picker
                 .as_ref()
                 .and_then(|picker| picker.input_cursor(width, dialog_height))
                 .and_then(|(row, column)| row.checked_sub(hidden).map(|row| (row, column)))
-                .filter(|(row, _)| *row < keep)
+                .filter(|(row, _)| *row < keep);
+            (hidden, widgets, cursor)
         };
+        // Compare against the untrimmed rows: offscreen Markdown changes still
+        // need a redraw, even if the editor now leaves more room for the body.
+        let transcript = if committing { &pending } else { &active };
+        let live_prefix_changed = !modal && !self.regular.live_prefix_matches(transcript);
+        let mut live_prefix_len = 0;
+        if !modal && !committing {
+            // Leave multi-row images in the existing active-image path.
+            live_prefix_len = active[..hidden]
+                .iter()
+                .take_while(|line| line.image.is_none())
+                .count();
+        }
+        let projected_region = active.len() - hidden + widgets.len() + editor_region + below.len();
+        let projected_rows =
+            self.regular.committed_rows + pending.len() + live_prefix_len + projected_region;
+        let redraw = redraw
+            || live_prefix_changed
+            || (args.settings.clear_terminal_on_shrink()
+                && !modal
+                && projected_rows < self.regular.max_rows);
+        if !redraw && !modal && !committing {
+            // More room under a shorter editor does not invalidate matching
+            // rows already in scrollback. Keep the mutable region after them.
+            let already_written = self.regular.live_prefix.len();
+            hidden = hidden.max(already_written);
+            live_prefix_len = live_prefix_len.max(already_written);
+        }
+        let live_prefix: Vec<_> = active.drain(..hidden).take(live_prefix_len).collect();
+        active.extend(widgets);
         if !hardware_cursor
             && let Some((row, column)) = modal_cursor
             && let Some(line) = active.get_mut(row)
@@ -5925,15 +5971,6 @@ render_call_id: None,
             line.mark_cursor(column);
         }
         let region_height = active.len() + editor_region + below.len();
-        let rows_to_match = self
-            .regular
-            .max_rows
-            .saturating_sub(self.regular.committed_rows + region_height);
-        let redraw = redraw
-            || (args.settings.clear_terminal_on_shrink()
-                && !modal
-                && rows_to_match > 0
-                && (!committing || pending().take(rows_to_match).count() < rows_to_match));
         let stdout = std::io::stdout();
         let mut out = FrameWriter::new(
             stdout.lock(),
@@ -5964,6 +6001,7 @@ render_call_id: None,
         }
         if redraw {
             self.regular.committed_rows = 0;
+            self.regular.live_prefix.clear();
             for line in self.lines[..self.regular.committed]
                 .iter()
                 .flat_map(render_entry)
@@ -5976,16 +6014,26 @@ render_call_id: None,
             }
         }
         if committing {
-            for line in pending() {
+            let already_written = self.regular.live_prefix.len();
+            for line in &pending[already_written..] {
                 line.draw(&mut out, width, color_mode)?;
                 self.graphics
-                    .paint(&line, &mut out, usize::MAX, usize::MAX)?;
+                    .paint(line, &mut out, usize::MAX, usize::MAX)?;
                 queue!(out, Print("\r\n"))?;
                 self.regular.committed_rows += 1;
             }
+            self.regular.committed_rows += already_written;
+            self.regular.live_prefix.clear();
             self.regular.committed = commit_end;
+        } else if !modal {
+            for line in &live_prefix[self.regular.live_prefix.len()..] {
+                line.draw(&mut out, width, color_mode)?;
+                queue!(out, Print("\r\n"))?;
+            }
+            self.regular.live_prefix = live_prefix;
         }
-        let total_rows = self.regular.committed_rows + region_height;
+        let total_rows =
+            self.regular.committed_rows + self.regular.live_prefix.len() + region_height;
         self.regular.max_rows = if redraw {
             total_rows
         } else {
