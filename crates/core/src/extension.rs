@@ -3316,6 +3316,7 @@ impl Registry {
                 let (entry_sender, entries) = tokio::sync::mpsc::channel(32);
                 let host = Arc::new(SessionEntryHost {
                     messages: Arc::new(crate::agent::LifecycleMessageHost {
+                        usage_scope: None,
                         sender,
                         idle: true,
                         classifier: self.classifier.clone(),
@@ -3424,6 +3425,7 @@ impl Registry {
             let (entry_sender, entries) = tokio::sync::mpsc::channel(32);
             let host = Arc::new(SessionEntryHost {
                 messages: Arc::new(crate::agent::LifecycleMessageHost {
+                    usage_scope: None,
                     sender,
                     idle: true,
                     classifier: self.classifier.clone(),

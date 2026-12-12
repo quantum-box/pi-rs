@@ -15034,9 +15034,10 @@ fn before_agent_start_cli_resumes_saved_plans_on_the_same_run_id() {
 }
 
 #[cfg(unix)]
-#[test]
-fn usage_entries_stream_from_headless_commands_and_rpc_startup() {
+#[tokio::test]
+async fn usage_entries_stream_from_headless_commands_and_rpc_startup() {
     use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
     let root = tempfile::tempdir().unwrap();
     let extension = root.path().join("report.py");
@@ -15079,7 +15080,8 @@ else:
         ("rpc", &[][..], &["startup"][..]),
     ] {
         let path = root.path().join(format!("{mode}.jsonl"));
-        let result = Command::new(env!("CARGO_BIN_EXE_pi"))
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_pi"));
+        command
             .current_dir(root.path())
             .env("PI_RS_HOME", root.path().join("home"))
             .args(["--no-mcp", "--no-trust", "--offline", "--extension"])
@@ -15088,29 +15090,93 @@ else:
             .arg(&path)
             .args(["--mode", mode])
             .args(commands)
-            .stdin(Stdio::null())
-            .output()
+            .stdin(if mode == "rpc" {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let is_usage =
+            |event: &Value| event["type"] == "entry_appended" && event["entry"]["type"] == "usage";
+        let mut child = command.spawn().unwrap();
+        let mut entries = Vec::new();
+        if mode == "rpc" {
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(b"{\"type\":\"get_commands\",\"id\":\"start\"}\n")
+                .await
+                .unwrap();
+            let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+            let entry = tokio::time::timeout(Duration::from_secs(15), async {
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    let event: Value = serde_json::from_str(&line).unwrap();
+                    if is_usage(&event) {
+                        return Some(event["entry"].clone());
+                    }
+                }
+                None
+            })
+            .await;
+            drop(child.stdin.take());
+            if let Ok(Some(entry)) = entry {
+                entries.push(entry);
+            }
+            tokio::time::timeout(Duration::from_secs(15), async {
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    let event: Value = serde_json::from_str(&line).unwrap();
+                    if is_usage(&event) {
+                        entries.push(event["entry"].clone());
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        }
+        let result = tokio::time::timeout(Duration::from_secs(15), child.wait_with_output())
+            .await
+            .unwrap()
             .unwrap();
         assert!(result.status.success(), "{mode}: {result:?}");
-        let entries: Vec<Value> = String::from_utf8(result.stdout)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str::<Value>(line).unwrap())
-            .filter(|event| event["type"] == "entry_appended" && event["entry"]["type"] == "usage")
-            .map(|event| event["entry"].clone())
-            .collect();
+        entries.extend(
+            String::from_utf8(result.stdout)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .filter(is_usage)
+                .map(|event| event["entry"].clone()),
+        );
         assert_eq!(
             entries
                 .iter()
                 .map(|entry| entry["note"].as_str().unwrap())
                 .collect::<Vec<_>>(),
             notes,
-            "{mode}"
+            "{mode}: {}",
+            String::from_utf8_lossy(&result.stderr)
         );
-        if mode == "json" {
-            assert_eq!(entries[1]["parentId"], entries[0]["id"]);
-        }
         let journal = Session::open_existing(&path).unwrap();
+        if mode == "json" {
+            let command = journal.records().iter().find(|entry| {
+                matches!(&entry.event, pi_rs::Event::UsageRecorded { record } if record.note.as_deref() == Some("command"))
+            }).unwrap();
+            let parent = entries[1]["parentId"]
+                .as_str()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap();
+            let startup = entries[0]["id"].as_str().unwrap().parse::<u64>().unwrap();
+            assert_eq!(
+                entries[1]["id"].as_str().unwrap().parse::<u64>().unwrap(),
+                command.id
+            );
+            // The runtime can persist additional visible setup entries between the hooks.
+            assert!(parent >= startup && parent < command.id);
+            assert!(journal.branch().iter().any(|entry| entry.id == parent));
+        }
         assert_eq!(journal.statistics().tokens.total, 5 * notes.len() as u64);
     }
 }

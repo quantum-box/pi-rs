@@ -1853,6 +1853,7 @@ impl SessionControl {
         let (sender, mut incoming) = mpsc::channel(32);
         let host: Arc<dyn crate::ToolHost> = Arc::new(OwnerBoundHost {
             inner: Arc::new(crate::agent::LifecycleMessageHost {
+                usage_scope: None,
                 sender,
                 idle: true,
                 classifier: hooks.classifier.clone(),
@@ -2005,6 +2006,7 @@ impl SessionControl {
         let (sender, mut incoming) = mpsc::channel(32);
         let host: Arc<dyn crate::ToolHost> = Arc::new(OwnerBoundHost {
             inner: Arc::new(crate::agent::LifecycleMessageHost {
+                usage_scope: None,
                 sender,
                 idle: true,
                 classifier,
@@ -2067,6 +2069,7 @@ impl SessionControl {
         let (sender, mut incoming) = mpsc::channel(32);
         let host: Arc<dyn crate::ToolHost> = Arc::new(OwnerBoundHost {
             inner: Arc::new(crate::agent::LifecycleMessageHost {
+                usage_scope: None,
                 sender,
                 idle: true,
                 classifier: registry.classifier.clone(),
@@ -6404,6 +6407,7 @@ async fn prepare_idle_input_with_host(
     let states = session.extension_states();
     let (sender, mut incoming) = mpsc::channel(32);
     let host: Arc<dyn crate::ToolHost> = Arc::new(crate::agent::LifecycleMessageHost {
+        usage_scope: None,
         sender,
         idle: true,
         classifier: registry.classifier.clone(),
@@ -17436,6 +17440,7 @@ mod tests {
                 detached_hooks: None,
                 children: children_sender.clone(),
                 host: Arc::new(crate::agent::LifecycleMessageHost {
+                    usage_scope: None,
                     sender,
                     idle: true,
                     classifier: None,

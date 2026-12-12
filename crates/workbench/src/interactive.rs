@@ -2904,6 +2904,7 @@ impl View {
             }
         }
         self.regular.committed = self.regular.committed.saturating_sub(removed);
+        self.regular.live_cache_warm = self.regular.live_cache_warm.and_then(|index| index.checked_sub(removed));
     }
 
     fn show_custom_entry(&mut self, id: u64, entry: &pi_rs::CustomEntry) {

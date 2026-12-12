@@ -870,6 +870,40 @@ impl SessionSnapshot {
     }
 }
 
+/// Entry projection held for one headless operation. Only usage entries are
+/// emitted here; the existing JSON stream owns the other events.
+pub(super) struct JsonUsageEntries(Option<SessionSnapshot>);
+
+impl JsonUsageEntries {
+    pub(super) fn new(args: &Cli, session: &Session) -> Self {
+        Self((args.mode == Some(super::OutputMode::Json))
+            .then(|| SessionSnapshot::from_session(session, true)))
+    }
+
+    pub(super) fn observe(&mut self, args: &Cli, event: &pi_rs::Notification<'_>) {
+        let (Some(snapshot), pi_rs::Notification::Committed(record)) = (&mut self.0, event) else {
+            return;
+        };
+        let entries = if record.id > snapshot.records.len() as u64 + 1 {
+            // An implicit compatibility marker can advance the journal without
+            // an observer event. Reconcile only when the sequence has a gap.
+            match Session::snapshot(&args.session) {
+                Ok(session) => snapshot.refresh(&session),
+                Err(error) => {
+                    output(json!({"type":"session_projection_error","error":error.to_string()}));
+                    return;
+                }
+            }
+        } else {
+            snapshot.record_with_metadata(record, pi_rs::record_event_metadata(record.id))
+        };
+        if let Some(error) = snapshot.projection_error.take() {
+            output(json!({"type":"session_projection_error","error":error}));
+        }
+        emit_refreshed_entries(entries.into_iter().filter(|entry| entry["type"] == "usage").collect());
+    }
+}
+
 fn emit_refreshed_entries(entries: Vec<serde_json::Value>) {
     for entry in entries {
         output(json!({"type":"entry_appended","entry":entry}));

@@ -1567,6 +1567,7 @@ impl Agent<'_> {
                     callback_turn_phase("turn_end", *turn_index),
                 ),
                 _ => Arc::new(LifecycleMessageHost {
+                    usage_scope: None,
                     classifier: self.registry.classifier.clone(),
                     sender,
                     idle: false,
@@ -3889,6 +3890,7 @@ impl Agent<'_> {
                 .for_extension(extension.id())
                 .expect("callback host scope"),
                 None => Arc::new(LifecycleMessageHost {
+                    usage_scope: None,
                     classifier: self.registry.classifier.clone(),
                     sender,
                     idle: false,
@@ -3992,6 +3994,7 @@ impl Agent<'_> {
                 .for_extension(extension.id())
                 .expect("callback host scope"),
                 None => Arc::new(LifecycleMessageHost {
+                    usage_scope: None,
                     classifier: self.registry.classifier.clone(),
                     sender,
                     idle: false,
@@ -5205,6 +5208,7 @@ impl Agent<'_> {
             };
             let (sender, mut incoming) = mpsc::channel(32);
             let host = Arc::new(LifecycleMessageHost {
+                usage_scope: None,
                 classifier: self.registry.classifier.clone(),
                 sender: sender.clone(),
                 idle: false,
@@ -5958,6 +5962,7 @@ impl Agent<'_> {
             {
                 let (sender, mut incoming) = mpsc::channel(32);
                 let host = Arc::new(LifecycleMessageHost {
+                    usage_scope: None,
                     classifier: self.registry.classifier.clone(),
                     sender,
                     idle: true,
@@ -6659,6 +6664,7 @@ impl Agent<'_> {
             let (sender, incoming) = mpsc::channel(32);
             let idle = session.current_run_id().is_none();
             let host = Arc::new(LifecycleMessageHost {
+                usage_scope: None,
                 classifier: self.registry.classifier.clone(),
                 sender,
                 idle,
@@ -6973,6 +6979,7 @@ impl Agent<'_> {
             let (sender, incoming) = mpsc::channel(32);
             let idle = session.current_run_id().is_none();
             let host = Arc::new(LifecycleMessageHost {
+                usage_scope: None,
                 classifier: self.registry.classifier.clone(),
                 sender,
                 idle,
@@ -7046,6 +7053,7 @@ impl Agent<'_> {
             let (sender, incoming) = mpsc::channel(32);
             let idle = session.current_run_id().is_none();
             let host = Arc::new(LifecycleMessageHost {
+                usage_scope: None,
                 classifier: self.registry.classifier.clone(),
                 sender,
                 idle,
@@ -8025,13 +8033,23 @@ fn tool_parent_call_id(session: &Session, operation_id: Uuid) -> Option<String> 
 }
 pub(crate) enum CallbackWrite {
     Message(crate::QueuedCustomMessage),
-    Usage(Box<crate::UsageRecord>),
+    Usage {
+        record: Box<crate::UsageRecord>,
+        scope: Option<CancellationToken>,
+    },
 }
 
 pub(crate) type CallbackWriteRequest = (CallbackWrite, oneshot::Sender<crate::ExtensionResult<()>>);
 type CallbackMessageSender = mpsc::Sender<CallbackWriteRequest>;
 
 impl CallbackWrite {
+    fn usage(record: crate::UsageRecord, scope: Option<CancellationToken>) -> Self {
+        Self::Usage {
+            record: Box::new(record),
+            scope,
+        }
+    }
+
     pub(crate) fn acknowledge(
         self,
         session: &mut Session,
@@ -8039,7 +8057,7 @@ impl CallbackWrite {
         idle: bool,
         reply: oneshot::Sender<crate::ExtensionResult<()>>,
     ) -> Result<()> {
-        let usage = matches!(self, Self::Usage(_));
+        let usage = matches!(self, Self::Usage { .. });
         if usage && reply.is_closed() {
             return Ok(());
         }
@@ -8058,9 +8076,14 @@ impl CallbackWrite {
         idle: bool,
     ) -> Result<()> {
         match self {
-            Self::Usage(record) => session
-                .append_usage(*record)
-                .map(|record| observer(Notification::Committed(record))),
+            Self::Usage { record, scope } => {
+                if scope.as_ref().is_some_and(CancellationToken::is_cancelled) {
+                    return Err(Error::Cancelled);
+                }
+                session
+                    .append_usage(*record)
+                    .map(|record| observer(Notification::Committed(record)))
+            }
             Self::Message(input)
                 if idle
                     && !matches!(
@@ -8226,6 +8249,7 @@ impl ToolHost for CallbackRootHost {
         Some(Arc::new(ScopedCallbackHost {
             classifier: self.classifier.clone(),
             lane: CallbackMessageLane::Shared(self.sender.clone()),
+            usage_scope: None,
             run_id: self.run_id,
             phase: self.phase.clone(),
             extension_id: extension_id.to_owned(),
@@ -8263,6 +8287,7 @@ impl AgentStartHost {
                     budget,
                 },
             },
+            usage_scope: None,
             run_id: self.run_id,
             phase: self.phase.clone(),
             extension_id: extension_id.to_owned(),
@@ -8289,6 +8314,7 @@ struct AgentStartMessage {
     scope: AgentStartScope,
 }
 
+#[derive(Clone)]
 enum CallbackMessageLane {
     Shared(CallbackMessageSender),
     AgentStart {
@@ -8297,7 +8323,9 @@ enum CallbackMessageLane {
     },
 }
 
+#[derive(Clone)]
 struct ScopedCallbackHost {
+    usage_scope: Option<CancellationToken>,
     classifier: Option<Arc<dyn crate::Classifier>>,
     lane: CallbackMessageLane,
     run_id: Uuid,
@@ -8380,7 +8408,21 @@ impl ToolHost for ScopedCallbackHost {
         }
     }
 
+    fn with_callback_lifetime(&self, lifetime: CancellationToken) -> Option<Arc<dyn ToolHost>> {
+        Some(Arc::new(Self {
+            usage_scope: Some(lifetime),
+            ..self.clone()
+        }))
+    }
+
     fn supports_usage_records(&self) -> bool {
+        if self
+            .usage_scope
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return false;
+        }
         match &self.lane {
             CallbackMessageLane::Shared(sender) => !sender.is_closed(),
             CallbackMessageLane::AgentStart { sender, scope } => {
@@ -8389,7 +8431,11 @@ impl ToolHost for ScopedCallbackHost {
         }
     }
     async fn append_usage(&self, record: crate::UsageRecord) -> crate::ExtensionResult<()> {
-        self.write(CallbackWrite::Usage(Box::new(record))).await
+        if !self.supports_usage_records() {
+            return Err("callback has finished".into());
+        }
+        self.write(CallbackWrite::usage(record, self.usage_scope.clone()))
+            .await
     }
     fn tools(&self) -> Vec<ToolSpec> {
         Vec::new()
@@ -8437,7 +8483,9 @@ impl ToolHost for ScopedCallbackHost {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct LifecycleMessageHost {
+    pub(crate) usage_scope: Option<CancellationToken>,
     pub(crate) classifier: Option<Arc<dyn crate::Classifier>>,
     pub(crate) idle: bool,
     pub(crate) sender: CallbackMessageSender,
@@ -8456,11 +8504,26 @@ impl ToolHost for LifecycleMessageHost {
         }
     }
 
+    fn with_callback_lifetime(&self, lifetime: CancellationToken) -> Option<Arc<dyn ToolHost>> {
+        Some(Arc::new(Self {
+            usage_scope: Some(lifetime),
+            ..self.clone()
+        }))
+    }
+
     fn supports_usage_records(&self) -> bool {
         !self.sender.is_closed()
+            && !self
+                .usage_scope
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
     }
     async fn append_usage(&self, record: crate::UsageRecord) -> crate::ExtensionResult<()> {
-        self.write(CallbackWrite::Usage(Box::new(record))).await
+        if !self.supports_usage_records() {
+            return Err("callback has finished".into());
+        }
+        self.write(CallbackWrite::usage(record, self.usage_scope.clone()))
+            .await
     }
     fn tools(&self) -> Vec<ToolSpec> {
         Vec::new()
@@ -8752,7 +8815,11 @@ impl ToolHost for NestedHost {
         self.progress.is_some() && !self.cancellation.is_cancelled()
     }
     async fn append_usage(&self, record: crate::UsageRecord) -> crate::ExtensionResult<()> {
-        self.write(CallbackWrite::Usage(Box::new(record))).await
+        self.write(CallbackWrite::usage(
+            record,
+            Some(self.cancellation.clone()),
+        ))
+        .await
     }
     async fn call(&self, name: &str, arguments: serde_json::Value) -> Outcome {
         self.call_batch(vec![(name.into(), arguments)])
@@ -9506,7 +9573,7 @@ pub(crate) fn queue_input(
                 let _ = reply.send(Err(Error::Cancelled));
                 return Ok(());
             }
-            let result = CallbackWrite::Usage(Box::new(record)).persist(session, observer, false);
+            let result = CallbackWrite::usage(record, None).persist(session, observer, false);
             if result.is_err() && session.ensure_writable().is_ok() {
                 let _ = reply.send(result);
                 return Ok(());
@@ -13987,7 +14054,7 @@ mod tree_tests {
         let head = session.head();
         let (reply, response) = oneshot::channel();
         drop(response);
-        CallbackWrite::Usage(Box::new(command_usage(None)))
+        CallbackWrite::usage(command_usage(None), None)
             .acknowledge(
                 &mut session,
                 &mut |_| panic!("unexpected commit"),

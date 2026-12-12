@@ -2518,6 +2518,7 @@ impl Agent<'_> {
         let (progress_output, mut progress) = mpsc::channel::<TurnProgress>(32);
         let (lifecycle_sender, mut lifecycle_messages) = mpsc::channel(32);
         let lifecycle_host = Arc::new(LifecycleMessageHost {
+            usage_scope: None,
             classifier: self.registry.classifier.clone(),
             sender: lifecycle_sender.clone(),
             idle: false,

@@ -794,6 +794,7 @@ async fn notify_session_callback(
     let states = session.extension_states();
     let (sender, mut incoming) = tokio::sync::mpsc::channel(32);
     let host = std::sync::Arc::new(crate::agent::LifecycleMessageHost {
+        usage_scope: None,
         sender,
         idle,
         classifier: registry.classifier.clone(),
@@ -887,6 +888,7 @@ pub(crate) async fn notify_idle_session_entries(
         let (entry_sender, mut entries) = tokio::sync::mpsc::channel(32);
         let host = std::sync::Arc::new(SessionEntryHost {
             messages: std::sync::Arc::new(crate::agent::LifecycleMessageHost {
+                usage_scope: None,
                 classifier: registry.classifier.clone(),
                 sender,
                 idle: true,

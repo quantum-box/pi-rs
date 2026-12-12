@@ -147,12 +147,16 @@ impl Runtime {
                 )
                 .await
         } else {
+            let mut usage_entries = super::backend::JsonUsageEntries::new(args, session);
             self.registry
                 .discover_resources_in_session(
                     &event,
                     session,
                     args.tool_timeout(),
-                    &mut |event| super::observe(event, args.trace),
+                    &mut |event| {
+                        usage_entries.observe(args, &event);
+                        super::observe(event, args.trace);
+                    },
                     &mut on_error,
                 )
                 .await?

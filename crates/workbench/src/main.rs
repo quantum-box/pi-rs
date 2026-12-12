@@ -3434,10 +3434,11 @@ async fn execute(
             {
                 return Err(Error::DuplicateRun(run_id));
             }
+            let mut usage_entries = backend::JsonUsageEntries::new(&args, &session);
             let trigger = runtime.agent(&args, &session).extension_command_with_trigger(
                 &mut session, extension_id, extension_command, arguments,
                 &mut |event| {
-                    emit_json_usage_entry(&args, &event);
+                    usage_entries.observe(&args, &event);
                     observe(event, args.trace);
                 },
             )?;
@@ -3467,7 +3468,11 @@ async fn execute(
         }
         let registry = &runtime.registry;
         let agent = runtime.agent(&args, &session);
-        let mut observer = |event: Notification<'_>| observe(event, args.trace);
+        let mut usage_entries = backend::JsonUsageEntries::new(&args, &session);
+        let mut observer = |event: Notification<'_>| {
+            usage_entries.observe(&args, &event);
+            observe(event, args.trace);
+        };
     let cancel = CancellationToken::new();
     let signal = cancel.clone();
     install_ctrl_c(move || signal.cancel()).await;
@@ -3571,10 +3576,11 @@ async fn execute(
             }
         });
         let mut truncated = false;
+        let mut usage_entries = backend::JsonUsageEntries::new(&args, &session);
         let mut event_observer = |event: pi_rs::AgentEvent<'_>| {
             match event {
                 pi_rs::AgentEvent::Notification(event) => {
-                    emit_json_usage_entry(&args, &event);
+                    usage_entries.observe(&args, &event);
                     if let Notification::Committed(record) = &event
                         && let Event::ModelFinished { metadata, .. } = &record.event
                     {
@@ -3725,34 +3731,6 @@ async fn finish_session_run(
     result.and(lifecycle).and(cleanup)
 }
 
-fn emit_json_usage_entry(args: &Cli, notification: &Notification<'_>) {
-    if args.mode != Some(OutputMode::Json) {
-        return;
-    }
-    let Notification::Committed(record) = notification else {
-        return;
-    };
-    if !matches!(record.event, Event::UsageRecorded { .. }) {
-        return;
-    }
-    // The journal append is complete by the time this observer runs. Read it
-    // only for usage events so an ordinary JSON turn needs no second projection.
-    let entries = Session::snapshot(&args.session).and_then(|session| {
-        rpc_entries::changes(&session, record.id.saturating_sub(1) as usize)
-    });
-    match entries {
-        Ok(entries) => {
-            let id = record.id.to_string();
-            for entry in entries.into_iter().filter(|entry| {
-                entry["type"] == "usage" && entry["id"].as_str() == Some(id.as_str())
-            }) {
-                output(json!({"type":"entry_appended","entry":entry}));
-            }
-        }
-        Err(error) => output(json!({"type":"session_projection_error","error":error.to_string()})),
-    }
-}
-
 fn trace_tool_progress(
     event: &pi_rs::LifecycleEvent,
     trace: bool,
@@ -3900,6 +3878,7 @@ async fn run_pending_custom_trigger(
         return Ok(());
     }
     let agent = runtime.agent(args, session);
+    let mut usage_entries = backend::JsonUsageEntries::new(args, session);
     let (_sender, mut inputs) = mpsc::channel::<pi_rs::AgentInput>(32);
     let answer = agent
         .run_correlated(
@@ -3909,7 +3888,7 @@ async fn run_pending_custom_trigger(
             &mut inputs,
             &CancellationToken::new(),
             &mut |event| {
-                emit_json_usage_entry(args, &event);
+                usage_entries.observe(args, &event);
                 observe(event, args.trace);
             },
         )
