@@ -2076,7 +2076,7 @@ impl SessionControl {
     /// extension callbacks. Inputs buffered in the control channel become
     /// visible when the journal commits them.
     pub fn queue_snapshot(&self) -> Result<crate::SessionQueueSnapshot> {
-        let _scope = self.scoped_guard()?;
+        let scope = self.scoped_guard()?;
         if self.owner.closed.is_cancelled() {
             return Err(Error::Config("session is closed".into()));
         }
@@ -2097,6 +2097,8 @@ impl SessionControl {
             .expect("session queue publication")
             .upgrade()
             .ok_or_else(|| Error::Config("session queue is unavailable".into()))?;
+        drop(journal);
+        drop(scope);
         Ok(queue.snapshot())
     }
 
@@ -22071,7 +22073,7 @@ mod tests {
             .unwrap();
         let branch = journal.head();
         let queued = control.queue_snapshot().unwrap();
-        assert_eq!(queued.inputs, [input.clone()]);
+        assert_eq!(queued.inputs.as_slice(), std::slice::from_ref(&input));
         assert_eq!(queued.steering_mode, crate::QueueMode::OneAtATime);
         assert_eq!(queued.follow_up_mode, empty.follow_up_mode);
 

@@ -602,7 +602,9 @@ Inputs returned by `control.follow_up()` or `control.steer()` can still be
 buffered in the control channel. Wait for their committed queue event when the
 caller needs to see a specific input. A snapshot reads the latest published
 journal state and emits no event. The owned `AgentSession::queue_snapshot()`
-method reads the same state.
+method reads the same state. If a host replaces the entire journal through a
+raw guard, a concurrent read can still see the prior journal's publication
+until the SDK next acquires the restored journal.
 [Pi's queue accessors](https://github.com/earendil-works/pi/blob/8d3d0b452c1f4fabe4bdd277df1a5dc616523fc2/packages/coding-agent/src/core/agent-session.ts#L2657-L2680)
 
 ## Automatic retry controls
