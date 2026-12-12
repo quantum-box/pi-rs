@@ -96,6 +96,13 @@ pub(super) fn slash_name(prefix: &str) -> bool {
         && !at_file_prefix(prefix)
 }
 
+/// Return the command name and the normalized command text for terminal submission.
+pub(super) fn slash_submission(input: &str) -> Option<(&str, &str)> {
+    let command = input.trim_matches(pi_whitespace);
+    let name = command.split(pi_whitespace).next()?;
+    slash_name(name).then_some((name, command))
+}
+
 pub(super) fn command_completion_rank(query: &[String], value: &str) -> Option<(bool, f64)> {
     use crate::ui::session_search::fuzzy_score_exact;
 
@@ -734,12 +741,7 @@ impl View {
                 let command = if native {
                     pending.command
                 } else {
-                    let before = &draft.text[..draft.cursor];
-                    let command = before.trim_start_matches(pi_whitespace);
-                    prefix.starts_with('/')
-                        && !before.contains('\n')
-                        && command.starts_with('/')
-                        && !command.contains(' ')
+                    prefix.starts_with('/') && slash_name(&draft.text[..draft.cursor])
                 };
                 let range = native_range.clone().unwrap_or(draft.cursor..draft.cursor);
                 self.dynamic_autocomplete.menu = Some(Menu {
@@ -929,6 +931,27 @@ mod tests {
             assert_eq!(prefix, "@rep");
             assert_eq!(items.len(), 1);
             assert_eq!(items[0].value, "@report.md");
+        }
+    }
+
+    #[test]
+    fn slash_submission_normalizes_whitespace_only_for_command_inputs() {
+        for (draft, expected) in [
+            ("\u{feff}/model", Some(("/model", "/model"))),
+            (
+                " \u{feff}\u{a0}/model fixture/alternate\t",
+                Some(("/model", "/model fixture/alternate")),
+            ),
+            (
+                "/model\u{feff}fixture",
+                Some(("/model", "/model\u{feff}fixture")),
+            ),
+            ("  \u{feff}ordinary message  ", None),
+            (" \u{feff}/tmp/report.md  ", None),
+            ("/tmp/report.md", None),
+            (" \u{feff} \t", None),
+        ] {
+            assert_eq!(slash_submission(draft), expected, "{draft:?}");
         }
     }
 

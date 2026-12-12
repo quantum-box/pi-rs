@@ -6214,8 +6214,10 @@ fn slash(
     view: &mut View,
     worker: Option<&mut Option<Worker>>,
 ) -> Result<Option<Worker>> {
-    let (name, rest) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
-    let rest = rest.trim();
+    let (name, rest) = input
+        .split_once(autocomplete::pi_whitespace)
+        .unwrap_or((input, ""));
+    let rest = rest.trim_matches(autocomplete::pi_whitespace);
     match name {
         "/help" => view.append(HELP),
         "/radius" if input.trim() == "/radius" && args.tui_mode != Some(TuiMode::Regular) => {
@@ -9154,9 +9156,12 @@ pub(super) async fn run(
                             let submits_command = if picker.is_extension_completion() {
                                 view.dynamic_autocomplete.submits_command()
                             } else {
-                                matches!(&selection, Selection::Completion { range, .. }
-                                    if view.editor.text[..range.start].trim().is_empty()
-                                        && view.editor.text[range.start..].starts_with('/'))
+                                matches!(&selection, Selection::Completion { .. })
+                                    && view.editor.completion_prefix().is_some_and(
+                                        |(boundary, prefix)| {
+                                            boundary == 0 && autocomplete::slash_name(prefix)
+                                        },
+                                    )
                             };
                             if !mouse_activate && submits_command {
                                 if keys.matches("app.message.followUp", key) {
@@ -9665,27 +9670,25 @@ pub(super) async fn run(
                         if input.trim().is_empty() && view.draft_images.is_empty() {
                             continue;
                         }
-                        if matches!(input.trim(), "/quit" | "/exit") {
+                        let (command_name, command_input) =
+                            autocomplete::slash_submission(&input).unwrap_or_default();
+                        if matches!(command_input, "/quit" | "/exit") {
                             break;
                         }
                         view.viewport.follow();
-                        let auth_command =
-                            matches!(input.split_whitespace().next(), Some("/login" | "/logout"));
-                        let bug_command = input
-                            .split_once(char::is_whitespace)
-                            .map_or(input.as_str(), |(name, _)| name)
-                            == "/bug";
+                        let auth_command = matches!(command_name, "/login" | "/logout");
+                        let bug_command = command_name == "/bug";
                         if !auth_command && !bug_command {
                             view.remember_prompt(&input);
                         }
                         view.history_index = None;
                         if bug_command {
                             if let Err(error) =
-                                slash(&input, &mut args, &mut view, Some(&mut worker))
+                                slash(command_input, &mut args, &mut view, Some(&mut worker))
                             {
                                 view.append(&error.to_string());
                             }
-                        } else if input.trim() == "/theme" {
+                        } else if command_input == "/theme" {
                             let names = Theme::discover(
                                 &args.theme_paths,
                                 &args.workspace,
@@ -9710,7 +9713,7 @@ pub(super) async fn run(
                                     })
                                     .collect(),
                             ));
-                        } else if let Some(name) = input.strip_prefix("/theme ") {
+                        } else if let Some(name) = command_input.strip_prefix("/theme ") {
                             match load_resolved_theme(
                                 name.trim(),
                                 &args.theme_paths,
@@ -9726,18 +9729,18 @@ pub(super) async fn run(
                                 }
                                 Err(error) => view.append(&error.to_string()),
                             }
-                        } else if input.trim() == "/hotkeys" {
+                        } else if command_input == "/hotkeys" {
                             view.append(&keys.describe());
-                        } else if input.trim() == "/debug" {
+                        } else if command_input == "/debug" {
                             view.show_debug_log(&args, &theme);
-                        } else if input.trim() == "/radius"
+                        } else if command_input == "/radius"
                             && args.tui_mode != Some(TuiMode::Regular)
                             && view.draft_images.is_empty()
                         {
                             view.start_radius_intro(&args);
-                        } else if input.trim() == "/changelog" {
+                        } else if command_input == "/changelog" {
                             view.append_entry(Entry::Changelog(changelog::full()));
-                        } else if input.trim() == "/settings" {
+                        } else if command_input == "/settings" {
                             view.settings_initial_wheel_lines = settings_wheel_lines(
                                 &args.settings.value()["fullscreenWheelScrollLines"],
                             );
@@ -9759,18 +9762,14 @@ pub(super) async fn run(
                                 view.append(&error.to_string());
                                 view.editor.replace(input);
                             }
-                        } else if (matches!(input.trim(), "/session" | "/share" | "/tree")
-                            || (input.starts_with('/')
-                                && matches!(
-                                    input.split_whitespace().next(),
-                                    Some("/model" | "/thinking")
-                                )
+                        } else if (matches!(command_input, "/session" | "/share" | "/tree")
+                            || (matches!(command_name, "/model" | "/thinking")
                                 && (!is_busy(&worker)
                                     || worker.as_ref().is_some_and(|active| active.busy))))
                             && view.draft_images.is_empty()
                         {
                             if let Err(error) =
-                                slash(&input, &mut args, &mut view, Some(&mut worker))
+                                slash(command_input, &mut args, &mut view, Some(&mut worker))
                             {
                                 view.append(&error.to_string());
                             }
@@ -9791,10 +9790,10 @@ pub(super) async fn run(
                                 Ok(()) => view.draft_images.clear(),
                                 Err(error) => view.append(&error.to_string()),
                             }
-                        } else if input.starts_with('/') && is_busy(&worker) {
+                        } else if !command_name.is_empty() && is_busy(&worker) {
                             view.append("Wait for the shell command to finish");
                             view.editor.replace(input);
-                        } else if input.trim() == "/reload" {
+                        } else if command_input == "/reload" {
                             view.cache_warming_status = None;
                             view.dialogs.clear();
                             view.ui_status.clear();
@@ -9863,8 +9862,8 @@ pub(super) async fn run(
                             view.theme_refresh_requested = true;
                             view.append("Reloaded settings, context, skills, prompts, native extensions, MCP, keybindings and theme");
                             args.session_transition = Some(pi_rs::SessionStartReason::Reload);
-                        } else if input.starts_with('/') {
-                            match slash(&input, &mut args, &mut view, Some(&mut worker)) {
+                        } else if !command_name.is_empty() {
+                            match slash(command_input, &mut args, &mut view, Some(&mut worker)) {
                                 Ok(Some(next)) => worker = Some(next),
                                 Ok(None) => {
                                     if let Some(mut request) = view.pending_request.take() {

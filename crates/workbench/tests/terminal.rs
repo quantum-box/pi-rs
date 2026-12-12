@@ -5614,6 +5614,82 @@ if event['type'] == 'session_start':
     }
 }
 
+fn bom_prefixed_slash_completion_submits_in_both_terminal_modes() {
+    for mode in ["regular", "fullscreen"] {
+        for wrapped in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let absolute_prefix = root.path().join("absolute-");
+            let first_file = root.path().join("absolute-a.txt");
+            std::fs::write(&first_file, "").unwrap();
+            std::fs::write(root.path().join("absolute-b.txt"), "").unwrap();
+            let handler = if wrapped {
+                r#"
+if event['type'] == 'session_start':
+    assert ui('setAutocompleteCallback', key='bom', extension='theme-extension') is True
+    notify('BOM completion ready')
+"#
+            } else {
+                r#"
+if event['type'] == 'session_start':
+    notify('BOM completion ready')
+"#
+            };
+            let (mut master, _process) = start_ui_extension(
+                root.path(),
+                &["--tui-mode", mode],
+                handler,
+                r#"
+def autocomplete(request):
+    from pathlib import Path
+    call = request['call']
+    if call['method'] == 'applyCompletion' and call['prefix'] == '/mo':
+        text = '\ufeff/mo'
+        assert call['draft'] == {'text':text, 'cursor':len(text.encode('utf-8'))}
+        assert call['item']['value'] == 'model'
+        Path(__file__).with_name('bom-apply.txt').write_text('model')
+    if call['method'] == 'afterNext':
+        return call['result']
+    return {'type':'next'}
+"#,
+            );
+            wait_for_fixture_frame(&mut master, root.path(), mode, "BOM completion ready");
+            master
+                .write_all("\x1b[200~\u{feff}\x1b[201~/mo".as_bytes())
+                .unwrap();
+            wait_for_fixture_frame(
+                &mut master,
+                root.path(),
+                mode,
+                "<provider/model> — Select a model",
+            );
+            master.write_all(b"\r").unwrap();
+            wait_for_fixture_frame(&mut master, root.path(), mode, "Select model");
+            if wrapped {
+                wait_for_fixture_record(&mut master, root.path(), mode, "bom-apply.txt", "model");
+            }
+
+            master.write_all(b"\x1b").unwrap();
+            wait_for_widget_frame(&mut master, |frame| {
+                !frame.contains("Select model") && frame.contains("\x1b[?25h")
+            });
+
+            master
+                .write_all(format!("\x1b[200~{}\x1b[201~\t", absolute_prefix.display()).as_bytes())
+                .unwrap();
+            output_until(&mut master, |text| {
+                text.contains("absolute-a.txt") && text.contains("absolute-b.txt")
+            });
+            master.write_all(b"\rX").unwrap();
+            wait_for_fixture_frame(
+                &mut master,
+                root.path(),
+                mode,
+                &format!("{}X", first_file.display()),
+            );
+        }
+    }
+}
+
 fn quoted_attachment_directory_completion_continues_in_both_terminal_modes() {
     for mode in ["regular", "fullscreen"] {
         for wrapped in [false, true] {
@@ -11459,6 +11535,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         theme_requests_finish_during_selection_callbacks,
         mounted_header_and_footer_redraw_after_extension_theme_selection_in_both_modes,
         builtin_thinking_completion_opens_the_selector_in_both_terminal_modes,
+        bom_prefixed_slash_completion_submits_in_both_terminal_modes,
         quoted_attachment_directory_completion_continues_in_both_terminal_modes,
         native_dynamic_completion_and_widget_share_the_editor_in_both_modes,
         dynamic_widget_renders_through_native_host_at_current_width_and_theme,

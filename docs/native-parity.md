@@ -7728,7 +7728,10 @@ selection replaces only the current word, preserving text to the right of
 the cursor. Enter and the configured `app.message.followUp` key submit the
 completed command from the slash command-name menu. Both keys insert a file
 completion and leave the draft in the editor. Tab inserts the selected
-completion, and Escape keeps the original draft.
+completion, and Escape keeps the original draft. Command submission accepts
+Pi's leading whitespace, including a BOM. Ordinary prompts keep their draft
+whitespace, and confirming a multi-component absolute path leaves the completed
+path in the editor.
 `autocompleteMaxVisible` sets the row limit. `enableSkillCommands` controls
 skill suggestions while preserving manual skill invocation and discovery.
 Both regular and fullscreen autocomplete list every upstream built-in slash
