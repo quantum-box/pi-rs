@@ -7011,8 +7011,9 @@ the configured classifier through Codemode against the published Pi adapter.
 Native snapshots the router catalog at Codemode startup from the Pi-format
 `llama.cpp` API-key entry in `auth.json` or from `LLAMA_BASE_URL`. A saved URL
 takes precedence, and the optional key is scoped to its configured router.
-Native Codemode applies its existing transport policy to these endpoints.
-Use HTTPS for remote servers. Plain HTTP is supported on loopback.
+Discovery and requests to a configured plain HTTP loopback router connect
+directly for chat and classification. HTTPS router traffic and standalone
+model routes follow the configured proxy policy.
 Single-model servers can be registered explicitly. Automatic discovery
 requires the router catalog, as in Pi.
 Loaded and sleeping models appear first. When the router confirms autoload,
@@ -7037,10 +7038,28 @@ When a refresh omits the runtime and configured context windows, it reuses
 a cached runtime window. A newly reported training window takes precedence
 over a cached estimate.
 Offline discovery uses a configured literal key or a keyless router without
-resolving credential commands. This refresh is scoped to the native Codemode
-classifier catalog. Pi also refreshes its chat catalog. A llama-server 1.0.0
-router run discovered an unloaded preset and exercised autoload and
-classification via Codemode. An authenticated run verified saved endpoint and
+resolving credential commands.
+
+The same configured router supplies the native chat provider when no explicit
+llama.cpp chat profile is present. Its OpenAI-compatible chat endpoint uses
+the same server prefix and the router's optional key. Router credentials are
+bound to the generated endpoint. Legacy credentials without a router or
+endpoint binding apply only to explicit provider profiles. Native discovery
+admits decision models with text output and filters decision-only models.
+The CLI lists router context limits, image input support, labels, and ranks.
+Generated router models use discovered image support when no model profile
+supplies a capability.
+Chat uses the discovered context and output limits as defaults, with explicit
+context and output settings taking precedence. The output allowance fits the
+space remaining after the prompt. When a worker switches models, it loads limits
+for the selected router and model if they are missing from its catalog. Live
+selection keeps the worker's controls responsive while it waits for discovery.
+Live refreshes read the shared cache and keep new metadata in memory.
+Offline selection uses the credential-scoped cache. Interactive router
+management and template-based thinking discovery remain separate.
+
+A llama-server 1.0.0 router run discovered an unloaded preset and exercised
+autoload and classification via Codemode. An authenticated run verified saved endpoint and
 key precedence. The native score and confidence matched Pi 1.5.0. The System
 One route was checked with a loopback catalog fixture.
 

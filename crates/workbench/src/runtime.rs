@@ -1931,7 +1931,8 @@ pub(super) fn model_client(
         supports_images: args
             .model_profiles
             .model(&args.provider, &args.model)
-            .and_then(|model| model.supports_images()),
+            .and_then(|model| model.supports_images())
+            .or_else(|| args.llama_chat_model().map(|model| model.images)),
         price: args
             .model_profiles
             .model(&args.provider, &args.model)
@@ -2587,6 +2588,36 @@ mod resource_origin_tests {
                 .strict_policy
                 .is_some()
         );
+    }
+
+    #[test]
+    fn runtime_preserves_explicit_llama_image_capabilities() {
+        use clap::Parser;
+
+        let mut args = Cli::parse_from(["pi"]);
+        args.model_profiles =
+            super::super::model_profiles::Profiles::parse(&json!({"providers":{"llama.cpp":{
+                "api":"openai-completions", "baseUrl":"http://127.0.0.1:1234/v1",
+                "models":[{"id":"text","input":["text"]},
+                          {"id":"vision","input":["text","image"]},
+                          {"id":"unspecified"}]
+            }}}))
+            .unwrap();
+        args.provider = args.model_profiles.provider("llama.cpp").unwrap();
+        args.endpoint = args.model_profiles.endpoint(&args.provider).into();
+        args.api_key = Some("fixture-key".into());
+        for (model, expected) in [
+            ("text", Some(false)),
+            ("vision", Some(true)),
+            ("unspecified", Some(false)),
+            ("unconfigured", None),
+        ] {
+            args.model = model.into();
+            assert_eq!(
+                model_client(&args, false, false).unwrap().supports_images,
+                expected
+            );
+        }
     }
 
     struct InlineCommand;
