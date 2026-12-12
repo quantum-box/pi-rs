@@ -5,6 +5,8 @@ use std::path::{Component, Path, PathBuf};
 use crossterm::style::Color;
 use pi_rs::{Error, Result, UiThemeColor, UiThemeInfo, UiThemePalette};
 
+use crate::resource_factory::SelectedResourceGrant;
+
 const MAX_FILES: usize = 64;
 const MAX_DIRECTORY_ENTRIES: usize = 4096;
 const MAX_TOTAL_BYTES: usize = 4 * 1024 * 1024;
@@ -53,11 +55,24 @@ impl ThemeReadGrants {
     /// Read exact file grants first, then direct `.json` files in each granted
     /// directory. Directory order follows the caller's list and entries are
     /// sorted by path. Hidden files and symlinks to regular files are included.
+    /// A path already selected as a file or by an earlier directory is skipped.
     /// Directory grants must be absolute without parent components and include
     /// symlink targets. Reads are synchronous and any failure rejects the snapshot.
     pub fn load_with_directories(&self, directories: &[PathBuf]) -> Result<ThemeSnapshot> {
+        self.load_with_selection(directories, |_, _| {})
+    }
+
+    pub(crate) fn load_with_selection(
+        &self,
+        directories: &[PathBuf],
+        mut selected: impl FnMut(&Path, SelectedResourceGrant<'_>),
+    ) -> Result<ThemeSnapshot> {
         if directories.is_empty() {
-            return self.load();
+            let snapshot = self.load()?;
+            for path in &self.files {
+                selected(path, SelectedResourceGrant::File(path));
+            }
+            return Ok(snapshot);
         }
         if directories.len() > MAX_FILES || self.files.len() > MAX_FILES {
             return Err(Error::Config("too many theme paths".into()));
@@ -70,6 +85,13 @@ impl ThemeReadGrants {
         }
 
         let mut files = self.files.clone();
+        let mut seen: HashSet<_> = files
+            .iter()
+            .map(|path| {
+                selected(path, SelectedResourceGrant::File(path));
+                path.clone()
+            })
+            .collect();
         let mut examined = 0;
         for directory in directories {
             let mut entries = Vec::new();
@@ -93,10 +115,11 @@ impl ThemeReadGrants {
                 } else {
                     kind.is_file()
                 };
-                if is_file {
+                if is_file && seen.insert(path.clone()) {
                     if files.len() + entries.len() >= MAX_FILES {
                         return Err(Error::Config("too many theme files".into()));
                     }
+                    selected(&path, SelectedResourceGrant::Directory(directory));
                     entries.push(path);
                 }
             }
