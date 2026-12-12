@@ -10180,6 +10180,60 @@ fn compare_foreground_terminal(native: &str, exe: &std::path::Path) {
     }
 }
 
+fn terminal_runner_preserves_group_and_ignored_signals() {
+    use std::os::unix::process::CommandExt;
+
+    let Some(native) = option_env!("PI_RS_NATIVE_LIBTEST") else {
+        return;
+    };
+    for program in [
+        std::path::PathBuf::from(native),
+        std::env::current_exe().unwrap(),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut command = Command::new(&program);
+        command
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env(super::native_libtest::FIXTURE_DIR, directory.path())
+            .env("PI_RS_RUNNER_SCENARIO", "order")
+            .args(["--exact", "a_success"]);
+        unsafe {
+            command.pre_exec(|| {
+                if libc::signal(libc::SIGHUP, libc::SIG_IGN) == libc::SIG_ERR {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = command.spawn().unwrap();
+        let group = child.id() as libc::pid_t;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let worker = loop {
+            let ready = directory.path().join("success_started");
+            if let Ok(pid) = std::fs::read_to_string(ready)
+                && let Ok(pid) = pid.parse::<libc::pid_t>()
+            {
+                break pid;
+            }
+            assert!(Instant::now() < deadline, "{program:?}: case did not start");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let worker_group = unsafe { libc::getpgid(worker) };
+        assert_eq!(unsafe { libc::kill(-group, libc::SIGHUP) }, 0);
+        std::fs::write(directory.path().join("release"), b"").unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(
+            worker_group, group,
+            "{program:?}: case left the process group"
+        );
+        assert!(output.status.success(), "{program:?}: {output:?}");
+        assert!(directory.path().join("success_complete").exists());
+    }
+}
+
 fn process_has_state(pid: &str, state: char) -> bool {
     let output = Command::new("/bin/ps")
         .args(["-o", "stat=", "-p", pid])
@@ -10667,7 +10721,7 @@ fn terminal_runner_order_and_signals(native: &str, exe: &std::path::Path) {
 }
 
 fn compare_parallel_fail_fast(native: &str, runner: &std::path::Path) {
-    use super::native_libtest::{FIXTURE_DIR, WORK_TIME};
+    use super::native_libtest::FIXTURE_DIR;
 
     for fail_fast in [true, false] {
         let run = |program: &std::path::Path| {
@@ -10686,16 +10740,25 @@ fn compare_parallel_fail_fast(native: &str, runner: &std::path::Path) {
                     "fail_fast_worker",
                 ]);
             if fail_fast {
-                command.arg("--fail-fast");
+                command
+                    .arg("--fail-fast")
+                    .env("PI_RS_TEST_DEFER_COMPLETION", "1");
             }
             let output = command.output().unwrap();
             assert_eq!(output.status.code(), Some(101));
             assert!(directory.path().join("started").exists());
 
-            // Allow a worker erroneously left alive after the runner's exit
-            // to finish and leave its marker before examining the directory.
             if fail_fast {
-                std::thread::sleep(WORK_TIME);
+                let worker_pid = std::fs::read_to_string(directory.path().join("worker_pid"))
+                    .unwrap()
+                    .parse::<libc::pid_t>()
+                    .unwrap();
+                std::fs::write(directory.path().join("allow_completion"), b"").unwrap();
+                assert_ne!(
+                    unsafe { libc::kill(worker_pid, 0) },
+                    0,
+                    "worker survived fail-fast"
+                );
             }
             let completed = directory.path().join("completed").exists();
             let events: Vec<serde_json::Value> = output
@@ -10728,6 +10791,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
     terminal_trials! {
         terminal_runner_cli_compatibility,
         terminal_runner_exit_order_without_watcher,
+        terminal_runner_preserves_group_and_ignored_signals,
         gate_waits_for_delayed_bytes_even_if_accepted_socket_was_nonblocking,
         rpc_prestart_compaction_finishes_before_agent_start_and_can_abort,
         terminal_streams_live_output_after_rejecting_prestart_summary,

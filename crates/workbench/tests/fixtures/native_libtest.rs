@@ -4,7 +4,6 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 pub(crate) const FIXTURE_DIR: &str = "PI_RS_LIBTEST_FIXTURE_DIR";
-pub(crate) const WORK_TIME: Duration = Duration::from_millis(800);
 
 fn directory() -> PathBuf {
     std::env::var_os(FIXTURE_DIR)
@@ -24,8 +23,15 @@ pub(crate) fn fail_after_worker_starts() {
 
 pub(crate) fn record_completion() {
     let directory = directory();
+    std::fs::write(directory.join("worker_pid"), std::process::id().to_string()).unwrap();
     std::fs::write(directory.join("started"), b"").unwrap();
-    std::thread::sleep(WORK_TIME);
+    if std::env::var_os("PI_RS_TEST_DEFER_COMPLETION").is_some() {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !directory.join("allow_completion").exists() {
+            assert!(Instant::now() < deadline, "worker was not canceled");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
     std::fs::write(directory.join("completed"), b"").unwrap();
 }
 

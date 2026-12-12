@@ -84,8 +84,8 @@ struct RunningCase {
     child: Child,
     capture: Option<File>,
     status: Option<ExitStatus>,
-    foreground_signal: Option<SharedSignal>,
-    pending_foreground_signal: Option<Instant>,
+    case_signal: SharedSignal,
+    pending_case_signal: Option<Instant>,
     startup_gate: Option<UnixStream>,
     completion: File,
     completed_at: Option<CompletionTime>,
@@ -96,27 +96,22 @@ impl RunningCase {
     fn spawn(name: &str, nocapture: bool) -> std::io::Result<Self> {
         let mut command = Command::new(std::env::current_exe()?);
         command.env(CASE_ENV, name);
-        // The shared mapping survives descriptor closure inside a test case.
-        let (foreground_signal, signal_file) = if std::io::stdin().is_terminal() {
-            let file = tempfile::tempfile()?;
-            file.set_len(std::mem::size_of::<AtomicI32>() as u64)?;
-            let signal = SharedSignal::map(file.as_raw_fd())?;
-            let fd = file.as_raw_fd();
-            command.env("PI_RS_TERMINAL_FOREGROUND_FD", fd.to_string());
-            unsafe {
-                command.pre_exec(move || {
-                    if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
-            (Some(signal), Some(file))
-        } else {
-            command.env_remove("PI_RS_TERMINAL_FOREGROUND_FD");
-            command.process_group(0);
-            (None, None)
-        };
+        // Keep cases in the runner's process group so a group signal reaches
+        // them even when the runner cannot clean up. The mapping lets the
+        // runner distinguish an individual case signal from a group signal.
+        let signal_file = tempfile::tempfile()?;
+        signal_file.set_len(std::mem::size_of::<AtomicI32>() as u64)?;
+        let case_signal = SharedSignal::map(signal_file.as_raw_fd())?;
+        let fd = signal_file.as_raw_fd();
+        command.env("PI_RS_TERMINAL_CASE_SIGNAL_FD", fd.to_string());
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
 
         // The case body must not start until its exit watcher is registered.
         let (gate_writer, gate_reader) = UnixStream::pair()?;
@@ -161,8 +156,8 @@ impl RunningCase {
             child,
             capture,
             status: None,
-            foreground_signal,
-            pending_foreground_signal: None,
+            case_signal,
+            pending_case_signal: None,
             startup_gate: Some(gate_writer),
             completion,
             completed_at: None,
@@ -211,17 +206,13 @@ fn next_finished(
         for (index, (_, case)) in active.iter_mut().enumerate() {
             let failed = match case {
                 Ok(case) => {
-                    if case
-                        .foreground_signal
-                        .as_ref()
-                        .is_some_and(|signal| signal.take() != 0)
-                    {
-                        case.pending_foreground_signal = Some(Instant::now());
+                    if case.case_signal.take() != 0 {
+                        case.pending_case_signal = Some(Instant::now());
                     }
-                    // Give a simultaneous terminal-group signal time to
+                    // Give a simultaneous process-group signal time to
                     // reach the runner before resuming a stopped case.
                     if case
-                        .pending_foreground_signal
+                        .pending_case_signal
                         .is_some_and(|at| at.elapsed() >= Duration::from_millis(10))
                     {
                         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
@@ -248,7 +239,7 @@ fn next_finished(
                                 return None;
                             }
                             unsafe { libc::kill(root, libc::SIGCONT) };
-                            case.pending_foreground_signal = None;
+                            case.pending_case_signal = None;
                         }
                     }
                     if case.status.is_none() {
@@ -393,9 +384,21 @@ fn cancel_cases(mut active: Vec<ActiveCase>) {
     }
 }
 
-fn install_signal_handlers() -> Vec<signal_hook_registry::SigId> {
+fn handled_signals() -> impl Iterator<Item = libc::c_int> {
     [libc::SIGINT, libc::SIGTERM, libc::SIGHUP]
         .into_iter()
+        .filter(|&signal| {
+            // An ignored disposition survives exec. Preserve it in both
+            // the runner and its cases, including SIGHUP under nohup.
+            let mut action = std::mem::MaybeUninit::<libc::sigaction>::uninit();
+            let result = unsafe { libc::sigaction(signal, std::ptr::null(), action.as_mut_ptr()) };
+            assert_eq!(result, 0, "inspect signal disposition");
+            unsafe { action.assume_init() }.sa_sigaction != libc::SIG_IGN
+        })
+}
+
+fn install_signal_handlers() -> Vec<signal_hook_registry::SigId> {
+    handled_signals()
         .map(|signal| {
             // Atomic stores are safe in signal handlers.
             unsafe {
@@ -422,17 +425,17 @@ pub(super) fn run(mut cases: Vec<Case>) {
         gate.read_exact(&mut token)
             .expect("release case startup gate");
         drop(gate);
-        if let Some(fd) = std::env::var("PI_RS_TERMINAL_FOREGROUND_FD")
+        if let Some(fd) = std::env::var("PI_RS_TERMINAL_CASE_SIGNAL_FD")
             .ok()
             .and_then(|fd| fd.parse::<libc::c_int>().ok())
         {
-            unsafe { std::env::remove_var("PI_RS_TERMINAL_FOREGROUND_FD") };
-            let signal = SharedSignal::map(fd).expect("map foreground signal");
+            unsafe { std::env::remove_var("PI_RS_TERMINAL_CASE_SIGNAL_FD") };
+            let signal = SharedSignal::map(fd).expect("map case signal");
             unsafe { libc::close(fd) };
             // The mapping stays alive until this case process exits.
             let address = signal.address as usize;
             std::mem::forget(signal);
-            for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            for signal in handled_signals() {
                 // The atomic store and kill are async-signal-safe.
                 unsafe {
                     signal_hook_registry::register(signal, move || {
@@ -442,7 +445,7 @@ pub(super) fn run(mut cases: Vec<Case>) {
                         libc::kill(libc::getpid(), signal);
                     })
                 }
-                .expect("register foreground case signal handler");
+                .expect("register case signal handler");
             }
         }
         let completion_fd = std::env::var("PI_RS_TERMINAL_COMPLETION_FD")
