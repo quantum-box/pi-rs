@@ -59,6 +59,17 @@ pub enum SessionEvent {
     },
 }
 
+/// The `agent_settled` notification for one SDK run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct RunSettlement {
+    /// The ID reported by [`SessionEvent::RunStarted`].
+    pub run_id: Uuid,
+    /// Whether the run reached its terminal boundary through cancellation.
+    pub aborted: bool,
+}
+
 /// A live partial tool result for presentation. Arguments and results may contain private data.
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -480,7 +491,20 @@ struct SessionEvents {
     // In-flight observers can outlive close. Only the session owns these senders.
     tool_progress: broadcast::WeakSender<Arc<ToolProgressUpdate>>,
     assistant_content: broadcast::WeakSender<Arc<AssistantContentEvent>>,
-    model_tool_calls: ModelToolCallSink,
+    runs: RunEventSinks,
+}
+
+pub(crate) struct RunEventSinks {
+    pub(crate) model_tool_calls: ModelToolCallSink,
+    settlements: broadcast::WeakSender<RunSettlement>,
+}
+
+impl RunEventSinks {
+    pub(crate) fn publish_settlement(&self, settlement: RunSettlement) {
+        if let Some(sender) = self.settlements.upgrade() {
+            let _ = sender.send(settlement);
+        }
+    }
 }
 
 impl SessionEvents {
@@ -2066,14 +2090,14 @@ impl SessionControl {
             let result = events
                 .with_run_events(
                     &activity,
-                    agent.run_correlated_with_tool_calls(
+                    agent.run_correlated_for_sdk(
                         &mut journal,
                         trigger_id,
                         None,
                         &mut inputs,
                         &active.token,
                         &mut |event| emit_run_event(&events, self, &event),
-                        &events.model_tool_calls,
+                        &events.runs,
                     ),
                 )
                 .await;
@@ -2839,12 +2863,16 @@ impl SessionBuilder {
         let (assistant_content, _) = broadcast::channel(64);
         let (compaction_events, _) = broadcast::channel(32);
         let (model_tool_calls, _) = broadcast::channel(64);
+        let (run_settlements, _) = broadcast::channel(32);
         let events = Arc::new(SessionEvents {
             compaction: compaction_events.downgrade(),
             regular: broadcast::channel(64).0,
             tool_progress: tool_progress.downgrade(),
             assistant_content: assistant_content.downgrade(),
-            model_tool_calls: model_tool_calls.downgrade(),
+            runs: RunEventSinks {
+                model_tool_calls: model_tool_calls.downgrade(),
+                settlements: run_settlements.downgrade(),
+            },
         });
         let weak_events = Arc::downgrade(&events);
         let tool_timeout = self.limits.tool_timeout;
@@ -2893,6 +2921,7 @@ impl SessionBuilder {
             assistant_content: Some(assistant_content),
             compaction_events: Some(compaction_events),
             model_tool_calls: Some(model_tool_calls),
+            run_settlements: Some(run_settlements),
             control: SessionControl {
                 scope: None,
                 owner,
@@ -2949,6 +2978,7 @@ pub struct AgentSession {
     assistant_content: Option<broadcast::Sender<Arc<AssistantContentEvent>>>,
     compaction_events: Option<broadcast::Sender<Arc<CompactionEvent>>>,
     model_tool_calls: Option<broadcast::Sender<Arc<ModelToolCallEvent>>>,
+    run_settlements: Option<broadcast::Sender<RunSettlement>>,
     closed: bool,
     close_shutdown: Option<tokio::sync::oneshot::Receiver<Result<()>>>,
     reload_shutdown: Option<tokio::sync::oneshot::Receiver<ReloadShutdown>>,
@@ -3200,6 +3230,21 @@ impl AgentSession {
             }
         }
     }
+
+    /// Subscribe to future `agent_settled` notifications for SDK-owned runs.
+    ///
+    /// A run publishes after its settled lifecycle callbacks, before a separate
+    /// run triggered by those callbacks starts. A busy idle waiter is released
+    /// when its SDK operation finishes, which may include additional runs.
+    /// The stream retains up to 32 notifications, reports lag, and closes when
+    /// the session closes. Subscribe before starting work to observe its settlement.
+    pub fn subscribe_run_settlement(&self) -> broadcast::Receiver<RunSettlement> {
+        match &self.run_settlements {
+            Some(events) => events.subscribe(),
+            None => broadcast::channel(1).1,
+        }
+    }
+
     /// Subscribe to live partial results for direct and control-triggered tool calls.
     ///
     /// Subscribe before starting work. The stream is transient and retains up to
@@ -5225,14 +5270,14 @@ impl AgentSession {
         let result = events
             .with_run_events(
                 &activity,
-                agent.run_correlated_with_tool_calls(
+                agent.run_correlated_for_sdk(
                     &mut journal,
                     trigger_id,
                     None,
                     &mut input_queue,
                     &active.token,
                     &mut |event| emit_run_event(&events, &self.control, &event),
-                    &events.model_tool_calls,
+                    &events.runs,
                 ),
             )
             .await;
@@ -5969,7 +6014,7 @@ impl AgentSession {
                 let pending_trigger = journal.pending_custom_trigger();
                 if let Some(trigger_id) = pending_trigger {
                     agent
-                        .run_correlated_with_tool_calls(
+                        .run_correlated_for_sdk(
                             &mut journal,
                             trigger_id,
                             None,
@@ -5978,7 +6023,7 @@ impl AgentSession {
                             &mut |event: crate::AgentEvent<'_>| {
                                 (observe_event.lock().expect("agent event observer"))(event)
                             },
-                            &events.model_tool_calls,
+                            &events.runs,
                         )
                         .await?;
                 }
@@ -6010,7 +6055,7 @@ impl AgentSession {
                 ));
             }
             agent
-                .run_correlated_with_tool_calls(
+                .run_correlated_for_sdk(
                     &mut journal,
                     run_id,
                     input,
@@ -6019,7 +6064,7 @@ impl AgentSession {
                     &mut |event: crate::AgentEvent<'_>| {
                         (observe_event.lock().expect("agent event observer"))(event)
                     },
-                    &events.model_tool_calls,
+                    &events.runs,
                 )
                 .await
         };
@@ -6266,6 +6311,7 @@ impl AgentSession {
             drop(self.tool_progress.take());
             drop(self.assistant_content.take());
             let compaction_events = self.compaction_events.take();
+            let run_settlements = self.run_settlements.take();
             drop(self.model_tool_calls.take());
             self.control.owner.closed.cancel();
             self.control.request_shutdown();
@@ -6290,8 +6336,9 @@ impl AgentSession {
                     while input.try_recv().is_ok() {}
                 }
                 // Active cloned controls hold the input receiver until their
-                // compaction scope has delivered its terminal events.
+                // run or compaction scope has delivered its terminal events.
                 drop(compaction_events);
+                drop(run_settlements);
                 let notification_result = {
                     // A rename can outlive its journal acknowledgement. Drain
                     // that callback lane before Quit or connection shutdown.
@@ -13217,8 +13264,13 @@ mod tests {
         let mut session = SessionBuilder::new(Arc::new(EchoModel(AtomicUsize::new(0))), "fixture")
             .build(journal)
             .unwrap();
+        let mut settlements = session.subscribe_run_settlement();
         assert!(
             matches!(session.start().await, Err(Error::PendingOperation(id)) if id == operation_id)
+        );
+        assert_eq!(
+            settlements.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
         );
         assert_eq!(session.journal().unwrap().head(), branch_b);
         assert_eq!(
@@ -17969,6 +18021,54 @@ mod tests {
             );
         }
     }
+    #[tokio::test]
+    async fn settlement_is_published_before_a_settled_hook_trigger_starts() {
+        let model = Arc::new(EchoModel(AtomicUsize::new(0)));
+        let mut session = SessionBuilder::new(model.clone(), "fixture")
+            .extension(Arc::new(TriggerFromLifecycle {
+                settled: true,
+                fired: std::sync::atomic::AtomicBool::new(false),
+            }))
+            .unwrap()
+            .in_memory()
+            .unwrap();
+        let mut settlements = session.subscribe_run_settlement();
+        let prompt_id = Uuid::new_v4();
+        let mut trigger_id = None;
+        platform_time::timeout(
+            std::time::Duration::from_secs(3),
+            session.run_with_events(Some("user".into()), prompt_id, &mut |event| {
+                if let crate::AgentEvent::Notification(Notification::RunStarted { run_id }) = event
+                    && run_id != prompt_id
+                {
+                    assert_eq!(
+                        settlements.try_recv().unwrap(),
+                        RunSettlement {
+                            run_id: prompt_id,
+                            aborted: false,
+                        }
+                    );
+                    assert!(trigger_id.replace(run_id).is_none());
+                }
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(model.0.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            settlements.try_recv().unwrap(),
+            RunSettlement {
+                run_id: trigger_id.unwrap(),
+                aborted: false,
+            }
+        );
+        assert_eq!(
+            settlements.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        );
+    }
+
     #[tokio::test]
     async fn interrupted_trigger_handoff_resumes_same_run_without_duplicate_delivery() {
         for phase in 0..4 {

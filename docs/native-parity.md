@@ -1101,6 +1101,19 @@ when the operation is cancelled or its future is dropped.
 [waitForIdle API](https://github.com/earendil-works/pi/blob/c37506648/packages/coding-agent/src/core/agent-session.ts#L2686-L2705),
 [manual compaction boundary](https://github.com/earendil-works/pi/blob/c37506648/packages/coding-agent/src/core/agent-session.ts#L3121-L3154).
 
+### SDK run settlement events
+
+Rust `AgentSession::subscribe_run_settlement()` exposes Pi's public
+`agent_settled` boundary, including `aborted` and the native `run_id`. The
+notification follows settled extension callbacks and precedes any new run
+triggered by those callbacks. Retries and continuations within the same run
+share the terminal notification. The subscription is separate from the legacy
+`SessionEvent` stream. It covers SDK runs that reach a terminal boundary with
+resolved tool operations. The idle waiter also covers standalone operations
+and the release of abandoned futures. Hosts using the Browser or Tauri
+fixtures can expose settlement through their own adapter.
+[Pi settlement dispatch](https://github.com/earendil-works/pi/blob/c37506648fd2a4327296e577ec7b4fd19d173840/packages/coding-agent/src/core/agent-session.ts#L1166-L1188)
+
 ### SDK compaction events
 
 The SDK's `SessionControl::is_compacting()` mirrors Pi's live status for manual

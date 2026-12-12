@@ -864,7 +864,7 @@ impl Agent<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn run_correlated_with_tool_calls<T: Into<AgentInput> + Send>(
+    pub(crate) async fn run_correlated_for_sdk<T: Into<AgentInput> + Send>(
         &self,
         session: &mut Session,
         run_id: Uuid,
@@ -872,7 +872,7 @@ impl Agent<'_> {
         followups: &mut mpsc::Receiver<T>,
         cancel: &CancellationToken,
         observer: &mut AgentObserver<'_>,
-        sink: &crate::sdk::ModelToolCallSink,
+        events: &crate::sdk::RunEventSinks,
     ) -> Result<String> {
         let mut adapter = |event: Notification<'_>| dispatch_agent_event(event, observer);
         self.run_correlated_inner(
@@ -883,7 +883,7 @@ impl Agent<'_> {
             cancel,
             &mut |_| {},
             &mut adapter,
-            Some(sink),
+            Some(events),
         )
         .await
     }
@@ -921,7 +921,7 @@ impl Agent<'_> {
         cancel: &CancellationToken,
         on_started: &mut (dyn FnMut(Uuid) + Send),
         observer: &mut Observer<'_>,
-        tool_call_sink: Option<&crate::sdk::ModelToolCallSink>,
+        run_events: Option<&crate::sdk::RunEventSinks>,
     ) -> Result<String> {
         if input.as_ref().is_some_and(|text| text.trim().is_empty()) {
             return Err(Error::Config("empty user input".into()));
@@ -1051,6 +1051,8 @@ impl Agent<'_> {
                 .unwrap_or_else(|| self.limits.clone()),
         };
         let _ = AGENT_ACTIVITY_CALLBACK.try_with(|callback| callback(true));
+        let tool_call_sink = run_events.map(|events| &events.model_tool_calls);
+        let mut settlement = None;
         let mut result = branch_agent
             .run_turns(
                 session,
@@ -1061,6 +1063,7 @@ impl Agent<'_> {
                 on_started,
                 observer,
                 tool_call_sink,
+                &mut settlement,
             )
             .await;
         drop(activity);
@@ -1069,6 +1072,9 @@ impl Agent<'_> {
             && let Err(error) = finish_tree_handoff(session, return_to, observer)
         {
             result = Err(error);
+        }
+        if let (Some(events), Some(settlement)) = (run_events, settlement) {
+            events.publish_settlement(settlement);
         }
         let error = result.as_ref().err().map(ToString::to_string);
         observer(Notification::RunEnded {
@@ -1153,6 +1159,7 @@ impl Agent<'_> {
                     .unwrap_or_else(|| self.limits.clone()),
             };
             let _ = AGENT_ACTIVITY_CALLBACK.try_with(|callback| callback(true));
+            let mut settlement = None;
             let mut trigger_result = branch_agent
                 .run_turns(
                     session,
@@ -1163,6 +1170,7 @@ impl Agent<'_> {
                     on_started,
                     observer,
                     tool_call_sink,
+                    &mut settlement,
                 )
                 .await;
             drop(activity);
@@ -1171,6 +1179,9 @@ impl Agent<'_> {
                 && let Err(error) = finish_tree_handoff(session, return_to, observer)
             {
                 trigger_result = Err(error);
+            }
+            if let (Some(events), Some(settlement)) = (run_events, settlement) {
+                events.publish_settlement(settlement);
             }
             let trigger_error = trigger_result.as_ref().err().map(ToString::to_string);
             observer(Notification::RunEnded {
@@ -1196,6 +1207,7 @@ impl Agent<'_> {
         on_started: &mut (dyn FnMut(Uuid) + Send),
         observer: &mut Observer<'_>,
         tool_call_sink: Option<&crate::sdk::ModelToolCallSink>,
+        settlement: &mut Option<crate::RunSettlement>,
     ) -> Result<String> {
         use crate::extension_boundary::{
             RecoveredBoundary, activity_marker, continuation_is_runnable,
@@ -1209,8 +1221,10 @@ impl Agent<'_> {
         };
         let lifecycle = crate::lifecycle::enabled(self.registry);
         if let Some(RecoveredBoundary::Stop(result)) = recovered {
-            self.finish_run(session, run_id, &result, lifecycle, true, observer)
-                .await?;
+            *settlement = self
+                .finish_run(session, run_id, &result, lifecycle, true, observer)
+                .await?
+                .filter(|_| session.ensure_settled().is_ok());
             return result;
         }
         let boundary = self
@@ -1468,7 +1482,7 @@ impl Agent<'_> {
             // A poisoned journal can also reject the final run marker. Keep
             // the original preparation error that caused the failure.
             if !preflight_failed {
-                finish?;
+                *settlement = finish?.filter(|_| settled);
             }
             return result;
         }
@@ -1482,8 +1496,13 @@ impl Agent<'_> {
         lifecycle: bool,
         ended: bool,
         observer: &mut Observer<'_>,
-    ) -> Result<()> {
+    ) -> Result<Option<crate::RunSettlement>> {
         let state = run_state(result);
+        let terminal = matches!(
+            state,
+            RunState::Completed | RunState::Cancelled | RunState::Failed
+        );
+        let aborted = state == RunState::Cancelled;
         commit(
             session,
             Event::Run {
@@ -1497,25 +1516,20 @@ impl Agent<'_> {
                 self.notify_agent_end(session, run_id, state, observer)
                     .await?;
             }
-            if !matches!(
-                state,
-                RunState::WaitingForOperation | RunState::WaitingForReconciliation
-            ) {
+            if terminal {
                 session.run_status.settle();
                 let _ = AGENT_ACTIVITY_CALLBACK.try_with(|callback| callback(false));
                 crate::lifecycle::notify_idle_with_host(
                     self.registry,
                     session,
-                    crate::LifecycleEvent::AgentSettled {
-                        aborted: state == RunState::Cancelled,
-                    },
+                    crate::LifecycleEvent::AgentSettled { aborted },
                     self.limits.model_timeout,
                     observer,
                 )
                 .await?;
             }
         }
-        Ok(())
+        Ok(terminal.then_some(crate::RunSettlement { run_id, aborted }))
     }
 
     fn agent_end_event(

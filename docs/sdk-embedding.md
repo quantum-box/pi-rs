@@ -764,6 +764,30 @@ A callback that awaits a prompt on a second owned session can run it in the
 same task. The SDK keeps the run future on the heap to reduce stack use in
 nested prompts.
 
+## Run settlement events
+
+Call `AgentSession::subscribe_run_settlement()` before starting work to receive
+live `RunSettlement` notifications for this owned SDK session. This is the Rust
+SDK's `agent_settled` event. Each notification carries a `run_id` that matches
+`SessionEvent::RunStarted` and an `aborted` flag. An ordinary terminal failure
+has `aborted: false`.
+
+Publication follows the run's terminal journal record and settled extension
+callbacks. Automatic retries, compaction, and continuations inside a run share
+one settlement. A settled callback can schedule a separate run. The first
+settlement is published before that run starts, and the triggered run has its
+own ID and settlement. A waiter registered while busy can remain pending until
+both runs finish. Use `SessionControl::wait_for_idle()` to wait for the SDK
+operation, including standalone compaction or tree navigation.
+
+A notification requires a run to reach its terminal boundary with its tool
+operations resolved. Preparation failures, unresolved work, and dropping a
+prompt future can still release idle waiters. The existing `subscribe()` stream
+continues to provide run records and diagnostics, including `RunEnded` and
+`RunFailed`. The settlement stream retains up to 32 events, reports lag, and
+closes with the session. It delivers future events only. Hosts that read both
+streams can correlate them by `run_id`.
+
 ## Compaction events
 
 Keep a clone of `SessionControl` to read `is_compacting()` while a prompt,
