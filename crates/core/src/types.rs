@@ -1315,6 +1315,11 @@ pub trait Model: Send + Sync {
         None
     }
 
+    /// Whether to reduce the output allowance to the unused context capacity.
+    fn fit_output_to_context(&self, _model: &str) -> bool {
+        false
+    }
+
     /// Smallest positive output budget accepted by this adapter.
     fn minimum_output_tokens(&self) -> u32 {
         1
