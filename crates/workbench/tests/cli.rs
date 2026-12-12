@@ -1933,6 +1933,145 @@ fn list_models_accepts_pi_models_json_comments_and_trailing_commas() {
 }
 
 #[test]
+fn google_ai_ultra_cli_catalog_and_auth_stay_on_the_dedicated_route() {
+    let root = tempfile::tempdir().unwrap();
+    let auth = root.path().join("auth.json");
+    let command = |client: Option<&str>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+        command
+            .current_dir(root.path())
+            .env("PI_RS_HOME", root.path())
+            .env_remove("PI_GOOGLE_AI_ULTRA_CLIENT_ID")
+            .env_remove("PI_GOOGLE_AI_ULTRA_CLIENT_SECRET")
+            .env_remove("PI_RS_MODEL_TOKEN")
+            .env("GEMINI_API_KEY", "unrelated-api-key")
+            .args(["--offline", "--no-trust", "--no-extensions"]);
+        if let Some(client) = client {
+            command
+                .env("PI_GOOGLE_AI_ULTRA_CLIENT_ID", client)
+                .env("PI_GOOGLE_AI_ULTRA_CLIENT_SECRET", "fixture-client-secret");
+        }
+        command
+    };
+    let model_list = ["--mode", "json", "--list-models=google-ai-ultra"];
+    let output = command(None).args(model_list).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("google-ai-ultra"));
+
+    let client = "123-test.apps.googleusercontent.com";
+    let output = command(Some(client)).args(model_list).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let models: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(models.len(), 4);
+    assert!(
+        models
+            .iter()
+            .all(|model| model["provider"] == "google-ai-ultra")
+    );
+
+    let mut saved = json!({"google-ai-ultra":{
+        "type": "oauth",
+        "clientId": client,
+        "access": "fixture-ultra-access",
+        "refresh": "fixture-ultra-refresh",
+        "expires": 4102444800000_u64,
+        "dpopKey": {
+            "kty": "EC",
+            "crv": "P-256",
+            "x": "axfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpY",
+            "y": "T-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU",
+            "d": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE"
+        },
+        "dpopNonce": "fixture-nonce"
+    }});
+    let check = |client, include_secret| {
+        let mut command = command(Some(client));
+        command.args([
+            "--provider",
+            "google-ai-ultra",
+            "auth",
+            "check",
+            "--json",
+            "--no-refresh",
+        ]);
+        if include_secret {
+            command.arg("--credentials");
+        }
+        let output = command.output().unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(!stdout.contains("fixture-ultra"));
+        assert!(!stdout.contains("fixture-nonce"));
+        assert!(!stdout.contains("fixture-client-secret"));
+        (
+            output.status.code(),
+            serde_json::from_str::<Value>(&stdout).unwrap(),
+        )
+    };
+
+    let (code, status) = check(client, false);
+    assert_eq!(code, Some(1));
+    assert_eq!(status["reason"], "credentials_not_configured");
+    std::fs::write(&auth, saved.to_string()).unwrap();
+    let (code, status) = check(client, false);
+    assert_eq!(code, Some(0), "{status}");
+    assert_eq!(status["authType"], "oauth");
+    let (code, status) = check(client, true);
+    assert_eq!(code, Some(1));
+    assert_eq!(status["reason"], "credential_not_available");
+    assert_eq!(
+        check("456-other.apps.googleusercontent.com", false).0,
+        Some(2)
+    );
+
+    for (arguments, error) in [
+        (&["auth", "print-bearer-token"][..], "reserved"),
+        (
+            &["--endpoint", "http://127.0.0.1:1", "--list-models"][..],
+            "official",
+        ),
+        (
+            &[
+                "--api-key",
+                "irrelevant-inline-key",
+                "--model",
+                "gemini-4-hydrogen",
+                "-p",
+                "fixture",
+            ][..],
+            "account sign-in",
+        ),
+    ] {
+        let output = command(Some(client))
+            .args(["--provider", "google-ai-ultra"])
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains(error), "{stderr}");
+        assert!(!stderr.contains("fixture-ultra"));
+    }
+
+    saved["google-ai-ultra"]["expires"] = 1.into();
+    std::fs::write(&auth, saved.to_string()).unwrap();
+    assert_eq!(check(client, false).0, Some(2));
+    let output = command(None)
+        .args(["auth", "logout", "google-ai-ultra"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&std::fs::read(&auth).unwrap()).unwrap(),
+        json!({})
+    );
+}
+
+#[test]
 fn malformed_models_json_warns_and_keeps_the_builtin_listing() {
     let root = tempfile::tempdir().unwrap();
     let models = root.path().join("models.json");
@@ -2225,7 +2364,7 @@ fn custom_model_with_an_explicit_endpoint_survives_malformed_models_json() {
     server.join().unwrap();
 }
 
-fn catalog_fallback_command(root: &std::path::Path) -> Command {
+fn isolated_cli_command(root: &std::path::Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
     command
         .current_dir(root)
@@ -2243,7 +2382,7 @@ fn catalog_fallback_command(root: &std::path::Path) -> Command {
 }
 
 fn catalog_fallback_rpc(root: &std::path::Path, extra: &[&str]) -> std::process::Output {
-    let mut child = catalog_fallback_command(root)
+    let mut child = isolated_cli_command(root)
         .args([
             "--mode",
             "rpc",
@@ -2304,7 +2443,7 @@ fn catalog_fallback_requires_confirmation_for_a_shadowed_saved_model() {
         assert!(!rejected.status.success(), "{malformed}: {rejected:?}");
         assert!(String::from_utf8_lossy(&rejected.stderr).contains("confirm the custom route"));
         assert!(rejected.stdout.is_empty(), "{rejected:?}");
-        let auth = catalog_fallback_command(root.path())
+        let auth = isolated_cli_command(root.path())
             .args([
                 "--offline",
                 "--no-trust",
@@ -2460,7 +2599,7 @@ fn catalog_fallback_listing_uses_only_credentials_bound_to_the_explicit_endpoint
             write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
             listener
         });
-        let output = catalog_fallback_command(root.path())
+        let output = isolated_cli_command(root.path())
             .args([
                 "--offline",
                 "--no-trust",
@@ -2618,7 +2757,7 @@ fn catalog_fallback_uses_confirmed_scope_and_endpoint_credentials() {
             }
         });
 
-        let output = catalog_fallback_command(root.path())
+        let output = isolated_cli_command(root.path())
             .args([
                 "--offline",
                 "--no-trust",
@@ -2825,7 +2964,7 @@ fn model_profile_worker(root: &std::path::Path, revision: &str) -> std::process:
         "resource_layers":[[root, {}]]
     })
     .to_string();
-    let mut worker = catalog_fallback_command(root)
+    let mut worker = isolated_cli_command(root)
         .env("PI_RS_WORKER_MODEL_PROFILE_REVISION", revision)
         .arg("--session")
         .arg(root.join("worker.jsonl"))
@@ -7821,7 +7960,139 @@ fn scoped_thinking_applies_to_new_sessions_and_resumes_restore_branch_thinking()
 }
 
 #[test]
-fn resumed_pi_system_updates_follow_the_selected_provider_capability() {
+fn native_model_prompt_preserves_builtin_appends_on_empty_import() {
+    use sha2::{Digest, Sha256};
+
+    const PROJECT_GUIDANCE: &str = "Project guidance.";
+
+    for supports_updates in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        std::fs::write(root.join("AGENTS.md"), PROJECT_GUIDANCE).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        std::fs::write(root.join("models.json"), json!({"providers":{"fixture-provider":{
+            "api":"openai-completions", "baseUrl":endpoint, "apiKey":"fixture",
+            "models":[{"id":"fixture-model","compat":{"supportsMidConvoSystemMessages":supports_updates}}]
+        }}}).to_string()).unwrap();
+        std::fs::write(
+            root.join("mcp.json"),
+            json!({"mcpServers":{"fixture":{
+                "command": if cfg!(windows) { "python" } else { "python3" },
+                "args": [
+                    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mcp_protocol_parity.py"),
+                    "--stdio", "legacy", root.join("mcp-trace").to_str().unwrap()
+                ],
+                "description":"MCP guidance."
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        let source = root.join("source.jsonl");
+        std::fs::write(&source, format!("{}\n{}\n",
+            json!({"type":"session","version":3}),
+            json!({"type":"message","id":"base","parentId":null,"message":{
+                "role":"system","content":"",
+                "toolsAdded":[{"name":"read","description":"Read a file","parameters":{"type":"object"}}]
+            }})
+        )).unwrap();
+        let command = || {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_pi-rs"));
+            command
+                .current_dir(root)
+                .env("PI_RS_HOME", root)
+                .arg("--session")
+                .arg(root.join("native.jsonl"))
+                .args(["--offline", "--no-trust", "--no-tools"]);
+            command
+        };
+        let imported = command().arg("import").arg(&source).output().unwrap();
+        assert!(
+            imported.status.success(),
+            "{}",
+            String::from_utf8_lossy(&imported.stderr)
+        );
+
+        let server = std::thread::spawn(move || {
+            handle_proxy_requests(listener, |mut socket, mut reader, first| {
+                assert!(first.starts_with("POST /v1/chat/completions "), "{first}");
+                let mut headers = String::new();
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    headers.push_str(&line);
+                }
+                let length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse().unwrap())
+                    })
+                    .unwrap();
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let events = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}",
+                    events.len()
+                ).unwrap();
+                Some(serde_json::from_slice::<Value>(&body).unwrap())
+            })
+        });
+        let output = command()
+            .args([
+                "--provider",
+                "fixture-provider",
+                "--model",
+                "fixture-model",
+                "--project",
+                ".",
+                "--instruction",
+                "CLI guidance.",
+                "--print",
+                "Continue",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let body = server.join().unwrap();
+        let systems = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["role"] == "system")
+            .map(|message| message["content"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        let model = "<model>\nYou are powered by the model fixture-model (provider: fixture-provider).\n</model>";
+        let hash = Sha256::digest(PROJECT_GUIDANCE);
+        let guidance = format!(
+            "\n\n# Project resource: AGENTS.md (sha256:{hash:x})\n{PROJECT_GUIDANCE}\n\nCLI guidance.\n\nMCP server fixture: MCP guidance."
+        );
+        if supports_updates {
+            assert_eq!(
+                systems,
+                [
+                    guidance,
+                    format!("Updated system prompt section \"model\":\n\n{model}")
+                ]
+            );
+        } else {
+            assert_eq!(systems, [format!("{model}{guidance}")]);
+        }
+    }
+}
+
+#[test]
+fn native_model_prompt_replays_imported_updates_on_the_selected_provider() {
     for (api, input, path, events) in [
         (
             "openai-responses",
@@ -7833,7 +8104,7 @@ fn resumed_pi_system_updates_follow_the_selected_provider_capability() {
             "openai-completions",
             "messages",
             "/v1/chat/completions",
-            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"fixture answer\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
         ),
         (
             "anthropic-messages",
@@ -7854,10 +8125,11 @@ fn resumed_pi_system_updates_follow_the_selected_provider_capability() {
             }}});
             std::fs::write(root.join("models.json"), profile.to_string()).unwrap();
             let source = root.join("source.jsonl");
+            let previous_model = "<model>\nYou are powered by the model imported-model.\n</model>";
             let entries = [
                 json!({"type":"session","version":3}),
                 json!({"type":"message","id":"base","parentId":null,"message":{
-                    "role":"system","content":"Original","sections":{"keep":"Keep","state":"Old state"}
+                    "role":"system","content":"Original","sections":{"keep":"Keep","state":"Old state","model":previous_model}
                 }}),
                 json!({"type":"message","id":"before","parentId":"base","message":{
                     "role":"user","content":"Before update"
@@ -7888,72 +8160,115 @@ fn resumed_pi_system_updates_follow_the_selected_provider_capability() {
                 "{}",
                 String::from_utf8_lossy(&imported.stderr)
             );
+            let check_reopen = api == "openai-completions" && supports_updates;
             let server = std::thread::spawn(move || {
-                let (mut socket, mut reader, first) = accept_proxy_request(listener);
-                assert!(first.starts_with(&format!("POST {path} ")), "{first}");
-                let mut length = None;
-                loop {
-                    let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    if line == "\r\n" || line.is_empty() {
-                        break;
+                let mut received = Vec::new();
+                let request_count = if check_reopen { 2 } else { 1 };
+                for _ in 0..request_count {
+                    let (mut socket, mut reader, first) =
+                        accept_proxy_request(listener.try_clone().unwrap());
+                    assert!(first.starts_with(&format!("POST {path} ")), "{first}");
+                    let mut length = None;
+                    loop {
+                        let mut line = String::new();
+                        reader.read_line(&mut line).unwrap();
+                        if line == "\r\n" || line.is_empty() {
+                            break;
+                        }
+                        if let Some(value) =
+                            line.to_ascii_lowercase().strip_prefix("content-length:")
+                        {
+                            length = Some(value.trim().parse::<usize>().unwrap());
+                        }
                     }
-                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                        length = Some(value.trim().parse::<usize>().unwrap());
-                    }
-                }
-                let mut body = vec![0; length.unwrap()];
-                reader.read_exact(&mut body).unwrap();
-                write!(
+                    let mut body = vec![0; length.unwrap()];
+                    reader.read_exact(&mut body).unwrap();
+                    write!(
                     socket,
                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}",
                     events.len()
                 ).unwrap();
-                serde_json::from_slice::<Value>(&body).unwrap()
+                    received.push(serde_json::from_slice::<Value>(&body).unwrap());
+                }
+                received
             });
-            let output = command()
-                .args([
-                    "--provider",
-                    "fixture-provider",
-                    "--model",
-                    "fixture-model",
-                    "--print",
-                    "Continue",
-                ])
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{api}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            let body = server.join().unwrap();
+            let run = |prompt, extra: &[&str]| {
+                let output = command()
+                    .args(["--provider", "fixture-provider", "--model", "fixture-model"])
+                    .args(extra)
+                    .args(["--print", prompt])
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{api}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            };
+            run("Continue", &["--instruction", "First request only."]);
+            if check_reopen {
+                run("After reopening", &[]);
+            }
+            let received = server.join().unwrap();
+            let body = &received[0];
             let messages = body[input].as_array().unwrap();
             let roles: Vec<_> = messages
                 .iter()
                 .map(|message| message["role"].as_str().unwrap())
                 .collect();
             let update = "Additional\n\nUpdated system prompt section \"state\":\n\nNew state\n\nRemoved system prompt section \"keep\".";
+            let model = "<model>\nYou are powered by the model fixture-model (provider: fixture-provider).\n</model>";
+            let model_update = format!("Updated system prompt section \"model\":\n\n{model}");
+            let leading = format!("Original\n\nKeep\n\nOld state\n\n{previous_model}");
+            let with_instruction = format!("{leading}\n\nFirst request only.");
+            let collapsed =
+                format!("Original\n\nAdditional\n\nNew state\n\n{model}\n\nFirst request only.");
             if api == "anthropic-messages" && supports_updates {
-                assert_eq!(roles, ["user", "system"], "{body}");
-                assert_eq!(body["system"][0]["text"], "Original\n\nKeep\n\nOld state");
+                assert_eq!(roles, ["user", "system", "system"], "{body}");
+                assert_eq!(body["system"][0]["text"], with_instruction);
                 assert_eq!(messages[1]["content"][0]["text"], update);
+                assert_eq!(messages[2]["content"][0]["text"], model_update);
             } else if api == "anthropic-messages" {
                 assert_eq!(roles, ["user"], "{body}");
-                assert_eq!(
-                    body["system"][0]["text"],
-                    "Original\n\nAdditional\n\nNew state"
-                );
+                assert_eq!(body["system"][0]["text"], collapsed);
             } else if supports_updates {
-                assert_eq!(roles, ["system", "user", "system", "user", "user"], "{api}");
-                assert_eq!(messages[0]["content"], "Original\n\nKeep\n\nOld state");
+                assert_eq!(
+                    roles,
+                    ["system", "user", "system", "user", "user", "system"],
+                    "{api}"
+                );
+                assert_eq!(messages[0]["content"], with_instruction);
                 assert_eq!(messages[2]["content"], update);
+                assert_eq!(messages[5]["content"], model_update);
             } else {
                 assert_eq!(roles, ["system", "user", "user", "user"], "{api}");
+                assert_eq!(messages[0]["content"], collapsed);
+            }
+            if check_reopen {
+                let messages = received[1][input].as_array().unwrap();
+                let roles: Vec<_> = messages
+                    .iter()
+                    .map(|message| message["role"].as_str().unwrap())
+                    .collect();
                 assert_eq!(
-                    messages[0]["content"],
-                    "Original\n\nAdditional\n\nNew state"
+                    roles,
+                    [
+                        "system",
+                        "user",
+                        "system",
+                        "user",
+                        "user",
+                        "system",
+                        "assistant",
+                        "user"
+                    ]
                 );
+                assert_eq!(messages[0]["content"], leading);
+                assert_eq!(messages[2]["content"], update);
+                assert_eq!(messages[4]["content"], "Continue");
+                assert_eq!(messages[5]["content"], model_update);
+                assert_eq!(messages[6]["content"], "fixture answer");
+                assert_eq!(messages[7]["content"], "After reopening");
             }
             assert_eq!(std::fs::read_to_string(&source).unwrap(), journal);
         }
@@ -10269,6 +10584,96 @@ fn bare_model_patterns_search_provider_catalogs_before_local_model_fallback() {
         ),
         "{stderr}"
     );
+}
+
+#[test]
+fn qualified_model_uses_the_explicit_authorization_on_its_own_route() {
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let host = format!("http://{}", listener.local_addr().unwrap());
+    let models = json!({"providers":{"relay":{
+        "api":"openai-completions", "baseUrl":format!("{host}/primary/v1"),
+        "models":[
+            {"id":"query-saved"},
+            {"id":"query-header", "rank":-20, "baseUrl":format!("{host}/second/v1"),
+                "headers":{"Authorization":"Bearer fixture-route"}}
+        ]
+    }}});
+    let keys = json!({"relay":{
+        "type":"api_key", "key":"fixture-primary",
+        "endpoint":format!("{host}/primary/v1/chat/completions")
+    }});
+    std::fs::write(root.path().join("models.json"), models.to_string()).unwrap();
+    std::fs::write(root.path().join("auth.json"), keys.to_string()).unwrap();
+
+    let server = std::thread::spawn(move || {
+        handle_proxy_requests(listener, |mut socket, mut reader, first| {
+            if !first.starts_with("POST ") {
+                socket
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .unwrap();
+                return None;
+            }
+            let mut authorization = Vec::new();
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("authorization") {
+                        authorization.push(value.trim().to_owned());
+                    } else if name.eq_ignore_ascii_case("content-length") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let events = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"fixture answer\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}",
+                events.len()
+            ).unwrap();
+            Some((
+                first,
+                authorization,
+                serde_json::from_slice::<Value>(&body).unwrap(),
+            ))
+        })
+    });
+    let output = isolated_cli_command(root.path())
+        .args([
+            "--offline",
+            "--no-session",
+            "--no-trust",
+            "--no-mcp",
+            "--no-extensions",
+            "--no-tools",
+            "--model",
+            "relay/query",
+            "--print",
+            "question",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let (first, authorization, body) = server.join().unwrap();
+    assert!(
+        first.starts_with("POST /second/v1/chat/completions "),
+        "{first}"
+    );
+    assert_eq!(authorization, ["Bearer fixture-route"]);
+    assert_eq!(body["model"], "query-header");
 }
 
 #[test]

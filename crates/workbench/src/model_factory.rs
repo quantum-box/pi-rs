@@ -1,4 +1,5 @@
 //! Explicit native provider clients for hosts that own endpoints and credentials.
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use pi_rs::{
@@ -56,6 +57,21 @@ pub struct NativeModelDefinition<'a> {
     pub info: Option<CatalogModelInfo>,
 }
 
+/// A model whose exact provider and endpoint have no binding in the factory's
+/// credential snapshot. The endpoint and provider authentication are unchecked.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MissingModelCredential {
+    pub provider: String,
+    pub model: String,
+}
+
+/// Locally constructed clients and models missing an exact credential binding.
+pub struct ModelCatalogAvailability {
+    pub ready: ModelCatalog,
+    /// Entries appear in the order supplied by the caller.
+    pub missing_credentials: Vec<MissingModelCredential>,
+}
+
 /// Construct clients only from the immutable credentials supplied by the host.
 /// This does not discover credentials or models, run commands, refresh OAuth,
 /// select endpoints, or perform network requests during creation.
@@ -79,13 +95,63 @@ impl ModelClientFactory {
         let mut catalog = ModelCatalogBuilder::new();
         for definition in definitions {
             let client = self.client(definition.api, definition.provider, definition.endpoint)?;
-            if let Some(info) = definition.info {
-                catalog.register_with_info(definition.provider, definition.model, client, info)?;
-            } else {
-                catalog.register(definition.provider, definition.model, client)?;
-            }
+            register_catalog_definition(&mut catalog, definition, client)?;
         }
         Ok(catalog.build())
+    }
+
+    /// Build an opt-in model picker snapshot from host-supplied definitions.
+    ///
+    /// Empty fields and duplicate provider/model identities fail the build,
+    /// including for models missing credentials. Missing entries indicate an
+    /// absent exact provider/endpoint binding. Bound routes use the normal
+    /// client validation and propagate its errors. Construction uses explicit
+    /// inputs and does not read environment settings or contact providers.
+    pub fn catalog_availability<'a>(
+        &self,
+        definitions: impl IntoIterator<Item = NativeModelDefinition<'a>>,
+    ) -> Result<ModelCatalogAvailability> {
+        let definitions: Vec<_> = definitions.into_iter().collect();
+        let mut identities = BTreeSet::new();
+        for definition in &definitions {
+            if definition.provider.trim().is_empty() || definition.model.trim().is_empty() {
+                return Err(Error::Config("provider or model name is empty".into()));
+            }
+            if definition.endpoint.trim().is_empty() {
+                return Err(Error::Config("model endpoint is empty".into()));
+            }
+            if !identities.insert((definition.provider, definition.model)) {
+                return Err(Error::Config(
+                    "duplicate provider and model identity".into(),
+                ));
+            }
+        }
+
+        let mut ready = ModelCatalogBuilder::new();
+        let mut missing_credentials = Vec::new();
+        for definition in definitions {
+            let NativeModelDefinition {
+                api,
+                provider,
+                endpoint,
+                ..
+            } = definition;
+            if !self.has_credential(provider, endpoint) {
+                missing_credentials.push(MissingModelCredential {
+                    provider: provider.to_owned(),
+                    model: definition.model.to_owned(),
+                });
+                continue;
+            }
+            let client = self
+                .route_client_without_environment(api, provider, endpoint)?
+                .model();
+            register_catalog_definition(&mut ready, definition, client)?;
+        }
+        Ok(ModelCatalogAvailability {
+            ready: ready.build(),
+            missing_credentials,
+        })
     }
 
     /// Construct a client for an exact registered provider and endpoint.
@@ -147,6 +213,24 @@ impl ModelClientFactory {
                 endpoint,
                 &bedrock_endpoint_region(endpoint)?,
             )?))),
+        }
+    }
+
+    pub(crate) fn route_client_without_environment(
+        &self,
+        api: NativeModelApi,
+        provider: &str,
+        endpoint: &str,
+    ) -> Result<NativeRouteClient> {
+        match api {
+            NativeModelApi::OpenAiChat => {
+                Ok(NativeRouteClient::Chat(Arc::new(self.chat_client_using(
+                    provider,
+                    endpoint,
+                    pi_rs::ollama::Ollama::new_without_environment,
+                )?)))
+            }
+            _ => self.route_client(api, provider, endpoint),
         }
     }
 
@@ -276,12 +360,19 @@ impl ModelClientFactory {
     /// provider/model compatibility before adding it to a catalog. Defaults do
     /// not infer Pi provider profiles or enable native endpoint probes.
     pub fn chat_client(&self, provider: &str, endpoint: &str) -> Result<pi_rs::ollama::Ollama> {
+        self.chat_client_using(provider, endpoint, pi_rs::ollama::Ollama::new)
+    }
+
+    fn chat_client_using(
+        &self,
+        provider: &str,
+        endpoint: &str,
+        construct: fn(&str, Option<String>) -> Result<pi_rs::ollama::Ollama>,
+    ) -> Result<pi_rs::ollama::Ollama> {
         let credential = self.credential(provider, endpoint)?;
-        Ok(
-            pi_rs::ollama::Ollama::new(endpoint, Some(credential.secret().to_owned()))?
-                .with_provider(provider)
-                .with_native_probes(false),
-        )
+        Ok(construct(endpoint, Some(credential.secret().to_owned()))?
+            .with_provider(provider)
+            .with_native_probes(false))
     }
 
     /// Construct a typed unauthenticated chat client only when the host
@@ -309,6 +400,19 @@ impl ModelClientFactory {
         catalog.register(provider, model, client)?;
         Ok(())
     }
+}
+
+fn register_catalog_definition(
+    catalog: &mut ModelCatalogBuilder,
+    definition: NativeModelDefinition<'_>,
+    client: Arc<dyn Model>,
+) -> Result<()> {
+    if let Some(info) = definition.info {
+        catalog.register_with_info(definition.provider, definition.model, client, info)?;
+    } else {
+        catalog.register(definition.provider, definition.model, client)?;
+    }
+    Ok(())
 }
 
 /// The generic catalog route has no separate region field. Read the region

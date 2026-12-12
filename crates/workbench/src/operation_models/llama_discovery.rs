@@ -1258,7 +1258,7 @@ mod tests {
 
     #[tokio::test]
     async fn live_model_preparation_preserves_router_thinking_until_fresh_discovery() {
-        use crate::{Cli, model_profiles::Profiles, thinking};
+        use crate::{Cli, ModelChangeMode, model_profiles::Profiles, thinking};
         use TemplateFixture::*;
         use clap::Parser;
 
@@ -1319,20 +1319,25 @@ mod tests {
         let (scope, revision, models) = refresh(None).await;
         assert_eq!(models["chat"].thinking.template_reasoning, None);
         args.llama_chat_catalog = Some(catalog(scope, revision, models));
-        let select = |provider, model: &str, requested: &str, live| {
+        let select = |provider, model: &str, requested: &str, mode| {
             args.prepare_model_change(
                 provider,
                 model.into(),
                 Some(requested.into()),
                 pi_rs::ModelSelectSource::Set,
-                live,
+                mode,
             )
             .unwrap()
         };
-        let idle = select(provider.clone(), "chat", "high", false);
+        let idle = select(
+            provider.clone(),
+            "chat",
+            "high",
+            ModelChangeMode::IdleWithFreshCatalog,
+        );
         assert_eq!(idle.thinking.as_deref(), Some("off"));
-        let mut live = select(provider.clone(), "chat", "high", true);
-        let mut off = select(provider.clone(), "chat", "off", true);
+        let mut live = select(provider.clone(), "chat", "high", ModelChangeMode::Live);
+        let mut off = select(provider.clone(), "chat", "off", ModelChangeMode::Live);
         assert_eq!(live.thinking.as_deref(), Some("high"));
         for selected in [&live, &off] {
             assert_eq!(
@@ -1355,7 +1360,7 @@ mod tests {
         assert_eq!(off.thinking.as_deref(), Some("off"));
 
         let other = args.model_profiles.provider("fixture-origin").unwrap();
-        let selected = select(other.clone(), "plain", "high", true);
+        let selected = select(other.clone(), "plain", "high", ModelChangeMode::Live);
         assert_eq!(selected.thinking.as_deref(), Some("off"));
         let other_endpoint = selected.model_endpoint_for(&other, Some("plain"));
         assert_eq!(

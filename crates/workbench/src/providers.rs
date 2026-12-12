@@ -3,7 +3,7 @@ use futures_util::StreamExt;
 use std::collections::BTreeMap;
 
 use pi_rs::anthropic::Anthropic;
-use pi_rs::google::Google;
+use pi_rs::google::{AI_ULTRA_PROVIDER_ID, AI_ULTRA_PROVIDER_NAME, Google};
 use pi_rs::ollama::{LlamaTemplateThinking, ModelDetails, Ollama};
 use pi_rs::{CacheRetention, Error, Model, ModelRequest, ModelStream, Result};
 use reqwest::header::HeaderMap;
@@ -18,11 +18,13 @@ enum RequestAuth {
     Automatic,
     Bearer,
     HeaderBearer,
+    GoogleAiUltra,
 }
 
 impl RequestAuth {
     fn for_credential(credential: Option<&Credential>) -> Self {
         match credential {
+            Some(Credential::GoogleAiUltra) => Self::GoogleAiUltra,
             Some(Credential::Bearer(_)) => Self::HeaderBearer,
             Some(credential) if credential.is_bearer() => Self::Bearer,
             _ => Self::Automatic,
@@ -54,6 +56,7 @@ pub(super) enum Adapter {
     Anthropic,
     Google,
     GoogleVertex,
+    GoogleInteractions,
     Bedrock,
     PiMessages,
 }
@@ -69,6 +72,7 @@ impl Adapter {
             "anthropic-messages" => Some(Self::Anthropic),
             "google-generative-ai" => Some(Self::Google),
             "google-vertex" => Some(Self::GoogleVertex),
+            "google-interactions" => Some(Self::GoogleInteractions),
             "bedrock-converse-stream" => Some(Self::Bedrock),
             "pi-messages" => Some(Self::PiMessages),
             _ => None,
@@ -85,6 +89,7 @@ impl Adapter {
             Self::Anthropic => "anthropic-messages",
             Self::Google => "google-generative-ai",
             Self::GoogleVertex => "google-vertex",
+            Self::GoogleInteractions => "google-interactions",
             Self::Bedrock => "bedrock-converse-stream",
             Self::PiMessages => "pi-messages",
         }
@@ -119,6 +124,26 @@ impl Provider {
         }
     }
 
+    pub fn google_ai_ultra() -> Self {
+        Self::Custom {
+            id: Arc::from(AI_ULTRA_PROVIDER_ID),
+            adapter: Adapter::GoogleInteractions,
+        }
+    }
+
+    pub fn is_google_ai_ultra(&self) -> bool {
+        self.id() == AI_ULTRA_PROVIDER_ID
+    }
+
+    pub fn check_google_ai_ultra_route(&self, adapter: Adapter, endpoint: &str) -> Result<()> {
+        if adapter != Adapter::GoogleInteractions || endpoint != self.default_endpoint() {
+            return Err(Error::Config(
+                "Google AI Ultra requires the official Google Interactions endpoint".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn api(&self) -> &'static str {
         self.adapter().api()
     }
@@ -148,6 +173,7 @@ impl Provider {
             "fireworks" => "Fireworks",
             "github-copilot" => "GitHub Copilot",
             "google" => "Google",
+            AI_ULTRA_PROVIDER_ID => AI_ULTRA_PROVIDER_NAME,
             "google-vertex" => "Google Vertex AI",
             "groq" => "Groq",
             "huggingface" => "Hugging Face",
@@ -205,6 +231,9 @@ impl Provider {
             Self::Bedrock => "",
             Self::Radius => super::radius_auth::DEFAULT_MODEL_ENDPOINT,
             Self::Custom { id, .. } => {
+                if self.is_google_ai_ultra() {
+                    return pi_rs::google::DEFAULT_ENDPOINT;
+                }
                 if id.as_ref() == "openai-chatgpt" {
                     return pi_rs::openai::DEFAULT_ENDPOINT;
                 }
@@ -253,6 +282,16 @@ impl Provider {
         )
     }
 
+    pub(super) fn required_chat_key_env(&self, endpoint: &str) -> Option<&'static str> {
+        let builtin = super::builtin_chat::find(self.id())?;
+        (builtin.is_default_endpoint(endpoint)
+            || (self.id() == "cloudflare-ai-gateway"
+                && super::cloudflare_gateway::Route::is_endpoint(endpoint))
+            || (self.id() == "cloudflare-workers-ai"
+                && super::model_profiles::cloudflare_workers_chat_account(endpoint).is_some()))
+        .then(|| builtin.env())
+    }
+
     fn connect_prechecked(
         &self,
         adapter: Adapter,
@@ -261,6 +300,20 @@ impl Provider {
         auth: RequestAuth,
         radius_checked: bool,
     ) -> Result<Client> {
+        if self.is_google_ai_ultra() {
+            self.check_google_ai_ultra_route(adapter, endpoint)?;
+            let token = token
+                .filter(|_| auth == RequestAuth::GoogleAiUltra)
+                .ok_or_else(|| {
+                    Error::Config(
+                        "sign in with /login google-ai-ultra to use Google AI Ultra".into(),
+                    )
+                })?;
+            return Ok(Client::Google(Google::new_ai_ultra(
+                &token,
+                concat!("pi-rs/", env!("CARGO_PKG_VERSION")),
+            )?));
+        }
         let missing_key = || {
             Error::Config(match self {
                 Self::Anthropic => "set ANTHROPIC_API_KEY or pass --api-key".into(),
@@ -314,17 +367,10 @@ impl Provider {
                     ));
                 }
                 if token.is_none()
-                    && let Some(builtin) = super::builtin_chat::find(self.id())
-                    && (builtin.is_default_endpoint(endpoint)
-                        || (self.id() == "cloudflare-ai-gateway"
-                            && super::cloudflare_gateway::Route::is_endpoint(endpoint))
-                        || (self.id() == "cloudflare-workers-ai"
-                            && super::model_profiles::cloudflare_workers_chat_account(endpoint)
-                                .is_some()))
+                    && let Some(variable) = self.required_chat_key_env(endpoint)
                 {
                     return Err(Error::Config(format!(
-                        "set {} or pass --api-key for {}",
-                        builtin.env(),
+                        "set {variable} or pass --api-key for {}",
                         self.id()
                     )));
                 }
@@ -356,13 +402,23 @@ impl Provider {
                 }
                 Ok(Client::Anthropic(client))
             }
-            Adapter::Google | Adapter::GoogleVertex => {
+            Adapter::Google | Adapter::GoogleVertex | Adapter::GoogleInteractions => {
                 let token = token.ok_or_else(missing_key)?;
                 let mut client = Google::new(endpoint, &token)?;
                 if adapter == Adapter::GoogleVertex {
                     client = client.with_vertex(auth != RequestAuth::Automatic)?;
+                } else if adapter == Adapter::GoogleInteractions {
+                    if auth != RequestAuth::Automatic {
+                        return Err(Error::Config(
+                            "Workbench Google Interactions requires a Gemini API key".into(),
+                        ));
+                    }
+                    // Interactions binds replay to the canonical POST URL in the adapter.
+                    client = client
+                        .with_interactions(false)?
+                        .with_provider(self.id(), self.id());
                 }
-                if self != &Self::Google {
+                if self != &Self::Google && adapter != Adapter::GoogleInteractions {
                     client = client.with_provider(self.id(), self.replay_scope(adapter, endpoint));
                 }
                 Ok(Client::Google(client))
@@ -435,8 +491,19 @@ impl Deferred {
         self.estimator
             .get_or_init(|| {
                 let credential = (self.adapter != Adapter::Bedrock).then(|| "estimate".into());
-                self.provider
-                    .connect(self.adapter, &self.endpoint, credential, false)
+                let client = if self.provider.is_google_ai_ultra() {
+                    self.provider.connect_prechecked(
+                        self.adapter,
+                        &self.endpoint,
+                        credential,
+                        RequestAuth::GoogleAiUltra,
+                        false,
+                    )
+                } else {
+                    self.provider
+                        .connect(self.adapter, &self.endpoint, credential, false)
+                };
+                client
                     .and_then(|client| match &self.options {
                         Some((args, reported)) => client.with_model_options(args, *reported),
                         None => Ok(client),
@@ -591,6 +658,10 @@ impl Deferred {
     }
 
     async fn connect_at(&self, auth_path: &std::path::Path) -> Result<(Client, HeaderMap)> {
+        if self.provider.is_google_ai_ultra() {
+            self.provider
+                .check_google_ai_ultra_route(self.adapter, &self.endpoint)?;
+        }
         let mut endpoint = self.endpoint.clone();
         let token = match &self.credential {
             Some(Credential::BedrockProfile(_) | Credential::BedrockChain) => None,
@@ -623,6 +694,14 @@ impl Deferred {
                         .await?;
                 endpoint = super::copilot_auth::routed_endpoint(&endpoint, &credential)?;
                 Some(credential.access)
+            }
+            Some(Credential::GoogleAiUltra) if self.provider.is_google_ai_ultra() => {
+                Some(super::google_ai_ultra_auth::access(auth_path, false).await?)
+            }
+            Some(Credential::GoogleAiUltra) => {
+                return Err(Error::Config(
+                    "Google AI Ultra credentials require the Google AI Ultra provider".into(),
+                ));
             }
             Some(Credential::Kimi) if self.http_settings.is_some() => Some(
                 super::kimi_auth::access(
@@ -803,11 +882,8 @@ impl Client {
 
     pub fn supports_prepared_tool_dispatch(&self) -> bool {
         match self {
-            Self::OpenAi(_)
-            | Self::Ollama(_)
-            | Self::Google(_)
-            | Self::Anthropic(_)
-            | Self::Bedrock(_) => true,
+            Self::OpenAi(_) | Self::Ollama(_) | Self::Anthropic(_) | Self::Bedrock(_) => true,
+            Self::Google(client) => !client.uses_interactions(),
             Self::Deferred(client) => matches!(
                 client.adapter,
                 Adapter::OpenAiResponses
@@ -1249,6 +1325,18 @@ impl Client {
                         .await
                 }
             }
+            Self::Google(client) if client.uses_interactions() => {
+                client
+                    .clone()
+                    .with_default_headers(defaults)
+                    .stream_detailed_in_session_with_identity(
+                        uuid::Uuid::nil(),
+                        uuid::Uuid::nil(),
+                        session_cache_key.unwrap_or_default(),
+                        request,
+                    )
+                    .await
+            }
             Self::Deferred(client) => {
                 if client.observed {
                     super::output(json!({"type":"model_progress","stage":"resolving_credentials"}));
@@ -1307,7 +1395,7 @@ impl Client {
                     context,
                 )?))
             }
-            Self::Google(client) => Ok(Some(
+            Self::Google(client) if !client.uses_interactions() => Ok(Some(
                 client
                     .clone()
                     .with_default_headers(defaults)
@@ -1724,6 +1812,30 @@ impl Client {
                     }
                 }
                 Self::Anthropic(client)
+            }
+            Self::Google(client) if client.uses_interactions() => {
+                let metadata = args.model_profiles.model(&args.provider, &args.model);
+                let levels = metadata
+                    .as_ref()
+                    .and_then(|model| model.levels(Adapter::GoogleInteractions));
+                let selected = levels.as_ref().map_or(thinking, |levels| {
+                    Some(super::thinking::clamp(thinking.unwrap_or("off"), levels))
+                });
+                let mapped = selected.filter(|level| *level != "off").map(|level| {
+                    metadata
+                        .as_ref()
+                        .and_then(|model| model.mapped_effort(level))
+                        .flatten()
+                        .unwrap_or(level)
+                        .to_ascii_lowercase()
+                });
+                Self::Google(
+                    client
+                        .with_thinking(mapped.as_deref())
+                        .with_reasoning_support(
+                            metadata.as_ref().and_then(|model| model.reasoning),
+                        ),
+                )
             }
             Self::Google(client) => {
                 let metadata = args.model_profiles.model(&args.provider, &args.model);
@@ -2482,6 +2594,7 @@ mod contention_tests {
                 .with_model_options(&args, false)
                 .unwrap();
                 let workbench = super::super::image_policy::WorkbenchModel {
+                    prompt_models: None,
                     strict_policy: Some(Arc::new(super::super::image_policy::FinalStrictPolicy {
                         profiles: args.model_profiles.clone(),
                         provider: args.provider.clone(),
@@ -2625,6 +2738,7 @@ mod contention_tests {
         assert!(legacy.context_identity().is_some());
         assert_eq!(current.context_identity(), legacy.context_identity());
         let wrap = |client| super::super::image_policy::WorkbenchModel {
+            prompt_models: None,
             strict_policy: None,
             client,
             block_images: false,
@@ -2771,6 +2885,7 @@ mod contention_tests {
                 .with_model_options(&args, false)
                 .unwrap();
                 let model = super::super::image_policy::WorkbenchModel {
+                    prompt_models: None,
                     strict_policy: None,
                     client,
                     block_images: false,
@@ -2972,6 +3087,7 @@ mod contention_tests {
                 client
             };
             let model = super::super::image_policy::WorkbenchModel {
+                prompt_models: None,
                 strict_policy: None,
                 client: client.clone(),
                 block_images: true,
@@ -3136,6 +3252,7 @@ mod contention_tests {
                     .unwrap()
                     .with_context_probes(false);
                     let model = super::super::image_policy::WorkbenchModel {
+                        prompt_models: None,
                         strict_policy: None,
                         client,
                         block_images: false,
@@ -3284,6 +3401,7 @@ mod contention_tests {
                 .unwrap()
                 .with_context_probes(false);
                 let model = super::super::image_policy::WorkbenchModel {
+                    prompt_models: None,
                     strict_policy: None,
                     client,
                     block_images: false,
@@ -3529,6 +3647,7 @@ mod contention_tests {
             .unwrap();
             let direct_client = client.clone();
             let model = super::super::image_policy::WorkbenchModel {
+                prompt_models: None,
                 strict_policy: None,
                 client,
                 block_images: true,
@@ -3705,6 +3824,7 @@ mod contention_tests {
             .unwrap();
             let direct_client = client.clone();
             let model = super::super::image_policy::WorkbenchModel {
+                prompt_models: None,
                 strict_policy: None,
                 client,
                 block_images: true,
@@ -3893,6 +4013,7 @@ mod contention_tests {
             .unwrap();
             let direct_client = client.clone();
             let model = super::super::image_policy::WorkbenchModel {
+                prompt_models: None,
                 strict_policy: None,
                 client,
                 block_images: true,
@@ -4117,6 +4238,7 @@ mod contention_tests {
             .unwrap();
             let direct_client = client.clone();
             let model = super::super::image_policy::WorkbenchModel {
+                prompt_models: None,
                 strict_policy: None,
                 client,
                 block_images: true,
@@ -4360,6 +4482,7 @@ mod contention_tests {
                 .is_none()
         );
         let model = super::super::image_policy::WorkbenchModel {
+            prompt_models: None,
             strict_policy: None,
             client,
             block_images: false,
@@ -5280,6 +5403,7 @@ mod estimation_tests {
                 .with_model_options(&args, false)
                 .unwrap();
             let routed = super::super::image_policy::WorkbenchModel {
+                prompt_models: None,
                 strict_policy: None,
                 client,
                 block_images: false,
@@ -5452,6 +5576,7 @@ mod estimation_tests {
             .with_model_options(&args, false)
             .unwrap();
             let model = super::super::image_policy::WorkbenchModel {
+                prompt_models: None,
                 strict_policy: None,
                 client,
                 block_images: false,
@@ -5478,6 +5603,171 @@ mod estimation_tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn google_interactions_profile_dispatches_without_discovery_or_strict_tools() {
+        let profiles = super::super::model_profiles::Profiles::parse(&json!({
+            "providers":{"interactions-fixture":{
+                "api":"google-interactions", "baseUrl":"http://127.0.0.1:9",
+                "models":[{"id":"gemini-4-hydrogen","reasoning":true,
+                    "thinkingLevelMap":{"low":"low","xhigh":"xhigh"}}]
+            }}
+        }))
+        .unwrap();
+        let provider = profiles.provider("interactions-fixture").unwrap();
+        let adapter = profiles.model_adapter(&provider, "gemini-4-hydrogen");
+        assert_eq!(adapter, Adapter::GoogleInteractions);
+        let endpoint = profiles
+            .model_endpoint(&provider, "gemini-4-hydrogen")
+            .unwrap_or_else(|| profiles.endpoint(&provider));
+        assert_eq!(endpoint, "http://127.0.0.1:9/v1beta");
+        let client = provider
+            .connect(adapter, endpoint, Some("fixture-key".into()), false)
+            .unwrap();
+        assert!(matches!(&client, Client::Google(model) if model.uses_interactions()));
+        assert!(!client.supports_prepared_tool_dispatch());
+        assert!(
+            provider
+                .connect(adapter, endpoint, Some("fixture-token".into()), true)
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn google_interactions_workbench_emits_tool_end_before_completion() {
+        use pi_rs::{ModelToolCallUpdate, SessionBuilder};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1beta///", listener.local_addr().unwrap());
+        let (allow_completion, completion_allowed) = tokio::sync::oneshot::channel();
+        let server = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).await.unwrap();
+            assert_eq!(line.trim(), "POST /v1beta/interactions HTTP/1.1");
+            let mut length = None;
+            loop {
+                line.clear();
+                assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = Some(value.trim().parse().unwrap());
+                }
+            }
+            let mut body = vec![0; length.unwrap()];
+            socket.read_exact(&mut body).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["generation_config"]["thinking_level"], "low");
+            let steps = [
+                json!({"event_type":"step.start","index":3,"step":{"type":"thought"}}),
+                json!({"event_type":"step.stop","index":3}),
+                json!({"event_type":"step.start","index":8,"step":{"type":"model_output"}}),
+                json!({"event_type":"step.delta","index":8,"delta":{"type":"text","text":"Ready."}}),
+                json!({"event_type":"step.stop","index":8}),
+                json!({"event_type":"step.start","index":15,"step":{"type":"function_call","id":"fixture-call","name":"read","arguments":{}}}),
+                json!({"event_type":"step.delta","index":15,"delta":{"type":"arguments_delta","arguments":r#"{"path":"a"}"#}}),
+                json!({"event_type":"step.stop","index":15}),
+            ].into_iter().map(|step| format!("data: {step}\n\n")).collect::<String>();
+            let terminal = format!(
+                "data: {}\n\n",
+                json!({
+                    "event_type":"interaction.completed","interaction":{"status":"incomplete"}
+                })
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{steps}",
+                steps.len() + terminal.len()
+            );
+            socket
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
+            completion_allowed.await.unwrap();
+            socket
+                .get_mut()
+                .write_all(terminal.as_bytes())
+                .await
+                .unwrap();
+        };
+
+        let mut args = super::super::Cli::parse_from(["pi"]);
+        args.model_profiles = super::super::model_profiles::Profiles::parse(&json!({
+            "providers":{"interactions-fixture":{"api":"google-interactions","baseUrl":base,
+                "models":[{"id":"gemini-4-hydrogen","thinkingLevelMap":{"low":"low","high":"high"}}]
+            }}
+        }))
+        .unwrap();
+        args.provider = args
+            .model_profiles
+            .provider("interactions-fixture")
+            .unwrap();
+        args.model = "gemini-4-hydrogen".into();
+        // A partial map inherits the pinned bounds. A stale cached level must not escape them.
+        args.thinking_profile = Some((args.model.clone(), vec!["minimal".into()], Some(true)));
+        assert_eq!(
+            super::super::thinking::available(&mut args),
+            ["low", "medium", "high", "xhigh"]
+        );
+        args.thinking = Some("minimal".into());
+        let endpoint = args.model_profiles.endpoint(&args.provider);
+        let client = args
+            .provider
+            .connect(
+                Adapter::GoogleInteractions,
+                endpoint,
+                Some("fixture-key".into()),
+                false,
+            )
+            .unwrap()
+            .with_model_options(&args, false)
+            .unwrap();
+        let model = super::super::image_policy::WorkbenchModel {
+            prompt_models: None,
+            strict_policy: None,
+            client,
+            block_images: false,
+            supports_images: None,
+            session_affinity: &[],
+            price: None,
+        };
+        let mut session = SessionBuilder::new(Arc::new(model), &args.model)
+            .in_memory()
+            .unwrap();
+        let mut events = session.subscribe_model_tool_calls();
+        let observe = async {
+            let start = events.recv().await.unwrap();
+            let delta = events.recv().await.unwrap();
+            let end = events.recv().await.unwrap();
+            for event in [&start, &delta, &end] {
+                assert_eq!(event.request_id, start.request_id);
+                assert_eq!((event.index, event.content_index), (0, 2));
+            }
+            assert!(
+                matches!(&start.update, ModelToolCallUpdate::Start { id, name }
+                if id == "fixture-call" && name == "read")
+            );
+            assert!(
+                matches!(&delta.update, ModelToolCallUpdate::Delta { arguments, .. }
+                if arguments == r#"{"path":"a"}"#)
+            );
+            assert!(matches!(&end.update, ModelToolCallUpdate::End { call }
+                if call.id == "fixture-call" && call.arguments == r#"{"path":"a"}"#));
+            allow_completion.send(()).unwrap();
+        };
+        let (answer, _, _) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(session.prompt("Test"), server, observe)
+        })
+        .await
+        .unwrap();
+        assert_eq!(answer.unwrap(), "Ready.");
     }
 
     #[tokio::test]
@@ -5907,6 +6197,7 @@ mod estimation_tests {
             };
             let model = MeasuredFixture {
                 wrapped: super::super::image_policy::WorkbenchModel {
+                    prompt_models: None,
                     strict_policy: None,
                     client,
                     block_images: false,
@@ -6048,6 +6339,7 @@ mod estimation_tests {
                 .with_headers(headers),
         );
         let model = super::super::image_policy::WorkbenchModel {
+            prompt_models: None,
             strict_policy: None,
             client,
             block_images: false,
@@ -6190,6 +6482,7 @@ mod estimation_tests {
         )
         .with_context_probes(false);
         let model = super::super::image_policy::WorkbenchModel {
+            prompt_models: None,
             strict_policy: None,
             client,
             block_images: false,
@@ -6456,6 +6749,7 @@ mod bedrock_tests {
                     pi_rs::Registry::default()
                 };
                 let model = super::super::image_policy::WorkbenchModel {
+                    prompt_models: None,
                     strict_policy: None,
                     client: client.clone(),
                     block_images: false,
@@ -7011,6 +7305,7 @@ mod final_model_strict_tests {
                                 .with_model_options(&args, false)
                                 .unwrap();
                                 let model = super::super::image_policy::WorkbenchModel {
+                                    prompt_models: None,
                                     strict_policy: Some(Arc::new(
                                         super::super::image_policy::FinalStrictPolicy {
                                             profiles: args.model_profiles.clone(),
@@ -7303,6 +7598,7 @@ mod final_model_hook_tests {
         .with_model_options(&args, false)
         .unwrap();
         let model = super::super::image_policy::WorkbenchModel {
+            prompt_models: None,
             strict_policy: Some(Arc::new(super::super::image_policy::FinalStrictPolicy {
                 profiles: args.model_profiles.clone(),
                 provider: args.provider.clone(),
@@ -7482,6 +7778,7 @@ mod final_model_hook_tests {
             .with_model_options(&args, false)
             .unwrap();
             let model = super::super::image_policy::WorkbenchModel {
+                prompt_models: None,
                 strict_policy: Some(Arc::new(super::super::image_policy::FinalStrictPolicy {
                     profiles: args.model_profiles.clone(),
                     provider: args.provider.clone(),

@@ -2021,14 +2021,18 @@ fn command_cancellable(
                 })?
                 .ok_or_else(not_found)?
             };
-            if let Some(catalog) = llama_chat {
+            let mode = if let Some(catalog) = llama_chat {
                 args.llama_chat_catalog = Some(catalog);
-            }
-            args.change_model(
+                crate::ModelChangeMode::IdleWithFreshCatalog
+            } else {
+                crate::ModelChangeMode::Idle
+            };
+            args.change_model_in_mode(
                 provider,
                 model.to_owned(),
                 None,
                 pi_rs::ModelSelectSource::Set,
+                mode,
             )?;
             Ok(Some(value))
         }
@@ -2226,11 +2230,7 @@ pub(super) fn snapshot_response(
             }
             Ok(result)
         }
-        "get_fork_messages" => {
-            let entries = super::rpc_entries::Entries::new(session);
-            entries.ensure_valid()?;
-            Ok(entries.fork_messages())
-        }
+        "get_fork_messages" => super::rpc_entries::fork_messages(session),
         "get_last_assistant_text" => Ok(session
             .last_assistant_text()
             .map_or_else(|| json!({}), |text| json!({"text":text}))),

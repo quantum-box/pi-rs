@@ -45,6 +45,45 @@ fn gate_waits_for_delayed_bytes_even_if_accepted_socket_was_nonblocking() {
     reader.join().unwrap();
 }
 
+// Existing PTY scenarios start after the first-run experience. An explicit
+// setting in a fixture still controls what the application shows.
+trait TerminalFixtureCommand {
+    fn spawn_with_intro_seen(&mut self) -> std::io::Result<Child>;
+}
+
+impl TerminalFixtureCommand for Command {
+    fn spawn_with_intro_seen(&mut self) -> std::io::Result<Child> {
+        set_fixture_intro_seen(self)?;
+        self.spawn()
+    }
+}
+
+fn set_fixture_intro_seen(command: &Command) -> std::io::Result<()> {
+    let Some(home) = command
+        .get_envs()
+        .find_map(|(name, value)| (name == "PI_RS_HOME").then_some(value).flatten())
+    else {
+        return Ok(());
+    };
+    let home = std::path::Path::new(home);
+    let path = home.join("settings.json");
+    let mut settings: serde_json::Map<String, serde_json::Value> = match std::fs::read(&path) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(settings) => settings,
+            // A fixture may deliberately preconfigure an invalid settings file.
+            Err(_) => return Ok(()),
+        },
+        Err(error) if error.kind() == ErrorKind::NotFound => serde_json::Map::new(),
+        Err(error) => return Err(error),
+    };
+    if !settings.contains_key("radiusIntroShown") {
+        settings.insert("radiusIntroShown".into(), true.into());
+        std::fs::create_dir_all(home)?;
+        std::fs::write(path, serde_json::to_vec(&settings)?)?;
+    }
+    Ok(())
+}
+
 struct Process(Child);
 impl Drop for Process {
     fn drop(&mut self) {
@@ -78,10 +117,14 @@ impl Drop for BoundedProcess {
     }
 }
 
-fn settings_row_shows(text: &str, label: &str, value: &str) -> bool {
+fn strip_sgr(text: &str) -> std::borrow::Cow<'_, str> {
     static COLORS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let colors = COLORS.get_or_init(|| regex::Regex::new(r"\x1b\[[0-9;]*m").unwrap());
-    let text = colors.replace_all(text, "");
+    colors.replace_all(text, "")
+}
+
+fn settings_row_shows(text: &str, label: &str, value: &str) -> bool {
+    let text = strip_sgr(text);
     text.match_indices(label).any(|(index, _)| {
         let tail = &text[index + label.len()..];
         tail.starts_with(' ')
@@ -425,7 +468,7 @@ fn terminal_streams_live_output_after_rejecting_prestart_summary() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
@@ -435,6 +478,170 @@ fn terminal_streams_live_output_after_rejecting_prestart_summary() {
         text.contains("Live output from the turn.")
     });
     release.send(()).unwrap();
+    server.join().unwrap();
+}
+
+fn regular_scrollback_streams_text_and_repairs_reclassified_markdown() {
+    const HEAD: &str = "SCROLLBACKMARKBEGIN";
+    const FIRST_TAIL: &str = "SCROLLBACKMARKVISIBLE";
+    const SECOND_TAIL: &str = "SCROLLBACKMARKRESOLVED";
+    const FINAL_TAIL: &str = "SCROLLBACKMARKCOMPLETE";
+
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    std::fs::write(
+        home.join("models.json"),
+        serde_json::json!({"providers":{"scroll-provider":{
+            "api":"openai-completions", "baseUrl":endpoint, "apiKey":"fixture",
+            "models":[{"id":"scroll-model","contextWindow":8192,"maxTokens":512}]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        home.join("settings.json"),
+        r#"{"showChangelog":false,"terminal":{"clearOnShrink":true}}"#,
+    )
+    .unwrap();
+    let (advance, gate) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut socket = loop {
+            match listener.accept() {
+                Ok((socket, _)) => break socket,
+                Err(error)
+                    if error.kind() == ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("waiting for scrollback fixture request: {error}"),
+            }
+        };
+        prepare_gate(&socket);
+        let mut request = BufReader::new(&socket);
+        let mut line = String::new();
+        request.read_line(&mut line).unwrap();
+        assert!(line.starts_with("POST /v1/chat/completions "));
+        let mut length = None;
+        loop {
+            line.clear();
+            assert_ne!(request.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                length = Some(value.trim().parse().unwrap());
+            }
+        }
+        let mut body = vec![0; length.unwrap()];
+        request.read_exact(&mut body).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["model"],
+            "scroll-model"
+        );
+
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+        let send = |socket: &mut std::net::TcpStream, content: &str| {
+            let chunk = serde_json::json!({
+                "choices":[{"index":0,"delta":{"content":content},"finish_reason":null}]
+            });
+            write!(socket, "data: {chunk}\n\n").unwrap();
+            socket.flush().unwrap();
+        };
+        let paragraphs = (0..20)
+            .map(|i| format!("Terminal paragraph {i}\n\n"))
+            .collect::<String>();
+        send(
+            &mut socket,
+            &format!("[{HEAD}][fixture]\n\n{paragraphs}{FIRST_TAIL}"),
+        );
+        gate.recv_timeout(Duration::from_secs(15)).unwrap();
+        send(
+            &mut socket,
+            &format!("\n\n[fixture]: https://example.invalid/\n\n{SECOND_TAIL}"),
+        );
+        gate.recv_timeout(Duration::from_secs(15)).unwrap();
+        send(&mut socket, &format!("\n\n{FINAL_TAIL}"));
+        socket.write_all(b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":19,\"completion_tokens\":17}}\n\ndata: [DONE]\n\n").unwrap();
+    });
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+    command
+        .current_dir(root.path())
+        .env_clear()
+        .env("HOME", &home)
+        .env("PI_RS_HOME", &home)
+        .env("TERM", "xterm-256color")
+        .env("LANG", "en_US.UTF-8")
+        .args([
+            "--no-trust",
+            "--no-extensions",
+            "--no-tools",
+            "--no-mcp",
+            "--no-session",
+            "--provider",
+            "scroll-provider",
+            "--model",
+            "scroll-model",
+            "--tui-mode",
+            "regular",
+        ]);
+    let (mut master, _slave, _process) = spawn_child_pty_with_size(&mut command, 12, 78);
+    output_until(&mut master, |text| {
+        completed_frame(text, |frame| frame.contains("scroll-model"))
+    });
+    master.write_all(b"Render isolated scrollback.\r").unwrap();
+    output_until(&mut master, |text| {
+        completed_frame(text, |frame| {
+            if !frame.contains(FIRST_TAIL) {
+                return false;
+            }
+            assert!(completion_terminal_text(frame).contains(&format!("[{HEAD}][fixture]")));
+            assert_eq!(text.matches(HEAD).count(), 1);
+            true
+        })
+    });
+
+    advance.send(()).unwrap();
+    output_until(&mut master, |text| {
+        completed_frame(text, |frame| {
+            if !frame.contains(SECOND_TAIL) {
+                return false;
+            }
+            assert!(
+                frame.contains("\x1b[3J"),
+                "reclassified row was not rewritten"
+            );
+            assert!(frame.contains(HEAD));
+            assert!(!completion_terminal_text(frame).contains(&format!("[{HEAD}][fixture]")));
+            true
+        })
+    });
+
+    advance.send(()).unwrap();
+    output_until(&mut master, |text| {
+        assert!(
+            !text.contains(HEAD),
+            "final commit duplicated the streamed prefix"
+        );
+        assert!(
+            !text.contains("\x1b[3J"),
+            "final commit rebuilt an unchanged prefix"
+        );
+        completed_frame(text, |frame| {
+            frame.contains(FINAL_TAIL) && frame.contains("36 tokens")
+        })
+    });
     server.join().unwrap();
 }
 
@@ -663,9 +870,10 @@ fn read_terminal_until(
         }
         std::thread::sleep(Duration::from_millis(5));
     }
+    let tail = output.len().saturating_sub(8192);
     panic!(
-        "terminal did not render {expected}: {}{}",
-        String::from_utf8_lossy(&output),
+        "terminal did not render {expected}. Last output: {}{}",
+        String::from_utf8_lossy(&output[tail..]),
         diagnostic()
     );
 }
@@ -681,12 +889,236 @@ fn spawn_auth_login(root: &std::path::Path, args: &[&str]) -> (File, File, Proce
     spawn_child_pty(&mut command)
 }
 
+fn radius_intro_pty_command(home: &std::path::Path, mode: &str) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+    command
+        .current_dir(home)
+        .env_clear()
+        .env("PI_RS_HOME", home)
+        .env("TERM", "xterm-256color")
+        .args(["--tui-mode", mode, "--offline", "--no-trust", "--no-mcp"]);
+    command
+}
+
+fn radius_intro_command(home: &std::path::Path, mode: &str) -> Command {
+    let mut command = radius_intro_pty_command(home, mode);
+    command.args([
+        "--no-extensions",
+        "--provider",
+        "ollama",
+        "--model",
+        "fixture",
+        "--endpoint",
+        "http://127.0.0.1:9",
+    ]);
+    command
+}
+
+fn fixture_radius_intro_seen(home: &std::path::Path) -> bool {
+    std::fs::read(home.join("settings.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .is_some_and(|settings| settings["radiusIntroShown"] == true)
+}
+
+fn fullscreen_radius_intro_plays_once_and_can_open_the_login_picker() {
+    let home = tempfile::tempdir().unwrap();
+    {
+        let mut command = radius_intro_command(home.path(), "regular");
+        let (mut master, _slave, _child) = spawn_child_pty_with_initial_settings(&mut command);
+        output_until(&mut master, |text| text.contains("Enter to send"));
+        master.write_all(b"/radius\r").unwrap();
+        output_until(&mut master, |text| {
+            text.contains("Unknown command. Use /help.")
+        });
+        assert!(!fixture_radius_intro_seen(home.path()));
+    }
+    {
+        let mut command = radius_intro_command(home.path(), "fullscreen");
+        let (mut master, _slave, _child) = spawn_child_pty_with_initial_settings(&mut command);
+        output_until(&mut master, |text| text.contains("extends your Pi"));
+        assert!(fixture_radius_intro_seen(home.path()));
+        master.write_all(b"\x1b[<0;20;20M\x1b[<0;20;20m").unwrap();
+        output_until(&mut master, |text| text.contains("Sign in to Radius"));
+        master.write_all(b"\x1b").unwrap();
+        output_until(&mut master, |text| text.contains("Enter to send"));
+    }
+    let mut command = radius_intro_command(home.path(), "fullscreen");
+    let (mut master, _slave, _child) = spawn_child_pty_with_initial_settings(&mut command);
+    output_until(&mut master, |text| text.contains("Enter to send"));
+    master.write_all(b"/help\r").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("Shift+Enter inserts a newline")
+    });
+}
+
+fn radius_command_replays_the_intro_and_confirm_closes_it_for_a_configured_provider() {
+    let home = tempfile::tempdir().unwrap();
+    let mut command = radius_intro_command(home.path(), "fullscreen");
+    command.env("RADIUS_API_KEY", "fixture");
+    let (mut master, _slave, _child) = spawn_child_pty(&mut command);
+    output_until(&mut master, |text| text.contains("Enter to send"));
+    master.write_all(b"/radius\r").unwrap();
+    output_until(&mut master, |text| text.contains("extends your Pi"));
+    master.write_all(b"\r").unwrap();
+    output_until(&mut master, |text| text.contains("Enter to send"));
+}
+
+fn radius_intro_yields_to_a_draft_typed_during_startup() {
+    let home = tempfile::tempdir().unwrap();
+    let extension = write_ui_extension_script(
+        home.path(),
+        &ui_extension_fixture_script(
+            r#"
+if event['type'] == 'session_start':
+    import time
+    from pathlib import Path
+    Path('radius-startup-waiting').touch()
+    deadline = time.monotonic() + 15
+    while not Path('radius-startup-release').exists():
+        assert time.monotonic() < deadline, 'fixture did not release startup'
+        time.sleep(0.01)
+    notify('Radius draft fixture released startup')
+"#,
+            "",
+        ),
+    );
+    let mut command = radius_intro_command(home.path(), "fullscreen");
+    command
+        .env(
+            "PATH",
+            std::env::var_os("PATH").expect("PATH for the Python fixture"),
+        )
+        .arg("--extension")
+        .arg(extension);
+    let (mut master, _slave, _child) = spawn_child_pty_with_initial_settings(&mut command);
+    output_until(&mut master, |text| {
+        assert!(
+            !fixture_radius_intro_seen(home.path()),
+            "the intro was marked seen while the startup hook was still waiting"
+        );
+        text.contains("Enter to send") && home.path().join("radius-startup-waiting").is_file()
+    });
+    master.write_all(b"draft before readiness").unwrap();
+    output_until(&mut master, |text| text.contains("draft before readiness"));
+
+    std::fs::write(home.path().join("radius-startup-release"), b"release").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("Radius draft fixture released startup")
+    });
+    // Leave the draft alone while the worker publishes backend_ready and the
+    // terminal gets a chance to render the first-run intro.
+    let observe_until = Instant::now() + Duration::from_millis(750);
+    output_until(&mut master, |text| {
+        assert!(!text.contains("extends your Pi"));
+        assert!(
+            !fixture_radius_intro_seen(home.path()),
+            "the automatic intro claimed a fullscreen start with an active draft"
+        );
+        Instant::now() >= observe_until
+    });
+    master.write_all(b" still editable").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("draft before readiness still editable")
+    });
+    assert!(!fixture_radius_intro_seen(home.path()));
+}
+
+fn radius_intro_can_be_dismissed_with_settings_locked() {
+    let home = tempfile::tempdir().unwrap();
+    let lock = File::options()
+        .write(true)
+        .create_new(true)
+        .open(home.path().join("settings.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let mut command = radius_intro_command(home.path(), "fullscreen");
+    let (mut master, _slave, _child) = spawn_child_pty_with_initial_settings(&mut command);
+    output_until(&mut master, |text| text.contains("extends your Pi"));
+    master.write_all(b"\x1b").unwrap();
+    output_until(&mut master, |text| text.contains("Enter to send"));
+    master.write_all(b"/help\r").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("Shift+Enter inserts a newline")
+    });
+    assert!(!fixture_radius_intro_seen(home.path()));
+    drop(lock);
+    output_until(&mut master, |_| fixture_radius_intro_seen(home.path()));
+}
+
+fn radius_intro_scopes_runtime_key_to_the_radius_route() {
+    let gateway = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", gateway.local_addr().unwrap());
+    // Radius probes /v1/config at startup. Refuse the connection immediately
+    // so the fixture exercises route selection without waiting on an idle socket.
+    drop(gateway);
+    let endpoint = format!("{origin}/messages");
+    for (provider, empty_radius_key) in
+        [("radius", false), ("anthropic", false), ("anthropic", true)]
+    {
+        let home = tempfile::tempdir().unwrap();
+        if empty_radius_key {
+            std::fs::write(
+                home.path().join("auth.json"),
+                serde_json::json!({
+                    "radius": {"type": "api_key", "key": "", "endpoint": &endpoint}
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+        let mut command = radius_intro_pty_command(home.path(), "fullscreen");
+        command.env("PI_RADIUS_GATEWAY", &origin).args([
+            "--no-extensions",
+            "--provider",
+            provider,
+            "--model",
+            "fixture",
+            "--endpoint",
+            &endpoint,
+            "--api-key",
+            "fixture-runtime-key",
+        ]);
+        let (mut master, _slave, _child) = spawn_child_pty(&mut command);
+        output_until(&mut master, |text| text.contains("Enter to send"));
+        master.write_all(b"/radius\r").unwrap();
+        output_until(&mut master, |text| text.contains("extends your Pi"));
+        master.write_all(b"\r").unwrap();
+        if provider == "radius" {
+            output_until(&mut master, |text| {
+                assert!(
+                    !text.contains("Sign in to Radius"),
+                    "a runtime key bound to the Radius gateway still offered sign-in"
+                );
+                text.contains("Enter to send")
+            });
+        } else {
+            output_until(&mut master, |text| text.contains("Sign in to Radius"));
+            master.write_all(b"\x1b").unwrap();
+            output_until(&mut master, |text| text.contains("Enter to send"));
+        }
+    }
+}
+
 fn spawn_child_pty(command: &mut Command) -> (File, File, Process) {
+    set_fixture_intro_seen(command).unwrap();
+    spawn_child_pty_with_initial_settings(command)
+}
+
+fn spawn_child_pty_with_initial_settings(command: &mut Command) -> (File, File, Process) {
+    spawn_child_pty_with_size(command, 32, 110)
+}
+
+fn spawn_child_pty_with_size(
+    command: &mut Command,
+    rows: u16,
+    columns: u16,
+) -> (File, File, Process) {
     let mut master_fd = -1;
     let mut slave_fd = -1;
     let mut size = libc::winsize {
-        ws_row: 32,
-        ws_col: 110,
+        ws_row: rows,
+        ws_col: columns,
         ws_xpixel: 0,
         ws_ypixel: 0,
     };
@@ -720,14 +1152,121 @@ fn spawn_child_pty(command: &mut Command) -> (File, File, Process) {
     (master, slave, process)
 }
 
+fn regular_scrollback_keeps_live_prefix_when_durable_draft_shrinks() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const HEAD: &str = "DURABLESCROLLBEGIN";
+    const TAIL: &str = "DURABLESCROLLTAIL";
+    const DRAFT: &str = "DURABLESCROLLDRAFT";
+    const FINAL: &str = "DURABLESCROLLFINISH";
+
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::write(
+        home.join("settings.json"),
+        r#"{"tuiMode":"regular","quietStartup":true,"theme":"dark","terminal":{"clearOnShrink":false}}"#,
+    )
+    .unwrap();
+    let binary = root.path().join("pi");
+    std::fs::copy(env!("CARGO_BIN_EXE_pi"), &binary).unwrap();
+    let companion = root.path().join("pi-rs-durable");
+    std::fs::write(
+        &companion,
+        format!(
+            r#"#!/usr/bin/env python3
+import json, pathlib, sys, time
+
+def send(**event):
+    print(json.dumps(event), flush=True)
+
+def assistant(text):
+    return {{'role':'assistant','content':[{{'type':'text','text':text}}]}}
+
+for command, data in [
+    ('get_state', {{'model':{{'id':'scroll-fixture'}},'isStreaming':False}}),
+    ('get_messages', {{'messages':[]}}),
+]:
+    assert json.loads(sys.stdin.readline())['type'] == command
+    send(type='response', command=command, success=True, data=data)
+send(type='agent_start')
+body = '\n\n'.join(['{HEAD}'] + [f'Paragraph {{i}}' for i in range(20)] + ['{TAIL}'])
+send(type='message_update', message=assistant(body))
+deadline = time.monotonic() + 25
+while not pathlib.Path('finish').exists():
+    assert time.monotonic() < deadline, 'finish gate timed out'
+    time.sleep(0.01)
+send(type='message_end', message=assistant(body + '\n\n{FINAL}'))
+send(type='agent_end')
+sys.stdin.read()
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&companion, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut command = Command::new(binary);
+    command
+        .current_dir(root.path())
+        .env("HOME", &home)
+        .env("PI_RS_HOME", &home)
+        .env("TERM", "xterm-256color")
+        .args(["--durable", "--tui"]);
+    set_fixture_intro_seen(&command).unwrap();
+    let (mut master, _slave, process) = spawn_child_pty_with_size(&mut command, 12, 78);
+    output_until(&mut master, |text| {
+        completed_frame(text, |frame| frame.contains(TAIL) && frame.contains(HEAD))
+    });
+    let draft = format!("\x1b[200~{DRAFT}{}\x1b[201~", "z".repeat(165));
+    master.write_all(draft.as_bytes()).unwrap();
+    output_until(&mut master, |text| {
+        completed_frame(text, |frame| frame.contains(DRAFT))
+    });
+    master.write_all(b"\x15").unwrap();
+    output_until(&mut master, |text| {
+        completed_frame(text, |frame| {
+            if !frame.contains(TAIL) || frame.contains(DRAFT) {
+                return false;
+            }
+            assert!(
+                !text.contains("\x1b[3J"),
+                "clearing the draft purged scrollback"
+            );
+            assert!(
+                !text.contains(HEAD),
+                "clearing the draft repeated the live prefix"
+            );
+            true
+        })
+    });
+    for (rows, columns) in [(50, 96), (9, 58)] {
+        resize_widget_terminal(&master, &process, rows, columns);
+        output_until(&mut master, |text| {
+            completed_frame(text, |frame| {
+                if !frame.contains("\x1b[3J") || !frame.contains(TAIL) {
+                    return false;
+                }
+                assert_eq!(frame.matches(HEAD).count(), 1, "{rows}×{columns}");
+                true
+            })
+        });
+    }
+    std::fs::write(root.path().join("finish"), "").unwrap();
+    output_until(&mut master, |text| {
+        assert!(!text.contains(HEAD), "finishing repeated the live prefix");
+        completed_frame(text, |frame| frame.contains(FINAL))
+    });
+}
+
 fn durable_delayed_history_preserves_messages_and_startup_warning() {
     use std::os::unix::fs::PermissionsExt;
 
-    for (mode, invalid_keys, legacy) in [
-        ("regular", true, false),
-        ("regular", false, false),
-        ("fullscreen", true, false),
-        ("regular", true, true),
+    for (mode, theme, invalid_keys, legacy, reply_with_colors) in [
+        ("regular", "dark", true, false, false),
+        ("regular", "dark", false, false, false),
+        ("fullscreen", "dark", true, false, false),
+        ("regular", "dark", true, true, false),
+        ("regular", "system", true, false, false),
+        ("regular", "system", true, false, true),
     ] {
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("home");
@@ -739,7 +1278,7 @@ fn durable_delayed_history_preserves_messages_and_startup_warning() {
         .unwrap();
         std::fs::write(
             home.join("settings.json"),
-            serde_json::json!({"tuiMode": mode, "quietStartup": true, "theme": "dark"}).to_string(),
+            serde_json::json!({"tuiMode": mode, "quietStartup": true, "theme": theme}).to_string(),
         )
         .unwrap();
         let binary = root.path().join("pi");
@@ -797,9 +1336,18 @@ for line in sys.stdin:
             .env("TEST_LEGACY", if legacy { "1" } else { "0" })
             .args(["--durable", "--tui"]);
         let (mut master, _process) = spawn_capability_test_terminal(&mut command);
+        let reply_terminal = master.try_clone().unwrap();
+        let reply_sent = std::cell::Cell::new(false);
         output_until(&mut master, |text| {
+            if reply_with_colors && !reply_sent.get() && text.contains("\x1b]11;?\x07") {
+                (&reply_terminal)
+                    .write_all(b"EARLY-\x1b]10;rgb:ffff/ffff/ffff\x07INPUT-\x1b]11;rgb:0000/0000/0000\x071210\x1b[?1;2c")
+                    .unwrap();
+                reply_sent.set(true);
+            }
             let ready = (!invalid_keys || text.contains("Invalid keybindings file"))
-                && text.contains("Durable session ID 00000000-0000-0000-0000-000000000001");
+                && text.contains("Durable session ID 00000000-0000-0000-0000-000000000001")
+                && (!reply_with_colors || text.contains("EARLY-INPUT-1210"));
             if ready && mode == "regular" {
                 assert!(!text.contains("\x1b[3J"), "scrollback cleared: {text:?}");
                 assert!(
@@ -818,6 +1366,11 @@ for line in sys.stdin:
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(ready.exists(), "mock companion did not return state");
+        if theme == "system" && !reply_with_colors {
+            // This PTY sends no color replies. Keep history gated past the
+            // startup color timeout so any fallback repaint is observable.
+            std::thread::sleep(Duration::from_millis(150));
+        }
         std::fs::write(&gate, b"go").unwrap();
         output_until(&mut master, |text| {
             if mode == "regular" {
@@ -1066,6 +1619,161 @@ fn auth_login_sigint_exits_while_waiting_for_browser_authorization() {
     assert!(!root.path().join("auth.json").exists());
 }
 
+fn google_ai_ultra_login_validates_loopback_and_masks_manual_redirect() {
+    use std::net::TcpStream;
+
+    let root = tempfile::tempdir().unwrap();
+    for manual in [false, true] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+        command
+            .current_dir(root.path())
+            .env("PI_RS_HOME", root.path())
+            .env("TERM", "xterm-256color")
+            .env(
+                "PI_GOOGLE_AI_ULTRA_CLIENT_ID",
+                "123-test.apps.googleusercontent.com",
+            )
+            .env("PI_GOOGLE_AI_ULTRA_CLIENT_SECRET", "fixture-client-secret")
+            .args(["auth", "login", "google-ai-ultra", "--no-browser"]);
+        let (mut master, slave, mut process) = spawn_child_pty(&mut command);
+        let authorization = std::cell::RefCell::new(None);
+        output_until(&mut master, |text| {
+            assert!(!text.contains("fixture-client-secret"));
+            if !text.contains("Paste the final redirect URL") {
+                return false;
+            }
+            assert!(text.contains("Unpaid Services terms"));
+            let url = text
+                .lines()
+                .find_map(|line| line.strip_prefix("Continue with Google in your browser: "))
+                .unwrap()
+                .trim();
+            *authorization.borrow_mut() = Some(reqwest::Url::parse(url).unwrap());
+            true
+        });
+        let authorization = authorization.into_inner().unwrap();
+        assert_eq!(authorization.host_str(), Some("accounts.google.com"));
+        let callback = authorization
+            .query_pairs()
+            .find(|(key, _)| key == "redirect_uri")
+            .unwrap()
+            .1;
+        let state = authorization
+            .query_pairs()
+            .find(|(key, _)| key == "state")
+            .unwrap()
+            .1;
+        let mut callback = reqwest::Url::parse(&callback).unwrap();
+        assert_eq!(callback.host_str(), Some("127.0.0.1"));
+        let request = |url: &reqwest::Url| {
+            let mut socket = TcpStream::connect(("127.0.0.1", url.port().unwrap())).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            write!(
+                socket,
+                "GET {}?{} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+                url.path(),
+                url.query().unwrap()
+            )
+            .unwrap();
+            let mut body = String::new();
+            socket.read_to_string(&mut body).unwrap();
+            body
+        };
+        callback.set_query(Some("state=unrelated&code=unrelated"));
+        assert!(request(&callback).contains("Invalid callback."));
+        callback.set_query(None);
+        callback
+            .query_pairs_mut()
+            .append_pair("state", &state)
+            .append_pair("error", "access_denied");
+        if manual {
+            master.write_all(callback.as_str().as_bytes()).unwrap();
+            master.write_all(b"\r").unwrap();
+        } else {
+            assert!(request(&callback).contains("Authorization failed."));
+        }
+        output_until(&mut master, |text| {
+            assert!(!text.contains("error=access_denied"), "redirect echoed");
+            text.contains("Google AI Ultra sign-in was canceled")
+        });
+        assert!(!process.0.wait().unwrap().success());
+        let mut settings = std::mem::MaybeUninit::<libc::termios>::uninit();
+        assert_eq!(
+            unsafe { libc::tcgetattr(slave.as_raw_fd(), settings.as_mut_ptr()) },
+            0
+        );
+        assert_ne!(unsafe { settings.assume_init() }.c_lflag & libc::ECHO, 0);
+        assert!(!root.path().join("auth.json").exists());
+    }
+}
+
+fn google_ai_ultra_tui_login_shows_terms_and_masks_redirect_input() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let opener = root.path().join(if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    });
+    std::fs::write(&opener, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&opener, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(root.path().to_path_buf()).chain(
+            std::env::var_os("PATH")
+                .iter()
+                .flat_map(std::env::split_paths),
+        ),
+    )
+    .unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+    command
+        .current_dir(root.path())
+        .env("PI_RS_HOME", root.path())
+        .env("TERM", "xterm-256color")
+        .env("PATH", path)
+        .env(
+            "PI_GOOGLE_AI_ULTRA_CLIENT_ID",
+            "123-test.apps.googleusercontent.com",
+        )
+        .env("PI_GOOGLE_AI_ULTRA_CLIENT_SECRET", "fixture-client-secret")
+        .args([
+            "--offline",
+            "--no-session",
+            "--no-trust",
+            "--no-mcp",
+            "--no-extensions",
+            "--model",
+            "fixture",
+            "--tui-mode",
+            "fullscreen",
+        ]);
+    let (mut master, _slave, _process) = spawn_child_pty(&mut command);
+    output_until(&mut master, |text| text.contains("Enter to send"));
+    master.write_all(b"/login google-ai-ultra\r").unwrap();
+    output_until(&mut master, |text| {
+        let text = strip_sgr(text);
+        assert!(!text.contains("Paste or enter your API key"));
+        text.contains("Sign in with Google (AI Ultra)")
+            && text.contains("Unpaid Services terms")
+            && text.contains("https://accounts.google.com/")
+            && text.contains("Paste the final redirect URL")
+    });
+    master.write_all(b"fixture-redirect-secret").unwrap();
+    output_until(&mut master, |text| {
+        let text = strip_sgr(text);
+        assert!(!text.contains("fixture-redirect-secret"));
+        text.contains("••••")
+    });
+    master.write_all(b"\x1b").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("Google AI Ultra sign-in cancelled")
+    });
+    assert!(!root.path().join("auth.json").exists());
+}
+
 fn bug_report_completion_consent_and_branch_export_in_both_modes() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -1149,7 +1857,7 @@ fn bug_report_completion_consent_and_branch_export_in_both_modes() {
                 .stdin(Stdio::from(slave.try_clone().unwrap()))
                 .stdout(Stdio::from(slave.try_clone().unwrap()))
                 .stderr(Stdio::from(slave))
-                .spawn()
+                .spawn_with_intro_seen()
                 .unwrap(),
         );
         let archives = || {
@@ -1295,7 +2003,7 @@ fn typing_redraws_in_a_synchronized_frame() {
                 .stdin(Stdio::from(slave.try_clone().unwrap()))
                 .stdout(Stdio::from(slave.try_clone().unwrap()))
                 .stderr(Stdio::from(slave))
-                .spawn()
+                .spawn_with_intro_seen()
                 .unwrap(),
         );
         output_until(&mut master, |text| text.contains("Enter to send"));
@@ -1833,7 +2541,7 @@ fn terminal_appearance_notifications_follow_the_saved_theme_selection() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| {
@@ -1914,7 +2622,7 @@ fn reload_applies_saved_theme_changes_without_overriding_cli_selection() {
                 .stdin(Stdio::from(slave.try_clone().unwrap()))
                 .stdout(Stdio::from(slave.try_clone().unwrap()))
                 .stderr(Stdio::from(slave))
-                .spawn()
+                .spawn_with_intro_seen()
                 .unwrap(),
         );
 
@@ -2040,7 +2748,7 @@ fn malformed_models_json_warns_at_terminal_startup_and_reload() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| {
@@ -2292,7 +3000,7 @@ fn spawn_capability_test_terminal(command: &mut Command) -> (File, Process) {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     (master, process)
@@ -2341,8 +3049,7 @@ fn terminal_hyperlink_capabilities_reprobe_tmux_after_override() {
         )
         .unwrap();
         let (mut master, _process) = spawn_capability_test_terminal(
-            Command::new(env!("CARGO_BIN_EXE_pi"))
-                .current_dir(root.path())
+            terminal_fixture_command(root.path(), "tmux-hyperlinks")
                 .env("PI_RS_HOME", &home)
                 .env("TERM", "xterm-256color")
                 .env("TMUX", "fixture")
@@ -2517,7 +3224,7 @@ fn terminal_reports_persistent_resume_command_and_keeps_token_out_of_children() 
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
 
@@ -2873,7 +3580,7 @@ fn spawn_image_terminal(
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave.try_clone().unwrap()))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     (master, slave, process, size)
@@ -3191,7 +3898,7 @@ fn initial_appearance_report_keeps_late_color_replies() {
         .stdin(Stdio::from(slave.try_clone().unwrap()))
         .stdout(Stdio::from(slave.try_clone().unwrap()))
         .stderr(Stdio::from(slave))
-        .spawn()
+        .spawn_with_intro_seen()
         .unwrap();
     // The command retains copies of the slave descriptors. Drop them and let
     // the PTY master close before the child guard waits, including on panic.
@@ -3295,7 +4002,7 @@ fn settings_picker_can_be_operated_with_the_mouse() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
@@ -3427,7 +4134,7 @@ fn project_settings_do_not_prevent_live_compaction_and_retry_toggles() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
@@ -3531,7 +4238,7 @@ else:
                 .stdin(Stdio::from(slave.try_clone().unwrap()))
                 .stdout(Stdio::from(slave.try_clone().unwrap()))
                 .stderr(Stdio::from(slave))
-                .spawn()
+                .spawn_with_intro_seen()
                 .unwrap(),
         );
         output_until(&mut master, |text| text.contains("component ready"));
@@ -3661,7 +4368,7 @@ fn delayed_color_reply_does_not_type_tail_or_open_editor() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
         master: Some(master),
     };
@@ -3717,7 +4424,7 @@ fn debug_command_and_global_shortcut_write_session_snapshots() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
@@ -3885,7 +4592,7 @@ else:
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| {
@@ -3901,6 +4608,113 @@ else:
     assert_eq!(settings["theme"], "light");
 }
 
+fn model_command_ranks_qualified_label_queries_and_keeps_literal_ids() {
+    let home = tempfile::tempdir().unwrap();
+    let profiles = serde_json::json!({"providers":{"fixture":{
+        "api":"openai-completions", "baseUrl":"https://example.invalid/v1", "apiKey":"fixture",
+        "models":[
+            {"id":"beta", "name":"Beta", "label":"remote lagoon", "rank":2},
+            {"id":"zeta", "name":"Orchard", "label":"remote lagoon", "rank":-1},
+            {"id":"vendor/literal:high", "name":"Literal"}
+        ]
+    }}});
+    std::fs::write(home.path().join("models.json"), profiles.to_string()).unwrap();
+    let (mut master, _slave, _process) = spawn_child_pty(
+        Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(home.path())
+            .env("PI_RS_HOME", home.path())
+            .env("TERM", "xterm-256color")
+            .env_remove("PI_RS_MODEL_TOKEN")
+            .args([
+                "--offline",
+                "--no-trust",
+                "--no-mcp",
+                "--no-extensions",
+                "--no-session",
+                "--tui-mode",
+                "regular",
+                "--provider",
+                "fixture",
+                "--model",
+                "beta",
+            ]),
+    );
+    output_until(&mut master, |text| text.contains("Enter to send"));
+    master.write_all(b"/model fixture/lagn\r").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("Select model") && text.contains("Orchard") && text.contains("remote lagoon")
+    });
+    master.write_all(b"\r").unwrap();
+    output_until(&mut master, |text| text.contains("Model: zeta"));
+
+    master.write_all(b"/model fixture/beta\r").unwrap();
+    output_until(&mut master, |text| text.contains("Model: beta"));
+    master
+        .write_all(b"/model fixture/vendor/literal:high\r")
+        .unwrap();
+    output_until(&mut master, |text| {
+        text.contains("Model: vendor/literal:high")
+    });
+
+    master.write_all(b"/model fixture/uncatalogued\r").unwrap();
+    output_until(&mut master, |text| text.contains("Model: uncatalogued"));
+}
+
+fn model_command_preserves_qualified_literal_and_unlisted_routes() {
+    let home = tempfile::tempdir().unwrap();
+    let session_path = home.path().join("session.jsonl");
+    let profiles = serde_json::json!({"providers":{
+        "fixture":{
+            "api":"openai-completions", "baseUrl":"https://example.invalid/v1", "apiKey":"fixture",
+            "models":[{"id":"beta"}, {"id":"fixture/free"}, {"id":"fixture/free:high"}]
+        },
+        "fixture-alt":{
+            "api":"openai-completions", "baseUrl":"https://other.invalid/v1", "apiKey":"fixture",
+            "models":[{"id":"fixture/free"}, {"id":"fixture/free:high"}, {"id":"new-model"},
+                {"id":"fixture/colliding-model"}]
+        }
+    }});
+    std::fs::write(home.path().join("models.json"), profiles.to_string()).unwrap();
+    let (mut master, _slave, _process) = spawn_child_pty(
+        Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(home.path())
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PI_RS_HOME", home.path())
+            .env("TERM", "xterm-256color")
+            .args([
+                "--offline",
+                "--no-trust",
+                "--no-mcp",
+                "--no-extensions",
+                "--tui-mode",
+                "regular",
+                "--provider",
+                "fixture",
+                "--model",
+                "beta",
+                "--session",
+            ])
+            .arg(&session_path),
+    );
+    output_until(&mut master, |text| text.contains("Enter to send"));
+
+    for (query, id) in [
+        ("fixture/free", "fixture/free"),
+        ("fixture/free:high", "fixture/free:high"),
+        ("fixture/new-model", "new-model"),
+        ("fixture/colliding-model", "colliding-model"),
+    ] {
+        master
+            .write_all(format!("/model {query}\r").as_bytes())
+            .unwrap();
+        output_until(&mut master, |text| text.contains(&format!("Model: {id}")));
+        let session = pi_rs::Session::snapshot(&session_path).unwrap();
+        assert_eq!(session.model_provider(), Some("fixture"), "{query}");
+        assert_eq!(session.model_selection().unwrap().0, id, "{query}");
+    }
+}
+
 fn start_theme_extension(root: &std::path::Path, args: &[&str], handler: &str) -> (File, Process) {
     start_ui_extension(root, args, handler, "")
 }
@@ -3911,6 +4725,14 @@ fn start_ui_extension(
     handler: &str,
     autocomplete: &str,
 ) -> (File, Process) {
+    start_ui_extension_script(
+        root,
+        args,
+        &ui_extension_fixture_script(handler, autocomplete),
+    )
+}
+
+fn ui_extension_fixture_script(handler: &str, autocomplete: &str) -> String {
     let fixture = r#"import json, sys
 if '--pi-rs-extension-v1' in sys.argv:
     request = json.load(sys.stdin)
@@ -3939,10 +4761,9 @@ def active():
 def notify(message):
     assert ui('notify', message=message) is None
 "#;
-    let script = format!(
+    format!(
         "#!/usr/bin/env python3\n{autocomplete}\n{fixture}{handler}\nprint(json.dumps({{'type':'complete','response':{{'Ok':None}}}}), flush=True)\n"
-    );
-    start_ui_extension_script(root, args, &script)
+    )
 }
 
 fn start_ui_extension_script(
@@ -3950,12 +4771,40 @@ fn start_ui_extension_script(
     args: &[&str],
     script: &str,
 ) -> (File, Process) {
+    let extension = write_ui_extension_script(root, script);
+    start_ui_extension_executable(root, args, &extension, "success")
+}
+
+fn write_ui_extension_script(root: &std::path::Path, script: &str) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
 
     let extension = root.join("theme-extension.py");
     std::fs::write(&extension, script).unwrap();
     std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
-    start_ui_extension_executable(root, args, &extension, "success")
+    extension
+}
+
+fn terminal_fixture_command(root: &std::path::Path, deadlines: &str) -> Command {
+    use std::os::unix::fs::PermissionsExt;
+
+    let harness = std::env::current_exe().unwrap();
+    let quoted_harness = shell_words::quote(harness.to_str().unwrap());
+    let launcher = root.join("terminal-cli");
+    std::fs::write(
+        &launcher,
+        format!(
+            "#!/bin/sh\nexec {quoted_harness} --exact terminal_host --nocapture -- \"$@\" 3>&1 1>/dev/null\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut command = Command::new(&launcher);
+    command
+        .env("PI_RS_TEST_TERMINAL_WORKER", &launcher)
+        .env("PI_RS_TEST_TERMINAL_DEADLINES", deadlines)
+        .env("RUST_MIN_STACK", (8 * 1024 * 1024).to_string())
+        .current_dir(root);
+    command
 }
 
 fn start_ui_extension_executable(
@@ -3999,25 +4848,8 @@ fn start_ui_extension_executable(
         unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
         0
     );
-    use std::os::unix::fs::PermissionsExt;
-
-    let harness = std::env::current_exe().unwrap();
-    let quoted_harness = shell_words::quote(harness.to_str().unwrap());
-    let launcher = root.join("terminal-cli");
-    std::fs::write(
-        &launcher,
-        format!(
-            "#!/bin/sh\nexec {quoted_harness} --exact terminal_host --nocapture -- \"$@\" 3>&1 1>/dev/null\n"
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
     let mut process = Process(
-        Command::new(&launcher)
-            .env("PI_RS_TEST_TERMINAL_WORKER", &launcher)
-            .env("PI_RS_TEST_TERMINAL_DEADLINES", deadlines)
-            .env("RUST_MIN_STACK", (8 * 1024 * 1024).to_string())
-            .current_dir(root)
+        terminal_fixture_command(root, deadlines)
             .env("PI_RS_HOME", home)
             .env("TERM", "xterm-256color")
             .args([
@@ -4035,7 +4867,7 @@ fn start_ui_extension_executable(
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave.try_clone().unwrap()))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     send_primary_device_attributes(&mut master, &slave, || {
@@ -5033,6 +5865,109 @@ elif event['type'] == 'session_start' and event['reason'] == 'reload':
     });
 }
 
+fn executable_custom_markdown_transforms_fallback_in_both_terminal_modes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let extension = root.path().join("custom-markdown.py");
+    std::fs::write(
+        &extension,
+        r#"#!/usr/bin/env python3
+import json, os, sys
+
+request = json.load(sys.stdin)
+kind = request["type"]
+result = None
+if kind == "describe":
+    result = {"id":"custom-markdown", "dependencies":[], "commands":[], "tools":[],
+              "custom_markdown_transform_hook":True, "custom_message_renderers":["typed", "declines"]}
+elif kind == "render_custom_message":
+    custom_type = request["message"]["customType"]
+    with open(os.environ["PI_RS_TEST_CUSTOM_MARKDOWN_TRACE"], "a") as trace:
+        trace.write(custom_type + "\n")
+    if custom_type == "typed":
+        result = {"lines":[[{"text":"typed renderer wins"}]]}
+elif kind == "transform_markdown":
+    markdown = request["markdown"]
+    with open(os.environ["PI_RS_TEST_CUSTOM_MARKDOWN_TRACE"], "a") as trace:
+        trace.write(json.dumps(markdown) + "\n")
+    context = request["context"]
+    assert context["messageType"] == "custom" and not context["isStreaming"]
+    assert context["messageId"] > 0 and context["timestamp"] and context["availableWidth"] > 0
+    assert set(context) == {"messageType", "isStreaming", "messageId", "timestamp", "availableWidth"}
+    result = {"raw fallback":"decorated fallback", "":"decorated empty", "retained fallback":None}[markdown]
+
+print(json.dumps({"version":1,"response":{"Ok":result}}))
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    for mode in ["regular", "fullscreen"] {
+        let home = root.path().join(format!("{mode}-home"));
+        let journal = root.path().join(format!("{mode}.jsonl"));
+        let trace = root.path().join(format!("{mode}-trace"));
+        let mut session = pi_rs::Session::open(&journal).unwrap();
+        for (custom_type, content, display) in [
+            ("declines", "raw fallback", true),
+            ("typed", "raw typed", true),
+            ("unregistered", "", true),
+            ("unchanged", "retained fallback", true),
+            ("hidden", "raw hidden", false),
+        ] {
+            session
+                .append_custom_message(pi_rs::CustomMessage {
+                    custom_type: custom_type.into(),
+                    content: pi_rs::ContextContent::Text(content.into()),
+                    display,
+                    details: None,
+                })
+                .unwrap();
+        }
+        drop(session);
+        let original_journal = std::fs::read(&journal).unwrap();
+
+        let (mut master, _process) = spawn_capability_test_terminal(
+            Command::new(env!("CARGO_BIN_EXE_pi"))
+                .current_dir(root.path())
+                .env("PI_RS_HOME", home)
+                .env("PI_RS_TEST_CUSTOM_MARKDOWN_TRACE", &trace)
+                .env("TERM", "xterm-256color")
+                .args([
+                    "--offline",
+                    "--no-mcp",
+                    "--no-trust",
+                    "--model",
+                    "fixture",
+                    "--tui-mode",
+                    mode,
+                    "--session",
+                ])
+                .arg(&journal)
+                .arg("--extension")
+                .arg(&extension),
+        );
+        output_until_with_timeout(&mut master, Duration::from_secs(15), |text| {
+            text.contains("typed renderer wins")
+                && text.contains("decorated fallback")
+                && text.contains("decorated empty")
+                && text.contains("retained fallback")
+        });
+
+        let trace = std::fs::read_to_string(trace).unwrap();
+        assert!(trace.find("declines").unwrap() < trace.find(r#""raw fallback""#).unwrap());
+        assert!(trace.contains(r#""retained fallback""#), "{mode}: {trace}");
+        assert!(!trace.contains("raw typed"), "{mode}: {trace}");
+        assert!(!trace.contains("raw hidden"), "{mode}: {trace}");
+        // Startup may append session and model metadata to the original records.
+        let saved = std::fs::read(&journal).unwrap();
+        assert!(
+            saved.starts_with(&original_journal),
+            "{mode}: journal records changed"
+        );
+    }
+}
+
 fn extension_tool_renderer_displays_resumed_result_and_updates_on_expand() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -5137,7 +6072,7 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until_with_timeout(&mut master, Duration::from_secs(15), |text| {
@@ -5234,7 +6169,7 @@ print(json.dumps({'version':1, 'response':{'Ok':result}}))
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
@@ -5370,7 +6305,7 @@ print(json.dumps({'version':1, 'response':{'Ok':result}}))
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
@@ -5948,7 +6883,7 @@ fn settings_stays_open_after_changes_and_editor_cancel() {
                 .stdin(Stdio::from(slave.try_clone().unwrap()))
                 .stdout(Stdio::from(slave.try_clone().unwrap()))
                 .stderr(Stdio::from(slave))
-                .spawn()
+                .spawn_with_intro_seen()
                 .unwrap(),
         );
         output_until(&mut master, |text| text.contains("Enter to send"));
@@ -6183,7 +7118,7 @@ fn exercise_terminal_suspend(mode: &str, trigger: SuspendTrigger) {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave.try_clone().unwrap()))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| {
@@ -6448,7 +7383,7 @@ fn resume_picker_and_runtime_skip_malformed_theme_before_journal_update() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| text.contains("Resume session"));
@@ -6823,7 +7758,7 @@ fn settings_switches_terminal_modes_and_restores_input() {
                 .stdin(Stdio::from(slave.try_clone().unwrap()))
                 .stdout(Stdio::from(slave.try_clone().unwrap()))
                 .stderr(Stdio::from(slave))
-                .spawn()
+                .spawn_with_intro_seen()
                 .unwrap(),
         );
         output_until(&mut master, |text| text.contains("Enter to send"));
@@ -6982,7 +7917,7 @@ fn settings_theme_preview_cancel_and_automatic_selection() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| {
@@ -7194,7 +8129,7 @@ print(json.dumps({'version':1, 'response':{'Ok':result}}))
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
@@ -7405,6 +8340,91 @@ print(json.dumps({'version':1, 'response':{'Ok':result}}))
     });
 }
 
+fn llama_idle_model_selection_refreshes_thinking_after_sleep() {
+    let root = tempfile::tempdir().unwrap();
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}/router/v1", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        for (route, body) in [
+            (
+                "/router/models",
+                r#"{"data":[{"id":"chat","status":{"value":"sleeping"}}]}"#,
+            ),
+            (
+                "/router/models",
+                r#"{"data":[{"id":"chat","status":{"value":"loaded"}}]}"#,
+            ),
+            (
+                "/router/props?model=chat&autoload=false",
+                r#"{"chat_template":"enable_thinking"}"#,
+            ),
+        ] {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(error)
+                        if error.kind() == ErrorKind::WouldBlock && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    result => panic!("expected {route}: {result:?}"),
+                }
+            };
+            prepare_gate(&socket);
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).unwrap();
+            assert_eq!(line.trim_end(), format!("GET {route} HTTP/1.1"));
+            loop {
+                line.clear();
+                assert_ne!(socket.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            write!(
+                socket.get_mut(),
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    let session_path = root.path().join("session.jsonl");
+    let (mut master, _slave, _process) = spawn_child_pty(
+        Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(root.path())
+            .env("PI_RS_HOME", root.path().join("home"))
+            .env("LLAMA_BASE_URL", endpoint)
+            .env("LLAMA_API_KEY", "fixture")
+            .env("TERM", "xterm-256color")
+            .args([
+                "--no-trust",
+                "--no-extensions",
+                "--no-mcp",
+                "--provider",
+                "llama.cpp",
+                "--model",
+                "chat",
+                "--tui-mode",
+                "fullscreen",
+                "--session",
+            ])
+            .arg(&session_path),
+    );
+    output_until(&mut master, |text| text.contains("Enter to send"));
+    master.write_all(b"/model llama.cpp/chat:high\r").unwrap();
+    output_until(&mut master, |text| text.contains("Model: chat"));
+    let session = pi_rs::Session::open(&session_path).unwrap();
+    assert_eq!(
+        session.model_selection(),
+        Some(("chat".into(), Some("medium".into())))
+    );
+    server.join().unwrap();
+}
+
 fn thinking_model_discovery_can_be_cancelled_while_server_is_slow() {
     let root = tempfile::tempdir().unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -7481,7 +8501,7 @@ fn thinking_model_discovery_can_be_cancelled_while_server_is_slow() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
@@ -7557,7 +8577,7 @@ fn save_default_model_persists_provider_and_extends_scope() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
@@ -7723,7 +8743,7 @@ fn exit_during_shell_restores_terminal_and_drains_late_key_release() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave.try_clone().unwrap()))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
@@ -7958,7 +8978,7 @@ fn reload_preserves_broken_settings_in_restarted_worker() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     fn wait_terminal(
@@ -8094,7 +9114,7 @@ fn reload_waits_for_auth_lock_without_closing_terminal() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
@@ -8197,7 +9217,7 @@ fn sigint_cancels_interactive_startup_model_discovery() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     started_rx.recv_timeout(Duration::from_secs(15)).unwrap();
@@ -8282,7 +9302,7 @@ print(json.dumps({'version':1, 'response':{'Ok':result}}))
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
@@ -8405,7 +9425,7 @@ fn sigint_restores_terminal_before_waiting_for_refresh_barrier() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave.try_clone().unwrap()))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
@@ -8527,7 +9547,7 @@ fn bedrock_login_selects_profile_chain_and_logout() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
@@ -8697,7 +9717,7 @@ fn check_streaming_tree_navigation(mode: &str) {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
 
@@ -8807,7 +9827,7 @@ fn vertex_login_saves_service_account_configuration() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
@@ -8936,7 +9956,7 @@ fn external_editor_ctrl_c_does_not_cancel_active_backend_shell() {
             Ok(())
         });
     }
-    process = Process(command.spawn().unwrap());
+    process = Process(command.spawn_with_intro_seen().unwrap());
     output_until(&mut master, |text| text.contains("Enter to send"));
     master
         .write_all(b"!echo WORKER_ACTIVE; while [ ! -f allow-worker ]; do sleep .1; done; echo survived > worker-marker\r")
@@ -9180,7 +10200,7 @@ pathlib.Path('editor-end').write_text(line if line else 'disconnected')
         });
     }
     let mut process = BoundedProcess {
-        child: command.spawn().unwrap(),
+        child: command.spawn_with_intro_seen().unwrap(),
         master: Some(master),
     };
     let master = process.master.as_mut().unwrap();
@@ -9319,7 +10339,7 @@ for line in sys.stdin:
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
@@ -9448,7 +10468,18 @@ fn terminal_runner_cli_compatibility() {
         String::from_utf8_lossy(&output.stderr).contains("only accepted on the nightly compiler")
     );
 
-    if cfg!(libtest_unstable) {
+    let Some(native) = option_env!("PI_RS_NATIVE_LIBTEST") else {
+        // The host probe executable is only available to native test runs.
+        return;
+    };
+    let native_unstable = Command::new(native)
+        .env_remove("RUSTC_BOOTSTRAP")
+        .args(["--list", "-Z", "unstable-options"])
+        .output()
+        .unwrap()
+        .status
+        .success();
+    if native_unstable {
         let output = run(&[
             "-Z",
             "unstable-options",
@@ -9506,33 +10537,9 @@ fn terminal_runner_cli_compatibility() {
             .collect();
         assert_eq!(events[2]["event"], "failed");
         assert!(events[2]["stdout"].as_str().unwrap().contains("panicked"));
-
-        let output = Command::new(&exe)
-            .env("PATH", "/nonexistent-pi-terminal-test")
-            .args([
-                "-Z",
-                "unstable-options",
-                "--fail-fast",
-                "--test-threads=1",
-                "--exact",
-                "mcp_manager_handles_loopback_oauth_sign_in_and_sign_out",
-                "terminal_host",
-            ])
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(101));
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(stdout.contains("1 failed"));
-        assert!(!stdout.contains("test terminal_host"));
     } else {
         let output = run(&["-Z", "unstable-options", "--list"]);
         assert_eq!(output.status.code(), Some(101));
-        let output = run(&["-Z", "unstable-options", "--fail-fast", "--list"]);
-        assert_eq!(output.status.code(), Some(101));
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains("Unrecognized option: 'fail-fast'")
-        );
-
         // Stable libtest honors the variable at runtime, independent of how
         // the executable was built. Even an empty value enables -Z.
         for value in ["1", "0", ""] {
@@ -9556,23 +10563,876 @@ fn terminal_runner_cli_compatibility() {
                 .map(|line| serde_json::from_slice(line).unwrap())
                 .collect();
             assert_eq!(events[1]["name"], name);
-            let output = Command::new(&exe)
-                .env("RUSTC_BOOTSTRAP", value)
-                .args(["-Z", "unstable-options", "--fail-fast", "--list"])
-                .output()
-                .unwrap();
-            assert_eq!(output.status.code(), Some(101));
-            assert!(
-                String::from_utf8_lossy(&output.stderr)
-                    .contains("Unrecognized option: 'fail-fast'")
-            );
         }
     }
+
+    use std::os::unix::ffi::OsStrExt;
+    for bootstrap in [None, Some(&b"0"[..]), Some(b"1"), Some(b""), Some(b"\xff")] {
+        let compare = |args: &[&str]| {
+            let run = |program: &std::path::Path| {
+                let mut command = Command::new(program);
+                command.env_remove("RUSTC_BOOTSTRAP");
+                if let Some(bootstrap) = bootstrap {
+                    command.env("RUSTC_BOOTSTRAP", std::ffi::OsStr::from_bytes(bootstrap));
+                }
+                command.args(args).output().unwrap()
+            };
+            let expected = run(native.as_ref());
+            let actual = run(&exe);
+            assert_eq!(
+                (
+                    actual.status.code(),
+                    String::from_utf8_lossy(&actual.stderr)
+                ),
+                (
+                    expected.status.code(),
+                    String::from_utf8_lossy(&expected.stderr)
+                ),
+                "arguments {args:?}, RUSTC_BOOTSTRAP={bootstrap:?}",
+            );
+        };
+        compare(&["--list", "--fail-fast"]);
+        compare(&["--list", "-Z", "unstable-options", "--fail-fast"]);
+        compare(&["--list", "-Z", "unstable-options", "--format=json"]);
+        compare(&["--help", "--fail-fast"]);
+        compare(&["--help", "-Zfoo", "--fail-fast"]);
+        compare(&["--help", "--format=bad", "--fail-fast"]);
+        compare(&["--help", "--fail-fast=1"]);
+        compare(&["--help", "--fail-fast="]);
+        compare(&["--help", "--fail-fast", "--fail-fast"]);
+        compare(&["--help", "--", "--fail-fast"]);
+    }
+
+    compare_foreground_terminal(native, &exe);
+
+    let flag_supported = Command::new(native)
+        .args(["--help", "--fail-fast"])
+        .output()
+        .unwrap()
+        .status
+        .success();
+    if flag_supported {
+        compare_parallel_fail_fast(native, &exe);
+        terminal_runner_order_and_signals(native, &exe);
+        if cfg!(any(target_os = "macos", target_os = "linux")) {
+            exit_registration_gate(&exe);
+        }
+        foreground_signal_cleanup(&exe);
+    }
+    foreground_individual_signal(&exe, flag_supported);
 
     let output = run(&["--show-output", "--exact", name]);
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.find("successes:").unwrap() < stdout.find("test result:").unwrap());
+}
+
+fn compare_foreground_terminal(native: &str, exe: &std::path::Path) {
+    use std::os::unix::process::CommandExt;
+
+    for program in [std::path::Path::new(native), exe] {
+        for fail_fast in [false, true] {
+            if fail_fast
+                && !Command::new(native)
+                    .args(["--help", "--fail-fast"])
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            {
+                continue;
+            }
+            let mut master = -1;
+            let mut slave = -1;
+            assert_eq!(
+                unsafe {
+                    libc::openpty(
+                        &mut master,
+                        &mut slave,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    )
+                },
+                0
+            );
+            let mut master = unsafe { File::from_raw_fd(master) };
+            let slave = unsafe { File::from_raw_fd(slave) };
+            let flags = unsafe { libc::fcntl(master.as_raw_fd(), libc::F_GETFL) };
+            assert_eq!(
+                unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
+                0
+            );
+            let mut command = Command::new(program);
+            command
+                .env("PI_RS_RUNNER_SCENARIO", "foreground")
+                .env("RUSTC_BOOTSTRAP", "0")
+                .args([
+                    "--exact",
+                    "foreground_reader",
+                    "--nocapture",
+                    "--test-threads=1",
+                    "--color=never",
+                ])
+                .stdin(Stdio::from(slave.try_clone().unwrap()))
+                .stdout(Stdio::from(slave.try_clone().unwrap()))
+                .stderr(Stdio::from(slave));
+            if fail_fast {
+                command.args(["-Z", "unstable-options", "--fail-fast"]);
+            }
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as libc::c_ulong, 0) < 0
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let mut process = Process(command.spawn().unwrap());
+            output_until_with_timeout(&mut master, Duration::from_secs(10), |text| {
+                text.contains("pty-ready")
+            });
+            master.write_all(b"terminal input\n").unwrap();
+            output_until_with_timeout(&mut master, Duration::from_secs(10), |text| {
+                text.contains("pty-read-ok") && text.contains("test result: ok")
+            });
+            drop(master);
+            assert!(
+                process.0.wait().unwrap().success(),
+                "program={program:?}, fail_fast={fail_fast}"
+            );
+        }
+    }
+}
+
+fn terminal_runner_preserves_group_and_ignored_signals() {
+    use std::os::unix::process::CommandExt;
+
+    let Some(native) = option_env!("PI_RS_NATIVE_LIBTEST") else {
+        return;
+    };
+    for program in [
+        std::path::PathBuf::from(native),
+        std::env::current_exe().unwrap(),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut command = Command::new(&program);
+        command
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env(super::native_libtest::FIXTURE_DIR, directory.path())
+            .env("PI_RS_RUNNER_SCENARIO", "order")
+            .args(["--exact", "a_success"]);
+        unsafe {
+            command.pre_exec(|| {
+                if libc::signal(libc::SIGHUP, libc::SIG_IGN) == libc::SIG_ERR {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = command.spawn().unwrap();
+        let group = child.id() as libc::pid_t;
+        let worker = wait_for_case_pid(&directory.path().join("success_started"));
+        let worker_group = unsafe { libc::getpgid(worker) };
+        assert_eq!(unsafe { libc::kill(-group, libc::SIGHUP) }, 0);
+        std::fs::write(directory.path().join("release"), b"").unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(
+            worker_group, group,
+            "{program:?}: case left the process group"
+        );
+        assert!(output.status.success(), "{program:?}: {output:?}");
+        assert!(directory.path().join("success_complete").exists());
+    }
+}
+
+fn wait_for_case_pid(path: &std::path::Path) -> libc::pid_t {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(pid) = std::fs::read_to_string(path)
+            && let Ok(pid) = pid.parse()
+        {
+            return pid;
+        }
+        assert!(Instant::now() < deadline, "{path:?}: case did not start");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn terminal_runner_reaps_cases_on_broken_pipe() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut runner = Process(
+        Command::new(std::env::current_exe().unwrap())
+            .env(super::native_libtest::FIXTURE_DIR, directory.path())
+            .env("PI_RS_RUNNER_SCENARIO", "order")
+            .args(["--test-threads=2"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for_case_pid(&directory.path().join("success_started"));
+    let blocked = wait_for_case_pid(&directory.path().join("failure_started"));
+    assert_eq!(unsafe { libc::kill(blocked, libc::SIGSTOP) }, 0);
+    let pid = blocked.to_string();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !process_has_state(&pid, 'T') {
+        assert!(Instant::now() < deadline, "case did not stop");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(runner.0.stdout.take());
+    std::fs::write(directory.path().join("release"), b"").unwrap();
+    let status = runner.0.wait().unwrap();
+    let survived = unsafe { libc::kill(blocked, 0) } == 0;
+    if survived {
+        unsafe { libc::kill(blocked, libc::SIGKILL) };
+    }
+    assert_eq!(status.code(), Some(101));
+    assert!(!survived, "stopped case survived runner unwinding");
+}
+
+fn process_state(pid: &str) -> Option<char> {
+    let output = Command::new("/bin/ps")
+        .args(["-o", "stat=", "-p", pid])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout)
+        .trim_start()
+        .chars()
+        .next()
+}
+
+fn process_has_state(pid: &str, state: char) -> bool {
+    process_state(pid) == Some(state)
+}
+
+fn signal_fixture_pids(root: &std::path::Path) -> [(libc::pid_t, libc::pid_t); 2] {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let workers: Vec<_> = std::fs::read_dir(root)
+            .unwrap()
+            .filter_map(|entry| {
+                let entry = entry.unwrap();
+                let worker = entry
+                    .file_name()
+                    .to_string_lossy()
+                    .strip_prefix("started-")?
+                    .parse()
+                    .ok()?;
+                let descendant = std::fs::read_to_string(entry.path()).ok()?.parse().ok()?;
+                Some((worker, descendant))
+            })
+            .collect();
+        if let Ok(pids) = workers.try_into() {
+            return pids;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "signal fixture did not start both workers"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn assert_signal_descendant_stopped(pid: libc::pid_t) {
+    let pid = pid.to_string();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let state = process_state(&pid);
+        if matches!(state, None | Some('Z')) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "detached descendant {pid} survived: {state:?}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn exit_registration_gate(exe: &std::path::Path) {
+    let root = tempfile::tempdir().unwrap();
+    let child = Command::new(exe)
+        .env("PI_RS_LIBTEST_FIXTURE_DIR", root.path())
+        .env("PI_RS_RUNNER_SCENARIO", "registration")
+        .env("PI_RS_TEST_DELAY_EXIT_WATCH", "1")
+        .env("RUSTC_BOOTSTRAP", "0")
+        .args([
+            "-Z",
+            "unstable-options",
+            "--fail-fast",
+            "--test-threads=2",
+            "--format=json",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let wait_for = |name: &str| {
+        while !root.path().join(name).exists() {
+            assert!(
+                Instant::now() < deadline,
+                "registration fixture timed out at {name}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait_for("watch_delayed");
+    assert!(root.path().join("registration_failure").exists());
+    assert!(
+        !root.path().join("registration_success").exists(),
+        "case ran before watcher registration"
+    );
+    std::fs::write(root.path().join("allow_watch"), b"").unwrap();
+    wait_for("registration_success");
+    let runner_pid = child.id().to_string();
+    while !process_has_state(&runner_pid, 'T') {
+        assert!(
+            Instant::now() < deadline,
+            "runner did not stop after registration"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let watched_both = std::fs::read(root.path().join("watch_registered")).unwrap() == b"watched";
+    for name in ["registration_failure", "registration_success"] {
+        loop {
+            let pid = std::fs::read_to_string(root.path().join(name)).unwrap();
+            if process_has_state(&pid, 'Z') {
+                break;
+            }
+            assert!(Instant::now() < deadline, "case did not finish");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGCONT);
+    }
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(101));
+    let events: Vec<serde_json::Value> = output
+        .stdout
+        .split(|b| *b == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_slice(line).unwrap())
+        .collect();
+    let suite = events.last().unwrap();
+    assert_eq!(
+        suite["passed"],
+        u64::from(!watched_both && cfg!(panic = "unwind")),
+        "{suite}"
+    );
+    assert_eq!(suite["failed"], 1);
+    assert!(!root.path().join("queued").exists());
+}
+
+fn foreground_signal_cleanup(exe: &std::path::Path) {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    for (fd_limit, fail_fast, low_rlimit) in [
+        (None, false, false),
+        (None, true, false),
+        (Some(255), false, false),
+        (Some(255), true, false),
+        (Some(4095), false, false),
+        (Some(4095), true, false),
+        (Some(255), false, true),
+        (Some(255), true, true),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let mut master = -1;
+        let mut slave = -1;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0
+        );
+        let master = unsafe { File::from_raw_fd(master) };
+        let slave = unsafe { File::from_raw_fd(slave) };
+        let mut command = Command::new(exe);
+        command
+            .env("PI_RS_LIBTEST_FIXTURE_DIR", root.path())
+            .env("PI_RS_RUNNER_SCENARIO", "signal")
+            .env("RUSTC_BOOTSTRAP", "0")
+            .args(["-Z", "unstable-options", "--nocapture", "--test-threads=2"])
+            .stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(Stdio::from(slave.try_clone().unwrap()))
+            .stderr(Stdio::from(slave));
+        if let Some(limit) = fd_limit {
+            command.env("PI_RS_TEST_CLOSE_FDS", limit.to_string());
+        }
+        if fail_fast {
+            command.arg("--fail-fast");
+        }
+        unsafe {
+            command.pre_exec(move || {
+                if low_rlimit {
+                    let limit = libc::rlimit {
+                        rlim_cur: 128,
+                        rlim_max: 128,
+                    };
+                    if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as libc::c_ulong, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut process = Process(command.spawn().unwrap());
+        let workers = signal_fixture_pids(root.path());
+        assert_eq!(
+            unsafe { libc::kill(-(process.0.id() as i32), libc::SIGINT) },
+            0
+        );
+        for (_, descendant) in workers {
+            assert_signal_descendant_stopped(descendant);
+        }
+        // A macOS runner exiting from its controlling PTY can wait for the
+        // master to close. Close it after observing cleanup from SIGINT.
+        drop(master);
+        assert_eq!(process.0.wait().unwrap().signal(), Some(libc::SIGINT));
+    }
+}
+
+fn foreground_individual_signal(exe: &std::path::Path, flag_supported: bool) {
+    use std::os::unix::process::CommandExt;
+    for (fd_limit, fail_fast, low_rlimit) in [
+        (None, false, false),
+        (Some(255), false, false),
+        (Some(255), true, false),
+        (Some(4095), false, false),
+        (Some(4095), true, false),
+        (Some(255), false, true),
+        (Some(255), true, true),
+    ] {
+        if fail_fast && !flag_supported {
+            continue;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let mut master = -1;
+        let mut slave = -1;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0
+        );
+        let mut master = unsafe { File::from_raw_fd(master) };
+        let slave = unsafe { File::from_raw_fd(slave) };
+        let flags = unsafe { libc::fcntl(master.as_raw_fd(), libc::F_GETFL) };
+        assert_eq!(
+            unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
+            0
+        );
+        let mut command = Command::new(exe);
+        command
+            .env("PI_RS_LIBTEST_FIXTURE_DIR", root.path())
+            .env("PI_RS_RUNNER_SCENARIO", "signal")
+            .args(["--nocapture", "--test-threads=2", "--color=never"])
+            .stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(Stdio::from(slave.try_clone().unwrap()))
+            .stderr(Stdio::from(slave));
+        if let Some(limit) = fd_limit {
+            command.env("PI_RS_TEST_CLOSE_FDS", limit.to_string());
+        }
+        if fail_fast {
+            command
+                .env("RUSTC_BOOTSTRAP", "0")
+                .args(["-Z", "unstable-options", "--fail-fast"]);
+        }
+        unsafe {
+            command.pre_exec(move || {
+                if low_rlimit {
+                    let limit = libc::rlimit {
+                        rlim_cur: 128,
+                        rlim_max: 128,
+                    };
+                    if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as libc::c_ulong, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut process = Process(command.spawn().unwrap());
+        let [(target, target_descendant), (peer, peer_descendant)] =
+            signal_fixture_pids(root.path());
+        assert_eq!(unsafe { libc::kill(target, libc::SIGINT) }, 0);
+        if !fail_fast {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let pid = target.to_string();
+            while !matches!(process_state(&pid), None | Some('Z')) {
+                assert!(Instant::now() < deadline, "interrupted case did not exit");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_signal_descendant_stopped(target_descendant);
+            std::fs::write(root.path().join("allow_descendants_to_finish"), b"").unwrap();
+        }
+        output_until_with_timeout(&mut master, Duration::from_secs(10), |text| {
+            if fail_fast {
+                text.contains("0 passed; 1 failed")
+            } else {
+                text.contains("1 passed; 1 failed")
+            }
+        });
+        drop(master);
+        assert_eq!(process.0.wait().unwrap().code(), Some(101));
+        assert_signal_descendant_stopped(target_descendant);
+        if fail_fast {
+            assert_signal_descendant_stopped(peer_descendant);
+        }
+        assert_eq!(
+            root.path()
+                .join(format!("grandchild_marker-{peer}"))
+                .exists(),
+            !fail_fast
+        );
+        assert!(
+            !root
+                .path()
+                .join(format!("grandchild_marker-{target}"))
+                .exists()
+        );
+    }
+}
+
+fn terminal_runner_exit_order_without_watcher() {
+    if cfg!(libtest_fail_fast) {
+        // Both children have exited when the runner resumes. An unwinding
+        // panic records a timestamp, while abort and process::exit do not.
+        check_terminal_runner_order(
+            None,
+            &std::env::current_exe().unwrap(),
+            &[(true, false, true, true), (true, true, true, true)],
+            true,
+        );
+    }
+}
+
+fn check_terminal_runner_order(
+    native: Option<&str>,
+    exe: &std::path::Path,
+    scenarios: &[(bool, bool, bool, bool)],
+    force_fallback: bool,
+) {
+    let wait_for = |condition: &dyn Fn() -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !condition() {
+            assert!(std::time::Instant::now() < deadline, "fixture timed out");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+
+    for &(fail, reverse, failure_first, exit_success) in scenarios {
+        let root = tempfile::tempdir().unwrap();
+        let mut command = Command::new(exe);
+        command
+            .env("PI_RS_LIBTEST_FIXTURE_DIR", root.path())
+            .env(
+                "PI_RS_RUNNER_SCENARIO",
+                if reverse { "order-reversed" } else { "order" },
+            )
+            .env("RUSTC_BOOTSTRAP", "0")
+            .args(["-Z", "unstable-options", "--fail-fast", "--test-threads=2"]);
+        if force_fallback {
+            command.env("PI_RS_TEST_DISABLE_EXIT_WATCH", "1");
+        }
+        if fail {
+            command.env("PI_RS_ORDER_FAIL", "1");
+        }
+        if failure_first {
+            command.env("PI_RS_FAILURE_FIRST", "1");
+        }
+        if exit_success {
+            command.env("PI_RS_EXIT_SUCCESS", "1");
+        }
+        command.stdout(std::process::Stdio::piped());
+        let child = command.spawn().unwrap();
+        wait_for(&|| {
+            root.path().join("success_started").exists()
+                && root.path().join("failure_started").exists()
+        });
+        assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGSTOP) }, 0);
+        let runner_pid = child.id().to_string();
+        wait_for(&|| process_has_state(&runner_pid, 'T'));
+        std::fs::write(root.path().join("release"), b"").unwrap();
+        wait_for(&|| {
+            ["success_started", "failure_started"]
+                .into_iter()
+                .all(|name| {
+                    let pid = std::fs::read_to_string(root.path().join(name)).unwrap();
+                    process_has_state(&pid, 'Z')
+                })
+        });
+        unsafe {
+            libc::kill(child.id() as i32, libc::SIGCONT);
+        }
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.success(), !fail);
+        assert_eq!(root.path().join("queued").exists(), !fail);
+        let watched_both = if reverse {
+            ["watched-a_failure", "watched-b_success"]
+        } else {
+            ["watched-a_success", "watched-b_failure"]
+        }
+        .into_iter()
+        .all(|file| root.path().join(file).exists());
+        if force_fallback {
+            assert!(!watched_both);
+        }
+        if fail && exit_success {
+            let failure_reported_first = if watched_both {
+                failure_first
+            } else {
+                cfg!(panic = "abort")
+            };
+            let summary = if failure_reported_first {
+                "0 passed; 1 failed"
+            } else {
+                "1 passed; 1 failed"
+            };
+            assert!(String::from_utf8_lossy(&output.stdout).contains(summary));
+        } else if fail {
+            let root_native = tempfile::tempdir().unwrap();
+            std::fs::write(root_native.path().join("release"), b"").unwrap();
+            let mut command =
+                Command::new(native.expect("native libtest for timestamp comparison"));
+            command
+                .env("PI_RS_LIBTEST_FIXTURE_DIR", root_native.path())
+                .env("PI_RS_ORDER_FAIL", "1")
+                .env("RUSTC_BOOTSTRAP", "0");
+            if failure_first {
+                command.env("PI_RS_FAILURE_FIRST", "1");
+            }
+            let expected = command
+                .args([
+                    "-Z",
+                    "unstable-options",
+                    "--fail-fast",
+                    "--test-threads=2",
+                    "--exact",
+                ])
+                .args(if reverse {
+                    ["a_failure", "b_success"]
+                } else {
+                    ["a_success", "b_failure"]
+                })
+                .output()
+                .unwrap();
+            assert_eq!(expected.status.code(), Some(101));
+            let summary = if failure_first {
+                "0 passed; 1 failed"
+            } else {
+                "1 passed; 1 failed"
+            };
+            assert!(String::from_utf8_lossy(&expected.stdout).contains(summary));
+            let runner_summary = if !watched_both && cfg!(panic = "abort") {
+                "0 passed; 1 failed"
+            } else {
+                summary
+            };
+            assert!(String::from_utf8_lossy(&output.stdout).contains(runner_summary));
+        }
+    }
+}
+
+fn terminal_runner_rechecks_exits_observed_during_poll() {
+    if !cfg!(libtest_fail_fast) {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let child = Command::new(std::env::current_exe().unwrap())
+        .env(super::native_libtest::FIXTURE_DIR, root.path())
+        .env("PI_RS_RUNNER_SCENARIO", "order-reversed")
+        .env("PI_RS_TEST_PAUSE_AFTER_POLL", "1")
+        .env("PI_RS_ORDER_FAIL", "1")
+        .env("PI_RS_FAILURE_FIRST", "1")
+        .env("PI_RS_EXIT_SUCCESS", "1")
+        .env("RUSTC_BOOTSTRAP", "0")
+        .args(["-Z", "unstable-options", "--fail-fast", "--test-threads=2"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let failure = wait_for_case_pid(&root.path().join("failure_started")).to_string();
+    let success = wait_for_case_pid(&root.path().join("success_started")).to_string();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !root.path().join("first_polled").exists() {
+        assert!(Instant::now() < deadline, "first case was not polled");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::fs::write(root.path().join("release"), b"").unwrap();
+    while !process_has_state(&failure, 'Z') {
+        assert!(Instant::now() < deadline, "failing case did not exit");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::fs::write(root.path().join("release_success"), b"").unwrap();
+    while !process_has_state(&success, 'Z') {
+        assert!(Instant::now() < deadline, "successful case did not exit");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::fs::write(root.path().join("allow_poll"), b"").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(101));
+    if ["watched-a_failure", "watched-b_success"]
+        .into_iter()
+        .all(|file| root.path().join(file).exists())
+    {
+        assert!(!root.path().join("queued").exists());
+        assert!(String::from_utf8_lossy(&output.stdout).contains("0 passed; 1 failed"));
+    }
+}
+
+fn terminal_runner_preserves_interrupt_during_fail_fast() {
+    use std::os::unix::process::ExitStatusExt;
+
+    if !cfg!(libtest_fail_fast) {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .env(super::native_libtest::FIXTURE_DIR, root.path())
+        .env("PI_RS_TEST_INTERRUPT_ON_FAIL_FAST", "1")
+        .env("PI_RS_TEST_DEFER_COMPLETION", "1")
+        .env("RUSTC_BOOTSTRAP", "0")
+        .args(["-Z", "unstable-options", "--fail-fast", "--test-threads=2"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.signal(), Some(libc::SIGINT));
+    assert!(root.path().join("started").exists());
+    assert!(!root.path().join("completed").exists());
+}
+
+fn terminal_runner_order_and_signals(native: &str, exe: &std::path::Path) {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+
+    check_terminal_runner_order(
+        Some(native),
+        exe,
+        &[
+            (true, false, false, false),
+            (false, false, false, false),
+            (true, true, false, false),
+            (false, true, false, false),
+            (true, false, true, false),
+            (true, true, true, false),
+            (true, false, true, true),
+            (true, true, true, true),
+            (true, false, false, true),
+            (true, true, false, true),
+        ],
+        false,
+    );
+
+    for fail_fast in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let mut command = Command::new(exe);
+        command
+            .process_group(0)
+            .env("PI_RS_LIBTEST_FIXTURE_DIR", root.path())
+            .env("PI_RS_RUNNER_SCENARIO", "signal")
+            .env("RUSTC_BOOTSTRAP", "0")
+            .stdout(std::process::Stdio::piped())
+            .args(["-Z", "unstable-options", "--nocapture", "--test-threads=2"]);
+        if fail_fast {
+            command.arg("--fail-fast");
+        }
+        let child = command.spawn().unwrap();
+        let workers = signal_fixture_pids(root.path());
+        let started = Instant::now();
+        assert_eq!(unsafe { libc::kill(-(child.id() as i32), libc::SIGINT) }, 0);
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.signal(), Some(libc::SIGINT));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "inherited stdout remained open"
+        );
+        for (_, descendant) in workers {
+            assert_signal_descendant_stopped(descendant);
+        }
+    }
+}
+
+fn compare_parallel_fail_fast(native: &str, runner: &std::path::Path) {
+    use super::native_libtest::FIXTURE_DIR;
+
+    for fail_fast in [true, false] {
+        let run = |program: &std::path::Path| {
+            let directory = tempfile::tempdir().unwrap();
+            let mut command = Command::new(program);
+            command
+                .env(FIXTURE_DIR, directory.path())
+                .env("RUSTC_BOOTSTRAP", "0")
+                .args([
+                    "-Z",
+                    "unstable-options",
+                    "--test-threads=2",
+                    "--format=json",
+                    "--exact",
+                    "fail_fast_failure",
+                    "fail_fast_worker",
+                ]);
+            if fail_fast {
+                command
+                    .arg("--fail-fast")
+                    .env("PI_RS_TEST_DEFER_COMPLETION", "1");
+            }
+            let output = command.output().unwrap();
+            assert_eq!(output.status.code(), Some(101));
+            assert!(directory.path().join("started").exists());
+
+            if fail_fast {
+                let worker_pid = std::fs::read_to_string(directory.path().join("worker_pid"))
+                    .unwrap()
+                    .parse::<libc::pid_t>()
+                    .unwrap();
+                std::fs::write(directory.path().join("allow_completion"), b"").unwrap();
+                assert_ne!(
+                    unsafe { libc::kill(worker_pid, 0) },
+                    0,
+                    "worker survived fail-fast"
+                );
+            }
+            let completed = directory.path().join("completed").exists();
+            let events: Vec<serde_json::Value> = output
+                .stdout
+                .split(|byte| *byte == b'\n')
+                .filter(|line| !line.is_empty())
+                .map(|line| serde_json::from_slice(line).unwrap())
+                .collect();
+            let suite = events.last().unwrap();
+            assert_eq!(suite["event"], "failed");
+            (
+                completed,
+                suite["passed"].as_u64().unwrap(),
+                suite["failed"].as_u64().unwrap(),
+            )
+        };
+        let expected = run(native.as_ref());
+        assert_eq!(expected, (!fail_fast, u64::from(!fail_fast), 1));
+        assert_eq!(run(runner), expected, "--fail-fast={fail_fast}");
+    }
 }
 
 pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
@@ -9584,17 +11444,31 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
 
     terminal_trials! {
         terminal_runner_cli_compatibility,
+        terminal_runner_exit_order_without_watcher,
+        terminal_runner_preserves_group_and_ignored_signals,
+        terminal_runner_reaps_cases_on_broken_pipe,
+        terminal_runner_rechecks_exits_observed_during_poll,
+        terminal_runner_preserves_interrupt_during_fail_fast,
         gate_waits_for_delayed_bytes_even_if_accepted_socket_was_nonblocking,
         rpc_prestart_compaction_finishes_before_agent_start_and_can_abort,
         terminal_streams_live_output_after_rejecting_prestart_summary,
+        fullscreen_radius_intro_plays_once_and_can_open_the_login_picker,
+        radius_command_replays_the_intro_and_confirm_closes_it_for_a_configured_provider,
+        radius_intro_yields_to_a_draft_typed_during_startup,
+        radius_intro_can_be_dismissed_with_settings_locked,
+        radius_intro_scopes_runtime_key_to_the_radius_route,
+        regular_scrollback_streams_text_and_repairs_reclassified_markdown,
         rpc_prestart_abort_during_agent_start_hook_reports_no_agent_lifecycle,
         agent_start_fixture_process,
+        regular_scrollback_keeps_live_prefix_when_durable_draft_shrinks,
         durable_delayed_history_preserves_messages_and_startup_warning,
         durable_empty_snapshot_keeps_overtaking_events,
         hotkeys_keeps_active_bindings_until_reload,
         explicit_text_mode_opens_interactive_terminal,
         auth_login_uses_a_hidden_prompt_and_saves_the_selected_endpoint,
         auth_login_sigint_exits_while_waiting_for_browser_authorization,
+        google_ai_ultra_login_validates_loopback_and_masks_manual_redirect,
+        google_ai_ultra_tui_login_shows_terms_and_masks_redirect_input,
         bug_report_completion_consent_and_branch_export_in_both_modes,
         typing_redraws_in_a_synchronized_frame,
         dialog_prefill_scrolls_to_unicode_tail_and_keeps_empty_rename_open,
@@ -9604,6 +11478,8 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         terminal_appearance_notifications_follow_the_saved_theme_selection,
         reload_applies_saved_theme_changes_without_overriding_cli_selection,
         malformed_models_json_warns_at_terminal_startup_and_reload,
+        model_command_ranks_qualified_label_queries_and_keeps_literal_ids,
+        model_command_preserves_qualified_literal_and_unlisted_routes,
         terminal_color_and_hyperlink_capabilities_apply_at_startup_and_reload_in_both_modes,
         terminal_hyperlink_capabilities_reprobe_tmux_after_override,
         terminal_reports_persistent_resume_command_and_keeps_token_out_of_children,
@@ -9646,6 +11522,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         reload_discards_extension_palette_if_saved_theme_is_missing,
         reload_reads_saved_theme_after_named_extension_selection,
         named_theme_lookup_and_selection_share_snapshot_until_reload,
+        executable_custom_markdown_transforms_fallback_in_both_terminal_modes,
         extension_tool_renderer_displays_resumed_result_and_updates_on_expand,
         delayed_thinking_callback_preserves_the_next_selection,
         thinking_command_notifies_native_extension_from_terminal,
@@ -9671,6 +11548,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         project_per_model_thinking_preserves_live_edits_and_disk_precedence,
         clearing_per_model_thinking_uses_unqualified_model_fallback,
         delayed_per_model_thinking_callback_preserves_next_selection,
+        llama_idle_model_selection_refreshes_thinking_after_sleep,
         thinking_model_discovery_can_be_cancelled_while_server_is_slow,
         save_default_model_persists_provider_and_extends_scope,
         exit_during_shell_restores_terminal_and_drains_late_key_release,

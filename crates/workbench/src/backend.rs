@@ -22,6 +22,38 @@ use super::{
 
 mod queue;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum TranscriptMarkdownKind {
+    User,
+    Assistant,
+    AssistantThinking,
+    Custom,
+}
+
+impl TranscriptMarkdownKind {
+    fn normal(self) -> Option<pi_rs::MarkdownMessageType> {
+        match self {
+            Self::User => Some(pi_rs::MarkdownMessageType::User),
+            Self::Assistant => Some(pi_rs::MarkdownMessageType::Assistant),
+            Self::AssistantThinking => Some(pi_rs::MarkdownMessageType::AssistantThinking),
+            Self::Custom => None,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct TranscriptMarkdownContext {
+    pub(super) message_type: TranscriptMarkdownKind,
+    pub(super) is_streaming: bool,
+    pub(super) available_width: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) message_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) timestamp: Option<String>,
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Request {
@@ -84,7 +116,7 @@ enum Request {
     TransformTranscriptMarkdown {
         id: Uuid,
         markdown: String,
-        context: pi_rs::MarkdownTransformContext,
+        context: TranscriptMarkdownContext,
     },
     CheckSessionTransition {
         id: Uuid,
@@ -1196,6 +1228,7 @@ async fn run_worker(
     if args.terminal_managed_worker {
         let messages = runtime.registry.custom_message_renderers();
         let entries = runtime.registry.custom_entry_renderers();
+        let markdown = runtime.registry.markdown_transformers();
         output(json!({
             "type":"backend_ready",
             "extension_packages":if matches!(startup_reason, SessionStartReason::Startup) {
@@ -1206,7 +1239,8 @@ async fn run_worker(
             "custom_message_renderers":messages.types().collect::<Vec<_>>(),
             "custom_entry_renderers":entries.types().collect::<Vec<_>>(),
             "tool_rendering":true,
-            "markdown_transformers":!runtime.registry.markdown_transformers().is_empty()
+            "markdown_transformers":!markdown.is_empty(),
+            "custom_markdown_transformers":markdown.has_custom()
         }));
     } else {
         output(json!({"type":"backend_ready"}));
@@ -2914,21 +2948,40 @@ fn read_requests(
                     markdown,
                     context,
                 } => {
-                    if render_transcript
-                        && !markdown_transformers.is_empty()
-                        && let Ok(slot) = markdown_slots.clone().try_acquire_owned()
-                    {
+                    let normal_kind = context.message_type.normal();
+                    let enabled = render_transcript
+                        && if normal_kind.is_some() {
+                            !markdown_transformers.is_empty()
+                        } else {
+                            markdown_transformers.has_custom()
+                        };
+                    if enabled && let Ok(slot) = markdown_slots.clone().try_acquire_owned() {
                         let transformers = markdown_transformers.clone();
                         runtime.spawn(async move {
-                            let transformed = transformers
-                                .transform(&markdown, &context, std::time::Duration::from_secs(1))
-                                .await;
+                            let timeout = std::time::Duration::from_secs(1);
+                            let transformed = if let Some(message_type) = normal_kind {
+                                let context = pi_rs::MarkdownTransformContext {
+                                    message_type,
+                                    is_streaming: context.is_streaming,
+                                    available_width: context.available_width,
+                                    message_id: context.message_id,
+                                    timestamp: context.timestamp,
+                                };
+                                transformers.transform(&markdown, &context, timeout).await
+                            } else {
+                                let context = pi_rs::CustomMarkdownTransformContext {
+                                    available_width: context.available_width,
+                                    message_id: context.message_id,
+                                    timestamp: context.timestamp,
+                                };
+                                transformers.transform_custom(&markdown, &context, timeout).await
+                            };
                             drop(slot);
                             output(json!({"type":"transcript_markdown_transformed","id":id,"transformed":transformed}));
                         });
                     } else {
                         output(
-                            json!({"type":"transcript_markdown_transformed","id":id,"retry":render_transcript && !markdown_transformers.is_empty()}),
+                            json!({"type":"transcript_markdown_transformed","id":id,"retry":enabled}),
                         );
                     }
                 }

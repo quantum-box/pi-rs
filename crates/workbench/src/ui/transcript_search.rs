@@ -3,10 +3,14 @@ use std::ops::Range;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 
 use super::render::{Line, Span};
-use super::{editor::Editor, keys::Keys, theme::Theme};
+use super::{
+    cell_width::{grapheme_width, text_width},
+    editor::Editor,
+    keys::Keys,
+    theme::Theme,
+};
 
 #[derive(Debug, PartialEq, Eq)]
 struct Segment {
@@ -82,18 +86,18 @@ impl Search {
         }
         let inner = width - 2;
         let result = self.result();
-        let result = if !result.is_empty() && result.width() + 4 < inner {
+        let result = if !result.is_empty() && text_width(&result) + 4 < inner {
             format!(" {result} ")
         } else {
             String::new()
         };
-        let input_width = inner - result.width();
+        let input_width = inner - text_width(&result);
         let cursor_prefix = &self.editor.text[..self.editor.cursor];
         let mut cursor = 0;
         let mut offset = cursor_prefix.len();
         let mut graphemes = Vec::new();
         super::render::search_graphemes(cursor_prefix, |range, glyph| {
-            graphemes.push((range.start, glyph.width()));
+            graphemes.push((range.start, grapheme_width(glyph)));
         });
         for (start, size) in graphemes.into_iter().rev() {
             if cursor + size >= input_width {
@@ -125,7 +129,7 @@ impl Search {
         let used = input
             .spans
             .iter()
-            .map(|span| span.text.width())
+            .map(|span| text_width(&span.text))
             .sum::<usize>();
         let mut middle = Line::plain("│", border);
         middle.spans.extend(input.spans);
@@ -139,7 +143,7 @@ impl Search {
             keys.hint("tui.altScreen.searchPrevious"),
             keys.hint("tui.altScreen.searchNext")
         );
-        let controls = if controls.width() < inner {
+        let controls = if text_width(&controls) < inner {
             controls
         } else {
             String::new()
@@ -149,7 +153,7 @@ impl Search {
                 Line::plain(&format!("┌{}┐", "─".repeat(inner)), border),
                 middle,
                 Line::plain(
-                    &format!("└{}{controls}┘", "─".repeat(inner - controls.width())),
+                    &format!("└{}{controls}┘", "─".repeat(inner - text_width(&controls))),
                     border,
                 ),
             ],

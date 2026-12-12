@@ -32,6 +32,14 @@ Visible thinking blocks render Markdown with the thinking text style and
 preserve the Markdown theme's explicit colors. As in Pi, Mermaid fences in
 thinking remain code rather than being transformed into diagrams.
 
+During live assistant and visible thinking output, the terminal reuses a
+bounded set of completed Markdown paragraph rows across appends and
+unchanged redraws. Each draw checks the current block boundaries, and the
+active tail still renders from source. Reference definitions, footnotes,
+extension replacements, and a fallback from the frame budget use the ordinary
+rendering path. Reused rows follow the same width and theme as freshly
+rendered paragraphs.
+
 OpenAI Responses streams both reasoning text and reasoning summary text as
 thinking deltas. Completed reasoning items retain their summary when present,
 otherwise their content or streamed text, in the completed turn metadata.
@@ -200,8 +208,8 @@ or custom models through the native fallback.
 | MCP | Existing AIP read-only Linear host integration; local MCP stdio and streamable HTTP clients; user/trusted-project configuration; namespaced tools, resources, URI templates and prompts with per-server resource pagination; deferred tool discovery, codemode exposure and task polling; environment/command credentials; OAuth PKCE login/logout, private credential persistence, refresh, first-use consent, configured clients and interactive scope upgrades; automatic selection of configured hosted client metadata; add/remove/list commands; tool catalog notifications; per-request model-provider bearer forwarding | Live acceptance with a hosted pi-rs client identity |
 | Codemode | Bounded QuickJS execution, journaled native tool calls, parallel reads, transactional branch-local store, discovery, text/image output and console capture, classifier and image model calls via System One and OpenRouter, catalog and durable usage | Additional non-chat provider APIs, complete chat-model catalog, provider retries and remaining execution-limit fidelity |
 | Themes | Pi theme schema, system/dark/light themes, indexed/hex/OKHSL/OKLCH colors, variables, user and trusted-project loading, `/theme`, `/reload`, live custom-file reload and VT appearance notifications on Unix and Windows | Real Windows Terminal acceptance and remaining palette synchronization |
-| SDK | Public Rust agent/session/model/tool/extension interfaces, owned session builder, host-owned exact-identity model catalog and recovery, coherent local and remote coding/read-only tool factories, host-granted prompt, context, skill, template, theme and package resource snapshots, explicit native extension composition, controls, event subscriptions, in-memory/persistent forks, JSONL export, compaction, idle custom-message turn triggering and lifecycle shutdown | Automatic SDK package discovery, install and reload, remaining model/auth factory and other Pi SDK equivalents |
-| Browser SDK | Experimental text-only Rust `AgentSession` via a Fetch gateway; localStorage journal with Web Locks, cancellation, timeout, reload restoration and interrupted-run resumption tested in Chrome | Native tools and extensions, provider-specific adapters, streaming UI events, multimodal input, branch navigation and other browsers |
+| SDK | Public Rust agent/session/model/tool/extension interfaces, owned session builder, host-owned exact-identity model catalog and recovery, coherent local and remote coding/read-only tool factories, host-granted prompt, context, skill, template, theme and package resource snapshots, explicit native package installation and extension composition, controls, event subscriptions, in-memory/persistent forks, JSONL export, compaction, idle custom-message turn triggering and lifecycle shutdown | Automatic SDK package discovery, install and reload, remaining model/auth factory and other Pi SDK equivalents |
+| Browser SDK | Experimental Rust `AgentSession` with text and image prompts via a Fetch gateway or host-supplied session adapter; Web Locks and localStorage recovery; live gateway events; tree navigation, labels, summaries and forks; host tool callbacks with text and image results | Native tools and extensions, built-in provider clients, live-provider acceptance and broader browser coverage |
 | Packages | Native Cargo/git/local install, remove, update, list, per-source build cache, dependency builds and filtered resources | Remaining native source/filter edge cases |
 
 Package list emits native JSON events for every configured entry in user then
@@ -711,9 +719,10 @@ Version and session export still take precedence over the attachment check.
 Completed tool-call JSON parsing and incremental argument previews live in the
 portable `pi-rs-tool-arguments` crate, shared by the SDK and terminal/RPC
 frontends. The standalone crate is compile-checked for
-`wasm32-unknown-unknown`; the experimental browser SDK supports the text-only
-sessions described above. Preview behavior retains the existing native parser's documented
-differences from Pi's streaming parser.
+`wasm32-unknown-unknown`. The [experimental browser SDK](browser-sdk.md)
+supports text and image prompts through a gateway. Tool argument previews
+retain the existing native parser's documented differences from Pi's
+streaming parser.
 
 RPC `extension_error` events include Pi's `extensionPath` and `error` fields
 alongside the native `extension` and `message` fields. `extensionPath` is the
@@ -1036,6 +1045,22 @@ retain the details supplied by the tool.
 - Compare each remaining surface against the pinned reference before marking
   that row complete. Existing core acceptance is recorded in [acceptance.md](acceptance.md).
 
+### Terminal test runner
+
+The Unix PTY harness follows the selected Rust toolchain's libtest CLI for
+`--fail-fast`. Rust 1.89.0 rejects the unknown flag. Toolchains that register it
+require `-Z unstable-options`, which stable libtest permits when
+`RUSTC_BOOTSTRAP` is set to a valid Unicode value. The harness probes host
+libtest during the build, with host compiler settings during a cross build.
+
+On macOS, kqueue records fixture process exit order. Linux uses pidfd and
+epoll when the kernel and execution environment allow them. The runner orders
+completed cases by their wrapper timestamps when all have one. Otherwise it
+uses the observed exit order when available and falls back to reporting
+untimed exits before timestamped completions. Cases remain in the runner's
+process group. A case receiving an individual signal pauses until the runner
+cleans up its descendants, then exits with the original signal.
+
 ### Native SDK tool renderers
 
 Rust embedding hosts can resolve call and result renderers for owned,
@@ -1062,7 +1087,23 @@ continues to return completed prompt and resume results.
 [Pinned Pi event dispatch](https://github.com/earendil-works/pi/blob/bf3f6a2228710cf457604f74b0aceb7bcc8a6b9e/packages/coding-agent/src/core/agent-session.ts#L1209-L1213)
 
 
+### SDK response retry attempt
+
+Pi exposes the current response retry attempt separately from whether the
+session is waiting in backoff. The Rust SDK provides both through
+`SessionControl::retry_attempt()` and `SessionControl::is_retrying()`. The
+attempt is one-based, remains available while the retried response runs, and
+returns to zero after success, failure or cancellation. Compaction and branch
+summarization report their own retries through the existing event APIs.
+
 ### SDK compaction events
+
+The SDK's `SessionControl::is_compacting()` mirrors Pi's live status for manual
+and automatic compaction and for tree navigation. Host tasks can read it
+without holding the journal or subscribing to events. It includes summary
+backoff and clears on cancellation or when a pending future is dropped. A
+tree transition clears its status before notifying its completion callbacks.
+[Pi session status](https://github.com/earendil-works/pi/blob/7cf495dd7a90b837afe3ca5eaf35180f561e4b8f/packages/coding-agent/src/core/agent-session.ts#L1753-L1759)
 
 The native SDK exposes live manual, threshold, and overflow compaction on
 `AgentSession::subscribe_compaction()`. Manual start precedes compaction
@@ -1318,6 +1359,19 @@ or replacements over 256 KiB. The terminal's Markdown renderer processes
 Mermaid blocks after the extension chain. The persisted message and model
 context retain their original content.
 
+Extensions can also opt in to the fallback Markdown of visible custom
+messages. Rust extensions implement `handles_custom_markdown_transform` and
+`transform_custom_markdown` with a dedicated `CustomMarkdownTransformContext`.
+The normal Rust hook and its message type enum keep their existing signatures.
+Executable extensions advertise `custom_markdown_transform_hook` and receive
+the existing `transform_markdown` request with `messageType: "custom"`.
+The opt-in is independent of the existing user, assistant and thinking hook.
+The terminal first tries the renderer registered for the custom type. When it
+falls back to Markdown, the same bounded chain receives the joined text blocks
+and content width. Live callbacks omit journal metadata. Reopened history
+supplies the journal ID and timestamp. The fallback body keeps the custom
+message theme. The journal and model context retain the original content.
+
 ### Terminal and native-extension checkpoint
 
 The current implementation passed 41 workspace tests with all features, plus
@@ -1438,10 +1492,45 @@ settings, or packages are discovered implicitly. Directory scans are bounded,
 non-recursive and sorted, including hidden `.md` files and symlinks to files. The
 snapshot retains source paths, frontmatter description and argument hint, and
 Pi-style fallback descriptions. The SDK strips a leading BOM before detecting
-frontmatter. The SDK validates frontmatter with serde_yaml. For supported
+frontmatter. It also strips a single BOM at the start of the fenced YAML stream.
+Anchor normalization, tab recovery, and scalar span checks use that same UTF-8
+stream and byte offsets. A BOM inside a quoted value remains part of that value.
+For supported
 unindented `description` and `argument-hint` keep-chomp scalars at the closing
 fence, its newline adjustment covers trailing ASCII-space-only lines. That
 adjustment has limited support for escaped keys and tags before the scalar marker.
+
+When libyaml rejects a leading content tab in an implicitly indented literal or
+folded scalar, the SDK can infer an equivalent explicit indicator from the
+scanner's block tokens and retry validation. The first content line must start
+with spaces, followed by the tab, and be deeper than its parent. For indentation
+greater than nine spaces beyond the parent, the SDK reduces the prefix in the
+scalar's verified source span while preserving its content and end boundary.
+If the first scratch scan cannot find the edits, the SDK can retry once with
+substitutions limited to candidate scalar content. This preserves unrelated
+tab separators in flow collections. The same token and source span checks
+apply to both scans. Tabs in indentation and over-indented leading blank lines
+remain errors. The SDK validates the complete repaired frontmatter with serde_yaml.
+
+The SDK can also recover a whitespace-only block that starts with a tab at
+its nonzero parent indent. It verifies libyaml's failure position and lifts
+the whitespace under an explicit indent of one when the run ends at
+unindented input, a comment after the tab run, or the fence. A comment
+ends the run at its marker and the scalar retains whitespace under its
+original chomp mode. On a separate comment line, only spaces beyond the
+parent indent contribute to the scalar. For a same-indent sibling, Pi consumes
+the spaces before its token and the SDK resumes scanning it at column zero.
+The SDK checks the rewritten scalar's
+complete span and validates the document. Recovery applies when that block
+accounts for the frontmatter's tab-indentation failure. One same-indent
+block can appear before, after, or between batches of space-indented blocks.
+Each transition checks the repaired token spans and the next scanner error.
+
+A bare document-root block scalar can start at column zero with text or a
+tab. The SDK verifies the root scalar event and scanner marks before lifting
+the content and keeps document boundaries visible to the final parse. Block
+scalar headers require whitespace before a trailing comment. The SDK checks the
+separator in the same scalar event pass that supplies metadata adjustments.
 
 After validation, the SDK uses libyaml scalar events for two metadata
 corrections. Untagged core numeric scalars such as `0123` and `1e999` do not
@@ -1449,15 +1538,25 @@ supply a string description or argument hint, including when used through a
 value alias. Untagged binary literals and signed octal or hexadecimal
 literals used as these fields or their value aliases retain their original
 string spelling. Metadata keys may also be aliases, including explicit keys
-and aliases separated from the following colon. The SDK retains its earlier
-behavior for the ambiguous `*key:` spelling that Pi rejects. If an anchor is
-redefined anywhere in the document, alias-key corrections are disabled for the
-entire document. Duplicate keys after alias resolution, non-ASCII anchor names,
-tagged keys and keep-chomp scalars under alias keys can also differ from Pi.
+and aliases separated from the following colon. Each alias uses the latest
+preceding declaration of its anchor, including after a scalar or collection
+anchor is redefined. Before validation, the SDK gives redefinitions distinct
+local names to avoid serde_yaml alias ID collisions. It preserves the original
+name width when an unused name of that width is available. It rewrites only
+verified libyaml anchor and alias tokens and rejects a rewrite that changes how
+libyaml parses the document, for example at its implicit key length limit.
+After tab recovery, it applies the same rules to the repaired validation input
+before parsing the whole document.
+Malformed original YAML retains serde_yaml's syntax diagnostic. The SDK
+retains its earlier behavior for the ambiguous `*key:` spelling that Pi
+rejects. Duplicate keys after alias resolution, non-ASCII anchor names, tagged
+keys and keep-chomp scalars under alias keys can also differ from Pi.
 For literal and folded
 keep-chomp metadata, the SDK uses the original scalar span to count breaks
-in ASCII-space-only values. It also removes an extra fence newline when the
-validated value differs from the original decoded value by that newline
+in ASCII-space-only values. Clip-chomp and strip-chomp treat wholly blank
+block values as empty even when explicit indentation is present. It also
+removes an extra fence newline when the validated value differs from the
+original decoded value by that newline
 alone. These corrections cover escaped metadata keys, indentation and value
 aliases. Explicit string tags may precede the block marker on the same line
 or on an earlier line, with comments between them. Explicit binary scalars
@@ -1465,6 +1564,13 @@ count as non-string metadata, including through value aliases. For binary
 classification, a verbatim tag URI must match without decoding percent escapes.
 The SDK applies these corrections after validation and does not decode binary data.
 Other explicit tags and some numeric spellings can still differ from Pi.
+
+When recovering tab-indented content for a bare document-root string, the SDK
+validates NEL, LS and PS as scalar content, following YAML 1.2. The recovery
+applies to untagged and explicit string roots. The original source retains
+these characters, and the validator still checks the complete YAML document.
+The existing libyaml behavior applies elsewhere, including metadata values and
+other tagged roots.
 
 The SDK preserves serde_yaml's recursion limit: deeply nested frontmatter and
 cyclic aliases are rejected even when Pi can load them. Unlike Pi, it also
@@ -1581,6 +1687,11 @@ MCP server `timeout` accepts fractional seconds. Native request deadlines
 range from 1 ms to one hour. A legacy explicit zero keeps the one-second
 timeout, and an omitted timeout defaults to 60 seconds. Logout accepts the
 same fractional settings when it selects an HTTP server.
+
+The MCP context includes a one-line server summary. A nonblank configured
+description takes precedence over initialization instructions. Like Pi, the
+summary skips blank lines and headings ending in a colon when a descriptive
+line follows, and keeps the first heading if there is no descriptive line.
 
 `--timeout SECONDS` bounds discovery, sign-in, and preparation to save
 (default 300 seconds). Before publishing credentials, login locks the
@@ -1728,6 +1839,15 @@ Unchanged notified catalogs are reused for up to 30 seconds. Legacy HTTP
 servers and connections without an acknowledged subscription keep polling at
 model request boundaries. Loopback checks covered notifications on both
 transports and changes discovered through legacy HTTP polling.
+
+For a retired connection, pi-rs cancels its rmcp service and gives cleanup up
+to five seconds once it holds the service lock. Catalog refresh closes old
+connections in the background. On Windows, both stdio launch paths use a
+kill-on-close Job Object for the process tree. Upstream Pi's stdio transport
+closes its local output pipes after about 2.5 seconds by default and uses a
+Windows process-tree cleanup hook at host exit.
+[Pi close deadline](https://github.com/earendil-works/pi/commit/11fa0516c3abbc78c00f62109d44adcc3277aa4b)
+[Pi Windows cleanup](https://github.com/earendil-works/pi/commit/06034b15523137598092473f9b1847827dad9357).
 
 OAuth HTTP calls that receive a typed 403 scope challenge can request consent
 in the terminal or RPC UI. After consent, the browser requests the union of
@@ -2020,6 +2140,25 @@ lookups. Retained clients keep their original credentials and exact routes.
 The SDK rebuild is explicit and performs no provider discovery or OAuth
 refresh. See [the embedding guide](sdk-embedding.md#reload-saved-keys-and-model-routes).
 
+### Native SDK model availability
+
+Pi's model registry exposes `getAll` for known models and `getAvailable` for
+its current availability snapshot. Native hosts that supply model
+definitions can use `ModelClientFactory::catalog_availability` to obtain a ready catalog
+and an ordered list of model identities missing an exact provider/endpoint
+credential binding. This covers local configuration for a picker. Provider credential
+validation and availability refresh remain with the host. The strict
+`ModelClientFactory::catalog` build continues to require every binding.
+[Pinned Pi model registry](https://github.com/earendil-works/pi/blob/82edea440bb6a49224ea92cad8bf2fdd1caee2f1/packages/coding-agent/src/core/model-registry.ts#L64-L85)
+
+For file-backed pickers, `ModelFileReadGrants::snapshot_availability_with_api_keys`
+uses the same granted declarations and override selection as the strict
+loader. The result pairs an ordinary snapshot of ready clients with exact
+model identities missing credentials after applying host binding and
+opted-in file key precedence. Ready models retain their file-based thinking
+bindings. Pi queries its current availability snapshot. Native availability
+here describes local bindings and client construction.
+
 ### Native SDK model file catalogs
 
 Embedded hosts can build an immutable catalog with
@@ -2102,8 +2241,14 @@ eligible route, and key commands remain outside this factory.
 
 ### Regular terminal checkpoint
 
-`--tui-mode regular` (or `tuiMode` in settings) keeps completed messages in
-normal terminal scrollback. The fullscreen default remains available. Both
+`--tui-mode regular` (or `tuiMode` in settings) keeps completed messages and
+overflowing live text in normal terminal scrollback. If later Markdown
+changes a line above the viewport, regular mode rebuilds the transcript.
+Matching rows are retained when the turn completes. Live overflow stops at
+the first image row, whose placement follows the existing image path.
+Resizing during a live turn with a picker or dialog open rebuilds committed
+history and the modal. Live transcript rows resume when the modal closes.
+The fullscreen default remains available. Both
 modes passed the same PTY sequence for project trust, quoted prompt expansion,
 model/thinking selection, settings, tools, exports and terminal restoration.
 Display options, theme changes and terminal resizing now redraw the retained
@@ -2333,6 +2478,18 @@ Skill discovery keeps the selected symlink path for the skill name, displayed
 location and relative references. Canonical paths are still used to deduplicate
 aliases to the same file.
 
+The Radius introduction plays on the first unobstructed fullscreen start and
+remembers `radiusIntroShown` in user settings. Remove the setting to show the
+intro on a later fullscreen start. `/radius` replays it. The confirm key or a
+click opens the existing Radius sign-in methods when Radius has no configured
+credential. With credentials, confirm dismisses the intro. The cancel and
+clear bindings play the rewind, and a second dismissal returns immediately.
+Regular terminal mode does not claim the first fullscreen introduction.
+Startup extension prompts take priority. If the settings file is locked, the
+terminal stays responsive and retries saving the marker while the session
+remains open. Native draws the morph in half-block cells over the current
+theme background. [Pinned Pi Radius intro](https://github.com/earendil-works/pi/commit/cc2a1db9)
+
 Confirming a theme from settings requests fresh terminal colors, including
 when reselecting a fixed theme. A preview uses the last reported colors.
 
@@ -2484,6 +2641,29 @@ Selection state follows the journal branch and survives reopening.
 An exact `toolExposure` name takes precedence over wildcard patterns. Among
 matching patterns, the first in the configuration wins. CLI allowlists
 without MCP names keep MCP discovery available without declaring all schemas.
+
+As in Pi, native MCP checks property names throughout the server's input
+schema. Names in object-valued `properties` maps must be 1–64 ASCII letters,
+digits, underscores, dots or hyphens. Literal data under `const`, `enum`,
+`default` and `examples` is skipped. An ineligible direct tool remains
+callable through Codemode and can activate a registered tool that supports
+Codemode calls. The workbench reports newly demoted direct tools and labels
+them in the MCP manager. `tool_search` filters ineligible tools even when they
+were loaded earlier on the branch. Native tool loadouts record whether the
+registered implementation supplied an MCP input schema. Replay checks known
+MCP schemas at every boundary, including for shortened tool names. Pi imports
+and older native loadouts omit ownership. Replay treats a legacy declaration
+as MCP when its full definition matches a currently registered MCP tool.
+An identical former custom definition cannot be distinguished in old data.
+With no match, the usual replay rules keep the saved declaration. This can
+retain an ineligible older MCP schema whose origin cannot be determined.
+Existing journal entries remain intact. Scripts retain the original schema and
+use the same validation, authorization and MCP connection. Hidden and excluded
+tools keep their existing restrictions.
+[Pinned Pi input-schema check](https://github.com/earendil-works/pi/blob/946bb7ae1558ce1fc7b2f9d85105254ea23b2beb/packages/mcp/src/input-schema.ts)
+· [Pinned Pi MCP ownership](https://github.com/earendil-works/pi/blob/946bb7ae1558ce1fc7b2f9d85105254ea23b2beb/packages/coding-agent/src/extensions/mcp/index.ts#L392)
+· [Pinned Pi tool search](https://github.com/earendil-works/pi/blob/946bb7ae1558ce1fc7b2f9d85105254ea23b2beb/packages/coding-agent/src/extensions/tool-search/tool.ts#L63)
+
 Tools receive only their owning extension state through an optional invocation
 hook; existing implementations continue through the original hook.
 
@@ -2589,6 +2769,36 @@ Tool discovery also validates string queries and names, string namespace
 filters and positive integer search limits after the same JSON conversion.
 The default limit is eight. Higher limits can return the whole matching
 catalogue.
+
+`api("name")` looks up a tool or namespace in the script's callable catalog.
+It also accepts several names or `{ namespace: "name" }`. As in Pi, a
+nested object with fields and a TypeScript identifier as its schema title can
+appear as a named output type. Each answer emits one declaration for a title
+and inlines conflicting shapes. Native Codemode also inlines reserved titles
+and titles that would shadow `Promise`, `Record`, or `Array` in the generated
+declarations. Titled roots and titles with invalid identifier characters render
+inline. Request-time help and discovery signatures use the exact callable
+key, with bracket notation for names that cannot be written as a dot property.
+Signatures show the call syntax with TypeScript types for arguments and results.
+Exact tool and namespace names take precedence over normalized names. Selectors
+with an explicit `mcp__` prefix stay within MCP.
+`describeTool()` accepts aliases that identify exactly one callable. Native
+output declarations preserve representable sibling constraints in compositions
+and local references. Object and array keywords constrain their own JSON kinds
+within a composition. When an object declares both fixed fields and a schema
+for additional keys, its string index also includes the fixed field types and
+`undefined`. MCP tools describe the result envelope, including `McpContent[]`
+and the server's optional
+`structuredContent` schema. Local references in that schema resolve within
+`structuredContent`, including URI-encoded JSON Pointer fragments. Native
+Codemode reuses identical rendered bodies across copied schemas. Pi's `api()`
+also supports search selectors and compact summaries. Native scripts use
+`searchTools()` for ranked discovery. `describeTool()` and `describeNamespace()`
+retain their existing response shapes and render known result schemas inline.
+Tools without output metadata and request-time inline declarations still use
+`Promise<unknown>`.
+[Pinned Codemode discovery](https://github.com/earendil-works/pi/blob/946bb7ae1558ce1fc7b2f9d85105254ea23b2beb/packages/codemode/src/discovery.ts)
+· [Pinned MCP result schema](https://github.com/earendil-works/pi/blob/946bb7ae1558ce1fc7b2f9d85105254ea23b2beb/packages/mcp/src/result-schema.ts)
 
 The native `codemode` tool accepts `{ "code": "..." }` and runs JavaScript in a
 fresh QuickJS context. Scripts can call registered tools through `tools`, use
@@ -3021,6 +3231,14 @@ Repeated `--tools` and `-t` selections use the last value. Each selection is
 checked for mixed names and modifiers or wildcard modifiers, including an
 invalid selection followed by a valid one.
 
+### Terminal cell widths
+
+Terminal wrapping, cursor placement and clipping reserve two cells for a
+regional-indicator grapheme, including an indicator with a combining mark.
+A complete flag occupies two cells even when Markdown styling splits it over
+multiple spans. Mermaid and display math use the same cell widths for their
+internal layout and the terminal fit check.
+
 ### Regular-mode redraw checkpoint
 
 Regular mode replays committed entries when visibility settings, theme colors
@@ -3125,6 +3343,13 @@ and clone, fork or switch sessions. Selection restores with the chosen branch.
 Forking returns the selected user text and starts its copy before that message.
 Source journals remain intact. `get_entries` accepts a native record ID in
 `since`; entries and tree nodes retain the native journal schema.
+
+The native `AgentSession::fork_messages` SDK method and RPC
+`get_fork_messages` use the same journal projection, matching Pi's all-branch
+fork picker. They use the source ID for each imported user entry, retain text
+from mixed text and image inputs, and omit empty and image-only entries. The
+SDK uses a numeric journal ID for `fork_with_hooks`; RPC preserves its
+string `entryId` format.
 
 During an RPC prompt, `set_thinking_level` records each effective change in
 the session journal before the success response, including while waiting for
@@ -4793,6 +5018,11 @@ recovered output and terminal restoration. The complete workspace test suite
 and all-target Clippy also pass.
 
 
+Native SDK hosts can query automatic retry settings and the active backoff
+through a cloned `SessionControl`. Toggling automatic retries preserves
+the configured count and delay. `abort_retry()` cancels the current backoff.
+The SDK publishes the attempt and outcome through `SessionEvent::Retry`.
+
 ### Retry settings UI checkpoint
 
 `/settings` includes an Auto-retry toggle that persists the enabled flag and
@@ -4940,12 +5170,12 @@ exposure.
 ### SDK queued input inspection
 
 Pi exposes the pending steering and follow-up text and each queue's delivery
-mode. The owned Rust SDK exposes `AgentSession::queued_inputs` and
-`AgentSession::queue_mode` for a host to inspect the active branch. The input
-snapshot preserves queue IDs, kinds and images, including after reopening a
-session. It reflects committed journal state. Input still in the SDK control
-channel appears once committed, and a journal in use returns the same busy error
-as other synchronous snapshots.
+mode. The Rust SDK exposes `AgentSession::queue_snapshot` and
+`SessionControl::queue_snapshot`, returning the selected branch's committed
+IDs, kinds, text and images alongside both queue modes. A cloned control reads
+the snapshot during a model response or an extension callback, even while the
+owner holds the journal. Inputs waiting in the control channel appear when
+committed. The individual owned queue accessors also remain available.
 
 Clearing through idle `AgentSession::clear_queued_inputs` or active
 `SessionControl::clear_queued_inputs` publishes `SessionEvent::QueueUpdated`
@@ -5002,7 +5232,10 @@ also detects changes from servers that do not deliver list-change notifications.
 
 Added tools and changed schemas are available within the same run. Removed tools
 are rejected before dispatch, even when a model response was based on the older
-catalog. Read-only child profiles retain their fixed capability set and do not
+catalog. If a refreshed schema makes a previously advertised tool ineligible,
+dispatch skips stale direct calls from that response. The tool stays registered
+under its original name for Codemode and keeps its existing connection.
+Read-only child profiles retain their fixed capability set and do not
 inherit the refresher. Refresh waits obey model timeouts and cancellation.
 
 Core tests cover same-run advertising and dispatch updates, removal between
@@ -5441,6 +5674,8 @@ packages. `pi update <source>` updates a single source. Upstream bare
 Its global `selfUpdateCommand` setting and `PI_SELF_UPDATE_COMMAND`
 environment variable customize the JavaScript installation step.
 Install or update the pi-rs binary through its original installation method.
+The upstream preservation of a Bun launcher shebang applies to its JavaScript
+install and has no native launcher to update.
 
 Shared settings can contain Pi's legacy `enableInstallTelemetry` and the
 analytics metadata keys `enableAnalytics` and `trackingId`. pi-rs preserves
@@ -5643,11 +5878,16 @@ Live account verification remains separate work.
 ### Live provider selection checkpoint
 
 The terminal model picker searches the available Ollama, Anthropic, and Google catalogs.
-An exact, unambiguous bare `/model` reference selects that model. Other bare
-queries open the model picker with the search field filled in, as in Pi.
-Use `/model anthropic/<id>` or `/model ollama/<id>` for native direct selection,
-or send the provider and model ID with RPC `set_model`. The worker reconnects
-for the next prompt and keeps the current session. Reopening a session
+An exact, unambiguous `/model` reference selects that model. A qualified
+reference checks the named provider for the ID after the slash, then for the
+full literal ID. The exact lookup stays on that provider. Fuzzy queries
+open the model picker with the search field filled in. A qualified query
+initially highlights the best fuzzy match on that provider. Explicit
+thinking suffixes and provider-qualified custom IDs with no match on the named
+provider retain native direct selection. A newer model
+choice supersedes pending model selection from catalog discovery.
+RPC `set_model` accepts the provider and model ID. The worker reconnects for
+the next prompt and keeps the current session. Reopening a session
 restores the recorded provider when its connection is available and the CLI
 has no explicit provider, model, or endpoint override.
 
@@ -5762,6 +6002,82 @@ tokens.
 Loopback checks covered these paths and a PTY showed thinking, generation,
 and the final answer. [Generate Content API](https://ai.google.dev/api/generate-content?hl=en)
 · [Thought signatures](https://ai.google.dev/gemini-api/docs/generate-content/thought-signatures?hl=en)
+
+### Google Interactions
+
+A custom `models.json` provider can set `api` to `google-interactions`,
+`baseUrl` to `https://generativelanguage.googleapis.com/v1beta`, and list
+its models explicitly. Workbench uses the existing key configuration for
+that provider. Hydrogen and Neon support low through xhigh, Carbon supports
+low through high, and Gemini 3.5 Flash-Lite supports minimal through high.
+An omitted or out-of-range level for these models clamps as in Pi. Other
+models can declare their levels through `thinkingLevelMap`.
+
+The Rust Google adapter also accepts a caller-supplied bearer access token
+through `Google::new(base_url, token)?.with_interactions(true)?` for Pi's
+`interactions:createPerUserQuota` route. Both auth routes were exercised
+against loopback with synthetic credentials.
+
+Requests use `store: false` and replay text, image inputs, local function
+calls and results, and thought signatures scoped to the same model and
+canonical POST URL. Unsigned history inserts Google's sentinel before the
+first unsigned call in each assistant message. Workbench subscribers receive
+tool-call positions and end events at the provider's step boundary.
+Background or stored interactions, server-side tool output, generated media,
+and constrained sampling are outside this slice. Block-level context edits
+fall back to text and local calls without signed Interactions steps.
+
+[Pi Interactions source](https://github.com/earendil-works/pi/blob/e456b5e5da54effd788ba16e93c68b6835f8879a/packages/ai/src/api/google-interactions.ts)
+· [Google Interactions overview](https://aistudio.google.com/docs/interactions-overview)
+· [Google streaming guide](https://aistudio.google.com/docs/streaming)
+
+### Google AI Ultra plan
+
+Workbench opts in when `PI_GOOGLE_AI_ULTRA_CLIENT_ID` and
+`PI_GOOGLE_AI_ULTRA_CLIENT_SECRET` point to its own Google-approved Desktop
+OAuth client. Use `pi auth login google-ai-ultra` or `/login google-ai-ultra`.
+The catalog matches Pi's Gemini 4 Hydrogen, Neon and Carbon and Gemini 3.5
+Flash-Lite. Hydrogen is the provider default. Select the plan explicitly with
+`--provider google-ai-ultra` or choose one of its models in the model picker.
+The app configuration variables follow Workbench's usual environment
+inheritance for local child processes.
+
+The browser flow uses a loopback callback, PKCE, state, and an OpenID Connect
+nonce. Google binds the refresh token to a DPoP key generated at sign-in.
+Workbench saves the credential in its private `auth.json` and refreshes it
+before expiry. A client ID change requires signing in again. For a remote
+terminal, use `pi auth login google-ai-ultra --no-browser` and paste the full
+redirect URL. The prompt masks the redirect to keep the authorization code
+out of terminal scrollback. `pi auth logout google-ai-ultra` removes the local
+credential.
+
+Model requests use the app's `app/version` User-Agent and send the access
+token directly to Google's per-user quota endpoint. Workbench reserves these
+credentials for that route. Configure a separate Gemini API key for paid usage.
+Short per-minute throttles follow the HTTP retry policy. An exhausted monthly
+allowance or unavailable model ends the request. When Google provides a reset
+interval, the error includes it.
+
+Native Rust SDK hosts can enable the `google` feature and use
+`pi_rs::google::oauth::GoogleAiUltraClient` with their approved client ID and
+secret. Bind `127.0.0.1` on an ephemeral port with the `/oauth2callback` path,
+start the login, open its authorization URL in the system browser, and pass
+the final callback URL to `finish`. Store the resulting credential privately.
+Under the credential store's lock, reload the credential, check
+`matches_credential`, and check `needs_refresh`. When refresh is due, call
+`refresh` and save the result atomically before using the new access token.
+Create the model adapter with `Google::new_ai_ultra(credential.access(),
+"your-approved-app/1.0")`. `pi_rs::google::ai_ultra_models()` exposes the fixed
+catalog without a network request.
+
+Google's published pilot runs through January 9, 2027 and lists approved apps,
+including Earendil's Pi. Using pi-rs with real accounts requires separate
+approval for the app and a personal Google Account with an eligible Ultra
+subscription. Google applies the Gemini API Unpaid Services terms to these
+requests. Live Google eligibility and inference require an approved test app
+and account. [Google pilot guide](https://aistudio.google.com/docs/google-ai-plan-in-other-apps)
+· [Google Desktop OAuth and DPoP](https://developers.google.com/identity/protocols/oauth2/native-app)
+· [Pi provider](https://github.com/earendil-works/pi/blob/19c74a4721814d4e125d0bc8511e5df250456e0c/packages/ai/src/providers/google-ai-ultra.ts)
 
 ### Interactive MCP sign-in checkpoint
 
@@ -5953,6 +6269,13 @@ The loopback fixture exercised level clamping, the actual request payload,
 and clearing the previous model's sampling configuration when switching
 models on the same connection.
 
+Native SDK hosts can opt into the same validated sampling merge for exact
+file-granted OpenAI Chat Completions bindings with
+`ModelFileSnapshot::bind_thinking_with_sampling`. Binding uses the selected
+Pi level as the sampling key and the separate mapped effort for the wire.
+The host retains authority over the endpoint and credentials. SDK sampling
+rejects gateway routing and fallback controls before dispatch.
+
 ### Named model providers
 
 A custom provider in `models.json` uses its own ID, base URL, models and
@@ -6138,6 +6461,11 @@ startup and transient discovery failures can use the matching cache.
 Successful empty catalogs remain authoritative. Live authenticated Radius
 discovery for this release was unverified.
 [Pi AI 1.6.0 distribution](https://www.npmjs.com/package/@earendil-works/pi-ai/v/1.6.0)
+
+When selecting a default model, the native client prefers `deepseek-v4.1-flash`
+when it appears in the effective Radius catalog. Otherwise it selects the first
+available model from that catalog. Explicit model selections take precedence.
+[Pi's provider default](https://github.com/earendil-works/pi/blob/19c74a4721814d4e125d0bc8511e5df250456e0c/packages/coding-agent/src/core/model-resolver.ts#L26)
 
 The bundled and account-scoped Radius catalogs retain advertised prices and
 image input limits. JSON model listings and RPC model discovery expose those
@@ -6514,6 +6842,40 @@ both immediate and delivered queued messages appear live and on session reopen.
 Hidden messages and their details remain undisplayed. Native additionally keeps
 its existing inline-image display for image blocks when graphics are enabled.
 
+### Native system prompt model identity
+
+Print, RPC, and terminal runs use the model ID and provider bound to each
+request. The native prompt has a named `model` section before `cwd`, including
+when a custom preamble is configured. The section uses the catalog display name
+when present, includes the ID when it differs, and XML-escapes the metadata.
+Selection changes take effect at the next request boundary. A request hook that
+rewrites the model ID gets the new identity on the same provider route. Hooks
+that append to the leading system message preserve the generated identity and
+their added instructions, including when the provider needs a single system
+message. Built-in project and CLI instructions and MCP guidance preserve
+identity when the imported leading system entry contains only tool
+declarations. Native extensions can use `append_system_content` during either
+request hook stage to append to an empty leading system message. Pruning
+unrelated messages in the same hook preserves the model checkpoint.
+
+Native sessions record generated model section changes on the active branch,
+including sessions resumed from imported Pi system transcripts. Providers
+with mid-conversation support receive each update at its original request
+boundary. Other providers receive the current identity in the leading system
+prompt. The base prompt and tool loadout continue to follow runtime
+configuration. The native journal retains these checkpoints for recovery.
+Pi RPC snapshots and Pi JSONL exports omit them.
+
+`before_agent_start` receives the selected model section. An explicit replacement
+or removal of that named section controls the current run and suppresses
+automatic updates for it. A full-prompt override is returned verbatim after
+request hooks. A request hook that replaces system text has authority over
+that text. Appending to the leading system message while retaining the other
+system messages preserves automatic model updates. SDK hosts can opt into
+generation by composing a structured prompt and providing model display
+metadata. An opaque SDK prompt supplied as text stays verbatim. The native idle
+share preview and branch-summary instructions use their existing prompt sources.
+
 ### Native extension run preflight
 
 Native and executable `before_agent_start` handlers get the initial user
@@ -6887,10 +7249,11 @@ the matching in-memory catalog remains available. A newer matching shared
 snapshot takes precedence. A successful plain-template probe clears thinking
 support. Writable refreshes reconcile failures with the latest
 matching snapshot at publication, preserving concurrent successful observations.
-Worker configuration and thinking level queries refresh known models as well,
-so a loaded model can gain thinking support after starting in sleep. During a
-live TUI switch, the worker applies the requested level after refreshing the
-selected router and reports the effective level back to the TUI. Routine
+Worker configuration, thinking level queries and idle model selection refresh
+known models, so a loaded model can gain thinking support after starting in
+sleep. During a live TUI switch, the worker applies the requested level after
+refreshing the selected router and reports the effective level back to the TUI.
+Routine
 refreshes keep the result in memory. Offline selection uses the
 credential-scoped cache without probing.
 Interactive router management remains separate.
@@ -8513,11 +8876,33 @@ conservative estimate. Other token-estimator differences remain open.
 
 ### Model listing search checkpoint
 
-`--list-models` searches provider and model IDs with Pi's tokenized fuzzy
-matching, including the ASCII letter/number swap (for example `p2` matches
-`nova-2p`). Display names alone do not match. The text table sorts provider
-names and model IDs using locale collation and uses Pi's UTF-16 padding and
-token-count rounding. The native JSON listing remains available.
+`--list-models` searches provider IDs, model IDs and configured labels with
+Pi's tokenized fuzzy matching, including the ASCII letter/number swap (for
+example `p2` matches `nova-2p`). The text table groups models by provider and
+orders each group by ascending rank, with locale collation for provider names
+and equal-ranked IDs. It uses Pi's UTF-16 padding and token-count rounding.
+The native JSON listing reports `rank` and `label` when configured, with its
+existing lexical ordering for providers and equal-ranked IDs.
+
+Native profiles accept numeric `rank` and string `label` on a model or its
+`modelOverrides` entry. Missing ranks are zero. Exact model IDs keep
+precedence. Fuzzy references apply rank before the existing alias and model ID
+preferences, after filtering for usable credentials where applicable. For
+qualified CLI fuzzy references, routes with usable credentials take precedence
+over routes without usable credentials on the named provider. An explicit
+Authorization header counts on its own Chat Completions route when the
+adapter accepts header-only authentication and all static headers resolve
+to valid values. A usable named fuzzy match
+retains precedence over another provider's literal ID. Bare and literal
+matches use the existing credential rules. Rank also applies to non-glob
+model scope patterns. Display names participate in
+model reference resolution. Native whole-name shortcuts still apply where
+all matching models have the default rank.
+
+Both terminal model pickers show the model ID, any distinct display name, the
+label, and the provider. Their search includes names and labels, tokenizes
+whitespace and slashes, and applies Pi's five-point score penalty per rank
+step. An empty query keeps the existing order.
 
 ### Messages quota retry classification
 
@@ -8807,6 +9192,33 @@ host controls settings, load order, and which executable candidates to pass
 to the loader. Pi's default resource loader discovers project and package
 extensions automatically.
 
+### Native SDK extension resource discovery
+
+Hosts can invoke `AgentSession::discover_extension_resources` for an idle
+SDK session and keep the returned skill, prompt-template and theme paths with
+their extension IDs and source paths. Discovery uses the session's extension
+state, supports startup and reload reasons, and records custom messages and
+entries using the existing lifecycle journal. The Workbench SDK resolves
+proposals against the event workspace and an explicit home path, with an
+individual diagnostic for a malformed path. Native path proposals retain
+significant whitespace before approval. Resolution performs no filesystem
+reads. The host selects file or directory grants and combines them with its
+direct and package resources. An identical path found through more than one
+grant is loaded at its first position. Separate files with the same name
+follow the existing collision rules. Grants include symlink targets.
+
+Upstream Pi extends the default loader with paths from the active extension
+runner, annotates the loaded resources with source information and rebuilds
+the prompt. Native SDK hosts authorize paths and apply the new snapshot.
+`ResourceFactory::load_with_resource_provenance` returns the snapshot and
+ordered records for its loaded skills, templates and themes. Each record
+identifies the loaded file and the winning direct or approved extension
+grant, including the directory when a scan found the file. The original
+selection order and collision rules apply. This API reports loaded files
+from direct and extension grants. Package path provenance and executable
+candidate discovery remain separate.
+[Pinned Pi resource loader](https://github.com/earendil-works/pi/blob/82edea440bb6a49224ea92cad8bf2fdd1caee2f1/packages/coding-agent/src/core/resource-loader.ts#L888)
+
 ### Combined native SDK resource snapshots
 
 `pi_rs_workbench::resource_factory::ResourceFactory` loads system prompts,
@@ -8830,6 +9242,59 @@ and packages, loads extensions, and rebuilds the structured prompt during a
 session. Native hosts can explicitly apply a fresh prompt to an idle session
 with `AgentSession::set_system_prompt`.
 
+`ResourceSnapshot::reload_update` combines the snapshot's prompt with the
+host-prepared registry for an existing session.
+`AgentSession::reload_with_host_state` installs the update and switches the
+host-held resource snapshot at acceptance, before extension shutdown and
+startup finish. A rejected reload preserves the session and both snapshots.
+An accepted update retains the session identity and history, and its resource
+state stays consistent if lifecycle completion returns an error or cancellation.
+The host grants resource access, prepares the registry, validates the settings
+revision, and runs extension resource discovery when needed. The default Pi
+loader owns those settings and discovery steps.
+[Pinned Pi reload](https://github.com/earendil-works/pi/blob/0483b4a8b3fb5188731ffc6c953a319cb372638a/packages/coding-agent/src/core/agent-session.ts#L3897-L3938)
+
+### Native SDK package installation
+
+The native SDK provides host-approved install and reuse for local Cargo
+packages, pinned Git checkouts, and exact-version registry crates. The host
+selects the cache, approves fetch and build effects, and separately authorizes
+executable loading. Pi's default SDK resource loader can install missing
+configured packages while resolving their resources. Native installation is an
+explicit call. npm acquisition and JavaScript extension loading remain specific
+to upstream Pi. [Pinned Pi package manager](https://github.com/earendil-works/pi/blob/0483b4a8b3fb5188731ffc6c953a319cb372638a/packages/coding-agent/src/core/package-manager.ts#L1464)
+
+### Native SDK configured package preparation
+
+`plan_configured_packages` combines host-admitted settings with approved
+local directories and exact native install sources. Project precedence
+is resolved before acquisition. A project delta uses its matching user
+base, and relative resource and executable selections remain effective
+across later versions of that package. Git identity and Cargo names group
+declarations. Install permission is bound separately to the declaration's
+scope, exact repository spelling and commit or crate version. Both the CLI
+and the SDK preserve Git's SSH shorthand. The package identity groups
+equivalent declarations for precedence. Absolute shorthand paths keep a
+separate identity in SDK settings. Each installation uses its approved
+spelling and full commit ID so a home-relative path stays relative.
+The native SDK also requires the host's SSH command on a cache miss.
+
+`prepare_configured_packages` installs or reuses exact host-approved sources.
+It requires host approval of resource reads after acquisition, then
+`ResourceFactory::load_with_prepared_package_settings` loads the snapshot and
+filters manifest and receipt candidates.
+`ResourceFactory::load_with_prepared_package_resource_provenance` combines
+the same prepared package resources with direct and approved extension grants
+and reports the winning grant of each loaded skill, template and theme.
+Package records identify the approved root that contributed the file.
+Executable candidates still require separate authorization. After comparing
+the session identity and settings revision, a host can use
+`AgentSession::reload_with_host_state` to apply its authorized registry and
+swap the snapshot and loaded-file records together at reload acceptance.
+The native SDK delegates settings access, tool permissions, symlink-target
+reads, and executable authorization to the host.
+[Pinned Pi package resolution and reload inputs](https://github.com/earendil-works/pi/blob/82edea440bb6a49224ea92cad8bf2fdd1caee2f1/packages/coding-agent/src/core/package-manager.ts#L1464-L1569)
+
 ### Native SDK package resources
 
 `ResourceFactory::load_with_packages` adds skill metadata, prompt templates and
@@ -8849,6 +9314,40 @@ Separately granted resource directories and loader-level validation or name
 collisions follow the existing loader rules. Pi associates resource paths with
 package-manager source and settings scope. Native provenance records the
 explicit host grants. [Pi package manager](https://github.com/earendil-works/pi/blob/524f015b3c951abc4b853ffe4ebd879a9aedd43f/packages/coding-agent/src/core/package-manager.ts)
+
+`ResourceFactory::load_with_package_filters` applies the native CLI's settings
+selection to the manifest-selected paths in each authorized local package
+root. It distinguishes omitted and empty resource lists and uses the same
+include, exclude and exact-override precedence as CLI package settings.
+An `autoload: false` delta contributes only its matching votes. The first
+vote for an equal path wins when the host supplies overlapping grants.
+Repeated grants with the same root spelling reuse discovered candidates.
+Absolute filters try the spelling produced by that root first, then a safe
+lexical alias of the candidate when available. Reads and provenance keep the
+host's spelling. On Windows, drive and UNC paths that allow both ordinary and verbatim spellings
+compare equivalently. Provenance retains the original spelling. Package filters
+leave direct file grants independent. Home-relative filters use the optional
+directory the host provides. Matching filters is lexical.
+The host authorizes extension execution independently.
+[Pi package filter implementation](https://github.com/earendil-works/pi/blob/574ed1e87e07c7a5ac7d2ab08b50f0c6da4cbb94/packages/coding-agent/src/core/package-manager.ts)
+
+`resolve_local_package_grants` plans directory grants from explicit user
+and optional project declaration arrays, their absolute bases, an optional
+home and the host's approved roots. It follows Pi's lexical local source
+identity and project-first ordering. Later project duplicates replace their
+first slot, and project deltas retain the matching user declarations after
+the project grants. The plan retains the host's approved root spelling for
+each grant and lists unsupported sources, home-relative sources without a
+supplied home, and unmatched approvals by layer and declaration index. For
+Windows case-sensitive directories, the SDK keeps case in identity and
+approval matching. Pi folds case on Windows. Windows namespace paths without
+a safe ordinary spelling require an exact match and cannot resolve relative
+sources.
+Missing or invalid source fields and invalid filters on retained declarations
+are configuration errors. The planner does no filesystem access or settings
+discovery. Installed remote-source lookup, acquisition, single-file extensions
+and session reload policy remain host-owned.
+[Pi package identity and ordering](https://github.com/earendil-works/pi/blob/574ed1e87e07c7a5ac7d2ab08b50f0c6da4cbb94/packages/coding-agent/src/core/package-manager.ts#L1931-L1974)
 
 Discovery shares the native CLI's manifest
 precedence of `pi-package.json`, Cargo metadata and Pi `package.json`. Explicit

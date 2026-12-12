@@ -320,7 +320,7 @@ enum ProtocolRequest {
     },
     TransformMarkdown {
         markdown: String,
-        context: pi_rs_core::MarkdownTransformContext,
+        context: ProtocolMarkdownContext,
     },
     DiscoverResources {
         event: pi_rs_core::ResourceDiscoveryEvent,
@@ -438,6 +438,24 @@ enum ProtocolRequest {
     },
 }
 #[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum ProtocolMarkdownContext {
+    Normal(pi_rs_core::MarkdownTransformContext),
+    Custom(CustomMarkdownWireContext),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "messageType", rename_all = "kebab-case")]
+enum CustomMarkdownWireContext {
+    Custom {
+        #[serde(rename = "isStreaming")]
+        is_streaming: bool,
+        #[serde(flatten)]
+        context: pi_rs_core::CustomMarkdownTransformContext,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
 struct ToolResultPresence {
     outcome: Option<Outcome>,
     output_unchanged: Option<bool>,
@@ -463,6 +481,8 @@ struct Description {
     custom_entry_renderers: Vec<String>,
     #[serde(default)]
     markdown_transform_hook: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    custom_markdown_transform_hook: bool,
     #[serde(default)]
     autocomplete_hook: bool,
     tools: Vec<DescriptionTool>,
@@ -1447,6 +1467,9 @@ impl Extension for ExecutableExtension {
     fn handles_markdown_transform(&self) -> bool {
         self.description.markdown_transform_hook
     }
+    fn handles_custom_markdown_transform(&self) -> bool {
+        self.description.custom_markdown_transform_hook
+    }
     async fn transform_markdown(
         &self,
         markdown: &str,
@@ -1454,10 +1477,26 @@ impl Extension for ExecutableExtension {
     ) -> ExtensionResult<Option<String>> {
         self.request_async(ProtocolRequest::TransformMarkdown {
             markdown: markdown.to_owned(),
-            context: context.clone(),
+            context: ProtocolMarkdownContext::Normal(context.clone()),
         })
         .await
     }
+
+    async fn transform_custom_markdown(
+        &self,
+        markdown: &str,
+        context: &pi_rs_core::CustomMarkdownTransformContext,
+    ) -> ExtensionResult<Option<String>> {
+        self.request_async(ProtocolRequest::TransformMarkdown {
+            markdown: markdown.to_owned(),
+            context: ProtocolMarkdownContext::Custom(CustomMarkdownWireContext::Custom {
+                is_streaming: false,
+                context: context.clone(),
+            }),
+        })
+        .await
+    }
+
     fn handles_resource_discovery(&self) -> bool {
         self.description.resource_discovery_hook
     }
@@ -4449,6 +4488,7 @@ async fn dispatch_inner(
                 .map(str::to_owned)
                 .collect(),
             markdown_transform_hook: extension.handles_markdown_transform(),
+            custom_markdown_transform_hook: extension.handles_custom_markdown_transform(),
             autocomplete_hook: extension.handles_autocomplete(),
             custom_entry_renderers: extension
                 .custom_entry_renderer_types()
@@ -4817,12 +4857,20 @@ async fn dispatch_inner(
             }
             encode(extension.autocomplete(&key, &call).await)
         }
-        ProtocolRequest::TransformMarkdown { markdown, context } => {
-            if !extension.handles_markdown_transform() {
-                return encode(Ok(Option::<String>::None));
+        ProtocolRequest::TransformMarkdown { markdown, context } => match context {
+            ProtocolMarkdownContext::Normal(context) if extension.handles_markdown_transform() => {
+                encode(extension.transform_markdown(&markdown, &context).await)
             }
-            encode(extension.transform_markdown(&markdown, &context).await)
-        }
+            ProtocolMarkdownContext::Custom(CustomMarkdownWireContext::Custom {
+                is_streaming: false,
+                context,
+            }) if extension.handles_custom_markdown_transform() => encode(
+                extension
+                    .transform_custom_markdown(&markdown, &context)
+                    .await,
+            ),
+            _ => Ok(Value::Null),
+        },
         ProtocolRequest::DiscoverResources { event, state } => {
             if host.supports_custom_messages()
                 || host.supports_custom_entries()
@@ -6249,9 +6297,36 @@ print(json.dumps(dict(reply, response={'Ok':result})), flush=True)
         }
     }
 
+    #[test]
+    fn custom_markdown_transform_wire_omits_live_journal_metadata() {
+        let request = ProtocolRequest::TransformMarkdown {
+            markdown: "original".into(),
+            context: ProtocolMarkdownContext::Custom(CustomMarkdownWireContext::Custom {
+                is_streaming: false,
+                context: pi_rs_core::CustomMarkdownTransformContext {
+                    available_width: 18,
+                    message_id: None,
+                    timestamp: None,
+                },
+            }),
+        };
+        assert_eq!(
+            serde_json::to_value(request).unwrap(),
+            serde_json::json!({
+                "type": "transform_markdown",
+                "markdown": "original",
+                "context": {
+                    "messageType": "custom",
+                    "isStreaming": false,
+                    "availableWidth": 18
+                }
+            })
+        );
+    }
+
     #[tokio::test]
     async fn markdown_transform_negotiates_capability_and_context() {
-        struct Transformer;
+        struct Transformer(bool);
         #[async_trait::async_trait]
         impl Extension for Transformer {
             fn id(&self) -> &str {
@@ -6259,7 +6334,11 @@ print(json.dumps(dict(reply, response={'Ok':result})), flush=True)
             }
 
             fn handles_markdown_transform(&self) -> bool {
-                true
+                !self.0
+            }
+
+            fn handles_custom_markdown_transform(&self) -> bool {
+                self.0
             }
 
             async fn transform_markdown(
@@ -6267,41 +6346,74 @@ print(json.dumps(dict(reply, response={'Ok':result})), flush=True)
                 markdown: &str,
                 context: &pi_rs_core::MarkdownTransformContext,
             ) -> ExtensionResult<Option<String>> {
-                assert_eq!(context.message_type, pi_rs_core::MarkdownMessageType::User);
+                use pi_rs_core::MarkdownMessageType::{Assistant, AssistantThinking, User};
+                let role = match context.message_type {
+                    User => "user",
+                    Assistant => "assistant",
+                    AssistantThinking => "assistant-thinking",
+                };
+                assert_eq!(role, "user");
                 assert!(!context.is_streaming);
+                assert_eq!(context.message_id, Some(8));
+                assert_eq!(context.timestamp.as_deref(), Some("2026-11-21T07:00:00Z"));
+                Ok(Some(format!("{markdown} [{}]", context.available_width)))
+            }
+
+            async fn transform_custom_markdown(
+                &self,
+                markdown: &str,
+                context: &pi_rs_core::CustomMarkdownTransformContext,
+            ) -> ExtensionResult<Option<String>> {
                 assert_eq!(context.message_id, Some(8));
                 assert_eq!(context.timestamp.as_deref(), Some("2026-11-21T07:00:00Z"));
                 Ok(Some(format!("{markdown} [{}]", context.available_width)))
             }
         }
 
-        let extension: Arc<dyn Extension> = Arc::new(Transformer);
-        let mut description = dispatch(extension.clone(), ProtocolRequest::Describe)
-            .await
-            .unwrap();
-        assert_eq!(description["markdown_transform_hook"], true);
-        description
-            .as_object_mut()
-            .unwrap()
-            .remove("markdown_transform_hook");
-        assert!(
-            !serde_json::from_value::<Description>(description)
+        for (custom, message_type) in [(false, "user"), (true, "custom")] {
+            let extension: Arc<dyn Extension> = Arc::new(Transformer(custom));
+            let description = dispatch(extension.clone(), ProtocolRequest::Describe)
+                .await
+                .unwrap();
+            assert_eq!(description["markdown_transform_hook"], !custom);
+            assert_eq!(
+                description.get("custom_markdown_transform_hook").is_some(),
+                custom
+            );
+            let mut legacy_description = description.clone();
+            legacy_description
+                .as_object_mut()
                 .unwrap()
-                .markdown_transform_hook
-        );
-        let request = serde_json::from_value(serde_json::json!({
-            "type": "transform_markdown",
-            "markdown": "original",
-            "context": {
-                "messageType": "user",
-                "isStreaming": false,
-                "availableWidth": 18,
-                "messageId": 8,
-                "timestamp": "2026-11-21T07:00:00Z"
-            }
-        }))
-        .unwrap();
-        assert_eq!(dispatch(extension, request).await.unwrap(), "original [18]");
+                .remove("markdown_transform_hook");
+            legacy_description
+                .as_object_mut()
+                .unwrap()
+                .remove("custom_markdown_transform_hook");
+            let legacy: Description = serde_json::from_value(legacy_description).unwrap();
+            assert!(!legacy.markdown_transform_hook && !legacy.custom_markdown_transform_hook);
+            let description: Description = serde_json::from_value(description).unwrap();
+            assert_eq!(description.custom_markdown_transform_hook, custom);
+            let mut request = serde_json::json!({
+                "type": "transform_markdown",
+                "markdown": "original",
+                "context": {
+                    "messageType": message_type,
+                    "isStreaming": false,
+                    "availableWidth": 18,
+                    "messageId": 8,
+                    "timestamp": "2026-11-21T07:00:00Z"
+                }
+            });
+            let supported = serde_json::from_value(request.clone()).unwrap();
+            assert_eq!(
+                dispatch(extension.clone(), supported).await.unwrap(),
+                "original [18]"
+            );
+            request["context"]["messageType"] =
+                serde_json::json!(if custom { "user" } else { "custom" });
+            let unsupported = serde_json::from_value(request).unwrap();
+            assert!(dispatch(extension, unsupported).await.unwrap().is_null());
+        }
     }
 
     #[tokio::test]

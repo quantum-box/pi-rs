@@ -1,6 +1,6 @@
 //! The terminal view over the Durable companion's line-delimited RPC.
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashSet, VecDeque},
     ffi::OsString,
     io::{BufRead, BufReader, Read},
     process::{Child, ChildStdin, Command, Stdio},
@@ -155,6 +155,7 @@ impl Conversation {
                 .and_then(|value| Uuid::parse_str(value).ok())
             && self.history_pending_answers.remove(&id)
         {
+            view.clear_streaming_markdown_cache();
             view.streaming.clear();
             return;
         }
@@ -166,6 +167,7 @@ impl Conversation {
                 .and_then(|value| Uuid::parse_str(value).ok())
             && self.history_assistant_messages.remove(&id)
         {
+            view.clear_streaming_markdown_cache();
             view.streaming.clear();
             return;
         }
@@ -181,6 +183,7 @@ impl Conversation {
                     .is_some_and(|id| self.history_tool_invocations.contains(&id))
             })
         {
+            view.clear_streaming_markdown_cache();
             view.streaming.clear();
             return;
         }
@@ -209,6 +212,7 @@ impl Conversation {
                         if let Some(session) = event["data"]["sessionId"].as_str()
                             && view.session_name.as_deref() != Some(session)
                         {
+                            view.clear_streaming_markdown_cache();
                             view.session_name = Some(session.to_owned());
                             append_session_reference(view);
                         }
@@ -299,10 +303,18 @@ impl Conversation {
                 append_message(view, &event["message"]);
                 view.viewport.follow();
             }
+            Some("message_start") if event["message"]["role"] == "assistant" => {
+                view.clear_streaming_markdown_cache();
+            }
             Some("message_update") if event["message"]["role"] == "assistant" => {
-                view.streaming = message_text(&event["message"]);
+                let text = message_text(&event["message"]);
+                if !text.starts_with(&view.streaming) {
+                    view.assistant_markdown_cache.get_mut().clear();
+                }
+                view.streaming = text;
             }
             Some("message_end") if event["message"]["role"] == "assistant" => {
+                view.clear_streaming_markdown_cache();
                 view.streaming.clear();
                 append_message(view, &event["message"]);
                 if let Some(error) = event["message"]["errorMessage"].as_str() {
@@ -339,6 +351,7 @@ impl Conversation {
                 )
                 && sequence <= watermark
             {
+                view.clear_streaming_markdown_cache();
                 view.streaming.clear();
                 continue;
             }
@@ -662,6 +675,15 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
     if view.graphics.enabled() {
         images::query_cell_size()?;
     }
+    // Draw the first regular frame with the resolved palette. Repainting an
+    // already committed provisional frame would clear the terminal scrollback.
+    #[cfg(any(unix, windows))]
+    let wait_for_initial_colors = args.tui_mode == Some(TuiMode::Regular)
+        && terminal.colors.initial_started.is_some()
+        && (theme.uses_terminal_colors() || follows_terminal_appearance(args.theme_setting()));
+    #[cfg(not(any(unix, windows)))]
+    let wait_for_initial_colors = false;
+    let mut deferred_input = VecDeque::new();
     let mut dirty = true;
     let mut last_theme_check = Instant::now();
     let outcome = (|| -> Result<()> {
@@ -696,11 +718,23 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                 dirty |= expire_initial_terminal_colors(&terminal.colors, &mut theme);
             }
             terminal.update_progress(args.settings.terminal_progress() && conversation.busy())?;
-            if dirty {
+            let waiting_for_first_frame =
+                wait_for_initial_colors && crate::ui::theme::terminal_colors_pending();
+            if !waiting_for_first_frame
+                && (dirty || wait_for_initial_colors && !view.regular.started)
+            {
                 view.draw(&args, &theme, conversation.busy(), &keys)?;
             }
+            let event = if !waiting_for_first_frame && !deferred_input.is_empty() {
+                deferred_input.pop_front()
+            } else {
+                input.next(Duration::from_millis(32))?
+            };
             dirty = true;
-            match input.next(Duration::from_millis(32))? {
+            match event {
+                Some(event @ InputEvent::Event(_)) if waiting_for_first_frame => {
+                    deferred_input.push_back(event);
+                }
                 Some(InputEvent::Event(Event::Key(key))) if key.kind != KeyEventKind::Release => {
                     if let Some(action) = viewport_action(&keys, key, args.tui_mode) {
                         view.viewport.navigate(action);

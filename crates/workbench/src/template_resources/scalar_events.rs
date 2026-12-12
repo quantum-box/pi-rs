@@ -1,4 +1,4 @@
-//! Inspect scalar syntax after serde_yaml has accepted the frontmatter.
+//! Use libyaml syntax information alongside serde_yaml validation.
 use std::collections::HashMap;
 use std::ffi::CStr;
 use std::marker::PhantomData;
@@ -6,8 +6,14 @@ use std::mem::MaybeUninit;
 use std::slice;
 use std::sync::LazyLock;
 
+use pi_rs::{Error, Result};
 use regex::Regex;
 use unsafe_libyaml as unsafe_yaml;
+
+mod anchors;
+mod tab_indent;
+pub(super) use anchors::normalize_anchors;
+pub(super) use tab_indent::repair_implicit_tab_indent;
 
 // YAML 1.2 core numeric spellings used by Pi's yaml parser. Match syntax
 // without converting to a Rust number, which would impose Rust's range.
@@ -43,14 +49,14 @@ struct Scalar<'input> {
 
 /// Inspect the original fence-free source, without the compatibility newline
 /// supplied to serde_yaml. Missing syntax information leaves its values intact.
-pub(super) fn adjustments(input: &str) -> [Option<Adjustment<'_>>; 2] {
+pub(super) fn adjustments(input: &str) -> Result<[Option<Adjustment<'_>>; 2]> {
     if input.is_empty() {
-        return [None, None];
+        return Ok([None, None]);
     }
     let Some(mut parser) = Parser::new(input) else {
-        return [None, None];
+        return Ok([None, None]);
     };
-    inspect(&mut parser, input).unwrap_or_default()
+    Ok(inspect(&mut parser, input)?.unwrap_or_default())
 }
 
 struct Parser<'input> {
@@ -75,8 +81,23 @@ impl<'input> Parser<'input> {
                 raw,
                 input: PhantomData,
             };
+            // Match serde_yaml's UTF-8 mode. Encoding autodetection skips an
+            // initial BOM before the scanner can count it in source marks.
+            unsafe_yaml::yaml_parser_set_encoding(raw, unsafe_yaml::YAML_UTF8_ENCODING);
             unsafe_yaml::yaml_parser_set_input_string(raw, input.as_ptr(), input.len() as u64);
             Some(parser)
+        }
+    }
+
+    fn next_event(&mut self) -> Option<Event> {
+        let mut event = MaybeUninit::uninit();
+        // SAFETY: the parser and its borrowed input are live, and a
+        // successful parse initializes the event owned by the guard.
+        unsafe {
+            if unsafe_yaml::yaml_parser_parse(self.raw, event.as_mut_ptr()).fail {
+                return None;
+            }
+            Some(Event(event.assume_init()))
         }
     }
 }
@@ -107,29 +128,23 @@ impl Drop for Event {
 fn inspect<'input>(
     parser: &mut Parser<'input>,
     input: &'input str,
-) -> Option<[Option<Adjustment<'input>>; 2]> {
+) -> Result<Option<[Option<Adjustment<'input>>; 2]>> {
     use unsafe_yaml::*;
+    let mut incomplete = false;
     let mut depth = 0;
     let mut root_mapping = false;
     let mut is_key = true;
     let mut field = None;
-    let mut legacy_field = None;
     let mut core_schema = true;
     let mut anchors = HashMap::new();
     let mut result = [None, None];
-    let mut legacy_result = [None, None];
-    let mut redefined_anchor = false;
     loop {
-        let mut event = MaybeUninit::uninit();
-        // SAFETY: the parser and its borrowed source are live, and success
-        // initializes the event. Union members below follow the event tag.
-        let event = unsafe {
-            if yaml_parser_parse(parser.raw, event.as_mut_ptr()).fail {
-                return None;
-            }
-            Event(event.assume_init())
+        let Some(event) = parser.next_event() else {
+            return Ok(None);
         };
         let raw = &event.0;
+        // SAFETY: union members follow the event tag, and strings remain live
+        // until the event is dropped at the end of this iteration.
         let (scalar, starts_collection) = unsafe {
             match raw.type_ {
                 YAML_DOCUMENT_START_EVENT => {
@@ -137,11 +152,7 @@ fn inspect<'input>(
                     continue;
                 }
                 YAML_DOCUMENT_END_EVENT | YAML_STREAM_END_EVENT => {
-                    return Some(if redefined_anchor {
-                        legacy_result
-                    } else {
-                        result
-                    });
+                    return Ok((!incomplete).then_some(result));
                 }
                 YAML_MAPPING_END_EVENT | YAML_SEQUENCE_END_EVENT => {
                     depth -= 1;
@@ -157,12 +168,10 @@ fn inspect<'input>(
                         raw.data.sequence_start.anchor
                     };
                     if !anchor.is_null() {
-                        redefined_anchor |= anchors
-                            .insert(
-                                CStr::from_ptr(anchor.cast()).to_bytes().to_vec(),
-                                Scalar::default(),
-                            )
-                            .is_some();
+                        anchors.insert(
+                            CStr::from_ptr(anchor.cast()).to_bytes().to_vec(),
+                            Scalar::default(),
+                        );
                     }
                     (Scalar::default(), true)
                 }
@@ -184,13 +193,33 @@ fn inspect<'input>(
                 }
                 YAML_SCALAR_EVENT => {
                     let data = raw.data.scalar;
-                    let text = std::str::from_utf8(slice::from_raw_parts(
+                    let span = raw.start_mark.index as usize..raw.end_mark.index as usize;
+                    // Parser::new sets UTF-8 explicitly. Its marks include an
+                    // initial BOM and address this same input for both checks.
+                    let source = input.get(span.clone()).unwrap_or_else(|| {
+                        incomplete = true;
+                        ""
+                    });
+                    let header = matches!(
+                        data.style,
+                        YAML_LITERAL_SCALAR_STYLE | YAML_FOLDED_SCALAR_STYLE
+                    )
+                    .then(|| block_scalar_header(source))
+                    .flatten();
+                    if let Some((marker, _)) = header
+                        && has_unseparated_header_comment(marker)
+                    {
+                        return Err(Error::Config(
+                            "invalid template frontmatter: block scalar header comment requires whitespace"
+                                .into(),
+                        ));
+                    }
+                    let Ok(text) = std::str::from_utf8(slice::from_raw_parts(
                         data.value,
                         data.length as usize,
-                    ))
-                    .ok()?;
-                    let source =
-                        input.get(raw.start_mark.index as usize..raw.end_mark.index as usize)?;
+                    )) else {
+                        return Ok(None);
+                    };
                     let tag = if data.tag.is_null() {
                         None
                     } else {
@@ -219,26 +248,21 @@ fn inspect<'input>(
                     } else if tag.is_none() && core_schema && data.style == YAML_PLAIN_SCALAR_STYLE
                     {
                         plain_scalar_adjustment(source, text)
-                    } else if string_tag
-                        && matches!(
-                            data.style,
-                            YAML_LITERAL_SCALAR_STYLE | YAML_FOLDED_SCALAR_STYLE
-                        )
-                    {
-                        keep_block_scalar(source, text, &input[raw.end_mark.index as usize..])
+                    } else if string_tag {
+                        header.and_then(|(marker, content)| {
+                            block_scalar_adjustment(marker, content, text, input.get(span.end..)?)
+                        })
                     } else {
                         None
                     };
                     if !data.anchor.is_null() {
-                        redefined_anchor |= anchors
-                            .insert(
-                                CStr::from_ptr(data.anchor.cast()).to_bytes().to_vec(),
-                                Scalar {
-                                    field,
-                                    adjustment: adjustment.clone(),
-                                },
-                            )
-                            .is_some();
+                        anchors.insert(
+                            CStr::from_ptr(data.anchor.cast()).to_bytes().to_vec(),
+                            Scalar {
+                                field,
+                                adjustment: adjustment.clone(),
+                            },
+                        );
                     }
                     (Scalar { field, adjustment }, false)
                 }
@@ -248,18 +272,8 @@ fn inspect<'input>(
         if root_mapping && depth == 1 {
             if is_key {
                 field = scalar.field;
-                legacy_field = if raw.type_ == YAML_ALIAS_EVENT {
-                    None
-                } else {
-                    field
-                };
-            } else {
-                if let Some(index) = field.take() {
-                    result[index] = scalar.adjustment.clone();
-                }
-                if let Some(index) = legacy_field.take() {
-                    legacy_result[index] = scalar.adjustment;
-                }
+            } else if let Some(index) = field.take() {
+                result[index] = scalar.adjustment;
             }
             is_key = !is_key;
         }
@@ -282,24 +296,32 @@ fn plain_scalar_adjustment<'input>(source: &'input str, text: &str) -> Option<Ad
     None
 }
 
-fn keep_block_scalar<'input>(
-    source: &'input str,
+fn block_scalar_adjustment<'input>(
+    marker: &'input str,
+    content: &'input str,
     decoded: &str,
     remaining_input: &str,
 ) -> Option<Adjustment<'input>> {
-    let (marker, content) = block_scalar_header(source)?;
     let flags = marker.strip_prefix(['|', '>'])?;
-    if !matches!(
-        flags.as_bytes(),
-        [b'+'] | [b'+', b'1'..=b'9'] | [b'1'..=b'9', b'+']
-    ) || content.is_empty()
-    {
+    if content.is_empty() {
         return None;
     }
+    let keep = matches!(
+        flags.as_bytes(),
+        [b'+'] | [b'+', b'1'..=b'9'] | [b'1'..=b'9', b'+']
+    );
     if content.bytes().all(|byte| matches!(byte, b' ' | b'\n')) {
-        // Pi keeps line breaks from a nonempty all-space scalar span.
-        let count = content.bytes().filter(|&byte| byte == b'\n').count();
-        return Some(Adjustment::BlankLines(count.max(1)));
+        // Pi keeps line breaks from a nonempty all-space scalar span
+        // only for keep-chomp. Clip and strip yield an empty string.
+        let count = if keep {
+            content.bytes().filter(|&byte| byte == b'\n').count().max(1)
+        } else {
+            0
+        };
+        return Some(Adjustment::BlankLines(count));
+    }
+    if !keep {
+        return None;
     }
 
     let final_line = if remaining_input.is_empty() {
@@ -335,7 +357,8 @@ fn verbatim_tag(source: &str) -> Option<&[u8]> {
 // The event already identifies a literal or folded string scalar. Its source
 // span can start at an anchor or tag, possibly followed by intervening comments.
 fn block_scalar_header(mut source: &str) -> Option<(&str, &str)> {
-    while let Some((line, tail)) = source.split_once('\n') {
+    while !source.is_empty() {
+        let (line, tail) = source.split_once('\n').unwrap_or((source, ""));
         if let Some(token) = line
             .split_ascii_whitespace()
             .find(|token| !token.starts_with(['&', '!']))
@@ -346,4 +369,18 @@ fn block_scalar_header(mut source: &str) -> Option<(&str, &str)> {
         source = tail;
     }
     None
+}
+
+fn has_unseparated_header_comment(marker: &str) -> bool {
+    let Some((marker, _)) = marker.split_once('#') else {
+        return false;
+    };
+    let Some(flags) = marker.strip_prefix(['|', '>']) else {
+        return false;
+    };
+    // Only the legal indicator and chomp flags can touch the comment.
+    matches!(
+        flags.as_bytes(),
+        [] | [b'+' | b'-' | b'1'..=b'9'] | [b'+' | b'-', b'1'..=b'9'] | [b'1'..=b'9', b'+' | b'-']
+    )
 }
