@@ -1493,6 +1493,12 @@ for line in sys.stdin:
 }
 
 fn durable_compaction_command_and_cancel_preserve_draft() {
+    for deferred in [false, true] {
+        durable_compaction_cancel_case(deferred);
+    }
+}
+
+fn durable_compaction_cancel_case(deferred: bool) {
     use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
@@ -1508,6 +1514,9 @@ fn durable_compaction_command_and_cancel_preserve_draft() {
     std::fs::write(&companion, r##"#!/usr/bin/env python3
 import json, os, sys, time
 operation = '00000000-0000-0000-0000-000000000042'
+deferred = '--resume-deferred-compaction-inputs' in sys.argv
+receipts = []
+queries = 0
 for line in sys.stdin:
     r = json.loads(line)
     with open(os.environ['TEST_REQUEST_LOG'], 'a') as f:
@@ -1515,21 +1524,32 @@ for line in sys.stdin:
     t = r['type']
     if t == 'get_state':
         data = {'sessionId':'00000000-0000-0000-0000-000000000001','isStreaming':False,'durableCompaction':{'version':1,'operationId':None,'cancelWaiting':True}}
+        if deferred:
+            data['durableDeferredCompactionInputs'] = {'version':1,'operationId':None,'terminalStatus':True,'statusQuery':True}
     elif t == 'get_messages':
         data = {'messages':[]}
     elif t == 'durable_compact_with_retry':
-        data = {'operationId':operation}
+        data = {'operationId':operation,'deferredInputAdmission':deferred}
+    elif t == 'durable_defer_compaction_input':
+        receipts.append(r['submissionId'])
+        data = {'disposition':'deferred','submissionId':r['submissionId']}
     elif t == 'durable_cancel_compaction':
         data = {'cancelled':True}
+    elif t == 'durable_get_deferred_compaction_status':
+        queries += 1
+        data = {'operationId':operation,'disposition':'detached','submissionIds':receipts}
     else:
         data = None
     response = {'type':'response','command':t,'success':True,'id':r.get('id'),'data':data}
+    if t == 'durable_get_deferred_compaction_status' and queries == 1:
+        response.update(success=False, data=None, error='temporary read failure')
     print(json.dumps(response), flush=True)
     if t == 'durable_compact_with_retry':
         now = int(time.time() * 1000)
         print(json.dumps({'type':'durable_compaction_retry','operationId':operation,'window':{'from':now,'at':now+60000}}), flush=True)
     if t == 'durable_cancel_compaction':
-        print(json.dumps({'type':'durable_compaction_end','operationId':operation,'status':'Aborted','error':None}), flush=True)
+        end = {'type':'durable_compaction_end','operationId':operation,'status':'Aborted','error':None}
+        print(json.dumps(end), flush=True)
 "##).unwrap();
     std::fs::set_permissions(&companion, std::fs::Permissions::from_mode(0o755)).unwrap();
     let log = root.path().join("requests");
@@ -1540,15 +1560,27 @@ for line in sys.stdin:
         .env("TERM", "xterm-256color")
         .env("TEST_REQUEST_LOG", &log)
         .args(["--durable", "--tui"]);
+    if deferred {
+        command.arg("--resume-deferred-compaction-inputs");
+    }
     let (mut master, _process) = spawn_capability_test_terminal(&mut command);
     output_until(&mut master, |text| text.contains("Durable session ID"));
     master.write_all(b"/compact instructions\r").unwrap();
     output_until(&mut master, |text| text.contains("再試行待ち"));
+    if deferred {
+        master.write_all(b"deferred draft\r").unwrap();
+        output_until(&mut master, |text| {
+            text.contains("Input deferred until compaction completes")
+        });
+    }
     master.write_all(b"unsent draft").unwrap();
     output_until(&mut master, |text| text.contains("unsent draft"));
     master.write_all(b"\x1b").unwrap();
     output_until(&mut master, |text| {
-        text.contains("Compaction cancelled") && text.contains("unsent draft")
+        text.contains("Compaction cancelled")
+            && text.contains("unsent draft")
+            && (!deferred
+                || (text.contains("Restored deferred input") && text.contains("deferred draft")))
     });
     let requests = std::fs::read_to_string(log).unwrap();
     let requests: Vec<serde_json::Value> = requests
@@ -1560,6 +1592,30 @@ for line in sys.stdin:
         .find(|r| r["type"] == "durable_compact_with_retry")
         .unwrap();
     assert_eq!(compact["customInstructions"], "instructions");
+    if deferred {
+        let staged = requests
+            .iter()
+            .find(|r| r["type"] == "durable_defer_compaction_input")
+            .unwrap();
+        assert_eq!(staged["streamingBehavior"], "steer");
+        assert_eq!(staged["message"], "deferred draft");
+        assert_eq!(staged["id"], staged["submissionId"]);
+        assert_eq!(
+            staged["operationId"],
+            "00000000-0000-0000-0000-000000000042"
+        );
+        let queries: Vec<_> = requests
+            .iter()
+            .filter(|r| r["type"] == "durable_get_deferred_compaction_status")
+            .collect();
+        assert!(queries.len() >= 2);
+        assert!(
+            queries
+                .iter()
+                .all(|query| query["operationId"] == staged["operationId"])
+        );
+        assert_ne!(queries[0]["id"], queries[1]["id"]);
+    }
     let cancel = requests
         .iter()
         .find(|r| r["type"] == "durable_cancel_compaction")
