@@ -2787,6 +2787,14 @@ impl Session {
             .collect()
     }
 
+    pub(crate) fn queue_snapshot(&self) -> crate::SessionQueueSnapshot {
+        crate::SessionQueueSnapshot {
+            inputs: self.queued_inputs(),
+            steering_mode: self.queue_mode(crate::InputKind::Steer),
+            follow_up_mode: self.queue_mode(crate::InputKind::FollowUp),
+        }
+    }
+
     /// Pending text in steering and follow-up order, without copying attachments.
     pub fn queued_text(&self) -> (Vec<&str>, Vec<&str>) {
         let mut steering = Vec::new();

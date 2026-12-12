@@ -5119,12 +5119,13 @@ exposure.
 ### SDK queued input inspection
 
 Pi exposes the pending steering and follow-up text and each queue's delivery
-mode. The owned Rust SDK exposes `AgentSession::queued_inputs` and
-`AgentSession::queue_mode` for a host to inspect the active branch. The input
-snapshot preserves queue IDs, kinds and images, including after reopening a
-session. It reflects committed journal state. Input still in the SDK control
-channel appears once committed, and a journal in use returns the same busy error
-as other synchronous snapshots.
+mode. The Rust SDK provides `AgentSession::queue_snapshot` for idle hosts and
+`SessionControl::queue_snapshot` for an active operation. Both capture the
+selected branch's committed inputs and delivery modes together, with ordered
+IDs, text and image attachments. Live reads use the same owner lane as queue
+controls, so the snapshot reflects earlier inputs as they reach the journal.
+The read publishes no queue event. The individual `AgentSession` accessors
+also remain available to idle hosts.
 
 Clearing through idle `AgentSession::clear_queued_inputs` or active
 `SessionControl::clear_queued_inputs` publishes `SessionEvent::QueueUpdated`

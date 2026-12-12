@@ -1031,8 +1031,37 @@ struct SessionOwner {
     pending_start: Mutex<Option<PendingStart>>,
     closed: CancellationToken,
     journal: std::sync::Weak<tokio::sync::Mutex<Session>>,
-    input: std::sync::Weak<tokio::sync::Mutex<mpsc::Receiver<crate::AgentInput>>>,
+    input: std::sync::Weak<tokio::sync::Mutex<mpsc::Receiver<crate::agent::RuntimeInput>>>,
+    pending_queue_reads: AtomicUsize,
     config: Mutex<RunConfig>,
+}
+
+pub(crate) struct QueueRead {
+    reply: tokio::sync::oneshot::Sender<Result<crate::SessionQueueSnapshot>>,
+    operation: CancellationToken,
+    _pending: PendingQueueRead,
+}
+
+struct PendingQueueRead(Arc<SessionOwner>);
+
+impl Drop for PendingQueueRead {
+    fn drop(&mut self) {
+        self.0.pending_queue_reads.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl QueueRead {
+    pub(crate) fn respond(self, session: &Session) {
+        if self.reply.is_closed() {
+            return;
+        }
+        let result = if self.operation.is_cancelled() {
+            Err(Error::Cancelled)
+        } else {
+            Ok(session.queue_snapshot())
+        };
+        let _ = self.reply.send(result);
+    }
 }
 
 const MAX_IDLE_INPUT_DEPTH: usize = 16;
@@ -1046,6 +1075,7 @@ struct IdleChildRequest {
 
 enum IdleChildAction {
     Input(crate::AgentInput),
+    ReadQueue(tokio::sync::oneshot::Sender<crate::SessionQueueSnapshot>),
     AppendEntry(
         crate::CustomEntry,
         tokio::sync::oneshot::Sender<crate::ExtensionResult<()>>,
@@ -1344,7 +1374,7 @@ impl crate::ToolHost for OwnerBoundHost {
 pub struct SessionControl {
     scope: Option<IdleInputScope>,
     owner: Arc<SessionOwner>,
-    input: mpsc::Sender<crate::AgentInput>,
+    input: mpsc::Sender<crate::agent::RuntimeInput>,
     active: Arc<Mutex<Option<CancellationToken>>>,
     // Reload spans two admissions. Keep it cancellable without making cloned
     // input controls interpret the handoff as a streaming model operation.
@@ -1362,7 +1392,7 @@ pub struct SessionControl {
 
 struct InputMessageHost {
     classifier: Option<Arc<dyn crate::Classifier>>,
-    input: mpsc::Sender<crate::AgentInput>,
+    input: mpsc::Sender<crate::agent::RuntimeInput>,
 }
 #[async_trait::async_trait]
 impl crate::ToolHost for InputMessageHost {
@@ -1400,14 +1430,17 @@ impl crate::ToolHost for InputMessageHost {
         };
         let (reply, receive) = tokio::sync::oneshot::channel();
         self.input
-            .send(crate::AgentInput::EnqueueCustom {
-                message: crate::QueuedCustomMessage {
-                    id: Uuid::new_v4(),
-                    message,
-                    delivery,
-                },
-                reply,
-            })
+            .send(
+                crate::AgentInput::EnqueueCustom {
+                    message: crate::QueuedCustomMessage {
+                        id: Uuid::new_v4(),
+                        message,
+                        delivery,
+                    },
+                    reply,
+                }
+                .into(),
+            )
             .await
             .map_err(|_| "session is closed".to_owned())?;
         receive
@@ -2058,6 +2091,38 @@ impl SessionControl {
         })
         .await
     }
+    /// Read the committed queue while the session owner services an active run.
+    ///
+    /// From the host, the read follows earlier submissions on the same control
+    /// channel. Inside a scoped idle callback, it reads the callback's journal
+    /// directly, including earlier committed callback input. Buffered host input
+    /// becomes visible when the owner next drains the main control channel.
+    /// A read leaves the journal unchanged and publishes no queue event. Use
+    /// [AgentSession::queue_snapshot] from the host while idle.
+    pub async fn queue_snapshot(&self) -> Result<crate::SessionQueueSnapshot> {
+        drop(self.scoped_guard()?);
+        if let Some(scope) = self.callback_scope() {
+            let (reply, receiver) = tokio::sync::oneshot::channel();
+            scope
+                .submit_action(IdleChildAction::ReadQueue(reply))
+                .await?;
+            return receiver
+                .await
+                .map_err(|_| Error::Config("queue snapshot response was lost".into()));
+        }
+        self.submit_live_queue_control(|reply, operation| {
+            self.owner
+                .pending_queue_reads
+                .fetch_add(1, Ordering::Relaxed);
+            crate::agent::RuntimeInput::InspectQueue(QueueRead {
+                reply,
+                operation: operation.clone(),
+                _pending: PendingQueueRead(self.owner.clone()),
+            })
+        })
+        .await
+    }
+
     /// Clear a running model operation's queue. Use the owned session method while idle.
     pub async fn clear_queued_inputs(&self) -> Result<Vec<QueuedMessage>> {
         self.queue_control(|reply| crate::AgentInput::ClearQueue { reply })
@@ -2134,14 +2199,25 @@ impl SessionControl {
         input: impl FnOnce(tokio::sync::oneshot::Sender<Result<T>>) -> crate::AgentInput,
     ) -> Result<T> {
         drop(self.scoped_guard()?);
-        let (reply, receiver) = tokio::sync::oneshot::channel();
-        let child = self.callback_scope();
-        if let Some(scope) = child {
+        if let Some(scope) = self.callback_scope() {
+            let (reply, receiver) = tokio::sync::oneshot::channel();
             scope.submit(input(reply)).await?;
             return receiver
                 .await
                 .map_err(|_| Error::Config("queue control response was lost".into()))?;
         }
+        self.submit_live_queue_control(|reply, _| input(reply).into())
+            .await
+    }
+
+    async fn submit_live_queue_control<T>(
+        &self,
+        input: impl FnOnce(
+            tokio::sync::oneshot::Sender<Result<T>>,
+            &CancellationToken,
+        ) -> crate::agent::RuntimeInput,
+    ) -> Result<T> {
+        let (reply, receiver) = tokio::sync::oneshot::channel();
         let token = {
             let _order = tokio::select! {
                 biased;
@@ -2158,9 +2234,11 @@ impl SessionControl {
             if active.is_cancelled() {
                 return Err(Error::Cancelled);
             }
-            self.input
-                .try_send(input(reply))
+            let permit = self
+                .input
+                .try_reserve()
                 .map_err(|_| Error::Config("queue control channel is unavailable".into()))?;
+            permit.send(input(reply, active));
             active.clone()
         };
         tokio::select! {
@@ -2651,6 +2729,7 @@ impl SessionBuilder {
             closed: CancellationToken::new(),
             journal: Arc::downgrade(&session),
             input: Arc::downgrade(&input),
+            pending_queue_reads: AtomicUsize::new(0),
             config: Mutex::new(RunConfig {
                 model: Arc::downgrade(&self.model),
                 model_name: self.model_name.clone(),
@@ -2727,7 +2806,7 @@ pub struct AgentSession {
     limits: Limits,
     session_id: Uuid,
     session: Arc<tokio::sync::Mutex<Session>>,
-    input: Arc<tokio::sync::Mutex<mpsc::Receiver<crate::AgentInput>>>,
+    input: Arc<tokio::sync::Mutex<mpsc::Receiver<crate::agent::RuntimeInput>>>,
     control: SessionControl,
     events: Option<Arc<SessionEvents>>,
     tool_progress: Option<broadcast::Sender<Arc<ToolProgressUpdate>>>,
@@ -3289,6 +3368,11 @@ impl AgentSession {
         Ok(self.journal()?.queued_inputs())
     }
 
+    /// Read the active branch's committed inputs and both delivery modes.
+    pub fn queue_snapshot(&self) -> Result<crate::SessionQueueSnapshot> {
+        Ok(self.journal()?.queue_snapshot())
+    }
+
     /// Read the active branch's committed delivery mode for this input kind.
     pub fn queue_mode(&self, kind: InputKind) -> Result<crate::QueueMode> {
         Ok(self.journal()?.queue_mode(kind))
@@ -3299,7 +3383,12 @@ impl AgentSession {
             .input
             .try_lock()
             .map_err(|_| Error::Session("session input is in use".into()))?;
-        Ok(input.len() + self.journal()?.queued_inputs().len())
+        let reads = self
+            .control
+            .owner
+            .pending_queue_reads
+            .load(Ordering::Relaxed);
+        Ok(input.len().saturating_sub(reads) + self.journal()?.queued_inputs().len())
     }
     /// Clear pending input while idle and emit a queue snapshot after recording any removals.
     pub fn clear_queued_inputs(&mut self) -> Result<Vec<QueuedMessage>> {
@@ -5915,7 +6004,7 @@ impl AgentSession {
             .with_compaction_events(async {
                 let progress = ManualCompaction::start(&journal);
                 let result = agent
-                    .compact_with_host_and_inputs(
+                    .compact_with_runtime_inputs(
                         &mut journal,
                         compaction,
                         &active.token,
@@ -5976,31 +6065,16 @@ impl AgentSession {
         let result = events
             .with_compaction_events(async {
                 let progress = ManualCompaction::start(&journal);
-                let result = match keep_turns {
-                    Some(keep_turns) => {
-                        agent
-                            .summarize_with_instructions(
-                                &mut journal,
-                                keep_turns,
-                                &active.token,
-                                &mut observer,
-                                Some(&mut input_queue),
-                                instructions,
-                            )
-                            .await
-                    }
-                    None => {
-                        agent
-                            .summarize_configured(
-                                &mut journal,
-                                &active.token,
-                                &mut observer,
-                                Some(&mut input_queue),
-                                instructions,
-                            )
-                            .await
-                    }
-                };
+                let result = agent
+                    .summarize_with_runtime_inputs(
+                        &mut journal,
+                        keep_turns,
+                        &active.token,
+                        &mut observer,
+                        Some(&mut input_queue),
+                        instructions,
+                    )
+                    .await;
                 let final_inputs =
                     active.finish_inputs(&mut journal, &mut input_queue, &mut observer);
                 if result.is_ok() {
@@ -6283,6 +6357,12 @@ where
                         let result = input.apply(journal, observer);
                         let _ = child.reply.send(result);
                     }
+                    IdleChildAction::ReadQueue(reply) => {
+                        if !reply.is_closed() {
+                            let _ = reply.send(journal.queue_snapshot());
+                        }
+                        let _ = child.reply.send(Ok(()));
+                    }
                     IdleChildAction::AppendEntry(entry, reply) => {
                         if reply.is_closed() { let _ = child.reply.send(Ok(())); continue; }
                         if let Err(error) = journal.ensure_settled() {
@@ -6410,7 +6490,7 @@ impl ActiveRun {
     fn finish_inputs(
         &self,
         session: &mut Session,
-        inputs: &mut mpsc::Receiver<crate::AgentInput>,
+        inputs: &mut mpsc::Receiver<crate::agent::RuntimeInput>,
         observer: &mut Observer<'_>,
     ) -> Result<()> {
         let first_record = session.records().len();
@@ -11860,7 +11940,7 @@ mod tests {
         let mut journal = session.session.lock().await;
         let mut input = session.input.lock().await;
         let answer = agent
-            .run_correlated(
+            .run_correlated_with_runtime_inputs(
                 &mut journal,
                 id,
                 None,
@@ -12300,7 +12380,7 @@ mod tests {
         let mut input_queue = session.input.lock().await;
         let (result, ()) = platform_time::timeout(std::time::Duration::from_secs(3), async {
             tokio::join!(
-                agent.run_correlated(
+                agent.run_correlated_with_runtime_inputs(
                     &mut journal,
                     Uuid::new_v4(),
                     Some("B prompt".into()),
@@ -12453,7 +12533,7 @@ mod tests {
         let mut input_queue = session.input.lock().await;
         let (result, ()) = platform_time::timeout(std::time::Duration::from_secs(3), async {
             tokio::join!(
-                agent.run_correlated(
+                agent.run_correlated_with_runtime_inputs(
                     &mut journal,
                     Uuid::new_v4(),
                     Some("B prompt".into()),
@@ -21982,6 +22062,159 @@ mod tests {
             restored.queued_custom_messages()[0].1.message.details,
             Some(serde_json::json!({"x":1}))
         );
+    }
+
+    #[tokio::test]
+    async fn queue_snapshot_reads_committed_inputs_and_modes_during_a_prompt() {
+        let mut session = SessionBuilder::new(Arc::new(WaitingModel), "wait")
+            .in_memory()
+            .unwrap();
+        let control = session.controls();
+        let idle = session.queue_snapshot().unwrap();
+        assert!(idle.inputs.is_empty());
+        assert!(control.queue_snapshot().await.is_err());
+        let mut events = session.subscribe();
+
+        let read = async {
+            while !matches!(events.recv().await.unwrap(), SessionEvent::Request(_)) {}
+            let image = crate::ImageContent {
+                data: "aW1hZ2U=".into(),
+                mime_type: "image/png".into(),
+            };
+            let steering = control
+                .steer_with_images("look", vec![image.clone()])
+                .await
+                .unwrap();
+            let follow_up = control.follow_up("then explain").await.unwrap();
+            control
+                .set_queue_mode(InputKind::FollowUp, crate::QueueMode::All)
+                .await
+                .unwrap();
+
+            let snapshot = control.queue_snapshot().await.unwrap();
+            assert_eq!(snapshot.steering_mode, idle.steering_mode);
+            assert_eq!(snapshot.follow_up_mode, crate::QueueMode::All);
+            assert_eq!(snapshot.inputs.len(), 2);
+            assert_eq!(snapshot.inputs[0].input.id, steering);
+            assert_eq!(snapshot.inputs[0].input.kind, InputKind::Steer);
+            assert_eq!(snapshot.inputs[0].images, [image]);
+            assert_eq!(snapshot.inputs[1].input.id, follow_up);
+            assert_eq!(snapshot.inputs[1].input.kind, InputKind::FollowUp);
+            assert_eq!(snapshot.inputs[1].input.content, "then explain");
+
+            while events.try_recv().is_ok() {}
+            assert_eq!(control.queue_snapshot().await.unwrap(), snapshot);
+            assert!(matches!(
+                events.try_recv(),
+                Err(broadcast::error::TryRecvError::Empty)
+            ));
+            assert_eq!(
+                control.clear_queued_inputs().await.unwrap(),
+                snapshot.inputs
+            );
+            let cleared = control.queue_snapshot().await.unwrap();
+            assert!(cleared.inputs.is_empty());
+            assert_eq!(cleared.follow_up_mode, crate::QueueMode::All);
+            control.abort();
+            cleared
+        };
+        let (result, cleared) = platform_time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::join!(session.prompt("wait"), read)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(Error::Cancelled)));
+        assert_eq!(session.queue_snapshot().unwrap(), cleared);
+        session.close().await.unwrap();
+        assert!(control.queue_snapshot().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn queue_snapshot_cannot_read_later_state_after_dropping_its_prompt() {
+        let mut session = SessionBuilder::new(Arc::new(WaitingModel), "wait")
+            .in_memory()
+            .unwrap();
+        let control = session.controls();
+        let mut events = session.subscribe();
+        let mut prompt = Box::pin(session.prompt("wait"));
+        assert!(futures_util::poll!(prompt.as_mut()).is_pending());
+        while !matches!(events.try_recv().unwrap(), SessionEvent::Request(_)) {}
+
+        let before = control.follow_up("before cancellation").await.unwrap();
+        let mut read = Box::pin(control.queue_snapshot());
+        assert!(futures_util::poll!(read.as_mut()).is_pending());
+        drop(prompt);
+
+        assert_eq!(session.pending_inputs().unwrap(), 1);
+        let after = control.follow_up("after cancellation").await.unwrap();
+        let cleared = session.clear_queued_inputs().unwrap();
+        let ids: Vec<_> = cleared.iter().map(|message| message.input.id).collect();
+        assert_eq!(ids, [before, after]);
+        assert!(matches!(read.await, Err(Error::Cancelled)));
+        assert_eq!(session.pending_inputs().unwrap(), 0);
+    }
+
+    #[derive(Default)]
+    struct ScopedStartupQueueRead(Mutex<Option<SessionControl>>);
+
+    #[async_trait::async_trait]
+    impl Extension for ScopedStartupQueueRead {
+        fn id(&self) -> &str {
+            "scoped-startup-queue-read"
+        }
+
+        fn handles_lifecycle(&self) -> bool {
+            true
+        }
+
+        fn handles_session_lifecycle(&self) -> bool {
+            true
+        }
+
+        async fn lifecycle_with_host(
+            &self,
+            event: &crate::LifecycleEvent,
+            _: Option<&crate::ExtensionState>,
+            _: Arc<dyn crate::ToolHost>,
+        ) -> crate::ExtensionResult<()> {
+            if !matches!(event, crate::LifecycleEvent::SessionStart { .. }) {
+                return Ok(());
+            }
+            let control = self.0.lock().unwrap().take().unwrap();
+            let before = control.queue_snapshot().await.map_err(|e| e.to_string())?;
+            assert!(before.inputs.is_empty());
+            let id = control
+                .follow_up("callback input")
+                .await
+                .map_err(|e| e.to_string())?;
+            let after = control.queue_snapshot().await.map_err(|e| e.to_string())?;
+            assert_eq!(after.inputs.len(), 1);
+            assert_eq!(after.inputs[0].input.id, id);
+            assert_eq!(after.inputs[0].input.content, "callback input");
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn queue_snapshot_in_startup_reads_committed_callback_input() {
+        let extension = Arc::new(ScopedStartupQueueRead::default());
+        let mut session = SessionBuilder::new(Arc::new(WaitingModel), "wait")
+            .extension(extension.clone())
+            .unwrap()
+            .in_memory()
+            .unwrap();
+        let control = session.controls();
+        *extension.0.lock().unwrap() = Some(control.clone());
+        let buffered = control.follow_up("buffered host input").await.unwrap();
+
+        platform_time::timeout(std::time::Duration::from_secs(3), session.start())
+            .await
+            .unwrap()
+            .unwrap();
+        let cleared = session.clear_queued_inputs().unwrap();
+        assert_eq!(cleared.len(), 2);
+        assert_eq!(cleared[0].input.content, "callback input");
+        assert_eq!(cleared[1].input.id, buffered);
     }
 
     #[tokio::test]

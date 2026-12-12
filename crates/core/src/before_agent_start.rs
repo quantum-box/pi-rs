@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::{
-    Agent, AgentInput, AgentStartTrigger, BeforeAgentStartEvent, BeforeAgentStartPromptOptions,
+    Agent, AgentStartTrigger, BeforeAgentStartEvent, BeforeAgentStartPromptOptions,
     BeforeAgentStartPromptResult, CancellationToken, CustomMessage, CustomMessageDelivery, Error,
     Event, Notification, Observer, Record, Result, RunState, Session,
 };
@@ -240,7 +240,7 @@ fn starting_input(
         })
 }
 
-pub(crate) async fn prepare<T: Into<AgentInput> + Send>(
+pub(crate) async fn prepare<T: Into<crate::agent::RuntimeInput> + Send>(
     agent: &Agent<'_>,
     session: &mut Session,
     run_id: Uuid,
@@ -331,7 +331,7 @@ pub(crate) async fn prepare<T: Into<AgentInput> + Send>(
                         control.commit_pending(session, observer);
                     }
                     Some(input) = inputs.recv() => {
-                        crate::agent::queue_input(session, input.into(), observer)?;
+                        crate::agent::queue_input(session, input, observer)?;
                     }
                 }
             }
