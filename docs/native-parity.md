@@ -1080,6 +1080,15 @@ attempt is one-based, remains available while the retried response runs, and
 returns to zero after success, failure or cancellation. Compaction and branch
 summarization report their own retries through the existing event APIs.
 
+### SDK session activity
+
+Rust hosts can read `SessionControl::is_streaming()` and `is_idle()` while a prompt owns the
+journal. Streaming begins with the agent run, continues through run preparation,
+model and tool work, retry backoff, and post-run continuation, and clears before
+the settled lifecycle hook. Idle status also accounts for manual and automatic
+compaction and tree transitions.
+[Pi session activity](https://github.com/earendil-works/pi/blob/f7513e1fb8cd193ca30cecce3be3b79b17a89d42/packages/coding-agent/src/core/agent-session.ts#L1570-L1578)
+
 ### SDK compaction events
 
 The SDK's `SessionControl::is_compacting()` mirrors Pi's live status for manual

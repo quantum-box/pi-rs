@@ -733,6 +733,17 @@ Use `SessionEvent::Retry` from
 settings. It changes the decision to schedule later retries. Use
 `abort_retry()` to cancel a backoff that is already in progress.
 
+## Live session status
+
+Keep a clone of `SessionControl` outside the managed session mutex. A separate
+Tauri command can call `is_streaming()` and `is_idle()` while a prompt is
+running. Streaming covers run preparation and continuation through settlement,
+including tool work and retry backoff. Standalone compaction and tree navigation
+make the session busy while streaming stays false. Clearing streaming status
+before the settled hook lets a host observe the same lifecycle boundary as Pi.
+Activity describes work started through the SDK. A separate `Agent` driven
+directly against a journal has its own activity.
+
 ## Compaction events
 
 Keep a clone of `SessionControl` to read `is_compacting()` while a prompt,
