@@ -144,13 +144,19 @@ fn parse_template(path: &Path, name: &str, text: &str) -> Result<PromptTemplate>
         .and_then(|rest| rest.find("\n---"))
         .map(|index| index + 3)
     {
-        let source = normalized.get(4..end).unwrap_or_default();
+        let fenced = normalized.get(4..=end).unwrap_or_default();
+        // Use the same UTF-8 stream for parser input and scalar source marks.
+        let fenced = match fenced.strip_prefix('\u{feff}') {
+            Some(rest) if !rest.starts_with('\u{feff}') => rest,
+            _ => fenced,
+        };
+        let source = fenced.strip_suffix('\n').unwrap_or(fenced);
         if source.contains('\0') {
             return Err(Error::Config(
                 "invalid template frontmatter: raw NUL character".into(),
             ));
         }
-        let yaml = yaml_at_fence(normalized.get(4..=end).unwrap_or_default());
+        let yaml = yaml_at_fence(fenced);
         let normalized_yaml = scalar_events::normalize_anchors(&yaml)
             .map_err(|error| Error::Config(format!("invalid template frontmatter: {error}")))?;
         let invalid = |error| Error::Config(format!("invalid template frontmatter: {error}"));
@@ -167,7 +173,7 @@ fn parse_template(path: &Path, name: &str, text: &str) -> Result<PromptTemplate>
                 (value, Cow::Owned(source))
             }
         };
-        let [description_adjustment, hint_adjustment] = scalar_events::adjustments(&source);
+        let [description_adjustment, hint_adjustment] = scalar_events::adjustments(&source)?;
         description = template_metadata(&value, "description", description_adjustment);
         argument_hint = template_metadata(&value, "argument-hint", hint_adjustment);
         normalized[end + 4..].trim_matches(is_js_space).to_owned()
