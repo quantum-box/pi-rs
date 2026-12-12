@@ -3436,7 +3436,10 @@ async fn execute(
             }
             let trigger = runtime.agent(&args, &session).extension_command_with_trigger(
                 &mut session, extension_id, extension_command, arguments,
-                &mut |event| observe(event, args.trace),
+                &mut |event| {
+                    emit_json_usage_entry(&args, &event);
+                    observe(event, args.trace);
+                },
             )?;
             if !trigger { return Ok(()); }
             if !args.model_explicit && args.model_is_literal && !args.model.is_empty() {
@@ -3571,6 +3574,7 @@ async fn execute(
         let mut event_observer = |event: pi_rs::AgentEvent<'_>| {
             match event {
                 pi_rs::AgentEvent::Notification(event) => {
+                    emit_json_usage_entry(&args, &event);
                     if let Notification::Committed(record) = &event
                         && let Event::ModelFinished { metadata, .. } = &record.event
                     {
@@ -3719,6 +3723,33 @@ async fn finish_session_run(
     let lifecycle = lifecycle.await;
     let cleanup = cleanup.await;
     result.and(lifecycle).and(cleanup)
+}
+
+fn emit_json_usage_entry(args: &Cli, notification: &Notification<'_>) {
+    if args.mode != Some(OutputMode::Json) {
+        return;
+    }
+    let Notification::Committed(record) = notification else {
+        return;
+    };
+    if !matches!(record.event, Event::UsageRecorded { .. }) {
+        return;
+    }
+    // The journal append is complete by the time this observer runs. Read it
+    // only for usage events so an ordinary JSON turn needs no second projection.
+    let entries = Session::snapshot(&args.session).and_then(|session| {
+        rpc_entries::changes(&session, record.id.saturating_sub(1) as usize)
+    });
+    match entries {
+        Ok(entries) => {
+            for entry in entries.into_iter().filter(|entry| {
+                entry["type"] == "usage" && entry["id"] == record.id.to_string()
+            }) {
+                output(json!({"type":"entry_appended","entry":entry}));
+            }
+        }
+        Err(error) => output(json!({"type":"session_projection_error","error":error.to_string()})),
+    }
 }
 
 fn trace_tool_progress(
@@ -3876,7 +3907,10 @@ async fn run_pending_custom_trigger(
             None,
             &mut inputs,
             &CancellationToken::new(),
-            &mut |event| observe(event, args.trace),
+            &mut |event| {
+                emit_json_usage_entry(args, &event);
+                observe(event, args.trace);
+            },
         )
         .await?;
     output(json!({"type":"answer", "content":answer}));

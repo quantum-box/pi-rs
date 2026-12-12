@@ -378,7 +378,7 @@ pub async fn notify_with_outcome(
         event,
         states,
         timeout,
-        (observer, &mut |_| true, None, None),
+        (observer, &mut |_| true, None, None, None),
         None,
         None,
     )
@@ -399,7 +399,7 @@ pub async fn notify_filtered(
         event,
         states,
         timeout,
-        (observer, &mut include, None, None),
+        (observer, &mut include, None, None, None),
         None,
         None,
     )
@@ -421,11 +421,54 @@ pub async fn notify_filtered_with_ui(
         event,
         states,
         timeout,
-        (observer, &mut include, registry.ui.as_ref(), None),
+        (observer, &mut include, registry.ui.as_ref(), None, None),
         None,
         None,
     )
     .await;
+}
+
+type UsageRequest = (
+    crate::UsageRecord,
+    crate::CancellationToken,
+    tokio::sync::oneshot::Sender<crate::ExtensionResult<()>>,
+);
+
+/// Run a frontend startup hook while the caller commits requested usage to its journal.
+#[doc(hidden)]
+pub async fn notify_session_start_with_usage(
+    registry: &Registry,
+    event: LifecycleEvent,
+    states: &ExtensionStates,
+    timeout: Duration,
+    observer: &mut Observer<'_>,
+    with_ui: bool,
+    mut append: impl FnMut(crate::UsageRecord) -> crate::ExtensionResult<()> + Send,
+) {
+    let (sender, mut requests) = tokio::sync::mpsc::channel::<UsageRequest>(32);
+    let mut include = |_: &str| true;
+    let ui = if with_ui { registry.ui.as_ref() } else { None };
+    let future = notify_inner(
+        registry,
+        event,
+        states,
+        timeout,
+        (observer, &mut include, ui, None, Some(&sender)),
+        None,
+        None,
+    );
+    tokio::pin!(future);
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut future => break,
+            Some((record, scope, reply)) = requests.recv() => {
+                if !reply.is_closed() && !scope.is_cancelled() {
+                    let _ = reply.send(append(record));
+                }
+            }
+        }
+    }
 }
 
 struct LifecycleUiHost {
@@ -433,6 +476,7 @@ struct LifecycleUiHost {
     ui: Option<std::sync::Arc<dyn crate::ExtensionUi>>,
     classifier: Option<std::sync::Arc<dyn crate::Classifier>>,
     cancellation: crate::CancellationToken,
+    usage: Option<tokio::sync::mpsc::Sender<UsageRequest>>,
 }
 
 #[async_trait::async_trait]
@@ -457,6 +501,30 @@ impl ToolHost for LifecycleUiHost {
 
     async fn call(&self, _: &str, _: serde_json::Value) -> crate::Outcome {
         crate::Outcome::Skipped("nested tools are unavailable in this lifecycle callback".into())
+    }
+
+    fn supports_usage_records(&self) -> bool {
+        self.usage.as_ref().is_some_and(|usage| !usage.is_closed())
+            && !self.cancellation.is_cancelled()
+    }
+
+    async fn append_usage(&self, record: crate::UsageRecord) -> crate::ExtensionResult<()> {
+        let sender = self
+            .usage
+            .as_ref()
+            .ok_or("session usage recording is unavailable")?;
+        let (reply, response) = tokio::sync::oneshot::channel();
+        tokio::select! {
+            biased;
+            _ = self.cancellation.cancelled() => return Err("extension callback has ended".into()),
+            sent = sender.send((record, self.cancellation.clone(), reply)) =>
+                sent.map_err(|_| "session usage recording is unavailable".to_owned())?,
+        }
+        tokio::select! {
+            biased;
+            result = response => result.map_err(|_| "usage recording response lost".to_owned())?,
+            _ = self.cancellation.cancelled() => Err("extension callback has ended".into()),
+        }
     }
 
     fn has_ui(&self) -> bool {
@@ -604,7 +672,7 @@ pub(crate) async fn notify_with_active_host(
         event,
         states,
         timeout,
-        (observer, &mut |_| true, None, progress),
+        (observer, &mut |_| true, None, progress, None),
         Some(host),
         None,
     )
@@ -752,7 +820,7 @@ async fn notify_session_callback(
                         event,
                         &states,
                         timeout,
-                        (&mut collect, &mut include_all, None, None),
+                        (&mut collect, &mut include_all, None, None, None),
                         Some(ActiveHost::Shared(host)),
                         compaction,
                     )
@@ -919,6 +987,7 @@ type LifecycleObservers<'a, 'observer> = (
     &'a mut (dyn FnMut(&str) -> bool + Send + 'a),
     Option<&'a std::sync::Arc<dyn crate::ExtensionUi>>,
     Option<&'a std::sync::atomic::AtomicUsize>,
+    Option<&'a tokio::sync::mpsc::Sender<UsageRequest>>,
 );
 
 async fn notify_inner(
@@ -926,7 +995,7 @@ async fn notify_inner(
     event: LifecycleEvent,
     states: &ExtensionStates,
     timeout: Duration,
-    (observer, include, ui, progress): LifecycleObservers<'_, '_>,
+    (observer, include, ui, progress, usage): LifecycleObservers<'_, '_>,
     host: Option<ActiveHost>,
     compaction: Option<(crate::CompactionTrigger, Option<serde_json::Value>)>,
 ) -> LifecycleNotificationOutcome {
@@ -935,7 +1004,7 @@ async fn notify_inner(
         event,
         states,
         timeout,
-        (observer, include, ui, progress),
+        (observer, include, ui, progress, usage),
         host.clone(),
         compaction,
     )
@@ -978,7 +1047,13 @@ async fn deliver_mcp_changes(
             },
             states,
             remaining,
-            (observer, &mut |_| true, None, Some(&change.completed_hooks)),
+            (
+                observer,
+                &mut |_| true,
+                None,
+                Some(&change.completed_hooks),
+                None,
+            ),
             host.clone().map(ActiveHost::Shared),
             None,
         )
@@ -993,7 +1068,7 @@ async fn notify_inner_once(
     event: LifecycleEvent,
     states: &ExtensionStates,
     timeout: Duration,
-    (observer, include, ui, progress): LifecycleObservers<'_, '_>,
+    (observer, include, ui, progress, usage): LifecycleObservers<'_, '_>,
     host: Option<ActiveHost>,
     compaction: Option<(crate::CompactionTrigger, Option<serde_json::Value>)>,
 ) -> LifecycleNotificationOutcome {
@@ -1044,10 +1119,16 @@ async fn notify_inner_once(
                         Some(host) => {
                             let _lifetime;
                             let scoped = match host {
-                                ActiveHost::Shared(host) => crate::sdk::scope_callback_host(
-                                    host.for_extension(extension.id())
-                                        .unwrap_or_else(|| host.clone()),
-                                ),
+                                ActiveHost::Shared(host) => {
+                                    let lifetime = crate::CancellationToken::new();
+                                    _lifetime = lifetime.clone().drop_guard();
+                                    let host = host
+                                        .for_extension(extension.id())
+                                        .unwrap_or_else(|| host.clone());
+                                    let scoped =
+                                        host.with_callback_lifetime(lifetime).unwrap_or(host);
+                                    crate::sdk::scope_callback_host(scoped)
+                                }
                                 ActiveHost::AgentStart { scoped: host, .. } => {
                                     let lifetime = host.cancellation.child_token();
                                     _lifetime = lifetime.clone().drop_guard();
@@ -1085,6 +1166,7 @@ async fn notify_inner_once(
                             let cancellation = crate::CancellationToken::new();
                             let _lifetime = cancellation.clone().drop_guard();
                             let ui_host = (ui.is_some()
+                                || usage.is_some()
                                 || (registry.classifier.is_some()
                                     && extension.supports_lifecycle_classification()))
                             .then(|| {
@@ -1093,6 +1175,7 @@ async fn notify_inner_once(
                                     ui: ui.cloned(),
                                     classifier: registry.classifier.clone(),
                                     cancellation,
+                                    usage: usage.cloned(),
                                 })
                                     as std::sync::Arc<dyn crate::ToolHost>
                             });

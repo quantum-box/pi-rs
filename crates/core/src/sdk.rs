@@ -1378,7 +1378,23 @@ struct InputMessageHost {
     classifier: Option<Arc<dyn crate::Classifier>>,
     input: mpsc::Sender<crate::AgentInput>,
     run: CancellationToken,
+    callback: Option<CancellationToken>,
 }
+
+impl InputMessageHost {
+    async fn usage_scope_ended(&self) {
+        tokio::select! {
+            _ = self.run.cancelled() => {}
+            _ = async {
+                match &self.callback {
+                    Some(callback) => callback.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            } => {}
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl crate::ToolHost for InputMessageHost {
     async fn classify(
@@ -1393,25 +1409,43 @@ impl crate::ToolHost for InputMessageHost {
         }
     }
 
+    fn with_callback_lifetime(
+        &self,
+        lifetime: CancellationToken,
+    ) -> Option<Arc<dyn crate::ToolHost>> {
+        Some(Arc::new(Self {
+            classifier: self.classifier.clone(),
+            input: self.input.clone(),
+            run: self.run.clone(),
+            callback: Some(lifetime),
+        }))
+    }
+
     fn supports_usage_records(&self) -> bool {
-        !self.input.is_closed() && !self.run.is_cancelled()
+        !self.input.is_closed()
+            && !self.run.is_cancelled()
+            && !self
+                .callback
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
     }
     async fn append_usage(&self, record: crate::UsageRecord) -> crate::ExtensionResult<()> {
         let (reply, response) = tokio::sync::oneshot::channel();
         let input = crate::AgentInput::AppendUsage {
             record,
             run: self.run.clone(),
+            callback: self.callback.clone(),
             reply,
         };
         tokio::select! {
             biased;
-            _ = self.run.cancelled() => return Err("session operation has ended".into()),
+            _ = self.usage_scope_ended() => return Err("extension callback has ended".into()),
             sent = self.input.send(input) => sent.map_err(|_| "session is closed".to_owned())?,
         }
         tokio::select! {
             biased;
             result = response => result.map_err(|_| "usage recording response lost".to_owned())?.map_err(|error| error.to_string()),
-            _ = self.run.cancelled() => Err("session operation has ended".into()),
+            _ = self.usage_scope_ended() => Err("extension callback has ended".into()),
         }
     }
 
@@ -1674,6 +1708,7 @@ impl SessionControl {
                             input: self.input.clone(),
                             classifier: hooks.classifier.clone(),
                             run: active_token.as_ref().expect("active operation").clone(),
+                            callback: None,
                         })).await
                     } else {
                         crate::extension::prepare_input(&hooks.extensions, event, &hooks.states).await
@@ -2153,6 +2188,7 @@ impl SessionControl {
                         input: self.input.clone(),
                         classifier: registry.classifier.clone(),
                         run: run.expect("active operation acknowledged rename"),
+                        callback: None,
                     })
                 });
             let future = crate::lifecycle::notify_with_host(
@@ -6651,12 +6687,15 @@ mod tests {
     #[tokio::test]
     async fn expired_input_callback_cannot_write_usage_when_another_operation_drains_the_queue() {
         let (input, mut requests) = mpsc::channel(1);
-        let run = CancellationToken::new();
-        let host = Arc::new(InputMessageHost {
+        let active = CancellationToken::new();
+        let host = InputMessageHost {
             classifier: None,
             input,
-            run: run.clone(),
-        });
+            run: active.clone(),
+            callback: None,
+        };
+        let lifetime = CancellationToken::new();
+        let host = crate::ToolHost::with_callback_lifetime(&host, lifetime.clone()).unwrap();
         let record: crate::UsageRecord = serde_json::from_value(serde_json::json!({
             "kind":"delegate","provider":"fixture","model":"child",
             "usage":{"input":1,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":1,
@@ -6667,7 +6706,8 @@ mod tests {
         let pending =
             tokio::spawn(async move { crate::ToolHost::append_usage(&*callback, record).await });
         let request = requests.recv().await.unwrap();
-        run.cancel();
+        lifetime.cancel();
+        assert!(!active.is_cancelled());
         assert!(!crate::ToolHost::supports_usage_records(&*host));
 
         let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();

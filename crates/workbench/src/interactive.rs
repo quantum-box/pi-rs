@@ -707,6 +707,7 @@ struct RegularState {
     // Text already written above the mutable region, but still subject to
     // streaming Markdown, tool updates, or changes to the layout.
     live_prefix: Vec<Line>,
+    live_cache_warm: Option<usize>,
     max_rows: usize,
     cursor_row: usize,
     region_height: usize,
@@ -3711,7 +3712,9 @@ impl View {
 
         match self.cache_stats.observe(record, &args.model_profiles) {
             Some(Notice::Warm { cost, note }) => {
-                let tail_is_mutable = self.lines.len() > self.regular.committed
+                let tail = self.lines.len().checked_sub(1);
+                let tail_is_mutable = (self.lines.len() > self.regular.committed
+                    && tail != self.regular.live_cache_warm)
                     || !args.settings.notices().shows(NoticeKind::CacheWarming);
                 if let Some(Entry::CacheWarm { cost: previous_cost, note: previous_note }) =
                     self.lines.last_mut()
@@ -3719,7 +3722,7 @@ impl View {
                     && tail_is_mutable
                 {
                     if let Some(cost) = cost {
-                        *previous_cost = Some(previous_cost.unwrap_or_default() + cost);
+                        *previous_cost = Some(pi_rs::add_reported_cost(previous_cost.unwrap_or_default(), cost));
                     }
                 } else {
                     self.append_entry(Entry::CacheWarm { cost, note: note.map(str::to_owned) });
@@ -4155,7 +4158,9 @@ impl View {
                             .tokens
                             .saturating_add(record.usage.input_with_cache())
                             .saturating_add(record.usage.output);
-                        self.usage_cost += record.usage.cost.reported_total().unwrap_or_default();
+                        self.usage_cost = pi_rs::add_reported_cost(
+                            self.usage_cost, record.usage.cost.reported_total().unwrap_or_default());
+
                     }
                     pi_rs::Event::CacheWarm { metadata, .. }
                     | pi_rs::Event::ModelFinished {
@@ -4163,11 +4168,9 @@ impl View {
                         usage: pi_rs::UsageReport::Measured { .. },
                         ..
                     } => {
-                        self.usage_cost += metadata
-                            .cost_usd
-                            .as_ref()
-                            .and_then(serde_json::Number::as_f64)
-                            .unwrap_or_default();
+                        let cost = metadata.cost_usd.as_ref()
+                            .and_then(serde_json::Number::as_f64).unwrap_or_default();
+                        self.usage_cost = pi_rs::add_reported_cost(self.usage_cost, cost);
                     }
                     _ => {}
                 }
@@ -4229,6 +4232,7 @@ impl View {
         self.graphics.reset();
         self.session_name = session.name().map(str::to_owned);
         self.regular.committed = 0;
+        self.regular.live_cache_warm = None;
         self.regular.redraw = true;
         self.lines.clear();
         self.clear_markdown_renderings();
@@ -4542,7 +4546,7 @@ impl View {
         if self.model_operations.remove(operation) {
             if let Some(usage) = pi_rs_extensions::codemode::ModelUsage::from_outcome(outcome) {
                 self.tokens = self.tokens.saturating_add(usage.total_tokens);
-                self.usage_cost += usage.cost.total;
+                self.usage_cost = pi_rs::add_reported_cost(self.usage_cost, usage.cost.total);
             }
             return;
         }
@@ -5888,7 +5892,13 @@ render_call_id: None,
         // A status can be replaced and a cache warming receipt can accumulate cost.
         let trailing_warm = args.settings.notices().shows(NoticeKind::CacheWarming)
             && matches!(self.lines.last(), Some(Entry::CacheWarm { .. }));
-        let mutable_tail = trailing_warm || matches!(self.lines.last(), Some(Entry::Status(_)));
+        let warm_fits = trailing_warm && self.lines.last().is_some_and(|entry| {
+            let body_rows = height.saturating_sub(editor_region + below.len());
+            let above = self.widget_lines(theme, width, pi_rs::WidgetPlacement::AboveEditor);
+            render_entry(entry).len() <= body_rows.saturating_sub(above.len())
+                && self.regular.live_cache_warm != self.lines.len().checked_sub(1)
+        });
+        let mutable_tail = warm_fits || matches!(self.lines.last(), Some(Entry::Status(_)));
         let commit_end = if committing {
             (self.lines.len() - usize::from(mutable_tail)).max(self.regular.committed)
         } else {
@@ -5966,8 +5976,7 @@ render_call_id: None,
         let mut live_prefix_len = 0;
         if !modal && !committing {
             // Leave multi-row images in the existing active-image path.
-            let stable_rows = hidden.min(warm_start.unwrap_or(hidden));
-            live_prefix_len = active[..stable_rows]
+            live_prefix_len = active[..hidden]
                 .iter()
                 .take_while(|line| line.image.is_none())
                 .count();
@@ -6057,6 +6066,9 @@ render_call_id: None,
             }
             self.regular.live_prefix = live_prefix;
         }
+        self.regular.live_cache_warm = warm_start
+            .filter(|start| *start < self.regular.live_prefix.len())
+            .and_then(|_| self.lines.len().checked_sub(1));
         let total_rows =
             self.regular.committed_rows + self.regular.live_prefix.len() + region_height;
         self.regular.max_rows = if redraw {

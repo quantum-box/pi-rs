@@ -15032,3 +15032,85 @@ fn before_agent_start_cli_resumes_saved_plans_on_the_same_run_id() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn usage_entries_stream_from_headless_commands_and_rpc_startup() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let extension = root.path().join("report.py");
+    std::fs::write(
+        &extension,
+        r##"#!/usr/bin/env python3
+import json, sys
+usage={'input':2,'output':3,'cacheRead':0,'cacheWrite':0,'totalTokens':5,
+       'cost':{'input':0,'output':0,'cacheRead':0,'cacheWrite':0,'total':0.125}}
+record={'kind':'fixture','provider':'fixture','model':'child','usage':usage}
+if '--pi-rs-extension-v1' in sys.argv:
+    request=json.load(sys.stdin)
+    if request['type']=='describe':
+        result={'id':'usage-fixture','dependencies':[],'commands':['account'],'tools':[],
+                'command_effects':True,'lifecycle_hook':True,'session_lifecycle_hook':True,
+                'lifecycle_host_calls':True}
+    elif request['type']=='command_effects':
+        result={'actions':[{'type':'usage','record':{**record,'note':'command'}}]}
+    else:
+        result=None
+    print(json.dumps({'version':1,'response':{'Ok':result}}))
+else:
+    frame=json.loads(sys.stdin.readline())
+    if frame['request']['event']['type']=='session_start':
+        assert frame['has_usage_records']
+        print(json.dumps({'type':'append_usage','record':{**record,'note':'startup'}}),flush=True)
+        assert json.loads(sys.stdin.readline())=={'Ok':None}
+    print(json.dumps({'type':'complete','response':{'Ok':None}}),flush=True)
+"##,
+    )
+    .unwrap();
+    std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    for (mode, commands, notes) in [
+        (
+            "json",
+            &["extension", "usage-fixture", "account"][..],
+            &["startup", "command"][..],
+        ),
+        ("rpc", &[][..], &["startup"][..]),
+    ] {
+        let path = root.path().join(format!("{mode}.jsonl"));
+        let result = Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(root.path())
+            .env("PI_RS_HOME", root.path().join("home"))
+            .args(["--no-mcp", "--no-trust", "--offline", "--extension"])
+            .arg(&extension)
+            .arg("--session")
+            .arg(&path)
+            .args(["--mode", mode])
+            .args(commands)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{mode}: {result:?}");
+        let entries: Vec<Value> = String::from_utf8(result.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|event| event["type"] == "entry_appended" && event["entry"]["type"] == "usage")
+            .map(|event| event["entry"].clone())
+            .collect();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry["note"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            notes,
+            "{mode}"
+        );
+        if mode == "json" {
+            assert_eq!(entries[1]["parentId"], entries[0]["id"]);
+        }
+        let journal = Session::open_existing(&path).unwrap();
+        assert_eq!(journal.statistics().tokens.total, 5 * notes.len() as u64);
+    }
+}

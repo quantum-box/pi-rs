@@ -88,6 +88,7 @@ pub enum AgentInput {
     AppendUsage {
         record: crate::UsageRecord,
         run: crate::CancellationToken,
+        callback: Option<crate::CancellationToken>,
         reply: tokio::sync::oneshot::Sender<Result<()>>,
     },
     EnqueueCustom {

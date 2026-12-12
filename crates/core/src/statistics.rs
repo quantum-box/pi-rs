@@ -15,6 +15,16 @@ pub struct SessionStats {
     pub tokens: TokenTotals,
     pub cost: Option<f64>,
 }
+/// Add a reported charge without turning a presentable subtotal into infinity.
+#[doc(hidden)]
+pub fn add_reported_cost(total: f64, charge: f64) -> f64 {
+    if charge >= 0.0 {
+        (total + charge).min(f64::MAX)
+    } else {
+        total
+    }
+}
+
 /// One journal record that contributed to session billing.
 #[doc(hidden)]
 pub struct BilledUsage<'a> {
@@ -55,7 +65,7 @@ impl<'a> Accounting<'a> {
             });
         }
         if let Some(cost) = cost {
-            self.reported_cost += cost;
+            self.reported_cost = add_reported_cost(self.reported_cost, cost);
         }
         self.stats.cost = self
             .stats

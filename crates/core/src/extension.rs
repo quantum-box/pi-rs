@@ -758,6 +758,10 @@ pub trait ToolHost: Send + Sync {
         Err("keyed custom messages are unavailable".into())
     }
     /// Scope a callback host to the extension being invoked.
+    #[doc(hidden)]
+    fn with_callback_lifetime(&self, _lifetime: CancellationToken) -> Option<Arc<dyn ToolHost>> {
+        None
+    }
     fn for_extension(&self, _extension_id: &str) -> Option<Arc<dyn ToolHost>> {
         None
     }
@@ -4123,11 +4127,16 @@ async fn prepare_input_inner(
         let response = crate::sdk::scope_extension_callback(owner, async {
             match &host {
                 Some(host) => {
+                    let lifetime = CancellationToken::new();
+                    let _revoke = lifetime.clone().drop_guard();
+                    let scoped = host
+                        .with_callback_lifetime(lifetime)
+                        .unwrap_or_else(|| host.clone());
                     extension
                         .input_with_host(
                             &event,
                             states.get(extension.id()),
-                            crate::sdk::scope_callback_host(host.clone()),
+                            crate::sdk::scope_callback_host(scoped),
                         )
                         .await
                 }

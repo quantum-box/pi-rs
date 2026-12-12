@@ -9489,11 +9489,20 @@ pub(crate) fn queue_input(
         AgentInput::Enqueue { message, reply } => {
             return reply_to_control(queue_message(session, message, observer), reply);
         }
-        AgentInput::AppendUsage { record, run, reply } => {
+        AgentInput::AppendUsage {
+            record,
+            run,
+            callback,
+            reply,
+        } => {
             if reply.is_closed() {
                 return Ok(());
             }
-            if run.is_cancelled() {
+            if run.is_cancelled()
+                || callback
+                    .as_ref()
+                    .is_some_and(CancellationToken::is_cancelled)
+            {
                 let _ = reply.send(Err(Error::Cancelled));
                 return Ok(());
             }

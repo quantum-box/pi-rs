@@ -283,7 +283,7 @@ pub fn summary(path: &Path, session: &Session) -> SessionSummary {
             .saturating_add(operations.cache_write);
         summary.output_tokens = summary.output_tokens.saturating_add(operations.output);
         summary.total_tokens = summary.total_tokens.saturating_add(operations.total_tokens);
-        summary.cost += operations.cost.total;
+        summary.cost = pi_rs::add_reported_cost(summary.cost, operations.cost.total);
         summary.operation_usage = Some(operations);
     }
     summary
@@ -354,7 +354,7 @@ pub(super) fn usage_breakdown(session: &Session, summary: &SessionSummary) -> Ve
         });
         let total = &mut totals[index];
         total.tokens = total.tokens.saturating_add(tokens);
-        total.cost += cost;
+        total.cost = pi_rs::add_reported_cost(total.cost, cost);
     };
     for usage in session.billed_usage() {
         add(billed_model_key(session, usage.record, &summary_requests), usage.tokens, usage.cost.unwrap_or_default());

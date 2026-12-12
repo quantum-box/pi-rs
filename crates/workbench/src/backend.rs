@@ -1182,9 +1182,10 @@ async fn run_worker(
         .await;
     }
     super::startup_ready(&mut ready);
-    notify_session_lifecycle(
+    notify_startup_lifecycle(
         &args,
         &runtime,
+        &snapshot,
         LifecycleEvent::SessionStart {
             reason: startup_reason,
             previous_session_file,
@@ -1496,9 +1497,10 @@ async fn run_worker(
             refresh_snapshot(&snapshot, &args.open_session()?);
             if switched {
                 ui.refresh_themes(&base_theme_paths);
-                notify_session_lifecycle(
+                notify_startup_lifecycle(
                     &args,
                     &runtime,
+                    &snapshot,
                     LifecycleEvent::SessionStart {
                         reason: SessionStartReason::Resume,
                         previous_session_file: Some(previous_session),
@@ -2300,6 +2302,49 @@ fn pending_worker_run(session: &Session) -> Option<Uuid> {
         .pending_extension_boundary_run()
         .or_else(|| session.pending_before_agent_start_run())
         .or_else(|| session.pending_custom_trigger())
+}
+
+async fn notify_startup_lifecycle(
+    args: &Cli,
+    runtime: &runtime::Runtime,
+    snapshot: &Mutex<SessionSnapshot>,
+    event: LifecycleEvent,
+) {
+    if !runtime.registry.has_session_lifecycle_hooks() {
+        return;
+    }
+    let session = match Session::snapshot(&args.session) {
+        Ok(session) => session,
+        Err(error) => {
+            output(json!({"type":"error","message":error.to_string()}));
+            return;
+        }
+    };
+    if session.host_binding().is_some() {
+        return;
+    }
+    let session_id = session.session_id();
+    pi_rs::notify_session_start_with_usage(
+        &runtime.registry,
+        event,
+        &session.extension_states(),
+        args.tool_timeout(),
+        &mut |event| observe(event, args.trace),
+        args.terminal_managed_worker,
+        |usage| {
+            let mut journal = args.open_session().map_err(|error| error.to_string())?;
+            if journal.session_id() != session_id || journal.host_binding().is_some() {
+                return Err("session changed during the startup callback".into());
+            }
+            if snapshot.lock().expect("session snapshot").records.len() != journal.records().len() {
+                refresh_snapshot(snapshot, &journal);
+            }
+            let record = journal.append_usage(usage).map_err(|error| error.to_string())?.clone();
+            drop(journal);
+            observe_snapshot(pi_rs::Notification::Committed(&record), args.trace, snapshot);
+            Ok(())
+        },
+    ).await;
 }
 
 async fn notify_session_lifecycle(args: &Cli, runtime: &runtime::Runtime, event: LifecycleEvent) {
