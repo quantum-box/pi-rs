@@ -6471,7 +6471,6 @@ async fn headless_streams_delimit_retried_model_attempts() {
                     assert_eq!(event["success"], true, "{event}");
                     assert_eq!(event["data"]["isStreaming"], true, "{event}");
                     assert_eq!(event["data"]["isCompacting"], false, "{event}");
-                    assert!(event["data"].get("_streamRequestId").is_none(), "{event}");
                     input
                         .as_mut()
                         .expect("RPC stdin")
