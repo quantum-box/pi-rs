@@ -1087,6 +1087,9 @@ impl Agent<'_> {
                 error: trigger_error.as_deref(),
             });
             if trigger_result.is_err() {
+                if result.is_ok() && matches!(&trigger_result, Err(Error::Cancelled)) {
+                    result = trigger_result;
+                }
                 break;
             }
         }
@@ -10628,6 +10631,56 @@ mod tree_tests {
                 }),
             ])))
         }
+    }
+
+    #[tokio::test]
+    async fn cancellation_of_a_chained_trigger_is_reported_to_the_caller() {
+        let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        for id in [first, second] {
+            session
+                .append(Event::CustomMessageQueued {
+                    input: crate::QueuedCustomMessage {
+                        id,
+                        delivery: crate::CustomMessageDelivery::TriggerTurn,
+                        message: crate::CustomMessage {
+                            custom_type: "fixture".into(),
+                            content: crate::ContextContent::Text("triggered".into()),
+                            display: false,
+                            details: None,
+                        },
+                    },
+                })
+                .unwrap();
+        }
+        let model = TurnModel(Default::default());
+        let registry = Registry::default();
+        let agent = Agent {
+            model: &model,
+            model_name: "fixture",
+            registry: &registry,
+            system_prompt: "",
+            limits: Limits::default(),
+        };
+        let (_sender, mut input) = mpsc::channel::<String>(1);
+        let cancel = CancellationToken::new();
+        let result = agent
+            .run_correlated(
+                &mut session,
+                first,
+                None,
+                &mut input,
+                &cancel,
+                &mut |event| {
+                    if matches!(event, Notification::RunStarted { run_id } if run_id == second) {
+                        cancel.cancel();
+                    }
+                },
+            )
+            .await;
+        assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+        assert_eq!(model.0.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

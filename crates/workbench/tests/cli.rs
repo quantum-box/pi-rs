@@ -15122,6 +15122,12 @@ else:
             &["handled prompt"][..],
             &["startup", "discovery", "input", "shutdown"][..],
         ),
+        (
+            "resume_trigger",
+            "json",
+            &["resume"][..],
+            &["startup", "discovery", "shutdown"][..],
+        ),
         ("rpc", "rpc", &[][..], &["startup", "discovery"][..]),
         ("rpc_recovery", "rpc", &[][..], &["discovery"][..]),
     ] {
@@ -15142,8 +15148,38 @@ else:
                 .unwrap();
             writeln!(file, "{}", serde_json::to_string(&marker).unwrap()).unwrap();
         }
+        let mut resumed_id = None;
+        if name == "resume_trigger" {
+            let session = Session::open(&path).unwrap();
+            let mut queued = session.records()[0].clone();
+            drop(session);
+            let id = uuid::Uuid::new_v4();
+            resumed_id = Some(id);
+            queued.id = 2;
+            queued.parent = Some(1);
+            queued.event = pi_rs::Event::CustomMessageQueued {
+                input: pi_rs::QueuedCustomMessage {
+                    id,
+                    delivery: pi_rs::CustomMessageDelivery::TriggerTurn,
+                    message: pi_rs::CustomMessage {
+                        custom_type: "fixture".into(),
+                        content: pi_rs::ContextContent::Text("resumed trigger".into()),
+                        display: false,
+                        details: None,
+                    },
+                },
+            };
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
+            writeln!(file, "{}", serde_json::to_string(&queued).unwrap()).unwrap();
+        }
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_pi"));
-        let server = if matches!(name, "command_then_run" | "input_then_run") {
+        let server = if matches!(
+            name,
+            "command_then_run" | "input_then_run" | "resume_trigger"
+        ) {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
             std::fs::write(
@@ -15156,8 +15192,10 @@ else:
             )
             .unwrap();
             command.args(["--provider", "fixture"]);
-            if name == "input_then_run" {
+            if matches!(name, "input_then_run" | "resume_trigger") {
                 command.args(["--model", "fixture"]);
+            }
+            if name == "input_then_run" {
                 command.env("PI_USAGE_FIXTURE_TRIGGER_INPUT", "1");
             }
             Some(std::thread::spawn(move || {
@@ -15265,7 +15303,7 @@ else:
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        if name == "input_then_run" {
+        if matches!(name, "input_then_run" | "resume_trigger") {
             assert!(events.iter().any(|event| event["type"] == "agent_start"));
             assert!(events.iter().any(|event| event["type"] == "agent_settled"
                 && event["aborted"].as_bool() == Some(false)));
@@ -15286,6 +15324,25 @@ else:
             String::from_utf8_lossy(&result.stderr)
         );
         let journal = Session::open_existing(&path).unwrap();
+        if let Some(id) = resumed_id {
+            assert!(journal.pending_custom_trigger().is_none());
+            assert!(
+                journal
+                    .records()
+                    .iter()
+                    .filter(|record| {
+                        matches!(
+                            record.event,
+                            pi_rs::Event::Run {
+                                state: pi_rs::RunState::Completed,
+                                ..
+                            }
+                        )
+                    })
+                    .map(|record| record.run_id)
+                    .eq([Some(id)])
+            );
+        }
         if name == "input_then_run" {
             assert!(journal.pending_custom_trigger().is_none());
             assert!(journal.records().iter().any(|record| {

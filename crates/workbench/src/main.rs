@@ -3434,7 +3434,9 @@ async fn execute(
             &args, &mut session, pi_rs::ResourceDiscoveryReason::Startup, &mut observer,
         )
         .await?;
-    run_pending_custom_trigger(&args, &runtime, &mut session, &mut observer).await?;
+    if !matches!(command, Command::Run { .. } | Command::Resume) {
+        run_pending_custom_trigger(&args, &runtime, &mut session, &mut observer).await?;
+    }
         if let Command::Extension { extension_id, command: extension_command, arguments } = &command {
             if let Some(run_id) = args.run_id
                 && session.records().iter().any(|record| record.run_id == Some(run_id))
@@ -3573,10 +3575,19 @@ async fn execute(
     };
     let mut initial_images = args.initial_images.clone();
     let mut last_answer = None;
-    let inputs = std::iter::once(input).chain(follow_up_prompts.into_iter().map(Some));
-    for (index, mut input) in inputs.enumerate() {
-        let mut images = std::mem::take(&mut initial_images);
-        let mut input_trigger = None;
+    let startup_trigger = pending_cli_trigger(&args, &session);
+    let supersedes_resume = input.is_none() && startup_trigger.is_some();
+    let startup = startup_trigger.map(|id| (None, None, Some(id)));
+    let prompts = std::iter::once(input).chain(follow_up_prompts.into_iter().map(Some))
+        .enumerate()
+        .filter(|(index, _)| !supersedes_resume || *index != 0)
+        .map(|(index, prompt)| (Some(index), prompt, None));
+    for (index, mut input, mut input_trigger) in startup.into_iter().chain(prompts) {
+        let mut images = if index == Some(0) {
+            std::mem::take(&mut initial_images)
+        } else {
+            Vec::new()
+        };
         let mut stream = (args.mode == Some(OutputMode::Json)).then(|| {
             if pi_style_invocation && !args.trace {
                 rpc_events::Stream::compact_json()
@@ -3614,10 +3625,10 @@ async fn execute(
         };
         let mut observer = |event: Notification<'_>| event_observer(pi_rs::AgentEvent::Notification(event));
         if let Some(prompt) = &mut input {
-            if index == 0 && skip_initial_prompt {
+            if index == Some(0) && skip_initial_prompt {
                 continue;
             }
-            if index == 0 && prompt.starts_with('/')
+            if index == Some(0) && prompt.starts_with('/')
                 && let Some(run_id) = args.run_id
                 && session.records().iter().any(|record| record.run_id == Some(run_id))
             {
@@ -3658,7 +3669,7 @@ async fn execute(
             }
         }
         let run_id = input_trigger.or_else(|| {
-            if index == 0 {
+            if index == Some(0) {
                 args.run_id.or_else(|| {
                     input.is_none().then(|| {
                         session.pending_extension_boundary_run()
@@ -3879,23 +3890,24 @@ fn observe_with_stream(event: Notification<'_>, trace: bool, json_stream: bool) 
     }
 }
 
+fn pending_cli_trigger(args: &Cli, session: &Session) -> Option<Uuid> {
+    if session.pending_extension_boundary_run().is_some()
+        || session.pending_before_agent_start_run().is_some()
+    {
+        return None;
+    }
+    session.pending_custom_trigger().filter(|id| args.run_id != Some(*id))
+}
+
 async fn run_pending_custom_trigger(
     args: &Cli,
     runtime: &runtime::Runtime,
     session: &mut Session,
     observer: &mut pi_rs::Observer<'_>,
 ) -> Result<()> {
-    if session.pending_extension_boundary_run().is_some()
-        || session.pending_before_agent_start_run().is_some()
-    {
-        return Ok(());
-    }
-    let Some(run_id) = session.pending_custom_trigger() else {
+    let Some(run_id) = pending_cli_trigger(args, session) else {
         return Ok(());
     };
-    if args.run_id == Some(run_id) {
-        return Ok(());
-    }
     let agent = runtime.agent(args, session);
     let (_sender, mut inputs) = mpsc::channel::<pi_rs::AgentInput>(32);
     let answer = agent
