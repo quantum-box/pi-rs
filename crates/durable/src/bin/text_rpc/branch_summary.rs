@@ -18,7 +18,7 @@ pub(super) async fn generate(
     options: Options,
     branch: &[SessionMessageEntry],
     cancel: &CancellationToken,
-) -> Result<Option<String>, String> {
+) -> Result<Option<pi_rs_core::TreeSummary>, String> {
     if branch.is_empty() {
         return Ok(None);
     }
@@ -52,7 +52,7 @@ pub(super) async fn generate(
         .unwrap_or(128_000),
     );
     request.max_output_tokens = request.max_output_tokens.min((capacity / 2).max(1) as u32);
-    let mut remaining = capacity
+    let remaining = capacity
         .saturating_sub(
             options
                 .reserve_tokens
@@ -64,22 +64,20 @@ pub(super) async fn generate(
             content: prompt.clone(),
         }))
         .saturating_sub(32);
-    let mut excerpts = Vec::new();
-    for entry in branch.iter().rev() {
-        let content = excerpt(entry);
-        let tokens = estimate_message_tokens(&Message::User {
-            content: content.clone(),
-        });
-        if tokens > remaining {
-            break;
+    let mut files = SummaryFiles::default();
+    for entry in branch {
+        if let Some(previous) = &entry.branch_summary {
+            files.inherit(previous)?;
         }
-        remaining -= tokens;
-        excerpts.push(content);
     }
-    if excerpts.is_empty() {
-        return Err("Abandoned branch does not fit the summary request".into());
-    }
-    excerpts.reverse();
+    let excerpts = fit_excerpts(
+        branch
+            .iter()
+            .rev()
+            .map(|entry| (&entry.message, excerpt(entry))),
+        remaining,
+        &mut files,
+    )?;
     request.messages.push(Message::User {
         content: format!(
             "<conversation>\n{}\n</conversation>\n\n{prompt}",
@@ -104,7 +102,38 @@ pub(super) async fn generate(
     {
         return Err("Branch summary reached the output token limit".into());
     }
-    Ok(Some(result.content))
+    files.finish(result.content, result.usage).map(Some)
+}
+
+// Match prepareBranchEntries in pi's branch-summarization.ts. Previous summary
+// details come from the whole branch. Direct calls are scanned newest first,
+// including the first message whose content does not fit the model budget.
+fn fit_excerpts<'a>(
+    newest_first: impl Iterator<Item = (&'a Message, String)>,
+    mut remaining: u64,
+    files: &mut SummaryFiles,
+) -> Result<Vec<String>, String> {
+    let mut excerpts = Vec::new();
+    for (message, content) in newest_first {
+        if let Message::Assistant { calls, .. } = message {
+            for call in calls {
+                files.include(call)?;
+            }
+        }
+        let tokens = estimate_message_tokens(&Message::User {
+            content: content.clone(),
+        });
+        if tokens > remaining {
+            break;
+        }
+        remaining -= tokens;
+        excerpts.push(content);
+    }
+    if excerpts.is_empty() {
+        return Err("Abandoned branch does not fit the summary request".into());
+    }
+    excerpts.reverse();
+    Ok(excerpts)
 }
 
 fn excerpt(entry: &SessionMessageEntry) -> String {
@@ -136,5 +165,230 @@ fn excerpt(entry: &SessionMessageEntry) -> String {
         }
         Message::System { content } => format!("System: {content}"),
         Message::Tool { .. } => String::new(),
+    }
+}
+
+/// Track declared tool paths, including files inherited from earlier model summaries.
+/// Hook details belong to the extension and are never interpreted as file operations.
+#[derive(Default)]
+struct SummaryFiles {
+    paths: std::collections::HashMap<String, bool>,
+    bytes: usize,
+}
+
+impl SummaryFiles {
+    fn record(&mut self, path: &str, modified: bool) -> Result<(), String> {
+        if path.is_empty() {
+            return Ok(());
+        }
+        if let Some(previous) = self.paths.get_mut(path) {
+            *previous |= modified;
+            return Ok(());
+        }
+        // Bound the accumulator even when many nested summaries overlap.
+        self.bytes = self.bytes.saturating_add(path.len()).saturating_add(1);
+        if self.bytes > 256 * 1024 {
+            return Err("Branch summary file list is too large".into());
+        }
+        self.paths.insert(path.to_owned(), modified);
+        Ok(())
+    }
+
+    fn inherit(
+        &mut self,
+        summary: &pi_rs_durable::runtime::SessionBranchSummary,
+    ) -> Result<(), String> {
+        let Some(details) = summary.details.as_ref().filter(|_| !summary.from_extension) else {
+            return Ok(());
+        };
+        for (key, modified) in [("readFiles", false), ("modifiedFiles", true)] {
+            if let Some(paths) = details[key].as_array() {
+                for path in paths.iter().filter_map(|p| p.as_str()) {
+                    self.record(path, modified)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn include(&mut self, call: &pi_rs_core::ToolCall) -> Result<(), String> {
+        let modified = match call.name.as_str() {
+            "read" => false,
+            "write" | "edit" => true,
+            _ => return Ok(()),
+        };
+        if let Ok(arguments) = pi_rs_core::parse_tool_arguments(&call.arguments)
+            && let Some(path) = arguments["path"].as_str()
+        {
+            self.record(path, modified)?;
+        }
+        Ok(())
+    }
+
+    fn finish(
+        self,
+        mut summary: String,
+        usage: Option<pi_rs_core::Usage>,
+    ) -> Result<pi_rs_core::TreeSummary, String> {
+        if summary.trim().is_empty() {
+            return Err("Invalid branch summary".into());
+        }
+        let mut read = Vec::new();
+        let mut modified = Vec::new();
+        for (path, changed) in self.paths {
+            if changed {
+                modified.push(path);
+            } else {
+                read.push(path);
+            }
+        }
+        for (tag, paths) in [("read-files", &mut read), ("modified-files", &mut modified)] {
+            if !paths.is_empty() {
+                // The upstream array sort compares UTF-16 code units.
+                paths.sort_unstable_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+                summary.push_str(&format!("\n\n<{tag}>\n{}\n</{tag}>", paths.join("\n")));
+            }
+        }
+        Ok(pi_rs_core::TreeSummary {
+            summary,
+            details: Some(serde_json::json!({"readFiles": read,"modifiedFiles":modified})),
+            usage,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pi_rs_core::ToolCall;
+    use pi_rs_durable::runtime::SessionBranchSummary;
+    use serde_json::json;
+    use uuid::Uuid;
+
+    #[test]
+    fn generated_summary_tracks_paths_without_consuming_extension_details() {
+        let previous = |from_extension, details| SessionBranchSummary {
+            id: Uuid::new_v4(),
+            from_id: Uuid::new_v4(),
+            summary: "earlier summary".into(),
+            from_extension,
+            details: Some(details),
+            usage: None,
+        };
+        let mut files = SummaryFiles::default();
+        files
+            .inherit(&previous(
+                true,
+                json!({"readFiles":["private"],"modifiedFiles":["opaque"]}),
+            ))
+            .unwrap();
+        files
+            .inherit(&previous(
+                false,
+                json!({"readFiles":["old","edit",false],"modifiedFiles":["from-parent"]}),
+            ))
+            .unwrap();
+        for (name, path) in [
+            ("write", "new"),
+            ("edit", "edit"),
+            ("read", "new"),
+            ("read", "from-parent"),
+            ("read", "old"),
+            ("read", "\u{e000}"),
+            ("read", "😀"),
+            ("read", ""),
+            ("other", "skip"),
+        ] {
+            files
+                .include(&ToolCall {
+                    id: "call".into(),
+                    name: name.into(),
+                    arguments: json!({"path":path}).to_string(),
+                })
+                .unwrap();
+        }
+        files
+            .include(&ToolCall {
+                id: "bad".into(),
+                name: "read".into(),
+                arguments: "{".into(),
+            })
+            .unwrap();
+        let result = files.finish("Summary".into(), None).unwrap();
+        assert_eq!(
+            result.details,
+            Some(
+                json!({"readFiles":["old","😀","\u{e000}"],"modifiedFiles":["edit","from-parent","new"]})
+            )
+        );
+        assert_eq!(
+            result.summary,
+            "Summary\n\n<read-files>\nold\n😀\n\u{e000}\n</read-files>\n\n<modified-files>\nedit\nfrom-parent\nnew\n</modified-files>"
+        );
+        assert!(result.usage.is_none());
+    }
+
+    #[test]
+    fn file_metadata_cannot_replace_an_empty_result_or_grow_without_bound() {
+        let mut files = SummaryFiles::default();
+        files.record("x", false).unwrap();
+        assert!(files.finish(" \n".into(), None).is_err());
+        assert!(
+            SummaryFiles::default()
+                .record(&"x".repeat(256 * 1024), false)
+                .is_err()
+        );
+        let empty = SummaryFiles::default()
+            .finish("No changes".into(), None)
+            .unwrap();
+        assert_eq!(empty.summary, "No changes");
+        assert_eq!(
+            empty.details,
+            Some(json!({"readFiles":[],"modifiedFiles":[]}))
+        );
+    }
+
+    #[test]
+    fn file_scan_matches_the_first_over_budget_message_and_inherits_older_summaries() {
+        let mut files = SummaryFiles::default();
+        files
+            .inherit(&SessionBranchSummary {
+                id: Uuid::new_v4(),
+                from_id: Uuid::new_v4(),
+                summary: "archived".into(),
+                from_extension: false,
+                details: Some(json!({"modifiedFiles":["inherited"]})),
+                usage: None,
+            })
+            .unwrap();
+        let call = |path: &str| Message::Assistant {
+            content: String::new(),
+            replay: None,
+            calls: vec![ToolCall {
+                id: "call".into(),
+                name: "read".into(),
+                arguments: json!({"path":path}).to_string(),
+            }],
+        };
+        let messages = [call("newest"), call("budget-boundary"), call("older")];
+        let budget = estimate_message_tokens(&Message::User {
+            content: "Fits".into(),
+        });
+        let excerpts = fit_excerpts(
+            messages.iter().zip([
+                "Fits".to_owned(),
+                "too large".repeat(1024),
+                "older".to_owned(),
+            ]),
+            budget,
+            &mut files,
+        )
+        .unwrap();
+        assert_eq!(excerpts, ["Fits"]);
+        let result = files.finish("Summary".into(), None).unwrap();
+        assert_eq!(
+            result.details,
+            Some(json!({"readFiles":["budget-boundary","newest"],"modifiedFiles":["inherited"]}))
+        );
     }
 }

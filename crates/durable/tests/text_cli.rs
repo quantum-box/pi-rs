@@ -773,7 +773,7 @@ fn coding_tool_calls_are_committed_and_reopened_through_rpc() {
                 assert!(request["tools"].as_array().is_none_or(Vec::is_empty));
                 vec![
                     json!({"type":"response.output_text.delta","output_index":0,"delta":"The fixture was read."}),
-                    json!({"type":"response.completed","response":{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"The fixture was read."}]}],"usage":{"input_tokens":1,"output_tokens":1}}}),
+                    json!({"type":"response.completed","response":{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"The fixture was read."}]}],"usage":{"input_tokens":17,"output_tokens":3}}}),
                 ]
             };
             let response = events
@@ -981,8 +981,21 @@ fn coding_tool_calls_are_committed_and_reopened_through_rpc() {
     ));
     let summary = &saved[0]["data"]["messages"][0];
     assert_eq!(summary["role"], "branchSummary");
-    assert_eq!(summary["content"][0]["text"], "The fixture was read.");
+    assert_eq!(
+        summary["content"][0]["text"],
+        "The fixture was read.\n\n<read-files>\nfixture.txt\nmissing.txt\n</read-files>"
+    );
     let nodes = saved[1]["data"]["entries"].as_array().unwrap();
+    let saved_summary = nodes.last().unwrap();
+    assert_eq!(saved_summary["usage"]["input"], 17);
+    assert_eq!(saved_summary["usage"]["output"], 3);
+    assert_eq!(saved_summary["usage"]["totalTokens"], 20);
+    assert_eq!(
+        saved_summary["details"],
+        json!({"readFiles":["fixture.txt","missing.txt"],"modifiedFiles":[]})
+    );
+    assert!(saved_summary.get("fromHook").is_none());
+    assert_eq!(saved_summary["summary"], summary["content"][0]["text"]);
     assert_eq!(nodes.last().unwrap()["type"], "branch_summary");
     assert_eq!(nodes.last().unwrap()["fromId"], *original_leaf);
     assert_eq!(nodes.last().unwrap()["parentId"], Value::Null);
@@ -995,6 +1008,23 @@ fn coding_tool_calls_are_committed_and_reopened_through_rpc() {
     assert_eq!(fork[0]["success"], true, "{fork:#?}");
     assert_ne!(fork[0]["data"]["sessionId"], id);
     assert_eq!(fork[0]["data"]["messages"][0], *summary);
+    let child = frames(rpc(
+        dir.path(),
+        &[
+            "--conversation",
+            fork[0]["data"]["sessionId"].as_str().unwrap(),
+        ],
+        &[json!({"type":"get_entries"})],
+    ));
+    let inherited = child[0]["data"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == saved_summary["id"])
+        .unwrap();
+    assert_eq!(inherited["details"], saved_summary["details"]);
+    assert_eq!(inherited["usage"], saved_summary["usage"]);
+    assert!(inherited.get("fromHook").is_none());
 
     let mut cancelled = spawn_rpc(dir.path(), &["--conversation", id]);
     let mut stdin = cancelled.stdin.take().unwrap();

@@ -306,7 +306,7 @@ pub(super) async fn run(
                 let pending = summary.take().unwrap();
                 let result = result.map_err(|error| error.to_string()).and_then(|(plan, result)| {
                     let (decision, generated) = result?;
-                    let draft = scheduler.finish_session_branch_summary_with_decision(plan, generated, decision)
+                    let draft = scheduler.finish_session_branch_summary_with_metadata(plan, generated, decision)
                         .map_err(|error| error.to_string())?
                         .as_ref().map(session_history::editor_draft);
                     session_switch(scheduler, model, id, draft)
@@ -367,7 +367,7 @@ struct SessionSwitch {
 
 type SummaryResult = (
     SessionBranchSummaryPlan,
-    Result<(pi_rs_core::TreeDecision, Option<String>), String>,
+    Result<(pi_rs_core::TreeDecision, Option<pi_rs_core::TreeSummary>), String>,
 );
 
 struct PendingSummary {

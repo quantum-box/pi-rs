@@ -1471,13 +1471,29 @@ fn session_branch_summary_reopens_at_proven_interior_cut_and_fences_stale_plan()
     let plan = h.plan_session_branch_summary(id, target).unwrap();
     assert_eq!(plan.messages().len(), 1);
     assert_eq!(plan.messages()[0].history.id, original);
-    h.set_session_name(id, "new name").unwrap();
+    let renamed = h.set_session_name(id, "new name").unwrap();
     assert!(
         h.finish_session_branch_summary(plan, Some("stale".into()))
             .is_err()
     );
     assert_eq!(h.conversation(id).unwrap().messages.len(), 3);
 
+    let position = h.session_entries_start(id).unwrap();
+    let before = h.session_tree(&position).unwrap();
+    assert_eq!(before.leaf_id, Some(renamed));
+    let plan = h.plan_session_branch_summary(id, target).unwrap();
+    let too_large = pi_rs_core::TreeSummary {
+        summary: "no partial move".into(),
+        details: Some(serde_json::json!({"readFiles":["\n".repeat(132*1024)]})),
+        usage: None,
+    };
+    assert!(matches!(
+        h.finish_session_branch_summary_with_metadata(plan,Some(too_large),Default::default()),
+        Err(Error::Invalid(reason)) if reason=="Branch summary details are too large"
+    ));
+    let after = h.session_entries_start(id).unwrap();
+    assert_eq!(after, position);
+    assert_eq!(h.session_tree(&after).unwrap(), before);
     let plan = h.plan_session_branch_summary(id, target).unwrap();
     let draft = h
         .finish_session_branch_summary(plan, Some("Useful details".into()))

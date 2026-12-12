@@ -11262,6 +11262,22 @@ impl Harness {
         generated: Option<String>,
         decision: pi_rs_core::TreeDecision,
     ) -> Result<Option<SessionMessageEntry>, Error> {
+        let generated = generated.map(|summary| pi_rs_core::TreeSummary {
+            summary,
+            details: None,
+            usage: None,
+        });
+        self.finish_session_branch_summary_with_metadata(plan, generated, decision)
+    }
+
+    /// Finish a model summary and its metadata against the frozen selection.
+    /// A supplied extension summary takes precedence over the model result.
+    pub fn finish_session_branch_summary_with_metadata(
+        &mut self,
+        plan: SessionBranchSummaryPlan,
+        generated: Option<pi_rs_core::TreeSummary>,
+        decision: pi_rs_core::TreeDecision,
+    ) -> Result<Option<SessionMessageEntry>, Error> {
         if decision.cancel {
             return Err(Error::WaitCancelled);
         }
@@ -11281,33 +11297,28 @@ impl Harness {
             ));
         }
 
-        let mut summary = None;
-        if let Some(extension) = decision.summary {
-            if serde_json::to_vec(&extension.details)?.len() > 256 * 1024 {
-                return Err(Error::Invalid(
-                    "Branch summary details are too large".into(),
-                ));
-            }
-            summary = Some((extension.summary, extension.details, extension.usage, true));
-        } else if let Some(text) = generated {
-            if plan.messages.is_empty() {
-                return Err(Error::Invalid("Invalid branch summary".into()));
-            }
-            summary = Some((text, None, None, false));
-        } else if !plan.messages.is_empty() {
+        let from_extension = decision.summary.is_some();
+        let needs_model = !plan.messages.is_empty();
+        if !from_extension && generated.is_some() != needs_model {
             return Err(Error::Invalid("Invalid branch summary".into()));
         }
-        let summary = match (plan.leaf, summary) {
-            (Some(from_id), Some((summary, details, usage, from_extension)))
-                if !summary.trim().is_empty() && summary.len() <= 256 * 1024 =>
+        let summary = match (plan.leaf, decision.summary.or(generated)) {
+            (Some(from_id), Some(generated))
+                if !generated.summary.trim().is_empty()
+                    && generated.summary.len() <= 256 * 1024 =>
             {
+                if serde_json::to_vec(&generated.details)?.len() > 256 * 1024 {
+                    return Err(Error::Invalid(
+                        "Branch summary details are too large".into(),
+                    ));
+                }
                 Some(SessionBranchSummary {
                     id: Uuid::new_v4(),
                     from_id,
-                    summary,
+                    summary: generated.summary,
                     from_extension,
-                    details,
-                    usage,
+                    details: generated.details,
+                    usage: generated.usage,
                 })
             }
             (_, None) => None,
@@ -26490,6 +26501,17 @@ impl Scheduler {
     ) -> Result<Option<SessionMessageEntry>, Error> {
         self.harness
             .finish_session_branch_summary_with_decision(plan, generated, decision)
+    }
+
+    /// Commit the generated summary together with its file details and token counts.
+    pub fn finish_session_branch_summary_with_metadata(
+        &mut self,
+        plan: SessionBranchSummaryPlan,
+        generated: Option<pi_rs_core::TreeSummary>,
+        decision: pi_rs_core::TreeDecision,
+    ) -> Result<Option<SessionMessageEntry>, Error> {
+        self.harness
+            .finish_session_branch_summary_with_metadata(plan, generated, decision)
     }
 
     pub fn active_branch_summaries(
