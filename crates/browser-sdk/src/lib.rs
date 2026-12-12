@@ -1,12 +1,12 @@
 //! Browser host for the pi-rs agent. See the browser SDK documentation for its gateway protocol.
 #![cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use futures_util::{StreamExt, stream};
-use js_sys::{Function, Object, Reflect, Uint8Array};
+use js_sys::{Array, Function, JsString, Object, Reflect};
 use pi_rs_browser_fetch::browser::BrowserFetch;
 use pi_rs_core::{
-    AgentSession, BranchSummaryOptions, Error, Event, Extension, ForkPosition, Limits, Model,
-    ModelEvent, ModelRequest, ModelStream, Outcome, Record, Session, SessionBuilder,
-    SessionControl, SessionStore, Tool, ToolCall, ToolContext, ToolSpec, TreeNavigationOptions,
+    AgentSession, BranchSummaryOptions, Error, Event, Extension, ForkPosition, ImageContent,
+    Limits, Model, ModelEvent, ModelRequest, ModelStream, Outcome, Record, Session, SessionBuilder,
+    SessionControl, SessionStore, Tool, ToolContext, ToolSpec, TreeNavigationOptions,
 };
 use serde::Serialize;
 use std::{
@@ -17,6 +17,10 @@ use std::{
 use tokio::sync::mpsc;
 use wasm_bindgen::{JsCast, prelude::*};
 use wasm_bindgen_futures::{JsFuture, future_to_promise, spawn_local};
+
+mod events;
+mod gateway_protocol;
+mod host_tools;
 
 // Web Locks holds an exclusive session owner across tabs and releases it on close.
 #[wasm_bindgen(inline_js = r#"
@@ -134,6 +138,7 @@ impl Tool for AddTool {
 struct Gateway {
     endpoint: String,
     bearer: String,
+    fetch: Option<Function>,
 }
 #[async_trait::async_trait]
 impl Model for Gateway {
@@ -141,6 +146,7 @@ impl Model for Gateway {
         let body = serde_json::to_string(&request)?;
         let endpoint = self.endpoint.clone();
         let bearer = self.bearer.clone();
+        let fetch_impl = self.fetch.clone();
         let (tx, rx) = mpsc::channel::<pi_rs_core::Result<ModelEvent>>(8);
         spawn_local(async move {
             let headers = Object::new();
@@ -173,48 +179,17 @@ impl Model for Gateway {
                 }
             };
             let work = async {
-                fetch
-                    .open()
-                    .await
-                    .map_err(|_| Error::Model("gateway request failed".into()))?;
-                let mut bytes = Vec::new();
-                loop {
-                    let chunk = fetch
-                        .read()
-                        .await
-                        .map_err(|_| Error::Model("gateway stream failed".into()))?;
-                    if chunk.is_undefined() {
-                        break;
-                    }
-                    bytes.extend_from_slice(&Uint8Array::new(&chunk).to_vec());
+                match &fetch_impl {
+                    Some(fetch_impl) => fetch.open_with_fetch(fetch_impl).await,
+                    None => fetch.open().await,
                 }
-                let response: serde_json::Value = serde_json::from_slice(&bytes)
-                    .map_err(|_| Error::Model("invalid gateway response".into()))?;
-                let text = response
-                    .get("text")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_owned();
-                let calls: Vec<ToolCall> = match response.get("calls") {
-                    Some(calls) => serde_json::from_value(calls.clone())
-                        .map_err(|_| Error::Model("invalid gateway tool calls".into()))?,
-                    None => vec![],
-                };
-                if response.get("text").and_then(|v| v.as_str()).is_none() && calls.is_empty() {
-                    return Err(Error::Model(
-                        "gateway response has no text or tool calls".into(),
-                    ));
-                }
-                Ok((text, calls))
+                .map_err(|_| Error::Model("gateway request failed".into()))?;
+                gateway_protocol::read_response(&fetch, &tx).await
             };
             let result = tokio::select! { result = work => result, _ = tx.closed() => { fetch.cancel(); return; } };
             match result {
-                Ok((text, calls)) => {
-                    if tx.send(Ok(ModelEvent::Text(text))).await.is_ok() {
-                        let _ = tx
-                            .send(Ok(ModelEvent::Complete { calls, usage: None }))
-                            .await;
-                    }
+                Ok(complete) => {
+                    let _ = tx.send(Ok(complete)).await;
                 }
                 Err(error) => {
                     let _ = tx.send(Err(error)).await;
@@ -226,6 +201,66 @@ impl Model for Gateway {
         })
         .boxed())
     }
+}
+
+#[wasm_bindgen(typescript_custom_section)]
+const IMAGE_TYPES: &str = r#"
+export interface BrowserImage {
+    type?: 'image';
+    mimeType: string;
+    data: string;
+}
+"#;
+
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(typescript_type = "readonly BrowserImage[]")]
+    pub type BrowserImages;
+}
+
+fn parse_images(images: &BrowserImages) -> Result<Vec<ImageContent>, JsValue> {
+    // The Fetch request has an 8 MiB limit. Check a lower bound before
+    // copying strings out of JavaScript. The agent checks the exact event size.
+    const MAX_BYTES: u32 = 8 * 1024 * 1024;
+    const IMAGE_OBJECT_BYTES: u32 = r#"{"data":"","mimeType":""}"#.len() as u32;
+
+    let invalid = || js_error("invalid image attachments");
+    let value: &JsValue = images.as_ref();
+    let array: &Array = value.dyn_ref().ok_or_else(invalid)?;
+    let data_key = JsValue::from_str("data");
+    let mime_type_key = JsValue::from_str("mimeType");
+    let read_string = |value: &JsValue, key: &JsValue| {
+        Reflect::get(value, key)
+            .and_then(|value| value.dyn_into::<JsString>())
+            .map_err(|_| invalid())
+    };
+    let mut attachments = Vec::new();
+    let mut bytes = 0_u32;
+    for index in 0..array.length() {
+        let image = Reflect::get_u32(array, index).map_err(|_| invalid())?;
+        let data = read_string(&image, &data_key)?;
+        let mime_type = read_string(&image, &mime_type_key)?;
+        bytes = bytes
+            .saturating_add(IMAGE_OBJECT_BYTES)
+            .saturating_add(data.length())
+            .saturating_add(mime_type.length());
+        if bytes > MAX_BYTES {
+            return Err(js_error("image attachments exceed size limit"));
+        }
+        attachments.push((data, mime_type));
+    }
+    Ok(attachments
+        .into_iter()
+        .map(|(data, mime_type)| ImageContent {
+            data: data.into(),
+            mime_type: mime_type.into(),
+        })
+        .collect())
+}
+
+struct Prompt {
+    text: String,
+    images: Vec<ImageContent>,
 }
 
 #[wasm_bindgen]
@@ -271,8 +306,15 @@ struct TreeSummaryResult {
     summary_entry_id: Option<String>,
 }
 
+enum ToolRegistration {
+    None,
+    Demo,
+    Host(host_tools::HostTools),
+}
+
 enum SessionOperation {
     Prompt(String),
+    PromptWithImages(Prompt),
     Resume,
     NavigateTree(u64),
     SummarizeTree {
@@ -301,7 +343,59 @@ impl BrowserSession {
         bearer: String,
         timeout_ms: u32,
     ) -> Result<BrowserSession, JsValue> {
-        Self::open_inner(key, endpoint, model, bearer, timeout_ms, false).await
+        Self::open_inner(
+            key,
+            endpoint,
+            model,
+            bearer,
+            timeout_ms,
+            ToolRegistration::None,
+            None,
+        )
+        .await
+    }
+    /// Opens a persisted session using a Fetch implementation scoped to this session.
+    pub async fn open_with_fetch(
+        key: String,
+        endpoint: String,
+        model: String,
+        bearer: String,
+        timeout_ms: u32,
+        fetch: Function,
+    ) -> Result<BrowserSession, JsValue> {
+        Self::open_inner(
+            key,
+            endpoint,
+            model,
+            bearer,
+            timeout_ms,
+            ToolRegistration::None,
+            Some(fetch),
+        )
+        .await
+    }
+    /// Opens a session with explicitly registered tool callbacks from the browser host.
+    pub async fn open_with_tools(
+        key: String,
+        endpoint: String,
+        model: String,
+        bearer: String,
+        timeout_ms: u32,
+        tools: host_tools::BrowserToolList,
+        fetch: Option<Function>,
+    ) -> Result<BrowserSession, JsValue> {
+        let tools = host_tools::HostTools::parse(&tools)
+            .ok_or_else(host_tools::HostTools::registration_error)?;
+        Self::open_inner(
+            key,
+            endpoint,
+            model,
+            bearer,
+            timeout_ms,
+            ToolRegistration::Host(tools),
+            fetch,
+        )
+        .await
     }
     /// Opens a demonstration session with a built-in, side-effect-free addition tool.
     pub async fn open_demo(
@@ -311,10 +405,48 @@ impl BrowserSession {
         bearer: String,
         timeout_ms: u32,
     ) -> Result<BrowserSession, JsValue> {
-        Self::open_inner(key, endpoint, model, bearer, timeout_ms, true).await
+        Self::open_inner(
+            key,
+            endpoint,
+            model,
+            bearer,
+            timeout_ms,
+            ToolRegistration::Demo,
+            None,
+        )
+        .await
+    }
+    /// Opens a demonstration session using a Fetch implementation scoped to this session.
+    pub async fn open_demo_with_fetch(
+        key: String,
+        endpoint: String,
+        model: String,
+        bearer: String,
+        timeout_ms: u32,
+        fetch: Function,
+    ) -> Result<BrowserSession, JsValue> {
+        Self::open_inner(
+            key,
+            endpoint,
+            model,
+            bearer,
+            timeout_ms,
+            ToolRegistration::Demo,
+            Some(fetch),
+        )
+        .await
     }
     pub fn prompt(&self, input: String) -> js_sys::Promise {
         self.run_operation(SessionOperation::Prompt(input))
+    }
+    /// Submit text and base64 image attachments as one user message.
+    pub fn prompt_with_images(&self, text: String, images: &BrowserImages) -> js_sys::Promise {
+        match parse_images(images) {
+            Ok(images) => {
+                self.run_operation(SessionOperation::PromptWithImages(Prompt { text, images }))
+            }
+            Err(error) => js_sys::Promise::reject(&error),
+        }
     }
     /// Resume a previously interrupted or settled session without adding input.
     pub fn resume(&self) -> js_sys::Promise {
@@ -326,6 +458,51 @@ impl BrowserSession {
             .set(self.inner.cancel_sequence.get().wrapping_add(1));
         self.inner.control.abort();
     }
+    /// Record an authoritative outcome for an uncertain host tool dispatch.
+    pub fn reconcile_tool(
+        &self,
+        operation_id: JsString,
+        succeeded: bool,
+        evidence: JsString,
+    ) -> Result<(), JsValue> {
+        let operation_id = host_tools::copy_string(operation_id, &mut 36)
+            .and_then(|id| id.parse().ok())
+            .ok_or_else(|| js_error("invalid tool operation ID"))?;
+        let evidence = host_tools::copy_string(evidence, &mut (16 * 1024))
+            .filter(|text| !text.trim().is_empty())
+            .ok_or_else(|| {
+                js_error("reconciliation requires authoritative evidence of at most 16 KiB")
+            })?;
+        let mut slot = self.inner.session.borrow_mut();
+        let session = slot
+            .as_mut()
+            .ok_or_else(|| js_error("session busy or closed"))?;
+        let host_operation = session
+            .journal()
+            .map_err(js_core_error)?
+            .operations()
+            .iter()
+            .any(|(invocation, _)| {
+                invocation.operation_id == operation_id
+                    && session
+                        .registered_tool(&invocation.call.name)
+                        .is_some_and(|tool| tool.extension_id == host_tools::EXTENSION_ID)
+            });
+        if !host_operation {
+            return Err(js_error(
+                "no matching browser host tool operation on the active branch",
+            ));
+        }
+        let outcome = if succeeded {
+            Outcome::Succeeded(evidence)
+        } else {
+            Outcome::Failed(evidence)
+        };
+        session
+            .reconcile_tool(operation_id, outcome)
+            .map_err(js_core_error)
+    }
+
     /// Close an idle session and wait for its cross-tab lock to be released.
     pub fn close(&self) -> js_sys::Promise {
         if let Some(promise) = self.inner.close_promise.borrow().clone() {
@@ -350,6 +527,16 @@ impl BrowserSession {
         *self.inner.close_promise.borrow_mut() = Some(promise.clone());
         promise
     }
+    /// Listen for future presentation events. Call the returned function to unsubscribe.
+    pub fn subscribe(&self, listener: &events::BrowserEventListener) -> Result<Function, JsValue> {
+        let slot = self.inner.session.borrow();
+        let session = slot
+            .as_ref()
+            .ok_or_else(|| js_error("session busy or closed"))?;
+        let listener: &Function = listener.unchecked_ref();
+        Ok(events::subscribe(session, listener.clone()))
+    }
+
     pub fn messages(&self) -> Result<String, JsValue> {
         let slot = self.inner.session.borrow();
         let session = slot.as_ref().ok_or_else(|| js_error("session busy"))?;
@@ -455,29 +642,40 @@ impl BrowserSession {
         model: String,
         bearer: String,
         timeout_ms: u32,
-        demo_tool: bool,
+        tools: ToolRegistration,
+        fetch: Option<Function>,
     ) -> Result<BrowserSession, JsValue> {
         let storage_key = storage_key(&key)?;
         let release = lock_session(&storage_key).await?;
         let result = (|| {
-            let journal = Session::with_store(LocalStore {
-                key: storage_key,
-                records: Vec::new(),
-            })
-            .map_err(|e| js_error(&e.to_string()))?;
             let mut limits = Limits::default();
             if timeout_ms != 0 {
                 limits.model_timeout = std::time::Duration::from_millis(timeout_ms.into());
             }
-            let mut builder =
-                SessionBuilder::new(Arc::new(Gateway { endpoint, bearer }), model.clone())
-                    .limits(limits);
-            if demo_tool {
-                builder = builder.system_prompt("You are a browser demo assistant. The only available tool adds two numbers. You cannot access files, a shell, or the network.");
-                builder = builder
+            let mut builder = SessionBuilder::new(
+                Arc::new(Gateway {
+                    endpoint,
+                    bearer,
+                    fetch,
+                }),
+                model,
+            )
+            .limits(limits);
+            builder = match tools {
+                ToolRegistration::None => builder,
+                ToolRegistration::Demo => builder
+                    .system_prompt("You are a browser demo assistant. The only available tool adds two numbers. You cannot access files, a shell, or the network.")
                     .extension(Arc::new(BrowserTools))
-                    .map_err(|e| js_error(&e.to_string()))?;
-            }
+                    .map_err(js_core_error)?,
+                ToolRegistration::Host(tools) => builder
+                    .extension(Arc::new(tools))
+                    .map_err(|_| host_tools::HostTools::registration_error())?,
+            };
+            let journal = Session::with_store(LocalStore {
+                key: storage_key,
+                records: Vec::new(),
+            })
+            .map_err(js_core_error)?;
             let session = builder
                 .build(journal)
                 .map_err(|e| js_error(&e.to_string()))?;
@@ -514,6 +712,20 @@ impl BrowserSession {
             let result = match operation {
                 SessionOperation::Prompt(input) => session
                     .prompt(input)
+                    .await
+                    .map(JsValue::from)
+                    .map_err(js_core_error),
+                SessionOperation::PromptWithImages(Prompt { text, images })
+                    if images.is_empty() =>
+                {
+                    session
+                        .prompt(text)
+                        .await
+                        .map(JsValue::from)
+                        .map_err(js_core_error)
+                }
+                SessionOperation::PromptWithImages(Prompt { text, images }) => session
+                    .prompt_with_images(text, images)
                     .await
                     .map(JsValue::from)
                     .map_err(js_core_error),

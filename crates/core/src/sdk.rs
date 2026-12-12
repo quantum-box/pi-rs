@@ -146,6 +146,8 @@ tokio::task_local! {
 // One scope covers one SDK operation. Its drop also runs when the operation
 // is abandoned during a provider call, a retry wait, or an extension hook.
 struct CompactionPublication {
+    status: crate::agent::CompactionStatus,
+    manual_activity: Option<crate::agent::CompactionActivity>,
     sender: broadcast::WeakSender<Arc<CompactionEvent>>,
     active: Option<crate::CompactionTrigger>,
     committed: Option<Box<SdkCompactionResult>>,
@@ -190,6 +192,7 @@ impl CompactionPublication {
 
 impl Drop for CompactionPublication {
     fn drop(&mut self) {
+        drop(self.manual_activity.take());
         let Some(reason) = self.active else {
             return;
         };
@@ -206,14 +209,22 @@ impl Drop for CompactionPublication {
     }
 }
 
-pub(crate) fn publish_compaction_event(event: impl FnOnce() -> CompactionEvent) {
-    let _ = COMPACTION_EVENTS.try_with(|state| state.borrow_mut().publish(event));
+fn with_compaction_publication(session: &Session, update: impl FnOnce(&mut CompactionPublication)) {
+    let _ = COMPACTION_EVENTS.try_with(|state| {
+        let mut state = state.borrow_mut();
+        if state.status.same_session(&session.compaction_status) {
+            update(&mut state);
+        }
+    });
+}
+
+pub(crate) fn publish_compaction_event(session: &Session, event: impl FnOnce() -> CompactionEvent) {
+    with_compaction_publication(session, |state| state.publish(event));
 }
 
 // Keep the committed result across the asynchronous SessionCompact callbacks.
 pub(crate) fn capture_committed_compaction(session: &Session, entry: &Record) {
-    let _ = COMPACTION_EVENTS.try_with(|state| {
-        let mut state = state.borrow_mut();
+    with_compaction_publication(session, |state| {
         if state.active.is_some() {
             state.committed = Some(Box::new(SdkCompactionResult {
                 entry: entry.clone(),
@@ -228,10 +239,11 @@ pub(crate) fn capture_committed_compaction(session: &Session, entry: &Record) {
 }
 
 pub(crate) fn publish_compaction_update(
+    session: &Session,
     reason: crate::CompactionTrigger,
     update: &crate::AutoCompactionUpdate,
 ) {
-    publish_compaction_event(|| match update {
+    publish_compaction_event(session, || match update {
         crate::AutoCompactionUpdate::Started => CompactionEvent::Started { reason },
         crate::AutoCompactionUpdate::Completed {
             compaction_entry,
@@ -264,9 +276,19 @@ pub(crate) fn publish_compaction_update(
 
 struct ManualCompaction;
 
+pub(crate) fn finish_manual_compaction_activity(session: &Session) {
+    with_compaction_publication(session, |state| {
+        drop(state.manual_activity.take());
+    });
+}
+
 impl ManualCompaction {
-    fn start() -> Self {
+    fn start(journal: &Session) -> Self {
+        with_compaction_publication(journal, |state| {
+            state.manual_activity = Some(journal.compaction_status.begin());
+        });
         publish_compaction_update(
+            journal,
             crate::CompactionTrigger::Manual,
             &crate::AutoCompactionUpdate::Started,
         );
@@ -280,6 +302,7 @@ impl ManualCompaction {
         cancel: &CancellationToken,
         result: &Result<()>,
     ) {
+        finish_manual_compaction_activity(journal);
         let reason = crate::CompactionTrigger::Manual;
         match result {
             Ok(()) => {
@@ -288,7 +311,7 @@ impl ManualCompaction {
                     .rev()
                     .find(|record| matches!(record.event, crate::Event::Compacted { .. }))
                 {
-                    publish_compaction_event(|| CompactionEvent::Ended {
+                    publish_compaction_event(journal, || CompactionEvent::Ended {
                         reason,
                         result: Some(Box::new(SdkCompactionResult {
                             entry: entry.clone(),
@@ -306,7 +329,7 @@ impl ManualCompaction {
             }
             Err(error) => {
                 let aborted = cancel.is_cancelled() || matches!(error, Error::Cancelled);
-                publish_compaction_event(|| CompactionEvent::Ended {
+                publish_compaction_event(journal, || CompactionEvent::Ended {
                     reason,
                     result: None,
                     aborted,
@@ -351,6 +374,7 @@ pub enum ModelToolCallUpdate {
 }
 
 struct SessionEvents {
+    compaction_status: crate::agent::CompactionStatus,
     regular: broadcast::Sender<SessionEvent>,
     compaction: broadcast::WeakSender<Arc<CompactionEvent>>,
     // In-flight observers can outlive close. Only the session owns these senders.
@@ -364,6 +388,8 @@ impl SessionEvents {
         COMPACTION_EVENTS
             .scope(
                 RefCell::new(CompactionPublication {
+                    status: self.compaction_status.clone(),
+                    manual_activity: None,
                     sender: self.compaction.clone(),
                     active: None,
                     committed: None,
@@ -1325,6 +1351,7 @@ pub struct SessionControl {
     reload_active: Arc<Mutex<Option<CancellationToken>>>,
     shutdown: CancellationToken,
     auto_compaction: crate::AutoCompactionControl,
+    compaction_status: crate::agent::CompactionStatus,
     retry: crate::RetryControl,
     input_hooks: Arc<Mutex<InputHooks>>,
     input_order: Arc<InputAdmission>,
@@ -1477,22 +1504,41 @@ impl SessionControl {
             .unwrap_or_else(|| self.input_hooks.lock().expect("SDK input hooks").clone())
     }
 
+    /// Read the session's automatic retry settings without locking its journal.
+    pub fn retry_settings(&self) -> Result<crate::RetrySettings> {
+        self.with_retry_control(crate::RetryControl::settings)
+    }
+
     pub fn set_retry_settings(&self, settings: crate::RetrySettings) -> Result<()> {
-        let _guard = self.scoped_guard()?;
-        if self.input.is_closed() {
-            return Err(Error::Config("session is closed".into()));
-        }
-        self.retry.configure(settings);
-        Ok(())
+        self.with_retry_control(|retry| retry.configure(settings))
     }
+
+    /// Toggle automatic retries while preserving their configured limits and delay.
+    /// An already scheduled retry continues unless it is cancelled separately.
+    pub fn set_auto_retry_enabled(&self, enabled: bool) -> Result<()> {
+        self.with_retry_control(|retry| retry.set_enabled(enabled))
+    }
+
+    /// Whether an automatic retry is currently waiting in backoff.
+    pub fn is_retrying(&self) -> Result<bool> {
+        self.with_retry_control(crate::RetryControl::is_retrying)
+    }
+
     pub fn abort_retry(&self) -> Result<()> {
+        self.with_retry_control(crate::RetryControl::abort)
+    }
+
+    fn with_retry_control<T>(
+        &self,
+        operation: impl FnOnce(&crate::RetryControl) -> T,
+    ) -> Result<T> {
         let _guard = self.scoped_guard()?;
         if self.input.is_closed() {
             return Err(Error::Config("session is closed".into()));
         }
-        self.retry.abort();
-        Ok(())
+        Ok(operation(&self.retry))
     }
+
     pub fn set_auto_compaction_enabled(&self, enabled: bool) -> Result<()> {
         let _guard = self.scoped_guard()?;
         if self.input.is_closed() {
@@ -1509,6 +1555,19 @@ impl SessionControl {
         self.auto_compaction.set_token_settings(settings);
         Ok(())
     }
+
+    /// Whether the session is compacting or preparing a tree transition.
+    ///
+    /// This can be read while an operation holds the journal and does not
+    /// require subscribing to compaction events.
+    pub fn is_compacting(&self) -> Result<bool> {
+        let _guard = self.scoped_guard()?;
+        if self.input.is_closed() {
+            return Err(Error::Config("session is closed".into()));
+        }
+        Ok(self.compaction_status.is_compacting())
+    }
+
     pub async fn steer(&self, content: impl Into<String>) -> Result<Uuid> {
         self.enqueue(InputKind::Steer, content.into(), Vec::new())
             .await
@@ -2563,7 +2622,9 @@ impl SessionBuilder {
         let (assistant_content, _) = broadcast::channel(64);
         let (compaction_events, _) = broadcast::channel(32);
         let (model_tool_calls, _) = broadcast::channel(64);
+        let compaction_status = session.compaction_status.clone();
         let events = Arc::new(SessionEvents {
+            compaction_status: compaction_status.clone(),
             compaction: compaction_events.downgrade(),
             regular: broadcast::channel(64).0,
             tool_progress: tool_progress.downgrade(),
@@ -2625,6 +2686,7 @@ impl SessionBuilder {
                 reload_active: Arc::new(Mutex::new(None)),
                 shutdown: CancellationToken::new(),
                 auto_compaction,
+                compaction_status,
                 retry,
                 input_hooks,
                 input_order: Arc::new(InputAdmission::default()),
@@ -3022,6 +3084,16 @@ impl AgentSession {
     pub fn get_last_assistant_text(&self) -> Result<Option<String>> {
         Ok(self.journal()?.last_assistant_text())
     }
+    /// List fork choices in journal order across all branches.
+    ///
+    /// Each choice contains original user text and the entry ID to pass to
+    /// [Self::fork_with_hooks]. Image-only and empty messages are omitted.
+    /// Returns an error if the session is closed or its journal is busy.
+    pub fn fork_messages(&self) -> Result<Vec<crate::ForkMessage>> {
+        self.ensure_open()?;
+        self.journal()?.fork_messages()
+    }
+
     /// Usage and message counts across the complete durable session.
     pub fn statistics(&self) -> Result<crate::SessionStats> {
         Ok(self.journal()?.statistics())
@@ -4972,6 +5044,15 @@ impl AgentSession {
         self.emit_last()?;
         Ok(())
     }
+    /// Commit an authoritative tool outcome and notify subscribers.
+    pub fn reconcile_tool(&mut self, operation_id: Uuid, outcome: crate::Outcome) -> Result<()> {
+        self.ensure_open()?;
+        let mut journal = self.journal()?;
+        journal.reconcile(operation_id, outcome)?;
+        self.emit_last_record(&journal);
+        Ok(())
+    }
+
     /// Record a user shell result and notify subscribers without requesting a model turn.
     pub fn append_bash_execution(&mut self, execution: crate::BashExecution) -> Result<()> {
         self.ensure_open()?;
@@ -5832,7 +5913,7 @@ impl AgentSession {
         let first_record = journal.records().len();
         let result = events
             .with_compaction_events(async {
-                let progress = ManualCompaction::start();
+                let progress = ManualCompaction::start(&journal);
                 let result = agent
                     .compact_with_host_and_inputs(
                         &mut journal,
@@ -5894,7 +5975,7 @@ impl AgentSession {
         let first_record = journal.records().len();
         let result = events
             .with_compaction_events(async {
-                let progress = ManualCompaction::start();
+                let progress = ManualCompaction::start(&journal);
                 let result = match keep_turns {
                     Some(keep_turns) => {
                         agent
@@ -6059,10 +6140,13 @@ impl AgentSession {
     }
     fn emit_last(&self) -> Result<()> {
         let journal = self.journal()?;
+        self.emit_last_record(&journal);
+        Ok(())
+    }
+    fn emit_last_record(&self, journal: &Session) {
         if let (Some(events), Some(record)) = (&self.events, journal.records().last()) {
             emit(events, &Notification::Committed(record));
         }
-        Ok(())
     }
     fn refresh_input_hooks(&self) -> Result<()> {
         let journal = self.journal()?;
@@ -14057,6 +14141,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sdk_fork_messages_use_original_text_across_reopened_branches() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.jsonl");
+        let builder = || SessionBuilder::new(Arc::new(EchoModel(AtomicUsize::new(0))), "fork");
+        let session = builder().open(&path).unwrap();
+        let image = crate::ImageContent {
+            data: "aW1hZ2U=".into(),
+            mime_type: "image/png".into(),
+        };
+        let expected = {
+            let mut journal = session.journal().unwrap();
+            journal
+                .append_user_with_images("root".into(), vec![], None)
+                .unwrap();
+            let root = journal.head();
+            let first = journal
+                .append(crate::Event::User {
+                    content: "  ".into(),
+                    input_id: None,
+                })
+                .unwrap()
+                .id;
+            journal
+                .append_user_with_images(String::new(), vec![image.clone()], None)
+                .unwrap();
+            journal.checkout(root).unwrap();
+            journal
+                .append_user_with_images("second branch".into(), vec![image], None)
+                .unwrap();
+            let second = journal.head();
+            journal
+                .edit_context(second, Some(crate::ContextContent::Text("edited".into())))
+                .unwrap();
+            assert!(session.fork_messages().is_err());
+            [
+                crate::ForkMessage {
+                    entry_id: root,
+                    text: "root".into(),
+                },
+                crate::ForkMessage {
+                    entry_id: first,
+                    text: "  ".into(),
+                },
+                crate::ForkMessage {
+                    entry_id: second,
+                    text: "second branch".into(),
+                },
+            ]
+        };
+        drop(session);
+
+        let mut session = builder().open(&path).unwrap();
+        assert_eq!(session.fork_messages().unwrap(), expected);
+        assert_eq!(
+            serde_json::to_value(&expected[2]).unwrap(),
+            serde_json::json!({"entryId":expected[2].entry_id, "text":"second branch"})
+        );
+
+        let mut fork = session
+            .fork_with_hooks(expected[2].entry_id, crate::ForkPosition::Before, None)
+            .await
+            .unwrap();
+        assert_eq!(fork.fork_messages().unwrap().len(), 1);
+        assert_eq!(fork.fork_messages().unwrap()[0].text, "root");
+        assert_eq!(session.fork_messages().unwrap(), expected);
+        fork.close().await.unwrap();
+        session.close().await.unwrap();
+        assert!(session.fork_messages().is_err());
+    }
+
+    #[tokio::test]
     async fn sdk_session_stats_combine_all_branch_totals_with_current_context() {
         let mut session = SessionBuilder::new(
             Arc::new(StatisticsModel {
@@ -18840,6 +18995,69 @@ mod tests {
             )])))
         }
     }
+    #[tokio::test]
+    async fn sdk_controls_report_and_toggle_automatic_retry_during_backoff() {
+        let model = Arc::new(RetryOnceModel(AtomicUsize::new(0)));
+        let mut session = SessionBuilder::new(model.clone(), "fixture")
+            .in_memory()
+            .unwrap();
+        let control = session.controls();
+        control
+            .set_retry_settings(crate::RetrySettings {
+                enabled: false,
+                max_retries: 2,
+                base_delay_ms: 60_000,
+                max_agent_delay_ms: 80_000,
+            })
+            .unwrap();
+        assert!(!control.retry_settings().unwrap().enabled);
+        assert!(!control.is_retrying().unwrap());
+        control.set_auto_retry_enabled(true).unwrap();
+        assert!(control.retry_settings().unwrap().enabled);
+
+        let mut events = session.subscribe();
+        let (result, ()) = platform_time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::join!(session.prompt("retry from the host"), async {
+                loop {
+                    if let SessionEvent::Retry(crate::RetryEvent::Start {
+                        attempt,
+                        max_attempts,
+                        delay_ms,
+                        ..
+                    }) = events.recv().await.unwrap()
+                    {
+                        assert_eq!((attempt, max_attempts, delay_ms), (1, 2, 60_000));
+                        break;
+                    }
+                }
+                assert!(control.is_retrying().unwrap());
+                control.set_auto_retry_enabled(false).unwrap();
+                let settings = control.retry_settings().unwrap();
+                assert!(!settings.enabled);
+                assert_eq!(
+                    (
+                        settings.max_retries,
+                        settings.base_delay_ms,
+                        settings.max_agent_delay_ms
+                    ),
+                    (2, 60_000, 80_000)
+                );
+                assert!(control.is_retrying().unwrap());
+                control.abort_retry().unwrap();
+            })
+        })
+        .await
+        .expect("the host should cancel the backoff");
+        assert!(matches!(result, Err(Error::Cancelled)));
+        assert!(!control.is_retrying().unwrap());
+        assert_eq!(model.0.load(Ordering::SeqCst), 1);
+
+        session.close().await.unwrap();
+        assert!(control.is_retrying().is_err());
+        assert!(control.retry_settings().is_err());
+        assert!(control.set_auto_retry_enabled(true).is_err());
+    }
+
     struct PrepareRetryModel(AtomicUsize);
     #[async_trait::async_trait]
     impl Model for PrepareRetryModel {
