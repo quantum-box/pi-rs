@@ -282,6 +282,20 @@ pub enum Notification<'a> {
     },
 }
 
+tokio::task_local! {
+    static AGENT_ACTIVITY_CALLBACK: Box<dyn Fn(bool) + Send + Sync>;
+}
+
+/// Observe an agent run becoming active and entering its settled lifecycle hook.
+pub async fn with_agent_activity_callback<F: std::future::Future>(
+    callback: impl Fn(bool) + Send + Sync + 'static,
+    operation: F,
+) -> F::Output {
+    AGENT_ACTIVITY_CALLBACK
+        .scope(Box::new(callback), operation)
+        .await
+}
+
 pub type Observer<'a> = dyn for<'event> FnMut(Notification<'event>) + Send + 'a;
 
 /// An ordered agent notification or a provider reasoning item event.
@@ -921,6 +935,7 @@ impl Agent<'_> {
                 .and_then(|(_, limits)| limits.clone())
                 .unwrap_or_else(|| self.limits.clone()),
         };
+        let _ = AGENT_ACTIVITY_CALLBACK.try_with(|callback| callback(true));
         let mut result = branch_agent
             .run_turns(
                 session,
@@ -1019,6 +1034,7 @@ impl Agent<'_> {
                     .and_then(|(_, limits)| limits.clone())
                     .unwrap_or_else(|| self.limits.clone()),
             };
+            let _ = AGENT_ACTIVITY_CALLBACK.try_with(|callback| callback(true));
             let mut trigger_result = branch_agent
                 .run_turns(
                     session,
@@ -1366,6 +1382,7 @@ impl Agent<'_> {
                 state,
                 RunState::WaitingForOperation | RunState::WaitingForReconciliation
             ) {
+                let _ = AGENT_ACTIVITY_CALLBACK.try_with(|callback| callback(false));
                 crate::lifecycle::notify_idle_with_host(
                     self.registry,
                     session,

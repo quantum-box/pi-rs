@@ -361,6 +361,52 @@ async fn compaction_provenance_survives_concurrent_input_admission() {
 }
 
 #[tokio::test]
+async fn render_identities_distinguish_equal_messages_and_reset() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::open_paused(dir.path().join("db"), opts()).unwrap();
+    let id = h
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: "".into(),
+            max_output_tokens: 128,
+        })
+        .unwrap();
+    let cancel = CancellationToken::new();
+    h.submit_and_run(id, None, "same".into(), &cancel)
+        .await
+        .unwrap();
+    h.submit_and_run(id, None, "same".into(), &cancel)
+        .await
+        .unwrap();
+    let before = h.conversation(id).unwrap();
+    let ids = h.message_render_ids(&before).unwrap();
+    let same: Vec<_> = before
+        .messages
+        .iter()
+        .enumerate()
+        .filter_map(|(index, message)| {
+            matches!(message, Message::User { content } if content == "same")
+                .then_some(ids[index].unwrap())
+        })
+        .collect();
+    assert_eq!(same.len(), 2);
+    assert_ne!(same[0], same[1]);
+    h.reset(id, Some("same".into())).unwrap();
+    let after = h.conversation(id).unwrap();
+    let ids = h.message_render_ids(&after).unwrap();
+    let reset = after
+        .messages
+        .iter()
+        .enumerate()
+        .find_map(|(index, message)| {
+            matches!(message, Message::User { content } if content == "same")
+                .then_some(ids[index].unwrap())
+        })
+        .unwrap();
+    assert!(!same.contains(&reset));
+}
+
+#[tokio::test]
 async fn session_message_history_survives_compaction_and_exact_fork_cuts() {
     use pi_rs_durable::runtime::SessionMessageCursor;
 
@@ -381,6 +427,7 @@ async fn session_message_history_survives_compaction_and_exact_fork_cuts() {
     h.submit_and_run(root, None, "latest".into(), &cancel)
         .await
         .unwrap();
+    let name_entry = h.set_session_name(root, "  retained title  ").unwrap();
     let messages = h
         .view_positioned(root, NonZeroUsize::new(32).unwrap())
         .unwrap();
@@ -405,6 +452,7 @@ async fn session_message_history_survives_compaction_and_exact_fork_cuts() {
         .await
         .unwrap();
     let captured = h.session_messages_start(child).unwrap();
+    let captured_entries = h.session_entries_start(child).unwrap();
     h.submit_and_run(child, None, "outside capture".into(), &cancel)
         .await
         .unwrap();
@@ -447,6 +495,30 @@ async fn session_message_history_survives_compaction_and_exact_fork_cuts() {
     assert_eq!(users[users.len() - 2..], [(root, "latest"), (root, "old")]);
     assert!(!users.iter().any(|(_, text)| text.starts_with("outside")));
 
+    // The extended entry stream must preserve both the parent message history
+    // and session-name entries across the same compaction and fork boundary.
+    let mixed = h
+        .session_entries(&captured_entries, NonZeroUsize::new(64).unwrap())
+        .unwrap();
+    assert!(mixed.older.is_none());
+    assert!(mixed.entries.iter().any(|entry| entry.id() == old.id));
+    assert!(mixed.entries.iter().any(|entry| entry.id() == name_entry));
+    let named = h.fork_by_entry_id(child, name_entry).unwrap();
+    assert_eq!(
+        h.conversation(named).unwrap().session_name(),
+        Some("retained title")
+    );
+    assert!(
+        h.session_messages(
+            &h.session_messages_start(named).unwrap(),
+            NonZeroUsize::new(64).unwrap()
+        )
+        .unwrap()
+        .entries
+        .iter()
+        .any(|entry| entry.history.id == old.id)
+    );
+
     // The raw entry is inherited even though compaction removed it from the
     // child's model context. The new branch still cuts exactly at that entry.
     let historical = h.fork_by_entry_id(child, old.id).unwrap();
@@ -470,6 +542,7 @@ async fn compaction_retains_occurrence_provenance_across_reopen_and_fork() {
     let cancel = CancellationToken::new();
     let id;
     let original;
+    let render_id;
     {
         let mut h = Harness::open_paused(&path, opts()).unwrap();
         id = h
@@ -498,6 +571,14 @@ async fn compaction_retains_occurrence_provenance_across_reopen_and_fork() {
             .history
             .clone()
             .unwrap();
+        let before = h.conversation(id).unwrap();
+        let index = before
+            .messages
+            .iter()
+            .position(|message| matches!(message, Message::User { content } if content == "latest"))
+            .unwrap();
+        render_id =
+            h.message_render_ids(&before).unwrap()[index].expect("original render identity");
         assert!(h.request_compaction(id, 0).unwrap());
         h.resume(&cancel).await.unwrap();
     }
@@ -514,6 +595,16 @@ async fn compaction_retains_occurrence_provenance_across_reopen_and_fork() {
         .clone()
         .unwrap();
     assert_eq!(retained, original);
+    let compacted = h.conversation(id).unwrap();
+    let index = compacted
+        .messages
+        .iter()
+        .position(|message| matches!(message, Message::User { content } if content == "latest"))
+        .unwrap();
+    assert_eq!(
+        h.message_render_ids(&compacted).unwrap()[index],
+        Some(render_id)
+    );
     let retained_position = entries
         .iter()
         .find(|entry| matches!(&entry.message, Message::User { content } if content == "latest"))
@@ -535,6 +626,16 @@ async fn compaction_retains_occurrence_provenance_across_reopen_and_fork() {
     assert_eq!(parent.conversation, id);
     assert_eq!(parent.source, id);
     assert_eq!(parent.boundary, ForkBoundary::Observation);
+    let child_state = h.conversation(child).unwrap();
+    let index = child_state
+        .messages
+        .iter()
+        .position(|message| matches!(message, Message::User { content } if content == "latest"))
+        .unwrap();
+    assert_eq!(
+        h.message_render_ids(&child_state).unwrap()[index],
+        Some(render_id)
+    );
     let inherited = h
         .view_positioned(child, NonZeroUsize::new(100).unwrap())
         .unwrap()
@@ -4977,4 +5078,68 @@ async fn application_entry_fork_preserves_ordered_block_history_after_reopen() {
         h.conversation(child).unwrap().content_blocks[&0].blocks,
         blocks
     );
+}
+
+#[tokio::test]
+async fn session_equal_messages_keep_distinct_identity_across_reset_and_fork() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::open_paused(dir.path().join("db"), opts()).unwrap();
+    let root = h
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 128,
+        })
+        .unwrap();
+    let cancel = CancellationToken::new();
+    h.submit_and_run(root, None, "same".into(), &cancel)
+        .await
+        .unwrap();
+    h.submit_and_run(root, None, "same".into(), &cancel)
+        .await
+        .unwrap();
+    let entries = h
+        .view_positioned(root, NonZeroUsize::new(32).unwrap())
+        .unwrap()
+        .entries;
+    let ids: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| match &entry.message {
+            Message::User { content } if content == "same" => entry.history.as_ref().map(|h| h.id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ids.len(), 2);
+    assert_ne!(ids[0], ids[1]);
+    let child = h.fork(root).unwrap();
+    h.reset(child, Some("replacement".into())).unwrap();
+    let mut cursor = Some(h.session_messages_start(child).unwrap());
+    let mut found = Vec::new();
+    while let Some(position) = cursor {
+        let page = h.session_messages(&position, NonZeroUsize::MIN).unwrap();
+        found.extend(
+            page.entries
+                .into_iter()
+                .filter_map(|entry| match entry.message {
+                    Message::User { content } if content == "same" => Some(entry.history.id),
+                    _ => None,
+                }),
+        );
+        cursor = page.older;
+    }
+    assert_eq!(found, ids);
+    let historical = h.fork_by_entry_id(child, ids[1]).unwrap();
+    let cursor = h.session_messages_start(historical).unwrap();
+    let entries = h
+        .session_messages(&cursor, NonZeroUsize::new(32).unwrap())
+        .unwrap()
+        .entries;
+    let found: Vec<_> = entries
+        .into_iter()
+        .filter_map(|entry| match entry.message {
+            Message::User { content } if content == "same" => Some(entry.history.id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(found, vec![ids[1]]);
 }

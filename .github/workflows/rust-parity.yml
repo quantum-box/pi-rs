@@ -110,6 +110,19 @@ jobs:
             workspace+=(--exclude pi-rs-durable --exclude durable-store)
           fi
           cargo +1.89.0 test --locked "${workspace[@]}" --all-features
+      - name: Test Durable fork in a real terminal
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          cargo +1.89.0 build --locked -p pi-rs-durable --features text-cli --bin pi-rs-durable
+          export PI_RS_RUN_DURABLE_PTY=1
+          export PI_RS_TEST_DURABLE_BIN="$GITHUB_WORKSPACE/target/debug/pi-rs-durable"
+          cargo +1.89.0 test --locked -p pi-rs-workbench --test terminal -- --list |
+            grep -Fx 'durable_real_companion_tree_fork_preserves_regular_scrollback: test'
+          cargo +1.89.0 test --locked -p pi-rs-workbench --test terminal -- --exact durable_real_companion_tree_fork_preserves_regular_scrollback
+          cargo +1.89.0 test --locked -p pi-rs-workbench --test terminal -- --list |
+            grep -Fx 'durable_real_companion_tree_fork_preserves_image: test'
+          cargo +1.89.0 test --locked -p pi-rs-workbench --test terminal -- --exact durable_real_companion_tree_fork_preserves_image
       - name: Test native SDK host example
         run: |
           cargo +1.89.0 test --locked --example native_sdk_host
