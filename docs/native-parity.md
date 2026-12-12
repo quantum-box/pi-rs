@@ -7258,13 +7258,12 @@ and opens the selected repository in the same editable input. A separate
 confirmation starts the router download with `POST /models` and the exact
 model ID. The picker follows selected-model SSE events and polls catalog status.
 Catalog polls update the displayed progress when the router provides it.
-If an explicit model ID disappears, a single completed cache row can confirm
-the download when the repository matches exactly and only the letter case of
-the quantization differs. Requests and SSE events use the original model ID.
-The picker reloads the catalog on completion. For a bare repository ID, Workbench
-records existing quantizations before starting the download. If the bare ID
-disappears, a single new completed cache row for that repository can confirm
-completion.
+Workbench records the catalog before starting the download and reloads it on
+completion. If a bare repository ID disappears, a single new completed cache
+row for that repository can confirm completion. For an explicit quantization,
+the repository must match exactly and the tag can differ in letter case.
+Only a single matching cache entry that became complete after the request
+can confirm a missing ID. Requests and SSE events use the original model ID.
 Escape opens a stop confirmation for the current download. Workbench checks
 the exact model ID in a fresh catalog and sends `POST /models/unload` only
 while that row is `downloading`.

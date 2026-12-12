@@ -1802,11 +1802,12 @@ fn llama_hub_download_confirms_start_and_stop_and_refreshes_the_selected_target(
         );
 
         for (model, complete) in [("org/public-model:Q4_K_M", true), ("org/stop-model", false)] {
-            if !model.contains(':') {
-                let (socket, route, body) = next(&listener);
-                assert_eq!((route.as_str(), body), (get, None));
-                catalog(socket, Some(("org/public-model:Q4_K_M", "unloaded")));
-            }
+            let (socket, route, body) = next(&listener);
+            assert_eq!((route.as_str(), body), (get, None));
+            catalog(
+                socket,
+                (!complete).then_some(("org/public-model:Q4_K_M", "unloaded")),
+            );
             let mut watcher = next(&listener);
             let mut mutation = next(&listener);
             if watcher.1 == start {

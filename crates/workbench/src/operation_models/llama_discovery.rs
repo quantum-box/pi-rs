@@ -28,42 +28,36 @@ struct Models {
 }
 
 impl Models {
-    fn download_target(&self, id: &str) -> Option<&Model> {
-        if let Some(exact) = self.data.iter().find(|model| model.id == id) {
-            return Some(exact);
-        }
-        // llama.cpp uppercases the quantization when it lists a cached GGUF.
-        // Only a completed row can stand in for the submitted download ID.
-        let (repository, quantization) = id.split_once(':')?;
-        self.unique_completed_cache_row(|model| {
-            model.id.split_once(':').is_some_and(|(repo, tag)| {
-                repo == repository && !tag.is_empty() && tag.eq_ignore_ascii_case(quantization)
+    fn previous_quantizations(self, id: &str) -> BTreeSet<String> {
+        let explicit = id.contains(':');
+        self.data
+            .into_iter()
+            .filter(|model| {
+                model.matches_quantization(id)
+                    && (!explicit
+                        || (model.source.as_deref() == Some("cache")
+                            && !model.status.failed
+                            && model.download_complete()))
             })
-        })
+            .map(|model| model.id)
+            .collect()
     }
 
-    fn has_new_completed_quantization(
-        &self,
-        repository: &str,
-        previous: Option<&BTreeSet<String>>,
-    ) -> bool {
-        let Some(previous) = previous else {
+    fn has_new_completed_quantization(&self, id: &str, previous: &BTreeSet<String>) -> bool {
+        // An explicit tag may have been cached in another case before POST.
+        // Its continued presence cannot confirm this download.
+        if id.contains(':') && !previous.is_empty() {
             return false;
-        };
-        self.unique_completed_cache_row(|model| {
-            model.is_quantization_of(repository) && !previous.contains(&model.id)
-        })
-        .is_some()
-    }
-
-    fn unique_completed_cache_row(&self, matches: impl Fn(&Model) -> bool) -> Option<&Model> {
-        let mut candidates = self
-            .data
-            .iter()
-            .filter(|model| model.source.as_deref() == Some("cache") && matches(model));
-        let model = candidates.next()?;
-        (!model.status.failed && model.download_complete() && candidates.next().is_none())
-            .then_some(model)
+        }
+        let mut candidates = self.data.iter().filter(|model| {
+            model.source.as_deref() == Some("cache")
+                && model.matches_quantization(id)
+                && !previous.contains(&model.id)
+        });
+        candidates
+            .next()
+            .is_some_and(|model| !model.status.failed && model.download_complete())
+            && candidates.next().is_none()
     }
 }
 
@@ -114,10 +108,18 @@ impl Model {
         )
     }
 
-    fn is_quantization_of(&self, repository: &str) -> bool {
-        self.id
-            .split_once(':')
-            .is_some_and(|(repo, quantization)| repo == repository && !quantization.is_empty())
+    fn matches_quantization(&self, id: &str) -> bool {
+        let Some((repo, tag)) = self.id.split_once(':') else {
+            return false;
+        };
+        // llama.cpp uppercases the quantization when it lists a cached GGUF.
+        !tag.is_empty()
+            && match id.split_once(':') {
+                Some((repository, quantization)) => {
+                    repo == repository && tag.eq_ignore_ascii_case(quantization)
+                }
+                None => repo == id,
+            }
     }
 
     fn selectable(&self, autoload: bool) -> bool {
@@ -546,19 +548,7 @@ impl<'a> RouterModels<'a> {
     ) -> Result<DownloadOutcome> {
         // The start response does not include the resolved quantization. A
         // cached sibling present before POST is not evidence of completion.
-        let previous = if id.contains(':') {
-            None
-        } else {
-            Some(
-                self.list(timeout, false)
-                    .await?
-                    .data
-                    .into_iter()
-                    .filter(|model| model.is_quantization_of(id))
-                    .map(|model| model.id)
-                    .collect(),
-            )
-        };
+        let previous = self.list(timeout, false).await?.previous_quantizations(id);
         let (events, observed) = tokio::sync::watch::channel(DownloadEvents::default());
         let watcher = self.watch_model(id, |payload| {
             let terminal = match payload["event"].as_str() {
@@ -585,7 +575,7 @@ impl<'a> RouterModels<'a> {
                 loop {
                     let models = self.list(timeout, false).await?;
                     polls += 1;
-                    let target = models.download_target(id);
+                    let target = models.data.iter().find(|model| model.id == id);
                     let event = *observed.borrow();
                     let downloading =
                         target.is_some_and(|model| model.status.value == "downloading");
@@ -611,7 +601,7 @@ impl<'a> RouterModels<'a> {
                             }
                             _ => {}
                         }
-                    } else if models.has_new_completed_quantization(id, previous.as_ref()) {
+                    } else if models.has_new_completed_quantization(id, &previous) {
                         return Ok(DownloadOutcome::Downloaded);
                     }
                     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -625,7 +615,7 @@ impl<'a> RouterModels<'a> {
                     if result.is_err() {
                         return polling.await;
                     }
-                    tokio::time::timeout(timeout, self.pause_download(id, timeout, &observed, previous.as_ref()))
+                    tokio::time::timeout(timeout, self.pause_download(id, timeout, &observed, &previous))
                         .await
                         .map_err(|_| Error::Model("Timed out stopping the llama.cpp download".into()))?
                 }
@@ -644,10 +634,10 @@ impl<'a> RouterModels<'a> {
         id: &str,
         timeout: Duration,
         events: &tokio::sync::watch::Receiver<DownloadEvents>,
-        previous: Option<&BTreeSet<String>>,
+        previous: &BTreeSet<String>,
     ) -> Result<DownloadOutcome> {
         let models = self.list(timeout, false).await?;
-        let target = models.download_target(id);
+        let target = models.data.iter().find(|model| model.id == id);
         if let Some(outcome) = events.borrow().outcome(target)? {
             return Ok(outcome);
         }
@@ -671,7 +661,7 @@ impl<'a> RouterModels<'a> {
             .await?;
         loop {
             let models = self.list(timeout, false).await?;
-            let target = models.download_target(id);
+            let target = models.data.iter().find(|model| model.id == id);
             if let Some(outcome) = events.borrow().outcome(target)? {
                 return Ok(outcome);
             }
@@ -1107,6 +1097,7 @@ mod tests {
                     json!({"data":[sibling("Q4_K_M", "downloading")]}),
                 ),
                 (get, None, json!({"data":[sibling("Q4_K_M", "unloaded")]})),
+                (get, None, json!({"data":[sibling("Q4_K_M", "unloaded")]})),
             ] {
                 let (stream, request, body) = download_request(&listener).await;
                 assert_eq!((request.as_str(), body), (expected, expected_body));
@@ -1120,7 +1111,7 @@ mod tests {
         let previous = BTreeSet::from(["org/selected:Q8_0".into()]);
         for _ in 0..3 {
             let result = router
-                .pause_download("org/selected", TIMEOUT, &observed, Some(&previous))
+                .pause_download("org/selected", TIMEOUT, &observed, &previous)
                 .await;
             assert!(
                 matches!(result, Err(Error::Model(message)) if message.contains("exact model ID"))
@@ -1133,19 +1124,26 @@ mod tests {
             DownloadOutcome::Stopped,
         ] {
             let result = router
-                .pause_download("org/selected", TIMEOUT, &observed, Some(&previous))
+                .pause_download("org/selected", TIMEOUT, &observed, &previous)
                 .await
                 .unwrap();
             assert_eq!(result, expected);
         }
         let explicit = "org/selected:q4_k_m";
-        let result = router
-            .pause_download(explicit, TIMEOUT, &observed, None)
-            .await;
-        assert!(matches!(result, Err(Error::Model(message)) if message.contains("exact model ID")));
+        for before in [
+            BTreeSet::new(),
+            BTreeSet::from(["org/selected:Q4_K_M".into()]),
+        ] {
+            let result = router
+                .pause_download(explicit, TIMEOUT, &observed, &before)
+                .await;
+            assert!(
+                matches!(result, Err(Error::Model(message)) if message.contains("exact model ID"))
+            );
+        }
         assert_eq!(
             router
-                .pause_download(explicit, TIMEOUT, &observed, None)
+                .pause_download(explicit, TIMEOUT, &observed, &BTreeSet::new())
                 .await
                 .unwrap(),
             DownloadOutcome::Downloaded
@@ -1155,6 +1153,18 @@ mod tests {
 
     #[tokio::test]
     async fn incomplete_download_without_sse_never_completes() {
+        check_incomplete_download("org/selected", json!({"data":[]})).await;
+    }
+
+    #[tokio::test]
+    async fn unchanged_uppercase_cache_without_sse_never_confirms_a_new_download() {
+        let initial = json!({"data":[
+            {"id":"org/selected:Q4_K_M","source":"cache","status":{"value":"unloaded"}}
+        ]});
+        check_incomplete_download("org/selected:q4_k_m", initial).await;
+    }
+
+    async fn check_incomplete_download(id: &'static str, initial: Value) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let root =
             Url::parse(&format!("http://{}/router", listener.local_addr().unwrap())).unwrap();
@@ -1164,7 +1174,7 @@ mod tests {
                 (request.as_str(), body),
                 ("GET /router/models HTTP/1.1", None)
             );
-            download_reply(stream, "200 OK", &json!({"data":[]})).await;
+            download_reply(stream, "200 OK", &initial).await;
             let mut watch = download_request(&listener).await;
             let mut start = download_request(&listener).await;
             if watch.1.starts_with("POST ") {
@@ -1176,28 +1186,26 @@ mod tests {
             );
             assert_eq!(
                 (start.1.as_str(), start.2),
-                (
-                    "POST /router/models HTTP/1.1",
-                    Some(json!({"model":"org/selected"}))
-                )
+                ("POST /router/models HTTP/1.1", Some(json!({"model":id})))
             );
             download_reply(watch.0, "404 Not Found", &json!({})).await;
             download_reply(start.0, "200 OK", &json!({})).await;
-            for _ in 0..2 {
+            let incomplete = json!({"data":[
+                {"id":id,"status":{"value":"incomplete"}},
+                {"id":"org/other","status":{"value":"loaded"}}
+            ]});
+            let snapshots = if id.contains(':') {
+                vec![&initial, &initial, &incomplete]
+            } else {
+                vec![&incomplete, &incomplete]
+            };
+            for snapshot in snapshots {
                 let (stream, request, body) = download_request(&listener).await;
                 assert_eq!(
                     (request.as_str(), body),
                     ("GET /router/models HTTP/1.1", None)
                 );
-                download_reply(
-                    stream,
-                    "200 OK",
-                    &json!({"data":[
-                        {"id":"org/selected","status":{"value":"incomplete"}},
-                        {"id":"org/other","status":{"value":"loaded"}}
-                    ]}),
-                )
-                .await;
+                download_reply(stream, "200 OK", snapshot).await;
             }
         });
         let client = Client::builder().no_proxy().build().unwrap();
@@ -1205,8 +1213,8 @@ mod tests {
         let (_stop, stopped) = tokio::sync::oneshot::channel();
         let (progress, _updates) = tokio::sync::watch::channel(String::new());
         let result = tokio::time::timeout(
-            TIMEOUT,
-            router.download_and_wait("org/selected", TIMEOUT, stopped, &progress),
+            Duration::from_secs(5),
+            router.download_and_wait(id, TIMEOUT, stopped, &progress),
         )
         .await
         .unwrap()
@@ -1234,14 +1242,12 @@ mod tests {
                 "id":"org/selected:Q8_0","source":"cache","status":{"value":"unloaded"}
             });
             let initial = json!({"data":[sibling.clone()]});
-            if id == "org/selected" {
-                let (stream, request, body) = download_request(&listener).await;
-                assert_eq!(
-                    (request.as_str(), body),
-                    ("GET /router/models HTTP/1.1", None)
-                );
-                download_reply(stream, "200 OK", &initial).await;
-            }
+            let (stream, request, body) = download_request(&listener).await;
+            assert_eq!(
+                (request.as_str(), body),
+                ("GET /router/models HTTP/1.1", None)
+            );
+            download_reply(stream, "200 OK", &initial).await;
 
             let mut watch = download_request(&listener).await;
             let mut start = download_request(&listener).await;
@@ -1271,6 +1277,8 @@ mod tests {
             for snapshot in [
                 initial,
                 json!({"data":[sibling.clone(), {
+                    "id":"org/selected:Q4_K_M","source":"cache","status":{"value":"unloaded"}
+                }, {
                     "id":id,"source":"cache","status":{"value":"downloading"},
                     "progress":{"weights-1":{"done":10,"total":30},"weights-2":{"done":26,"total":70}}
                 }]}),
@@ -1321,18 +1329,23 @@ mod tests {
             ],
         ] {
             let models: Models = serde_json::from_value(json!({"data":data})).unwrap();
-            assert!(models.download_target(id).is_none());
+            assert!(!models.has_new_completed_quantization(id, &BTreeSet::new()));
         }
-        let models: Models = serde_json::from_value(json!({"data":[
-            complete, row(id, "cache", "downloading", false),
-        ]}))
-        .unwrap();
-        assert_eq!(models.download_target(id).unwrap().id, id);
         let models: Models = serde_json::from_value(json!({"data":[complete]})).unwrap();
-        assert_eq!(
-            models.download_target("org/selected:Q4_k_M").unwrap().id,
-            cached
-        );
+        assert!(models.has_new_completed_quantization("org/selected:Q4_k_M", &BTreeSet::new()));
+        for (initial, expected) in [
+            (complete, false),
+            (row("org/selected:Q4_k_M", "cache", "loaded", false), false),
+            (row(cached, "cache", "incomplete", false), true),
+            (row(cached, "cache", "downloading", false), true),
+            (row("org/selected:Q8_0", "cache", "unloaded", false), true),
+        ] {
+            let before: Models = serde_json::from_value(json!({"data":[initial]})).unwrap();
+            assert_eq!(
+                models.has_new_completed_quantization(id, &before.previous_quantizations(id)),
+                expected
+            );
+        }
     }
 
     #[test]
@@ -1381,10 +1394,9 @@ mod tests {
         ] {
             let models: Models = serde_json::from_value(json!({"data":data})).unwrap();
             assert_eq!(
-                models.has_new_completed_quantization("org/selected", Some(&previous)),
+                models.has_new_completed_quantization("org/selected", &previous),
                 expected
             );
-            assert!(!models.has_new_completed_quantization("org/selected:Q4_K_M", None));
         }
     }
 
