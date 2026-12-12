@@ -1458,7 +1458,17 @@ impl Agent<'_> {
                             replayed_reply = can_replay
                                 && !in_process_continuation
                                 && !session.records()[run_start..].iter().any(|record| {
-                                    matches!(record.event, Event::TurnEndBoundaryApplied { .. })
+                                    // Recovering a boundary or compacting an old
+                                    // answer is new work even if the text is saved.
+                                    matches!(
+                                        record.event,
+                                        Event::TurnEndBoundaryApplied { .. }
+                                            | Event::ModelRequested { .. }
+                                            | Event::Compacted { .. }
+                                    ) || matches!(
+                                        &record.event,
+                                        Event::SourceEntry { format, .. } if format == "pi-rs:silent-overflow"
+                                    )
                                 });
                             answer
                         }

@@ -1134,9 +1134,9 @@ defers the trigger's settlement until it reaches a terminal boundary.
 The Rust SDK's durable run IDs also support replay. A call that only returns
 a completed run's saved reply skips settlement publication, even when an
 idle `resume()` uses a fresh ID or a hook queues a next-turn message.
-A call that drives
-a queued follow-up or completes interrupted work under the same ID can
-publish a settlement.
+Processing a queued follow-up, finishing an interrupted turn, or running
+overflow compaction on a saved answer can publish a settlement. Returning
+the answer again without additional work emits no further notification.
 [Pi prompt and continuation boundary](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L2029-L2048)
 
 ### SDK compaction events
