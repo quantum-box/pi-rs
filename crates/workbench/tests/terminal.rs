@@ -10482,7 +10482,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
 
 fn edit_preview_model(
     edits: Vec<serde_json::Value>,
-    finish: bool,
+    edit_requests: usize,
 ) -> (String, std::thread::JoinHandle<()>) {
     use serde_json::json;
     let calls: Vec<_> = edits
@@ -10493,10 +10493,9 @@ fn edit_preview_model(
                "function":{"name":"edit","arguments":args.to_string()}})
         })
         .collect();
-    let mut replies = vec![(json!({"tool_calls":calls}), "tool_calls")];
-    if finish {
-        replies.push((json!({"content":"Edit fixture finished"}), "stop"));
-    }
+    let tool_calls = json!({"tool_calls":calls});
+    let mut replies = vec![(tool_calls, "tool_calls"); edit_requests];
+    replies.push((json!({"content":"Edit fixture finished"}), "stop"));
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let endpoint = format!(
@@ -10616,7 +10615,7 @@ print(json.dumps({"version":1,"response":{"Ok":result}}), flush=True)
                 json!({"path":"sample.txt","edits":{"oldText":"updated-value","newText":"final-value"}}),
                 json!({"path":"sample.txt","oldText":"missing-match","newText":"unused"}),
             ],
-            true,
+            1,
         );
         let mut command = edit_preview_command(&workspace, &endpoint);
         command
@@ -10750,45 +10749,47 @@ fn read_edit_preview_events(
 fn edit_preview_waits_for_the_matching_frame_and_cancellation_prevents_dispatch() {
     use serde_json::{Value, json};
 
-    for cancel in [false, true] {
-        let root = tempfile::tempdir().unwrap();
-        let session = root.path().join("session.jsonl");
-        let target = root.path().join("sample.txt");
-        std::fs::write(&target, "original-value\n").unwrap();
-        let (endpoint, server) = edit_preview_model(
-            vec![json!({"path":"sample.txt","oldText":"original-value","newText":"updated-value"})],
-            !cancel,
-        );
-        let mut child = Process(
-            edit_preview_command(root.path(), &endpoint)
-                .args([
-                    "--terminal-managed-worker",
-                    "--stdin-control",
-                    "--trace",
-                    "--session",
-                ])
-                .arg(&session)
-                .arg("serve")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap(),
-        );
-        let mut input = child.0.stdin.take().unwrap();
-        let (events, reader) = read_edit_preview_events(child.0.stdout.take().unwrap());
-        let mut send = |event: Value| {
-            writeln!(input, "{event}").unwrap();
-            input.flush().unwrap();
-        };
-        let receive = || {
-            events
-                .recv_timeout(Duration::from_secs(30))
-                .expect("worker event")
-        };
-        send(json!({"type":"prompt","message":"edit sample file"}));
+    let root = tempfile::tempdir().unwrap();
+    let session = root.path().join("session.jsonl");
+    let target = root.path().join("sample.txt");
+    std::fs::write(&target, "original-value\n").unwrap();
+    let (endpoint, server) = edit_preview_model(
+        vec![json!({"path":"sample.txt","oldText":"original-value","newText":"updated-value"})],
+        2,
+    );
+    let mut child = Process(
+        edit_preview_command(root.path(), &endpoint)
+            .args([
+                "--terminal-managed-worker",
+                "--stdin-control",
+                "--trace",
+                "--session",
+            ])
+            .arg(&session)
+            .arg("serve")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap(),
+    );
+    let mut input = child.0.stdin.take().unwrap();
+    let (events, reader) = read_edit_preview_events(child.0.stdout.take().unwrap());
+    let mut send = |event: Value| {
+        writeln!(input, "{event}").unwrap();
+        input.flush().unwrap();
+    };
+    let receive = || {
+        events
+            .recv_timeout(Duration::from_secs(30))
+            .expect("worker event")
+    };
+    let mut stale = json!(uuid::Uuid::new_v4());
+    for cancel in [true, false] {
+        send(json!({"type":"prompt","content":"edit sample file"}));
         let operation = loop {
             let event = receive();
+            assert_ne!(event["type"], "error", "{event}");
             assert_ne!(event["type"], "agent_settled", "{event}");
             assert_ne!(event["record"]["event"]["type"], "tool_started", "{event}");
             if event["type"] == "internal_edit_preview" {
@@ -10797,7 +10798,8 @@ fn edit_preview_waits_for_the_matching_frame_and_cancellation_prevents_dispatch(
                 break event["operationId"].clone();
             }
         };
-        send(json!({"type":"edit_preview_presented","operation_id":uuid::Uuid::new_v4()}));
+        assert_ne!(operation, stale);
+        send(json!({"type":"edit_preview_presented","operation_id":stale}));
         let deadline = Instant::now() + Duration::from_millis(100);
         while let Ok(event) =
             events.recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -10831,17 +10833,18 @@ fn edit_preview_waits_for_the_matching_frame_and_cancellation_prevents_dispatch(
                 "updated-value\n"
             }
         );
-        assert!(
-            !std::fs::read_to_string(&session)
-                .unwrap()
-                .contains("internal_edit_preview")
-        );
-        send(json!({"type":"shutdown","force":false}));
-        drop(input);
-        assert!(child.0.wait().unwrap().success());
-        reader.join().unwrap();
-        server.join().unwrap();
+        stale = operation;
     }
+    assert!(
+        !std::fs::read_to_string(&session)
+            .unwrap()
+            .contains("internal_edit_preview")
+    );
+    send(json!({"type":"shutdown","force":false}));
+    drop(input);
+    assert!(child.0.wait().unwrap().success());
+    reader.join().unwrap();
+    server.join().unwrap();
 }
 
 fn edit_preview_stays_out_of_public_json_and_rpc() {
@@ -10852,7 +10855,7 @@ fn edit_preview_stays_out_of_public_json_and_rpc() {
         std::fs::write(&target, "original-value\n").unwrap();
         let (endpoint, server) = edit_preview_model(
             vec![json!({"path":"sample.txt","oldText":"original-value","newText":"updated-value"})],
-            true,
+            1,
         );
         let mut command = edit_preview_command(root.path(), &endpoint);
         command.args(["--mode", mode, "--no-session"]);
