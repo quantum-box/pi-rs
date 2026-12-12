@@ -940,6 +940,66 @@ mod tests {
     }
 
     #[test]
+    fn full_database_during_index_creation_preserves_packing_cursor_and_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("full.sqlite");
+        let store = Store::open(&path).unwrap();
+        let key = key_for(Uuid::from_u128(1));
+        let value = b"saved transcript entry".repeat(512);
+        store
+            .commit(
+                &[],
+                &[Mutation::Put {
+                    key: key.clone(),
+                    value,
+                }],
+            )
+            .unwrap();
+        let before = store.get(&key).unwrap().unwrap();
+        let sequence = store
+            .commit_for_version(&key, before.version)
+            .unwrap()
+            .unwrap();
+        let cursor = store.transcript_packing_start().unwrap();
+
+        // Cap only this connection. Building the first index needs a new page,
+        // so SQLite must return SQLITE_FULL without filling the host disk.
+        {
+            let conn = store.connection.lock().unwrap();
+            conn.execute_batch("VACUUM").unwrap();
+            let pages: u64 = conn
+                .query_row("PRAGMA page_count", [], |row| row.get(0))
+                .unwrap();
+            let limit: u64 = conn
+                .query_row(&format!("PRAGMA max_page_count={pages}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(limit, pages);
+        }
+        assert!(matches!(
+            store.pack_transcript_history(&cursor, 1),
+            Err(Error::Storage(rusqlite::Error::SqliteFailure(code, _)))
+                if code.code == rusqlite::ErrorCode::DiskFull
+        ));
+        drop(store);
+
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.get(&key).unwrap().unwrap(), before);
+        assert_eq!(store.transcript_packing_start().unwrap(), cursor);
+        let page = store.pack_transcript_history(&cursor, 1).unwrap();
+        assert_eq!(page.packed, 1);
+        assert_eq!(
+            store.get_transcript_entry(&key, None).unwrap().unwrap(),
+            before
+        );
+        assert_eq!(
+            store.commit_for_version(&key, before.version).unwrap(),
+            Some(sequence)
+        );
+    }
+
+    #[test]
     fn aged_transcript_sweep_resumes_and_preserves_logical_entries() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("transcript.sqlite");
