@@ -2697,12 +2697,38 @@ async fn aftertools_summary_kill_child() {
         .submit(conversation, None, "queued".into())
         .unwrap();
     std::fs::write(
-        dir.join("ready"),
+        dir.join("ready.tmp"),
         format!("{conversation} {operation} {child}"),
     )
     .unwrap();
+    std::fs::rename(dir.join("ready.tmp"), dir.join("ready")).unwrap();
     std::future::pending::<()>().await;
 }
+
+fn aftertools_kill_ids(path: &std::path::Path) -> Option<[uuid::Uuid; 3]> {
+    let value = std::fs::read_to_string(path).ok()?;
+    let mut ids = value.split_whitespace().map(uuid::Uuid::parse_str);
+    let result = [ids.next()?.ok()?, ids.next()?.ok()?, ids.next()?.ok()?];
+    ids.next().is_none().then_some(result)
+}
+
+#[test]
+fn aftertools_kill_ready_requires_all_three_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ready");
+    let ids = [
+        uuid::Uuid::new_v4(),
+        uuid::Uuid::new_v4(),
+        uuid::Uuid::new_v4(),
+    ];
+    std::fs::write(&path, "").unwrap();
+    assert!(aftertools_kill_ids(&path).is_none());
+    std::fs::write(&path, format!("{} {}", ids[0], ids[1])).unwrap();
+    assert!(aftertools_kill_ids(&path).is_none());
+    std::fs::write(&path, format!("{} {} {}", ids[0], ids[1], ids[2])).unwrap();
+    assert_eq!(aftertools_kill_ids(&path), Some(ids));
+}
+
 #[tokio::test]
 async fn killed_aftertools_summary_recovers_without_repeating_tool_or_hook() {
     use pi_rs_durable::extension::GenerationEvent;
@@ -2720,7 +2746,7 @@ async fn killed_aftertools_summary_recovers_without_repeating_tool_or_hook() {
     let ready = dir.path().join("ready");
     let found = tokio::time::timeout(std::time::Duration::from_secs(15), async {
         loop {
-            if let Ok(value) = std::fs::read_to_string(&ready) {
+            if let Some(value) = aftertools_kill_ids(&ready) {
                 break value;
             }
             if let Some(status) = child.try_wait().unwrap() {
@@ -2737,10 +2763,6 @@ async fn killed_aftertools_summary_recovers_without_repeating_tool_or_hook() {
     let ids = found.unwrap();
     child.kill().unwrap();
     child.wait().unwrap();
-    let ids: Vec<uuid::Uuid> = ids
-        .split_whitespace()
-        .map(|s| uuid::Uuid::parse_str(s).unwrap())
-        .collect();
     let calls = Arc::new(AtomicUsize::new(0));
     let hooks = Arc::new(AtomicUsize::new(0));
     let (extensions, tasks) = parked_registries(

@@ -157,6 +157,113 @@ fn shutdown_reason(reason: SessionStartReason) -> SessionShutdownReason {
     }
 }
 
+const RPC_PHASE_ENV: &str = "PI_RS_RPC_WORKER_PHASE";
+
+/// Shared state lets the controller observe the worker's lifecycle
+/// boundary without waiting for its stdout reader to deliver an event.
+/// The first word stores the current operation and its phase. The second
+/// allocates unique IDs independently of the order operations start.
+pub(super) struct RpcPhase {
+    mapping: memmap2::MmapMut,
+    _file: Option<tempfile::NamedTempFile>,
+}
+
+impl RpcPhase {
+    fn create() -> Result<Self> {
+        let file = tempfile::NamedTempFile::new()?;
+        file.as_file().set_len(16)?;
+        // The file remains open and is never resized while either process maps it.
+        let mapping = unsafe {
+            memmap2::MmapOptions::new()
+                .len(16)
+                .map_mut(file.as_file())?
+        };
+        Ok(Self {
+            mapping,
+            _file: Some(file),
+        })
+    }
+
+    pub(super) fn open() -> Result<Option<Self>> {
+        let Some(path) = std::env::var_os(RPC_PHASE_ENV) else {
+            return Ok(None);
+        };
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)?;
+        if file.metadata()?.len() != 16 {
+            return Err(Error::Config("invalid RPC worker phase file".into()));
+        }
+        // The controller owns the file and does not resize it during this worker's lifetime.
+        let mapping = unsafe { memmap2::MmapOptions::new().len(16).map_mut(&file)? };
+        Ok(Some(Self {
+            mapping,
+            _file: None,
+        }))
+    }
+
+    fn state(&self) -> &std::sync::atomic::AtomicU64 {
+        // The mapping is page-aligned, initialized to zero, and both
+        // processes access it exclusively through AtomicU64.
+        unsafe { &*self.mapping.as_ptr().cast::<std::sync::atomic::AtomicU64>() }
+    }
+
+    fn counter(&self) -> &std::sync::atomic::AtomicU64 {
+        // Both mapped words are aligned and accessed atomically.
+        unsafe {
+            &*self
+                .mapping
+                .as_ptr()
+                .add(8)
+                .cast::<std::sync::atomic::AtomicU64>()
+        }
+    }
+
+    pub(super) fn reserve(&self) -> u64 {
+        let operation = self
+            .counter()
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        // A concurrently starting automatic run must keep its own active state.
+        let _ = self.state().fetch_update(
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+            |state| ((state & 3) == 0).then_some((operation << 2) | 1),
+        );
+        operation
+    }
+
+    pub(super) fn begin(&self) -> u64 {
+        let operation = self
+            .counter()
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        self.activate(operation);
+        operation
+    }
+
+    pub(super) fn activate(&self, operation: u64) {
+        self.counter()
+            .fetch_max(operation, std::sync::atomic::Ordering::SeqCst);
+        self.state()
+            .store((operation << 2) | 1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(super) fn set_phase(&self, operation: u64, phase: u64) {
+        let _ = self.state().fetch_update(
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+            |state| ((state >> 2) == operation).then_some((operation << 2) | phase),
+        );
+    }
+
+    pub(super) fn snapshot(&self) -> (u64, u64) {
+        let state = self.state().load(std::sync::atomic::Ordering::SeqCst);
+        (state >> 2, state & 3)
+    }
+}
+
 pub(super) struct Worker {
     pub(super) compacting: bool,
     pub(super) retrying: bool,
@@ -165,6 +272,10 @@ pub(super) struct Worker {
     pub(super) follow_up_mode: pi_rs::QueueMode,
     session: std::path::PathBuf,
     pub(super) busy: bool,
+    rpc_phase: Option<RpcPhase>,
+    rpc_submitted_operation: u64,
+    rpc_pending_submission: Option<u64>,
+    rpc_settled_operation: u64,
     persistent: bool,
     prompt_shutdown: bool,
     shutdown: Option<(SessionShutdownReason, Option<std::path::PathBuf>)>,
@@ -244,6 +355,17 @@ impl Worker {
             .map(std::path::PathBuf::from)
             .unwrap_or(executable);
         let mut command = Command::new(executable);
+        let rpc_phase = (args.mode == Some(super::OutputMode::Rpc))
+            .then(RpcPhase::create)
+            .transpose()?;
+        if let Some(phase) = &rpc_phase {
+            command.env(
+                RPC_PHASE_ENV,
+                phase._file.as_ref().expect("owned phase file").path(),
+            );
+        } else {
+            command.env_remove(RPC_PHASE_ENV);
+        }
         if args.mode != Some(super::OutputMode::Rpc) {
             command.arg("--terminal-managed-worker");
             #[cfg(unix)]
@@ -485,6 +607,10 @@ impl Worker {
             follow_up_mode,
             session: args.session.clone(),
             busy: !persistent,
+            rpc_phase,
+            rpc_submitted_operation: 0,
+            rpc_pending_submission: None,
+            rpc_settled_operation: 0,
             persistent,
             prompt_shutdown: false,
             shutdown: None,
@@ -511,7 +637,7 @@ impl Worker {
     }
     pub(super) fn submit(slot: &mut Option<Self>, args: &Cli, request: Value) -> Result<()> {
         if let Some(active) = slot.as_mut().filter(|worker| worker.matches(args)) {
-            if active.busy {
+            if active.operation_busy() {
                 return Err(Error::Config("worker is still running".into()));
             }
             active.request(args, request)
@@ -552,7 +678,7 @@ impl Worker {
         {
             if slot
                 .as_ref()
-                .is_some_and(|worker| worker.busy || worker.bashing)
+                .is_some_and(|worker| worker.operation_busy() || worker.bashing)
             {
                 return Err(Error::Config(
                     "cannot redirect controls for an active session".into(),
@@ -576,7 +702,7 @@ impl Worker {
         request: Value,
     ) -> Result<()> {
         if let Some(active) = slot.as_mut()
-            && (active.busy || active.bashing)
+            && (active.operation_busy() || active.bashing)
             && active.session == args.session
         {
             return active.send(request);
@@ -749,10 +875,9 @@ impl Worker {
     pub(super) fn request_share_context(slot: &mut Option<Self>, args: &Cli) -> Result<uuid::Uuid> {
         let mut previous = None;
         let mut pending = Vec::new();
-        if slot
-            .as_ref()
-            .is_some_and(|worker| !worker.busy && !worker.bashing && !worker.matches(args))
-        {
+        if slot.as_ref().is_some_and(|worker| {
+            !worker.operation_busy() && !worker.bashing && !worker.matches(args)
+        }) {
             previous = Self::settings_for(slot, args).cloned();
             if let Some(mut worker) = slot.take() {
                 pending = worker.take_events_for_replacement();
@@ -896,7 +1021,7 @@ impl Worker {
         if active.session == args.session && !matches!(reason, SessionStartReason::Reload) {
             return Ok(());
         }
-        if active.busy || active.bashing {
+        if active.operation_busy() || active.bashing {
             return Err(Error::Config(
                 "wait for the current operation before changing sessions".into(),
             ));
@@ -940,6 +1065,33 @@ impl Worker {
         events
     }
 
+    pub(super) fn rpc_phase(&self) -> (u64, u64) {
+        self.rpc_phase.as_ref().map_or((0, 0), RpcPhase::snapshot)
+    }
+
+    pub(super) fn operation_busy(&self) -> bool {
+        self.busy || self.rpc_phase().1 != 0 || self.rpc_pending_submission.is_some()
+    }
+
+    pub(super) fn rpc_pending_submission(&self) -> Option<u64> {
+        self.rpc_pending_submission
+    }
+
+    pub(super) fn observe_rpc_settlement(&mut self, operation: u64) {
+        self.rpc_settled_operation = operation;
+        if self.rpc_pending_submission == Some(operation) {
+            self.rpc_pending_submission = None;
+        }
+    }
+
+    pub(super) fn rpc_settlement_pending(&self, operation: u64) -> bool {
+        operation != 0 && operation != self.rpc_settled_operation
+    }
+
+    pub(super) fn rpc_submitted_operation(&self) -> u64 {
+        self.rpc_submitted_operation
+    }
+
     pub(super) fn request(&mut self, args: &Cli, mut request: Value) -> Result<()> {
         prepare_images(args, &mut request)?;
         if self.bashing && self.session != args.session {
@@ -949,8 +1101,22 @@ impl Worker {
         }
         self.send(json!({"type":"configure","model":args.model,"thinking":args.thinking,"reported_thinking":super::thinking::reported(args).is_some(),"reported_reasoning":super::thinking::adopted_reasoning(args),"session":args.session}))?;
         self.compacting = request["type"] == "compact";
-        self.send(request)?;
+        if let Some(phase) = &self.rpc_phase {
+            self.rpc_submitted_operation = phase.reserve();
+            request["_rpc_operation"] = json!(self.rpc_submitted_operation);
+        }
+        if let Err(error) = self.send(request) {
+            if let Some(phase) = &self.rpc_phase {
+                phase.set_phase(self.rpc_submitted_operation, 0);
+                self.rpc_settled_operation = self.rpc_submitted_operation;
+            }
+            return Err(error);
+        }
         self.session = args.session.clone();
+        self.rpc_pending_submission = self
+            .rpc_phase
+            .as_ref()
+            .map(|_| self.rpc_submitted_operation);
         self.busy = true;
         Ok(())
     }
@@ -1134,6 +1300,30 @@ mod tests {
     }
 
     #[test]
+    fn rpc_phase_preserves_generation_across_lifecycle_changes() {
+        let phase = super::RpcPhase::create().unwrap();
+        assert_eq!(phase.snapshot(), (0, 0));
+        assert_eq!(phase.begin(), 1);
+        assert_eq!(phase.snapshot(), (1, 1));
+        phase.set_phase(1, 2);
+        assert_eq!(phase.snapshot(), (1, 2));
+        phase.set_phase(1, 0);
+        assert_eq!(phase.snapshot(), (1, 0));
+        assert_eq!(phase.begin(), 2);
+        assert_eq!(phase.snapshot(), (2, 1));
+        let reserved = phase.reserve();
+        assert_eq!(reserved, 3);
+        assert_eq!(phase.snapshot(), (2, 1));
+        let automatic = phase.begin();
+        assert_eq!(automatic, 4);
+        phase.set_phase(automatic, 0);
+        phase.activate(reserved);
+        phase.set_phase(automatic, 0);
+        assert_eq!(phase.snapshot(), (3, 1));
+        assert_eq!(phase.begin(), 5);
+    }
+
+    #[test]
     fn settings_bootstrap_frame_preserves_following_input_and_rejects_invalid_lengths() {
         use std::io::Read;
         let settings = super::super::config::Settings::default();
@@ -1175,7 +1365,7 @@ mod tests {
             .unwrap();
         let stdin = child.stdin.take();
         let (sender, events) = mpsc::channel();
-        let worker = super::Worker {
+        let mut worker = super::Worker {
             compacting: false,
             retrying: false,
             bashing: false,
@@ -1183,6 +1373,10 @@ mod tests {
             follow_up_mode: pi_rs::QueueMode::All,
             session: args.session.clone(),
             busy: false,
+            rpc_phase: None,
+            rpc_submitted_operation: 0,
+            rpc_pending_submission: None,
+            rpc_settled_operation: 0,
             persistent: true,
             prompt_shutdown: false,
             shutdown: None,
@@ -1206,6 +1400,12 @@ mod tests {
             readers: Vec::new(),
             refresh_barrier: tempfile::NamedTempFile::new().unwrap(),
         };
+        worker.rpc_pending_submission = Some(1);
+        worker.observe_rpc_settlement(2);
+        assert!(worker.operation_busy());
+        worker.observe_rpc_settlement(1);
+        assert!(!worker.operation_busy());
+
         let cancelled = Arc::new(AtomicBool::new(false));
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()

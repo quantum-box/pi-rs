@@ -1218,7 +1218,10 @@ pub(super) fn read_object_unlocked(path: &Path) -> Result<Value> {
     read_object_with_format(
         path,
         settings,
-        settings || name.is_some_and(|name| name == "mcp.json" || name == "models.json"),
+        settings
+            || name.is_some_and(|name| {
+                name == "mcp.json" || name == "models.json" || name == "keybindings.json"
+            }),
     )
 }
 

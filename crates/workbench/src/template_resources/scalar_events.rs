@@ -1,0 +1,317 @@
+//! Inspect scalar syntax after serde_yaml has accepted the frontmatter.
+use std::collections::HashMap;
+use std::ffi::CStr;
+use std::marker::PhantomData;
+use std::mem::MaybeUninit;
+use std::slice;
+use std::sync::LazyLock;
+
+use regex::Regex;
+use unsafe_libyaml as unsafe_yaml;
+
+// YAML 1.2 core numeric spellings used by Pi's yaml parser. Match syntax
+// without converting to a Rust number, which would impose Rust's range.
+static CORE_NUMBER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"\A(?:0o[0-7]+|0x[0-9a-fA-F]+|",
+        r"[-+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][-+]?[0-9]+)?|",
+        r"[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN))\z"
+    ))
+    .expect("valid YAML core number pattern")
+});
+
+// serde_yaml also recognizes binary and signed hex/octal literals. Pi's
+// YAML 1.2 core schema treats those untagged plain scalars as strings.
+static NON_CORE_RADIX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\A(?:[+-]?0b[01]+|[+-]0(?:x[0-9a-fA-F]+|o[0-7]+))\z")
+        .expect("valid non-core radix pattern")
+});
+
+#[derive(Clone)]
+pub(super) enum Adjustment<'input> {
+    NonString,
+    RadixString(&'input str),
+    BlankLines(usize),
+    DropFenceNewline { decoded: String },
+}
+
+#[derive(Default)]
+struct Scalar<'input> {
+    field: Option<usize>,
+    adjustment: Option<Adjustment<'input>>,
+}
+
+/// Inspect the original fence-free source, without the compatibility newline
+/// supplied to serde_yaml. Missing syntax information leaves its values intact.
+pub(super) fn adjustments(input: &str) -> [Option<Adjustment<'_>>; 2] {
+    if input.is_empty() {
+        return [None, None];
+    }
+    let Some(mut parser) = Parser::new(input) else {
+        return [None, None];
+    };
+    inspect(&mut parser, input).unwrap_or_default()
+}
+
+struct Parser<'input> {
+    raw: *mut unsafe_yaml::yaml_parser_t,
+    input: PhantomData<&'input str>,
+}
+
+impl<'input> Parser<'input> {
+    fn new(input: &'input str) -> Option<Self> {
+        let allocation = Box::into_raw(Box::<unsafe_yaml::yaml_parser_t>::new_uninit());
+        let raw = allocation.cast::<unsafe_yaml::yaml_parser_t>();
+        // SAFETY: raw points into the uniquely owned, aligned allocation.
+        // libyaml saves raw as read_handler_data and uses it to update its
+        // input cursor. All operations use this pointer without forming a
+        // Rust reference to the parser. The input borrow outlives the guard.
+        unsafe {
+            if unsafe_yaml::yaml_parser_initialize(raw).fail {
+                drop(Box::from_raw(allocation));
+                return None;
+            }
+            let parser = Self {
+                raw,
+                input: PhantomData,
+            };
+            unsafe_yaml::yaml_parser_set_input_string(raw, input.as_ptr(), input.len() as u64);
+            Some(parser)
+        }
+    }
+}
+
+impl Drop for Parser<'_> {
+    fn drop(&mut self) {
+        // SAFETY: raw is the initialized pointer used by libyaml, including
+        // its callback. Reconstitute the allocation only after delete, using
+        // MaybeUninit because libyaml has cleared the parser storage.
+        unsafe {
+            unsafe_yaml::yaml_parser_delete(self.raw);
+            drop(Box::from_raw(
+                self.raw.cast::<MaybeUninit<unsafe_yaml::yaml_parser_t>>(),
+            ));
+        }
+    }
+}
+
+struct Event(unsafe_yaml::yaml_event_t);
+
+impl Drop for Event {
+    fn drop(&mut self) {
+        // SAFETY: this guard only owns successfully parsed events.
+        unsafe { unsafe_yaml::yaml_event_delete(&mut self.0) };
+    }
+}
+
+fn inspect<'input>(
+    parser: &mut Parser<'input>,
+    input: &'input str,
+) -> Option<[Option<Adjustment<'input>>; 2]> {
+    use unsafe_yaml::*;
+    let mut depth = 0;
+    let mut root_mapping = false;
+    let mut is_key = true;
+    let mut field = None;
+    let mut core_schema = true;
+    let mut anchors = HashMap::new();
+    let mut result = [None, None];
+    loop {
+        let mut event = MaybeUninit::uninit();
+        // SAFETY: the parser and its borrowed source are live, and success
+        // initializes the event. Union members below follow the event tag.
+        let event = unsafe {
+            if yaml_parser_parse(parser.raw, event.as_mut_ptr()).fail {
+                return None;
+            }
+            Event(event.assume_init())
+        };
+        let raw = &event.0;
+        let (scalar, starts_collection) = unsafe {
+            match raw.type_ {
+                YAML_DOCUMENT_START_EVENT => {
+                    core_schema = raw.data.document_start.version_directive.is_null();
+                    continue;
+                }
+                YAML_DOCUMENT_END_EVENT | YAML_STREAM_END_EVENT => return Some(result),
+                YAML_MAPPING_END_EVENT | YAML_SEQUENCE_END_EVENT => {
+                    depth -= 1;
+                    continue;
+                }
+                YAML_MAPPING_START_EVENT | YAML_SEQUENCE_START_EVENT => {
+                    if depth == 0 {
+                        root_mapping = raw.type_ == YAML_MAPPING_START_EVENT;
+                    }
+                    let anchor = if raw.type_ == YAML_MAPPING_START_EVENT {
+                        raw.data.mapping_start.anchor
+                    } else {
+                        raw.data.sequence_start.anchor
+                    };
+                    if !anchor.is_null() {
+                        anchors.insert(CStr::from_ptr(anchor.cast()).to_bytes().to_vec(), None);
+                    }
+                    (Scalar::default(), true)
+                }
+                YAML_ALIAS_EVENT => {
+                    let name = CStr::from_ptr(raw.data.alias.anchor.cast()).to_bytes();
+                    // Keep SDK behavior for alias keys. Only direct metadata
+                    // keys opt in to correction, but their values may be aliases.
+                    let adjustment = anchors.get(name).cloned().flatten();
+                    (
+                        Scalar {
+                            field: None,
+                            adjustment,
+                        },
+                        false,
+                    )
+                }
+                YAML_SCALAR_EVENT => {
+                    let data = raw.data.scalar;
+                    let text = std::str::from_utf8(slice::from_raw_parts(
+                        data.value,
+                        data.length as usize,
+                    ))
+                    .ok()?;
+                    let source =
+                        input.get(raw.start_mark.index as usize..raw.end_mark.index as usize)?;
+                    let tag = if data.tag.is_null() {
+                        None
+                    } else {
+                        Some(CStr::from_ptr(data.tag.cast()).to_bytes())
+                    };
+                    let string_tag = matches!(tag, None | Some(b"tag:yaml.org,2002:str"));
+                    let field = if string_tag {
+                        match text {
+                            "description" => Some(0),
+                            "argument-hint" => Some(1),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let binary_tag = b"tag:yaml.org,2002:binary";
+                    // Pi percent-decodes a tag handle's suffix but keeps a
+                    // verbatim URI byte-for-byte. An escaped verbatim URI
+                    // must not become binary just because libyaml expands it.
+                    let is_binary = tag == Some(binary_tag)
+                        && verbatim_tag(source).is_none_or(|uri| uri == binary_tag);
+                    let adjustment = if is_binary {
+                        // Pi resolves this tag to binary data. Metadata only
+                        // uses strings, so no base64 decoding is needed here.
+                        Some(Adjustment::NonString)
+                    } else if tag.is_none() && core_schema && data.style == YAML_PLAIN_SCALAR_STYLE
+                    {
+                        plain_scalar_adjustment(source, text)
+                    } else if string_tag
+                        && matches!(
+                            data.style,
+                            YAML_LITERAL_SCALAR_STYLE | YAML_FOLDED_SCALAR_STYLE
+                        )
+                    {
+                        keep_block_scalar(source, text, &input[raw.end_mark.index as usize..])
+                    } else {
+                        None
+                    };
+                    if !data.anchor.is_null() {
+                        anchors.insert(
+                            CStr::from_ptr(data.anchor.cast()).to_bytes().to_vec(),
+                            adjustment.clone(),
+                        );
+                    }
+                    (Scalar { field, adjustment }, false)
+                }
+                _ => continue,
+            }
+        };
+        if root_mapping && depth == 1 {
+            if is_key {
+                field = scalar.field;
+            } else if let Some(index) = field.take() {
+                result[index] = scalar.adjustment;
+            }
+            is_key = !is_key;
+        }
+        if starts_collection {
+            depth += 1;
+        }
+    }
+}
+
+fn plain_scalar_adjustment<'input>(source: &'input str, text: &str) -> Option<Adjustment<'input>> {
+    if CORE_NUMBER.is_match(text) {
+        return Some(Adjustment::NonString);
+    }
+    if NON_CORE_RADIX.is_match(text) {
+        // The event's source span may also contain an anchor. Borrow only
+        // the verified literal spelling, never the event-owned decoder buffer.
+        let prefix = source.strip_suffix(text)?;
+        return Some(Adjustment::RadixString(&source[prefix.len()..]));
+    }
+    None
+}
+
+fn keep_block_scalar<'input>(
+    source: &'input str,
+    decoded: &str,
+    remaining_input: &str,
+) -> Option<Adjustment<'input>> {
+    let (marker, content) = block_scalar_header(source)?;
+    let flags = marker.strip_prefix(['|', '>'])?;
+    if !matches!(
+        flags.as_bytes(),
+        [b'+'] | [b'+', b'1'..=b'9'] | [b'1'..=b'9', b'+']
+    ) || content.is_empty()
+    {
+        return None;
+    }
+    if content.bytes().all(|byte| matches!(byte, b' ' | b'\n')) {
+        // Pi keeps line breaks from a nonempty all-space scalar span.
+        let count = content.bytes().filter(|&byte| byte == b'\n').count();
+        return Some(Adjustment::BlankLines(count.max(1)));
+    }
+
+    let final_line = if remaining_input.is_empty() {
+        content.rsplit('\n').next().unwrap_or_default()
+    } else {
+        remaining_input
+    };
+    if !final_line.is_empty()
+        && final_line.bytes().all(|byte| byte == b' ')
+        && decoded.ends_with('\n')
+    {
+        // The parser read the source before the fence without a synthetic
+        // newline. A space-only unfinished line can only add a newline if
+        // the validation input supplies one, so retain the unextended value.
+        return Some(Adjustment::DropFenceNewline {
+            decoded: decoded.to_owned(),
+        });
+    }
+    None
+}
+
+fn verbatim_tag(source: &str) -> Option<&[u8]> {
+    let token = source
+        .lines()
+        .flat_map(|line| {
+            line.split_ascii_whitespace()
+                .take_while(|token| !token.starts_with('#'))
+        })
+        .find(|token| !token.starts_with('&'))?;
+    Some(token.strip_prefix("!<")?.strip_suffix('>')?.as_bytes())
+}
+
+// The event already identifies a literal or folded string scalar. Its source
+// span can start at an anchor or tag, possibly followed by intervening comments.
+fn block_scalar_header(mut source: &str) -> Option<(&str, &str)> {
+    while let Some((line, tail)) = source.split_once('\n') {
+        if let Some(token) = line
+            .split_ascii_whitespace()
+            .find(|token| !token.starts_with(['&', '!']))
+            && !token.starts_with('#')
+        {
+            return Some((token, tail));
+        }
+        source = tail;
+    }
+    None
+}

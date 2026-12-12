@@ -244,3 +244,253 @@ fn template_frontmatter_handles_keep_scalars_and_bom_at_the_fence() {
         "\u{feff}---\ndescription: text\n---\nBody"
     );
 }
+
+#[test]
+fn template_metadata_uses_scalar_syntax_and_resolves_anchors() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("review.md");
+    let grants = TemplateReadGrants {
+        files: vec![path.clone()],
+    };
+    for newline in ["\n", "\r\n"] {
+        for (yaml, description, hint) in [
+            ("argument-hint: |2+\n   \nx: y", "Body", Some("\n")),
+            (" description: |2+\n    ", "\n", None),
+            (" description: |2+\n   text", "text\n", None),
+            ("description: |2+\n ", "Body", None),
+            ("description: |2+\n  text\n    \nx: y", "text\n  \n", None),
+            ("é: x\ncode: &a >+2\n   \ndescription: *a", "\n", None),
+            ("description: 0123\nargument-hint: 1e999", "Body", None),
+            (
+                "description: '0123'\nargument-hint: !!str 1e999",
+                "0123",
+                Some("1e999"),
+            ),
+            ("code: &a !!str 0123\ndescription: *a", "0123", None),
+            (
+                "code: &a 0123\ndescription: *a\nargument-hint: \"0123\"",
+                "Body",
+                Some("0123"),
+            ),
+            ("a: &a '0123'\nb: &a 0123\ndescription: *a", "Body", None),
+            ("a: &a 0123\nb: &a '0123'\ndescription: *a", "0123", None),
+            (
+                "x: {description: 0123}\ndescription: \"0123\"",
+                "0123",
+                None,
+            ),
+            ("description: 0123a", "0123a", None),
+            ("key: &k description\n*k: 0123", "0123", None),
+            ("key: &k description\n*k: +01", "+01", None),
+            ("key: &k description\n*k: 1e999", "1e999", None),
+            ("key: &k argument-hint\n*k: 0123", "Body", Some("0123")),
+            ("key: &k description\nvalue: &v 0123\n*k: *v", "0123", None),
+        ] {
+            let input = format!("---\n{yaml}\n---\nBody\n").replace('\n', newline);
+            std::fs::write(&path, input).unwrap();
+            let template = &grants.load().unwrap()[0];
+            assert_eq!(template.description, description, "{yaml:?}");
+            assert_eq!(template.argument_hint.as_deref(), hint, "{yaml:?}");
+            assert_eq!(template.body, "Body", "{yaml:?}");
+        }
+    }
+
+    for yaml in [
+        "description: *missing",
+        "description: 0123\nx: [broken",
+        "description: 0123\nx: first\nx: second",
+        "description: |+\n\t",
+    ] {
+        std::fs::write(&path, format!("---\n{yaml}\n---\nBody\n")).unwrap();
+        assert!(grants.load().is_err(), "{yaml:?}");
+    }
+}
+
+#[test]
+fn untagged_noncore_radix_metadata_keeps_the_original_spelling() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("palette.md");
+    let grants = TemplateReadGrants {
+        files: vec![path.clone()],
+    };
+    for newline in ["\n", "\r\n"] {
+        for (yaml, description, hint) in [
+            (
+                "description: 0b10\nargument-hint: +0x10",
+                "0b10",
+                Some("+0x10"),
+            ),
+            (
+                "description: -0o10\nargument-hint: -0b10",
+                "-0o10",
+                Some("-0b10"),
+            ),
+            (
+                "description: +0b10\nargument-hint: -0x10",
+                "+0b10",
+                Some("-0x10"),
+            ),
+            ("description: 0x10\nargument-hint: 0o10", "Body", None),
+            (
+                "description: '0b10'\nargument-hint: !!str +0x10",
+                "0b10",
+                Some("+0x10"),
+            ),
+            ("description: !!int 0x10", "Body", None),
+            ("source: &v !!str 0b10\ndescription: *v", "0b10", None),
+            ("source: &v !!int 0x10\ndescription: *v", "Body", None),
+            ("é: {nested: &v +0o10}\ndescription: *v", "+0o10", None),
+            (
+                "source: &v 0b10\nreplace: &v []\ndescription: *v",
+                "Body",
+                None,
+            ),
+            ("key: &k description\n*k: 0b10", "Body", None),
+        ] {
+            let input = format!("---\n{yaml}\n---\nBody\n").replace('\n', newline);
+            std::fs::write(&path, input).unwrap();
+            let template = &grants.load().unwrap()[0];
+            assert_eq!(template.description, description, "{yaml:?}");
+            assert_eq!(template.argument_hint.as_deref(), hint, "{yaml:?}");
+            assert_eq!(template.body, "Body", "{yaml:?}");
+        }
+    }
+    for yaml in [
+        "description: 0b10\nx: *missing",
+        "description: 0b10\nx: one\nx: two",
+        "description: 0b10\nx: &a [*a]",
+    ] {
+        std::fs::write(&path, format!("---\n{yaml}\n---\nBody\n")).unwrap();
+        assert!(grants.load().is_err(), "{yaml:?}");
+    }
+}
+
+#[test]
+fn keep_chomp_metadata_uses_scalar_spans_with_properties_and_indentation() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("review.md");
+    let grants = TemplateReadGrants {
+        files: vec![path.clone()],
+    };
+    for newline in ["\n", "\r\n", "\r"] {
+        for (yaml, description, hint) in [
+            ("description: &a |2+\n\n ", "\n", None),
+            ("description: !!str |2+\n\n   \nx: y", "\n\n", None),
+            (
+                "argument-hint: !<tag:yaml.org,2002:str> |2+\n\n   \nx: y",
+                "Body",
+                Some("\n\n"),
+            ),
+            ("\"descript\\u0069on\": |+\n  a\n ", "a\n", None),
+            (" description: |+\n\n\n   ", "\n\n", None),
+            ("argument-hint: &a |2+\n  a\n ", "Body", Some("a\n")),
+            (
+                "source: &a !!str |2+\n\n   \nargument-hint: *a",
+                "Body",
+                Some("\n\n"),
+            ),
+            (" description: |1+\n  a\n   ", "a\n \n", None),
+        ] {
+            let input = format!("---\n{yaml}\n---\nBody\n").replace('\n', newline);
+            std::fs::write(&path, input).unwrap();
+            let template = &grants.load().unwrap()[0];
+            assert_eq!(template.description, description, "{yaml:?}");
+            assert_eq!(template.argument_hint.as_deref(), hint, "{yaml:?}");
+            assert_eq!(template.body, "Body", "{yaml:?}");
+        }
+    }
+    for yaml in [
+        "source: &a !!str |2+\n   \ndescription: *missing",
+        "description: |2+\n   \nx: one\nx: two",
+        "description: |+\n\t",
+    ] {
+        std::fs::write(&path, format!("---\n{yaml}\n---\nBody\n")).unwrap();
+        assert!(grants.load().is_err(), "{yaml:?}");
+    }
+}
+
+#[test]
+fn explicit_tags_preserve_metadata_types_and_allow_separate_block_headers() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("review.md");
+    let grants = TemplateReadGrants {
+        files: vec![path.clone()],
+    };
+    for newline in ["\n", "\r\n", "\r"] {
+        for (yaml, description, hint) in [
+            ("description: !!binary YQ==", "Body", None),
+            ("description: !!%62inary YQ==", "Body", None),
+            (
+                "description: !<tag:yaml.org,2002:%62inary> YQ==",
+                "YQ==",
+                None,
+            ),
+            (
+                "source: &v # !<tag:yaml.org,2002:binary>\n  !<tag:yaml.org,2002:%62inary> YQ==\nargument-hint: *v",
+                "Body",
+                Some("YQ=="),
+            ),
+            (
+                "description: !<tag:yaml.org,2002:%73tr>\n  |2+\n\n   ",
+                "\n",
+                None,
+            ),
+            (
+                "{description: !!binary YQ==, argument-hint: !!binary YQ==}",
+                "Body",
+                None,
+            ),
+            (
+                "source: {nested: &v !<tag:yaml.org,2002:binary> YQ==}\nargument-hint: *v",
+                "Body",
+                None,
+            ),
+            (
+                "description: !!binary \"not base64!\"\nargument-hint: !!str YQ==",
+                "Body",
+                Some("YQ=="),
+            ),
+            (
+                "source: &v !!binary YQ==\nrebind: &v !!str YQ==\ndescription: *v",
+                "YQ==",
+                None,
+            ),
+            ("key: &k description\n*k: !!binary YQ==", "YQ==", None),
+            ("description: !!str \n  |2+ # 日本語\n\n ", "\n", None),
+            (
+                "argument-hint: !!str # tag\n  # 日本語\n  >+2\n\n ",
+                "Body",
+                Some("\n"),
+            ),
+            (
+                "source: &a !!str\n  |2+\n\n   \nargument-hint: *a",
+                "Body",
+                Some("\n\n"),
+            ),
+            ("description: !!str\n  |2+\n  a\n ", "a\n", None),
+            (
+                "description: !<tag:yaml.org,2002:str>\n  |2+\n\n ",
+                "\n",
+                None,
+            ),
+            ("description: !custom\n  |2+\n\n   ", "\n \n", None),
+        ] {
+            let input = format!("---\n{yaml}\n---\nBody\n").replace('\n', newline);
+            std::fs::write(&path, input).unwrap();
+            let template = &grants.load().unwrap()[0];
+            assert_eq!(template.description, description, "{yaml:?}");
+            assert_eq!(template.argument_hint.as_deref(), hint, "{yaml:?}");
+            assert_eq!(template.body, "Body", "{yaml:?}");
+        }
+    }
+    for yaml in [
+        "description: !!int \"0123\"",
+        "x: {nested: &v !!int \"0123\"}\ndescription: *v",
+        "description: !!binary YQ==\nx: &a [*a]",
+        "description: !!binary YQ==\nx: one\nx: two",
+        "description: !!str\n  |2+\n\t",
+    ] {
+        std::fs::write(&path, format!("---\n{yaml}\n---\nBody\n")).unwrap();
+        assert!(grants.load().is_err(), "{yaml:?}");
+    }
+}

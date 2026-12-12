@@ -47,6 +47,27 @@ type ResolvedOccurrences = (
     std::collections::HashSet<Uuid>,
 );
 type ResolvedCompactionTarget = (Vec<Message>, (usize, usize));
+type TranscriptRender = (
+    Vec<Message>,
+    std::collections::BTreeMap<usize, crate::transcript::MessageContentBlocks>,
+    Vec<Option<Uuid>>,
+);
+
+fn physical_render_id(cursor: &crate::transcript::Cursor, ordinal: usize) -> Result<Uuid, Error> {
+    use sha2::{Digest, Sha256};
+    let (entry, sequence) = cursor
+        .entry_identity()
+        .ok_or(crate::transcript::Error::Corrupt)?;
+    let mut hash = Sha256::new();
+    hash.update(b"pi-rs durable transcript render identity\0");
+    hash.update(entry.as_bytes());
+    hash.update(sequence.to_be_bytes());
+    hash.update((ordinal as u64).to_be_bytes());
+    let bytes = hash.finalize();
+    Ok(Uuid::from_bytes(
+        bytes[..16].try_into().expect("SHA-256 has 16 bytes"),
+    ))
+}
 
 #[cfg(test)]
 #[path = "summary_worker_tests.rs"]
@@ -3533,6 +3554,8 @@ pub enum ProgressHistoryChange {
         attempt: Uuid,
         progress: Box<crate::async_task_tool::DurableToolProgress>,
     },
+    /// The checkpointable report's payload expired; its identity and commit remain.
+    ExpiredCheckpointableTool { task: Uuid, attempt: Uuid },
 }
 fn same_progress_identity(a: &ProgressHistoryChange, b: &ProgressHistoryChange) -> bool {
     match (a, b) {
@@ -3549,10 +3572,30 @@ fn same_progress_identity(a: &ProgressHistoryChange, b: &ProgressHistoryChange) 
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-struct ProgressHistoryRecord {
+pub(crate) struct ProgressHistoryRecord {
     version: u32,
     conversation: Uuid,
     changes: Vec<ProgressHistoryChange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checkpointable: Option<crate::published_progress_retention::Reference>,
+}
+
+impl ProgressHistoryRecord {
+    pub(crate) fn checkpointable_reference(
+        &self,
+        conversation: Uuid,
+    ) -> Result<&crate::published_progress_retention::Reference, Error> {
+        self.checkpointable
+            .as_ref()
+            .filter(|reference| {
+                self.version == 2
+                    && self.conversation == conversation
+                    && self.changes.is_empty()
+                    && !reference.task.is_nil()
+                    && !reference.attempt.is_nil()
+            })
+            .ok_or_else(|| Error::Invalid("invalid checkpointable progress history record".into()))
+    }
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProgressHistoryFrame {
@@ -3563,20 +3606,46 @@ pub struct ProgressHistoryFrame {
 }
 
 fn decode_progress_history_frame(
+    store: &durable_store::Store,
     record: serde_json::Value,
     conversation: Uuid,
     position: u64,
     commit_sequence: u64,
 ) -> Result<ProgressHistoryFrame, Error> {
     let event: ProgressHistoryRecord = serde_json::from_value(record)?;
-    if event.version != 1
-        || event.conversation != conversation
-        || event.changes.is_empty()
-        || event.changes.len() > 2
-        || position == 0
-    {
+    if position == 0 || event.conversation != conversation {
         return Err(Error::Invalid("invalid progress history record".into()));
     }
+    let changes = match event.version {
+        1 if event.checkpointable.is_none()
+            && !event.changes.is_empty()
+            && event.changes.len() <= 2 =>
+        {
+            event.changes
+        }
+        2 => {
+            let reference = event.checkpointable_reference(conversation)?;
+            let progress = crate::published_progress_retention::read(
+                store,
+                conversation,
+                position,
+                commit_sequence,
+                reference,
+            )?;
+            vec![match progress {
+                Some(progress) => ProgressHistoryChange::CheckpointableTool {
+                    task: reference.task,
+                    attempt: reference.attempt,
+                    progress: Box::new(progress),
+                },
+                None => ProgressHistoryChange::ExpiredCheckpointableTool {
+                    task: reference.task,
+                    attempt: reference.attempt,
+                },
+            }]
+        }
+        _ => return Err(Error::Invalid("invalid progress history record".into())),
+    };
     Ok(ProgressHistoryFrame {
         cursor: ProgressHistoryCursor {
             version: 1,
@@ -3584,7 +3653,7 @@ fn decode_progress_history_frame(
             position,
         },
         commit_sequence,
-        changes: event.changes,
+        changes,
     })
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -3994,6 +4063,7 @@ fn prepare_progress_history(
         version: 1,
         conversation,
         changes,
+        checkpointable: None,
     };
     let value = serde_json::to_value(record)?;
     if serde_json::to_vec(&value)?.len() > MAX_PROGRESS_HISTORY_BYTES {
@@ -4012,7 +4082,30 @@ pub(crate) fn prepare_checkpointable_progress_history(
     attempt: Uuid,
     progress: &crate::async_task_tool::DurableToolProgress,
 ) -> Result<crate::observer::Append, Error> {
-    prepare_progress_history(
+    use crate::published_progress_retention as retention;
+    if retention::enabled(store)? {
+        let payload = serde_json::to_vec(progress)?;
+        let reference = retention::Reference::new(task, attempt, &payload)?;
+        let record = ProgressHistoryRecord {
+            version: 2,
+            conversation,
+            changes: Vec::new(),
+            checkpointable: Some(reference),
+        };
+        let observer = crate::observer::Observer::progress_history(store, conversation);
+        let mut append = observer.prepare_append(&serde_json::to_value(record)?)?;
+        let key = retention::key(conversation, append.cursor.0);
+        append.checks.push(Check {
+            key: key.clone(),
+            expected: Expected::Missing,
+        });
+        append.mutations.push(Mutation::Put {
+            key,
+            value: payload,
+        });
+        return Ok(append);
+    }
+    let mut append = prepare_progress_history(
         store,
         conversation,
         vec![ProgressHistoryChange::CheckpointableTool {
@@ -4020,7 +4113,9 @@ pub(crate) fn prepare_checkpointable_progress_history(
             attempt,
             progress: Box::new(progress.clone()),
         }],
-    )
+    )?;
+    append.checks.push(retention::unconfigured_check());
+    Ok(append)
 }
 
 /// Trusted cursor for a finite database-local unified history capture.
@@ -6797,7 +6892,7 @@ impl Harness {
     fn read_transcript_blocks(
         &self,
         id: Uuid,
-        mut cursor: crate::transcript::Cursor,
+        cursor: crate::transcript::Cursor,
     ) -> Result<
         (
             Vec<Message>,
@@ -6805,6 +6900,19 @@ impl Harness {
         ),
         Error,
     > {
+        let (messages, blocks, _) =
+            self.read_transcript_blocks_and_render_ids(id, cursor, false)?;
+        Ok((messages, blocks))
+    }
+
+    // These IDs are only for reconciling rendered events, never authorization.
+    // A physical entry and its batch index distinguish even equal payloads.
+    fn read_transcript_blocks_and_render_ids(
+        &self,
+        id: Uuid,
+        mut cursor: crate::transcript::Cursor,
+        include_render_ids: bool,
+    ) -> Result<TranscriptRender, Error> {
         let transcript = crate::transcript::Transcript::new(self.owner.store(), id);
         let mut parts = Vec::new();
         loop {
@@ -6831,6 +6939,7 @@ impl Harness {
         let mut messages: Vec<Message> = Vec::new();
         let mut blocks: std::collections::BTreeMap<usize, crate::transcript::MessageContentBlocks> =
             std::collections::BTreeMap::new();
+        let mut render_ids = Vec::new();
         for (position, change, bindings) in parts.into_iter().rev() {
             if let TranscriptChange::ForkCut {
                 messages: next,
@@ -6838,7 +6947,7 @@ impl Harness {
                 ..
             } = &change
             {
-                let resolved = self.resolved_occurrences(id, position)?;
+                let resolved = self.resolved_occurrences(id, position.clone())?;
                 if resolved.iter().map(|(m, _)| m).ne(next.iter())
                     || next.len() >= messages.len()
                     || next.as_slice() != &messages[..next.len()]
@@ -6863,6 +6972,9 @@ impl Harness {
                 if expected != stored {
                     return Err(crate::transcript::Error::Corrupt.into());
                 }
+                if include_render_ids {
+                    render_ids.truncate(next.len());
+                }
                 messages = next.clone();
             } else if let TranscriptChange::ReplaceCompacted {
                 messages: next,
@@ -6874,7 +6986,7 @@ impl Harness {
                 if bindings.is_some() {
                     return Err(crate::transcript::Error::Corrupt.into());
                 }
-                let resolved = self.resolved_occurrences(id, position)?;
+                let resolved = self.resolved_occurrences(id, position.clone())?;
                 if resolved.iter().map(|(m, _)| m).ne(next.iter())
                     || *system_end > *first_kept
                     || *first_kept > messages.len()
@@ -6895,12 +7007,25 @@ impl Harness {
                         return Err(crate::transcript::Error::Corrupt.into());
                     }
                 }
+                if include_render_ids {
+                    let summary = physical_render_id(&position, *system_end)?;
+                    let mut projected = render_ids[..*system_end].to_vec();
+                    projected.push(Some(summary));
+                    projected.extend_from_slice(&render_ids[*first_kept..]);
+                    render_ids = projected;
+                }
                 messages = next.clone();
             } else {
                 let (part, base, metadata) = change.parts()?;
                 if base {
                     messages.clear();
                     blocks.clear();
+                    render_ids.clear();
+                }
+                if include_render_ids {
+                    for ordinal in 0..part.len() {
+                        render_ids.push(Some(physical_render_id(&position, ordinal)?));
+                    }
                 }
                 let offset = messages.len();
                 if let Some(bindings) = bindings {
@@ -6916,7 +7041,7 @@ impl Harness {
                 messages.extend(part);
             }
         }
-        Ok((messages, blocks))
+        Ok((messages, blocks, render_ids))
     }
     fn expand_event(&self, id: Uuid, value: &mut serde_json::Value) -> Result<(), Error> {
         if let Some(reference) = value.get_mut("_transcript").map(std::mem::take) {
@@ -12127,6 +12252,22 @@ impl Harness {
             }
         }
     }
+    /// Display-only identifiers aligned with the captured transcript. They do
+    /// not establish provenance for fork or other authorization decisions.
+    pub fn message_render_ids(&self, state: &Conversation) -> Result<Vec<Option<Uuid>>, Error> {
+        let Some(cursor) = state.transcript.clone() else {
+            return Ok(vec![None; state.messages.len()]);
+        };
+        let (messages, _, ids) =
+            self.read_transcript_blocks_and_render_ids(state.id, cursor, true)?;
+        if messages != state.messages {
+            return Err(Error::Invalid(
+                "conversation transcript does not match snapshot".into(),
+            ));
+        }
+        Ok(ids)
+    }
+
     pub fn conversation(&self, id: Uuid) -> Result<Conversation, Error> {
         self.load(id).map(|x| {
             let mut state = x.0;
@@ -12265,7 +12406,7 @@ impl Harness {
         })
     }
 
-    fn committed_view_frame(&self, id: Uuid, position: u64) -> Result<CommittedViewFrame, Error> {
+    fn committed_view_record(&self, id: Uuid, position: u64) -> Result<serde_json::Value, Error> {
         if position == 0 {
             return Err(Error::Invalid(
                 "committed view cursor has no snapshot".into(),
@@ -12289,7 +12430,7 @@ impl Harness {
         {
             return Err(Error::Invalid("unproven committed view transaction".into()));
         }
-        let mut value: serde_json::Value = serde_json::from_slice(&event.value)?;
+        let value: serde_json::Value = serde_json::from_slice(&event.value)?;
         let snapshot: serde_json::Value = serde_json::from_slice(&fork.value)?;
         if snapshot["version"] != 1
             || snapshot["conversation_id"] != serde_json::json!(id)
@@ -12323,6 +12464,11 @@ impl Harness {
                 "inconsistent committed view snapshot".into(),
             ));
         }
+        Ok(value)
+    }
+
+    fn committed_view_frame(&self, id: Uuid, position: u64) -> Result<CommittedViewFrame, Error> {
+        let mut value = self.committed_view_record(id, position)?;
         self.expand_event(id, &mut value)?;
         Ok(CommittedViewFrame {
             cursor: CommittedViewCursor {
@@ -15322,6 +15468,7 @@ impl Harness {
                             .map_err(|_| Error::Invalid("invalid progress history key".into()))?,
                     );
                     progress.push(decode_progress_history_frame(
+                        store,
                         serde_json::from_slice(&entry.value)?,
                         cursor.conversation,
                         position,
@@ -16115,6 +16262,7 @@ impl Harness {
                     .commit_for_version(&key, entry.version)?
                     .ok_or_else(|| Error::Invalid("untracked progress history record".into()))?;
                 decode_progress_history_frame(
+                    self.owner.store(),
                     persisted,
                     cursor.conversation,
                     record.cursor.0,
@@ -24957,6 +25105,7 @@ pub struct Scheduler {
     reporter: Option<tokio::task::JoinHandle<()>>,
     foreground_worker: Option<tokio::task::JoinHandle<()>>,
     progress_retention: Option<tokio::task::JoinHandle<Result<(), Error>>>,
+    published_progress_retention: Option<tokio::task::JoinHandle<Result<(), Error>>>,
     reporter_error: Arc<std::sync::Mutex<Option<String>>>,
     worker_errors: Arc<std::sync::Mutex<HashMap<Uuid, String>>>,
     summary_tasks: HashMap<Uuid, SummaryTask>,
@@ -25782,6 +25931,7 @@ impl Scheduler {
             reporter: None,
             foreground_worker: None,
             progress_retention: None,
+            published_progress_retention: None,
             reporter_error: Arc::new(std::sync::Mutex::new(None)),
         }
     }
@@ -25966,6 +26116,50 @@ impl Scheduler {
     pub fn view_status(&self, id: Uuid) -> Result<ConversationStatusView, Error> {
         self.harness.view_status(id)
     }
+    /// Stable identities aligned with this exact conversation snapshot.
+    pub fn message_render_ids(&self, state: &Conversation) -> Result<Vec<Option<Uuid>>, Error> {
+        self.harness.message_render_ids(state)
+    }
+
+    /// Resolve identities at the authenticated observation boundary, not the
+    /// latest conversation boundary, which may already have been compacted.
+    pub fn committed_message_render_ids(
+        &self,
+        frame: &CommittedViewFrame,
+    ) -> Result<Vec<Option<Uuid>>, Error> {
+        let verified = self
+            .harness
+            .committed_view_frame(frame.cursor.conversation, frame.cursor.position)?;
+        if verified.value != frame.value {
+            return Err(Error::Invalid(
+                "committed observation does not match its cursor".into(),
+            ));
+        }
+        let mut key = b"durable/observer/".to_vec();
+        key.extend_from_slice(frame.cursor.conversation.as_bytes());
+        key.extend_from_slice(b"/r");
+        key.extend_from_slice(&frame.cursor.position.to_be_bytes());
+        let entry = self
+            .harness
+            .owner
+            .store()
+            .get(&key)?
+            .ok_or(Error::NotFound)?;
+        let value: serde_json::Value = serde_json::from_slice(&entry.value)?;
+        let cursor = serde_json::from_value(value["_transcript"].clone())?;
+        let (occurrences, _, ids) = self.harness.read_transcript_blocks_and_render_ids(
+            frame.cursor.conversation,
+            cursor,
+            true,
+        )?;
+        let messages: Vec<Message> = serde_json::from_value(frame.value["messages"].clone())?;
+        if occurrences != messages {
+            return Err(Error::Invalid(
+                "observation transcript does not match snapshot".into(),
+            ));
+        }
+        Ok(ids)
+    }
     pub fn tool_progress_events(
         &self,
         attempt_id: Uuid,
@@ -25998,6 +26192,25 @@ impl Scheduler {
             conversation: id,
             position: head.0,
         })
+    }
+    /// Read authenticated submission statuses without expanding the transcript.
+    pub fn committed_view_submissions(
+        &self,
+        cursor: &CommittedViewCursor,
+    ) -> Result<Vec<Submission>, Error> {
+        let value = self
+            .harness
+            .committed_view_record(cursor.conversation, cursor.position)?;
+        Ok(serde_json::from_value(value["submissions"].clone())?)
+    }
+
+    /// Read one authenticated committed observation by its exact position.
+    pub fn committed_view_at(
+        &self,
+        cursor: &CommittedViewCursor,
+    ) -> Result<CommittedViewFrame, Error> {
+        self.harness
+            .committed_view_frame(cursor.conversation, cursor.position)
     }
     /// Read the next committed view without waiting for a future observation.
     pub fn next_committed_view(
@@ -27580,6 +27793,47 @@ impl Scheduler {
         Ok(())
     }
 
+    /// Opt into expiry of new published checkpointable progress payloads.
+    ///
+    /// The format opt-in is persisted so every writer uses the same storage,
+    /// including after reopen. Reattach the worker after reopening to continue
+    /// collection. Legacy inline frames, tool outcomes and fork data stay readable.
+    pub fn start_published_checkpointable_progress_retention(
+        &mut self,
+        retain_for: Duration,
+        interval: Duration,
+    ) -> Result<(), Error> {
+        let retain_ms = u64::try_from(retain_for.as_millis())
+            .ok()
+            .filter(|time| *time > 0)
+            .ok_or_else(|| Error::Invalid("invalid published progress retention".into()))?;
+        if interval.is_zero() || self.published_progress_retention.is_some() {
+            return Err(Error::Invalid(
+                "published progress retention needs a nonzero interval and one worker".into(),
+            ));
+        }
+        let reader = self.harness.worker();
+        crate::published_progress_retention::enable(reader.owner.store())?;
+        let cancel = self.reporter_cancel.clone();
+        self.published_progress_retention = Some(tokio::spawn(async move {
+            let mut after = Vec::new();
+            while !cancel.is_cancelled() {
+                crate::published_progress_retention::sweep(
+                    reader.owner.store(),
+                    &mut after,
+                    unix_ms(),
+                    retain_ms,
+                )?;
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(interval) => (),
+                }
+            }
+            Ok(())
+        }));
+        Ok(())
+    }
+
     /// Most recent background reporter failure, if any. Reopen after storage errors.
     pub fn reporter_error(&self) -> Option<String> {
         self.reporter_error
@@ -27866,7 +28120,13 @@ impl Scheduler {
         {
             error.get_or_insert(Error::Invalid(format!("foreground scheduler task: {e}")));
         }
-        if let Some(worker) = self.progress_retention.take() {
+        for worker in [
+            self.progress_retention.take(),
+            self.published_progress_retention.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
             match worker.await {
                 Ok(Ok(())) => (),
                 Ok(Err(e)) => {
@@ -34254,7 +34514,7 @@ mod scheduler_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("db");
         let model = placement_model();
-        let (id, child, ids, expected);
+        let (id, child, ids, expected, expected_render);
         {
             let mut h = Harness::open_paused(&path, options(model.clone())).unwrap();
             id = h.create_conversation(config()).unwrap();
@@ -34278,6 +34538,8 @@ mod scheduler_tests {
             }
             h.save(&c, Expected::Version(version)).unwrap();
             let source = h.conversation(id).unwrap();
+            expected_render = h.message_render_ids(&source).unwrap();
+            assert_ne!(expected_render[0], expected_render[1]);
             expected = h
                 .resolved_occurrences(id, source.transcript.clone().unwrap())
                 .unwrap();
@@ -34292,6 +34554,7 @@ mod scheduler_tests {
                 .unwrap();
             let forked = h.conversation(child).unwrap();
             assert_eq!(forked.messages.len(), 1);
+            assert_eq!(h.message_render_ids(&forked).unwrap(), expected_render[..1]);
             assert_eq!(forked.content_blocks[&0], c.content_blocks[&0]);
             assert_eq!(
                 h.resolved_occurrences(child, forked.transcript.unwrap())
@@ -34307,6 +34570,7 @@ mod scheduler_tests {
         let mut h = Harness::open_paused(&path, options(model)).unwrap();
         let forked = h.conversation(child).unwrap();
         let marker = forked.transcript.clone().unwrap();
+        assert_eq!(h.message_render_ids(&forked).unwrap(), expected_render[..1]);
         assert_eq!(forked.content_blocks[&0].message_id, ids[0]);
         assert_eq!(
             h.resolved_occurrences(child, forked.transcript.unwrap())
@@ -39883,6 +40147,10 @@ mod scheduler_tests {
             .unwrap();
         let (mut state, version) = h.load(id).unwrap();
         assert_eq!(state.messages, legacy.messages);
+        assert_eq!(
+            h.message_render_ids(&state).unwrap(),
+            vec![None; state.messages.len()]
+        );
         state.messages.push(Message::User {
             content: "new".into(),
         });
@@ -39898,6 +40166,10 @@ mod scheduler_tests {
             content: "new".into(),
         });
         h.save(&state, Expected::Version(version)).unwrap();
+        let migrated = h.conversation(id).unwrap();
+        let render_ids = h.message_render_ids(&migrated).unwrap();
+        assert!(render_ids.iter().all(Option::is_some));
+        assert_ne!(render_ids[0], render_ids[1]);
         let history = h
             .history(
                 id,
@@ -39911,7 +40183,9 @@ mod scheduler_tests {
         );
         drop(h);
         let h = Harness::open_paused(&path, options(model)).unwrap();
-        assert_eq!(h.conversation(id).unwrap().messages, state.messages);
+        let reopened = h.conversation(id).unwrap();
+        assert_eq!(reopened.messages, state.messages);
+        assert_eq!(h.message_render_ids(&reopened).unwrap(), render_ids);
     }
     #[test]
     fn snapshots_and_forks_share_message_storage() {

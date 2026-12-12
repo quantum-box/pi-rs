@@ -14,7 +14,7 @@ use pi_rs_workbench::package_manifest::{
 };
 use pi_rs_workbench::package_pattern::{ResourceMatcher, has_path_glob};
 use pi_rs_workbench::process_cleanup::{Children, owns_kill_target};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -985,33 +985,37 @@ fn display_source(source: &str) -> String {
 }
 
 // Updates reconcile each configured revision, including a user declaration
-// shadowed by a project declaration. Transient CLI packages are not persisted
+// shadowed by a project declaration. Project filtering deltas use the user
+// install. Transient CLI packages are not persisted
 // and are refreshed by prepare instead.
 fn configured_update_sources(args: &Cli) -> Result<Vec<String>> {
     let mut files = vec![(
         config::agent_dir().join("settings.json"),
         config::agent_dir(),
+        false,
     )];
     if args.trusted {
         files.push((
             args.workspace.join(".pi/settings.json"),
             args.workspace.join(".pi"),
+            true,
         ));
     }
     update_sources_with_settings(&files, Some(&args.settings))
 }
 
 #[cfg(test)]
-fn update_sources(files: &[(PathBuf, PathBuf)]) -> Result<Vec<String>> {
+fn update_sources(files: &[(PathBuf, PathBuf, bool)]) -> Result<Vec<String>> {
     update_sources_with_settings(files, None)
 }
 
 fn update_sources_with_settings(
-    files: &[(PathBuf, PathBuf)],
+    files: &[(PathBuf, PathBuf, bool)],
     settings: Option<&config::Settings>,
 ) -> Result<Vec<String>> {
     let mut sources = Vec::new();
-    for (file, base) in files {
+    let mut user_identities = BTreeSet::new();
+    for (file, base, project) in files {
         let document = match settings.and_then(|settings| settings.stored_layer(base)) {
             Some(snapshot) => snapshot.clone(),
             None => config::read_object(file)?,
@@ -1024,6 +1028,13 @@ fn update_sources_with_settings(
                 let source = source_field(value)
                     .ok_or_else(|| Error::Config("package needs a source".into()))?;
                 let source = normalize(source, base)?;
+                if !project {
+                    user_identities.insert(source_identity(&source));
+                } else if value["autoload"] == false
+                    && user_identities.contains(&source_identity(&source))
+                {
+                    continue;
+                }
                 if !sources.contains(&source) {
                     sources.push(source);
                 }
@@ -4855,7 +4866,10 @@ printf '%s\n' '{"version":1,"response":{"Ok":{"id":"single","dependencies":[],"c
         )
         .unwrap();
         std::fs::write(&project, json!({"packages":[{"source":"git:https://example.com/team/pkg.git#v2"}, "cargo:other@1"]}).to_string()).unwrap();
-        let files = vec![(user, root.path().into()), (project, root.path().into())];
+        let files = vec![
+            (user, root.path().into(), false),
+            (project, root.path().into(), true),
+        ];
         let sources = update_sources(&files).unwrap();
         assert_eq!(sources.len(), 3);
         let package = sources
@@ -4866,6 +4880,30 @@ printf '%s\n' '{"version":1,"response":{"Ok":{"id":"single","dependencies":[],"c
         assert!(package.iter().any(|source| source.ends_with("#v1")));
         assert!(package.iter().any(|source| source.ends_with("#v2")));
     }
+    #[test]
+    fn update_skips_project_filtering_deltas_over_user_packages() {
+        let root = tempfile::tempdir().unwrap();
+        let user = root.path().join("user.json");
+        let project = root.path().join("project.json");
+        let user_source = "git:https://example.com/team/pkg.git#user";
+        let project_only = "git:https://example.com/team/standalone.git#project";
+        std::fs::write(&user, json!({"packages":[user_source]}).to_string()).unwrap();
+        std::fs::write(
+            &project,
+            json!({"packages":[
+                {"source":"git:https://example.com/team/pkg.git#delta","autoload":false,"prompts":["+demo.md"]},
+                {"source":project_only,"autoload":false}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        let files = vec![
+            (user, root.path().into(), false),
+            (project, root.path().into(), true),
+        ];
+        assert_eq!(update_sources(&files).unwrap(), [user_source, project_only]);
+    }
+
     #[cfg(windows)]
     #[test]
     fn package_sources_and_filters_accept_windows_shell_drive_paths() {
