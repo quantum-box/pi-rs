@@ -596,7 +596,8 @@ fn regular_scrollback_streams_text_and_repairs_reclassified_markdown() {
             "--tui-mode",
             "regular",
         ]);
-    let (mut master, _slave, _process) = spawn_child_pty_with_size(&mut command, 12, 78);
+    set_fixture_intro_seen(&command).unwrap();
+    let (mut master, _slave, process) = spawn_child_pty_with_size(&mut command, 12, 78);
     output_until(&mut master, |text| {
         completed_frame(text, |frame| frame.contains("scroll-model"))
     });
@@ -608,6 +609,38 @@ fn regular_scrollback_streams_text_and_repairs_reclassified_markdown() {
             }
             assert!(completion_terminal_text(frame).contains(&format!("[{HEAD}][fixture]")));
             assert_eq!(text.matches(HEAD).count(), 1);
+            true
+        })
+    });
+
+    master.write_all(b"/settings\r").unwrap();
+    output_until(&mut master, |text| {
+        completed_frame(text, |frame| frame.contains("Auto-compact"))
+    });
+    resize_widget_terminal(&master, &process, 18, 96);
+    output_until(&mut master, |text| {
+        completed_frame(text, |frame| {
+            if !frame.contains("\x1b[3J") || !frame.contains("Auto-compact") {
+                return false;
+            }
+            assert_eq!(
+                frame.matches(HEAD).count(),
+                1,
+                "resize lost the live transcript"
+            );
+            true
+        })
+    });
+    master.write_all(b"\x1b").unwrap();
+    output_until(&mut master, |text| {
+        completed_frame(text, |frame| {
+            if frame.contains("Auto-compact") || !frame.contains(FIRST_TAIL) {
+                return false;
+            }
+            assert!(
+                !frame.contains(HEAD),
+                "closing the modal repeated the live prefix"
+            );
             true
         })
     });
