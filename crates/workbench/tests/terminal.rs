@@ -10473,5 +10473,366 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         extension_editor_timeout_disconnects_reparented_terminal_reader,
         mcp_inspector_lists_servers_and_announced_tool_exposure,
         mcp_manager_handles_loopback_oauth_sign_in_and_sign_out,
+        edit_preview_is_visible_before_the_file_changes_in_both_terminal_modes,
+        slow_large_edit_reports_omitted_preview_before_mutation,
     }
+}
+
+fn edit_preview_is_visible_before_the_file_changes_in_both_terminal_modes() {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+
+    let sgr = regex::Regex::new(r"\x1b\[[0-9;]*m").unwrap();
+    let has_diff = |text: &str| {
+        let plain = sgr.replace_all(text, "");
+        plain.contains("-1 original-value") && plain.contains("+1 updated-value")
+    };
+
+    for (mode, expanded, edit_enabled) in [
+        ("regular", false, true),
+        ("fullscreen", true, true),
+        ("regular", false, false),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(
+            home.join("settings.json"),
+            json!({"expandTools":expanded}).to_string(),
+        )
+        .unwrap();
+        let target = root.path().join("sample.txt");
+        std::fs::write(&target, "original-value\n").unwrap();
+        let extension = root.path().join("hold-edit.py");
+        std::fs::write(
+            &extension,
+            r#"#!/usr/bin/env python3
+import json, pathlib, sys, time
+
+request = json.load(sys.stdin)
+result = None
+if request["type"] == "describe":
+    result = {"id":"hold-edit","dependencies":[],"tools":[],"commands":[]}
+elif request["type"] == "before_request":
+    result = request["request"]
+elif request["type"] == "before_tool":
+    if request["name"] == "edit":
+        root = pathlib.Path(__file__).parent
+        count = 2 if (root / "waiting-1").exists() else 1
+        (root / f"waiting-{count}").touch()
+        deadline = time.monotonic() + 30
+        while not (root / f"release-{count}").exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+    result = {"allow":True,"reason":None}
+print(json.dumps({"version":1,"response":{"Ok":result}}), flush=True)
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            for (delta, finish) in [
+                (
+                    json!({"tool_calls":[
+                        {"index":0,"id":"edit-call","type":"function",
+                         "function":{"name":"edit","arguments":json!({"path":"sample.txt","edits":[
+                            {"oldText":"original-value","newText":"updated-value"}
+                         ]}).to_string()}},
+                        {"index":1,"id":"edit-call-2","type":"function",
+                         "function":{"name":"edit","arguments":json!({"path":"sample.txt","edits":
+                            {"oldText":"updated-value","newText":"final-value"}
+                         }).to_string()}}
+                    ]}),
+                    "tool_calls",
+                ),
+                (json!({"content":"Edit fixture finished"}), "stop"),
+            ] {
+                let mut socket = loop {
+                    let mut socket = match listener.accept() {
+                        Ok((socket, _)) => socket,
+                        Err(error)
+                            if error.kind() == ErrorKind::WouldBlock
+                                && Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(Duration::from_millis(5));
+                            continue;
+                        }
+                        Err(error) => panic!("waiting for model request: {error}"),
+                    };
+                    prepare_gate(&socket);
+                    let mut reader = BufReader::new(&socket);
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let post = line.starts_with("POST ");
+                    let mut length = 0;
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                            break;
+                        }
+                        if let Some(value) =
+                            line.to_ascii_lowercase().strip_prefix("content-length:")
+                        {
+                            length = value.trim().parse().unwrap();
+                        }
+                    }
+                    reader.read_exact(&mut vec![0; length]).unwrap();
+                    if post {
+                        break socket;
+                    }
+                    socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                };
+                let chunk = json!({"choices":[{"index":0,"delta":delta,"finish_reason":null}]});
+                let end = json!({"choices":[{"index":0,"delta":{},"finish_reason":finish}]});
+                let events = format!("data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n");
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}", events.len()).unwrap();
+            }
+        });
+
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+        command
+            .current_dir(root.path())
+            .env("PI_RS_HOME", &home)
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env("no_proxy", "127.0.0.1,localhost")
+            .env("TERM", "xterm-256color")
+            .args([
+                "--no-trust",
+                "--no-mcp",
+                "--offline",
+                "--model",
+                "fixture",
+                "--endpoint",
+                &endpoint,
+                "--tui-mode",
+                mode,
+                "--extension",
+            ])
+            .arg(&extension);
+        if edit_enabled {
+            command.arg("--no-session");
+        } else {
+            let session_path = root.path().join("plan.jsonl");
+            let events = [
+                pi_rs::Event::Created {
+                    session_id: uuid::Uuid::new_v4(),
+                },
+                pi_rs::Event::ExtensionStates {
+                    states: [(
+                        "plan-mode".into(),
+                        pi_rs::ExtensionState {
+                            version: 1,
+                            data: json!({"mode":"planning","plan":"Inspect the workspace"}),
+                        },
+                    )]
+                    .into_iter()
+                    .collect(),
+                },
+            ];
+            let records = events
+                .into_iter()
+                .zip(1..)
+                .map(|(event, id)| pi_rs::Record {
+                    id,
+                    parent: (id > 1).then_some(id - 1),
+                    run_id: None,
+                    version: 3,
+                    timestamp: None,
+                    event,
+                });
+            pi_rs::Session::from_records(records.collect())
+                .unwrap()
+                .export_jsonl(&session_path)
+                .unwrap();
+            command.arg("--session").arg(session_path);
+        }
+        let lock_owner = std::env::var_os("HOME").unwrap_or_default();
+        let lock_dir = std::env::temp_dir().join(format!(
+            "pi-rs-file-locks-{:x}",
+            Sha256::digest(lock_owner.as_encoded_bytes())
+        ));
+        std::fs::create_dir_all(&lock_dir).unwrap();
+        let canonical = target.canonicalize().unwrap();
+        let lock_path = lock_dir.join(format!(
+            "{:x}.lock",
+            Sha256::digest(canonical.as_os_str().as_encoded_bytes())
+        ));
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(lock_path)
+            .unwrap();
+        lock.lock().unwrap();
+
+        let (mut master, _process) = spawn_capability_test_terminal(&mut command);
+        output_until_with_timeout(&mut master, Duration::from_secs(20), |text| {
+            text.contains("Ctrl+O")
+        });
+        master.write_all(b"edit sample file\r").unwrap();
+        if edit_enabled {
+            output_until_with_timeout(&mut master, Duration::from_secs(20), |_| {
+                root.path().join("waiting-1").exists()
+            });
+            std::fs::write(root.path().join("release-1"), "").unwrap();
+            output_until_with_timeout(&mut master, Duration::from_secs(20), has_diff);
+            assert_eq!(
+                std::fs::read_to_string(&target).unwrap(),
+                "original-value\n"
+            );
+            lock.unlock().unwrap();
+            output_until_with_timeout(&mut master, Duration::from_secs(20), |_| {
+                root.path().join("waiting-2").exists()
+            });
+            lock.lock().unwrap();
+            std::fs::write(root.path().join("release-2"), "").unwrap();
+            output_until_with_timeout(&mut master, Duration::from_secs(20), |text| {
+                let plain = sgr.replace_all(text, "");
+                plain.contains("-1 updated-value") && plain.contains("+1 final-value")
+            });
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "updated-value\n");
+            lock.unlock().unwrap();
+        } else {
+            lock.unlock().unwrap();
+        }
+        output_until_with_timeout(&mut master, Duration::from_secs(20), |text| {
+            if !edit_enabled {
+                assert!(
+                    !has_diff(text),
+                    "read-only tool profile rendered an edit preview"
+                );
+            }
+            text.contains("Edit fixture finished")
+        });
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            if edit_enabled {
+                "final-value\n"
+            } else {
+                "original-value\n"
+            },
+        );
+        server.join().unwrap();
+    }
+}
+
+fn slow_large_edit_reports_omitted_preview_before_mutation() {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("large.txt");
+    let old = (0..70_000)
+        .map(|i| format!("a{i:06}\n"))
+        .collect::<String>();
+    let new = (0..70_000)
+        .map(|i| format!("b{i:06}\n"))
+        .collect::<String>();
+    std::fs::write(&path, &old).unwrap();
+    let owner = std::env::var_os("HOME").unwrap_or_default();
+    let lock_dir = std::env::temp_dir().join(format!(
+        "pi-rs-file-locks-{:x}",
+        Sha256::digest(owner.as_encoded_bytes())
+    ));
+    std::fs::create_dir_all(&lock_dir).unwrap();
+    let canonical = path.canonicalize().unwrap();
+    let lock_path = lock_dir.join(format!(
+        "{:x}.lock",
+        Sha256::digest(canonical.as_os_str().as_encoded_bytes())
+    ));
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .unwrap();
+    lock.lock().unwrap();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let args = json!({"path":"large.txt","edits":[{"oldText":old,"newText":new}]}).to_string();
+    let server = std::thread::spawn(move || {
+        let mut socket = loop {
+            let (mut socket, _) = listener.accept().unwrap();
+            prepare_gate(&socket);
+            let mut reader = BufReader::new(&socket);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let post = line.starts_with("POST ");
+            let mut length = 0;
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            reader.read_exact(&mut vec![0; length]).unwrap();
+            if post {
+                break socket;
+            }
+            socket
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+        };
+        let delta = json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,
+            "id":"large-edit","type":"function","function":{"name":"edit","arguments":args}
+        }]},"finish_reason":null}]});
+        let finish = json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]});
+        let body = format!("data: {delta}\n\ndata: {finish}\n\ndata: [DONE]\n\n");
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    });
+    let (mut master, _process) = spawn_capability_test_terminal(
+        Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(root.path())
+            .env("PI_RS_HOME", root.path().join("home"))
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env("no_proxy", "127.0.0.1,localhost")
+            .env("TERM", "xterm-256color")
+            .args([
+                "--no-session",
+                "--no-trust",
+                "--no-mcp",
+                "--offline",
+                "--model",
+                "fixture",
+                "--endpoint",
+                &endpoint,
+                "--tui-mode",
+                "regular",
+            ]),
+    );
+    output_until_with_timeout(&mut master, Duration::from_secs(20), |text| {
+        text.contains("Ctrl+O")
+    });
+    master.write_all(b"edit the large file\r").unwrap();
+    output_until_with_timeout(&mut master, Duration::from_secs(30), |text| {
+        text.contains("Edit preview omitted: preview exceeded the time limit.")
+    });
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .starts_with("a000000\n")
+    );
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 70_000 * 8);
+    master.write_all(b"\x1b").unwrap();
+    lock.unlock().unwrap();
+    server.join().unwrap();
 }

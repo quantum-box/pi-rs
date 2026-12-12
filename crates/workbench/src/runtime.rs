@@ -1583,6 +1583,236 @@ async fn load_configured_extensions(
     Ok(extensions)
 }
 
+struct EditPreview {
+    workspace: std::path::PathBuf,
+    slot: Arc<tokio::sync::Semaphore>,
+}
+
+#[derive(Debug, PartialEq)]
+enum PreviewResult {
+    Computed(Option<std::result::Result<String, String>>),
+    Omitted(&'static str),
+    Cancelled,
+}
+
+#[cfg(windows)]
+mod preview_job {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, SetInformationJobObject,
+    };
+
+    pub fn attach(child: &tokio::process::Child) -> std::io::Result<OwnedHandle> {
+        let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if raw.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let job = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        limits.BasicLimitInformation.LimitFlags =
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+        limits.ProcessMemoryLimit = 256 * 1024 * 1024;
+        let configured = unsafe {
+            SetInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of_val(&limits) as u32,
+            )
+        };
+        if configured == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let process = child
+            .raw_handle()
+            .ok_or_else(|| std::io::Error::other("preview process exited"))?;
+        if unsafe { AssignProcessToJobObject(job.as_raw_handle(), process) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(job)
+    }
+}
+
+struct CancelPreviewOnDrop(CancellationToken);
+
+impl Drop for CancelPreviewOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+async fn run_edit_preview(
+    slot: Arc<tokio::sync::Semaphore>,
+    cancellation: &CancellationToken,
+    executable: &std::path::Path,
+    workspace: &std::path::Path,
+    args: &serde_json::Value,
+    deadline: Duration,
+) -> PreviewResult {
+    let Ok(permit) = slot.try_acquire_owned() else {
+        return PreviewResult::Omitted("another preview is still running");
+    };
+    if cancellation.is_cancelled() {
+        return PreviewResult::Cancelled;
+    }
+    let input = match serde_json::to_vec(&(workspace, args)) {
+        Ok(input) => input,
+        Err(_) => return PreviewResult::Omitted("could not encode arguments"),
+    };
+    let dropped = CancellationToken::new();
+    let guard = CancelPreviewOnDrop(dropped.clone());
+    let task = tokio::spawn(run_edit_preview_owned(
+        permit,
+        cancellation.clone(),
+        dropped,
+        executable.to_owned(),
+        input,
+        deadline,
+    ));
+    let result = task
+        .await
+        .unwrap_or(PreviewResult::Omitted("preview supervisor failed"));
+    drop(guard);
+    result
+}
+
+async fn run_edit_preview_owned(
+    permit: tokio::sync::OwnedSemaphorePermit,
+    cancellation: CancellationToken,
+    dropped: CancellationToken,
+    executable: std::path::PathBuf,
+    input: Vec<u8>,
+    deadline: Duration,
+) -> PreviewResult {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    if cancellation.is_cancelled() || dropped.is_cancelled() {
+        return PreviewResult::Cancelled;
+    }
+    let mut command = tokio::process::Command::new(executable);
+    command
+        .arg("--internal-edit-preview")
+        .env_remove("PI_RS_MODEL_TOKEN")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(target_os = "linux")]
+    unsafe {
+        command.pre_exec(|| {
+            let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
+            if libc::getrlimit(libc::RLIMIT_AS, limit.as_mut_ptr()) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let mut limit = limit.assume_init();
+            limit.rlim_cur = limit.rlim_cur.min(2 * 1024 * 1024 * 1024);
+            if libc::setrlimit(libc::RLIMIT_AS, &limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(_) => return PreviewResult::Omitted("could not start preview process"),
+    };
+    #[cfg(windows)]
+    let _job = match preview_job::attach(&child) {
+        Ok(job) => job,
+        Err(_) => {
+            let _ = child.start_kill();
+            if child.wait().await.is_err() {
+                std::mem::forget(permit);
+            }
+            return PreviewResult::Omitted("could not limit preview process");
+        }
+    };
+    let mut stdin = child.stdin.take().expect("piped preview stdin");
+    let stdout = child.stdout.take().expect("piped preview stdout");
+    let exchange = async {
+        stdin.write_all(&input).await?;
+        stdin.write_all(b"\n").await?;
+        stdin.flush().await?;
+        let mut bytes = Vec::new();
+        let mut limited_stdout = stdout.take(1024 * 1024);
+        let (read, status) = tokio::join!(limited_stdout.read_to_end(&mut bytes), child.wait());
+        read?;
+        let status = status?;
+        if !status.success() {
+            return Err(std::io::Error::other("preview process failed"));
+        }
+        serde_json::from_slice(&bytes).map_err(std::io::Error::other)
+    };
+    let result = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => PreviewResult::Cancelled,
+        _ = dropped.cancelled() => PreviewResult::Cancelled,
+        result = tokio::time::timeout(deadline, exchange) => match result {
+            Ok(Ok(result)) => PreviewResult::Computed(result),
+            Ok(Err(_)) => PreviewResult::Omitted("preview process failed"),
+            Err(_) => PreviewResult::Omitted("preview exceeded the time limit"),
+        }
+    };
+    if !matches!(result, PreviewResult::Computed(_)) {
+        let _ = child.start_kill();
+        if child.wait().await.is_err() {
+            // Do not make the slot available if we could not confirm reaping.
+            std::mem::forget(permit);
+        }
+    }
+    result
+}
+
+#[async_trait::async_trait]
+impl pi_rs::AuthorizedToolPreview for EditPreview {
+    async fn preview(
+        &self,
+        owner: &str,
+        name: &str,
+        args: &serde_json::Value,
+        context: &pi_rs::ToolContext,
+    ) {
+        if name != "edit" || owner != pi_rs_workbench::coding::LOCAL_CODING_TOOLS_ID {
+            return;
+        }
+        let result = match std::env::current_exe() {
+            Ok(executable) => {
+                run_edit_preview(
+                    self.slot.clone(),
+                    &context.cancellation,
+                    &executable,
+                    &self.workspace,
+                    args,
+                    Duration::from_secs(5),
+                )
+                .await
+            }
+            Err(_) => PreviewResult::Omitted("could not locate preview process"),
+        };
+        if context.cancellation.is_cancelled() {
+            return;
+        }
+        let (text, is_error, omitted) = match result {
+            PreviewResult::Computed(Some(Ok(diff))) => (diff, false, false),
+            PreviewResult::Computed(Some(Err(error))) => (error, true, false),
+            PreviewResult::Computed(None) => (
+                "Edit preview omitted: arguments could not be rendered.".into(),
+                false,
+                true,
+            ),
+            PreviewResult::Omitted(reason) => {
+                (format!("Edit preview omitted: {reason}."), false, true)
+            }
+            PreviewResult::Cancelled => return,
+        };
+        output(json!({
+            "type": "internal_edit_preview", "operationId": context.operation_id,
+            "text": text, "isError": is_error, "omitted": omitted,
+        }));
+    }
+}
+
 async fn configure_after(
     args: &Cli,
     interactive_mcp: bool,
@@ -1731,11 +1961,20 @@ async fn configure_after(
         } else {
             Vec::new()
         };
+        if args.terminal_managed_worker {
+            registry.set_authorized_tool_preview(Arc::new(EditPreview {
+                workspace: args.workspace.clone(),
+                slot: Arc::new(tokio::sync::Semaphore::new(1)),
+            }));
+        }
         registry.omit_default_tool_timeout(args.tool_timeout_secs.is_none());
-        registry.publish_tool_attempts(matches!(
-            args.mode,
-            Some(super::OutputMode::Json | super::OutputMode::Rpc)
-        ));
+        registry.publish_tool_attempts(
+            args.terminal_managed_worker
+                || matches!(
+                    args.mode,
+                    Some(super::OutputMode::Json | super::OutputMode::Rpc)
+                ),
+        );
         registry.register(Arc::new(LocalCommandPolicy(CommandPolicy {
             allow_commands: args.allow_commands,
         })))?;
@@ -2130,6 +2369,103 @@ mod session_lifecycle_tests {
                 .await?;
             }
             Ok(())
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn preview_process_is_killed_on_timeout_cancellation_and_future_drop() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let executable = root.path().join("slow-preview");
+        std::fs::write(
+            &executable,
+            "#!/bin/sh\nprintf '%s' $$ > \"$(dirname \"$0\")/pid\"\nexec sleep 60\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let marker = root.path().join("pid");
+        let slot = Arc::new(tokio::sync::Semaphore::new(1));
+
+        for action in ["timeout", "cancel", "drop"] {
+            let _ = std::fs::remove_file(&marker);
+            let cancellation = CancellationToken::new();
+            let task_cancel = cancellation.clone();
+            let task_slot = slot.clone();
+            let path = executable.clone();
+            let workspace = root.path().to_owned();
+            let task = tokio::spawn(async move {
+                run_edit_preview(
+                    task_slot,
+                    &task_cancel,
+                    &path,
+                    &workspace,
+                    &json!({}),
+                    if action == "timeout" {
+                        Duration::from_millis(300)
+                    } else {
+                        Duration::from_secs(30)
+                    },
+                )
+                .await
+            });
+            let pid: i32 = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let Ok(contents) = std::fs::read_to_string(&marker)
+                        && let Ok(pid) = contents.parse()
+                    {
+                        break pid;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let busy = run_edit_preview(
+                slot.clone(),
+                &CancellationToken::new(),
+                &executable,
+                root.path(),
+                &json!({}),
+                Duration::from_secs(1),
+            )
+            .await;
+            assert_eq!(
+                busy,
+                PreviewResult::Omitted("another preview is still running")
+            );
+            match action {
+                "cancel" => cancellation.cancel(),
+                "drop" => task.abort(),
+                _ => {}
+            }
+            let result = tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .unwrap();
+            match action {
+                "cancel" => assert_eq!(result.unwrap(), PreviewResult::Cancelled),
+                "timeout" => assert_eq!(
+                    result.unwrap(),
+                    PreviewResult::Omitted("preview exceeded the time limit")
+                ),
+                _ => assert!(result.unwrap_err().is_cancelled()),
+            }
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while unsafe { libc::kill(pid, 0) } == 0 {
+                    assert_eq!(
+                        slot.available_permits(),
+                        0,
+                        "slot released before child exit"
+                    );
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                while slot.available_permits() == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("preview child must exit and release its slot");
         }
     }
 
