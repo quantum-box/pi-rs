@@ -769,178 +769,202 @@ pub(super) fn run(mut cases: Vec<Case>) {
     let mut failed = Vec::new();
     let mut successes = Vec::new();
     let mut ignored = 0;
-    loop {
-        while active.len() < threads
-            && INTERRUPTED.load(Ordering::Relaxed) == 0
-            && !(fail_fast
-                && active.iter().any(|(_, case)| match case {
-                    Ok(case) => case.status.is_some_and(|status| !status.success()),
-                    Err(_) => true,
-                }))
-        {
-            let Some((name, _)) = pending.next() else {
-                break;
-            };
-            if args.bench {
-                ignored += 1;
-                record(&mut log, "ignored", name);
-                if json {
-                    println!(
-                        "{}",
-                        serde_json::json!({"type":"test", "event":"started", "name":name})
-                    );
-                    println!(
-                        "{}",
-                        serde_json::json!({"type":"test", "event":"ignored", "name":name})
-                    );
-                } else if terse {
-                    print!("{}", styled("i", "33", color));
-                    std::io::stdout().flush().unwrap();
-                } else {
-                    println!("test {name} ... {}", styled("ignored", "33", color));
-                }
-                continue;
-            }
-            if json {
-                println!(
-                    "{}",
-                    serde_json::json!({"type":"test", "event":"started", "name":name})
-                );
-            } else if !terse && threads == 1 {
-                print!("test {name} ... ");
-                std::io::stdout().flush().unwrap();
-            }
-            let mut case = RunningCase::spawn(name, nocapture);
-            if let Ok(running) = &mut case {
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
-                if std::env::var_os("PI_RS_TEST_DELAY_EXIT_WATCH").is_some()
-                    && name == "b_registration_success"
+    let output = {
+        let mut stdout = std::io::stdout().lock();
+        (|| -> std::io::Result<()> {
+            loop {
+                while active.len() < threads
+                    && INTERRUPTED.load(Ordering::Relaxed) == 0
+                    && !(fail_fast
+                        && active.iter().any(|(_, case)| match case {
+                            Ok(case) => case.status.is_some_and(|status| !status.success()),
+                            Err(_) => true,
+                        }))
                 {
-                    let first = active[0]
-                        .1
-                        .as_ref()
-                        .expect("first registration case")
-                        .child
-                        .id();
-                    let directory = std::path::PathBuf::from(
-                        std::env::var_os("PI_RS_LIBTEST_FIXTURE_DIR").expect("fixture directory"),
-                    );
-                    let deadline = Instant::now() + Duration::from_secs(10);
-                    loop {
-                        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-                        let result = unsafe {
-                            libc::waitid(
-                                libc::P_PID,
-                                first as libc::id_t,
-                                &mut info,
-                                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-                            )
-                        };
-                        assert_eq!(result, 0, "inspect first case");
-                        if unsafe { info.si_pid() } != 0 {
-                            break;
+                    let Some((name, _)) = pending.next() else {
+                        break;
+                    };
+                    if args.bench {
+                        ignored += 1;
+                        record(&mut log, "ignored", name);
+                        if json {
+                            writeln!(
+                                stdout,
+                                "{}",
+                                serde_json::json!({"type":"test", "event":"started", "name":name})
+                            )?;
+                            writeln!(
+                                stdout,
+                                "{}",
+                                serde_json::json!({"type":"test", "event":"ignored", "name":name})
+                            )?;
+                        } else if terse {
+                            write!(stdout, "{}", styled("i", "33", color))?;
+                            stdout.flush()?;
+                        } else {
+                            writeln!(stdout, "test {name} ... {}", styled("ignored", "33", color))?;
                         }
-                        assert!(Instant::now() < deadline, "first case did not finish");
-                        std::thread::sleep(Duration::from_millis(2));
+                        continue;
                     }
-                    std::fs::write(directory.join("watch_delayed"), b"").unwrap();
-                    while !directory.join("allow_watch").exists() {
-                        assert!(Instant::now() < deadline, "watch release timed out");
-                        std::thread::sleep(Duration::from_millis(2));
+                    if json {
+                        writeln!(
+                            stdout,
+                            "{}",
+                            serde_json::json!({"type":"test", "event":"started", "name":name})
+                        )?;
+                    } else if !terse && threads == 1 {
+                        write!(stdout, "test {name} ... ")?;
+                        stdout.flush()?;
                     }
-                }
-                if !disable_exit_watch {
-                    running.exit_token = exit_order.watch(running.child.id());
-                    if let Some(directory) = &order_fixture
-                        && running.exit_token.is_some()
+                    let mut case = RunningCase::spawn(name, nocapture);
+                    if let Ok(running) = &mut case {
+                        #[cfg(any(target_os = "macos", target_os = "linux"))]
+                        if std::env::var_os("PI_RS_TEST_DELAY_EXIT_WATCH").is_some()
+                            && name == "b_registration_success"
+                        {
+                            let first = active[0]
+                                .1
+                                .as_ref()
+                                .expect("first registration case")
+                                .child
+                                .id();
+                            let directory = std::path::PathBuf::from(
+                                std::env::var_os("PI_RS_LIBTEST_FIXTURE_DIR")
+                                    .expect("fixture directory"),
+                            );
+                            let deadline = Instant::now() + Duration::from_secs(10);
+                            loop {
+                                let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                                let result = unsafe {
+                                    libc::waitid(
+                                        libc::P_PID,
+                                        first as libc::id_t,
+                                        &mut info,
+                                        libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                                    )
+                                };
+                                assert_eq!(result, 0, "inspect first case");
+                                if unsafe { info.si_pid() } != 0 {
+                                    break;
+                                }
+                                assert!(Instant::now() < deadline, "first case did not finish");
+                                std::thread::sleep(Duration::from_millis(2));
+                            }
+                            std::fs::write(directory.join("watch_delayed"), b"").unwrap();
+                            while !directory.join("allow_watch").exists() {
+                                assert!(Instant::now() < deadline, "watch release timed out");
+                                std::thread::sleep(Duration::from_millis(2));
+                            }
+                        }
+                        if !disable_exit_watch {
+                            running.exit_token = exit_order.watch(running.child.id());
+                            if let Some(directory) = &order_fixture
+                                && running.exit_token.is_some()
+                            {
+                                std::fs::write(directory.join(format!("watched-{name}")), b"")
+                                    .expect("record exit watcher registration");
+                            }
+                        }
+                        if let Err(error) = running.start() {
+                            let _ = running.child.kill();
+                            let _ = running.child.wait();
+                            case = Err(error);
+                        }
+                    }
+                    active.push((name, case));
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                    if std::env::var_os("PI_RS_TEST_DELAY_EXIT_WATCH").is_some()
+                        && name == "b_registration_success"
                     {
-                        std::fs::write(directory.join(format!("watched-{name}")), b"")
-                            .expect("record exit watcher registration");
+                        let directory = std::path::PathBuf::from(
+                            std::env::var_os("PI_RS_LIBTEST_FIXTURE_DIR")
+                                .expect("fixture directory"),
+                        );
+                        let watched_both = active.iter().all(|(_, case)| {
+                            case.as_ref().is_ok_and(|case| case.exit_token.is_some())
+                        });
+                        let status = if watched_both { "watched" } else { "fallback" };
+                        std::fs::write(directory.join("watch_registered"), status).unwrap();
+                        unsafe { libc::raise(libc::SIGSTOP) };
                     }
                 }
-                if let Err(error) = running.start() {
-                    let _ = running.child.kill();
-                    let _ = running.child.wait();
-                    case = Err(error);
+                if active.is_empty() || INTERRUPTED.load(Ordering::Relaxed) != 0 {
+                    break;
+                }
+                let Some((name, result)) = next_finished(active, &mut exit_order, &mut poll_gate)
+                else {
+                    continue;
+                };
+                if fail_fast && !result.as_ref().is_ok_and(|(_, status)| status.success()) {
+                    cancel_cases(std::mem::take(active));
+                    if name == "fail_fast_failure"
+                        && std::env::var_os("PI_RS_TEST_INTERRUPT_ON_FAIL_FAST").is_some()
+                    {
+                        unsafe { libc::raise(libc::SIGINT) };
+                    }
+                }
+                let (ok, output) = result
+                    .and_then(|(case, status)| case.output(status))
+                    .unwrap_or_else(|error| (false, error.to_string()));
+                if fail_fast && !ok && !active.is_empty() {
+                    cancel_cases(std::mem::take(active));
+                }
+                if INTERRUPTED.load(Ordering::Relaxed) != 0 {
+                    break;
+                }
+                record(&mut log, if ok { "ok" } else { "failed" }, name);
+                if json {
+                    let mut event = serde_json::json!({"type":"test", "name":name, "event":if ok {"ok"} else {"failed"}});
+                    if !output.is_empty() && (!ok || args.show_output) {
+                        event["stdout"] = output.clone().into();
+                    }
+                    writeln!(stdout, "{event}")?;
+                } else if terse {
+                    write!(
+                        stdout,
+                        "{}",
+                        styled(
+                            if ok { "." } else { "F" },
+                            if ok { "32" } else { "31" },
+                            color
+                        )
+                    )?;
+                    stdout.flush()?;
+                } else {
+                    if threads != 1 {
+                        write!(stdout, "test {name} ... ")?;
+                    }
+                    writeln!(
+                        stdout,
+                        "{}",
+                        styled(
+                            if ok { "ok" } else { "FAILED" },
+                            if ok { "32" } else { "31" },
+                            color
+                        )
+                    )?;
+                }
+                if ok {
+                    passed += 1;
+                    if args.show_output {
+                        successes.push((name, output));
+                    }
+                } else {
+                    failed.push((name, output));
+                    if fail_fast {
+                        break;
+                    }
                 }
             }
-            active.push((name, case));
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            if std::env::var_os("PI_RS_TEST_DELAY_EXIT_WATCH").is_some()
-                && name == "b_registration_success"
-            {
-                let directory = std::path::PathBuf::from(
-                    std::env::var_os("PI_RS_LIBTEST_FIXTURE_DIR").expect("fixture directory"),
-                );
-                let watched_both = active
-                    .iter()
-                    .all(|(_, case)| case.as_ref().is_ok_and(|case| case.exit_token.is_some()));
-                let status = if watched_both { "watched" } else { "fallback" };
-                std::fs::write(directory.join("watch_registered"), status).unwrap();
-                unsafe { libc::raise(libc::SIGSTOP) };
-            }
-        }
-        if active.is_empty() || INTERRUPTED.load(Ordering::Relaxed) != 0 {
-            break;
-        }
-        let Some((name, result)) = next_finished(active, &mut exit_order, &mut poll_gate) else {
-            continue;
-        };
-        if fail_fast && !result.as_ref().is_ok_and(|(_, status)| status.success()) {
-            cancel_cases(std::mem::take(active));
-            if name == "fail_fast_failure"
-                && std::env::var_os("PI_RS_TEST_INTERRUPT_ON_FAIL_FAST").is_some()
-            {
-                unsafe { libc::raise(libc::SIGINT) };
-            }
-        }
-        let (ok, output) = result
-            .and_then(|(case, status)| case.output(status))
-            .unwrap_or_else(|error| (false, error.to_string()));
-        if fail_fast && !ok && !active.is_empty() {
-            cancel_cases(std::mem::take(active));
-        }
-        record(&mut log, if ok { "ok" } else { "failed" }, name);
-        if json {
-            let mut event = serde_json::json!({"type":"test", "name":name, "event":if ok {"ok"} else {"failed"}});
-            if !output.is_empty() && (!ok || args.show_output) {
-                event["stdout"] = output.clone().into();
-            }
-            println!("{event}");
-        } else if terse {
-            print!(
-                "{}",
-                styled(
-                    if ok { "." } else { "F" },
-                    if ok { "32" } else { "31" },
-                    color
-                )
-            );
-            std::io::stdout().flush().unwrap();
-        } else {
-            if threads != 1 {
-                print!("test {name} ... ");
-            }
-            println!(
-                "{}",
-                styled(
-                    if ok { "ok" } else { "FAILED" },
-                    if ok { "32" } else { "31" },
-                    color
-                )
-            );
-        }
-        if ok {
-            passed += 1;
-            if args.show_output {
-                successes.push((name, output));
-            }
-        } else {
-            failed.push((name, output));
-            if fail_fast {
-                break;
-            }
-        }
+            Ok(())
+        })()
+    };
+
+    if let Err(error) = output {
+        cancel_cases(std::mem::take(active));
+        finish_signal_handlers(signal_handlers);
+        let _ = writeln!(std::io::stderr().lock(), "error: {error}");
+        std::process::exit(101);
     }
 
     if INTERRUPTED.load(Ordering::Relaxed) != 0 {

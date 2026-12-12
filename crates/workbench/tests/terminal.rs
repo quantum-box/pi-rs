@@ -10729,8 +10729,13 @@ fn terminal_runner_rechecks_exits_observed_during_poll() {
         std::thread::sleep(Duration::from_millis(5));
     }
     std::fs::write(root.path().join("release"), b"").unwrap();
-    while !process_has_state(&failure, 'Z') || !process_has_state(&success, 'Z') {
-        assert!(Instant::now() < deadline, "cases did not exit");
+    while !process_has_state(&failure, 'Z') {
+        assert!(Instant::now() < deadline, "failing case did not exit");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::fs::write(root.path().join("release_success"), b"").unwrap();
+    while !process_has_state(&success, 'Z') {
+        assert!(Instant::now() < deadline, "successful case did not exit");
         std::thread::sleep(Duration::from_millis(5));
     }
     std::fs::write(root.path().join("allow_poll"), b"").unwrap();

@@ -84,21 +84,27 @@ fn main() {
         .env("CARGO_TARGET_DIR", &build_dir)
         .env("CARGO_BUILD_BUILD_DIR", &build_dir);
     let mut output = cargo.output().expect("build native libtest probe");
-    // During cross builds Cargo exposes the target linker, but not host
-    // linker settings supplied by --config. If the host has no usable default
-    // linker, retry with an explicitly configured host C compiler.
     if !output.status.success() && !native {
+        // Cargo can consult global config flags during its initial rustc
+        // query, before it knows which cfg selectors match the host. Retry
+        // with explicit probe flags, keeping the host linker and wrappers.
+        cargo.env("CARGO_ENCODED_RUSTFLAGS", "-Cpanic=unwind");
+        output = cargo.output().expect("retry native libtest probe flags");
+
+        // During cross builds Cargo exposes the target linker, but not host
+        // linker settings supplied by --config. Allow an explicit HOST_CC.
         let key = format!(
             "CARGO_TARGET_{}_LINKER",
             host.to_string_lossy()
                 .replace('-', "_")
                 .to_ascii_uppercase()
         );
-        if std::env::var_os(&key).is_none()
+        if !output.status.success()
+            && std::env::var_os(&key).is_none()
             && let Some(linker) = std::env::var_os("HOST_CC")
         {
             cargo.env(key, linker);
-            output = cargo.output().expect("retry native libtest probe");
+            output = cargo.output().expect("retry native libtest probe linker");
         }
     }
     assert!(

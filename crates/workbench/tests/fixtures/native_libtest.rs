@@ -51,10 +51,16 @@ pub(crate) fn ordered_success() {
         std::process::id().to_string(),
     )
     .unwrap();
-    while !directory().join("release").exists() {
+    let separate_release = std::env::var_os("PI_RS_TEST_PAUSE_AFTER_POLL").is_some();
+    let release_file = if separate_release {
+        "release_success"
+    } else {
+        "release"
+    };
+    while !directory().join(release_file).exists() {
         std::thread::sleep(Duration::from_millis(2));
     }
-    if std::env::var_os("PI_RS_FAILURE_FIRST").is_some() {
+    if !separate_release && std::env::var_os("PI_RS_FAILURE_FIRST").is_some() {
         while !directory().join("failure_complete").exists() {
             std::thread::sleep(Duration::from_millis(2));
         }
