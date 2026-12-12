@@ -3580,12 +3580,8 @@ async fn execute(
     } else {
         pending_cli_trigger(&args, &session)
     };
-    let supersedes_resume = input.is_none() && startup_trigger.is_some_and(|id| {
-        let trigger_head = session.records().iter().rev().find(|record| {
-            record.run_id == Some(id) && !matches!(record.event, Event::Checkout { .. })
-        });
-        trigger_head.is_none_or(|head| session.branch().iter().any(|record| record.id == head.id))
-    });
+    let supersedes_resume = input.is_none()
+        && startup_trigger.is_some_and(|id| session.tree_trigger_handoff_target(id).is_none());
     let (_startup_sender, mut startup_inputs) = mpsc::channel(1);
     let startup = startup_trigger.map(|id| (None, None, Some(id)));
     let prompts = std::iter::once(input).chain(follow_up_prompts.into_iter().map(Some))
@@ -3913,7 +3909,9 @@ fn pending_cli_trigger(args: &Cli, session: &Session) -> Option<Uuid> {
     {
         return None;
     }
-    session.pending_custom_trigger().filter(|id| args.run_id != Some(*id))
+    session
+        .pending_custom_trigger()
+        .filter(|id| args.run_id != Some(*id))
 }
 
 async fn run_pending_custom_trigger(

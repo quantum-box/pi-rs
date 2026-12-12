@@ -2662,6 +2662,18 @@ impl Session {
             .filter_map(|id| self.tree_trigger_run_head(id))
     }
 
+    /// The journal position a pending tree trigger would temporarily check out.
+    #[doc(hidden)]
+    pub fn tree_trigger_handoff_target(&self, run_id: Uuid) -> Option<u64> {
+        let is_tree_trigger = self.records.iter().any(|record| matches!(&record.event,
+            Event::TreeMessageQueued { input } if input.id == run_id && input.delivery == crate::CustomMessageDelivery::TriggerTurn));
+        if !is_tree_trigger || self.pending_custom_trigger() != Some(run_id) {
+            return None;
+        }
+        self.tree_trigger_run_head(run_id)
+            .filter(|target| *target != self.head)
+    }
+
     /// Restore the branch that owns an interrupted session-wide tree trigger.
     /// The current branch must be settled; the destination may contain the
     /// pending operation that recovery is about to reconcile.
@@ -2669,17 +2681,9 @@ impl Session {
         &mut self,
         run_id: Uuid,
     ) -> Result<Option<(u64, Vec<Record>)>> {
-        let is_tree_trigger = self.records.iter().any(|record| matches!(&record.event,
-            Event::TreeMessageQueued { input } if input.id == run_id && input.delivery == crate::CustomMessageDelivery::TriggerTurn));
-        if !is_tree_trigger || self.pending_custom_trigger() != Some(run_id) {
-            return Ok(None);
-        }
-        let Some(target) = self.tree_trigger_run_head(run_id) else {
+        let Some(target) = self.tree_trigger_handoff_target(run_id) else {
             return Ok(None);
         };
-        if self.head == target {
-            return Ok(None);
-        }
         ensure_settled(self.operations())?;
         let return_to = self.head;
         let marker = self

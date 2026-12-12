@@ -15140,6 +15140,12 @@ else:
             &["resume"][..],
             &["startup", "discovery", "shutdown"][..],
         ),
+        (
+            "resume_trigger_ancestor",
+            "json",
+            &["resume"][..],
+            &["startup", "discovery", "shutdown"][..],
+        ),
         ("rpc", "rpc", &[][..], &["startup", "discovery"][..]),
         ("rpc_recovery", "rpc", &[][..], &["discovery"][..]),
     ] {
@@ -15163,7 +15169,8 @@ else:
         let mut resumed_id = None;
         let explicit_id = (name == "explicit_resume").then(uuid::Uuid::new_v4);
         let off_branch = name == "resume_off_branch";
-        if name == "resume_trigger" || explicit_id.is_some() || off_branch {
+        let handoff = off_branch || name == "resume_trigger_ancestor";
+        if name == "resume_trigger" || explicit_id.is_some() || handoff {
             let session = Session::open(&path).unwrap();
             let mut queued = session.records()[0].clone();
             drop(session);
@@ -15187,7 +15194,7 @@ else:
                 .append(true)
                 .open(&path)
                 .unwrap();
-            if off_branch {
+            if handoff {
                 let mut user = queued.clone();
                 user.event = pi_rs::Event::User {
                     content: "selected prompt".into(),
@@ -15208,11 +15215,13 @@ else:
                     state: pi_rs::RunState::Running,
                     initial: None,
                 };
-                writeln!(file, "{}", serde_json::to_string(&queued).unwrap()).unwrap();
-                queued.id = 5;
-                queued.parent = Some(4);
-                queued.run_id = None;
-                queued.event = pi_rs::Event::Checkout { target: 2 };
+                if off_branch {
+                    writeln!(file, "{}", serde_json::to_string(&queued).unwrap()).unwrap();
+                    queued.id = 5;
+                    queued.parent = Some(4);
+                    queued.run_id = None;
+                    queued.event = pi_rs::Event::Checkout { target: 2 };
+                }
             }
             writeln!(file, "{}", serde_json::to_string(&queued).unwrap()).unwrap();
             if let Some(id) = explicit_id {
@@ -15243,6 +15252,7 @@ else:
                 | "resume_trigger"
                 | "explicit_resume"
                 | "resume_off_branch"
+                | "resume_trigger_ancestor"
         ) {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
@@ -15258,7 +15268,11 @@ else:
             command.args(["--provider", "fixture"]);
             if matches!(
                 name,
-                "input_then_run" | "resume_trigger" | "explicit_resume" | "resume_off_branch"
+                "input_then_run"
+                    | "resume_trigger"
+                    | "explicit_resume"
+                    | "resume_off_branch"
+                    | "resume_trigger_ancestor"
             ) {
                 command.args(["--model", "fixture"]);
             }
@@ -15287,7 +15301,7 @@ else:
                     let mut body = vec![0; length];
                     reader.read_exact(&mut body).unwrap();
                     seen += 1;
-                    if off_branch && seen == 2 {
+                    if handoff && seen == 2 {
                         let request: Value = serde_json::from_slice(&body).unwrap();
                         assert!(request["messages"].as_array().unwrap().iter().any(|message| {
                             message["role"] == "user" && message["content"] == "selected prompt"
@@ -15295,7 +15309,7 @@ else:
                     }
                     let events = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
                     write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}", events.len()).unwrap();
-                    (seen == if off_branch { 2 } else { 1 }).then_some(())
+                    (seen == if handoff { 2 } else { 1 }).then_some(())
                 });
             }))
         } else {
@@ -15406,7 +15420,7 @@ else:
         );
         let journal = Session::open_existing(&path).unwrap();
         if let Some(id) = resumed_id {
-            if off_branch {
+            if handoff {
                 assert!(journal.pending_custom_trigger().is_none());
                 let completed: Vec<_> = journal
                     .records()
