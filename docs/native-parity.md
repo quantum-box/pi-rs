@@ -5663,6 +5663,13 @@ fixture exercised full Unicode clipboard text and the fork preselection.
 
 ### Branch summary checkpoint
 
+Pi exposes `abortBranchSummary()` for the tree preparation hook and branch
+summarization. Native hosts can use `SessionControl::abort_branch_summary()`
+while the owned session navigates the tree. It targets preparation up to the
+commit boundary. The SDK reports cancellation as `Error::Cancelled` and
+retains the selected branch and any extension writes already committed.
+[Upstream cancellation and navigation](https://github.com/earendil-works/pi/blob/8d3d0b452c1f4fabe4bdd277df1a5dc616523fc2/packages/coding-agent/src/core/agent-session.ts#L4269-L4396)
+
 Selecting a different tree position offers checkout without a summary, model
 summarization, or summarization with custom instructions. The
 `branchSummary.skipPrompt` setting selects direct checkout, and

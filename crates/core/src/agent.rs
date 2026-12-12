@@ -485,6 +485,11 @@ pub struct TreeNavigationOptions<'a> {
     pub label: Option<&'a str>,
 }
 
+pub(crate) struct TreeNavigationCancellation<'a> {
+    pub(crate) run: &'a CancellationToken,
+    pub(crate) branch_summary: Option<crate::sdk::BranchSummaryAbort<'a>>,
+}
+
 pub(crate) struct TreeModelResolution {
     pub provider: String,
     pub model: String,
@@ -5898,8 +5903,18 @@ impl Agent<'_> {
         cancel: &CancellationToken,
         observer: &mut Observer<'_>,
     ) -> Result<()> {
-        self.navigate_tree_with_resolution(session, selected, options, cancel, observer, None)
-            .await
+        self.navigate_tree_with_resolution(
+            session,
+            selected,
+            options,
+            TreeNavigationCancellation {
+                run: cancel,
+                branch_summary: None,
+            },
+            observer,
+            None,
+        )
+        .await
     }
 
     pub(crate) async fn navigate_tree_with_resolution(
@@ -5907,7 +5922,7 @@ impl Agent<'_> {
         session: &mut Session,
         selected: u64,
         options: TreeNavigationOptions<'_>,
-        cancel: &CancellationToken,
+        cancellation: TreeNavigationCancellation<'_>,
         observer: &mut Observer<'_>,
         resolution: Option<TreeModelResolution>,
     ) -> Result<()> {
@@ -5916,7 +5931,7 @@ impl Agent<'_> {
             session,
             selected,
             options,
-            cancel,
+            cancellation,
             &mut adapter,
             resolution,
         )
@@ -5928,10 +5943,14 @@ impl Agent<'_> {
         session: &mut Session,
         selected: u64,
         options: TreeNavigationOptions<'_>,
-        cancel: &CancellationToken,
+        cancellation: TreeNavigationCancellation<'_>,
         observer: &mut Observer<'_>,
         resolution: Option<TreeModelResolution>,
     ) -> Result<()> {
+        let TreeNavigationCancellation {
+            run: cancel,
+            branch_summary,
+        } = cancellation;
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -6077,6 +6096,9 @@ impl Agent<'_> {
         } else {
             None
         };
+        // Close the targeted cancellation window before checking its token.
+        // A cancel that acquired the same slot first is observed before commit.
+        drop(branch_summary);
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }

@@ -1349,6 +1349,7 @@ pub struct SessionControl {
     // Reload spans two admissions. Keep it cancellable without making cloned
     // input controls interpret the handoff as a streaming model operation.
     reload_active: Arc<Mutex<Option<CancellationToken>>>,
+    branch_summary_active: Arc<Mutex<Option<CancellationToken>>>,
     shutdown: CancellationToken,
     auto_compaction: crate::AutoCompactionControl,
     compaction_status: crate::agent::CompactionStatus,
@@ -2180,6 +2181,24 @@ impl SessionControl {
         }
     }
 
+    /// Cancel a pending tree-navigation hook or branch summary.
+    ///
+    /// The target exists during tree preparation and expires when the branch
+    /// transition starts committing.
+    pub fn abort_branch_summary(&self) {
+        let Ok(_guard) = self.scoped_guard() else {
+            return;
+        };
+        if let Some(summary) = self
+            .branch_summary_active
+            .lock()
+            .expect("branch summary control")
+            .as_ref()
+        {
+            summary.cancel();
+        }
+    }
+
     /// Permanently cancel active and subsequently registered runs while the
     /// owner waits to close the session. This does not itself close the session.
     pub fn request_shutdown(&self) {
@@ -2684,6 +2703,7 @@ impl SessionBuilder {
                 input: sender,
                 active: Arc::new(Mutex::new(None)),
                 reload_active: Arc::new(Mutex::new(None)),
+                branch_summary_active: Arc::new(Mutex::new(None)),
                 shutdown: CancellationToken::new(),
                 auto_compaction,
                 compaction_status,
@@ -4745,12 +4765,18 @@ impl AgentSession {
                 revoked: revoked.clone(),
             }),
         };
+        let cancellation = crate::agent::TreeNavigationCancellation {
+            run: &active.token,
+            branch_summary: target.map(|_| {
+                BranchSummaryAbort::register(&self.control.branch_summary_active, &active.token)
+            }),
+        };
         let mut result = agent
             .navigate_tree_with_resolution(
                 &mut journal,
                 selected,
                 options,
-                &active.token,
+                cancellation,
                 &mut observer,
                 tree_resolution,
             )
@@ -6394,6 +6420,21 @@ async fn prepare_idle_input_with_host(
         }
     }
 }
+pub(crate) struct BranchSummaryAbort<'a>(&'a Mutex<Option<CancellationToken>>);
+
+impl<'a> BranchSummaryAbort<'a> {
+    fn register(slot: &'a Mutex<Option<CancellationToken>>, token: &CancellationToken) -> Self {
+        *slot.lock().expect("branch summary control") = Some(token.clone());
+        Self(slot)
+    }
+}
+
+impl Drop for BranchSummaryAbort<'_> {
+    fn drop(&mut self) {
+        *self.0.lock().expect("branch summary control") = None;
+    }
+}
+
 struct ActiveRun {
     token: CancellationToken,
     state: Arc<Mutex<Option<CancellationToken>>>,
