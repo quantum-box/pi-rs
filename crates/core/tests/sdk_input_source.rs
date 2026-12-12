@@ -268,8 +268,12 @@ async fn check_queue_source(active: bool) {
             control.abort();
             ids
         };
+        // Keep both SDK futures out of the nested join and timeout frames on
+        // the default test-thread stack.
+        let prompt = Box::pin(session.prompt("start"));
+        let submit = Box::pin(submit);
         let (result, ids) = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(session.prompt("start"), submit)
+            tokio::join!(prompt, submit)
         })
         .await
         .expect("active queue did not finish");
