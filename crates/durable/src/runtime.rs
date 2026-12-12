@@ -3556,6 +3556,21 @@ impl ProgressHistoryRecord {
             })
             .ok_or_else(|| Error::Invalid("invalid generation progress history record".into()))
     }
+
+    pub(crate) fn inline_running_request(&self, conversation: Uuid) -> Option<Uuid> {
+        if self.version == 1
+            && self.conversation == conversation
+            && self.checkpointable.is_none()
+            && self.generation.is_none()
+            && let [ProgressHistoryChange::Generation { request_id, state }] =
+                self.changes.as_slice()
+            && !request_id.is_nil()
+            && matches!(state.as_ref(), crate::progress::State::Running(_))
+        {
+            return Some(*request_id);
+        }
+        None
+    }
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProgressHistoryFrame {
@@ -3563,6 +3578,11 @@ pub struct ProgressHistoryFrame {
     /// Database-local store commit containing this entire record.
     pub commit_sequence: u64,
     pub changes: Vec<ProgressHistoryChange>,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PROGRESS_PAGE_READ_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
 fn decode_progress_history_frame(
@@ -3622,6 +3642,12 @@ fn decode_progress_history_frame(
                 },
                 None => ProgressHistoryChange::ExpiredGeneration { request_id },
             }]
+        }
+        4 if event.checkpointable.is_none()
+            && event.generation.is_none()
+            && matches!(event.changes.as_slice(), [ProgressHistoryChange::ExpiredGeneration { request_id }] if !request_id.is_nil()) =>
+        {
+            event.changes
         }
         _ => return Err(Error::Invalid("invalid progress history record".into())),
     };
@@ -4032,7 +4058,7 @@ impl MergedProgressListener {
     }
 }
 
-const MAX_PROGRESS_HISTORY_BYTES: usize = 2 * 1024 * 1024 + 8192;
+pub(crate) const MAX_PROGRESS_HISTORY_BYTES: usize = 2 * 1024 * 1024 + 8192;
 pub(crate) fn prepare_progress_history(
     store: &durable_store::Store,
     conversation: Uuid,
@@ -5781,6 +5807,14 @@ impl Harness {
     /// Acquire ownership and recover persisted phases without executing them.
     /// This lets an operator inspect blocked or failing conversations.
     pub fn open_paused(path: impl AsRef<Path>, options: Options) -> Result<Self, Error> {
+        Self::open_paused_checked(path, options, |_| Ok(()))
+    }
+
+    fn open_paused_checked(
+        path: impl AsRef<Path>,
+        options: Options,
+        check: impl FnOnce(&Self) -> Result<(), Error>,
+    ) -> Result<Self, Error> {
         if options.restart_limit == 0 || options.max_turns == 0 {
             return Err(Error::Invalid("limits must be positive".into()));
         }
@@ -5837,6 +5871,7 @@ impl Harness {
             activity: Default::default(),
             clock: Arc::new(wall_time_millis),
         };
+        check(&harness)?;
         harness.recover()?;
         Ok(harness)
     }
@@ -14612,10 +14647,18 @@ impl Harness {
         &self,
         registry: crate::task_scheduler::Registry,
     ) -> Result<crate::task_driver::Driver, Error> {
-        let driver = crate::task_driver::Driver::start_with_harness(
-            self.attach_tasks(registry)?,
-            self.worker(),
-        );
+        self.start_tasks_with_foreground_parent(registry, None)
+    }
+    fn start_tasks_with_foreground_parent(
+        &self,
+        registry: crate::task_scheduler::Registry,
+        parent: Option<Uuid>,
+    ) -> Result<crate::task_driver::Driver, Error> {
+        let mut scheduler = self.attach_tasks(registry)?;
+        if let Some(parent) = parent {
+            scheduler.restrict_foreground_dispatch(parent)?;
+        }
+        let driver = crate::task_driver::Driver::start_with_harness(scheduler, self.worker());
         *self.task_driver.lock().map_err(|_| Error::Failed)? = Some(driver.weak());
         Ok(driver)
     }
@@ -15555,26 +15598,25 @@ impl Harness {
         self.load(cursor.conversation)?;
         let observer =
             crate::observer::Observer::progress_history(self.owner.store(), cursor.conversation);
-        let page = observer.read(crate::observer::Cursor(cursor.position), limit)?;
+        let page = observer.read_entries(crate::observer::Cursor(cursor.position), limit)?;
+        #[cfg(test)]
+        PROGRESS_PAGE_READ_HOOK.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook();
+            }
+        });
         let records = page
             .records
             .into_iter()
             .map(|record| -> Result<_, Error> {
                 let key = observer.record_key(record.cursor);
-                let entry = self
-                    .owner
-                    .store()
-                    .get(&key)?
-                    .ok_or_else(|| Error::Invalid("missing progress history record".into()))?;
+                let entry = record.entry;
                 if entry.value.len() > MAX_PROGRESS_HISTORY_BYTES {
                     return Err(Error::Invalid(
                         "progress history event exceeds size limit".into(),
                     ));
                 }
                 let persisted: serde_json::Value = serde_json::from_slice(&entry.value)?;
-                if persisted != record.value {
-                    return Err(Error::Invalid("changed progress history record".into()));
-                }
                 let commit_sequence = self
                     .owner
                     .store()
@@ -24429,6 +24471,7 @@ pub struct Scheduler {
     progress_retention: Option<tokio::task::JoinHandle<Result<(), Error>>>,
     published_progress_retention: Option<tokio::task::JoinHandle<Result<(), Error>>>,
     published_generation_retention: Option<tokio::task::JoinHandle<Result<(), Error>>>,
+    inline_generation_retention: Option<tokio::task::JoinHandle<Result<(), Error>>>,
     reporter_error: Arc<std::sync::Mutex<Option<String>>>,
     worker_errors: Arc<std::sync::Mutex<HashMap<Uuid, String>>>,
     summary_tasks: HashMap<Uuid, SummaryTask>,
@@ -24896,6 +24939,28 @@ impl Scheduler {
         Self::open_paused_configured(path, options, Some(adapter))
     }
 
+    /// Validate the selected saved conversation after acquiring ownership and
+    /// before recovering any conversations or scheduling work.
+    pub fn open_paused_validating_conversation(
+        path: impl AsRef<Path>,
+        options: Options,
+        adapter: Option<Arc<dyn crate::model::ProviderAdapter>>,
+        id: Uuid,
+        check: impl FnOnce(&Conversation) -> Result<(), Error>,
+    ) -> Result<Self, Error> {
+        tokio::runtime::Handle::try_current()
+            .map_err(|_| Error::Invalid("scheduler requires a Tokio runtime".into()))?;
+        let mut harness = Harness::open_paused_checked(path, options, |harness| {
+            check(&harness.conversation(id)?)
+        })?;
+        if let Some(adapter) = adapter {
+            harness.install_provider_adapter(adapter)?;
+        }
+        let mut scheduler = Self::with_harness(harness, None, Vec::new());
+        scheduler.start_reporter();
+        Ok(scheduler)
+    }
+
     fn open_paused_configured(
         path: impl AsRef<Path>,
         options: Options,
@@ -25195,38 +25260,17 @@ impl Scheduler {
             ))?;
         }
         let foreground_receiver = if let Some((parent, config, allowed_tools)) = foreground {
-            validate_allowed_tools(&allowed_tools)?;
-            harness.conversation(parent)?;
-            let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
-            let mut worker = harness.worker();
-            worker.extensions =
-                Arc::new(std::sync::RwLock::new(crate::extension::Registry::default()));
-            let (extension, handler) = crate::foreground_subagent::extension(
-                worker,
+            let tasks = tasks.as_mut().ok_or_else(|| {
+                Error::Invalid("foreground extension requires task driver".into())
+            })?;
+            Some(Self::configure_foreground(
+                &harness,
+                tasks,
                 parent,
                 config,
                 allowed_tools,
-                sender,
-            );
-            if !tasks
-                .as_mut()
-                .ok_or_else(|| Error::Invalid("foreground extension requires task driver".into()))?
-                .register_shared(crate::foreground_subagent::KIND, true, handler)
-            {
-                return Err(Error::Invalid(
-                    "foreground task kind already registered".into(),
-                ));
-            }
-            tasks.as_mut().expect("task registry checked").set_abort(
-                crate::foreground_subagent::KIND,
-                |_: &crate::task::Task| {
-                    Ok(crate::task_scheduler::Step::Succeed(
-                        serde_json::Value::Null,
-                    ))
-                },
-            );
-            harness.install_extension(extension)?;
-            Some(receiver)
+                false,
+            )?)
         } else {
             None
         };
@@ -25268,6 +25312,141 @@ impl Scheduler {
         scheduler.start_reporter();
         Ok((scheduler, driver))
     }
+    fn configure_foreground(
+        harness: &Harness,
+        tasks: &mut crate::task_scheduler::Registry,
+        parent: Uuid,
+        config: Config,
+        allowed_tools: Option<Vec<String>>,
+        paused: bool,
+    ) -> Result<tokio::sync::mpsc::UnboundedReceiver<Uuid>, Error> {
+        use crate::foreground_subagent::{self, Binding, KIND};
+
+        validate_config(&config)?;
+        validate_allowed_tools(&allowed_tools)?;
+        harness.conversation(parent)?;
+        let mut bindings = HashMap::from([(
+            parent,
+            Binding {
+                parent,
+                config,
+                allowed_tools,
+            },
+        )]);
+        // The driver validates pending task bindings across the store. Recover
+        // each binding from its saved adapter identity, even when the paused
+        // host will only schedule the selected conversation.
+        for id in harness.conversations()? {
+            if id == parent {
+                continue;
+            }
+            let (conversation, _) = harness.load(id)?;
+            let Phase::TaskPending {
+                identity: Some(identity),
+                ..
+            } = conversation.phase
+            else {
+                continue;
+            };
+            if identity.kind != KIND
+                || !conversation
+                    .extensions
+                    .contains(&foreground_subagent::extension_name(id))
+            {
+                continue;
+            }
+            let binding: Binding = serde_json::from_value(
+                identity
+                    .direct_binding()
+                    .cloned()
+                    .ok_or_else(|| Error::Invalid("foreground task binding missing".into()))?,
+            )?;
+            if binding.parent != id {
+                return Err(Error::Invalid(
+                    "foreground task owner binding mismatch".into(),
+                ));
+            }
+            validate_config(&binding.config)?;
+            validate_allowed_tools(&binding.allowed_tools)?;
+            bindings.insert(id, binding);
+        }
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut worker = harness.worker();
+        worker.extensions = Arc::new(std::sync::RwLock::new(crate::extension::Registry::default()));
+        let handler = foreground_subagent::handler(
+            worker,
+            bindings.clone(),
+            paused.then_some(parent),
+            sender,
+        );
+        if !tasks.register_shared(KIND, true, handler.clone()) {
+            return Err(Error::Invalid(
+                "foreground task kind already registered".into(),
+            ));
+        }
+        tasks.set_abort(crate::foreground_subagent::KIND, |_: &crate::task::Task| {
+            Ok(crate::task_scheduler::Step::Succeed(
+                serde_json::Value::Null,
+            ))
+        });
+        for binding in bindings.values() {
+            harness.install_extension(foreground_subagent::extension(binding, handler.clone()))?;
+        }
+        Ok(receiver)
+    }
+
+    /// Install a parent-bound foreground extension on a paused scheduler
+    /// before submitting or resuming any conversation. The host selects the
+    /// extension on the parent and must keep the returned driver running.
+    pub fn start_foreground_subagent(
+        &mut self,
+        parent: Uuid,
+        config: Config,
+        allowed_tools: Option<Vec<String>>,
+    ) -> Result<crate::task_driver::Driver, Error> {
+        if self.foreground_worker.is_some()
+            || !self.tasks.is_empty()
+            || self
+                .harness
+                .task_driver
+                .lock()
+                .map_err(|_| Error::Failed)?
+                .as_ref()
+                .and_then(|driver| driver.upgrade())
+                .is_some()
+        {
+            return Err(Error::Invalid(
+                "foreground subagent setup requires a paused scheduler before task dispatch".into(),
+            ));
+        }
+        // A task already waiting for its child's receipt will not invoke its
+        // handler on startup, so it cannot enqueue the child on the new channel.
+        let state = self.harness.conversation(parent)?;
+        let child = match state.phase {
+            Phase::TaskPending { task, .. } if !state.abort_requested => {
+                crate::foreground_subagent::waiting_child(&self.harness, parent, task)?
+            }
+            _ => None,
+        };
+        let mut tasks = crate::task_scheduler::Registry::default();
+        let receiver = Self::configure_foreground(
+            &self.harness,
+            &mut tasks,
+            parent,
+            config,
+            allowed_tools,
+            true,
+        )?;
+        let driver = self
+            .harness
+            .start_tasks_with_foreground_parent(tasks, Some(parent))?;
+        self.start_foreground_worker(receiver);
+        if let Some(child) = child {
+            self.schedule(child);
+        }
+        Ok(driver)
+    }
+
     fn with_harness(
         harness: Harness,
         summary_provider: Option<SummaryProviderIdentity>,
@@ -25287,6 +25466,7 @@ impl Scheduler {
             progress_retention: None,
             published_progress_retention: None,
             published_generation_retention: None,
+            inline_generation_retention: None,
             reporter_error: Arc::new(std::sync::Mutex::new(None)),
         }
     }
@@ -27213,6 +27393,44 @@ impl Scheduler {
         Ok(())
     }
 
+    /// Retire old inline model partials after observing their terminal state.
+    /// The worker is opt-in and the age observations survive reopen. After
+    /// retirement, history readers must support the inline expiration record.
+    pub fn start_inline_generation_retention(
+        &mut self,
+        retain_for: Duration,
+        interval: Duration,
+    ) -> Result<(), Error> {
+        let retain_ms = u64::try_from(retain_for.as_millis())
+            .ok()
+            .filter(|time| *time > 0)
+            .ok_or_else(|| Error::Invalid("invalid inline generation retention".into()))?;
+        if interval.is_zero() || self.inline_generation_retention.is_some() {
+            return Err(Error::Invalid(
+                "inline generation retention needs a nonzero interval and one worker".into(),
+            ));
+        }
+        let reader = self.harness.worker();
+        let cancel = self.reporter_cancel.clone();
+        self.inline_generation_retention = Some(tokio::spawn(async move {
+            let mut after = Vec::new();
+            while !cancel.is_cancelled() {
+                crate::published_progress_retention::generation::inline::sweep(
+                    reader.owner.store(),
+                    &mut after,
+                    unix_ms(),
+                    retain_ms,
+                )?;
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(interval) => (),
+                }
+            }
+            Ok(())
+        }));
+        Ok(())
+    }
+
     /// Most recent background reporter failure, if any. Reopen after storage errors.
     pub fn reporter_error(&self) -> Option<String> {
         self.reporter_error
@@ -27503,6 +27721,7 @@ impl Scheduler {
             self.progress_retention.take(),
             self.published_progress_retention.take(),
             self.published_generation_retention.take(),
+            self.inline_generation_retention.take(),
         ]
         .into_iter()
         .flatten()

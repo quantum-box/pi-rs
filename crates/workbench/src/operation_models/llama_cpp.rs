@@ -392,6 +392,15 @@ mod tests {
 
     #[tokio::test]
     async fn configured_llama_classifier_matches_server_protocol() {
+        check_classifier_server_protocol(false).await;
+    }
+
+    #[tokio::test]
+    async fn matching_llama_router_classifier_bypasses_the_configured_proxy() {
+        check_classifier_server_protocol(true).await;
+    }
+
+    async fn check_classifier_server_protocol(router: bool) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let fixture = tokio::spawn(async move {
@@ -490,19 +499,26 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(attempts, [256, 4096, 256, 256]);
         });
+        let provider = if router { "llama.cpp" } else { "llama" };
         let profiles = crate::model_profiles::Profiles::parse(&json!({"providers": {
-            "llama": {
+            provider: {
                 "baseUrl":format!("http://{address}/prefix/v1/"),
                 "models":[{"type":"classifier","id":"local-model","api":"llama-cpp-classify"}]
             }
         }}))
         .unwrap();
         let catalog = profiles.operations();
-        let keys = Keys::parse(&json!({}));
+        let keys = if router {
+            Keys::parse(&json!({"llama.cpp":{
+                "type":"api_key","env":{"LLAMA_BASE_URL":format!("http://{address}/prefix")}
+            }}))
+        } else {
+            Keys::default()
+        };
         let available = catalog
             .list(
                 super::super::Kind::Classifier,
-                Some("llama"),
+                Some(provider),
                 None,
                 true,
                 &keys,
@@ -513,15 +529,18 @@ mod tests {
         let entry = catalog
             .0
             .iter()
-            .find(|entry| entry.provider == "llama")
+            .find(|entry| entry.provider == provider)
             .unwrap();
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        proxy.set_nonblocking(true).unwrap();
+        let mut client = Client::builder().no_proxy().timeout(Duration::from_secs(3));
+        if router {
+            let url = format!("http://{}", proxy.local_addr().unwrap());
+            client = client.proxy(reqwest::Proxy::all(url).unwrap());
+        }
         let operation = Operations::with_client(
-            Cli::parse_from(["pi"]),
-            Client::builder()
-                .no_proxy()
-                .timeout(Duration::from_secs(3))
-                .build()
-                .unwrap(),
+            Cli::parse_from(["pi", "--model-timeout-secs", "3"]),
+            client.build().unwrap(),
         );
         let context = json!({"state":{"word":"fixture"}, "questions":{
             "bool":{"type":"bool","instructions":"Does it match?", "criteria":{"true":"yes","false":"no"}},
@@ -551,6 +570,10 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        assert_eq!(
+            proxy.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 
     #[test]

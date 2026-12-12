@@ -46,18 +46,19 @@ pub(super) async fn list(args: &Cli, search: &str) -> Result<()> {
             .iter()
             .filter_map(|id| {
                 let metadata = args.model_profiles.model(&catalog.provider, id);
-                let label = metadata.as_ref().and_then(|model| model.label.as_deref());
+                let label = metadata
+                    .as_ref()
+                    .and_then(|model| model.label.as_deref())
+                    .or_else(|| {
+                        catalog
+                            .llama_model(id)
+                            .and_then(|model| model.label.as_deref())
+                    });
                 list_matches(search, provider, id, label).then_some((id, metadata))
             })
             .collect();
-        let rank = |metadata: &Option<super::model_profiles::ModelMetadata>| {
-            metadata
-                .as_ref()
-                .and_then(|model| model.rank)
-                .unwrap_or_default()
-        };
-        models.sort_by(|(left, left_metadata), (right, right_metadata)| {
-            model_selection::compare_rank(rank(left_metadata), rank(right_metadata))
+        models.sort_by(|(left, _), (right, _)| {
+            model_selection::compare_rank(catalog.rank(left), catalog.rank(right))
                 .then_with(|| compare(left, right))
         });
         let ids: Vec<_> = models.iter().map(|(id, _)| (*id).clone()).collect();
@@ -74,6 +75,14 @@ pub(super) async fn list(args: &Cli, search: &str) -> Result<()> {
                     "type":"model", "model":model, "name":catalog.display_name(model),
                     "provider":provider,
                 });
+                if let Some(metadata) = catalog.llama_model(model) {
+                    if let Some(rank) = metadata.rank {
+                        row["rank"] = json!(rank);
+                    }
+                    if let Some(label) = &metadata.label {
+                        row["label"] = json!(label);
+                    }
+                }
                 if let Some(metadata) = &configured {
                     metadata.apply_catalog_metadata(&mut row);
                 }
