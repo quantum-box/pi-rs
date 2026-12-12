@@ -7727,7 +7727,8 @@ pub(super) async fn run(
                     }
                     if models.is_empty()
                         && !matches!(&intent, ModelListIntent::Select { query }
-                            if super::model_selection::qualified_model(query, &args.model_profiles).is_some())
+                            if !args.model_scope.is_empty()
+                                || super::model_selection::qualified_model(query, &args.model_profiles).is_some())
                     {
                         if let Some(mut state) = view.thinking_settings.take() {
                             state
@@ -10392,7 +10393,6 @@ fn finish_model_selector(
     query: String,
 ) -> Result<()> {
     let exact = exact_model_query(args, &query, &models);
-    let presentation = model_picker_presentation(args, &models);
     view.available_models.clone_from(&models);
     if let Some((provider, model)) = exact? {
         return select_model(
@@ -10408,14 +10408,28 @@ fn finish_model_selector(
         );
     }
 
-    let provider =
-        super::model_selection::qualified_model(&query, &args.model_profiles).map(|(provider, _)| provider);
-    let mut picker = Picker::select_models(models, presentation, query.clone());
-    if let Some(provider) = provider
-        && !picker.focus_model_provider(provider.id())
-    {
-        // A qualified ID outside the catalog can still target a native custom route.
-        return select_model_input(args, view, worker, &query, false);
+    let provider = super::model_selection::qualified_model(&query, &args.model_profiles)
+        .map(|(provider, _)| provider);
+    let scoped_models: Vec<_> = args
+        .model_scope
+        .iter()
+        .map(super::model_selection::ScopedChoice::qualified)
+        .collect();
+    let mut presentation = model_picker_presentation(args, &models);
+    presentation.extend(model_picker_presentation(args, &scoped_models));
+    let current = view.model_choice(args);
+    let current = format!("{}/{}", current.provider.id(), current.model);
+    let mut picker = Picker::select_models(models, presentation, query.clone())
+        .with_model_picker_scope(scoped_models, current);
+    if let Some(provider) = provider {
+        let provider = provider.id();
+        // Keep qualified queries working across providers when the active scope has no match.
+        let has_match = picker.focus_model_provider(provider)
+            || (picker.toggle_model_picker_scope() && picker.focus_model_provider(provider));
+        if !has_match {
+            // A qualified ID outside the catalog can still target a native custom route.
+            return select_model_input(args, view, worker, &query, false);
+        }
     }
     view.picker = Some(picker);
     Ok(())
@@ -13569,6 +13583,67 @@ mod tests {
                 Input::Select(Selection::Model(model)) if model == expected
             ), "{query}");
         }
+    }
+
+    #[test]
+    fn model_picker_tab_uses_the_running_scope_without_editing_it() {
+        use super::*;
+        use clap::Parser;
+
+        let mut args = Cli::parse_from([
+            "pi",
+            "--offline",
+            "--provider",
+            "ollama",
+            "--model",
+            "current",
+        ]);
+        args.model_scope = vec![
+            super::super::model_selection::ScopedChoice {
+                provider: super::super::Provider::Ollama,
+                model: "scoped-first".into(),
+                thinking: Some("high".into()),
+            },
+            super::super::model_selection::ScopedChoice {
+                provider: super::super::Provider::Ollama,
+                model: "current".into(),
+                thinking: Some("low".into()),
+            },
+        ];
+        let expected_scope = ["ollama/scoped-first:high", "ollama/current:low"];
+        let catalog = ["ollama/all-only", "ollama/current", "ollama/scoped-first"]
+            .map(str::to_owned)
+            .to_vec();
+        let mut view = View::default();
+        finish_model_selector(&mut args, &mut view, None, catalog.clone(), String::new()).unwrap();
+        let picker = view.picker.as_mut().unwrap();
+        let keys = Keys::default();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+        for (navigation, expected) in [
+            (KeyCode::Up, "ollama/scoped-first"),
+            (KeyCode::Tab, "ollama/current"),
+            (KeyCode::Up, "ollama/all-only"),
+            (KeyCode::Tab, "ollama/current"),
+        ] {
+            assert!(matches!(
+                picker.input(key(navigation), &keys),
+                Input::Continue
+            ));
+            assert!(matches!(
+                picker.input(key(KeyCode::Enter), &keys),
+                Input::Select(Selection::Model(model)) if model == expected
+            ));
+        }
+        assert_eq!(view.available_models, catalog);
+        assert_eq!(
+            args.model_scope
+                .iter()
+                .map(super::super::model_selection::ScopedChoice::pattern)
+                .collect::<Vec<_>>(),
+            expected_scope
+        );
+        assert_eq!(args.model, "current");
     }
 
     #[test]

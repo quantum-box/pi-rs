@@ -41,8 +41,14 @@ impl Keys {
             ("tui.editor.jumpBackward", &["ctrl+alt+]"]),
             ("tui.editor.pageUp", &["pageup", "ctrl+pageup"]),
             ("tui.editor.pageDown", &["pagedown", "ctrl+pagedown"]),
-            ("tui.editor.deleteCharBackward", &["backspace"]),
-            ("tui.editor.deleteCharForward", &["delete", "ctrl+d"]),
+            (
+                "tui.editor.deleteCharBackward",
+                &["backspace", "shift+backspace"],
+            ),
+            (
+                "tui.editor.deleteCharForward",
+                &["delete", "shift+delete", "ctrl+d"],
+            ),
             (
                 "tui.editor.deleteWordBackward",
                 &["ctrl+w", "alt+backspace"],
@@ -562,6 +568,29 @@ mod tests {
         );
         assert_eq!(parse("ctrl++").unwrap().code, KeyCode::Char('+'));
         assert!(parse("f99").is_err());
+    }
+
+    #[test]
+    fn draft_shifted_character_deletion_respects_remaps() {
+        use crate::ui::editor::Editor;
+
+        for (key, action, cursor) in [
+            ("shift+backspace", "tui.editor.deleteCharBackward", 2),
+            ("shift+delete", "tui.editor.deleteCharForward", 1),
+        ] {
+            let mut keys = Keys::default();
+            let event = parse(key).unwrap();
+            let mut editor = Editor::default();
+            editor.insert("ab");
+            editor.cursor = cursor;
+            assert_eq!(keys.action(event, false), Some(action));
+            assert!(editor.action(keys.action(event, false).unwrap()));
+            assert_eq!(editor.text, "a");
+
+            keys.set_test_binding(action, "f4");
+            assert_eq!(keys.action(event, false), None);
+            assert_eq!(keys.action(parse("f4").unwrap(), false), Some(action));
+        }
     }
 
     #[test]
