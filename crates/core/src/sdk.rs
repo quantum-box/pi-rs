@@ -64,6 +64,8 @@ pub enum SessionEvent {
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct ToolProgressUpdate {
+    /// Journal identity of this invocation, even if a provider reuses its call ID.
+    pub operation_id: Uuid,
     pub tool_call_id: String,
     pub tool_name: String,
     /// The scheduler's bounded argument preview, or null when unavailable.
@@ -6593,8 +6595,10 @@ fn emit(events: &SessionEvents, notification: &Notification<'_>) {
     {
         if let Some(progress) = events.tool_progress.upgrade()
             && progress.receiver_count() != 0
+            && let Ok(operation_id) = crate::agent::TOOL_PROGRESS_OPERATION_ID.try_with(|id| *id)
         {
             let _ = progress.send(Arc::new(ToolProgressUpdate {
+                operation_id,
                 tool_call_id: tool_call_id.clone(),
                 tool_name: tool_name.clone(),
                 args: args.clone(),

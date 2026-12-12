@@ -239,6 +239,30 @@ async fn thinking_change_preserves_progress_results_and_assistant_reply() {
 }
 
 #[tokio::test]
+async fn buffered_progress_distinguishes_reused_call_ids_without_regular_subscribers() {
+    let mut session = progress_session(None, false);
+    let mut progress = session.subscribe_tool_progress();
+    for prompt in ["first", "second"] {
+        assert_eq!(session.prompt(prompt).await.unwrap(), "done");
+    }
+    // Read only after both results have committed, as a delayed renderer would.
+    let first = progress.try_recv().unwrap();
+    let second = progress.try_recv().unwrap();
+    assert_eq!(first.tool_call_id, second.tool_call_id);
+    assert_ne!(first.operation_id, second.operation_id);
+    let journal = session.journal().unwrap();
+    let finished: Vec<_> = journal
+        .records()
+        .iter()
+        .filter_map(|record| match &record.event {
+            Event::ToolFinished { operation_id, .. } => Some(*operation_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(finished, [first.operation_id, second.operation_id]);
+}
+
+#[tokio::test]
 async fn nested_progress_in_triggered_run() {
     let release = Arc::new(Notify::new());
     let session = progress_session(Some(release.clone()), true);
@@ -252,13 +276,21 @@ async fn nested_progress_in_triggered_run() {
         assert_eq!(update.args, json!({"value":9}));
         assert_eq!(update.partial_result["details"], json!({"step":1}));
         release.notify_one();
+        update
     };
-    let (queued, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+    let (queued, update) = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::join!(control.follow_up("trigger a turn"), read)
     })
     .await
     .unwrap();
     queued.unwrap();
+    let journal = session.journal().unwrap();
+    assert!(journal.records().iter().any(|record| matches!(
+        &record.event, Event::ToolPlanned { invocation, parent_operation }
+            if invocation.call.id == update.tool_call_id
+                && invocation.operation_id == update.operation_id
+                && *parent_operation != update.operation_id
+    )));
     assert_eq!(
         progress.try_recv().unwrap_err(),
         broadcast::error::TryRecvError::Empty
