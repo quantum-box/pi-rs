@@ -39,8 +39,30 @@ impl ProviderRetry {
     where
         Attempt: Future<Output = Result<T>>,
     {
+        self.send_inspecting(
+            attempt,
+            |value| std::future::ready(Ok(value)),
+            response_info,
+        )
+        .await
+    }
+
+    /// Inspect each response before deciding whether its HTTP status is retryable.
+    /// The response headers must arrive before the request timeout. Inspection
+    /// then runs outside that deadline and can return a terminal error.
+    pub async fn send_inspecting<T, Raw, Attempt, Inspect>(
+        self,
+        attempt: impl FnMut() -> Attempt,
+        inspect: impl FnMut(Raw) -> Inspect,
+        response_info: impl Fn(&T) -> (u16, &HeaderMap),
+    ) -> Result<T>
+    where
+        Attempt: Future<Output = Result<Raw>>,
+        Inspect: Future<Output = Result<T>>,
+    {
         self.send_with_policy(
             attempt,
+            inspect,
             |value| {
                 let (status, headers) = response_info(value);
                 (status, Some(headers))
@@ -63,18 +85,25 @@ impl ProviderRetry {
             timeout: None,
             ..self
         }
-        .send_with_policy(attempt, |value| (response_status(value), None), false)
+        .send_with_policy(
+            attempt,
+            |value| std::future::ready(Ok(value)),
+            |value| (response_status(value), None),
+            false,
+        )
         .await
     }
 
-    async fn send_with_policy<T, Attempt>(
+    async fn send_with_policy<T, Raw, Attempt, Inspect>(
         self,
         mut attempt: impl FnMut() -> Attempt,
+        mut inspect: impl FnMut(Raw) -> Inspect,
         response_info: impl Fn(&T) -> (u16, Option<&HeaderMap>),
         retry_transport_errors: bool,
     ) -> Result<T>
     where
-        Attempt: Future<Output = Result<T>>,
+        Attempt: Future<Output = Result<Raw>>,
+        Inspect: Future<Output = Result<T>>,
     {
         for index in 0..=self.max_retries {
             let response = match self.timeout {
@@ -84,6 +113,10 @@ impl ProviderRetry {
                         Err(Error::RetryableModel("HTTP request timed out".into()))
                     }),
                 None => attempt().await,
+            };
+            let response = match response {
+                Ok(raw) => inspect(raw).await,
+                Err(error) => Err(error),
             };
             if index == self.max_retries {
                 return response;
@@ -295,6 +328,26 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(status.0, 429);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn provider_response_inspection_runs_outside_the_header_deadline() {
+        let policy = ProviderRetry {
+            timeout: Some(Duration::from_millis(50)),
+            ..ProviderRetry::default()
+        };
+        let response = policy
+            .send_inspecting(
+                || std::future::ready(Ok(HeaderMap::new())),
+                |headers| async {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    Ok(headers)
+                },
+                |headers| (200, headers),
+            )
+            .await
+            .unwrap();
+        assert!(response.is_empty());
     }
 
     #[test]
