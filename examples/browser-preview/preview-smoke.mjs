@@ -85,12 +85,38 @@ try {
     throw Error(`Timed out waiting for ${description}: ${await evaluate('document.body?.innerText')}`);
   }
   await waitFor(`document.body?.innerText.includes('接続準備完了') && !document.querySelector('textarea')?.disabled`, 'preview initialization');
-  await evaluate(`(() => { const select = document.querySelector('.settings select'); select.value = 'browser'; select.dispatchEvent(new Event('change', {bubbles:true})); })()`);
+  await evaluate(`(async () => {
+    const {BrowserSession} = await import('/pkg/pi_rs_browser_sdk.js');
+    const close = BrowserSession.prototype.close;
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    const transition = { closeCalls: 0, release };
+    globalThis.previewTransition = transition;
+    BrowserSession.prototype.close = async function () {
+      transition.closeCalls++;
+      await gate;
+      return close.call(this);
+    };
+    const select = document.querySelector('.settings select');
+    const choose = value => {
+      select.value = value;
+      select.dispatchEvent(new Event('change', {bubbles:true}));
+    };
+    choose('browser');
+    document.querySelector('.chat-heading .ghost-button').click();
+    choose('ollama');
+  })()`);
+  await waitFor(`document.querySelector('.settings select').disabled && document.querySelector('.chat-heading .ghost-button').disabled`, 'disabled connection controls during switch');
+  if (await evaluate('globalThis.previewTransition.closeCalls') !== 1) throw Error('Sessions closed concurrently during provider switch');
+  await evaluate('globalThis.previewTransition.release()');
   await waitFor(`document.body?.innerText.includes('Qwen3 1.7B') && !document.querySelector('textarea')?.disabled`, 'browser session');
+  if (await evaluate('document.querySelector(".settings select").value') !== 'browser') throw Error('Provider selector disagrees with the open session');
   await evaluate(`(() => { const input = document.querySelector('textarea'); Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(input, 'smoke test'); input.dispatchEvent(new Event('input', {bubbles:true})); })()`);
   await waitFor(`!document.querySelector('button[aria-label="送信"]')?.disabled`, 'enabled send button');
   await evaluate(`document.querySelector('button[aria-label="送信"]').click()`);
   await waitFor(`document.body?.innerText.includes('smoke model response')`, 'worker response in preview');
+  const directStatus = await evaluate(`fetch(new Request('/demo-gateway')).then(response => response.status)`);
+  if (directStatus !== 404 || !requests.includes('/demo-gateway')) throw Error('Preview intercepted a request outside its session');
   for (const name of ['/', '/pkg/pi_rs_browser_sdk.js', '/pkg/pi_rs_browser_sdk_bg.wasm', '/browser-model-worker.mjs']) {
     if (!requests.includes(name)) throw Error(`Preview did not request ${name}`);
   }

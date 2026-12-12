@@ -27,7 +27,8 @@ shell access are not provided.
 The preview also contains optional Tachyon Model Gateway and localhost Ollama
 adapters. Tachyon requires the user's token and tenant access; the Ollama path
 may require browser and server origin permissions. Credentials are kept in page
-memory and are not included in the session journal.
+memory and are not included in the session journal. The preview installs each
+connection as a Fetch adapter on its own WASM session.
 
 ## OpenAI API
 
