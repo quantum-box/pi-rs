@@ -527,6 +527,10 @@ fn share_context_tracks_idle_and_inflight_worker() {
             "--no-skills",
             "--no-context-files",
             "--trace",
+            "--provider",
+            "ollama",
+            "--model",
+            "share-fixture",
             "--endpoint",
             &endpoint,
             "--tools",
@@ -611,7 +615,19 @@ fn share_context_tracks_idle_and_inflight_worker() {
         .iter()
         .find(|message| message["role"] == "system")
         .unwrap();
-    assert_eq!(active["data"]["context"]["systemPrompt"], system["content"]);
+    // Sharing uses session state. The provider request adds the generated model section.
+    assert_eq!(active["data"]["context"], idle["data"]["context"]);
+    let shared_prompt = active["data"]["context"]["systemPrompt"].as_str().unwrap();
+    let (preamble, cwd) = shared_prompt.split_once("\n\n<cwd>").unwrap();
+    let model_section = concat!(
+        "<model>\n",
+        "You are powered by the model share-fixture (provider: ollama).\n",
+        "</model>"
+    );
+    assert_eq!(
+        system["content"],
+        format!("{preamble}\n\n{model_section}\n\n<cwd>{cwd}")
+    );
     assert_eq!(
         active["data"]["context"]["tools"],
         request["request"]["tools"]

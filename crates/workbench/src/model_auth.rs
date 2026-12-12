@@ -540,6 +540,7 @@ impl Keys {
                     },
                 ));
         (entry.endpoint.is_none()
+            && (provider.id() != "llama.cpp" || profiles.llama_router(endpoint).is_none())
             && profiles.has_provider_endpoint(provider, endpoint)
             && cloudflare_match
             && gateway_match)

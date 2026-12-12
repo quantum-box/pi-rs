@@ -1,5 +1,6 @@
 //! Terminal presentation over the same journaled CLI used by automation.
 mod autocomplete;
+mod radius_intro;
 
 use std::cell::Cell;
 use std::collections::{BTreeSet, VecDeque};
@@ -7,6 +8,7 @@ use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::backend::{TranscriptMarkdownContext, TranscriptMarkdownKind};
 use crate::config::NoticeKind;
 use crate::ui::{
     color::ColorMode,
@@ -15,7 +17,10 @@ use crate::ui::{
     keys::Keys,
     mermaid::Mermaid,
     mouse_selection::MouseSelection,
-    picker::{Input, Item, MouseInput, Picker, Selection, ThemeSettingsAction, TreeFilter},
+    picker::{
+        Input, Item, ModelPickerMetadata, MouseInput, Picker, Selection, ThemeSettingsAction,
+        TreeFilter,
+    },
     render::{
         CustomEntryPresentation, Entry, Line, SummaryKind, ToolPart, TranscriptMarkdown,
         TranscriptOptions,
@@ -40,9 +45,11 @@ use pi_rs::{Error, Result, Session};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use unicode_segmentation::UnicodeSegmentation;
+#[cfg(test)]
 use unicode_width::UnicodeWidthStr;
 
 use super::{Cli, Provider, TuiMode, changelog, process::Worker, radius_auth, sessions};
+use crate::ui::cell_width::{grapheme_width, text_width};
 
 mod durable;
 pub(super) use durable::run as run_durable;
@@ -697,12 +704,27 @@ struct RegularLayout {
 struct RegularState {
     committed: usize,
     committed_rows: usize,
+    // Text already written above the mutable region, but still subject to
+    // streaming Markdown, tool updates, or changes to the layout.
+    live_prefix: Vec<Line>,
     max_rows: usize,
     cursor_row: usize,
     region_height: usize,
     started: bool,
     redraw: bool,
     layout: Option<RegularLayout>,
+}
+
+impl RegularState {
+    fn live_prefix_matches(&self, rows: &[Line]) -> bool {
+        rows.get(..self.live_prefix.len()).is_some_and(|prefix| {
+            prefix.iter().zip(&self.live_prefix).all(|(row, previous)| {
+                row.image.is_none()
+                    && row.background == previous.background
+                    && row.spans == previous.spans
+            })
+        })
+    }
 }
 
 enum LocalEditor {
@@ -1191,7 +1213,10 @@ struct PendingToolRender {
 }
 
 enum MarkdownTarget {
-    Recorded(usize),
+    Recorded {
+        index: usize,
+        record_id: Option<u64>,
+    },
     StreamingAssistant,
     StreamingThinking,
 }
@@ -1199,19 +1224,27 @@ enum MarkdownTarget {
 struct MarkdownPending {
     request: uuid::Uuid,
     target: MarkdownTarget,
-    context: pi_rs::MarkdownTransformContext,
+    context: TranscriptMarkdownContext,
     original: String,
 }
 
-fn markdown_input(text: &str, kind: pi_rs::MarkdownMessageType) -> Option<&str> {
+fn markdown_record_id(entry: &Entry, markdown: &TranscriptMarkdown) -> Option<u64> {
+    match entry {
+        // Live custom messages withhold journal identity from the hook.
+        Entry::CustomMessage { id, .. } => Some(*id),
+        _ => markdown.record.as_ref().map(|(id, _)| *id),
+    }
+}
+
+fn markdown_input(text: &str, kind: TranscriptMarkdownKind) -> Option<&str> {
     if text.len() > pi_rs::MarkdownTransformers::MAX_MARKDOWN_BYTES {
         return None;
     }
     let text = match kind {
-        pi_rs::MarkdownMessageType::User => text,
+        TranscriptMarkdownKind::User | TranscriptMarkdownKind::Custom => text,
         _ => text.trim_matches(super::resources::is_prompt_space),
     };
-    (!text.is_empty()).then_some(text)
+    (kind == TranscriptMarkdownKind::Custom || !text.is_empty()).then_some(text)
 }
 
 struct PendingToolPreview {
@@ -1498,13 +1531,121 @@ impl ReasoningDrop {
     }
 }
 
+struct RadiusIntro {
+    started: Instant,
+    exiting: Option<Instant>,
+    offer_login: bool,
+    pressed: bool,
+}
+
+impl RadiusIntro {
+    const EXIT: Duration = Duration::from_millis(2400);
+
+    fn timing(&self, now: Instant) -> radius_intro::Timing {
+        let Some(exiting) = self.exiting else {
+            let elapsed = now.duration_since(self.started);
+            return radius_intro::Timing {
+                logo: elapsed,
+                captions: elapsed,
+                caption_alpha: 1.0,
+            };
+        };
+        let progress = now.duration_since(exiting).as_secs_f64() / Self::EXIT.as_secs_f64();
+        let smooth = |progress: f64| {
+            let progress = progress.clamp(0.0, 1.0);
+            progress * progress * (3.0 - 2.0 * progress)
+        };
+        let captions = exiting.duration_since(self.started);
+        radius_intro::Timing {
+            logo: captions.mul_f64(1.0 - smooth(progress / 0.75)),
+            captions,
+            caption_alpha: 1.0 - smooth(progress / 0.2),
+        }
+    }
+
+    fn input(&mut self, event: &Event, keys: &Keys) -> Option<RadiusIntroAction> {
+        match event {
+            Event::Key(key) if key.kind != KeyEventKind::Release => {
+                if keys.matches("tui.select.cancel", *key) || keys.matches("app.clear", *key) {
+                    return Some(RadiusIntroAction::Close);
+                }
+                if keys.matches("tui.select.confirm", *key) {
+                    return Some(self.confirm());
+                }
+            }
+            Event::Mouse(mouse) => match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left) => self.pressed = true,
+                MouseEventKind::Up(MouseButton::Left) if std::mem::take(&mut self.pressed) => {
+                    return Some(self.confirm());
+                }
+                MouseEventKind::Drag(MouseButton::Left) => self.pressed = false,
+                _ => {}
+            },
+            Event::FocusLost | Event::Resize(..) => self.pressed = false,
+            _ => {}
+        }
+        None
+    }
+
+    fn confirm(&self) -> RadiusIntroAction {
+        if self.offer_login && self.exiting.is_none() {
+            RadiusIntroAction::Login
+        } else {
+            RadiusIntroAction::Close
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RadiusIntroAction {
+    Close,
+    Login,
+}
+
+struct RadiusIntroSave {
+    _running: std::sync::mpsc::Sender<()>,
+    result: std::sync::mpsc::Receiver<Result<()>>,
+}
+
+impl RadiusIntroSave {
+    fn start() -> Result<Self> {
+        let (running, closed) = std::sync::mpsc::channel();
+        let (send, result) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("radius-intro-settings".into())
+            .spawn(move || {
+                loop {
+                    match crate::config::try_save_radius_intro() {
+                        Ok(false) => {
+                            if closed.recv_timeout(Duration::from_millis(200))
+                                != Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                            {
+                                return;
+                            }
+                        }
+                        outcome => {
+                            let _ = send.send(outcome.map(|_| ()));
+                            return;
+                        }
+                    }
+                }
+            })?;
+        Ok(Self {
+            _running: running,
+            result,
+        })
+    }
+}
+
 #[derive(Default)]
 struct View {
+    radius_intro: Option<RadiusIntro>,
     live_model_choices: VecDeque<LiveModelChoice>,
     live_model_applied: Option<Cli>,
     async_transitions: bool,
     pending_transition: Option<std::sync::mpsc::Receiver<Result<Cli>>>,
     regular: RegularState,
+    active_hotkeys: Option<String>,
     detected_hyperlinks: Cell<Option<bool>>,
     graphics: Renderer,
     dialogs: std::collections::VecDeque<crate::ui::dialog::Dialog>,
@@ -1662,6 +1803,17 @@ impl View {
             _ => return false,
         }
         true
+    }
+
+    fn supersede_model_selection(&mut self) {
+        if self.model_list.as_ref().is_some_and(|discovery| {
+            matches!(
+                discovery.intent,
+                ModelListIntent::Select { .. } | ModelListIntent::Cycle { .. }
+            )
+        }) {
+            self.model_list = None;
+        }
     }
 
     fn invalidate_model_catalog(&mut self) {
@@ -2351,13 +2503,12 @@ impl View {
         }
         let model = self.model_display(args);
         let usage = if fullscreen {
-            let model_width = UnicodeWidthStr::width(model.as_str());
+            let model_width = text_width(&model);
             let usage = clip(
                 &format!("↑↓ 確定 {} tokens", self.tokens),
                 width.saturating_sub(model_width + 1),
             );
-            let padding =
-                width.saturating_sub(UnicodeWidthStr::width(usage.as_str()) + model_width);
+            let padding = width.saturating_sub(text_width(&usage) + model_width);
             format!("{usage}{}{model}", " ".repeat(padding))
         } else {
             format!("↑↓ {} tokens · {model}", self.tokens)
@@ -2497,7 +2648,7 @@ impl View {
             let _ = write!(suffix, "· {label}で取消 ");
         }
         if agent && (working.message.is_some() || working.indicator.is_some()) {
-            let suffix_width = UnicodeWidthStr::width(suffix.as_str());
+            let suffix_width = text_width(&suffix);
             if suffix_width > width {
                 return String::new();
             }
@@ -2506,7 +2657,7 @@ impl View {
                 return suffix;
             }
             if let Some((overflow, _)) = label.grapheme_indices(true).find(|(_, grapheme)| {
-                let size = UnicodeWidthStr::width(*grapheme);
+                let size = grapheme_width(grapheme);
                 if size > columns {
                     return true;
                 }
@@ -2574,7 +2725,7 @@ impl View {
             other.push_str(message);
             other.push(' ');
         }
-        let remaining = width.saturating_sub(UnicodeWidthStr::width(other.as_str()));
+        let remaining = width.saturating_sub(text_width(&other));
         let working = self.working_status(
             busy,
             fullscreen,
@@ -2816,7 +2967,12 @@ impl View {
         }
     }
 
-    fn show_custom_message(&mut self, id: u64, message: &pi_rs::CustomMessage) {
+    fn show_custom_message(
+        &mut self,
+        id: u64,
+        restored: Option<&pi_rs::Record>,
+        message: &pi_rs::CustomMessage,
+    ) {
         if !message.display {
             return;
         }
@@ -2839,11 +2995,15 @@ impl View {
                 }
             }
         }
+        let text = text.join("\n");
         self.append_entry(Entry::CustomMessage {
             id,
             rendered: None,
             custom_type: message.custom_type.clone(),
-            text: text.join("\n"),
+            text: match restored {
+                Some(record) => TranscriptMarkdown::from_record(text, record),
+                None => text.into(),
+            },
             images,
         });
     }
@@ -3143,7 +3303,9 @@ impl View {
     }
 
     fn prepare_markdown_transform(&mut self, worker: &mut Worker, args: &Cli) {
-        if !worker.markdown_transformers || self.markdown_pending.is_some() {
+        if !(worker.markdown_transformers || worker.custom_markdown_transformers)
+            || self.markdown_pending.is_some()
+        {
             return;
         }
         let Ok((columns, _)) = terminal::size() else {
@@ -3156,7 +3318,14 @@ impl View {
                 && columns > 1,
         ));
         let width = body_width - 2 * args.settings.output_padding().min((body_width - 1) / 2);
-        let Some((target, context, original)) = self.markdown_candidate(width) else {
+        let custom_message_renderers = worker
+            .custom_markdown_transformers
+            .then_some(&worker.message_renderer_types);
+        let Some((target, context, original)) = self.markdown_candidate(
+            width,
+            worker.markdown_transformers,
+            custom_message_renderers,
+        ) else {
             return;
         };
         let markdown = markdown_input(&original, context.message_type).expect("Markdown candidate");
@@ -3182,8 +3351,10 @@ impl View {
     fn markdown_candidate(
         &self,
         width: usize,
-    ) -> Option<(MarkdownTarget, pi_rs::MarkdownTransformContext, String)> {
-        use pi_rs::MarkdownMessageType::{Assistant, AssistantThinking};
+        normal: bool,
+        custom_message_renderers: Option<&BTreeSet<String>>,
+    ) -> Option<(MarkdownTarget, TranscriptMarkdownContext, String)> {
+        use TranscriptMarkdownKind::{Assistant, AssistantThinking};
 
         for (target, kind, original, cached, visible) in [
             (
@@ -3201,7 +3372,8 @@ impl View {
                 self.thinking_expanded.unwrap_or(!self.hide_thinking),
             ),
         ] {
-            if visible
+            if normal
+                && visible
                 && markdown_input(original, kind).is_some()
                 && !cached
                     .as_ref()
@@ -3209,7 +3381,7 @@ impl View {
             {
                 return Some((
                     target,
-                    pi_rs::MarkdownTransformContext {
+                    TranscriptMarkdownContext {
                         message_type: kind,
                         available_width: width,
                         is_streaming: true,
@@ -3227,13 +3399,33 @@ impl View {
             .rev()
             .find_map(|(index, entry)| {
                 let (kind, markdown) = entry.markdown(!self.hide_thinking)?;
+                if let Entry::CustomMessage {
+                    id, custom_type, ..
+                } = entry
+                {
+                    // A typed renderer gets the first chance to present this message.
+                    if custom_message_renderers?.contains(custom_type)
+                        && (!self.custom_render_attempted.contains(id)
+                            || self
+                                .custom_render_pending
+                                .as_ref()
+                                .is_some_and(|p| p.record == *id))
+                    {
+                        return None;
+                    }
+                } else if !normal {
+                    return None;
+                }
                 if markdown.attempted(width) {
                     return None;
                 }
                 markdown_input(&markdown.original, kind)?;
                 Some((
-                    MarkdownTarget::Recorded(index),
-                    pi_rs::MarkdownTransformContext {
+                    MarkdownTarget::Recorded {
+                        index,
+                        record_id: markdown_record_id(entry, markdown),
+                    },
+                    TranscriptMarkdownContext {
                         message_type: kind,
                         available_width: width,
                         is_streaming: false,
@@ -3267,7 +3459,7 @@ impl View {
         let changed = replacement.is_some();
         let rendering = Some((pending.context.available_width, replacement));
         match pending.target {
-            MarkdownTarget::Recorded(index) => {
+            MarkdownTarget::Recorded { index, record_id } => {
                 let Some(entry) = self.lines.get_mut(index) else {
                     return false;
                 };
@@ -3276,8 +3468,7 @@ impl View {
                     .is_none_or(|(role, markdown)| {
                         role != pending.context.message_type
                             || markdown.original != pending.original
-                            || markdown.record.as_ref().map(|(id, _)| *id)
-                                != pending.context.message_id
+                            || markdown_record_id(entry, markdown) != record_id
                     })
                 {
                     return false;
@@ -3940,7 +4131,7 @@ impl View {
             if let pi_rs::Event::CustomMessage { message }
             | pi_rs::Event::CustomMessageDelivered { message, .. } = &record.event
             {
-                self.show_custom_message(record.id, message);
+                self.show_custom_message(record.id, None, message);
             }
             if let pi_rs::Event::CustomEntry { entry } = &record.event {
                 self.show_custom_entry(record.id, entry);
@@ -4101,7 +4292,7 @@ impl View {
                 pi_rs::Event::CustomEntry { entry } => self.show_custom_entry(record.id, entry),
                 pi_rs::Event::CustomMessage { message }
                 | pi_rs::Event::CustomMessageDelivered { message, .. } => {
-                    self.show_custom_message(record.id, message)
+                    self.show_custom_message(record.id, Some(record), message)
                 }
                 pi_rs::Event::User { content, .. }
                 | pi_rs::Event::UserWithImages { content, .. } => {
@@ -4893,25 +5084,7 @@ render_call_id: None,
     fn cache_links(&mut self, lines: &[Line], start_row: usize, width: usize) {
         self.link_rows.clear();
         for (row, line) in lines.iter().enumerate() {
-            let mut col = 0;
-            let mut links = Vec::new();
-            for span in &line.spans {
-                let mut end = col;
-                for grapheme in span.text.graphemes(true) {
-                    let cells = UnicodeWidthStr::width(grapheme);
-                    if end + cells > width {
-                        break;
-                    }
-                    end += cells;
-                }
-                if let Some(url) = &span.hyperlink
-                    && !url.starts_with('-')
-                    && col < end
-                {
-                    links.push((col..end, url.clone()));
-                }
-                col = end;
-            }
+            let links = line.link_ranges(width);
             if !links.is_empty() {
                 self.link_rows.push(((row + start_row) as u16, links));
             }
@@ -4955,6 +5128,40 @@ render_call_id: None,
         (rows, cursor, column + padding)
     }
 
+    fn radius_intro_blocked(&self) -> bool {
+        self.dialog().is_some() || self.picker.is_some() || self.search.is_some()
+    }
+
+    fn start_radius_intro(&mut self, args: &Cli) -> bool {
+        if args.tui_mode == Some(TuiMode::Regular)
+            || self.radius_intro.is_some()
+            || self.radius_intro_blocked()
+        {
+            return false;
+        }
+        let configured = radius_auth::Gateway::configured_origin().is_ok_and(|origin| {
+            args.model_credential_for(
+                &Provider::Radius,
+                radius_auth::model_endpoint(&origin).as_str(),
+            )
+            .is_some_and(|credential| {
+                !matches!(credential, super::model_auth::Credential::Invalid)
+                    && credential
+                        .literal()
+                        .is_none_or(super::model_auth::valid_key)
+            }) || radius_auth::Gateway::configured()
+                .and_then(|gateway| gateway.has_credential())
+                .unwrap_or(false)
+        });
+        self.radius_intro = Some(RadiusIntro {
+            started: Instant::now(),
+            exiting: None,
+            offer_login: !configured,
+            pressed: false,
+        });
+        true
+    }
+
     fn draw(&mut self, args: &Cli, theme: &Theme, busy: bool, keys: &Keys) -> Result<()> {
         let _strike_budget = crate::ui::strike::frame_budget();
         let color_mode = ColorMode::resolve(args.settings.terminal_true_color());
@@ -4964,6 +5171,36 @@ render_call_id: None,
         }
         let (width, height) = terminal::size()?;
         let width = usize::from(width.max(1));
+        if let Some(intro) = &self.radius_intro {
+            let hint = |action| crate::ui::keys::binding_hint(keys.first_binding(action));
+            let lines = radius_intro::frame(
+                width,
+                usize::from(height),
+                intro.timing(Instant::now()),
+                intro.offer_login,
+                &hint("tui.select.confirm"),
+                &hint("tui.select.cancel"),
+                theme,
+            );
+            let stdout = std::io::stdout();
+            let mut output = FrameWriter::new(
+                stdout.lock(),
+                !cfg!(windows),
+                synchronized_updates_supported(),
+            )?;
+            queue!(output, Hide)?;
+            self.graphics.clear_fullscreen_frame(&mut output)?;
+            for row in 0..height {
+                queue!(output, MoveTo(0, row))?;
+                if let Some(line) = lines.get(usize::from(row)) {
+                    line.draw(&mut output, width, color_mode)?;
+                } else {
+                    queue!(output, Clear(ClearType::UntilNewLine))?;
+                }
+            }
+            output.finish()?;
+            return Ok(());
+        }
         self.fullscreen_width = width;
         let scrollbar_mode = args
             .settings
@@ -5236,7 +5473,7 @@ render_call_id: None,
             &format!(
                 "{}{}",
                 status,
-                "─".repeat(width.saturating_sub(UnicodeWidthStr::width(status.as_str())))
+                "─".repeat(width.saturating_sub(text_width(&status)))
             ),
             theme,
             "border",
@@ -5576,6 +5813,7 @@ render_call_id: None,
         let stale_iterm2 = self.graphics.regular_image_protocol() == Some(images::Protocol::Iterm2)
             && self.graphics.protocol() != Some(images::Protocol::Iterm2);
         let redraw = stale_iterm2
+            || (!self.regular.started && !self.regular.live_prefix.is_empty())
             || (self.regular.layout.is_some()
                 && (self.regular.redraw
                     || self.regular.layout.as_ref() != Some(&layout)
@@ -5616,11 +5854,12 @@ render_call_id: None,
         } else {
             self.regular.committed
         };
-        let pending = || {
-            self.lines[self.regular.committed..commit_end]
-                .iter()
-                .flat_map(render_entry)
-        };
+        // Use one rendering for the comparison, shrink check, and output.
+        // A time-bounded Markdown renderer may produce different rows on retry.
+        let pending: Vec<_> = self.lines[self.regular.committed..commit_end]
+            .iter()
+            .flat_map(render_entry)
+            .collect();
         let mut active: Vec<_> = self.lines[commit_end..]
             .iter()
             .flat_map(render_entry)
@@ -5660,22 +5899,51 @@ render_call_id: None,
             }
         }
         let dialog_height = height - editor_region - below.len();
-        let modal_cursor = if let Some(dialog) = self.dialog() {
+        let (mut hidden, widgets, modal_cursor) = if let Some(dialog) = self.dialog() {
             active = dialog.render(theme, width, dialog_height, keys);
-            dialog.cursor(width, dialog_height)
+            (0, Vec::new(), dialog.cursor(width, dialog_height))
         } else {
             let mut widgets = self.widget_lines(theme, width, pi_rs::WidgetPlacement::AboveEditor);
             widgets.truncate(dialog_height);
             let keep = dialog_height.saturating_sub(widgets.len());
             let hidden = active.len().saturating_sub(keep);
-            active.drain(..hidden);
-            active.extend(widgets);
-            self.picker
+            let cursor = self
+                .picker
                 .as_ref()
                 .and_then(|picker| picker.input_cursor(width, dialog_height))
                 .and_then(|(row, column)| row.checked_sub(hidden).map(|row| (row, column)))
-                .filter(|(row, _)| *row < keep)
+                .filter(|(row, _)| *row < keep);
+            (hidden, widgets, cursor)
         };
+        // Compare against the untrimmed rows: offscreen Markdown changes still
+        // need a redraw, even if the editor now leaves more room for the body.
+        let transcript = if committing { &pending } else { &active };
+        let live_prefix_changed = !modal && !self.regular.live_prefix_matches(transcript);
+        let mut live_prefix_len = 0;
+        if !modal && !committing {
+            // Leave multi-row images in the existing active-image path.
+            live_prefix_len = active[..hidden]
+                .iter()
+                .take_while(|line| line.image.is_none())
+                .count();
+        }
+        let projected_region = active.len() - hidden + widgets.len() + editor_region + below.len();
+        let projected_rows =
+            self.regular.committed_rows + pending.len() + live_prefix_len + projected_region;
+        let redraw = redraw
+            || live_prefix_changed
+            || (args.settings.clear_terminal_on_shrink()
+                && !modal
+                && projected_rows < self.regular.max_rows);
+        if !redraw && !modal && !committing {
+            // More room under a shorter editor does not invalidate matching
+            // rows already in scrollback. Keep the mutable region after them.
+            let already_written = self.regular.live_prefix.len();
+            hidden = hidden.max(already_written);
+            live_prefix_len = live_prefix_len.max(already_written);
+        }
+        let live_prefix: Vec<_> = active.drain(..hidden).take(live_prefix_len).collect();
+        active.extend(widgets);
         if !hardware_cursor
             && let Some((row, column)) = modal_cursor
             && let Some(line) = active.get_mut(row)
@@ -5683,15 +5951,6 @@ render_call_id: None,
             line.mark_cursor(column);
         }
         let region_height = active.len() + editor_region + below.len();
-        let rows_to_match = self
-            .regular
-            .max_rows
-            .saturating_sub(self.regular.committed_rows + region_height);
-        let redraw = redraw
-            || (args.settings.clear_terminal_on_shrink()
-                && !modal
-                && rows_to_match > 0
-                && (!committing || pending().take(rows_to_match).count() < rows_to_match));
         let stdout = std::io::stdout();
         let mut out = FrameWriter::new(
             stdout.lock(),
@@ -5722,6 +5981,7 @@ render_call_id: None,
         }
         if redraw {
             self.regular.committed_rows = 0;
+            self.regular.live_prefix.clear();
             for line in self.lines[..self.regular.committed]
                 .iter()
                 .flat_map(render_entry)
@@ -5734,16 +5994,26 @@ render_call_id: None,
             }
         }
         if committing {
-            for line in pending() {
+            let already_written = self.regular.live_prefix.len();
+            for line in &pending[already_written..] {
                 line.draw(&mut out, width, color_mode)?;
                 self.graphics
-                    .paint(&line, &mut out, usize::MAX, usize::MAX)?;
+                    .paint(line, &mut out, usize::MAX, usize::MAX)?;
                 queue!(out, Print("\r\n"))?;
                 self.regular.committed_rows += 1;
             }
+            self.regular.committed_rows += already_written;
+            self.regular.live_prefix.clear();
             self.regular.committed = commit_end;
+        } else if !modal {
+            for line in &live_prefix[self.regular.live_prefix.len()..] {
+                line.draw(&mut out, width, color_mode)?;
+                queue!(out, Print("\r\n"))?;
+            }
+            self.regular.live_prefix = live_prefix;
         }
-        let total_rows = self.regular.committed_rows + region_height;
+        let total_rows =
+            self.regular.committed_rows + self.regular.live_prefix.len() + region_height;
         self.regular.max_rows = if redraw {
             total_rows
         } else {
@@ -5764,7 +6034,7 @@ render_call_id: None,
             &format!(
                 "{}{}",
                 status,
-                "─".repeat(width.saturating_sub(UnicodeWidthStr::width(status.as_str())))
+                "─".repeat(width.saturating_sub(text_width(&status)))
             ),
             theme,
             "border",
@@ -5920,7 +6190,16 @@ fn slash(
     let rest = rest.trim();
     match name {
         "/help" => view.append(HELP),
-        "/hotkeys" => view.append(&Keys::load()?.describe()),
+        "/radius" if input.trim() == "/radius" && args.tui_mode != Some(TuiMode::Regular) => {
+            view.start_radius_intro(args);
+        }
+        "/hotkeys" => {
+            let description = match &view.active_hotkeys {
+                Some(description) => description.clone(),
+                None => Keys::load_with_warning()?.0.describe(),
+            };
+            view.append(&description);
+        }
         "/session" => {
             let session = Session::snapshot(&args.session)?;
             view.append(&serde_json::to_string_pretty(&sessions::summary(
@@ -6157,10 +6436,7 @@ fn slash(
                     view.append(warning);
                 }
             }
-            if super::model_selection::qualified_model(rest, &args.model_profiles).is_some() {
-                select_model_input(args, view, active, rest, false)?;
-            } else if let Some((provider, model)) =
-                exact_model_query(args, rest, &view.available_models)?
+            if let Some((provider, model)) = exact_model_query(args, rest, &view.available_models)?
             {
                 select_model(
                     args,
@@ -6175,7 +6451,10 @@ fn slash(
                 )?;
             } else {
                 args.model_profiles.ensure_model_reference_available(rest)?;
-                if super::model_selection::thinking_suffix(rest).is_some() {
+                if super::model_selection::thinking_suffix(rest).is_some()
+                    || super::model_selection::qualified_model(rest, &args.model_profiles)
+                        .is_some_and(|(_, id)| id.trim().is_empty())
+                {
                     select_model_input(args, view, active, rest, false)?;
                 } else {
                     start_model_picker(args, view, ModelListIntent::Select { query: rest.into() });
@@ -6969,7 +7248,7 @@ pub(super) fn select_startup_session(args: &mut Cli) -> Result<Option<PathBuf>> 
         Hide
     )?;
     screen.input = Some(crate::ui::input::Reader::new_for_handoff()?);
-    let keys = Keys::load()?;
+    let (keys, _) = Keys::load_with_warning()?;
     let mut theme = startup_picker_theme(args)?;
     let mut view = View::default();
     slash("/resume", args, &mut view, None)?;
@@ -7125,7 +7404,11 @@ pub(super) async fn run(
     {
         slash("/resume", &mut args, &mut view, None)?;
     }
-    let mut keys = Keys::load()?;
+    let (mut keys, keybindings_warning) = Keys::load_with_warning()?;
+    view.active_hotkeys = Some(keys.describe());
+    if let Some(warning) = keybindings_warning {
+        view.append(&format!("Warning: {warning}"));
+    }
     let mut _terminal = Some(Terminal::enter(
         args.tui_mode,
         view.graphics.cleanup(),
@@ -7159,6 +7442,9 @@ pub(super) async fn run(
     let mut dirty = true;
     let frame_interval = Duration::from_millis(16);
     let mut last_frame = Instant::now() - frame_interval;
+    let mut radius_startup_checked = false;
+    let mut radius_waiting_for_backend = false;
+    let mut radius_save: Option<RadiusIntroSave> = None;
     let mut last_idle_interrupt: Option<Instant> = None;
     let mut last_clear: Option<Instant> = None;
     let mut theme_watcher = ThemeWatcher::new(&theme);
@@ -7267,7 +7553,10 @@ pub(super) async fn run(
         {
             startup_extensions = Some(view.resources.extensions.clone());
             match Worker::start(&args, &["serve"]) {
-                Ok(active) => worker = Some(active),
+                Ok(active) => {
+                    radius_waiting_for_backend = !radius_startup_checked;
+                    worker = Some(active);
+                }
                 Err(error) => view.append(&error.to_string()),
             }
             dirty = true;
@@ -7309,6 +7598,7 @@ pub(super) async fn run(
             && let Some(mut old) = worker.take()
         {
             if old.markdown_transformers
+                || old.custom_markdown_transformers
                 || !old.message_renderer_types.is_empty()
                 || !old.entry_renderer_types.is_empty()
             {
@@ -7382,7 +7672,10 @@ pub(super) async fn run(
                     if provider_count.is_some() {
                         view.footer_data.catalog_provider_count = provider_count;
                     }
-                    if models.is_empty() {
+                    if models.is_empty()
+                        && !matches!(&intent, ModelListIntent::Select { query }
+                            if super::model_selection::qualified_model(query, &args.model_profiles).is_some())
+                    {
                         if let Some(mut state) = view.thinking_settings.take() {
                             state
                                 .parent
@@ -7417,10 +7710,12 @@ pub(super) async fn run(
                                         .map(super::model_selection::ScopedChoice::qualified)
                                         .collect()
                                 };
+                                let presentation = model_picker_presentation(&args, &models);
                                 view.picker = Some(Picker::scoped_models(
                                     args.provider.id(),
                                     models,
                                     enabled,
+                                    presentation,
                                 ));
                             }
                             ModelListIntent::Cycle { reverse } => {
@@ -7432,54 +7727,15 @@ pub(super) async fn run(
                                 }
                             }
                             ModelListIntent::Select { query } => {
-                                view.available_models = models.clone();
-                                match exact_model_query(&args, &query, &models) {
-                                    Ok(Some((provider, model))) => {
-                                        if let Err(error) = select_model(
-                                            &mut args,
-                                            &mut view,
-                                            worker.as_mut(),
-                                            provider,
-                                            super::model_selection::Choice {
-                                                model,
-                                                thinking: None,
-                                            },
-                                            false,
-                                        ) {
-                                            view.append(&error.to_string());
-                                        }
-                                        dirty = true;
-                                        continue;
-                                    }
-                                    Err(error) => {
-                                        view.append(&error.to_string());
-                                        dirty = true;
-                                        continue;
-                                    }
-                                    Ok(None) => {}
+                                if let Err(error) = finish_model_selector(
+                                    &mut args,
+                                    &mut view,
+                                    worker.as_mut(),
+                                    models,
+                                    query,
+                                ) {
+                                    view.append(&error.to_string());
                                 }
-                                let picker = Picker::new(
-                                    "Select model",
-                                    models
-                                        .into_iter()
-                                        .map(|model| Item {
-                                            label: super::model_selection::qualified_model(
-                                                &model,
-                                                &args.model_profiles,
-                                            )
-                                            .and_then(|(provider, id)| {
-                                                args.model_profiles.model(&provider, id)?.name
-                                            })
-                                            .map_or_else(
-                                                || model.clone(),
-                                                |name| format!("{name} · {model}"),
-                                            ),
-                                            selection: Selection::Model(model),
-                                        })
-                                        .collect(),
-                                )
-                                .with_input_query(query);
-                                view.picker = Some(picker);
                             }
                         }
                     }
@@ -7487,7 +7743,21 @@ pub(super) async fn run(
                 }
                 Ok(Err(error)) => {
                     view.model_list = None;
-                    if let Some(mut state) = view.thinking_settings.take() {
+                    if let ModelListIntent::Select { query } = &intent
+                        && super::model_selection::qualified_model(query, &args.model_profiles)
+                            .is_some()
+                    {
+                        let models = view.available_models.clone();
+                        if let Err(error) = finish_model_selector(
+                            &mut args,
+                            &mut view,
+                            worker.as_mut(),
+                            models,
+                            query.clone(),
+                        ) {
+                            view.append(&error.to_string());
+                        }
+                    } else if let Some(mut state) = view.thinking_settings.take() {
                         state.parent.show_feedback(Err(error.to_string()));
                         view.picker = Some(state.parent);
                     } else {
@@ -7554,6 +7824,7 @@ pub(super) async fn run(
             let events: Vec<_> = active.drain_events();
             for mut value in events {
                 if value["type"] == "backend_ready" {
+                    dirty |= std::mem::take(&mut radius_waiting_for_backend);
                     if extension_changelog_session.take().as_ref() == Some(&args.session)
                         && let Ok(packages) =
                             serde_json::from_value::<Vec<_>>(value["extension_packages"].take())
@@ -7572,6 +7843,8 @@ pub(super) async fn run(
                         serde_json::from_value(value["custom_entry_renderers"].clone())
                             .unwrap_or_default();
                     active.markdown_transformers = value["markdown_transformers"] == true;
+                    active.custom_markdown_transformers =
+                        value["custom_markdown_transformers"] == true;
                     dirty |= view.clear_markdown_renderings();
                     dirty |= view.refresh_transcript_extension_renderers();
                     active.tool_rendering = value["tool_rendering"] == true;
@@ -8037,9 +8310,19 @@ pub(super) async fn run(
         }
         let busy = is_busy(&worker);
         let now = Instant::now();
+        if view.radius_intro.as_ref().is_some_and(|intro| {
+            view.radius_intro_blocked()
+                || intro
+                    .exiting
+                    .is_some_and(|exiting| now.duration_since(exiting) >= RadiusIntro::EXIT)
+        }) {
+            view.radius_intro = None;
+            dirty = true;
+        }
+        let radius_animating = view.radius_intro.is_some();
         view.sync_working_animation(busy, now);
         let refresh_status = busy || view.remote_task.is_some() || view.pending_share.is_some();
-        if (dirty && last_frame.elapsed() >= frame_interval)
+        if ((dirty || radius_animating) && last_frame.elapsed() >= frame_interval)
             || (refresh_status
                 && view
                     .status_refresh_wait(now, last_frame, frame_interval)
@@ -8048,6 +8331,39 @@ pub(super) async fn run(
             view.draw(&args, &theme, busy, &keys)?;
             dirty = false;
             last_frame = Instant::now();
+            if !radius_startup_checked
+                && !args.trust_pending
+                && (!radius_waiting_for_backend || worker.is_none())
+            {
+                radius_startup_checked = true;
+                if args.settings.boolean("radiusIntroShown") != Some(true)
+                    && view.editor.text.is_empty()
+                    && view.draft_images.is_empty()
+                    && !busy
+                    && view.start_radius_intro(&args)
+                {
+                    view.draw(&args, &theme, busy, &keys)?;
+                    last_frame = Instant::now();
+                    match RadiusIntroSave::start() {
+                        Ok(save) => radius_save = Some(save),
+                        Err(error) => {
+                            view.append(&format!(
+                                "Could not save the Radius intro setting: {error}"
+                            ));
+                            dirty = true;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(save) = &radius_save
+            && let Ok(result) = save.result.try_recv()
+        {
+            radius_save = None;
+            if let Err(error) = result {
+                view.append(&format!("Could not save the Radius intro setting: {error}"));
+                dirty = true;
+            }
         }
         #[cfg(any(unix, windows))]
         if let Some(terminal) = &mut _terminal {
@@ -8062,7 +8378,7 @@ pub(super) async fn run(
             }
             dirty |= expire_initial_terminal_colors(&terminal.colors, &mut theme);
         }
-        let input_wait = if dirty {
+        let input_wait = if dirty || radius_animating {
             frame_interval.saturating_sub(last_frame.elapsed())
         } else {
             Duration::from_millis(40)
@@ -8239,6 +8555,29 @@ pub(super) async fn run(
             }
             _ => continue,
         };
+        if let Some(intro) = &mut view.radius_intro {
+            match intro.input(&event, &keys) {
+                Some(RadiusIntroAction::Login) => {
+                    view.radius_intro = None;
+                    if busy {
+                        view.append("Wait for the current operation before changing provider authentication");
+                    } else {
+                        show_radius_methods(&mut view);
+                    }
+                    dirty = true;
+                }
+                Some(RadiusIntroAction::Close) => {
+                    if intro.exiting.replace(Instant::now()).is_some() {
+                        view.radius_intro = None;
+                    }
+                    dirty = true;
+                }
+                None => {}
+            }
+            if !matches!(event, Event::Resize(..) | Event::FocusLost) {
+                continue;
+            }
+        }
         if let Event::Key(key) = &event
             && key.kind != KeyEventKind::Release
             && key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT)
@@ -9328,6 +9667,11 @@ pub(super) async fn run(
                             view.append(&keys.describe());
                         } else if input.trim() == "/debug" {
                             view.show_debug_log(&args, &theme);
+                        } else if input.trim() == "/radius"
+                            && args.tui_mode != Some(TuiMode::Regular)
+                            && view.draft_images.is_empty()
+                        {
+                            view.start_radius_intro(&args);
                         } else if input.trim() == "/changelog" {
                             view.append_entry(Entry::Changelog(changelog::full()));
                         } else if input.trim() == "/settings" {
@@ -9433,9 +9777,11 @@ pub(super) async fn run(
                             }
                             view.resources = super::resources::Resources::load(&args)?;
                             args.theme_paths = view.resources.themes.clone();
-                            match Keys::load() {
-                                Ok(next) => keys = next,
-                                Err(error) => view.append(&error.to_string()),
+                            let (next, warning) = Keys::load_with_warning()?;
+                            keys = next;
+                            view.active_hotkeys = Some(keys.describe());
+                            if let Some(warning) = warning {
+                                view.append(&format!("Warning: {warning}"));
                             }
                             match load_resolved_theme(
                                 args.theme_setting().unwrap_or("system"),
@@ -9504,6 +9850,7 @@ pub(super) async fn run(
             _ => {}
         }
     }
+    drop(radius_save);
     // Stop terminal input and restore the terminal before any worker teardown,
     // which can block while a running command or extension shuts down.
     #[cfg(unix)]
@@ -9864,6 +10211,28 @@ fn remove_provider_key(provider: super::Provider, args: &mut Cli, view: &mut Vie
     result
 }
 
+fn model_picker_presentation(
+    args: &Cli,
+    models: &[String],
+) -> std::collections::BTreeMap<String, ModelPickerMetadata> {
+    models
+        .iter()
+        .filter_map(|model| {
+            let (provider, id) =
+                super::model_selection::qualified_model(model, &args.model_profiles)?;
+            let metadata = args.model_profiles.model(&provider, id)?;
+            Some((
+                model.clone(),
+                ModelPickerMetadata {
+                    name: metadata.name,
+                    label: metadata.label,
+                    rank: metadata.rank.unwrap_or_default(),
+                },
+            ))
+        })
+        .collect()
+}
+
 fn exact_model_query(
     args: &Cli,
     query: &str,
@@ -9871,6 +10240,30 @@ fn exact_model_query(
 ) -> Result<Option<(super::Provider, String)>> {
     if query.is_empty() {
         return Ok(None);
+    }
+    if let Some((provider, id)) =
+        super::model_selection::qualified_model(query, &args.model_profiles)
+    {
+        let exact = [id.trim(), query].into_iter().find_map(|id| {
+            catalog
+                .iter()
+                .filter_map(|reference| {
+                    super::model_selection::qualified_model(reference, &args.model_profiles)
+                })
+                .find_map(|(candidate, model)| {
+                    (candidate == provider && model.eq_ignore_ascii_case(id)).then_some(model)
+                })
+                .map(str::to_owned)
+                .or_else(|| {
+                    args.model_profiles
+                        .model_ids(&provider)
+                        .into_iter()
+                        .find(|model| model.eq_ignore_ascii_case(id))
+                })
+        });
+        // A recognized qualifier anchors the command even when its model
+        // is unlisted. Let discovery look on that provider before custom selection.
+        return Ok(exact.map(|model| (provider, model)));
     }
     let local;
     let models = if !args.model_scope.is_empty() {
@@ -9880,8 +10273,8 @@ fn exact_model_query(
             .map(super::model_selection::ScopedChoice::qualified)
             .collect::<Vec<_>>();
         &local
-    } else if catalog.is_empty() && super::model_selection::thinking_suffix(query).is_some() {
-        // A cold picker still knows configured literal IDs before suffix parsing.
+    } else if catalog.is_empty() && query.contains(['/', ':']) {
+        // A cold picker can resolve configured namespaced IDs and literal thinking-like tags.
         local = super::model_selection::configured_model_references(args);
         &local
     } else {
@@ -9903,6 +10296,43 @@ fn exact_model_query(
         )));
     }
     Ok(Some((first.0, first.1.to_owned())))
+}
+
+fn finish_model_selector(
+    args: &mut Cli,
+    view: &mut View,
+    worker: Option<&mut Worker>,
+    models: Vec<String>,
+    query: String,
+) -> Result<()> {
+    let exact = exact_model_query(args, &query, &models);
+    let presentation = model_picker_presentation(args, &models);
+    view.available_models.clone_from(&models);
+    if let Some((provider, model)) = exact? {
+        return select_model(
+            args,
+            view,
+            worker,
+            provider,
+            super::model_selection::Choice {
+                model,
+                thinking: None,
+            },
+            false,
+        );
+    }
+
+    let provider =
+        super::model_selection::qualified_model(&query, &args.model_profiles).map(|(provider, _)| provider);
+    let mut picker = Picker::select_models(models, presentation, query.clone());
+    if let Some(provider) = provider
+        && !picker.focus_model_provider(provider.id())
+    {
+        // A qualified ID outside the catalog can still target a native custom route.
+        return select_model_input(args, view, worker, &query, false);
+    }
+    view.picker = Some(picker);
+    Ok(())
 }
 
 fn select_model_input(
@@ -9939,6 +10369,7 @@ fn select_model(
     selection: super::model_selection::Choice,
     save_default: bool,
 ) -> Result<()> {
+    view.supersede_model_selection();
     let status = if save_default {
         format!("Default model: {}/{}", provider.id(), selection.model)
     } else {
@@ -10011,6 +10442,7 @@ fn cycle_model(
     reverse: bool,
 ) -> Result<()> {
     use super::model_selection::{ScopedChoice, next_model, qualified_model};
+    view.supersede_model_selection();
     let current = view.model_choice(args);
     let discovered;
     let choices = if args.model_scope.is_empty() {
@@ -10542,6 +10974,9 @@ fn start_radius_logout(view: &mut View, settings: &crate::config::Settings) -> R
 }
 
 fn start_model_picker(args: &Cli, view: &mut View, intent: ModelListIntent) {
+    if matches!(intent, ModelListIntent::Select { .. }) {
+        view.supersede_model_selection();
+    }
     if view.model_list.is_some() {
         return;
     }
@@ -12777,7 +13212,7 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
         let mut line = String::new();
         let mut columns = 0;
         for grapheme in logical.graphemes(true) {
-            let size = UnicodeWidthStr::width(grapheme);
+            let size = grapheme_width(grapheme);
             if columns + size > width && !line.is_empty() {
                 lines.push(std::mem::take(&mut line));
                 columns = 0;
@@ -12807,6 +13242,24 @@ fn clear_editor_or_exit(view: &mut View, last_clear: &mut Option<Instant>, now: 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hotkeys_describes_active_bindings_instead_of_reloading_the_file() {
+        use super::*;
+        use clap::Parser;
+
+        let mut args = Cli::parse_from(["pi"]);
+        let mut keys = Keys::default();
+        keys.set_test_binding("app.exit", "ctrl+q");
+        let mut view = View {
+            active_hotkeys: Some(keys.describe()),
+            ..View::default()
+        };
+        slash("/hotkeys", &mut args, &mut view, None).unwrap();
+        assert!(view.lines.iter().any(|entry| matches!(entry,
+            Entry::Notice(text) if text.contains("Ctrl+Q  Exit when editor is empty")
+                && !text.contains("Ctrl+D  Exit when editor is empty"))));
+    }
+
     #[test]
     fn editor_component_preserves_expanded_draft_and_open_dialog() {
         use super::*;
@@ -12947,6 +13400,92 @@ mod tests {
             super::exact_model_query(&args, "chat-model", &models).unwrap(),
             Some((super::super::Provider::Ollama, "chat-model".into()))
         );
+    }
+
+    #[test]
+    fn qualified_model_picker_initially_focuses_the_named_provider() {
+        use super::*;
+        use clap::Parser;
+
+        let mut args = Cli::parse_from(["pi", "--offline"]);
+        args.model_profiles = super::super::model_profiles::Profiles::parse(&json!({
+            "providers": {
+                "relay": {
+                    "api": "openai-completions", "baseUrl": "https://relay.example/v1",
+                    "models": [{"id": "query-v2"}]
+                },
+                "gateway": {
+                    "api": "openai-completions", "baseUrl": "https://gateway.example/v1",
+                    "models": [{"id": "relay/query", "rank": -20}]
+                }
+            }
+        }))
+        .unwrap();
+        let models = vec!["relay/query-v2".to_owned(), "gateway/relay/query".to_owned()];
+        let mut view = View::default();
+        let keys = Keys::default();
+
+        for (query, expected) in [
+            ("relay/query", "relay/query-v2"),
+            ("query", "gateway/relay/query"),
+        ] {
+            finish_model_selector(&mut args, &mut view, None, models.clone(), query.into()).unwrap();
+            let picker = view.picker.as_mut().unwrap();
+            assert!(matches!(
+                picker.input(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &keys),
+                Input::Select(Selection::Model(model)) if model == expected
+            ), "{query}");
+        }
+    }
+
+    #[test]
+    fn newer_model_selection_discards_pending_model_discovery() {
+        use clap::Parser;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut args = super::Cli::parse_from(["pi", "--offline", "--model", "before"]);
+        args.session = directory.path().join("session.jsonl");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut view = super::View {
+            model_list: Some(super::ModelDiscovery {
+                receiver,
+                intent: super::ModelListIntent::Select {
+                    query: "ollama/unlisted".into(),
+                },
+            }),
+            available_models: vec!["ollama/after".into()],
+            ..Default::default()
+        };
+
+        let provider = args.provider.clone();
+        super::select_model(
+            &mut args,
+            &mut view,
+            None,
+            provider,
+            super::super::model_selection::Choice {
+                model: "after".into(),
+                thinking: None,
+            },
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(args.model, "after");
+        assert_eq!(view.available_models, ["ollama/after"]);
+        assert!(view.model_list.is_none());
+        assert!(
+            sender
+                .send(Ok(super::DiscoveredModelNames {
+                    models: Vec::new(),
+                    provider_count: Some(0),
+                }))
+                .is_err()
+        );
+        assert!(matches!(
+            args.selection_events.as_slice(),
+            [pi_rs::LifecycleEvent::ModelSelect { model, .. }] if model["id"] == "after"
+        ));
     }
 
     #[test]
@@ -14391,18 +14930,19 @@ mod tests {
 
     #[test]
     fn markdown_rendering_uses_restored_metadata_and_rejects_stale_stream_chunks() {
+        use super::TranscriptMarkdownKind;
         use crate::ui::render::{Entry, TranscriptMarkdown};
 
         assert_eq!(
-            super::markdown_input("\u{feff}", pi_rs::MarkdownMessageType::Assistant),
+            super::markdown_input("\u{feff}", TranscriptMarkdownKind::Assistant),
             None
         );
         assert_eq!(
-            super::markdown_input("\u{0085}", pi_rs::MarkdownMessageType::Assistant),
+            super::markdown_input("\u{0085}", TranscriptMarkdownKind::Assistant),
             Some("\u{0085}")
         );
         assert_eq!(
-            super::markdown_input("  ", pi_rs::MarkdownMessageType::User),
+            super::markdown_input("  ", TranscriptMarkdownKind::User),
             Some("  ")
         );
         let mut view = super::View::default();
@@ -14410,9 +14950,9 @@ mod tests {
             record: Some((24, Some("2026-11-21T07:00:00Z".into()))),
             .."<skill name=\"tool\" location=\"SKILL.md\">\ninstructions\n</skill>\n\nOriginal prompt".into()
         }));
-        let (target, context, original) = view.markdown_candidate(32).unwrap();
+        let (target, context, original) = view.markdown_candidate(32, true, None).unwrap();
         assert_eq!(original, "Original prompt");
-        assert_eq!(context.message_type, pi_rs::MarkdownMessageType::User);
+        assert_eq!(context.message_type, TranscriptMarkdownKind::User);
         assert!(!context.is_streaming);
         assert_eq!(context.message_id, Some(24));
         assert_eq!(context.timestamp.as_deref(), Some("2026-11-21T07:00:00Z"));
@@ -14429,12 +14969,18 @@ mod tests {
         let (_, markdown) = view.lines[0].markdown(false).unwrap();
         assert_eq!(markdown.original, "Original prompt");
         assert_eq!(markdown.rendering, Some((32, Some("Display text".into()))));
-        assert!(view.markdown_candidate(32).is_none());
-        assert_eq!(view.markdown_candidate(80).unwrap().1.available_width, 80);
+        assert!(view.markdown_candidate(32, true, None).is_none());
+        assert_eq!(
+            view.markdown_candidate(80, true, None)
+                .unwrap()
+                .1
+                .available_width,
+            80
+        );
 
         view.streaming = "partial".into();
-        let (target, context, original) = view.markdown_candidate(32).unwrap();
-        assert_eq!(context.message_type, pi_rs::MarkdownMessageType::Assistant);
+        let (target, context, original) = view.markdown_candidate(32, true, None).unwrap();
+        assert_eq!(context.message_type, TranscriptMarkdownKind::Assistant);
         assert!(context.is_streaming);
         assert_eq!(context.message_id, None);
         assert_eq!(context.timestamp, None);
@@ -14448,7 +14994,10 @@ mod tests {
         assert!(!view.receive_markdown_transform(&serde_json::json!({
             "id": request, "transformed": "Stale"
         })));
-        assert_eq!(view.markdown_candidate(32).unwrap().2, "partial text");
+        assert_eq!(
+            view.markdown_candidate(32, true, None).unwrap().2,
+            "partial text"
+        );
     }
 
     #[test]
@@ -16806,7 +17355,7 @@ exit {exit}
         let journal = std::fs::read(&args.session).unwrap();
         let mut view = View::default();
         view.restore(&args).unwrap();
-        let (target, context, original) = view.markdown_candidate(80).unwrap();
+        let (target, context, original) = view.markdown_candidate(80, true, None).unwrap();
         assert_eq!(original, source);
         assert_eq!(
             markdown_input(&original, context.message_type),
@@ -16856,7 +17405,7 @@ exit {exit}
                 .flat_map(|line| &line.spans)
                 .any(|span| { span.text == "fn" && span.color == theme.color("syntaxKeyword") })
         );
-        assert_eq!(view.markdown_candidate(79).unwrap().2, source);
+        assert_eq!(view.markdown_candidate(79, true, None).unwrap().2, source);
         assert_eq!(std::fs::read(&args.session).unwrap(), journal);
     }
 
@@ -18049,8 +18598,13 @@ exit {exit}
             display: true,
             details: None,
         };
-        view.show_custom_message(14, &message);
+        view.show_custom_message(14, None, &message);
         view.regular.committed = 1;
+        let renderers = std::collections::BTreeSet::from(["card".into()]);
+        assert!(
+            view.markdown_candidate(40, false, Some(&renderers))
+                .is_none()
+        );
         let collapsed = pi_rs::CustomMessageRenderOptions::default();
         let expanded = pi_rs::CustomMessageRenderOptions {
             expanded: true,
@@ -18064,6 +18618,10 @@ exit {exit}
             record: 14,
             options: collapsed,
         });
+        assert!(
+            view.markdown_candidate(40, false, Some(&renderers))
+                .is_none()
+        );
         let rendered = serde_json::json!({"lines":[[{"text":"details"}]]});
         assert!(
             !view.receive_transcript_extension_render(serde_json::json!({
@@ -18075,6 +18633,10 @@ exit {exit}
             super::Entry::CustomMessage { rendered: None, .. }
         ));
 
+        assert!(
+            view.markdown_candidate(40, false, Some(&renderers))
+                .is_some()
+        );
         let active_request = uuid::Uuid::new_v4();
         view.custom_render_pending = Some(super::TranscriptExtensionRenderPending {
             request: active_request,
@@ -18091,6 +18653,10 @@ exit {exit}
                 ..
             }
         ));
+        assert!(
+            view.markdown_candidate(40, false, Some(&renderers))
+                .is_none()
+        );
         assert!(view.custom_render_redraw_at.is_some());
     }
 
@@ -18103,12 +18669,12 @@ exit {exit}
             display: false,
             details: Some(serde_json::json!({"private": "metadata"})),
         };
-        view.show_custom_message(1, &message);
+        view.show_custom_message(1, None, &message);
         assert!(view.lines.is_empty());
         message.display = true;
-        view.show_custom_message(1, &message);
+        view.show_custom_message(1, None, &message);
         assert!(
-            matches!(&view.lines[..], [super::Entry::CustomMessage { custom_type, text, .. }] if custom_type == "example" && text == "visible content")
+            matches!(&view.lines[..], [super::Entry::CustomMessage { custom_type, text, .. }] if custom_type == "example" && text.original == "visible content")
         );
     }
 
@@ -18138,27 +18704,30 @@ exit {exit}
             display: true,
             details: Some(serde_json::json!({"secret": "not displayed"})),
         };
-        view.show_custom_message(1, &message);
+        view.show_custom_message(1, None, &message);
         assert!(
-            matches!(&view.lines[..], [super::Entry::CustomMessage { custom_type, text, .. }] if custom_type == "fixture" && text == "**first**\nsecond")
+            matches!(&view.lines[..], [super::Entry::CustomMessage { custom_type, text, .. }] if custom_type == "fixture" && text.original == "**first**\nsecond")
         );
         assert!(!view.lines[0].has_inline_images(true));
     }
 
     #[test]
     fn delivered_custom_messages_are_visible_live_and_on_reopen() {
+        use super::TranscriptMarkdownKind::Custom;
         use clap::Parser;
         let directory = tempfile::tempdir().unwrap();
         let mut args = super::Cli::parse_from(["pi"]);
         args.session = directory.path().join("session.jsonl");
+        let source = "  **live**\n";
+        let timestamp = "2026-12-11T00:00:00Z";
         let message = pi_rs::CustomMessage {
             custom_type: "fixture".into(),
-            content: pi_rs::ContextContent::Text("**live**".into()),
+            content: pi_rs::ContextContent::Text(source.into()),
             display: true,
             details: None,
         };
         let record = pi_rs::Record {
-            timestamp: None,
+            timestamp: Some(timestamp.into()),
             run_id: None,
             version: 3,
             id: 1,
@@ -18174,9 +18743,6 @@ exit {exit}
             serde_json::json!({"type": "record", "record": record}),
             &mut args,
         );
-        assert!(
-            matches!(&live.lines[..], [super::Entry::CustomMessage { custom_type, text, .. }] if custom_type == "fixture" && text == "**live**")
-        );
         let mut session = pi_rs::Session::open(&args.session).unwrap();
         session.append_custom_message(message).unwrap();
         drop(session);
@@ -18187,21 +18753,111 @@ exit {exit}
             let mut value: serde_json::Value = serde_json::from_str(line).unwrap();
             if value["event"]["type"] == "custom_message" {
                 value["event"] = delivered_event.clone();
+                value["timestamp"] = serde_json::json!(timestamp);
                 replaced = true;
             }
             records.push(serde_json::to_string(&value).unwrap());
         }
         assert!(replaced);
-        std::fs::write(&args.session, format!("{}\n", records.join("\n"))).unwrap();
+        let journal = format!("{}\n", records.join("\n"));
+        std::fs::write(&args.session, &journal).unwrap();
         let mut restored = super::View::default();
         restored.restore(&args).unwrap();
-        let shown: Vec<_> = restored
-            .lines
-            .iter()
-            .filter(|entry| matches!(entry, super::Entry::CustomMessage { .. }))
-            .collect();
+
+        let renderers = Default::default();
+        let theme = crate::ui::theme::Theme::system();
+        for (view, replayed) in [(&mut live, false), (&mut restored, true)] {
+            assert!(view.markdown_candidate(40, true, None).is_none());
+            let (target, context, original) = view
+                .markdown_candidate(40, false, Some(&renderers))
+                .unwrap();
+            assert_eq!(original, source);
+            assert_eq!(super::markdown_input(&original, Custom), Some(source));
+            assert_eq!(context.message_type, Custom);
+            assert!(!context.is_streaming);
+            let super::MarkdownTarget::Recorded { record_id, .. } = target else {
+                panic!("expected a recorded custom-message target");
+            };
+            let record_id = record_id.expect("private record identity");
+            assert_eq!(context.message_id, replayed.then_some(record_id));
+            assert_eq!(context.timestamp.as_deref(), replayed.then_some(timestamp));
+            assert_eq!(context.available_width, 40);
+
+            let request = uuid::Uuid::new_v4();
+            view.markdown_pending = Some(super::MarkdownPending {
+                request,
+                target,
+                context,
+                original,
+            });
+            assert!(view.receive_markdown_transform(
+                &serde_json::json!({"id": request, "transformed": "**decorated**"})
+            ));
+            assert!(
+                view.markdown_candidate(40, false, Some(&renderers))
+                    .is_none()
+            );
+            let entry = view
+                .lines
+                .iter()
+                .find(|entry| {
+                    matches!(entry, super::Entry::CustomMessage { id, custom_type, text, .. }
+                    if custom_type == "fixture" && text.original == source
+                        && *id == record_id)
+                })
+                .unwrap();
+            let rows = entry.render(
+                &theme,
+                42,
+                false,
+                true,
+                crate::ui::render::TranscriptOptions {
+                    padding: 1,
+                    ..Default::default()
+                },
+            );
+            assert!(rows.iter().any(|line| {
+                line.background == Some(theme.color("customMessageBg"))
+                    && line
+                        .spans
+                        .iter()
+                        .any(|span| span.bold && span.text == "decorated")
+            }));
+        }
+        assert_eq!(std::fs::read(&args.session).unwrap(), journal.as_bytes());
+    }
+
+    #[test]
+    fn custom_message_markdown_rejects_reply_for_replaced_live_record() {
+        let mut view = super::View::default();
+        let message = pi_rs::CustomMessage {
+            custom_type: "fixture".into(),
+            content: pi_rs::ContextContent::Text("identical body".into()),
+            display: true,
+            details: None,
+        };
+        view.show_custom_message(14, None, &message);
+        let renderers = Default::default();
+        let (target, context, original) = view
+            .markdown_candidate(40, false, Some(&renderers))
+            .unwrap();
+        assert_eq!(context.message_id, None);
+        assert_eq!(context.timestamp, None);
+        let request = uuid::Uuid::new_v4();
+        view.markdown_pending = Some(super::MarkdownPending {
+            request,
+            target,
+            context,
+            original,
+        });
+        view.lines.clear();
+        view.show_custom_message(15, None, &message);
+        assert!(!view.receive_markdown_transform(
+            &serde_json::json!({"id": request, "transformed": "stale rendering"})
+        ));
         assert!(
-            matches!(&shown[..], [super::Entry::CustomMessage { custom_type, text, .. }] if custom_type == "fixture" && text == "**live**")
+            view.markdown_candidate(40, false, Some(&renderers))
+                .is_some()
         );
     }
 

@@ -6,9 +6,12 @@ use super::{
     theme::Theme,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
-use std::path::PathBuf;
+use std::{collections::BTreeMap, path::PathBuf};
 use unicode_segmentation::UnicodeSegmentation;
+#[cfg(test)]
 use unicode_width::UnicodeWidthStr;
+
+use super::cell_width::{grapheme_width, text_width};
 
 #[derive(Clone)]
 pub enum Selection {
@@ -192,6 +195,13 @@ pub struct Picker {
     session_documents: std::collections::BTreeMap<PathBuf, super::session_search::Document>,
     tree: Option<TreeState>,
     model_scope: Option<ModelScope>,
+    model_presentation: Option<BTreeMap<String, ModelPickerMetadata>>,
+}
+
+pub(crate) struct ModelPickerMetadata {
+    pub name: Option<String>,
+    pub label: Option<String>,
+    pub rank: f64,
 }
 
 struct ModelScope {
@@ -250,6 +260,7 @@ impl Picker {
             session_documents: Default::default(),
             tree: None,
             model_scope: None,
+            model_presentation: None,
         }
     }
     pub fn completion(
@@ -488,10 +499,34 @@ impl Picker {
             .unwrap_or(0);
     }
 
-    pub fn scoped_models(provider: &str, catalog: Vec<String>, mut enabled: Vec<String>) -> Self {
+    pub(crate) fn select_models(
+        models: Vec<String>,
+        presentation: BTreeMap<String, ModelPickerMetadata>,
+        query: String,
+    ) -> Self {
+        let items = models
+            .into_iter()
+            .map(|model| Item {
+                label: model.clone(),
+                selection: Selection::Model(model),
+            })
+            .collect();
+        Self {
+            model_presentation: Some(presentation),
+            ..Self::new("Select model", items).with_input_query(query)
+        }
+    }
+
+    pub(crate) fn scoped_models(
+        provider: &str,
+        catalog: Vec<String>,
+        mut enabled: Vec<String>,
+        presentation: BTreeMap<String, ModelPickerMetadata>,
+    ) -> Self {
         let available: std::collections::HashSet<_> = catalog.iter().collect();
         enabled.retain(|model| available.contains(model));
         let mut picker = Self {
+            model_presentation: Some(presentation),
             model_scope: Some(ModelScope {
                 provider: provider.to_owned(),
                 catalog,
@@ -521,17 +556,9 @@ impl Picker {
                     .iter()
                     .filter(|model| !enabled.contains(model)),
             )
-            .map(|model| {
-                let (provider, id) = model
-                    .split_once('/')
-                    .unwrap_or((&scope.provider, model.as_str()));
-                Item {
-                    label: format!(
-                        "{} {id} [{provider}]",
-                        if enabled.contains(model) { "✓" } else { " " }
-                    ),
-                    selection: Selection::Model(model.clone()),
-                }
+            .map(|model| Item {
+                label: model.clone(),
+                selection: Selection::Model(model.clone()),
             })
             .collect();
         let matches = self.matches();
@@ -771,8 +798,76 @@ impl Picker {
         }
         self.selected = visible.len().saturating_sub(1);
     }
+    pub(crate) fn focus_model_provider(&mut self, provider: &str) -> bool {
+        let selected = self.matches().iter().position(|item| {
+            matches!(&item.selection, Selection::Model(model) if self.model_parts(model).0 == provider)
+        });
+        if let Some(selected) = selected {
+            self.selected = selected;
+        }
+        selected.is_some()
+    }
+
+    fn model_parts<'a>(&'a self, model: &'a str) -> (&'a str, &'a str) {
+        model.split_once('/').unwrap_or_else(|| {
+            (
+                self.model_scope
+                    .as_ref()
+                    .map_or("", |scope| &scope.provider),
+                model,
+            )
+        })
+    }
+
+    fn match_models(
+        &self,
+        query: &str,
+        presentation: &BTreeMap<String, ModelPickerMetadata>,
+    ) -> Vec<&Item> {
+        if query
+            .chars()
+            .all(|ch| ch == '/' || super::session_search::is_whitespace(ch))
+        {
+            return self.items.iter().collect();
+        }
+        let mut matches: Vec<_> = self
+            .items
+            .iter()
+            .filter_map(|item| {
+                let Selection::Model(model) = &item.selection else {
+                    return None;
+                };
+                let (provider, id) = self.model_parts(model);
+                let mut search = if self.model_scope.is_some() {
+                    format!("{id} {provider} {provider}/{id} {provider} {id}")
+                } else {
+                    format!("{provider} {provider}/{id} {provider} {id}")
+                };
+                let mut rank = 0.0;
+                if let Some(metadata) = presentation.get(model) {
+                    for word in [&metadata.name, &metadata.label].into_iter().flatten() {
+                        search.push(' ');
+                        search.push_str(word);
+                    }
+                    rank = metadata.rank;
+                }
+                // The shared fuzzy scorer uses tenths of Pi's score. Its
+                // five-point penalty per rank step therefore becomes fifty.
+                let score =
+                    settings_match_score(query, &search.to_lowercase())? as f64 + rank * 50.0;
+                Some((item, score))
+            })
+            .collect();
+        matches
+            .sort_by(|(_, left), (_, right)| crate::model_selection::compare_rank(*left, *right));
+        matches.into_iter().map(|(item, _)| item).collect()
+    }
+
     fn matches(&self) -> Vec<&Item> {
         let query = self.query.text.to_lowercase();
+        if let Some(presentation) = &self.model_presentation {
+            return self.match_models(&query, presentation);
+        }
         let tree_tokens: Vec<_> = if self.tree.is_some() {
             query.split_whitespace().collect()
         } else {
@@ -1239,7 +1334,7 @@ impl Picker {
         let title = truncate(
             title.trim(),
             width
-                .saturating_sub(2 + prefix.width() + right.width() + 2)
+                .saturating_sub(2 + text_width(prefix) + text_width(&right) + 2)
                 .max(10),
         );
         let active = self.active_session.as_ref().is_some_and(|active| {
@@ -1259,7 +1354,7 @@ impl Picker {
         let mut title_span = super::render::Span::themed(title.clone(), theme, color);
         title_span.bold = selected;
         let spacing = width
-            .saturating_sub(2 + prefix.width() + title.width() + right.width())
+            .saturating_sub(2 + text_width(prefix) + text_width(&title) + text_width(&right))
             .max(1);
         Line {
             spans: vec![
@@ -1307,7 +1402,7 @@ impl Picker {
     fn field_heading(&self, width: usize, height: usize) -> Option<FieldHeading> {
         let (prefix, editor) = self.input_field()?;
         let text = InputText::new(editor);
-        if width.saturating_sub(prefix.width()) < text.minimum_width().max(2) {
+        if width.saturating_sub(text_width(&prefix)) < text.minimum_width().max(2) {
             let title =
                 (height > 1).then(|| clip_completion(prefix.trim_end_matches(" · "), width));
             let (input, cursor) = text.window("", width);
@@ -1336,7 +1431,7 @@ impl Picker {
                 .map(|column| (usize::from(field.title.is_some()), column));
         }
         let prefix = self.tree_input_prefix()?;
-        let column = prefix.width() + super::render::clean(&self.query.text).width();
+        let column = text_width(&prefix) + text_width(&super::render::clean(&self.query.text));
         Some((0, column.min(width - 1)))
     }
 
@@ -1506,12 +1601,12 @@ impl Picker {
                 };
                 let marker = if tree.active_path.contains(&id) { 2 } else { 0 };
                 let anchor = prefix.width().saturating_add(marker);
-                let text_width = tree
+                let body_width = tree
                     .description_spans(id, item, theme, index == self.selected)
                     .iter()
-                    .map(|span| span.text.width())
+                    .map(|span| text_width(&span.text))
                     .sum::<usize>();
-                max_body = max_body.max(anchor.saturating_add(text_width));
+                max_body = max_body.max(anchor.saturating_add(body_width));
                 if index == self.selected {
                     selected_anchor = Some(anchor);
                 }
@@ -1530,7 +1625,7 @@ impl Picker {
         };
         let completion_column = items
             .iter()
-            .map(|item| item.label.width() + 2)
+            .map(|item| text_width(&item.label) + 2)
             .max()
             .unwrap_or(12)
             .clamp(12, 32);
@@ -1538,12 +1633,30 @@ impl Picker {
             (self.title == "Settings" || self.is_toggle_settings_submenu()).then(|| {
                 self.items
                     .iter()
-                    .map(|item| settings_label_parts(&item.label).0.width())
+                    .map(|item| text_width(settings_label_parts(&item.label).0))
                     .max()
                     .unwrap_or(0)
                     .min(36)
             });
         for (index, item) in items.iter().enumerate().skip(start).take(available) {
+            if let (Some(presentation), Selection::Model(model)) =
+                (&self.model_presentation, &item.selection)
+            {
+                let (provider, id) = self.model_parts(model);
+                let enabled = self
+                    .model_scope
+                    .as_ref()
+                    .map(|scope| scope.enabled.contains(model));
+                lines.push(render_model_row(
+                    theme,
+                    index == self.selected,
+                    enabled,
+                    provider,
+                    id,
+                    presentation.get(model),
+                ));
+                continue;
+            }
             if let Some(column) = settings_column {
                 lines.push(render_settings_row(
                     &item.label,
@@ -1576,7 +1689,7 @@ impl Picker {
                     theme,
                     "accent",
                 )];
-                let prefix_columns = prefix_text.width();
+                let prefix_columns = text_width(&prefix_text);
                 spans.push(super::render::Span::themed(prefix_text, theme, "dim"));
                 spans.extend(slice_tree_spans(
                     &suffix,
@@ -1610,8 +1723,9 @@ impl Picker {
                 let normalized = description.as_deref().map(normalize_completion_description);
                 let column = completion_column.min(width.saturating_sub(6)).max(1);
                 let primary = clip_completion(&item.label, column.saturating_sub(2).max(1));
-                let spacing = column.saturating_sub(primary.width()).max(1);
-                let remaining = width.saturating_sub(2 + primary.width() + spacing + 2);
+                let primary_width = text_width(&primary);
+                let spacing = column.saturating_sub(primary_width).max(1);
+                let remaining = width.saturating_sub(2 + primary_width + spacing + 2);
                 if width > 40
                     && remaining > 10
                     && normalized.as_ref().is_some_and(|s| !s.is_empty())
@@ -1808,16 +1922,16 @@ fn render_settings_row(
 ) -> Line {
     let (label, value) = settings_label_parts(label);
     let prefix = clip_completion(if selected { "→ " } else { "  " }, width);
-    let available = width.saturating_sub(prefix.width());
-    let label_width = label.width();
+    let available = width.saturating_sub(text_width(&prefix));
+    let label_width = text_width(label);
     let aligned_padding = column.saturating_sub(label_width) + 2;
-    let padding = if label_width + aligned_padding + value.width() <= available {
+    let padding = if label_width + aligned_padding + text_width(value) <= available {
         aligned_padding
     } else {
         2
     };
     let label = clip_completion(&format!("{label}{}", " ".repeat(padding)), available);
-    let value_width = available.saturating_sub(label.width());
+    let value_width = available.saturating_sub(text_width(&label));
     Line {
         spans: vec![
             Span::themed(prefix, theme, "accent"),
@@ -1956,21 +2070,21 @@ impl InputText {
         // Draw the cursor after the whole grapheme without changing that offset.
         let joined_width = graphemes
             .next_if(|(start, _)| *start < offset)
-            .map_or(0, |(_, grapheme)| grapheme.width());
+            .map_or(0, |(_, grapheme)| grapheme_width(grapheme));
         let at_cursor = graphemes
-            .map(|(start, grapheme)| (start, grapheme.width()))
+            .map(|(start, grapheme)| (start, grapheme_width(grapheme)))
             .find(|&(_, width)| width > 0);
         let at_end = at_cursor.is_none();
         let (start, grapheme_width) = at_cursor.unwrap_or_else(|| {
             let last_visible = text
                 .graphemes(true)
                 .rev()
-                .map(UnicodeWidthStr::width)
+                .map(grapheme_width)
                 .find(|&width| width > 0)
                 .unwrap_or_default();
             (text.len(), last_visible)
         });
-        let cursor = text[..start].width();
+        let cursor = text_width(&text[..start]);
         Self {
             text,
             cursor,
@@ -1989,7 +2103,7 @@ impl InputText {
     }
 
     fn window(&self, prefix: &str, width: usize) -> (String, Option<usize>) {
-        let prefix_width = prefix.width();
+        let prefix_width = text_width(prefix);
         let available = width.saturating_sub(prefix_width);
         if available == 0 {
             return (clip_completion(prefix, width), None);
@@ -2000,7 +2114,7 @@ impl InputText {
         let first_column = self
             .cursor
             .saturating_sub(scroll_width / 2)
-            .min(self.text.width().saturating_sub(scroll_width))
+            .min(text_width(&self.text).saturating_sub(scroll_width))
             // A centered window can clip the grapheme under the cursor.
             .max(cursor_end.saturating_sub(scroll_width))
             .min(self.cursor);
@@ -2015,7 +2129,7 @@ impl InputText {
             if start_column >= first_column {
                 break;
             }
-            start_column += grapheme.width();
+            start_column += grapheme_width(grapheme);
             first_byte += grapheme.len();
         }
         let visible = clip_completion(&self.text[first_byte..], scroll_width);
@@ -2206,7 +2320,7 @@ fn slice_tree_spans(
         let mut piece = span.clone();
         piece.text.clear();
         for grapheme in span.text.graphemes(true) {
-            let next = column.saturating_add(grapheme.width());
+            let next = column.saturating_add(grapheme_width(grapheme));
             if column >= start && column < end && next <= end {
                 piece.text.push_str(grapheme);
             }
@@ -2485,6 +2599,74 @@ fn short_path(path: &std::path::Path) -> String {
     }
     path.display().to_string()
 }
+fn distinct_model_name<'a>(id: &str, name: &'a str) -> Option<&'a str> {
+    static SEPARATOR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"[^\p{L}\p{N}]+").expect("model name separator")
+    });
+    let name = name.trim();
+    let id = id.to_lowercase();
+    let id_words: Vec<_> = SEPARATOR
+        .split(&id)
+        .filter(|word| !word.is_empty())
+        .collect();
+    let compact_id = id_words.concat();
+    SEPARATOR
+        .split(&name.to_lowercase())
+        .filter(|word| !word.is_empty())
+        .any(|word| {
+            !(id_words.contains(&word)
+                || word.encode_utf16().nth(1).is_some() && compact_id.contains(word))
+        })
+        .then_some(name)
+}
+
+fn render_model_row(
+    theme: &Theme,
+    selected: bool,
+    enabled: Option<bool>,
+    provider: &str,
+    id: &str,
+    metadata: Option<&ModelPickerMetadata>,
+) -> Line {
+    let mut spans = vec![Span::themed(
+        if selected { "› " } else { "  " },
+        theme,
+        "accent",
+    )];
+    if let Some(enabled) = enabled {
+        spans.push(Span::themed(
+            if enabled { "✓ " } else { "  " },
+            theme,
+            "accent",
+        ));
+    }
+    spans.push(Span::themed(
+        id,
+        theme,
+        if selected { "accent" } else { "text" },
+    ));
+    if let Some(name) = metadata
+        .and_then(|metadata| metadata.name.as_deref())
+        .and_then(|name| distinct_model_name(id, name))
+    {
+        spans.push(Span::themed(format!(" ({name})"), theme, "muted"));
+    }
+    if let Some(label) = metadata
+        .and_then(|metadata| metadata.label.as_deref())
+        .filter(|label| !label.is_empty())
+    {
+        spans.push(Span::themed(format!(" · {label}"), theme, "muted"));
+    }
+    if !provider.is_empty() {
+        spans.push(Span::themed(format!(" [{provider}]"), theme, "muted"));
+    }
+    Line {
+        spans,
+        background: selected.then(|| theme.color("selectedBg")),
+        image: None,
+    }
+}
+
 fn settings_match_score(query: &str, label: &str) -> Option<i64> {
     query
         .split(|ch| ch == '/' || super::session_search::is_whitespace(ch))
@@ -2519,7 +2701,7 @@ fn clip_completion(text: &str, width: usize) -> String {
     let mut result = String::new();
     let mut used = 0;
     for grapheme in text.graphemes(true) {
-        let next = grapheme.width();
+        let next = grapheme_width(grapheme);
         if used + next > width {
             break;
         }
@@ -2530,16 +2712,17 @@ fn clip_completion(text: &str, width: usize) -> String {
 }
 
 fn truncate(text: &str, width: usize) -> String {
-    if text.width() <= width {
+    if text_width(text) <= width {
         return text.into();
     }
     let mut result = String::new();
     let mut used = 0;
     for grapheme in text.graphemes(true) {
-        if used + grapheme.width() > width.saturating_sub(1) {
+        let cells = grapheme_width(grapheme);
+        if used + cells > width.saturating_sub(1) {
             break;
         }
-        used += grapheme.width();
+        used += cells;
         result.push_str(grapheme);
     }
     result.push('…');
@@ -2750,9 +2933,85 @@ mod tests {
     }
 
     #[test]
+    fn model_pickers_use_labels_and_rank_without_reordering_unfiltered_models() {
+        let catalog = vec!["fixture/beta".to_owned(), "fixture/zeta".to_owned()];
+        let presentation = || {
+            BTreeMap::from([
+                (
+                    "fixture/beta".to_owned(),
+                    ModelPickerMetadata {
+                        name: Some("Beta".to_owned()),
+                        label: Some("remote lagoon".to_owned()),
+                        rank: 2.0,
+                    },
+                ),
+                (
+                    "fixture/zeta".to_owned(),
+                    ModelPickerMetadata {
+                        name: Some("Orchard".to_owned()),
+                        label: Some("remote lagoon".to_owned()),
+                        rank: -1.0,
+                    },
+                ),
+            ])
+        };
+        let normal = Picker::select_models(catalog.clone(), presentation(), String::new());
+        assert!(
+            matches!(&normal.matches()[0].selection, Selection::Model(id) if id == "fixture/beta")
+        );
+
+        let picker =
+            Picker::select_models(catalog.clone(), presentation(), "fixture lagn".to_owned());
+        let rows = picker.matches();
+        assert_eq!(rows.len(), 2);
+        assert!(matches!(&rows[0].selection, Selection::Model(id) if id == "fixture/zeta"));
+
+        let mut scope = Picker::scoped_models("fixture", catalog.clone(), catalog, presentation());
+        scope.query.set_value("fixture/lagn".to_owned());
+        let rows = scope.matches();
+        assert_eq!(rows.len(), 2);
+        assert!(matches!(&rows[0].selection, Selection::Model(id) if id == "fixture/zeta"));
+
+        scope.query.set_value(String::new());
+        let theme = Theme::system();
+        for picker in [&normal, &scope] {
+            let lines = picker.render(&theme, 80, 14, &Keys::default());
+            let beta = lines
+                .iter()
+                .find(|line| line.spans.iter().any(|span| span.text == "beta"))
+                .unwrap();
+            assert!(beta.spans.iter().all(|span| !span.text.contains("Beta")));
+            let zeta = lines
+                .iter()
+                .find(|line| line.spans.iter().any(|span| span.text == "zeta"))
+                .unwrap();
+            let tail: Vec<_> = zeta
+                .spans
+                .iter()
+                .skip_while(|span| span.text != "zeta")
+                .map(|span| span.text.as_str())
+                .collect();
+            assert_eq!(
+                tail,
+                ["zeta", " (Orchard)", " · remote lagoon", " [fixture]"]
+            );
+            assert!(
+                zeta.spans
+                    .iter()
+                    .filter(|span| matches!(span.text.as_str(), " (Orchard)" | " · remote lagoon"))
+                    .all(|span| span.color == theme.color("muted"))
+            );
+        }
+    }
+
+    #[test]
     fn mouse_activation_toggles_scoped_models() {
-        let mut picker =
-            Picker::scoped_models("ollama", vec!["alpha".into()], vec!["alpha".into()]);
+        let mut picker = Picker::scoped_models(
+            "ollama",
+            vec!["alpha".into()],
+            vec!["alpha".into()],
+            Default::default(),
+        );
         let keys = Keys::default();
         picker.render(&Theme::system(), 80, 8, &keys);
         picker.mouse(MouseEventKind::Down(MouseButton::Left), 1);
@@ -3660,8 +3919,12 @@ mod tests {
 
     #[test]
     fn scoped_model_clear_undo_restores_the_empty_query_before_the_old_query() {
-        let mut picker =
-            Picker::scoped_models("ollama", vec!["alpha".into(), "beta".into()], vec![]);
+        let mut picker = Picker::scoped_models(
+            "ollama",
+            vec!["alpha".into(), "beta".into()],
+            vec![],
+            Default::default(),
+        );
         let mut bindings = Keys::default();
         bindings.set_test_binding("tui.editor.undo", "ctrl+-");
         for character in "beta".chars() {
@@ -3772,7 +4035,8 @@ mod tests {
     #[test]
     fn scoped_models_reorder_and_filter_the_enabled_set() {
         let catalog = ["alpha", "beta", "gamma"].map(str::to_owned).to_vec();
-        let mut picker = Picker::scoped_models("ollama", catalog.clone(), catalog);
+        let mut picker =
+            Picker::scoped_models("ollama", catalog.clone(), catalog, Default::default());
         let keys = Keys::default();
         picker.input(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &keys);
         assert_eq!(picker.model_scope().unwrap().1, ["beta", "gamma"]);

@@ -44,33 +44,54 @@ pub(super) async fn list(args: &Cli, search: &str) -> Result<()> {
         let mut models: Vec<_> = catalog
             .models
             .iter()
-            .filter(|model| list_matches(search, provider, model))
-            .cloned()
+            .filter_map(|id| {
+                let metadata = args.model_profiles.model(&catalog.provider, id);
+                let label = metadata
+                    .as_ref()
+                    .and_then(|model| model.label.as_deref())
+                    .or_else(|| {
+                        catalog
+                            .llama_model(id)
+                            .and_then(|model| model.label.as_deref())
+                    });
+                list_matches(search, provider, id, label).then_some((id, metadata))
+            })
             .collect();
-        models.sort_by(|left, right| compare(left, right));
-        let mut details = catalog.details(&models, &args.model_profiles).await;
+        models.sort_by(|(left, _), (right, _)| {
+            model_selection::compare_rank(catalog.rank(left), catalog.rank(right))
+                .then_with(|| compare(left, right))
+        });
+        let ids: Vec<_> = models.iter().map(|(id, _)| (*id).clone()).collect();
+        let mut details = catalog.details(&ids, &args.model_profiles).await;
         let radius = if json_mode {
             catalog.discovered_radius_catalog().await
         } else {
             None
         };
-        for model in models {
-            let detail = details.remove(&model);
+        for (model, configured) in models {
+            let detail = details.remove(model);
             if json_mode {
                 let mut row = json!({
-                    "type":"model", "model":model, "name":catalog.display_name(&model),
+                    "type":"model", "model":model, "name":catalog.display_name(model),
                     "provider":provider,
                 });
-                let configured = args.model_profiles.model(&catalog.provider, &model);
+                if let Some(metadata) = catalog.llama_model(model) {
+                    if let Some(rank) = metadata.rank {
+                        row["rank"] = json!(rank);
+                    }
+                    if let Some(label) = &metadata.label {
+                        row["label"] = json!(label);
+                    }
+                }
                 if let Some(metadata) = &configured {
                     metadata.apply_catalog_metadata(&mut row);
                 }
-                if let Some(metadata) = radius.as_ref().and_then(|radius| radius.metadata(&model)) {
+                if let Some(metadata) = radius.as_ref().and_then(|radius| radius.metadata(model)) {
                     metadata.apply(configured.as_ref(), &mut row);
                 }
                 output(with_details(row, detail.as_ref()));
             } else {
-                rows.push(table_row(provider, model, detail.as_ref()));
+                rows.push(table_row(provider, model.clone(), detail.as_ref()));
             }
         }
     }
@@ -87,10 +108,14 @@ pub(super) async fn list(args: &Cli, search: &str) -> Result<()> {
 }
 
 // Pi's fuzzy filter retries ASCII letter/digit tokens in the opposite order
-// when their normal subsequence does not match. The searchable text consists
-// of the provider and model ID, not the display name.
-fn list_matches(search: &str, provider: &str, model: &str) -> bool {
-    let candidate = format!("{provider} {model}");
+// when their normal subsequence does not match. Search uses the provider, ID
+// and optional label. Display names are separate from labels.
+fn list_matches(search: &str, provider: &str, model: &str, label: Option<&str>) -> bool {
+    let mut candidate = format!("{provider} {model}");
+    if let Some(label) = label.filter(|label| !label.is_empty()) {
+        candidate.push(' ');
+        candidate.push_str(label);
+    }
     search
         .split(|c: char| ((c.is_whitespace() && c != '\u{85}') || c == '\u{feff}') || c == '/')
         .filter(|token| !token.is_empty())
@@ -201,15 +226,21 @@ mod tests {
 
     #[test]
     fn fuzzy_list_search_matches_pi_token_swaps_and_searchable_fields() {
-        assert!(list_matches("p2", "ollama", "nova-2p"));
-        assert!(list_matches("2p", "ollama", "nova-p2"));
-        assert!(list_matches("K2", "ollama", "nova-2k"));
-        assert!(list_matches("oll / p2", "ollama", "nova-2p"));
-        assert!(list_matches("OLL\u{feff}p2", "ollama", "nova-2p"));
-        assert!(!list_matches("p2", "ollama", "nova-4x"));
-        assert!(!list_matches("p-2", "ollama", "nova-2p"));
-        assert!(!list_matches("SparkName", "ollama", "nova-2p"));
-        assert!(!list_matches("oll\u{85}p2", "ollama", "nova-2p"));
+        assert!(list_matches("p2", "ollama", "nova-2p", None));
+        assert!(list_matches(
+            "oll draft",
+            "ollama",
+            "nova-2p",
+            Some("Draft model")
+        ));
+        assert!(list_matches("2p", "ollama", "nova-p2", None));
+        assert!(list_matches("K2", "ollama", "nova-2k", None));
+        assert!(list_matches("oll / p2", "ollama", "nova-2p", None));
+        assert!(list_matches("OLL\u{feff}p2", "ollama", "nova-2p", None));
+        assert!(!list_matches("p2", "ollama", "nova-4x", None));
+        assert!(!list_matches("p-2", "ollama", "nova-2p", None));
+        assert!(!list_matches("SparkName", "ollama", "nova-2p", None));
+        assert!(!list_matches("oll\u{85}p2", "ollama", "nova-2p", None));
     }
 
     #[test]

@@ -683,9 +683,13 @@ fn validate(ext: &Extension) -> Result<(), RegistryError> {
     for s in &ext.sections {
         let key = s.key();
         let mut chars = key.chars();
-        if !matches!(chars.next(), Some('a'..='z'))
-            || !chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+        if key.is_empty()
             || key == "instructions"
+            || (s.tagged()
+                && (!matches!(chars.next(), Some('a'..='z'))
+                    || !chars.all(|c| {
+                        c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-'
+                    })))
         {
             return Err(RegistryError::InvalidSection(key.into()));
         }
