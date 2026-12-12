@@ -385,9 +385,9 @@ impl Model for NestedPromptModel {
 
 #[test]
 fn nested_session_callback_rejects_waiting_for_the_outer_operation() {
-    // Two complete SDK prompts share this thread's debug-build stack.
+    // Exercise both prompts on Rust's usual 2 MiB test-thread stack.
     std::thread::Builder::new()
-        .stack_size(8 * 1024 * 1024)
+        .stack_size(2 * 1024 * 1024)
         .spawn(|| {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()

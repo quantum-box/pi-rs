@@ -760,6 +760,10 @@ pending waiters. A callback that tries to await its own busy operation receives
 an error. This also applies to SDK-spawned callbacks and callbacks running in
 a nested SDK session. Expired callback-scoped controls remain invalid.
 
+A callback that awaits a prompt on a second owned session can run it in the
+same task. The SDK keeps the run future on the heap to reduce stack use in
+nested prompts.
+
 ## Compaction events
 
 Keep a clone of `SessionControl` to read `is_compacting()` while a prompt,
