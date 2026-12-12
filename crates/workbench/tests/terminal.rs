@@ -6621,6 +6621,117 @@ fn settings_reopen_shows_project_wheel_speed_without_resetting_live_scroll() {
     assert_fullscreen_wheel_scroll(&mut master, 10, |frame| frame.contains("history-row-79"));
 }
 
+fn fork_picker_uses_original_imported_messages_across_branches() {
+    use pi_rs::{Event, Message, Session};
+    use serde_json::json;
+
+    const ORIGINAL: &str = "original off-branch input";
+    const CURRENT: &str = "current branch input";
+    const ANCHOR: &str = "answer on the other branch";
+    const EDITED: &str = "edited off-branch input";
+    const IMAGE: &str = concat!(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8A",
+        "AwMCAO+aR1sAAAAASUVORK5CYII="
+    );
+
+    let root = tempfile::tempdir().unwrap();
+    let pi_source = root.path().join("pi.jsonl");
+    let entries = [
+        json!({"type":"session","version":3}),
+        json!({"type":"message","id":"root","parentId":null,
+            "message":{"role":"user","content":"root input"}}),
+        json!({"type":"message","id":"anchor","parentId":"root",
+            "message":{"role":"assistant","provider":"ollama","model":"fixture",
+                "content":[{"type":"text","text":ANCHOR}]}}),
+        json!({"type":"message","id":"chosen","parentId":"anchor",
+            "message":{"role":"user","content":[{"type":"text","text":ORIGINAL},
+                {"type":"image","mimeType":"image/png","data":IMAGE}]}}),
+        json!({"type":"context_edit","id":"edit","parentId":"chosen","targetId":"chosen",
+            "replacement":{"content":EDITED}}),
+        json!({"type":"message","id":"current","parentId":"root",
+            "message":{"role":"user","content":CURRENT}}),
+        json!({"type":"message","id":"image-only","parentId":"current",
+            "message":{"role":"user","content":[{"type":"image","mimeType":"image/png","data":IMAGE}]}}),
+    ];
+    std::fs::write(
+        &pi_source,
+        entries.iter().map(|e| format!("{e}\n")).collect::<String>(),
+    )
+    .unwrap();
+    let imported = super::session_import::read(&pi_source).unwrap();
+    let session_path = root.path().join("native.jsonl");
+    imported.export_jsonl(&session_path).unwrap();
+    let source_id = |id: &str| {
+        imported
+            .records()
+            .iter()
+            .find(|record| matches!(&record.event, Event::SourceEntry { entry, .. } if entry["id"] == id))
+            .unwrap()
+            .id
+    };
+    let chosen_label = format!("{} {ORIGINAL}", source_id("chosen"));
+    let current_label = format!("{} {CURRENT}", source_id("current"));
+
+    for mode in ["regular", "fullscreen"] {
+        let copies = root.path().join(mode);
+        let (mut master, _process) = spawn_capability_test_terminal(
+            Command::new(env!("CARGO_BIN_EXE_pi"))
+                .current_dir(root.path())
+                .env("PI_RS_HOME", root.path().join("home"))
+                .env("TERM", "xterm-256color")
+                .args([
+                    "--offline",
+                    "--no-mcp",
+                    "--no-extensions",
+                    "--no-context-files",
+                    "--model",
+                    "fixture",
+                    "--tui-mode",
+                    mode,
+                    "--session",
+                ])
+                .arg(&session_path)
+                .arg("--session-dir")
+                .arg(&copies),
+        );
+        output_until(&mut master, |text| text.contains("Enter to send"));
+        master.write_all(b"/fork\r").unwrap();
+        output_until(&mut master, |text| {
+            assert!(!text.contains(EDITED), "{text}");
+            text.contains("Fork from user message")
+                && text.contains(&chosen_label)
+                && text.contains(&current_label)
+        });
+        // The last text choice is preselected. A single move must reach the
+        // imported off-branch entry even though the session ends in an image.
+        master.write_all(b"\x1b[A\r").unwrap();
+        output_until(&mut master, |text| {
+            completed_frame(text, |frame| {
+                frame.contains(ORIGINAL) && frame.contains("1 image(s) attached")
+            })
+        });
+
+        let mut journal_paths = std::fs::read_dir(&copies)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"));
+        let fork = Session::snapshot(journal_paths.next().unwrap()).unwrap();
+        assert!(journal_paths.next().is_none());
+        let messages = fork.conversation_at(fork.head()).unwrap();
+        assert!(
+            matches!(
+                messages.as_slice(),
+                [Message::User { content: root }, Message::Assistant { content: answer, .. }]
+                    if root == "root input" && answer == ANCHOR
+            ),
+            "{messages:?}"
+        );
+        assert!(!fork.records().iter().any(
+            |record| matches!(&record.event, Event::SourceEntry { entry, .. } if entry["id"] == "chosen")
+        ));
+    }
+}
+
 fn settings_live_wheel_speed_resets_when_forking_or_cloning() {
     for command in ["fork", "clone"] {
         let (root, mut master, _process, last) = wheel_project_terminal("fullscreen");
@@ -11581,6 +11692,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         settings_keeps_custom_fullscreen_wheel_speed_in_the_cycle,
         settings_applies_fullscreen_wheel_choice_over_a_trusted_project_value,
         settings_reopen_shows_project_wheel_speed_without_resetting_live_scroll,
+        fork_picker_uses_original_imported_messages_across_branches,
         settings_live_wheel_speed_resets_when_forking_or_cloning,
         settings_switching_into_fullscreen_reapplies_project_wheel_speed,
         settings_stays_open_after_changes_and_editor_cancel,
