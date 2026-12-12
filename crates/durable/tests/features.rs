@@ -5344,6 +5344,10 @@ async fn prototype_compaction_transient_settles_before_retry() {
     }
 }
 
+#[cfg(feature = "text-cli")]
+#[path = "support/compaction_rpc.rs"]
+mod compaction_rpc;
+
 struct CrashRetryProvider(std::path::PathBuf);
 #[async_trait]
 impl Model for CrashRetryProvider {
@@ -5718,44 +5722,76 @@ async fn prototype_compaction_retry_survives_process_kill() {
         }
         #[cfg(feature = "text-cli")]
         {
-            use std::{io::Write, process::Stdio};
+            use durable_store::{Check, Expected, Mutation, Store};
+            use serde_json::json;
 
-            let mut companion = std::process::Command::new(env!("CARGO_BIN_EXE_pi-rs-durable"))
-                .env("OPENAI_API_KEY", "fixture-key")
-                .arg("--db")
-                .arg(dir.path().join("db"))
-                .args([
-                    "--endpoint",
-                    COMPACTION_RETRY_PROBE_ENDPOINT,
-                    "--conversation",
-                    &id.to_string(),
-                    "--rpc",
-                ])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
+            // The RPC host resumes the operation on open. Give it a separate
+            // snapshot so it cannot consume the checkpoint under SDK test.
+            let probe = dir.path().join("probe.sqlite");
+            rusqlite::Connection::open(dir.path().join("db"))
+                .unwrap()
+                .execute("VACUUM INTO ?1", [probe.to_str().unwrap()])
                 .unwrap();
-            writeln!(
-                companion.stdin.take().unwrap(),
-                "{}",
-                serde_json::json!({"type":"get_state"}),
-            )
-            .unwrap();
-            let output = companion.wait_with_output().unwrap();
-            assert!(output.status.success(), "{output:?}");
-            let state: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-            assert_eq!(state["success"], true);
-            if during_settlement {
-                assert!(state["data"].get("durableCompactionRetry").is_none());
+            let phase = if during_settlement {
+                "CompactionRetryAccounting"
             } else {
-                let retry = &before["phase"]["CompactionRetryWait"]["retry"];
+                "CompactionRetryWait"
+            };
+            // Move the same retry window into the future on the probe only.
+            // Recovery can finish accounting before the first state request.
+            let mut snapshot = before.clone();
+            let retry = &mut snapshot["phase"][phase]["retry"];
+            let old_from = retry["started_at_ms"].as_u64().unwrap();
+            let old_at = retry["deadline_ms"].as_u64().unwrap();
+            let at = 4_102_444_800_000_u64;
+            let from = at - (old_at - old_from);
+            retry["started_at_ms"] = json!(from);
+            retry["deadline_ms"] = json!(at);
+            {
+                let store = Store::open(&probe).unwrap();
+                let key = format!("runtime/conversation/{id}").into_bytes();
+                let entry = store.get(&key).unwrap().unwrap();
                 assert_eq!(
-                    state["data"]["durableCompactionRetry"],
-                    serde_json::json!({
-                        "from": retry["started_at_ms"], "at": retry["deadline_ms"],
-                    })
+                    serde_json::from_slice::<serde_json::Value>(&entry.value).unwrap(),
+                    before
                 );
+                store
+                    .commit(
+                        &[Check {
+                            key: key.clone(),
+                            expected: Expected::Version(entry.version),
+                        }],
+                        &[Mutation::Put {
+                            key,
+                            value: serde_json::to_vec(&snapshot).unwrap(),
+                        }],
+                    )
+                    .unwrap();
+            }
+            let mut rpc = compaction_rpc::Rpc::start(
+                &probe,
+                COMPACTION_RETRY_PROBE_ENDPOINT,
+                &["--conversation", &id.to_string()],
+            );
+            let event = rpc.until(|frame| frame["type"] == "durable_compaction_retry");
+            assert_eq!(event["operationId"], before["active_manual_compaction"]);
+            assert_eq!(event["window"], json!({"from":from, "at":at}));
+            rpc.send(json!({"type":"get_state", "id":"restored"}));
+            let state = rpc.until(|frame| frame["id"] == "restored");
+            assert_eq!(state["success"], true);
+            assert_eq!(state["data"]["durableCompactionRetry"], event["window"]);
+            if during_settlement {
+                rpc.stop();
+            } else {
+                rpc.send(json!({"type":"durable_cancel_compaction", "id":"cancel", "operationId":event["operationId"]}));
+                assert_eq!(
+                    rpc.until(|f| f["id"] == "cancel")["data"]["cancelled"],
+                    true
+                );
+                let end = rpc.until(|f| f["type"] == "durable_compaction_end");
+                assert_eq!(end["operationId"], event["operationId"]);
+                assert_eq!(end["status"], "Aborted");
+                rpc.finish_after_eof();
             }
         }
         let model = Arc::new(CrashRetryProvider(dir.path().to_owned()));
@@ -5765,7 +5801,14 @@ async fn prototype_compaction_retry_survives_process_kill() {
             serde_json::to_value(h.conversation(id).unwrap()).unwrap()["phase"],
             before["phase"]
         );
-        if !during_settlement {
+        if during_settlement {
+            assert!(
+                h.conversation(id)
+                    .unwrap()
+                    .compaction_retry_backoff()
+                    .is_none()
+            );
+        } else {
             let window = h
                 .conversation(id)
                 .unwrap()
