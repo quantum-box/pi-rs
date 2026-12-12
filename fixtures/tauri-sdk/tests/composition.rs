@@ -1,7 +1,8 @@
 //! Compile and dispatch an application command alongside the SDK commands.
 use pi_rs_core::{
-    InputKind, Model, ModelEvent, ModelRequest, ModelStream, QueueMode, SessionBuilder,
-    SessionControl, SessionQueueSnapshot,
+    AgentSession, InputKind, Model, ModelEvent, ModelRequest, ModelStream, QueueMode,
+    SessionBuilder, SessionControl, SessionQueueSnapshot, ThinkingLevelBinding,
+    ThinkingLevelCapabilities,
 };
 use std::sync::Arc;
 
@@ -98,6 +99,60 @@ fn application_and_sdk_commands_share_one_handler() {
     assert!(
         tauri::test::get_ipc_response(&webview, request("close", serde_json::json!({}))).is_ok()
     );
+}
+
+#[tauri::command]
+async fn selected_thinking_level(
+    session: tauri::State<'_, tokio::sync::Mutex<AgentSession>>,
+) -> Result<String, String> {
+    session
+        .lock()
+        .await
+        .thinking_level()
+        .map_err(|error| error.to_string())
+}
+
+#[test]
+fn mock_ipc_reads_the_effective_thinking_level() {
+    let mut session = SessionBuilder::new(Arc::new(Fixture), "fixture-model")
+        .provider("fixture-provider")
+        .unwrap()
+        .in_memory()
+        .unwrap();
+    let caps = ThinkingLevelCapabilities {
+        provider: "fixture-provider",
+        model: "fixture-model",
+        levels: &["off", "high"],
+    };
+    tauri::async_runtime::block_on(session.set_thinking_level(
+        caps,
+        "max",
+        |provider, model, requested| {
+            assert_eq!(requested, "max");
+            Ok(ThinkingLevelBinding {
+                provider: provider.into(),
+                model: model.into(),
+                level: "high".into(),
+                client: Arc::new(Fixture),
+            })
+        },
+    ))
+    .unwrap();
+
+    let app = tauri::test::mock_builder()
+        .manage(tokio::sync::Mutex::new(session))
+        .invoke_handler(tauri::generate_handler![selected_thinking_level])
+        .build(tauri::test::mock_context(tauri::test::noop_assets()))
+        .unwrap();
+    let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let response = tauri::test::get_ipc_response(
+        &webview,
+        request("selected_thinking_level", serde_json::json!({})),
+    )
+    .unwrap();
+    assert_eq!(response.deserialize::<String>().unwrap(), "high");
 }
 
 #[test]
