@@ -16952,9 +16952,14 @@ exit {exit}
             "text":"-1 before\n+1 after","awaitFrame":true
         }));
         let theme = crate::ui::theme::Theme::system();
-        let render = |view: &View| view.lines[0].render(&theme, 80, false, true, Default::default());
+        let render =
+            |view: &View| view.lines[0].render(&theme, 80, false, true, Default::default());
         let mut active = render(&view);
-        assert!(active.iter().any(|line| line.edit_preview_frame == Some(operation)));
+        assert!(
+            active
+                .iter()
+                .any(|line| line.edit_preview_frame == Some(operation))
+        );
         let overlay = vec![Line::default(); active.len()];
         View::apply_regular_overlay(&mut active, overlay, 80);
         assert!(View::take_presented_edit_previews(&mut view.lines, &active).is_empty());
