@@ -311,6 +311,32 @@ impl LifecycleEvent {
     }
 }
 
+// Shared by notification delivery and SDK queries. Capability flags must
+// belong to the same extension, especially for tool progress.
+pub(crate) fn handles_event(extension: &dyn crate::Extension, kind: &str) -> bool {
+    match kind {
+        "mcp_servers_change" => extension.handles_mcp_servers_change(),
+        _ if !extension.handles_lifecycle() => false,
+        "agent_start" | "agent_end" | "agent_settled" | "turn_start" | "turn_end" => true,
+        "model_select" | "thinking_level_select" => extension.handles_model_selection(),
+        "session_start"
+        | "session_shutdown"
+        | "session_info_changed"
+        | "session_compact"
+        | "session_compact_failed" => extension.handles_session_lifecycle(),
+        "session_tree" => extension.handles_tree_navigation(),
+        "ui_prompt_start" | "ui_prompt_end" => extension.handles_ui_prompt_lifecycle(),
+        "tool_execution_start" | "tool_execution_end" => {
+            extension.handles_tool_execution_lifecycle()
+        }
+        "tool_execution_update" => {
+            extension.handles_tool_execution_lifecycle()
+                && extension.handles_tool_execution_updates()
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn now() -> u64 {
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     {
@@ -1023,30 +1049,11 @@ async fn notify_inner_once(
     let started = platform_time::Instant::now();
     let deadline = started + budget;
     let completed = progress.map_or(0, |progress| progress.load(Relaxed));
-    let extensions = registry.extensions.iter().filter(|extension| match event {
-        LifecycleEvent::McpServersChange { .. } => extension.handles_mcp_servers_change(),
-        _ if !extension.handles_lifecycle() => false,
-        LifecycleEvent::ModelSelect { .. } | LifecycleEvent::ThinkingLevelSelect { .. } => {
-            extension.handles_model_selection()
-        }
-        LifecycleEvent::SessionStart { .. }
-        | LifecycleEvent::SessionShutdown { .. }
-        | LifecycleEvent::SessionInfoChanged { .. }
-        | LifecycleEvent::SessionCompact { .. }
-        | LifecycleEvent::SessionCompactFailed { .. } => extension.handles_session_lifecycle(),
-        LifecycleEvent::SessionTree { .. } => extension.handles_tree_navigation(),
-        LifecycleEvent::UiPromptStart { .. } | LifecycleEvent::UiPromptEnd { .. } => {
-            extension.handles_ui_prompt_lifecycle()
-        }
-        LifecycleEvent::ToolExecutionStart { .. } | LifecycleEvent::ToolExecutionEnd { .. } => {
-            extension.handles_tool_execution_lifecycle()
-        }
-        LifecycleEvent::ToolExecutionUpdate { .. } => {
-            extension.handles_tool_execution_lifecycle()
-                && extension.handles_tool_execution_updates()
-        }
-        _ => true,
-    });
+    let kind = event.kind();
+    let extensions = registry
+        .extensions
+        .iter()
+        .filter(|extension| handles_event(extension.as_ref(), kind));
     let mut outcome = LifecycleNotificationOutcome::Completed;
     for (index, extension) in extensions.enumerate().skip(completed) {
         let result = platform_time::timeout_at(
