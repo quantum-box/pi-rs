@@ -17,5 +17,13 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4"] }
 
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
+base64 = "0.22"
+getrandom = "0.3"
+httpdate = "1"
+p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
+sha2 = "0.10"
+zeroize = { version = "1", features = ["serde"] }
+
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt"] }
