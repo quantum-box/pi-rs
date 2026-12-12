@@ -7071,10 +7071,11 @@ the matching in-memory catalog remains available. A newer matching shared
 snapshot takes precedence. A successful plain-template probe clears thinking
 support. Writable refreshes reconcile failures with the latest
 matching snapshot at publication, preserving concurrent successful observations.
-Worker configuration and thinking level queries refresh known models as well,
-so a loaded model can gain thinking support after starting in sleep. During a
-live TUI switch, the worker applies the requested level after refreshing the
-selected router and reports the effective level back to the TUI. Routine
+Worker configuration, thinking level queries and idle model selection refresh
+known models, so a loaded model can gain thinking support after starting in
+sleep. During a live TUI switch, the worker applies the requested level after
+refreshing the selected router and reports the effective level back to the TUI.
+Routine
 refreshes keep the result in memory. Offline selection uses the
 credential-scoped cache without probing.
 Interactive router management remains separate.

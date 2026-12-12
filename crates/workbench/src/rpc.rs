@@ -2013,14 +2013,18 @@ fn command_cancellable(
                 })?
                 .ok_or_else(not_found)?
             };
-            if let Some(catalog) = llama_chat {
+            let mode = if let Some(catalog) = llama_chat {
                 args.llama_chat_catalog = Some(catalog);
-            }
-            args.change_model(
+                crate::ModelChangeMode::IdleWithFreshCatalog
+            } else {
+                crate::ModelChangeMode::Idle
+            };
+            args.change_model_in_mode(
                 provider,
                 model.to_owned(),
                 None,
                 pi_rs::ModelSelectSource::Set,
+                mode,
             )?;
             Ok(Some(value))
         }

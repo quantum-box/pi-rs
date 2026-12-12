@@ -396,6 +396,13 @@ struct VerifiedLocalCatalog {
     models: Vec<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModelChangeMode {
+    Idle,
+    IdleWithFreshCatalog,
+    Live,
+}
+
 impl Cli {
     fn resume_requires_existing(&self) -> bool {
         self.bound_resume_paths(&self.session).is_some()
@@ -1142,7 +1149,18 @@ impl Cli {
         thinking: Option<String>,
         source: pi_rs::ModelSelectSource,
     ) -> Result<()> {
-        let selected = self.prepare_model_change(provider, model, thinking, source, false)?;
+        self.change_model_in_mode(provider, model, thinking, source, ModelChangeMode::Idle)
+    }
+
+    fn change_model_in_mode(
+        &mut self,
+        provider: Provider,
+        model: String,
+        thinking: Option<String>,
+        source: pi_rs::ModelSelectSource,
+        mode: ModelChangeMode,
+    ) -> Result<()> {
+        let selected = self.prepare_model_change(provider, model, thinking, source, mode)?;
         selected.record_model_selection(&mut selected.open_session()?)?;
         *self = selected;
         Ok(())
@@ -1154,7 +1172,7 @@ impl Cli {
         model: String,
         thinking: Option<String>,
         source: pi_rs::ModelSelectSource,
-        live: bool,
+        mode: ModelChangeMode,
     ) -> Result<Self> {
         let previous_model = rpc::model_value(self, &self.provider, &self.model);
         let previous_level = self.thinking.as_deref().unwrap_or("off").to_owned();
@@ -1162,9 +1180,11 @@ impl Cli {
         selected.activate_provider(provider, Some(&model))?;
         selected.model = model;
         selected.connect_provider(&selected.provider, Some(&selected.model))?;
-        if !live {
-            selected
-                .load_selected_llama_chat_catalog(operation_models::LlamaCachePolicy::ReadWrite);
+        let cache = operation_models::LlamaCachePolicy::ReadWrite;
+        match mode {
+            ModelChangeMode::Idle => selected.refresh_selected_llama_chat_catalog(cache),
+            ModelChangeMode::IdleWithFreshCatalog => selected.load_selected_llama_chat_catalog(cache),
+            ModelChangeMode::Live => {}
         }
         if thinking.is_some() {
             selected.thinking = thinking;
@@ -1182,7 +1202,7 @@ impl Cli {
             selected.apply_model_thinking_defaults();
         }
         // The live worker refreshes router capability on the selected route.
-        if !(live && selected.uses_llama_chat_router()) {
+        if !(mode == ModelChangeMode::Live && selected.uses_llama_chat_router()) {
             thinking::adjust(&mut selected);
             let level = selected.thinking.as_deref().unwrap_or("off");
             if previous_level != level {

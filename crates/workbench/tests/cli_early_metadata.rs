@@ -554,6 +554,11 @@ fn llama_rpc_levels_refresh_a_known_model_that_finishes_sleeping() {
     use std::time::{Duration, Instant};
 
     let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join("settings.json"),
+        r#"{"defaultThinkingLevel":"high"}"#,
+    )
+    .unwrap();
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let endpoint = format!("http://{}/router/v1", listener.local_addr().unwrap());
@@ -602,8 +607,6 @@ fn llama_rpc_levels_refresh_a_known_model_that_finishes_sleeping() {
         r#"{{"type":"get_available_thinking_levels","id":"levels"}}"#
     )
     .unwrap();
-    writeln!(stdin, r#"{{"type":"shutdown"}}"#).unwrap();
-    drop(stdin);
     catalog("loaded");
     let cache = home.path().join("llama-classifier-models.json");
     let sleeping = std::fs::read(&cache).unwrap();
@@ -612,17 +615,46 @@ fn llama_rpc_levels_refresh_a_known_model_that_finishes_sleeping() {
         "application/json",
         r#"{"chat_template":"enable_thinking"}"#,
     );
+    for command in [
+        json!({"type":"set_model", "provider":"llama.cpp", "modelId":"chat", "id":"selection"}),
+        json!({"type":"get_state", "id":"state"}),
+        json!({"type":"shutdown"}),
+    ] {
+        writeln!(stdin, "{command}").unwrap();
+    }
+    drop(stdin);
+    let models = request("GET /router/models HTTP/1.1");
+    assert_eq!(std::fs::read(&cache).unwrap(), sleeping);
+    reply_to_llama_request(
+        models,
+        "application/json",
+        r#"{"data":[{"id":"chat","status":{"value":"loaded"}}]}"#,
+    );
+    reply_to_llama_request(
+        request("GET /router/props?model=chat&autoload=false HTTP/1.1"),
+        "application/json",
+        r#"{"chat_template":"enable_thinking"}"#,
+    );
     let output = rpc.wait_with_output().unwrap();
     assert!(output.status.success(), "{output:?}");
-    let response = String::from_utf8(output.stdout)
+    let responses: Vec<Value> = String::from_utf8(output.stdout)
         .unwrap()
         .lines()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .find(|row| row["id"] == "levels")
-        .unwrap();
-    assert_eq!(response["success"], true, "{response}");
-    assert_eq!(response["data"]["levels"], json!(["off", "medium"]));
-    assert_eq!(std::fs::read(&cache).unwrap(), sleeping);
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let response = |id| {
+        let row = responses.iter().find(|row| row["id"] == id).unwrap();
+        assert_eq!(row["success"], true, "{row}");
+        &row["data"]
+    };
+    assert_eq!(response("levels")["levels"], json!(["off", "medium"]));
+    assert_eq!(response("selection")["id"], "chat");
+    assert_eq!(response("state")["thinkingLevel"], "medium");
+    let request = listener.accept();
+    assert!(
+        matches!(request, Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+        "set_model requested the catalog again"
+    );
 }
 
 const LLAMA_FIXTURE_COMPLETION: &str = concat!(

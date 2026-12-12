@@ -10393,7 +10393,7 @@ fn select_model(
             selection.model,
             selection.thinking,
             pi_rs::ModelSelectSource::Set,
-            true,
+            crate::ModelChangeMode::Live,
         )?;
         let persist = save_default.then_some(SelectionDefault::Model);
         return view.stage_model_choice(worker, selected, status, persist);
@@ -10492,7 +10492,7 @@ fn cycle_model(
             choice.model,
             choice.thinking,
             pi_rs::ModelSelectSource::Cycle,
-            true,
+            crate::ModelChangeMode::Live,
         )?;
         let status = model_cycle_status(&selected, None);
         return view.stage_model_choice(worker, selected, status, None);
@@ -13387,7 +13387,7 @@ mod tests {
                 "after".into(),
                 None,
                 pi_rs::ModelSelectSource::Cycle,
-                true,
+                crate::ModelChangeMode::Live,
             )
             .unwrap();
         assert_eq!(selected.thinking.as_deref(), Some("high"));
