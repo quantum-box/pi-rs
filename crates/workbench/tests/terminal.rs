@@ -5602,7 +5602,7 @@ if event['type'] == 'session_start':
         output_until(&mut master, |text| {
             text.contains("Thinking completion ready")
         });
-        master.write_all(b"/think").unwrap();
+        master.write_all(b"/ThK").unwrap();
         wait_for_fixture_frame(
             &mut master,
             root.path(),
@@ -6392,7 +6392,8 @@ fn follow_up_submits_the_selected_command_with_a_remapped_key() {
     output_until(&mut master, |text| {
         text.contains("/reload") && text.contains("/resume")
     });
-    master.write_all(b"\x11").unwrap(); // Ctrl+Q
+    // Pi ranks /resume first and /reload second for /re.
+    master.write_all(b"\x1b[B\x11").unwrap(); // Down, Ctrl+Q
     output_until(&mut master, |text| text.contains("Reloaded settings"));
 }
 
@@ -6731,18 +6732,19 @@ fn check_setting_cycle(
     master.write_all(b"\r-draft").unwrap();
     output_until(&mut master, |text| text.contains("sample-a-draft"));
 
+    // Pi ranks /settings first for /se. Exercise both ways to accept it.
     master.write_all(b"\x15/se").unwrap();
     output_until(&mut master, |text| {
-        text.contains("Autocomplete") && text.contains("/settings")
+        text.contains("Autocomplete") && text.contains("/settings") && text.contains("/session")
     });
-    master.write_all(b"\x1b[B\t suffix").unwrap();
+    master.write_all(b"\t suffix").unwrap();
     output_until(&mut master, |text| text.contains("/settings suffix"));
 
     master.write_all(b"\x15/se").unwrap();
     output_until(&mut master, |text| {
-        text.contains("Autocomplete") && text.contains("/settings")
+        text.contains("Autocomplete") && text.contains("/settings") && text.contains("/session")
     });
-    master.write_all(b"\x1b[B\r").unwrap();
+    master.write_all(b"\r").unwrap();
     output_until(&mut master, |text| text.contains("Auto-compact"));
     master.write_all(label.as_bytes()).unwrap();
     output_until(&mut master, |text| {

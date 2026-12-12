@@ -13099,7 +13099,7 @@ fn builtin_candidates(
     let (boundary, prefix) = editor.completion_prefix()?;
     let command = command_names && boundary == 0 && autocomplete::slash_name(prefix);
     let start_in_prefix = if command {
-        prefix.len() - prefix.trim_start().len()
+        prefix.len() - prefix.trim_start_matches(autocomplete::pi_whitespace).len()
     } else {
         autocomplete::path_token_start(prefix)
     };
@@ -13143,7 +13143,6 @@ fn builtin_candidates(
             ("/debug", "Show diagnostic information"),
         ]
         .into_iter()
-        .filter(|(name, _)| name.starts_with(word))
         .map(|(name, description)| (name.to_owned(), CompletionSource::Builtin(description)))
         .collect::<Vec<_>>()
     } else {
@@ -13194,10 +13193,11 @@ fn builtin_candidates(
             .collect::<Vec<_>>()
     };
     if command {
-        for (name, prompt) in &resources.prompts {
+        let mut seen: BTreeSet<_> = candidates.iter().map(|(value, _)| value.clone()).collect();
+        for name in &resources.prompt_load_order {
+            let prompt = &resources.prompts[name];
             let text = format!("/{name}");
-            if text.starts_with(word) && !candidates.iter().any(|(candidate, _)| candidate == &text)
-            {
+            if seen.insert(text.clone()) {
                 if name
                     .strip_prefix("skill:")
                     .is_some_and(|skill| resources.skills.contains_key(skill))
@@ -13217,18 +13217,35 @@ fn builtin_candidates(
             }
         }
         if args.settings.enable_skill_commands() {
-            for name in resources.skills.keys() {
+            for name in &resources.skill_load_order {
                 let text = format!("/skill:{name}");
-                if text.starts_with(word)
-                    && !candidates.iter().any(|(candidate, _)| candidate == &text)
-                {
+                if seen.insert(text.clone()) {
                     candidates.push((text, CompletionSource::Skill));
                 }
             }
         }
+        let query: Vec<_> = word[1..]
+            .split(autocomplete::pi_whitespace)
+            .filter(|token| !token.is_empty())
+            .map(str::to_lowercase)
+            .collect();
+        if !query.is_empty() {
+            let mut ranked: Vec<_> = candidates
+                .into_iter()
+                .filter_map(|item| {
+                    autocomplete::command_completion_rank(&query, &item.0)
+                        .map(|rank| (rank, item))
+                })
+                .collect();
+            ranked.sort_by(|(left, _), (right, _)| {
+                left.0.cmp(&right.0).then_with(|| left.1.total_cmp(&right.1))
+            });
+            candidates = ranked.into_iter().map(|(_, item)| item).collect();
+        }
+    } else {
+        candidates.sort_by(|a, b| a.0.cmp(&b.0));
+        candidates.dedup_by(|a, b| a.0 == b.0);
     }
-    candidates.sort_by(|a, b| a.0.cmp(&b.0));
-    candidates.dedup_by(|a, b| a.0 == b.0);
     if candidates.is_empty() {
         return None;
     }
@@ -13283,7 +13300,9 @@ fn complete_natural_input(args: &Cli, view: &mut View) {
             range,
             args.settings.autocomplete_max_visible(),
         );
-        picker.focus_completion(prefix);
+        if !prefix.starts_with('/') {
+            picker.focus_completion(prefix);
+        }
         view.picker = Some(picker);
     }
 }
@@ -16587,6 +16606,98 @@ exit {exit}
         view.editor.replace("/think".into());
         complete_input(&args, &mut view);
         assert_eq!(view.editor.text, "/thinking");
+    }
+
+    #[test]
+    fn slash_completion_matches_pi_command_and_skill_order() {
+        use super::*;
+        use crate::resources::{Prompt, Resources, Skill};
+        use clap::Parser;
+
+        let args = Cli::parse_from(["pi"]);
+        let mut resources = Resources::default();
+        for name in ["approval-review", "skill-notes", "SKILL:mo"] {
+            resources.prompt_load_order.push(name.into());
+            resources.prompts.insert(
+                name.into(),
+                Prompt {
+                    path: PathBuf::new(),
+                    body: String::new(),
+                    description: String::new(),
+                    argument_hint: None,
+                    fallback_surrogate: None,
+                },
+            );
+        }
+        for name in ["review", "zebra", "bb-aab", "bbba-b"] {
+            resources.skill_load_order.push(name.into());
+            resources.skills.insert(
+                name.into(),
+                Skill {
+                    path: PathBuf::new(),
+                    description: String::new(),
+                    automatic: true,
+                },
+            );
+        }
+        // Candidate ordering observed from Pi's pinned CombinedAutocompleteProvider.
+        for (prefix, expected) in [
+            ("/ThK", &["/thinking"][..]),
+            ("/mdl", &["/model", "/scoped-models"]),
+            ("/mo\u{a0}del", &["/model", "/scoped-models"]),
+            ("/mo\tdel", &["/model", "/scoped-models"]),
+            ("/REV", &["/review", "/skill:review", "/approval-review"]),
+            ("/skill", &["/skill-notes", "/SKILL:mo", "/skill:review", "/skill:zebra", "/skill:bb-aab", "/skill:bbba-b"]),
+            ("/ab", &["/skill:bbba-b", "/skill:bb-aab"]),
+            ("/skill:ze", &["/skill:zebra"]),
+            ("/zxq", &[]),
+        ] {
+            let mut editor = Editor::default();
+            editor.replace(prefix.into());
+            let items = builtin_candidates(&args, &editor, &resources, true)
+                .map(|(_, items)| items)
+                .unwrap_or_default();
+            assert_eq!(
+                items.iter().map(|item| item.value.as_str()).collect::<Vec<_>>(),
+                expected,
+                "{prefix}",
+            );
+        }
+        let mut view = View { resources, ..View::default() };
+        view.editor.replace("/ThK".into());
+        complete_input(&args, &mut view);
+        assert_eq!(view.editor.text, "/thinking");
+        for prefix in ["/mo", "/\u{feff}model", "\u{feff}/mo"] {
+            view.editor.replace(prefix.into());
+            let (range, items) = builtin_candidates(&args, &view.editor, &view.resources, true).unwrap();
+            assert!(prefix[range].starts_with('/'));
+            assert_eq!(items[0].value, "/model", "{prefix:?}");
+        }
+    }
+
+    #[test]
+    fn slash_completion_ties_follow_explicit_template_order() {
+        use super::*;
+        use clap::Parser;
+
+        let directory = tempfile::tempdir().unwrap();
+        let first = directory.path().join("zapt.md");
+        let second = directory.path().join("aapt.md");
+        std::fs::write(&first, "First template").unwrap();
+        std::fs::write(&second, "Second template").unwrap();
+        let args = Cli::parse_from([
+            "pi", "--no-prompt-templates", "--prompt-template", first.to_str().unwrap(),
+            "--prompt-template", second.to_str().unwrap(),
+        ]);
+        let resources = crate::resources::Resources::load(&args).unwrap();
+        let mut editor = Editor::default();
+        editor.replace("/pt".into());
+        let (_, items) = builtin_candidates(&args, &editor, &resources, true).unwrap();
+        let templates: Vec<_> = items.iter().filter_map(|item| match item.value.as_str() {
+            value @ ("/zapt" | "/aapt") => Some(value),
+            _ => None,
+        }).collect();
+        assert_eq!(templates, ["/zapt", "/aapt"]);
     }
 
     #[test]

@@ -7734,7 +7734,11 @@ skill suggestions while preserving manual skill invocation and discovery.
 Both regular and fullscreen autocomplete list every upstream built-in slash
 command alongside the native commands, with descriptions and inline argument
 hints. Built-in command metadata takes precedence over a same-named prompt
-template. Native command-name matching uses prefixes.
+template. Slash command names use Pi's case-insensitive fuzzy score, with
+matches on bare skill names ordered before matches found through the full
+skill invocation. Equal scores preserve the native resource load order,
+including explicit path order and path-sorted directory scans. Native
+absolute paths with multiple components use file completion.
 [Pinned Pi command catalog](https://github.com/earendil-works/pi/blob/8d3d0b452c1f4fabe4bdd277df1a5dc616523fc2/packages/coding-agent/src/core/slash-commands.ts#L19-L43)
 [Pi follow-up autocomplete fix](https://github.com/earendil-works/pi/commit/27157503ed1d5150ac89843e3ba2227654c03f58)
 

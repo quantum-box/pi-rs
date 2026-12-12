@@ -85,9 +85,30 @@ pub(super) fn path_token_start(prefix: &str) -> usize {
 pub(super) fn slash_name(prefix: &str) -> bool {
     !prefix.contains('\n')
         && prefix
-            .trim_start()
+            .trim_start_matches(pi_whitespace)
             .strip_prefix('/')
-            .is_some_and(|name| !name.contains(|ch: char| ch.is_whitespace() || ch == '/'))
+            .is_some_and(|name| !name.contains([' ', '/']))
+}
+
+pub(super) fn command_completion_rank(query: &[String], value: &str) -> Option<(bool, f64)> {
+    use crate::ui::session_search::fuzzy_score_exact;
+
+    let name = value.strip_prefix('/')?;
+    let score = |text: &str| {
+        let text = text.to_lowercase();
+        query.iter().try_fold(0.0, |sum, token| {
+            fuzzy_score_exact(token, &text).map(|score| sum + score)
+        })
+    };
+    if let Some(skill_name) = name.strip_prefix("skill:") {
+        // Pi appends matches found only through the full skill invocation
+        // after all bare-name matches.
+        score(skill_name)
+            .map(|score| (false, score))
+            .or_else(|| score(name).map(|score| (true, score)))
+    } else {
+        score(name).map(|score| (false, score))
+    }
 }
 
 pub(super) fn natural_builtin(view: &View) -> bool {
@@ -156,7 +177,7 @@ fn pi_command_items(items: &mut [UiAutocompleteItem]) {
     }
 }
 
-fn pi_whitespace(ch: char) -> bool {
+pub(super) fn pi_whitespace(ch: char) -> bool {
     ch == '\u{feff}' || (ch != '\u{0085}' && ch.is_whitespace())
 }
 
@@ -731,7 +752,9 @@ impl View {
                         range,
                         args.settings.autocomplete_max_visible(),
                     );
-                    picker.focus_completion(&prefix);
+                    if !(native && command) {
+                        picker.focus_completion(&prefix);
+                    }
                     self.picker = Some(picker);
                 }
             }
@@ -821,6 +844,42 @@ mod tests {
         // The same key arriving after the reply bypasses the pending queue.
         assert_eq!(view.dynamic_autocomplete.defer_input(x.clone()), Some(x));
         assert!(view.dynamic_autocomplete.next_input().is_none());
+    }
+
+    #[test]
+    fn slash_completion_keeps_the_first_native_choice_when_an_extension_passes_through() {
+        use super::super::Selection;
+        use clap::Parser;
+        use crossterm::event::{KeyCode, KeyModifiers};
+
+        let args = Cli::parse_from(["pi"]);
+        let mut view = View::default();
+        view.editor.replace("/mo".into());
+        let draft = view.autocomplete_draft();
+        let id = set_pending(&mut view, AutocompleteCall::GetSuggestions { draft, force: false });
+        let pending = view.dynamic_autocomplete.pending.as_mut().unwrap();
+        pending.command = true;
+        pending.fallback = Some(AutocompleteReply::Suggestions {
+            prefix: "/mo".into(),
+            items: ["/skill:mo", "/model"].into_iter().map(|value| UiAutocompleteItem {
+                value: value.into(),
+                label: None,
+                description: None,
+            }).collect(),
+        });
+        assert!(view.receive_dynamic_autocomplete(&args, None, &json!({
+            "id": id,
+            "native_fallback": true,
+        })));
+        let selection = view.picker.as_mut().unwrap().input(
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+            &crate::ui::keys::Keys::default(),
+        );
+        assert!(matches!(
+            selection,
+            crate::ui::picker::Input::Select(Selection::Completion { text, .. })
+                if text == "/skill:mo"
+        ));
     }
 
     #[test]
