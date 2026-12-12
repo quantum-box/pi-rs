@@ -16,7 +16,9 @@ use serde_json::json;
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
-use super::{Cli, observe, output, rpc_messages::MetadataSource, runtime};
+use super::{
+    Cli, observe, operation_models::LlamaCachePolicy, output, rpc_messages::MetadataSource, runtime,
+};
 
 mod queue;
 
@@ -68,14 +70,7 @@ enum Request {
         reported_reasoning: Option<bool>,
         session: PathBuf,
     },
-    SelectLiveModel {
-        id: Uuid,
-        provider: String,
-        model: String,
-        thinking: Option<String>,
-        reported_reasoning: Option<bool>,
-        reported_thinking: bool,
-    },
+    SelectLiveModel(LiveModelRequest),
     CacheWarmingChanged,
     TransportChanged,
     RenderChrome {
@@ -319,6 +314,16 @@ struct ReaderControls {
     trace: bool,
     terminal_managed: bool,
     shell: ShellRunner,
+}
+
+#[derive(Deserialize)]
+struct LiveModelRequest {
+    id: Uuid,
+    provider: String,
+    model: String,
+    thinking: Option<String>,
+    reported_reasoning: Option<bool>,
+    reported_thinking: bool,
 }
 
 type AdoptedModel = (Cli, super::image_policy::WorkbenchModel, bool);
@@ -1476,7 +1481,12 @@ async fn run_worker(
                 )
                 .await;
             }
+            let model_changed = args.model != model;
             args.model = model;
+            if model_changed && args.provider.id() == "llama.cpp" {
+                args.load_llama_chat_catalog(LlamaCachePolicy::ReadWrite)
+                    .await;
+            }
             args.thinking_profile = (reported_thinking || reported_reasoning.is_some())
                 .then(|| (args.model.clone(), Vec::new(), reported_reasoning));
             args.thinking = thinking;
@@ -2697,6 +2707,25 @@ fn read_requests(
     let markdown_slots = Arc::new(tokio::sync::Semaphore::new(1));
     let (queue_requests, queue) = mpsc::channel(32);
     let queue = prepare_in_background.then(|| runtime.spawn(processor.clone().run(queue)));
+    // Discovery can wait on the router. Keep selection in FIFO order without
+    // stopping the input reader from receiving interrupts or queued messages.
+    let (live_selections, mut selections) = mpsc::channel::<(Uuid, LiveModelRequest)>(32);
+    let selection_task = {
+        let active = active.clone();
+        let hooks = processor.rpc_selection_hooks.clone();
+        runtime.spawn(async move {
+            while let Some((run_id, request)) = selections.recv().await {
+                let id = request.id;
+                match select_live_model(&active, run_id, request, hooks.as_ref()).await {
+                    Ok(true) => {}
+                    Ok(false) => live_model_unavailable(id),
+                    Err(error) => {
+                        control_response("select_live_model", Some(json!(id)), Err(error))
+                    }
+                }
+            }
+        })
+    };
     std::thread::spawn(move || {
         let mut autocomplete: Option<AutocompleteTask> = None;
         for line in std::io::stdin().lock().lines() {
@@ -3115,33 +3144,24 @@ fn read_requests(
                     auto_compaction.set_enabled(enabled);
                     control_response("set_auto_compaction", id, Ok(serde_json::Value::Null));
                 }
-                Request::SelectLiveModel {
-                    id,
-                    provider,
-                    model,
-                    thinking,
-                    reported_reasoning,
-                    reported_thinking,
-                } => {
-                    match select_live_model(
-                        &active,
-                        id,
-                        &provider,
-                        model,
-                        thinking,
-                        reported_reasoning,
-                        reported_thinking,
-                        &processor,
-                    ) {
-                        Ok(true) => {}
-                        Ok(false) => output(json!({
-                            "type":"response", "command":"select_live_model", "id":id,
-                            "success":false, "retryWhenIdle":true,
-                            "error":"No active prompt can change models",
-                        })),
-                        Err(error) => {
-                            control_response("select_live_model", Some(json!(id)), Err(error))
+                Request::SelectLiveModel(request) => {
+                    let run_id = active
+                        .lock()
+                        .expect("worker control")
+                        .live_model
+                        .as_ref()
+                        .map(|live| live.id);
+                    if let Some(run_id) = run_id {
+                        let id = request.id;
+                        if live_selections.try_send((run_id, request)).is_err() {
+                            control_response(
+                                "select_live_model",
+                                Some(json!(id)),
+                                Err(Error::Config("Model selection is still pending".into())),
+                            );
                         }
+                    } else {
+                        live_model_unavailable(request.id);
                     }
                 }
                 Request::ExtensionUiThemeClaim { id } => {
@@ -3228,6 +3248,7 @@ fn read_requests(
             }
         }
         drop(autocomplete);
+        selection_task.abort();
         if let Some(queue) = queue {
             queue.abort();
         }
@@ -3284,30 +3305,48 @@ fn settle_live_model(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn select_live_model(
+fn live_model_unavailable(id: Uuid) {
+    output(json!({
+        "type":"response", "command":"select_live_model", "id":id,
+        "success":false, "retryWhenIdle":true,
+        "error":"No active prompt can change models",
+    }));
+}
+
+async fn select_live_model(
     active: &Mutex<ControlState>,
-    request_id: Uuid,
-    provider: &str,
-    model: String,
-    thinking: Option<String>,
-    reported_reasoning: Option<bool>,
-    reported_thinking: bool,
-    processor: &queue::Processor,
+    run_id: Uuid,
+    request: LiveModelRequest,
+    hooks: Option<&RpcSelectionHooks>,
 ) -> Result<bool> {
-    let (id, mut args) = {
+    let LiveModelRequest {
+        id: request_id,
+        provider,
+        model,
+        thinking,
+        reported_reasoning,
+        reported_thinking,
+    } = request;
+    let mut args = {
         let state = active.lock().expect("worker control");
-        let Some(live) = state.live_model.as_ref() else {
+        let Some(live) = state.live_model.as_ref().filter(|live| live.id == run_id) else {
             return Ok(false);
         };
-        (live.id, live.args.clone())
+        live.args.clone()
     };
     let provider = args
         .model_profiles
-        .provider(provider)
+        .provider(&provider)
         .ok_or_else(|| Error::Config("Unknown model provider".into()))?;
+    let model_changed = args.provider != provider || args.model != model;
     args.activate_provider(provider, Some(&model))?;
     args.model = model;
+    if model_changed && args.provider.id() == "llama.cpp" {
+        // The originating run can settle during discovery. Keep the result
+        // local until its run ID is checked and leave the shared file alone.
+        args.load_llama_chat_catalog(LlamaCachePolicy::ReadOnly)
+            .await;
+    }
     args.thinking_profile = (reported_thinking || reported_reasoning.is_some())
         .then(|| (args.model.clone(), Vec::new(), reported_reasoning));
     args.thinking = thinking;
@@ -3327,7 +3366,7 @@ fn select_live_model(
         },
     });
     let mut state = active.lock().expect("worker control");
-    let Some(live) = state.live_model.as_mut().filter(|live| live.id == id) else {
+    let Some(live) = state.live_model.as_mut().filter(|live| live.id == run_id) else {
         return Ok(false);
     };
     if let Some(adopted) = &live.rpc_adopted {
@@ -3342,7 +3381,7 @@ fn select_live_model(
             .to_owned();
         let level = args.thinking.as_deref().unwrap_or("off").to_owned();
         let adopted = adopted.clone();
-        let hooks = processor.rpc_selection_hooks.clone();
+        let hooks = hooks.cloned();
         live.control.submit_thinking(selection, move |result| {
             control_response(
                 "select_live_model",
