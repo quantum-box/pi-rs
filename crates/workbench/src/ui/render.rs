@@ -7284,10 +7284,11 @@ mod tests {
     #[test]
     fn completed_numbered_edits_keep_the_pi_panel_layout_when_tools_collapse() {
         let theme = Theme::system();
-        let output = (1..=14)
+        let mut output = (1..=14)
             .map(|number| format!("+{number:>2} content-{number}"))
             .collect::<Vec<_>>()
             .join("\n");
+        output.push_str("\n-15     foo\n+15     bar foo");
         let entry = Entry::Tool {
             id: "edit-14".into(),
             call_id: None,
@@ -7331,11 +7332,27 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(text[..4], ["", " edit sample.txt", "", " + 1 content-1"]);
-        assert_eq!(text[16..], [" +14 content-14", "", ""]);
+        assert_eq!(
+            text[16..],
+            [
+                " +14 content-14",
+                " -15     foo",
+                " +15     bar foo",
+                "",
+                ""
+            ]
+        );
         assert!(collapsed[1].spans[1].bold);
         assert_eq!(collapsed[1].spans[2].color, theme.color("accent"));
-        assert_eq!(collapsed[17].background, Some(theme.color("toolSuccessBg")));
-        assert!(collapsed[18].background.is_none());
+        assert!(collapsed[17].spans.iter().all(|span| !span.inverse));
+        assert!(
+            collapsed[18]
+                .spans
+                .iter()
+                .any(|span| span.inverse && span.text == "bar ")
+        );
+        assert_eq!(collapsed[19].background, Some(theme.color("toolSuccessBg")));
+        assert!(collapsed[20].background.is_none());
     }
 
     #[test]
