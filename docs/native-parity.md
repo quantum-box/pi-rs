@@ -9221,3 +9221,21 @@ trimmed on submission, and a
 label that becomes empty is removed. The native login flow routes provider
 arguments directly and creates a fresh input for each credential or
 authorization prompt.
+
+### Extension usage records
+
+Upstream Pi's [`pi.appendUsage()`](https://github.com/earendil-works/pi/blob/8d3d0b452c1f4fabe4bdd277df1a5dc616523fc2/packages/coding-agent/docs/extensions.md#piappendusagerecord)
+records externally incurred model usage. The native API exposes the
+same record through [the extension host and command effects](native-extensions.md#recording-external-model-usage).
+A usage entry advances the branch, preserves provider, model, kind, usage and
+an optional note, and contributes to session statistics and the model
+breakdown across branches. It is excluded from model context and message
+counts. Pi-compatible entry streams expose its `usage` type and report the
+new entry through `entry_appended`. The native footer and `/session` include
+totals from all branches. Native HTML exports show usage for the selected branch. Consecutive `cache_warm` entries
+with the same note share a cache warming notice, including native and imported
+entries. Native extensions use an acknowledged asynchronous host call. A
+file-backed native journal writes the entry immediately, including before the
+first user or assistant message. Pi defers creating the session file until
+one of those messages exists. The terminal retains its native footer and
+session information layout.

@@ -255,6 +255,9 @@ pub struct QueuedCustomMessage {
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ExtensionCommandAction {
+    Usage {
+        record: UsageRecord,
+    },
     Entry {
         entry: CustomEntry,
     },
@@ -314,9 +317,74 @@ pub(crate) struct SessionEntryHost {
     pub(crate) entries: tokio::sync::mpsc::Sender<SessionEntryRequest>,
 }
 
+/// Model usage incurred outside the session's own messages.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct UsageRecord {
+    pub kind: String,
+    pub provider: String,
+    pub model: String,
+    pub usage: RecordedUsage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Pi usage counters, with uncached input counted separately from cache traffic.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordedUsage {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub total_tokens: u64,
+    pub cost: RecordedUsageCost,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_1h: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_output: Option<u64>,
+}
+
+impl RecordedUsage {
+    pub fn input_with_cache(&self) -> u64 {
+        self.input
+            .saturating_add(self.cache_read)
+            .saturating_add(self.cache_write)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordedUsageCost {
+    #[serde(flatten)]
+    pub breakdown: crate::UsageCostBreakdown,
+    pub total: serde_json::Number,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_from_provider: Option<bool>,
+}
+
+pub(crate) enum SessionAppend {
+    Custom(CustomEntry),
+    Usage(Box<UsageRecord>),
+}
+
+impl SessionAppend {
+    pub(crate) fn persist(self, session: &mut crate::Session) -> crate::Result<()> {
+        match self {
+            Self::Custom(entry) => session.append_custom_entry(entry),
+            Self::Usage(record) => session.append_usage(*record).map(|_| ()),
+        }
+    }
+
+    pub(crate) fn requires_settled(&self) -> bool {
+        matches!(self, Self::Custom(_))
+    }
+}
+
 pub(crate) enum SessionEntryRequest {
     Append(
-        CustomEntry,
+        SessionAppend,
         tokio::sync::oneshot::Sender<ExtensionResult<()>>,
     ),
     List(
@@ -366,10 +434,7 @@ pub(crate) async fn branch_custom_entries(
 async fn drive_session_entry_callback<F, T>(
     session: &mut crate::Session,
     observer: &mut crate::Observer<'_>,
-    mut incoming: tokio::sync::mpsc::Receiver<(
-        crate::QueuedCustomMessage,
-        tokio::sync::oneshot::Sender<ExtensionResult<()>>,
-    )>,
+    mut incoming: tokio::sync::mpsc::Receiver<crate::agent::CallbackWriteRequest>,
     mut entries: tokio::sync::mpsc::Receiver<SessionEntryRequest>,
     future: F,
 ) -> Result<T>
@@ -379,8 +444,8 @@ where
     enum Request {
         Entry(SessionEntryRequest),
         Message(
-            crate::QueuedCustomMessage,
-            tokio::sync::oneshot::Sender<ExtensionResult<()>>,
+            crate::agent::CallbackWrite,
+            tokio::sync::oneshot::Sender<crate::ExtensionResult<()>>,
         ),
     }
     tokio::pin!(future);
@@ -397,11 +462,11 @@ where
             } => match request {
             Request::Entry(SessionEntryRequest::Append(entry, reply)) => {
                 if reply.is_closed() { continue; }
-                if let Err(error) = session.ensure_settled() {
+                if entry.requires_settled() && let Err(error) = session.ensure_settled() {
                     let _ = reply.send(Err(error.to_string()));
                     continue;
                 }
-                let persisted = session.append_custom_entry(entry).map(|()| observer(crate::Notification::Committed(session.records().last().expect("appended custom entry"))));
+                let persisted = entry.persist(session).map(|()| observer(crate::Notification::Committed(session.records().last().expect("appended custom entry"))));
                 match persisted { Ok(()) => { let _ = reply.send(Ok(())); }, Err(error) => { let _ = reply.send(Err(error.to_string())); return Err(error); } }
             }
             Request::Entry(SessionEntryRequest::List(custom_type, mut reply)) => {
@@ -414,11 +479,7 @@ where
                 }
             }
             Request::Message(input, reply) => {
-                let persisted = if matches!(input.delivery, CustomMessageDelivery::NextTurn | CustomMessageDelivery::TriggerTurn) {
-                    crate::agent::queue_custom_message(session, input, observer)
-                } else {
-                    session.append_custom_message(input.message).map(|()| observer(crate::Notification::Committed(session.records().last().expect("appended custom message"))))
-                };
+                let persisted = input.persist(session, observer, true);
                 match persisted { Ok(()) => { let _ = reply.send(Ok(())); }, Err(error) => { let _ = reply.send(Err(error.to_string())); return Err(error); } }
             }}
         }
@@ -455,14 +516,13 @@ impl ToolHost for SessionEntryHost {
     }
     async fn append_entry(&self, entry: CustomEntry) -> ExtensionResult<()> {
         crate::journal::validate_custom_entry(&entry).map_err(|error| error.to_string())?;
-        let (reply, response) = tokio::sync::oneshot::channel();
-        self.entries
-            .send(SessionEntryRequest::Append(entry, reply))
-            .await
-            .map_err(|_| "extension callback has finished".to_owned())?;
-        response
-            .await
-            .map_err(|_| "custom entry acknowledgement was lost".to_owned())?
+        self.append(SessionAppend::Custom(entry)).await
+    }
+    fn supports_usage_records(&self) -> bool {
+        !self.entries.is_closed()
+    }
+    async fn append_usage(&self, record: UsageRecord) -> ExtensionResult<()> {
+        self.append(SessionAppend::Usage(Box::new(record))).await
     }
     fn supports_custom_entry_read(&self) -> bool {
         true
@@ -482,6 +542,19 @@ impl ToolHost for SessionEntryHost {
         response
             .await
             .map_err(|_| "custom entry response was lost".to_owned())?
+    }
+}
+
+impl SessionEntryHost {
+    async fn append(&self, entry: SessionAppend) -> ExtensionResult<()> {
+        let (reply, response) = tokio::sync::oneshot::channel();
+        self.entries
+            .send(SessionEntryRequest::Append(entry, reply))
+            .await
+            .map_err(|_| "extension callback has finished".to_owned())?;
+        response
+            .await
+            .map_err(|_| "custom entry acknowledgement was lost".to_owned())?
     }
 }
 
@@ -622,6 +695,14 @@ pub trait ToolHost: Send + Sync {
     /// callback returns.
     async fn append_entry(&self, _entry: CustomEntry) -> ExtensionResult<()> {
         Err("custom entry persistence is unavailable".into())
+    }
+    /// Whether this callback can record external model usage.
+    fn supports_usage_records(&self) -> bool {
+        false
+    }
+    /// Persist usage on the active branch without adding model context.
+    async fn append_usage(&self, _record: UsageRecord) -> ExtensionResult<()> {
+        Err("usage recording is unavailable".into())
     }
     /// Whether the host can read branch-local custom entries.
     fn supports_custom_entry_read(&self) -> bool {

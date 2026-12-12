@@ -261,22 +261,14 @@ pub fn summary(path: &Path, session: &Session) -> SessionSummary {
         operation_usage: None,
     };
     for record in session.branch() {
-        match &record.event {
-            Event::User { .. } | Event::UserWithImages { .. } | Event::Assistant { .. } => {
-                summary.messages += 1
-            }
-            Event::ModelFinished {
-                usage: pi_rs::UsageReport::Measured { usage },
-                ..
-            }
-            | Event::CacheWarm { usage, .. } => {
-                summary.input_tokens = summary.input_tokens.saturating_add(usage.input_tokens);
-                summary.output_tokens = summary.output_tokens.saturating_add(usage.output_tokens);
-            }
-            _ => {}
+        if matches!(record.event, Event::User { .. } | Event::UserWithImages { .. } | Event::Assistant { .. }) {
+            summary.messages += 1;
         }
     }
-    if let Some(operations) = model_operation_usage(session.branch()) {
+    let tokens = session.statistics().tokens;
+    summary.input_tokens = tokens.input.saturating_add(tokens.cache_read).saturating_add(tokens.cache_write);
+    summary.output_tokens = tokens.output;
+    if let Some(operations) = model_operation_usage(session.records()) {
         summary.input_tokens = summary
             .input_tokens
             .saturating_add(operations.input)

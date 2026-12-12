@@ -1047,7 +1047,7 @@ struct IdleChildRequest {
 enum IdleChildAction {
     Input(crate::AgentInput),
     AppendEntry(
-        crate::CustomEntry,
+        crate::extension::SessionAppend,
         tokio::sync::oneshot::Sender<crate::ExtensionResult<()>>,
     ),
     ReadEntries(
@@ -1108,6 +1108,19 @@ struct ScopedIdleHost {
     scope: IdleInputScope,
 }
 
+impl ScopedIdleHost {
+    async fn append(&self, entry: crate::extension::SessionAppend) -> crate::ExtensionResult<()> {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        self.scope
+            .submit_action(IdleChildAction::AppendEntry(entry, reply))
+            .await
+            .map_err(|error| error.to_string())?;
+        result
+            .await
+            .map_err(|_| "session append response lost".to_owned())?
+    }
+}
+
 #[async_trait::async_trait]
 impl crate::ToolHost for ScopedIdleHost {
     async fn classify(
@@ -1132,14 +1145,15 @@ impl crate::ToolHost for ScopedIdleHost {
     }
     async fn append_entry(&self, entry: crate::CustomEntry) -> crate::ExtensionResult<()> {
         crate::journal::validate_custom_entry(&entry).map_err(|error| error.to_string())?;
-        let (reply, result) = tokio::sync::oneshot::channel();
-        self.scope
-            .submit_action(IdleChildAction::AppendEntry(entry, reply))
+        self.append(crate::extension::SessionAppend::Custom(entry))
             .await
-            .map_err(|error| error.to_string())?;
-        result
+    }
+    fn supports_usage_records(&self) -> bool {
+        self.supports_custom_entries()
+    }
+    async fn append_usage(&self, record: crate::UsageRecord) -> crate::ExtensionResult<()> {
+        self.append(crate::extension::SessionAppend::Usage(Box::new(record)))
             .await
-            .map_err(|_| "custom entry response lost".to_owned())?
     }
     async fn custom_entries(
         &self,
@@ -1376,6 +1390,21 @@ impl crate::ToolHost for InputMessageHost {
             _ = self.input.closed() => crate::ClassifierResult::failure(request, Error::Cancelled),
             result = crate::classification::classify(self.classifier.as_ref(), request, cancellation, None) => result,
         }
+    }
+
+    fn supports_usage_records(&self) -> bool {
+        !self.input.is_closed()
+    }
+    async fn append_usage(&self, record: crate::UsageRecord) -> crate::ExtensionResult<()> {
+        let (reply, response) = tokio::sync::oneshot::channel();
+        self.input
+            .send(crate::AgentInput::AppendUsage { record, reply })
+            .await
+            .map_err(|_| "session is closed".to_owned())?;
+        response
+            .await
+            .map_err(|_| "usage recording response lost".to_owned())?
+            .map_err(|error| error.to_string())
     }
 
     fn tools(&self) -> Vec<crate::ToolSpec> {
@@ -6220,10 +6249,7 @@ pub(crate) async fn scope_extension_callback<F: std::future::Future>(
 async fn pump_idle_callback<T, F>(
     journal: &mut Session,
     observer: &mut Observer<'_>,
-    incoming: &mut mpsc::Receiver<(
-        crate::QueuedCustomMessage,
-        tokio::sync::oneshot::Sender<std::result::Result<(), String>>,
-    )>,
+    incoming: &mut mpsc::Receiver<crate::agent::CallbackWriteRequest>,
     children: &mut mpsc::UnboundedReceiver<IdleChildRequest>,
     scope: &IdleInputScope,
     future: F,
@@ -6239,7 +6265,7 @@ where
     let mut entry_error = None;
     enum Work {
         Message(
-            crate::QueuedCustomMessage,
+            crate::agent::CallbackWrite,
             tokio::sync::oneshot::Sender<crate::ExtensionResult<()>>,
         ),
         Child(IdleChildRequest),
@@ -6258,11 +6284,7 @@ where
                 }
             } => match work {
             Work::Message(input, reply) => {
-                let result = if matches!(input.delivery, crate::CustomMessageDelivery::NextTurn | crate::CustomMessageDelivery::TriggerTurn) {
-                    crate::agent::queue_custom_message(journal, input, observer)
-                } else {
-                    journal.append_custom_message(input.message).map(|()| observer(Notification::Committed(journal.records().last().expect("appended custom message"))))
-                };
+                let result = input.persist(journal, observer, true);
                 match result {
                     Ok(()) => { let _ = reply.send(Ok(())); }
                     Err(error) => {
@@ -6285,12 +6307,12 @@ where
                     }
                     IdleChildAction::AppendEntry(entry, reply) => {
                         if reply.is_closed() { let _ = child.reply.send(Ok(())); continue; }
-                        if let Err(error) = journal.ensure_settled() {
+                        if entry.requires_settled() && let Err(error) = journal.ensure_settled() {
                             let _ = reply.send(Err(error.to_string()));
                             let _ = child.reply.send(Ok(()));
                             continue;
                         }
-                        let result = journal.append_custom_entry(entry).map(|()| observer(Notification::Committed(journal.records().last().expect("appended custom entry"))));
+                        let result = entry.persist(journal).map(|()| observer(Notification::Committed(journal.records().last().expect("appended custom entry"))));
                         match result {
                             Ok(()) => { let _ = reply.send(Ok(())); let _ = child.reply.send(Ok(())); }
                             Err(error) => {
@@ -6377,13 +6399,7 @@ async fn prepare_idle_input_with_host(
         tokio::select! {
             biased;
             Some((input, reply)) = incoming.recv() => {
-                let result = if matches!(input.delivery, crate::CustomMessageDelivery::NextTurn | crate::CustomMessageDelivery::TriggerTurn) {
-                    crate::agent::queue_custom_message(session, input, observer)
-                } else {
-                    session.append_custom_message(input.message).map(|()| {
-                        observer(Notification::Committed(session.records().last().expect("appended custom message")));
-                    })
-                };
+                let result = input.persist(session, observer, true);
                 match result {
                     Ok(()) => { let _ = reply.send(Ok(())); }
                     Err(error) => { let _ = reply.send(Err(error.to_string())); return Err(error); }
@@ -17358,10 +17374,10 @@ mod tests {
                 children_sender
                     .send(IdleChildRequest {
                         action: IdleChildAction::AppendEntry(
-                            crate::CustomEntry {
+                            crate::extension::SessionAppend::Custom(crate::CustomEntry {
                                 custom_type: "queued".into(),
                                 data: None
-                            },
+                            }),
                             inner
                         ),
                         reply: outer,

@@ -405,6 +405,10 @@ pub enum Entry {
         kind: crate::config::NoticeKind,
         text: String,
     },
+    CacheWarm {
+        cost: Option<f64>,
+        note: Option<String>,
+    },
     Changelog(crate::changelog::Notice),
     Status(String),
     Warning(String),
@@ -563,6 +567,17 @@ impl Entry {
                     "warning"
                 };
                 return wrap(&[Span::themed(text, theme, role)], width);
+            }
+            Self::CacheWarm { cost, note } => {
+                if !options
+                    .notices
+                    .shows(crate::config::NoticeKind::CacheWarming)
+                {
+                    return Vec::new();
+                }
+                let text = crate::cache_stats::format_warm_notice(*cost, note.as_deref());
+                let text = crate::interactive::plain_notice_text(&text);
+                return wrap(&[Span::themed(&text, theme, "muted")], width);
             }
             Self::Changelog(notice) => {
                 let border = Line::themed(&"─".repeat(inner), theme, "border");

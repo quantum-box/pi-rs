@@ -769,11 +769,7 @@ async fn notify_session_callback(
             tokio::select! {
                 biased;
                 Some((input, reply)) = incoming.recv() => {
-                    let result = if !idle || matches!(input.delivery, crate::CustomMessageDelivery::NextTurn | crate::CustomMessageDelivery::TriggerTurn) {
-                        crate::agent::queue_custom_message(session, input, observer)
-                    } else {
-                        session.append_custom_message(input.message).map(|()| observer(Notification::Committed(session.records().last().expect("appended custom message"))))
-                    };
+                    let result = input.persist(session, observer, idle);
                     match result {
                         Ok(()) => { let _ = reply.send(Ok(())); }
                         Err(error) => {
@@ -837,7 +833,7 @@ pub(crate) async fn notify_idle_session_entries(
         enum Request {
             Entry(SessionEntryRequest),
             Message(
-                crate::QueuedCustomMessage,
+                crate::agent::CallbackWrite,
                 tokio::sync::oneshot::Sender<crate::ExtensionResult<()>>,
             ),
         }
@@ -876,8 +872,8 @@ pub(crate) async fn notify_idle_session_entries(
                     } => match request {
                         Request::Entry(SessionEntryRequest::Append(entry, reply)) => {
                             if reply.is_closed() { continue; }
-                            if let Err(error) = session.ensure_settled() { let _ = reply.send(Err(error.to_string())); continue; }
-                            let result = session.append_custom_entry(entry).map(|()| {
+                            if entry.requires_settled() && let Err(error) = session.ensure_settled() { let _ = reply.send(Err(error.to_string())); continue; }
+                            let result = entry.persist(session).map(|()| {
                                 let record = session.records().last().expect("appended custom entry");
                                 if let Some(on_entry) = &mut on_entry {
                                     on_entry(session, record);
@@ -899,11 +895,7 @@ pub(crate) async fn notify_idle_session_entries(
                             }
                         }
                         Request::Message(input, reply) => {
-                            let result = if matches!(input.delivery, crate::CustomMessageDelivery::NextTurn | crate::CustomMessageDelivery::TriggerTurn) {
-                                crate::agent::queue_custom_message(session, input, observer)
-                            } else {
-                                session.append_custom_message(input.message).map(|()| observer(Notification::Committed(session.records().last().expect("appended custom message"))))
-                            };
+                            let result = input.persist(session, observer, true);
                             match result {
                                 Ok(()) => { let _ = reply.send(Ok(())); }
                                 Err(error) => { let _ = reply.send(Err(error.to_string())); if host_error.is_none() { host_error = Some(error); } }

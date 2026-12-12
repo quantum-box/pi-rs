@@ -852,6 +852,102 @@ mod strict_argument_tests {
     }
 
     #[tokio::test]
+    async fn active_tool_records_usage_without_adding_context() {
+        struct UsageTool;
+        #[async_trait::async_trait]
+        impl crate::Tool for UsageTool {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec {
+                    name: "usage_tool".into(),
+                    description: "Fixture".into(),
+                    parameters: json!({"type":"object"}),
+                }
+            }
+            async fn invoke(&self, _: serde_json::Value, _: ToolContext) -> Outcome {
+                unreachable!("fixture needs a host")
+            }
+            async fn invoke_with_host(
+                &self,
+                _: serde_json::Value,
+                _: ToolContext,
+                _: Option<&crate::ExtensionState>,
+                host: Arc<dyn ToolHost>,
+            ) -> Outcome {
+                assert!(host.supports_usage_records());
+                host.append_usage(serde_json::from_value(json!({
+                    "kind":"subagent","provider":"fixture","model":"child","note":"delegated",
+                    "usage":{"input":10,"output":20,"cacheRead":30,"cacheWrite":40,"totalTokens":100,
+                             "cost":{"input":0.1,"output":0.2,"cacheRead":0.3,"cacheWrite":0.4,"total":1}}
+                })).unwrap()).await.unwrap();
+                Outcome::Succeeded("done".into())
+            }
+        }
+        struct UsageExtension;
+        impl crate::Extension for UsageExtension {
+            fn id(&self) -> &str {
+                "usage-owner"
+            }
+            fn tools(&self) -> Vec<Arc<dyn crate::Tool>> {
+                vec![Arc::new(UsageTool)]
+            }
+        }
+
+        let mut registry = Registry::default();
+        registry.register(Arc::new(UsageExtension)).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("usage.jsonl");
+        let mut session = Session::open(&path).unwrap();
+        let invocation = recorded_turn(&mut session, crate::Tool::spec(&UsageTool), false);
+        let agent = Agent {
+            model: &FixtureModel,
+            model_name: "model",
+            registry: &registry,
+            system_prompt: "",
+            limits: Limits::default(),
+        };
+        let scope = DispatchScope {
+            cancellation: &CancellationToken::new(),
+            advertised: &HashSet::from(["usage_tool".into()]),
+            depth: 0,
+            call_count: Arc::new(AtomicUsize::new(0)),
+        };
+        let mut committed = Vec::new();
+        agent
+            .dispatch_turn::<String>(
+                &mut session,
+                &[invocation],
+                &scope,
+                &mut ExtensionStates::new(),
+                &mut |event| {
+                    if let Notification::Committed(record) = event
+                        && let Event::UsageRecorded { record } = &record.event
+                    {
+                        committed.push(record.clone());
+                    }
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(committed.len(), 1);
+        assert_eq!(committed[0].note.as_deref(), Some("delegated"));
+        drop(session);
+        let session = Session::open_existing(&path).unwrap();
+        assert_eq!(session.current_messages().len(), 2);
+        assert!(!format!("{:?}", session.current_messages()).contains("delegated"));
+        let stats = session.statistics();
+        assert_eq!(
+            (
+                stats.tokens.input,
+                stats.tokens.output,
+                stats.tokens.cache_read,
+                stats.tokens.cache_write
+            ),
+            (10, 20, 30, 40)
+        );
+    }
+
+    #[tokio::test]
     async fn strict_execution_persists_exact_authorized_arguments() {
         let (result, session, invocation, tool) = run_fixture(false, None, true, false).await;
         result.unwrap();
@@ -3026,7 +3122,7 @@ impl Agent<'_> {
                                                     }
                                                 }
                                             }
-                                            TurnProgress::Custom(input, reply) => { let _ = progress_output.send(TurnProgress::Custom(input, reply)).await; }
+                                            TurnProgress::Write(request) => { let _ = progress_output.send(TurnProgress::Write(request)).await; }
                                             TurnProgress::Flush(reply) => { let _ = progress_output.send(TurnProgress::Flush(reply)).await; }
                                         }
                                     }
@@ -3179,9 +3275,9 @@ impl Agent<'_> {
                         }
                     },
                 },
-                Some(message) = progress.recv() => match message { TurnProgress::Event(event) => observer(Notification::ToolProgress(&event)), TurnProgress::Custom(input, reply) => { let result = queue_custom_message(session, input, observer).map_err(|error| error.to_string()); let _ = reply.send(result); }, TurnProgress::Flush(reply) => { let _ = reply.send(()); } },
+                Some(message) = progress.recv() => match message { TurnProgress::Event(event) => observer(Notification::ToolProgress(&event)), TurnProgress::Write((input, reply)) => { let result = input.persist(session, observer, false).map_err(|error| error.to_string()); let _ = reply.send(result); }, TurnProgress::Flush(reply) => { let _ = reply.send(()); } },
                 Some((message, reply)) = lifecycle_messages.recv() => {
-                    let result = queue_custom_message(session, message, observer).map_err(|error| error.to_string());
+                    let result = message.persist(session, observer, false).map_err(|error| error.to_string());
                     let _ = reply.send(result);
                 },
                 control = crate::LiveModelControl::ready(live_model.as_ref()) => {
@@ -3195,8 +3291,9 @@ impl Agent<'_> {
         while let Some(message) = progress.recv().await {
             match message {
                 TurnProgress::Event(event) => observer(Notification::ToolProgress(&event)),
-                TurnProgress::Custom(input, reply) => {
-                    let result = queue_custom_message(session, input, observer)
+                TurnProgress::Write((input, reply)) => {
+                    let result = input
+                        .persist(session, observer, false)
                         .map_err(|error| error.to_string());
                     let _ = reply.send(result);
                 }

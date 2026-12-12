@@ -5,7 +5,7 @@ use futures_util::stream;
 use pi_rs_core::{
     BoolCriteria, CancellationToken, Classifier, ClassifierAnswer, ClassifierContext,
     ClassifierOptions, ClassifierQuestion, ClassifierRequest, ClassifierResult,
-    ClassifierStopReason, Error, Extension, ExtensionResult, ExtensionState, ImageContent,
+    ClassifierStopReason, Error, Event, Extension, ExtensionResult, ExtensionState, ImageContent,
     LifecycleEvent, Model, ModelEvent, ModelRequest, ModelStream, Outcome, Registry, Result,
     SessionBuilder, Tool, ToolCall, ToolContext, ToolHost, ToolSpec,
 };
@@ -138,6 +138,16 @@ impl Extension for NativeExtension {
     ) -> ExtensionResult<()> {
         if matches!(event, LifecycleEvent::AgentStart { .. }) {
             let result = host.classify(&request(), &CancellationToken::new()).await;
+            assert!(host.supports_usage_records());
+            host.append_usage(
+                serde_json::from_value(json!({
+                    "kind":"classifier", "provider":result.provider, "model":result.model,
+                    "usage":{"input":2,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":3,
+                             "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}}
+                }))
+                .unwrap(),
+            )
+            .await?;
             self.seen.lock().unwrap().push(result);
         }
         Ok(())
@@ -200,6 +210,19 @@ async fn sdk_and_native_extension_share_the_host_classifier() {
     assert_eq!(session.prompt("go").await.unwrap(), "done");
     assert_eq!(extension.seen.lock().unwrap().as_slice(), &[result]);
     assert_eq!(backend.calls.lock().unwrap().len(), 3);
+    let journal = session.journal().unwrap();
+    let usages: Vec<_> = journal
+        .records()
+        .iter()
+        .filter_map(|entry| match &entry.event {
+            Event::UsageRecorded { record } => Some(record),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(usages.len(), 1);
+    assert_eq!(usages[0].kind, "classifier");
+    assert_eq!(usages[0].model, "judge");
+    assert_eq!(journal.statistics().tokens.total, 3);
 }
 
 #[tokio::test]

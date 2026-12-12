@@ -4024,6 +4024,7 @@ fn metadata(record: &pi_rs::Record) -> Value {
             metadata.reasoning = None;
             json!({"event": "model_finished", "request_id": request_id, "metadata": metadata, "usage": usage, "failure": failure})
         }
+        Event::UsageRecorded { record } => json!({"event":"usage_recorded","record":record}),
         Event::CacheWarm {
             metadata,
             usage,
