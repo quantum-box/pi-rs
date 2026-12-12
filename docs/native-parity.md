@@ -5563,10 +5563,15 @@ cycling start from the first slot, as in Pi.
 The Rust SDK also supports standalone thinking changes on the active
 provider-qualified model. Hosts supply the ordered capabilities, clamp policy,
 and an explicitly identified client. An effective change journals the exact
-binding and emits only the thinking selection hook. Native journals preserve a
-binding ID so hosts can restore distinct clients for repeated selections at the
-same level. The SDK leaves global defaults to the host. Native RPC retains its
-host-managed capability and provider resolution.
+binding and emits the thinking selection hook. Like Pi's
+`thinking_level_changed`, the dedicated Rust SDK subscription publishes the
+committed effective level before selection hooks, including on model switches
+that change the level. Native journals preserve a binding ID so hosts can
+restore distinct clients for repeated selections at the same level. The SDK
+leaves global defaults to the host. Native RPC retains its host-managed
+capability and provider resolution.
+[Pi thinking-level change notification](https://github.com/earendil-works/pi/blob/9fc4b72cf86c6892f46a59965e93e4f67f563bfd/packages/coding-agent/src/core/agent-session.ts#L2858-L2879)
+
 Native RPC acknowledges a thinking change after queueing its extension
 notification, including during streaming. Native selection callbacks run in
 mutation order, so a subsequent model callback waits for earlier thinking
