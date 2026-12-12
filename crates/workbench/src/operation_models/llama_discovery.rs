@@ -1,4 +1,6 @@
-use super::{Api, Configured, Cost, Entry, RESPONSE_LIMIT, llama_cpp, operation_endpoints};
+use super::{
+    Api, Configured, Cost, Entry, LlamaCachePolicy, RESPONSE_LIMIT, llama_cpp, operation_endpoints,
+};
 use crate::model_auth::{Credential, Keys, valid_key};
 
 use std::{
@@ -27,6 +29,7 @@ struct Model {
     source: Option<String>,
     architecture: Option<Architecture>,
     meta: Option<Meta>,
+    context_length: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -42,6 +45,8 @@ struct Status {
 struct Architecture {
     #[serde(default)]
     output_modalities: Vec<String>,
+    #[serde(default)]
+    input_modalities: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -84,6 +89,13 @@ impl Model {
                     .as_ref()
                     .and_then(|meta| meta.n_ctx_train)
                     .filter(|window| *window > 0)
+                    .or_else(|| {
+                        self.context_length
+                            .as_ref()
+                            .and_then(Value::as_u64)
+                            .and_then(|window| u32::try_from(window).ok())
+                            .filter(|window| *window > 0)
+                    })
             })
             .or_else(|| {
                 cached
@@ -91,16 +103,26 @@ impl Model {
                     .filter(|window| *window > 0)
             })
             .unwrap_or(128_000);
-        let decisions = self.architecture.is_some_and(|arch| {
-            arch.output_modalities
-                .iter()
-                .any(|kind| kind == "decisions")
-        });
+        let supports = |modalities: &[String], name| modalities.iter().any(|kind| kind == name);
+        let decisions = self
+            .architecture
+            .as_ref()
+            .is_some_and(|arch| supports(&arch.output_modalities, "decisions"));
+        let text_output = self
+            .architecture
+            .as_ref()
+            .is_some_and(|arch| supports(&arch.output_modalities, "text"));
+        let image_input = self
+            .architecture
+            .as_ref()
+            .is_some_and(|arch| supports(&arch.input_modalities, "image"));
         Classifier {
             id: self.id,
             context_window,
             runtime_context_window,
             decisions,
+            text_output,
+            image_input,
             presentation,
         }
     }
@@ -199,6 +221,10 @@ struct Classifier {
     runtime_context_window: Option<u32>,
     decisions: bool,
     #[serde(default)]
+    text_output: bool,
+    #[serde(default)]
+    image_input: bool,
+    #[serde(default)]
     presentation: Presentation,
 }
 
@@ -296,6 +322,41 @@ pub(super) async fn catalogue(
     key: Option<&str>,
     cache: PathBuf,
 ) -> Vec<Entry> {
+    router_models(client, root, key, cache, LlamaCachePolicy::ReadWrite)
+        .await
+        .into_iter()
+        .filter_map(|model| model.entry(root))
+        .collect()
+}
+
+pub(super) async fn chat_catalogue(
+    client: Option<&Client>,
+    root: &Url,
+    key: Option<&str>,
+    cache: PathBuf,
+    cache_policy: LlamaCachePolicy,
+) -> Vec<super::LlamaChatModel> {
+    router_models(client, root, key, cache, cache_policy)
+        .await
+        .into_iter()
+        .filter(|model| !model.decisions || model.text_output)
+        .map(|model| super::LlamaChatModel {
+            id: model.id,
+            context_window: model.context_window,
+            images: model.image_input,
+            rank: model.presentation.rank,
+            label: model.presentation.label,
+        })
+        .collect()
+}
+
+async fn router_models(
+    client: Option<&Client>,
+    root: &Url,
+    key: Option<&str>,
+    cache: PathBuf,
+    cache_policy: LlamaCachePolicy,
+) -> Vec<Classifier> {
     if key.is_some_and(|key| !valid_key(key)) {
         return Vec::new();
     }
@@ -312,9 +373,12 @@ pub(super) async fn catalogue(
     };
     let classifiers = match refreshed {
         Some(classifiers) => {
-            let value = json!({ "scope": scope, "models": classifiers });
-            let _ = tokio::task::spawn_blocking(move || crate::config::write_json(&cache, &value))
-                .await;
+            if matches!(cache_policy, LlamaCachePolicy::ReadWrite) {
+                let value = json!({ "scope": scope, "models": classifiers });
+                let _ =
+                    tokio::task::spawn_blocking(move || crate::config::write_json(&cache, &value))
+                        .await;
+            }
             classifiers
         }
         None => stored,
@@ -325,7 +389,6 @@ pub(super) async fn catalogue(
         .filter(|model| !model.id.trim().is_empty() && model.id.len() <= 256)
         .filter(|model| model.context_window > 0)
         .filter(|model| seen.insert(model.id.clone()))
-        .filter_map(|model| model.entry(root))
         .collect()
 }
 
