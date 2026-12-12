@@ -15227,7 +15227,7 @@ else:
             if name == "input_then_run" {
                 command.env("PI_USAGE_FIXTURE_TRIGGER_INPUT", "1");
             }
-            Some(std::thread::spawn(move || {
+            explicit_id.is_none().then(|| std::thread::spawn(move || {
                 let (mut socket, mut reader) = handle_proxy_requests(
                     listener,
                     |mut socket, reader, first| {
@@ -15364,24 +15364,31 @@ else:
         );
         let journal = Session::open_existing(&path).unwrap();
         if let Some(id) = resumed_id {
-            assert!(journal.pending_custom_trigger().is_none());
-            assert!(
-                journal
-                    .records()
-                    .iter()
-                    .filter(|record| {
-                        matches!(
+            if explicit_id.is_some() {
+                assert_eq!(journal.pending_custom_trigger(), Some(id));
+                assert!(
+                    !journal
+                        .records()
+                        .iter()
+                        .any(|record| record.run_id == Some(id))
+                );
+            } else {
+                assert!(journal.pending_custom_trigger().is_none());
+                assert!(
+                    journal
+                        .records()
+                        .iter()
+                        .filter(|record| matches!(
                             record.event,
                             pi_rs::Event::Run {
                                 state: pi_rs::RunState::Completed,
                                 ..
                             }
-                        )
-                    })
-                    .filter(|record| record.run_id != explicit_id)
-                    .map(|record| record.run_id)
-                    .eq([Some(id)])
-            );
+                        ))
+                        .map(|record| record.run_id)
+                        .eq([Some(id)])
+                );
+            }
         }
         if name == "input_then_run" {
             assert!(journal.pending_custom_trigger().is_none());

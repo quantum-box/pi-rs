@@ -3575,8 +3575,12 @@ async fn execute(
     };
     let mut initial_images = args.initial_images.clone();
     let mut last_answer = None;
-    let startup_trigger = pending_cli_trigger(&args, &session);
-    let supersedes_resume = input.is_none() && startup_trigger.is_some() && args.run_id.is_none();
+    let startup_trigger = if input.is_none() && args.run_id.is_some() {
+        None
+    } else {
+        pending_cli_trigger(&args, &session)
+    };
+    let supersedes_resume = input.is_none() && startup_trigger.is_some();
     let startup = startup_trigger.map(|id| (None, None, Some(id)));
     let prompts = std::iter::once(input).chain(follow_up_prompts.into_iter().map(Some))
         .enumerate()
