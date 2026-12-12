@@ -160,6 +160,7 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
     let mut stdin = rpc.stdin.take().unwrap();
     writeln!(stdin, r#"{{"type":"get_state","id":"status"}}"#).unwrap();
     writeln!(stdin, r#"{{"type":"get_messages","id":"history"}}"#).unwrap();
+    writeln!(stdin, r#"{{"type":"get_last_assistant_text","id":"last"}}"#).unwrap();
     writeln!(
         stdin,
         r#"{{"type":"prompt","id":"run","message":"third request"}}"#
@@ -169,13 +170,14 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
     let mut pending_stdin = Some(stdin);
     let stdout = BufReader::new(rpc.stdout.take().unwrap());
     let mut saw_rpc_progress = false;
+    let mut copied_rpc_progress = false;
     let rpc_frames: Vec<Value> = stdout
         .lines()
         .map(|line| {
             let frame: Value = serde_json::from_str(&line.unwrap()).unwrap();
             if frame["type"] == "message_start"
                 && frame["message"]["role"] == "user"
-                && let Some(mut stdin) = pending_stdin.take()
+                && let Some(stdin) = pending_stdin.as_mut()
             {
                 writeln!(
                     stdin,
@@ -186,7 +188,18 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
             if frame["assistantMessageEvent"]["type"] == "text_delta" && !saw_rpc_progress {
                 assert_eq!(frame["assistantMessageEvent"]["delta"], "third answer");
                 saw_rpc_progress = true;
+                writeln!(
+                    pending_stdin.as_mut().unwrap(),
+                    r#"{{"type":"get_last_assistant_text","id":"copy-live"}}"#
+                )
+                .unwrap();
+            }
+            if frame["id"] == "copy-live" {
+                assert_eq!(frame["success"], true);
+                assert_eq!(frame["data"]["text"], "third answer");
+                copied_rpc_progress = true;
                 finish_first_tx.send(()).unwrap();
+                drop(pending_stdin.take());
             }
             frame
         })
@@ -198,6 +211,7 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(saw_rpc_progress);
+    assert!(copied_rpc_progress);
     assert!(rpc_frames.iter().any(|frame| {
         frame["type"] == "message_end"
             && frame["message"]["role"] == "assistant"
@@ -221,9 +235,12 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
         rpc_frames[1]["data"]["messages"].as_array().unwrap().len(),
         4
     );
-    assert_eq!(rpc_frames[2]["id"], "run");
+    assert_eq!(rpc_frames[2]["id"], "last");
     assert_eq!(rpc_frames[2]["success"], true);
-    assert_eq!(rpc_frames[2]["data"]["disposition"], "started");
+    assert_eq!(rpc_frames[2]["data"]["text"], "second answer");
+    assert_eq!(rpc_frames[3]["id"], "run");
+    assert_eq!(rpc_frames[3]["success"], true);
+    assert_eq!(rpc_frames[3]["data"]["disposition"], "started");
     let user_start = rpc_frames
         .iter()
         .find(|frame| frame["type"] == "message_start" && frame["message"]["role"] == "user")
@@ -310,6 +327,13 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
             assert_eq!(frame["success"], true);
             finish_first_tx.send(()).unwrap();
             acknowledged = true;
+            writeln!(
+                stdin,
+                r#"{{"type":"get_last_assistant_text","id":"after-abort"}}"#
+            )
+            .unwrap();
+        } else if frame["id"] == "after-abort" {
+            assert_eq!(frame["data"]["text"], "partial before abort");
             break;
         } else if frame["type"] == "agent_end" {
             assert_eq!(frame["success"], false);
@@ -361,10 +385,19 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
                 observed.clone(),
             ));
         }
+        if frame["id"] == "after-failure" {
+            assert_eq!(frame["data"]["text"], "saved before failure");
+            break;
+        }
         if frame["type"] == "agent_end" {
             if saw_completion {
                 assert_eq!(frame["success"], false);
-                break;
+                writeln!(
+                    stdin,
+                    r#"{{"type":"get_last_assistant_text","id":"after-failure"}}"#
+                )
+                .unwrap();
+                continue;
             }
             assert_eq!(frame["success"], true);
             saw_completion = true;
@@ -505,8 +538,16 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
                 .expect("the run must report its assistant answer");
             ends.push(answer["content"][0]["text"].as_str().unwrap().to_owned());
             if ends.len() == 5 {
-                break;
+                writeln!(
+                    stdin,
+                    r#"{{"type":"get_last_assistant_text","id":"after-success"}}"#
+                )
+                .unwrap();
             }
+        }
+        if frame["id"] == "after-success" {
+            assert_eq!(frame["data"]["text"], "new prompt answer");
+            break;
         }
     }
     drop(stdin);

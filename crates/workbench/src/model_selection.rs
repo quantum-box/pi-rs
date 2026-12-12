@@ -54,6 +54,10 @@ const PROVIDER_DEFAULTS: &[(&str, &str)] = &[
     ("deepseek", "deepseek-v4-pro"),
     ("google", "gemini-4-argon"),
     ("google-vertex", "gemini-4-argon"),
+    (
+        pi_rs::google::AI_ULTRA_PROVIDER_ID,
+        pi_rs::google::AI_ULTRA_DEFAULT_MODEL,
+    ),
     ("github-copilot", "gpt-6.1-sol"),
     ("openrouter", "moonshotai/kimi-k2.7-code"),
     ("vercel-ai-gateway", "zai/glm-5.3"),
@@ -388,6 +392,9 @@ async fn catalog_with_llama_cache(
     probe: bool,
     llama_cache: super::operation_models::LlamaCachePolicy,
 ) -> Result<Catalog> {
+    if provider.is_google_ai_ultra() {
+        return connected_catalog_with_llama_cache(args, provider, false, llama_cache).await;
+    }
     if args.model_profiles.warning().is_some() {
         if args.explicit_endpoint_for(&provider).is_some() {
             if probe {
@@ -429,6 +436,11 @@ async fn connected_catalog_with_llama_cache(
     llama_cache: super::operation_models::LlamaCachePolicy,
 ) -> Result<Catalog> {
     let mut models = args.model_profiles.model_ids(&provider);
+    if provider.is_google_ai_ultra() {
+        args.model_profiles.check_google_ai_ultra_configuration()?;
+        provider.check_google_ai_ultra_route(provider.adapter(), args.endpoint_for(&provider))?;
+        return Ok(Catalog::static_models(args, provider, models));
+    }
     let client = catalog_client(args, &provider, &mut models)?;
     catalog_with_client(args, provider, probe, models, client, llama_cache).await
 }
@@ -641,6 +653,20 @@ fn local_catalogs(args: &Cli, include_workspace_models: bool) -> Vec<Catalog> {
     providers
         .filter_map(|provider| {
             let mut models = args.model_profiles.model_ids(&provider);
+            if provider.is_google_ai_ultra() {
+                return (!models.is_empty()
+                    && args
+                        .model_profiles
+                        .check_google_ai_ultra_configuration()
+                        .is_ok()
+                    && provider
+                        .check_google_ai_ultra_route(
+                            provider.adapter(),
+                            args.endpoint_for(&provider),
+                        )
+                        .is_ok())
+                .then(|| Catalog::static_models(args, provider, models));
+            }
             if include_workspace_models {
                 for model in args
                     .discovered_models

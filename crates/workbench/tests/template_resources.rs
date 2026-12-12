@@ -296,6 +296,126 @@ fn template_frontmatter_handles_keep_scalars_and_bom_at_the_fence() {
 }
 
 #[test]
+fn template_frontmatter_removes_one_bom_inside_the_opening_fence() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("review.md");
+    let grants = TemplateReadGrants {
+        files: vec![path.clone()],
+    };
+    for newline in ["\n", "\r\n", "\r"] {
+        let text = "\u{feff}---\n\u{feff}\"é 🍰\": prefix\ndescription: |1 # |1# in comment\n \tfirst\nargument-hint: \"\u{feff}hint\"\n---\n  Body  "
+            .replace('\n', newline);
+        std::fs::write(&path, text).unwrap();
+        let templates = grants.load().unwrap();
+        assert_eq!(templates[0].description, "\tfirst\n");
+        assert_eq!(templates[0].argument_hint.as_deref(), Some("\u{feff}hint"));
+        assert_eq!(templates[0].body, "Body");
+    }
+
+    std::fs::write(&path, "---\n\u{feff}description: |+1\n x\n \n---\nBody").unwrap();
+    assert_eq!(grants.load().unwrap()[0].description, "x\n");
+
+    for yaml in [
+        "\u{feff}description: |1#invalid\n \tword",
+        "\u{feff}description: \"raw\0nul\"",
+        "key: value\n\u{feff}description: invalid",
+    ] {
+        std::fs::write(&path, format!("---\n{yaml}\n---\nBody")).unwrap();
+        assert!(grants.load().is_err(), "{yaml:?}");
+    }
+
+    for bom in ["", "\u{feff}"] {
+        let yaml = "other: |\n \tword\ndescription: |1#invalid\n \tmore";
+        std::fs::write(&path, format!("---\n{bom}{yaml}\n---\nBody")).unwrap();
+        let error = grants.load().unwrap_err().to_string();
+        assert!(
+            error.contains("block scalar header comment requires whitespace"),
+            "{error}"
+        );
+    }
+
+    std::fs::write(
+        &path,
+        "---\n\u{feff}\u{feff}\"description\": hidden\n---\nBody",
+    )
+    .unwrap();
+    assert_eq!(grants.load().unwrap()[0].description, "Body");
+}
+
+#[test]
+fn combined_yaml_repairs_share_bom_normalized_positions() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("combined.md");
+    let grants = TemplateReadGrants {
+        files: vec![path.clone()],
+    };
+    let yaml = "\u{feff}\"é 🍰\": prefix\nfirst: &item before\ndescription: *item\nsecond: &item |- # spaced\n          \tword\nextra: &other unrelated\nargument-hint: *item";
+    for newline in ["\n", "\r\n", "\r"] {
+        let text = format!("\u{feff}---\n{yaml}\n---\nBody").replace('\n', newline);
+        std::fs::write(&path, text).unwrap();
+        let templates = grants.load().unwrap();
+        assert_eq!(templates[0].description, "before");
+        assert_eq!(templates[0].argument_hint.as_deref(), Some("\tword"));
+
+        let invalid =
+            format!("---\n{yaml}\nother: |1#attached\n \tmore\n---\nBody").replace('\n', newline);
+        std::fs::write(&path, invalid).unwrap();
+        let error = grants.load().unwrap_err().to_string();
+        assert!(
+            error.contains("block scalar header comment requires whitespace"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn bare_root_strings_accept_yaml12_unicode_nonbreaks() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("review.md");
+    let grants = TemplateReadGrants {
+        files: vec![path.clone()],
+    };
+    for separator in ['\u{0085}', '\u{2028}', '\u{2029}'] {
+        for header in ["|", ">-", "\u{feff}&root !!str # prior\n  |+"] {
+            let text = format!("---\n{header}\n\tword\n{separator}extra\n---\nBody\nNext");
+            std::fs::write(&path, text).unwrap();
+            let templates = grants.load().unwrap();
+            assert_eq!(templates[0].description, "Body");
+            assert_eq!(templates[0].argument_hint, None);
+            assert_eq!(templates[0].body, "Body\nNext");
+        }
+    }
+}
+
+#[test]
+fn bare_root_unicode_nonbreak_repair_keeps_yaml_validation() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("review.md");
+    let grants = TemplateReadGrants {
+        files: vec![path.clone()],
+    };
+    for separator in ['\u{0085}', '\u{2028}', '\u{2029}'] {
+        for yaml in [
+            format!("|\n\tword\n{separator}\0x"),
+            format!("|\n\tword\n{separator}\u{000b}x"),
+            format!("|\n\tword\n{separator}extra\n... # real end\nsecond: denied"),
+            format!("!!binary |\n\tword\n{separator}extra"),
+            format!("!example |\n\tword\n{separator}extra"),
+        ] {
+            std::fs::write(&path, format!("---\n{yaml}\n---\nBody")).unwrap();
+            assert!(grants.load().is_err(), "{yaml:?}");
+        }
+
+        let yaml = format!("description: \"A\\u{:04x}B\"", separator as u32);
+        std::fs::write(&path, format!("---\n{yaml}\n---\nBody")).unwrap();
+        assert_eq!(
+            grants.load().unwrap()[0].description,
+            format!("A{separator}B")
+        );
+    }
+}
+
+#[test]
 fn template_metadata_uses_scalar_syntax_and_resolves_anchors() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("review.md");
@@ -922,10 +1042,6 @@ fn deep_tab_recovery_preserves_the_block_end_and_invalid_indent() {
             "at line 3 column 11, while scanning a block scalar at line 1 column 14",
         ),
         (
-            "description: |-\n          \tfirst\nouter:\n  scalar: |\n  \t",
-            "at line 2 column 11, while scanning a block scalar at line 1 column 14",
-        ),
-        (
             "description: |-\n          \tfirst\nx: one\nx: two",
             "duplicate entry with key",
         ),
@@ -954,6 +1070,51 @@ fn equal_indent_whitespace_tabs_match_nested_block_metadata() {
     for newline in ["\n", "\r\n", "\r"] {
         for (yaml, description, hint) in [
             ("outer:\n  value: &a |\n  \t\ndescription: *a", "\t\n", None),
+            (
+                "outer:\n  value: &a |\n  \t\n # note\ndescription: *a",
+                "\t\n",
+                None,
+            ),
+            (
+                "outer:\n  value: &a >-\n  \t\n  # note\n  sibling: yes\ndescription: *a",
+                "\t",
+                None,
+            ),
+            (
+                "outer:\n  value: &a |+\n  \t\n    # note\ndescription: *a",
+                "\t\n  \n",
+                None,
+            ),
+            (
+                "outer:\n  value: &a |-\n  \t\n  description: *a",
+                "\t",
+                None,
+            ),
+            (
+                "outer:\n  value: &a |+\n  \t# note\n  sibling: yes\ndescription: *a",
+                "\t\n",
+                None,
+            ),
+            (
+                "outer:\n  value: &a |\n  \t# note\ndescription: *a",
+                "\t\n",
+                None,
+            ),
+            (
+                "outer:\n  - &a >-\n  \t \t# colon: [fold] é\nargument-hint: *a",
+                "Body",
+                Some("\t \t"),
+            ),
+            (
+                "outer:\n  value: &a |+\n  \t\n  \t  # finish\ndescription: *a",
+                "\t\n\t  \n",
+                None,
+            ),
+            (
+                "outer:\n  value: &a |-\n    \t# literal\ndescription: *a",
+                "\t# literal",
+                None,
+            ),
             (
                 "flow: [\n \t\"literal, @\"\n]\nouter:\n  value: &a |\n  \t\ndescription: *a",
                 "\t\n",
@@ -987,6 +1148,78 @@ fn equal_indent_whitespace_tabs_match_nested_block_metadata() {
 }
 
 #[test]
+fn root_block_scalars_with_unindented_content_load_the_template_body() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("root-block.md");
+    let grants = TemplateReadGrants {
+        files: vec![path.clone()],
+    };
+    for yaml in [
+        "|-\n\ttext",
+        "|-\nplain",
+        "!!str >+\n\nplain\n\tmore",
+        ">+\n\n\ttext\n next",
+        "# header\n&root |\n\t # scalar content\n  more",
+        "|\n\ttext\n...",
+    ] {
+        std::fs::write(&path, format!("---\n{yaml}\n---\nBody")).unwrap();
+        let templates = grants
+            .load()
+            .unwrap_or_else(|err| panic!("{yaml:?}: {err}"));
+        assert_eq!(templates[0].description, "Body", "{yaml:?}");
+        assert_eq!(templates[0].argument_hint, None, "{yaml:?}");
+        assert_eq!(templates[0].body, "Body", "{yaml:?}");
+    }
+
+    std::fs::write(&path, "---\n|\n\ttext\n...\nsecond: document\n---\nBody").unwrap();
+    assert!(grants.load().is_err());
+}
+
+#[test]
+fn mixed_indent_tab_blocks_recover_in_either_order() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("mixed-tabs.md");
+    let grants = TemplateReadGrants {
+        files: vec![path.clone()],
+    };
+    let equal = "outer:\n  value: &a |-\n  \t\ndescription: *a";
+    for indent in [1, 9, 10, 17] {
+        let positive = format!("argument-hint: >-\n{}\tliteral", " ".repeat(indent));
+        for yaml in [
+            format!("{equal}\n{positive}"),
+            format!("{positive}\n{equal}"),
+        ] {
+            std::fs::write(&path, format!("---\n{yaml}\n---\nBody")).unwrap();
+            let templates = grants
+                .load()
+                .unwrap_or_else(|err| panic!("{yaml:?}: {err}"));
+            assert_eq!(templates[0].description, "\t", "{yaml:?}");
+            assert_eq!(
+                templates[0].argument_hint.as_deref(),
+                Some("\tliteral"),
+                "{yaml:?}"
+            );
+        }
+    }
+
+    std::fs::write(
+        &path,
+        "---\ndescription: |-\n          \tfirst\nouter:\n  scalar: |\n  \t\n---\nBody",
+    )
+    .unwrap();
+    let templates = grants.load().unwrap();
+    assert_eq!(templates[0].description, "\tfirst");
+    assert_eq!(templates[0].argument_hint, None);
+
+    std::fs::write(
+        &path,
+        format!("---\n{equal}\nargument-hint: |\n  \tvalue\nx: 1\nx: 2\n---\nBody"),
+    )
+    .unwrap();
+    assert!(grants.load().is_err());
+}
+
+#[test]
 fn equal_indent_tab_recovery_rejects_invalid_tab_and_control_content() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("equal-tab.md");
@@ -1004,8 +1237,45 @@ fn equal_indent_tab_recovery_rejects_invalid_tab_and_control_content() {
         "outer:\n  value: &a |\n  \t\n\tbad: indented",
         "outer:\n  value: &a |\n  \t\nx: &r [*r]",
         "outer:\n  value: &a |\n  \t\nx: one\nx: two",
+        "description: old\nouter:\n  value: &a |-\n  \t\n  description: *a",
+        "outer:\n  value: &a |-\n  \t\n  sibling: yes\n  later: no\ndescription: *a",
     ] {
         std::fs::write(&path, format!("---\n{yaml}\n---\nBody")).unwrap();
         assert!(grants.load().is_err(), "{yaml:?}");
+    }
+}
+
+#[test]
+fn block_scalar_header_comments_require_a_separator() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("block-comment.md");
+    let grants = TemplateReadGrants {
+        files: vec![path.clone()],
+    };
+    for yaml in [
+        "|1#no-space\n \tword",
+        "description: >-1#no-space\n text",
+        "description: &a !!str |+1#no-space\n text",
+        "description: |#no-space",
+        "\u{feff}|1#hello |1#comment\n \tword",
+    ] {
+        std::fs::write(&path, format!("---\n{yaml}\n---\nBody")).unwrap();
+        let error = grants.load().unwrap_err().to_string();
+        assert!(
+            error.contains("block scalar header comment requires whitespace"),
+            "{yaml:?}: {error}"
+        );
+    }
+    for (yaml, expected) in [
+        ("description: &a !!str |-1 # note\n text", "text"),
+        ("description: >-1\t# note\n text", "text"),
+        ("description: |-\n  |1#literal", "|1#literal"),
+        ("description: \"|1#quoted\"", "|1#quoted"),
+    ] {
+        std::fs::write(&path, format!("---\n{yaml}\n---\nBody")).unwrap();
+        let templates = grants
+            .load()
+            .unwrap_or_else(|error| panic!("{yaml:?}: {error}"));
+        assert_eq!(templates[0].description, expected, "{yaml:?}");
     }
 }

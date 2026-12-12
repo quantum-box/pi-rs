@@ -7,13 +7,25 @@ use std::path::{Component, Path, PathBuf};
 use pi_rs::{Error, Result};
 use serde_json::Value;
 
-use crate::package_filter;
+use crate::package_filter::{self, ResourceLocation};
 use crate::package_manifest::{
     extension_stem_matches, has_resource_fields, is_native_executable, local_startup_manifest,
     manifest_pi, resource_patterns, select_resource_with, validate_resource_patterns,
 };
 
-use crate::package_pattern::{ResourceMatcher, comparable_path, has_extglob, has_path_glob};
+use crate::package_pattern::{
+    ResourceMatcher, comparable_path, has_extglob, has_path_glob, relative_path,
+};
+
+mod prepared;
+mod settings;
+pub use prepared::{PreparedConfiguredPackages, PreparedPackageSlot, prepare_configured_packages};
+pub use settings::{
+    ConfiguredPackageApproval, ConfiguredPackagePlan, ConfiguredPackageSlot,
+    ConfiguredPackageTarget, ExcludedPackageSource, PackageSettingsLayer, PackageSettingsPlan,
+    PackageSettingsScope, PackageSourceExclusion, plan_configured_packages,
+    resolve_local_package_grants,
+};
 
 const MAX_PATHS: usize = 128;
 const MAX_ENTRIES: usize = 10_000;
@@ -150,6 +162,46 @@ pub struct PackageResourceProvenance {
     pub themes: Vec<ResourcePathSelection>,
 }
 
+#[derive(Clone, Copy)]
+struct DiscoveryGrant<'a> {
+    root: &'a PathBuf,
+    filters: Option<&'a PackageResourceFilters>,
+    filter_root: Option<&'a Path>,
+    group: Option<usize>,
+    installed_extensions: Option<&'a [PathBuf]>,
+}
+
+#[derive(Default)]
+struct ResourceVotes {
+    paths: BTreeSet<PathBuf>,
+    package_locations: BTreeSet<(usize, ResourceLocation)>,
+}
+
+impl ResourceVotes {
+    fn record(&mut self, path: &Path, grant: DiscoveryGrant<'_>, kind: Kind) -> bool {
+        let comparable = comparable_path(path);
+        let location = grant.group.map(|group| {
+            let comparable_root = comparable_path(grant.root);
+            let relative = relative_path(path, grant.root, &comparable, &comparable_root);
+            (
+                group,
+                ResourceLocation::from_path(&comparable, relative, kind == Kind::Extension),
+            )
+        });
+        if location
+            .as_ref()
+            .is_some_and(|key| self.package_locations.contains(key))
+            || !self.paths.insert(comparable.into_owned())
+        {
+            return false;
+        }
+        if let Some(location) = location {
+            self.package_locations.insert(location);
+        }
+        true
+    }
+}
+
 impl PackageResourcePaths {
     /// Inspect local package directories in grant order, using the native
     /// manifest precedence. Reads are synchronous. Grants follow symlinks in
@@ -176,7 +228,16 @@ impl PackageResourcePaths {
     /// that selects an equal path supplies its provenance. Path equality does
     /// not resolve symlinks.
     pub fn discover_with_provenance(directories: &[PathBuf]) -> Result<PackageResourceProvenance> {
-        Self::discover_grants(directories.iter().map(|directory| (directory, None)), None)
+        Self::discover_grants(
+            directories.iter().map(|root| DiscoveryGrant {
+                root,
+                filters: None,
+                filter_root: None,
+                group: None,
+                installed_extensions: None,
+            }),
+            None,
+        )
     }
 
     /// Discover manifest-selected resources and apply the same per-package
@@ -187,22 +248,43 @@ impl PackageResourcePaths {
     /// project delta before its user declaration.
     ///
     /// An optional host-supplied home directory resolves home-relative filter
-    /// paths. Matching never opens paths named by filters. Executable
+    /// paths. Absolute filters also try a safe lexical spelling of the candidate.
+    /// Matching never opens paths named by filters. Executable
     /// discovery does not authorize loading an extension.
     pub fn discover_filtered_with_provenance(
         grants: &[PackageReadGrant],
         home: Option<&Path>,
     ) -> Result<PackageResourceProvenance> {
         Self::discover_grants(
-            grants
-                .iter()
-                .map(|grant| (&grant.directory, Some(&grant.filters))),
+            grants.iter().map(|grant| DiscoveryGrant {
+                root: &grant.directory,
+                filters: Some(&grant.filters),
+                filter_root: None,
+                group: None,
+                installed_extensions: None,
+            }),
+            home,
+        )
+    }
+
+    pub(crate) fn discover_prepared_with_provenance(
+        prepared: &PreparedConfiguredPackages,
+        home: Option<&Path>,
+    ) -> Result<PackageResourceProvenance> {
+        Self::discover_grants(
+            prepared.slots.iter().map(|slot| DiscoveryGrant {
+                root: &slot.grant.directory,
+                filters: Some(&slot.grant.filters),
+                filter_root: slot.filter_root.as_deref(),
+                group: Some(slot.group),
+                installed_extensions: slot.extension_candidates.as_deref(),
+            }),
             home,
         )
     }
 
     fn discover_grants<'a>(
-        grants: impl ExactSizeIterator<Item = (&'a PathBuf, Option<&'a PackageResourceFilters>)> + Clone,
+        grants: impl ExactSizeIterator<Item = DiscoveryGrant<'a>> + Clone,
         home: Option<&Path>,
     ) -> Result<PackageResourceProvenance> {
         if grants.len() > MAX_PATHS {
@@ -211,17 +293,36 @@ impl PackageResourcePaths {
         if let Some(home) = home {
             validate_directory_path(home, "package filter home")?;
         }
-        for (directory, filters) in grants.clone() {
-            validate_directory_path(directory, "package grant")?;
-            if let Some(filters) = filters {
+        for grant in grants.clone() {
+            validate_directory_path(grant.root, "package grant")?;
+            if let Some(root) = grant.filter_root {
+                validate_directory_path(root, "package filter root")?;
+            }
+            if let Some(filters) = grant.filters {
                 filters.validate()?;
+            }
+            if let Some(extensions) = grant.installed_extensions {
+                if extensions.len() > MAX_ENTRIES {
+                    return Err(Error::Config(
+                        "too many package extension candidates".into(),
+                    ));
+                }
+                for path in extensions {
+                    validate_directory_path(path, "installed package executable")?;
+                }
             }
         }
         let mut paths = PackageResourceProvenance::default();
         let mut examined = 0;
-        let mut decided: [BTreeSet<PathBuf>; 4] = Default::default();
+        let mut decided: [ResourceVotes; 4] = Default::default();
         let mut packages = BTreeMap::new();
-        for (root, filters) in grants {
+        for grant in grants {
+            let DiscoveryGrant {
+                root,
+                filters,
+                installed_extensions,
+                ..
+            } = grant;
             let can_select = |kind| {
                 filters.is_none_or(|filters| {
                     filters.autoload
@@ -244,7 +345,7 @@ impl PackageResourcePaths {
                         )));
                     }
                     let (manifest, _) = local_startup_manifest(root)?;
-                    entry.insert((manifest, BTreeMap::new()))
+                    entry.insert((manifest, BTreeMap::<Kind, Vec<PathBuf>>::new()))
                 }
             };
             let pi = manifest_pi(manifest)?;
@@ -262,36 +363,39 @@ impl PackageResourcePaths {
                     continue;
                 }
                 let name = kind.directory();
-                let candidates = match cached_paths.entry(kind) {
-                    Entry::Occupied(entry) => entry.into_mut(),
-                    Entry::Vacant(entry) => {
-                        let patterns = if explicit {
-                            resource_patterns(pi, name)?
-                        } else {
-                            vec![name.into()]
-                        };
-                        entry.insert(discover_kind(
-                            root,
-                            kind,
-                            &patterns,
-                            explicit,
-                            &mut examined,
-                        )?)
-                    }
-                };
+                let candidates: &[PathBuf] =
+                    if let (Kind::Extension, Some(paths)) = (kind, installed_extensions) {
+                        paths
+                    } else {
+                        match cached_paths.entry(kind) {
+                            Entry::Occupied(entry) => entry.into_mut(),
+                            Entry::Vacant(entry) => {
+                                let patterns = if explicit {
+                                    resource_patterns(pi, name)?
+                                } else {
+                                    vec![name.into()]
+                                };
+                                entry.insert(discover_kind(
+                                    root,
+                                    kind,
+                                    &patterns,
+                                    explicit,
+                                    &mut examined,
+                                )?)
+                            }
+                        }
+                    };
                 let states = package_filter::states(
                     candidates,
                     filters.and_then(|filters| filters.patterns(kind)),
                     filters.is_none_or(|filters| filters.autoload),
                     |path, pattern, exact| {
-                        package_filter::matches_setting(path, root, pattern, exact, || {
-                            home.map(Path::to_owned)
-                        })
+                        matches_setting_filter(path, grant, pattern, exact, home)
                     },
                 )?;
                 for (index, enabled) in states {
                     let path = &candidates[index];
-                    if decided.insert(comparable_path(path).into_owned()) && enabled {
+                    if decided.record(path, grant, kind) && enabled {
                         if output.len() == MAX_PATHS {
                             return Err(Error::Config(format!("too many package {name}")));
                         }
@@ -307,6 +411,53 @@ impl PackageResourcePaths {
         }
         Ok(paths)
     }
+}
+
+fn matches_setting_filter(
+    path: &Path,
+    grant: DiscoveryGrant<'_>,
+    pattern: &str,
+    exact: bool,
+    home: Option<&Path>,
+) -> Result<bool> {
+    let (pattern, absolute) =
+        package_filter::resolve_filter_pattern(pattern, exact, || home.map(Path::to_owned))?;
+    let matcher = ResourceMatcher::new(&pattern, exact, false);
+    if matcher.matches(path, grant.root) {
+        return Ok(true);
+    }
+    if !absolute {
+        return Ok(false);
+    }
+    if matches_filter_alias(&matcher, path, grant.root) {
+        return Ok(true);
+    }
+    let Some(filter_root) = grant.filter_root else {
+        return Ok(false);
+    };
+    // Match installed files against the approved local root spelling as well.
+    // Receipt binaries outside the resource root keep their actual path.
+    let comparable = comparable_path(path);
+    let comparable_root = comparable_path(grant.root);
+    let candidate = relative_path(path, grant.root, &comparable, &comparable_root);
+    Ok(candidate.is_some_and(|relative| {
+        let alias = filter_root.join(relative);
+        matcher.matches(&alias, filter_root) || matches_filter_alias(&matcher, &alias, filter_root)
+    }))
+}
+
+fn matches_filter_alias(matcher: &ResourceMatcher<'_>, path: &Path, root: &Path) -> bool {
+    let (Some(lexical_path), Some(lexical_root)) =
+        (settings::lexical_path(path), settings::lexical_path(root))
+    else {
+        return false;
+    };
+    // Only the matcher sees these aliases. Selection retains the original
+    // paths for resource reads and provenance.
+    let alias = package_filter::normalize_filter_path(&lexical_path);
+    let alias_root = package_filter::normalize_filter_path(&lexical_root);
+    (alias.as_os_str() != path.as_os_str() || alias_root.as_os_str() != root.as_os_str())
+        && matcher.matches(&alias, &alias_root)
 }
 
 fn validate_directory_path(path: &Path, description: &str) -> Result<()> {

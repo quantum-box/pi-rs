@@ -9,6 +9,27 @@ use crate::package_pattern::ResourceMatcher;
 #[cfg(windows)]
 use crate::package_pattern::comparable_path;
 
+/// The location compared across installed generations of one package.
+#[doc(hidden)]
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub enum ResourceLocation {
+    WithinPackage(PathBuf),
+    BuiltExecutable(std::ffi::OsString),
+    External(PathBuf),
+}
+
+impl ResourceLocation {
+    pub fn from_path(path: &Path, relative: Option<&Path>, extension: bool) -> Self {
+        match relative {
+            Some(relative) => Self::WithinPackage(relative.to_path_buf()),
+            None if extension => {
+                Self::BuiltExecutable(path.file_name().unwrap_or(path.as_os_str()).to_os_string())
+            }
+            None => Self::External(path.to_path_buf()),
+        }
+    }
+}
+
 /// Return candidate indices and their enabled state in CLI selection order.
 /// Autoload applies include, exclude, force-include and force-exclude stages in
 /// candidate order. With autoload disabled, only matching candidates are
@@ -97,11 +118,11 @@ pub fn states(
 #[doc(hidden)]
 pub fn normalize_filter_home(home: &Path, suffix: &str) -> PathBuf {
     // Node's path.join does not let a later absolute component replace home.
-    let joined = if home.as_os_str().is_empty() {
-        suffix.to_owned()
-    } else {
-        format!("{}/{suffix}", home.to_string_lossy())
-    };
+    let mut joined = home.as_os_str().to_owned();
+    if !joined.is_empty() {
+        joined.push("/");
+    }
+    joined.push(suffix);
     normalize_filter_path(Path::new(&joined))
 }
 
@@ -146,6 +167,15 @@ pub fn matches_resource(
     directory_roots: bool,
     home: impl FnOnce() -> Option<PathBuf>,
 ) -> Result<bool> {
+    let (pattern, _) = resolve_filter_pattern(pattern, exact, home)?;
+    Ok(ResourceMatcher::new(&pattern, exact, directory_roots).matches(path, root))
+}
+
+pub(crate) fn resolve_filter_pattern(
+    pattern: &str,
+    exact: bool,
+    home: impl FnOnce() -> Option<PathBuf>,
+) -> Result<(String, bool)> {
     // Upstream removes one leading ./ or .\ from exact overrides before
     // expanding a tilde or converting a file URL.
     let pattern = if exact {
@@ -179,16 +209,16 @@ pub fn matches_resource(
         None
     };
     let pattern = expanded.as_deref().unwrap_or_else(|| Path::new(pattern));
+    let absolute = pattern.is_absolute();
     // Match the candidate's Windows spelling without reinterpreting globs or
     // dropping a verbatim prefix that is needed to preserve path semantics.
     #[cfg(windows)]
-    let pattern = if exact && pattern.is_absolute() {
+    let pattern = if exact && absolute {
         comparable_path(pattern)
     } else {
         std::borrow::Cow::Borrowed(pattern)
     };
-    let pattern = pattern.to_string_lossy().replace('\\', "/");
-    Ok(ResourceMatcher::new(&pattern, exact, directory_roots).matches(path, root))
+    Ok((pattern.to_string_lossy().replace('\\', "/"), absolute))
 }
 
 #[cfg(all(test, windows))]

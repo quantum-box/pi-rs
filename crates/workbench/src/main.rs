@@ -37,6 +37,7 @@ mod codex_auth;
 mod config;
 mod copilot_auth;
 mod extension_ui;
+mod google_ai_ultra_auth;
 mod http_proxy;
 mod image_policy;
 mod interactive;
@@ -692,6 +693,9 @@ impl Cli {
         provider: &Provider,
         endpoint: &str,
     ) -> Option<model_auth::Credential> {
+        if provider.is_google_ai_ultra() {
+            return self.configured_model_credential(provider, endpoint);
+        }
         self.model_override_token(provider, endpoint)
             .map(model_auth::Credential::Literal)
             .or_else(|| self.configured_model_credential(provider, endpoint))
@@ -711,6 +715,12 @@ impl Cli {
         provider: &Provider,
         endpoint: &str,
     ) -> Option<model_auth::Credential> {
+        if provider.is_google_ai_ultra() {
+            return (profiles.google_ai_ultra_enabled() && endpoint == provider.default_endpoint())
+                .then(|| self.model_keys.credential(provider, endpoint))
+                .flatten()
+                .cloned();
+        }
         let saved = self.model_keys.credential(provider, endpoint);
         if provider.id() == "llama.cpp"
             && let Some(expected) = profiles.llama_router(endpoint)
@@ -818,6 +828,12 @@ impl Cli {
         Option<model_auth::Credential>,
         model_profiles::RequestHeaders,
     ) {
+        if provider.is_google_ai_ultra() {
+            return (
+                self.configured_model_credential_for_profiles(profiles, provider, endpoint),
+                model_profiles::RequestHeaders::default(),
+            );
+        }
         let inline = self.model_override_token(provider, endpoint);
         let env = inline
             .is_none()
@@ -860,6 +876,23 @@ impl Cli {
             || provider.adapter(),
             |model| self.model_profiles.model_adapter(provider, model),
         );
+        let direct = if provider.is_google_ai_ultra() {
+            self.model_profiles.check_google_ai_ultra_configuration()?;
+            provider.check_google_ai_ultra_route(adapter, endpoint)?;
+            if self.model_override_token(provider, endpoint).is_some() {
+                return Err(Error::Config(
+                    "Google AI Ultra requires account sign-in. Omit the model key override.".into(),
+                ));
+            }
+            if let Some(model) = model.filter(|model| !model.is_empty())
+                && !self.model_profiles.has_model_definition(provider, model)
+            {
+                return Err(Error::Config("unknown Google AI Ultra model".into()));
+            }
+            true
+        } else {
+            direct
+        };
         let (credential, settings) =
             self.model_request_authorization(&self.model_profiles, provider, endpoint, model);
         let client = if model.is_some_and(str::is_empty)
@@ -2030,7 +2063,7 @@ enum Command {
     },
     /// Sign in with OAuth and save an endpoint-bound credential.
     Login {
-        #[arg(value_parser = ["radius", "openrouter", "openai-chatgpt", "openai-codex", "github-copilot", "kimi-coding", "xai", "anthropic"])]
+        #[arg(value_parser = ["radius", "openrouter", "openai-chatgpt", "openai-codex", "github-copilot", "kimi-coding", "xai", "anthropic", pi_rs::google::AI_ULTRA_PROVIDER_ID])]
         provider: String,
         #[arg(long)]
         device_code: bool,
@@ -2052,7 +2085,7 @@ enum Command {
     },
     /// Remove a saved provider credential.
     Logout {
-        #[arg(value_parser = ["radius", "openrouter", "openai-chatgpt", "openai-codex", "github-copilot", "kimi-coding", "xai", "anthropic"])]
+        #[arg(value_parser = ["radius", "openrouter", "openai-chatgpt", "openai-codex", "github-copilot", "kimi-coding", "xai", "anthropic", pi_rs::google::AI_ULTRA_PROVIDER_ID])]
         provider: String,
     },
     Run {
@@ -2482,6 +2515,17 @@ async fn run_cli(
             .unwrap_or_default();
         let inline = args.api_key.is_some() || std::env::var_os("PI_RS_MODEL_TOKEN").is_some();
         let managed_worker = matches!(args.command, Some(Command::Serve));
+        if !args.model_profiles.google_ai_ultra_enabled()
+            && (args.provider_argument.as_deref().is_some_and(|name| {
+                name.eq_ignore_ascii_case(pi_rs::google::AI_ULTRA_PROVIDER_ID)
+            }) || (args.model_explicit
+                && args.provider_argument.is_none()
+                && args.model.split_once('/').is_some_and(|(name, _)| {
+                    name.eq_ignore_ascii_case(pi_rs::google::AI_ULTRA_PROVIDER_ID)
+                })))
+        {
+            return Err(google_ai_ultra_auth::setup_error());
+        }
         if catalog_fallback && !managed_worker {
             if !explicit_endpoint && inline {
                 return Err(Error::Config(
@@ -3097,6 +3141,9 @@ async fn execute(
                     "--enterprise-url requires github-copilot".into(),
                 ));
             }
+            if provider == pi_rs::google::AI_ULTRA_PROVIDER_ID {
+                args.model_profiles.check_google_ai_ultra_configuration()?;
+            }
             let login = auth_login::oauth(
                 &args.settings,
                 provider,
@@ -3123,6 +3170,8 @@ async fn execute(
                 xai_auth::logout().await?
             } else if provider == "kimi-coding" {
                 kimi_auth::logout().await?
+            } else if provider == pi_rs::google::AI_ULTRA_PROVIDER_ID {
+                model_auth::remove(&Provider::google_ai_ultra())?
             } else if matches!(
                 provider.as_str(),
                 "openrouter" | "anthropic" | "github-copilot" | "openai-codex"

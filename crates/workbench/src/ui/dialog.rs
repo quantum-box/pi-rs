@@ -1,5 +1,6 @@
 //! Native extension dialogs use the same editor and keybindings as the prompt.
 use super::{
+    cell_width::text_width,
     editor::Editor,
     keys::{self, Keys},
     render::{Line, Span, wrap},
@@ -9,7 +10,6 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use pi_rs::{Error, Result, UiRequest, UiResponse};
 use std::borrow::Cow;
 use std::cell::Cell;
-use unicode_width::UnicodeWidthStr;
 use uuid::Uuid;
 
 pub struct Dialog {
@@ -23,6 +23,7 @@ pub struct Dialog {
     error_pages: Cell<usize>,
     external_error: Option<String>,
     masked: bool,
+    details: Option<String>,
 }
 impl Dialog {
     pub fn validate_keys(request: &UiRequest) -> Result<()> {
@@ -68,19 +69,25 @@ impl Dialog {
             error_pages: Cell::new(1),
             external_error: None,
             masked: false,
+            details: None,
         }
     }
     pub fn secret(title: String) -> Self {
+        Self::masked_input(title, "Paste or enter your API key", None)
+    }
+
+    pub fn masked_input(title: String, placeholder: &str, details: Option<String>) -> Self {
         let mut dialog = Self::new(
             Uuid::new_v4(),
             UiRequest::Input {
                 title,
-                placeholder: Some("Paste or enter your API key".into()),
+                placeholder: Some(placeholder.into()),
                 initial_value: None,
                 timeout: None,
             },
         );
         dialog.masked = true;
+        dialog.details = details;
         dialog
     }
 
@@ -289,6 +296,17 @@ impl Dialog {
                 .clamp(1, 4),
         )
     }
+    fn details(&self, width: usize, height: usize, color: crossterm::style::Color) -> Vec<Line> {
+        self.details.as_ref().map_or_else(Vec::new, |details| {
+            let maximum = height.saturating_sub(
+                self.heading_height(width, height) + 2 + usize::from(self.external_error.is_some()),
+            );
+            wrap(&[Span::new(details, color)], width)
+                .into_iter()
+                .take(maximum)
+                .collect()
+        })
+    }
     pub fn cursor(&self, width: usize, height: usize) -> Option<(usize, usize)> {
         if !matches!(
             self.request,
@@ -304,10 +322,13 @@ impl Dialog {
             )],
             width,
         );
-        let heading_height = self.heading_height(width, height);
+        let before_input = self.heading_height(width, height)
+            + self
+                .details(width, height, crossterm::style::Color::Reset)
+                .len();
         let offset = prefix.len().saturating_sub(
             height
-                .saturating_sub(heading_height + 1 + usize::from(self.external_error.is_some()))
+                .saturating_sub(before_input + 1 + usize::from(self.external_error.is_some()))
                 .max(1),
         );
         let column = prefix
@@ -315,12 +336,12 @@ impl Dialog {
             .map_or(0, |line| {
                 line.spans
                     .iter()
-                    .map(|span| UnicodeWidthStr::width(span.text.as_str()))
+                    .map(|span| text_width(&span.text))
                     .sum::<usize>()
             })
             .min(width.saturating_sub(1));
         Some((
-            heading_height + prefix.len().saturating_sub(1).saturating_sub(offset),
+            before_input + prefix.len().saturating_sub(1).saturating_sub(offset),
             column,
         ))
     }
@@ -340,6 +361,7 @@ impl Dialog {
             .skip(start)
             .take(heading_height)
             .collect();
+        lines.extend(self.details(width, height, theme.color("text")));
         let available = height
             .saturating_sub(lines.len() + 1 + usize::from(self.external_error.is_some()))
             .max(1);

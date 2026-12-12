@@ -6,7 +6,9 @@
 
 use std::collections::HashMap;
 
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_segmentation::UnicodeSegmentation;
+
+use super::cell_width::grapheme_width;
 
 pub(super) struct MermaidArt {
     pub styled_lines: Vec<Vec<(String, Cls)>>,
@@ -32,8 +34,8 @@ const MAX_GROUPS: usize = 24;
 const MAX_GROUP_DEPTH: usize = 6;
 const MAX_CANVAS_CELLS: usize = 1 << 21;
 
-fn char_width(c: char) -> usize {
-    UnicodeWidthChar::width(c).unwrap_or(0)
+pub(super) fn label_width(text: &str) -> usize {
+    text.graphemes(true).map(grapheme_width).sum()
 }
 
 #[derive(Clone, Copy)]
@@ -1480,6 +1482,8 @@ struct Canvas {
     w: usize,
     h: usize,
     ch: Vec<char>,
+    // Keep the common one-scalar cell compact within the canvas budget.
+    tails: HashMap<usize, Box<str>>,
     cls: Vec<Cls>,
     mask: Vec<u8>,
     style: Vec<u8>,
@@ -1494,6 +1498,7 @@ impl Canvas {
             w,
             h,
             ch: vec![' '; n],
+            tails: HashMap::new(),
             cls: vec![Cls::Empty; n],
             mask: vec![0; n],
             style: vec![0; n],
@@ -1514,8 +1519,38 @@ impl Canvas {
         if let Some(ch) = self.ch.get_mut(i) {
             *ch = c;
         }
+        if !self.tails.is_empty() {
+            self.tails.remove(&i);
+        }
         if let Some(cl) = self.cls.get_mut(i) {
             *cl = cls;
+        }
+    }
+
+    fn set_cluster(&mut self, x: usize, y: usize, glyph: &str, width: usize, cls: Cls) {
+        if width == 0 || x + width > self.w || y >= self.h {
+            return;
+        }
+        let mut chars = glyph.chars();
+        let first = chars.next().expect("nonempty grapheme");
+        self.set(x, y, first, cls);
+        let tail = chars.as_str();
+        if !tail.is_empty() {
+            self.tails.insert(self.idx(x, y), tail.into());
+        }
+        for column in x + 1..x + width {
+            self.set(column, y, CONT, cls);
+        }
+    }
+
+    fn swap_cells(&mut self, a: usize, b: usize) {
+        self.ch.swap(a, b);
+        self.cls.swap(a, b);
+        if !self.tails.is_empty() {
+            let left = self.tails.remove(&a);
+            let right = self.tails.remove(&b);
+            self.tails.extend(left.map(|tail| (b, tail)));
+            self.tails.extend(right.map(|tail| (a, tail)));
         }
     }
 
@@ -1558,11 +1593,9 @@ impl Canvas {
                 let Some(&style) = sub.style.get(si) else {
                     continue;
                 };
-                if let Some(dch) = self.ch.get_mut(di) {
-                    *dch = ch;
-                }
-                if let Some(dcl) = self.cls.get_mut(di) {
-                    *dcl = cls;
+                self.set(x, y, ch, cls);
+                if let Some(tail) = sub.tails.get(&si) {
+                    self.tails.insert(di, tail.clone());
                 }
                 if let Some(dst) = self.style.get_mut(di) {
                     *dst = style;
@@ -1643,8 +1676,7 @@ impl Canvas {
             let y2 = self.h - 1 - y;
             for x in 0..self.w {
                 let (i, j) = (self.idx(x, y), self.idx(x, y2));
-                self.ch.swap(i, j);
-                self.cls.swap(i, j);
+                self.swap_cells(i, j);
             }
         }
         for c in self.ch.iter_mut() {
@@ -1659,8 +1691,7 @@ impl Canvas {
             for x in 0..self.w / 2 {
                 let x2 = self.w - 1 - x;
                 let (i, j) = (self.idx(x, y), self.idx(x2, y));
-                self.ch.swap(i, j);
-                self.cls.swap(i, j);
+                self.swap_cells(i, j);
             }
         }
         for c in self.ch.iter_mut() {
@@ -1678,8 +1709,8 @@ impl Canvas {
                         x += 1;
                     }
                     let end = self.idx(x, y);
-                    if let Some(run) = self.ch.get_mut(start..end) {
-                        run.reverse();
+                    for i in 0..(end - start) / 2 {
+                        self.swap_cells(start + i, end - 1 - i);
                     }
                 } else {
                     x += 1;
@@ -1723,6 +1754,10 @@ impl Canvas {
                 }
                 run_cls = cls;
                 run.push(c);
+                if let Some(tail) = self.tails.get(&i) {
+                    plain_row.push_str(tail);
+                    run.push_str(tail);
+                }
             }
             if !run.is_empty() {
                 spans.push((run, run_cls));
@@ -1900,14 +1935,14 @@ fn layout_canvas(
         .zip(wrapped.iter())
         .map(|((extra, node), wrap)| match extra {
             NodeExtra::Frame(sub) => {
-                let title_w = fit_label(&node.label, WRAP_WIDTH).width();
+                let title_w = label_width(&fit_label(&node.label, WRAP_WIDTH));
                 (sub.w + 2).max(title_w + 4)
             }
             NodeExtra::Compartments(sections) => {
                 sections
                     .iter()
                     .flatten()
-                    .map(|l| l.width())
+                    .map(|line| label_width(line))
                     .max()
                     .unwrap_or(1)
                     .max(1)
@@ -1915,7 +1950,13 @@ fn layout_canvas(
                     + 2
             }
             NodeExtra::Plain => {
-                wrap.iter().map(|l| l.width()).max().unwrap_or(1).max(1) + 2 * PAD + 2
+                wrap.iter()
+                    .map(|line| label_width(line))
+                    .max()
+                    .unwrap_or(1)
+                    .max(1)
+                    + 2 * PAD
+                    + 2
             }
         })
         .collect();
@@ -1942,7 +1983,7 @@ fn layout_canvas(
             if let Some(l) = &e.label
                 && let Some(w) = self_label_w.get_mut(e.from)
             {
-                *w = (*w).max(l.width().min(MAX_LABEL));
+                *w = (*w).max(label_width(l).min(MAX_LABEL));
             }
         }
     }
@@ -2260,7 +2301,7 @@ fn draw_class_box(canvas: &mut Canvas, p: &Placed, sections: &[Vec<String>]) {
         for line in section {
             let text = fit_label(line, inner);
             let tx = if si == 0 {
-                p.x + 1 + PAD + inner.saturating_sub(text.width()) / 2
+                p.x + 1 + PAD + inner.saturating_sub(label_width(&text)) / 2
             } else {
                 p.x + 1 + PAD
             };
@@ -2451,7 +2492,7 @@ fn place_td(
             continue;
         }
         if let Some(label) = &e.label {
-            let lw = label.width().min(MAX_LABEL);
+            let lw = label_width(label).min(MAX_LABEL);
             let adjacent = ranks
                 .get(e.to)
                 .zip(ranks.get(e.from))
@@ -2517,7 +2558,7 @@ fn place_lr(
                     .zip(ranks.get(e.from))
                     .is_some_and(|(&rt, &rf)| rt == rf + 1)
         })
-        .filter_map(|e| e.label.as_ref().map(|l| l.width().min(MAX_LABEL)))
+        .filter_map(|e| e.label.as_ref().map(|l| label_width(l).min(MAX_LABEL)))
         .max()
         .unwrap_or(0);
     let base_gap = (GAP_X + 1).max(max_label + 3);
@@ -2962,31 +3003,34 @@ fn relax_rank(nodes: &[usize], neigh: &[Vec<usize>], pos: &mut [f64], size: &[us
 
 fn wrap_label(label: &str, width: usize, max_lines: usize) -> Vec<String> {
     let width = width.max(1);
-    let char_w = |c: char| char_width(c).max(1);
     let mut lines: Vec<String> = Vec::new();
     let mut cur = String::new();
     let mut cur_w = 0usize;
     for word in label.split_whitespace() {
-        let ww = word.width();
+        let ww = label_width(word);
         if ww > width {
             if !cur.is_empty() {
                 lines.push(std::mem::take(&mut cur));
             }
             let mut chunk = String::new();
             let mut chunk_w = 0usize;
-            for ch in word.chars() {
-                let cw = char_w(ch);
+            for glyph in word.graphemes(true) {
+                let cw = grapheme_width(glyph);
                 if chunk_w + cw > width && !chunk.is_empty() {
                     // Prefer breaking after the last identifier boundary so a long token is not sliced mid-segment; fall back to a per-char break
-                    let carry = match chunk.rfind(LABEL_BREAK_CHARS) {
-                        Some(p) => chunk.split_off(p + 1),
+                    let carry = match chunk
+                        .grapheme_indices(true)
+                        .rev()
+                        .find(|(_, glyph)| glyph.starts_with(LABEL_BREAK_CHARS))
+                    {
+                        Some((p, glyph)) => chunk.split_off(p + glyph.len()),
                         None => String::new(),
                     };
                     lines.push(std::mem::take(&mut chunk));
-                    chunk_w = carry.chars().map(char_w).sum();
+                    chunk_w = label_width(&carry);
                     chunk = carry;
                 }
-                chunk.push(ch);
+                chunk.push_str(glyph);
                 chunk_w += cw;
             }
             cur = chunk;
@@ -3016,12 +3060,12 @@ fn wrap_label(label: &str, width: usize, max_lines: usize) -> Vec<String> {
             let target = width.saturating_sub(1).max(1);
             let mut s = String::new();
             let mut sw = 0usize;
-            for ch in last.chars() {
-                let cw = char_w(ch);
+            for glyph in last.graphemes(true) {
+                let cw = grapheme_width(glyph);
                 if sw + cw > target {
                     break;
                 }
-                s.push(ch);
+                s.push_str(glyph);
                 sw += cw;
             }
             s.push('…');
@@ -3032,17 +3076,17 @@ fn wrap_label(label: &str, width: usize, max_lines: usize) -> Vec<String> {
 }
 
 fn fit_label(label: &str, inner: usize) -> String {
-    if label.width() <= inner {
+    if label_width(label) <= inner {
         return label.to_string();
     }
     let mut out = String::new();
     let mut used = 0usize;
-    for c in label.chars() {
-        let cw = char_width(c);
+    for glyph in label.graphemes(true) {
+        let cw = grapheme_width(glyph);
         if used + cw + 1 > inner {
             break;
         }
-        out.push(c);
+        out.push_str(glyph);
         used += cw;
     }
     out.push('…');
@@ -3085,17 +3129,12 @@ fn draw_box(canvas: &mut Canvas, p: &Placed, lines: &[String], shape: Shape) {
     for (li, line) in lines.iter().enumerate() {
         let row = y + 1 + li;
         let text = fit_label(line, inner);
-        let tw = text.width();
-        let text_x = x + 1 + PAD + inner.saturating_sub(tw) / 2;
+        let text_x = x + 1 + PAD + inner.saturating_sub(label_width(&text)) / 2;
         let mut cur = text_x;
-        for c in text.chars() {
-            let cw = char_width(c).max(1);
-            canvas.set(cur, row, c, Cls::Text);
-            // Wide glyphs (CJK, emoji) own a second column; mark it as a continuation so the line builder doesn't emit a stray space
-            for k in 1..cw {
-                canvas.set(cur + k, row, CONT, Cls::Text);
-            }
-            cur += cw;
+        for glyph in text.graphemes(true) {
+            let cells = grapheme_width(glyph);
+            canvas.set_cluster(cur, row, glyph, cells, Cls::Text);
+            cur += cells;
         }
     }
 }
@@ -3200,7 +3239,7 @@ fn route_back(canvas: &mut Canvas, from: &Placed, to: &Placed, edge: &Edge, lane
             canvas,
             label,
             tyc.saturating_sub(1),
-            lane_x.saturating_sub(label.width() + 1),
+            lane_x.saturating_sub(label_width(label) + 1),
         );
     }
 }
@@ -3265,8 +3304,8 @@ fn place_label(canvas: &mut Canvas, label: &str, row: usize, start_x: usize) {
     }
     let text = fit_label(label, MAX_LABEL);
     let mut x = start_x;
-    for c in text.chars() {
-        let cw = char_width(c).max(1);
+    for glyph in text.graphemes(true) {
+        let cw = grapheme_width(glyph);
         if x + cw > canvas.w {
             break;
         }
@@ -3279,10 +3318,7 @@ fn place_label(canvas: &mut Canvas, label: &str, row: usize, start_x: usize) {
         if blocked {
             break;
         }
-        canvas.set(x, row, c, Cls::EdgeLabel);
-        for k in 1..cw {
-            canvas.set(x + k, row, CONT, Cls::EdgeLabel);
-        }
+        canvas.set_cluster(x, row, glyph, cw, Cls::EdgeLabel);
         x += cw;
     }
 }
@@ -3645,11 +3681,11 @@ fn layout_sequence(seq: &Sequence, max_width: Option<usize>) -> Result<MermaidAr
         .collect();
     let box_w: Vec<usize> = labels
         .iter()
-        .map(|l| l.width().max(1) + 2 * PAD + 2)
+        .map(|l| label_width(l).max(1) + 2 * PAD + 2)
         .collect();
     let box_h = 3usize;
 
-    let item_text_w = |text: &Option<String>| text.as_deref().map(|t| t.width()).unwrap_or(0);
+    let item_text_w = |text: &Option<String>| text.as_deref().map(label_width).unwrap_or(0);
 
     let mut gaps: Vec<usize> = (0..n.saturating_sub(1))
         .filter_map(|i| {
@@ -3670,7 +3706,7 @@ fn layout_sequence(seq: &Sequence, max_width: Option<usize>) -> Result<MermaidAr
                 }
             }
             SeqItem::Note { anchor, text } => {
-                let tw = text.width();
+                let tw = label_width(text);
                 match *anchor {
                     NoteAnchor::Over(l, r) if l < r => reqs.push((l, r, tw.saturating_sub(1))),
                     NoteAnchor::Over(i, _) => {
@@ -3735,12 +3771,12 @@ fn layout_sequence(seq: &Sequence, max_width: Option<usize>) -> Result<MermaidAr
                 }
             }
             SeqItem::Note { anchor, text } => {
-                if let Some((x, w)) = note_geometry(&xs, anchor, text.width()) {
+                if let Some((x, w)) = note_geometry(&xs, anchor, label_width(text)) {
                     canvas_w = canvas_w.max(x + w + 1);
                 }
             }
             SeqItem::Divider { text } => {
-                canvas_w = canvas_w.max(text.width() + 4);
+                canvas_w = canvas_w.max(label_width(text) + 4);
             }
             _ => {}
         }
@@ -3802,7 +3838,7 @@ fn layout_sequence(seq: &Sequence, max_width: Option<usize>) -> Result<MermaidAr
     }
     for (item, &r) in seq.items.iter().zip(&rows) {
         if let SeqItem::Note { anchor, text } = item {
-            let Some((x, w)) = note_geometry(&xs, anchor, text.width()) else {
+            let Some((x, w)) = note_geometry(&xs, anchor, label_width(text)) else {
                 continue;
             };
             let p = Placed {
@@ -3874,7 +3910,7 @@ fn layout_sequence(seq: &Sequence, max_width: Option<usize>) -> Result<MermaidAr
                     if let Some(t) = text {
                         let span = hi - lo - 1;
                         let t = fit_label(t, span.max(1));
-                        let tx = lo + 1 + span.saturating_sub(t.width()) / 2;
+                        let tx = lo + 1 + span.saturating_sub(label_width(&t)) / 2;
                         draw_seq_text(&mut canvas, &t, tx, r, Cls::Text);
                     }
                 }
@@ -3900,17 +3936,16 @@ fn layout_sequence(seq: &Sequence, max_width: Option<usize>) -> Result<MermaidAr
 
 fn draw_seq_text(canvas: &mut Canvas, text: &str, x: usize, y: usize, cls: Cls) {
     let mut cur = x;
-    for c in text.chars() {
-        let cw = char_width(c).max(1);
-        for k in 0..cw {
-            if cur + k < canvas.w && y < canvas.h {
-                let i = canvas.idx(cur + k, y);
-                if let Some(mask) = canvas.mask.get_mut(i) {
-                    *mask = 0;
-                }
-            }
-            canvas.set(cur + k, y, if k == 0 { c } else { CONT }, cls);
+    for glyph in text.graphemes(true) {
+        let cells = grapheme_width(glyph);
+        if cur + cells > canvas.w || y >= canvas.h {
+            break;
         }
-        cur += cw;
+        for column in cur..cur + cells {
+            let i = canvas.idx(column, y);
+            canvas.mask[i] = 0;
+        }
+        canvas.set_cluster(cur, y, glyph, cells, cls);
+        cur += cells;
     }
 }

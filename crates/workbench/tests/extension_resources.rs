@@ -5,10 +5,12 @@ use pi_rs::{
     DiscoveredResources, ExtensionResources, ResourceDiscoveryEvent, ResourceDiscoveryReason,
 };
 use pi_rs_workbench::extension_resources::{
-    ExtensionResourceAccess, ExtensionResourceGrant, ExtensionResourceKind,
-    resolve_extension_resources,
+    ExtensionResourceAccess, ExtensionResourceCandidate, ExtensionResourceGrant,
+    ExtensionResourceKind, resolve_extension_resources,
 };
-use pi_rs_workbench::resource_factory::{ResourceFactory, ResourceReadGrants};
+use pi_rs_workbench::resource_factory::{
+    LoadedResource, LoadedResourceOrigin, ResourceFactory, ResourceReadGrants,
+};
 
 fn discovered(
     extension_id: &str,
@@ -20,6 +22,201 @@ fn discovered(
         source,
         resources,
     }
+}
+
+#[test]
+fn loaded_provenance_reports_the_winning_grant_in_snapshot_order() {
+    use ExtensionResourceAccess::{Directory, File};
+    use ExtensionResourceKind::{PromptTemplate, Skill, Theme};
+    use LoadedResourceOrigin::{Extension, Host};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let write = |relative, text: &str| {
+        let path = root.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, text).unwrap();
+        path
+    };
+    let exact_skill = write("skills/exact/SKILL.md", "---\ndescription: Exact\n---\n");
+    let scanned_skill = write(
+        "skills/scanned/SKILL.md",
+        "---\ndescription: Scanned\n---\n",
+    );
+    let ignored_skill = write("skills/empty/SKILL.md", "");
+    let extension_skill = write("extra/nested/SKILL.md", "---\ndescription: Nested\n---\n");
+    let host_template = write("prompts/host.md", "---\nname: ignored\n---\nBody");
+    let empty_template = write("prompts/empty.md", "");
+    let exact_theme = write("colors/other.json", &theme_json("exact"));
+    let z_theme = write("colors/z.json", &theme_json("last"));
+    let a_theme = write("colors/a.json", &theme_json("first"));
+    let colors = root.join("colors");
+    let host_skills = root.join("skills");
+    let mut host = ResourceReadGrants::default();
+    host.skill_directories.push(host_skills.clone());
+    host.templates.files.push(host_template.clone());
+    let approved = [
+        resource_grant(root, "first", Skill, &exact_skill, File),
+        resource_grant(root, "later", Skill, &exact_skill, File),
+        resource_grant(
+            root,
+            "later",
+            Skill,
+            scanned_skill.parent().unwrap(),
+            Directory,
+        ),
+        resource_grant(root, "first", Skill, &root.join("extra"), Directory),
+        resource_grant(
+            root,
+            "later",
+            Skill,
+            extension_skill.parent().unwrap(),
+            Directory,
+        ),
+        resource_grant(root, "first", PromptTemplate, &host_template, File),
+        resource_grant(
+            root,
+            "first",
+            PromptTemplate,
+            &root.join("prompts"),
+            Directory,
+        ),
+        resource_grant(root, "first", Theme, &exact_theme, File),
+        resource_grant(root, "later", Theme, &colors, Directory),
+    ];
+
+    let factory = ResourceFactory::default();
+    let (snapshot, loaded) = factory
+        .load_with_resource_provenance(&host, &[], &approved)
+        .unwrap();
+    let (combined, directories) = host.with_extension_grants(&[], &approved);
+    assert_eq!(
+        snapshot,
+        factory
+            .load_with_theme_directories(&combined, &directories)
+            .unwrap()
+    );
+    assert!(
+        snapshot
+            .skills
+            .diagnostics
+            .iter()
+            .any(|item| item.path == ignored_skill)
+    );
+    assert!(snapshot.templates[1].body.is_empty());
+    let record = |kind, name: &str, path, origin| LoadedResource {
+        kind,
+        name: name.into(),
+        path,
+        origin,
+    };
+    assert_eq!(
+        loaded,
+        [
+            record(Skill, "exact", exact_skill, Extension(approved[0].clone())),
+            record(
+                Skill,
+                "scanned",
+                scanned_skill,
+                Host {
+                    grant_path: host_skills,
+                    access: Directory
+                }
+            ),
+            record(
+                Skill,
+                "nested",
+                extension_skill,
+                Extension(approved[3].clone())
+            ),
+            record(
+                PromptTemplate,
+                "host",
+                host_template.clone(),
+                Host {
+                    grant_path: host_template,
+                    access: File
+                }
+            ),
+            record(
+                PromptTemplate,
+                "empty",
+                empty_template,
+                Extension(approved[6].clone())
+            ),
+            record(Theme, "exact", exact_theme, Extension(approved[7].clone())),
+            record(Theme, "first", a_theme, Extension(approved[8].clone())),
+            record(Theme, "last", z_theme, Extension(approved[8].clone())),
+        ]
+    );
+}
+
+#[test]
+fn loaded_provenance_keeps_file_only_theme_and_existing_load_errors() {
+    use ExtensionResourceAccess::File;
+    use ExtensionResourceKind::{PromptTemplate, Theme};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let theme = root.join("only.json");
+    fs::write(&theme, theme_json("only")).unwrap();
+    let first = root.join("template.md");
+    let second = root.join("other/template.md");
+    fs::create_dir(second.parent().unwrap()).unwrap();
+    fs::write(&first, "first").unwrap();
+    fs::write(&second, "second").unwrap();
+    let mut host = ResourceReadGrants::default();
+    host.templates.files.push(first);
+    let factory = ResourceFactory::default();
+    let theme_grant = resource_grant(root, "first", Theme, &theme, File);
+    let (_, loaded) = factory
+        .load_with_resource_provenance(&host, &[], std::slice::from_ref(&theme_grant))
+        .unwrap();
+    assert_eq!(
+        loaded[1].origin,
+        LoadedResourceOrigin::Extension(theme_grant)
+    );
+
+    let duplicate = resource_grant(root, "first", PromptTemplate, &second, File);
+    let bad_theme = root.join("invalid.json");
+    fs::write(&bad_theme, "").unwrap();
+    let invalid = resource_grant(root, "first", Theme, &bad_theme, File);
+    for grant in [duplicate, invalid] {
+        let approved = std::slice::from_ref(&grant);
+        let error = factory
+            .load_with_resource_provenance(&host, &[], approved)
+            .unwrap_err();
+        let (combined, directories) = host.with_extension_grants(&[], approved);
+        let legacy_error = factory
+            .load_with_theme_directories(&combined, &directories)
+            .unwrap_err();
+        assert_eq!(error.to_string(), legacy_error.to_string());
+    }
+}
+
+fn resource_grant(
+    root: &Path,
+    id: &str,
+    kind: ExtensionResourceKind,
+    path: &Path,
+    access: ExtensionResourceAccess,
+) -> ExtensionResourceGrant {
+    ExtensionResourceGrant {
+        candidate: ExtensionResourceCandidate {
+            extension_id: id.into(),
+            extension_source: Some(root.join("extensions").join(id)),
+            kind,
+            path: path.to_owned(),
+        },
+        access,
+    }
+}
+
+fn theme_json(name: &str) -> String {
+    let mut theme: serde_json::Value =
+        serde_json::from_str(include_str!("../assets/themes/dark.json")).unwrap();
+    theme["name"] = name.into();
+    theme.to_string()
 }
 
 #[test]

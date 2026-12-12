@@ -6,6 +6,123 @@ the webview does not need to compile pi-rs to WebAssembly. The SDK does not
 automatically install the workbench's tools, load its configuration, or manage
 credentials for an embedding host.
 
+## Installing native packages
+
+`pi_rs_workbench::package_install::install_or_reuse` prepares an exact
+host-approved source in an existing private cache directory. Call it before
+resource discovery with a local directory, a Git URL and full commit, or a
+Cargo crate and exact version from the crates.io source. Use a separate cache
+if the host changes its registry source configuration.
+
+```rust,ignore
+use pi_rs_workbench::package_install::{
+    PackageInstallPermissions, PackageSource, PackageTool, install_or_reuse,
+};
+
+let installed = install_or_reuse(
+    PackageSource::Local(host_approved_directory),
+    &host_package_cache,
+    &PackageInstallPermissions {
+        cargo: Some(PackageTool {
+            program: host_cargo_path,
+            environment: host_tool_environment,
+        }),
+        ..Default::default()
+    },
+).await?;
+```
+
+Git and registry misses require `allow_fetch` and the corresponding approved
+tool. Local Cargo packages use an up-to-date lockfile and remain offline by
+default. Tool programs must use absolute paths. The environment is cleared
+before applying host overrides. Cargo configuration in cache or source
+ancestors requires its exact path in `cargo_ancestor_configs`. Cargo opens
+configuration and build inputs itself after the SDK checks approval. From
+the start of installation until all Cargo processes have stopped, the host
+must use trusted, stable cache and source directories and ancestors. Keep
+other writers from adding or replacing configuration there, and keep
+approved configs and their included files unchanged. Use an isolated
+filesystem environment if the host cannot guarantee this stability.
+
+Hosts can also supply an explicit Cargo home and tool environment, including
+credentials or an SSH command when needed. Build targets and temporary files
+created through the installer use the staged generation. Build scripts and
+tools run with the host's OS permissions. Use OS isolation to impose
+filesystem or network restrictions.
+
+A valid cache receipt is reusable without either tool or fetch approval. Local
+resources stay in their original directory. Choose a new cache to rebuild a
+changed local package. The result exposes the resource root and executable
+candidates for separate host approval. Candidate discovery stays inside the
+approved resource root and staged generation. Installation never runs a candidate,
+writes Pi settings, or reloads a session.
+
+## Configured package installation and reload
+
+Use `plan_configured_packages` when the host wants to read package
+resources using its user and project settings. Pass settings layers that
+the host already read and admitted, its approved local roots, and a
+`ConfiguredPackageApproval` for each exact installation it approves.
+An installation approval binds the original settings source and its scope
+to a native `PackageSource`. The host supplies the resolved full Git commit
+or exact Cargo version when the declaration uses a moving selector.
+
+The planner preserves project precedence and reports excluded declarations.
+A project delta applies to its user base and can mask the same relative file
+or compiled executable across later generations of the same package.
+Both an SSH URL and `git:git@host:team/repo@ref` can select a Git
+package. For the shorthand, pass `git@host:team/repo` as the approval's
+`PackageSource::Git` URL and the resolved commit separately. The package
+identity can group HTTPS, SSH URLs, and home-relative shorthand declarations.
+Absolute shorthand paths keep their own package identity. Installation and
+the cache key keep the approved path spelling. A cache miss for either SSH spelling
+requires the host to supply `GIT_SSH_COMMAND` with the approved Git tool.
+Plan construction reads no files. The next step uses the host's cache and
+tool permissions and asks the host to approve resource reads from each
+installed root, including symlink targets.
+
+```rust,ignore
+let plan = plan_configured_packages(
+    user_settings,
+    approved_project_settings,
+    home.as_deref(),
+    &approved_local_roots,
+    &approved_installations,
+)?;
+let prepared = prepare_configured_packages(
+    &plan,
+    &cache,
+    &tool_permissions,
+    approve_installed_resource_reads,
+).await?;
+let mut replacement = factory.load_with_prepared_package_resource_provenance(
+    &direct_grants,
+    &theme_directories,
+    &approved_extension_grants,
+    &prepared,
+    home.as_deref(),
+)?;
+```
+
+Report `prepared.excluded` to the host before adopting the snapshot. A
+staging error returns no grants. Installations already completed remain
+reusable in the cache. Run the synchronous resource scan off the UI thread.
+The replacement contains a package snapshot and ordered loaded-file records.
+The records identify the winning direct or approved extension grant, or the
+prepared package root that supplied the file. Exact host and extension files
+precede package files, which precede resource directory scans.
+Use `replacement.0.extension_candidates` when selecting the executables the
+host will separately authorize for its registry.
+
+Prepare the registry update from `replacement.0.resources.reload_update`.
+Under the host's session lock, check that the current session identity and
+settings revision match the ones used to prepare the replacement. Pass the
+whole pair as the host state to
+`session.reload_with_host_state(&update, &mut current, &mut replacement)`.
+At acceptance the session swaps the snapshot and its records together.
+Refresh the UI from the installed pair even if lifecycle completion returns
+an error after acceptance.
+
 ## Classifier calls
 
 Install a host-owned `Arc<dyn Classifier>` with `SessionBuilder::classifier`
@@ -152,6 +269,34 @@ cloned catalogs and existing sessions retain their original bindings. Hosts
 needing automatic fallback can provide their own `HistoricalModelResolver`.
 This provider-neutral API does not depend on Tauri or a desktop runtime.
 
+### Offline availability for a model picker
+
+For a host-supplied list of `NativeModelDefinition` values, use
+`ModelClientFactory::catalog_availability` to build an immutable picker snapshot.
+`ready` contains a `ModelCatalog` of clients constructed from the exact
+provider and endpoint bindings in the host's credential snapshot.
+`missing_credentials` lists provider and model IDs in input order for routes without
+an exact binding. Keep the original definitions to display the full list and
+its metadata. The missing status carries only the model identity.
+
+Every definition needs a nonempty provider, model and endpoint, and the
+provider/model pairs must be unique. Bound routes use the usual native
+client validation. A malformed bound route or unsupported credential kind
+returns an error. Construction performs no discovery, provider requests,
+environment configuration, credential fallback, or refresh.
+Use the strict `ModelClientFactory::catalog` method when every route must be bound.
+
+For a granted `models.json` file, use `ModelFileReadGrants::snapshot_availability_with_api_keys`
+with the same route grants and explicit lookup as `snapshot_with_api_keys`.
+Pass an empty key-grant list when using only the factory's host credentials,
+which can include keys supplied by `AuthFileReadGrants`. An exact host binding takes
+precedence over an opted-in file key. The result's `ready` is the ordinary
+`ModelFileSnapshot`, so the catalog retains file metadata, overrides, and
+thinking bindings for ready models. `missing_credentials` contains provider/model IDs
+with no credential after the granted lookup. The status describes local
+configuration. For callers requiring every binding, use the strict
+file load and snapshot methods.
+
 ### Reload saved keys and model routes
 
 Native hosts using the workspace's `pi-rs-workbench` crate can rebuild a live
@@ -234,6 +379,22 @@ session UUID. This includes alternate branches and compacted history. The
 workbench RPC counts Pi-projected message entries and adds usage from its
 native model operations, so message counts and usage totals can differ from
 the SDK snapshot.
+
+## Fork picker
+
+Call `AgentSession::fork_messages()` to get the original text of user messages
+across all branches in journal order. The list includes alternate and compacted
+branches and uses the original text even after a context edit. For messages
+with text and images, the list includes the text. Image-only and empty
+messages are omitted.
+
+Each `ForkMessage` serializes to `{ entryId, text }` for a host picker such
+as a Tauri command. To reopen the selected prompt for editing in a new branch,
+pass `entry_id` and `ForkPosition::Before` to
+`AgentSession::fork_with_hooks`, then put the chosen text in the host editor.
+The caller chooses whether to store the fork in memory or at a host-approved
+path. Listing choices makes no model calls and leaves the source journal
+untouched.
 
 ## Model cycling
 
@@ -342,10 +503,55 @@ precede a user declaration for the same root. An explicit disable masks the
 same package path in later grants. Direct file grants are independent of
 those filters. The optional home directory makes `~/` patterns available.
 
-Use the Tauri Rust backend's blocking worker for file discovery. The host
-resolves or installs package sources and chooses which extension candidates
-to authorize. The returned snapshot and its provenance can be offered to the
-host's reload flow once they have both been validated.
+For configured local directories, pass the loaded settings layers and the
+exact directory roots the host approves. Supply the user agent directory as
+the user base, and the workspace's `.pi` directory as the project base.
+Omit the project layer when the host has not admitted its settings.
+
+```rust,ignore
+use pi_rs_workbench::package_resources::{
+    PackageSettingsLayer, resolve_local_package_grants,
+};
+
+let plan = resolve_local_package_grants(
+    PackageSettingsLayer { base: user_base, packages: &user_packages },
+    admitted_project_layer,
+    approved_home.as_deref(),
+    &approved_package_roots,
+)?;
+let (snapshot, selected) = ResourceFactory::default().load_with_package_filters(
+    &ResourceReadGrants::default(),
+    &[],
+    &plan.grants,
+    approved_home.as_deref(),
+)?;
+```
+
+The planner uses lexical directory identities and returns the host's original
+root spellings. A project declaration takes precedence over its matching user
+declaration. A project delta keeps matching user declarations as fallbacks
+after the project grants. Relative sources use their own layer's base.
+Home-relative sources need the supplied home. Only `file://` invokes native
+file URL conversion, so a Unix directory such as `file:fixtures` remains a
+literal source. Absolute settings filters try the candidate's original spelling
+and then a safe lexical alias. Reads and provenance keep the original path.
+Approval matching and deduplication preserve case on
+Windows for case-sensitive directories. Windows namespace paths that cannot
+be safely expressed in ordinary form require exact spelling and cannot expand
+relative sources.
+
+`plan.excluded` identifies unapproved roots, unsupported sources such as Git,
+Cargo, npm, and built-ins, and home-relative sources without an explicit home.
+Entries carry the layer and zero-based declaration index, so mixed settings
+can still select their approved directories. A missing, non-string, or blank
+source, a malformed local file URL, or invalid filters in a retained
+declaration fail the plan. Bases, home, and approved roots must be absolute
+without parent components.
+
+Planning performs no file reads, environment lookups, or package operations.
+Use a blocking worker for the separate file discovery step. The host handles
+package acquisition, single-file extension inputs, and executable authorization.
+A later plan and load produce a new snapshot for the host's reload flow.
 
 ## Native state and Tauri
 
@@ -513,7 +719,45 @@ The JavaScript browser SDK uses a separate `wasm-bindgen` wrapper around the cor
 session. Its prompt and resume methods return promises for completed answers,
 and its current bindings do not expose this subscription.
 
+## Read the committed input queue
+
+Use `control.queue_snapshot()` from a separate host command while a prompt
+owns the session. The same synchronous call works while idle and inside an
+extension callback. The snapshot includes IDs, text, images and both delivery
+modes in the selected branch's journal order.
+
+Inputs returned by `control.follow_up()` or `control.steer()` can still be
+buffered in the control channel. Wait for their committed queue event when the
+caller needs to see a specific input. A snapshot reads the latest published
+journal state and emits no event. The owned `AgentSession::queue_snapshot()`
+method reads the same state. If a host replaces the entire journal through a
+raw guard, a concurrent read can still see the prior journal's publication
+until the SDK next acquires the restored journal.
+[Pi's queue accessors](https://github.com/earendil-works/pi/blob/8d3d0b452c1f4fabe4bdd277df1a5dc616523fc2/packages/coding-agent/src/core/agent-session.ts#L2657-L2680)
+
+## Automatic retry controls
+
+Keep a clone of `SessionControl` in a Tauri command or another host task to
+read `retry_settings()`, `is_retrying()`, and `retry_attempt()` while a prompt
+owns the session. `is_retrying()` describes the backoff wait.
+`retry_attempt()` returns the one-based model-response retry number during
+backoff and the subsequent request. It returns zero outside a response retry.
+Use `SessionEvent::Retry` from
+`AgentSession::subscribe()` to display the attempt number and result.
+
+`set_auto_retry_enabled(enabled)` keeps the current retry count and delay
+settings. It changes the decision to schedule later retries. Use
+`abort_retry()` to cancel a backoff that is already in progress.
+
 ## Compaction events
+
+Keep a clone of `SessionControl` to read `is_compacting()` while a prompt,
+manual compaction, or tree transition holds the journal. The check covers
+manual and automatic compaction, including summary retries, and tree navigation
+from preparation through the branch switch. It is available without an event
+subscription. The status clears on completion, cancellation, or drop.
+It clears before terminal manual compaction events and before the
+completion callbacks for a tree transition.
 
 Call `AgentSession::subscribe_compaction()` before running a prompt, resuming a
 run, or calling a manual compaction method. It delivers transient
@@ -650,9 +894,11 @@ identities. The host supplies the workspace and approval policy.
 let reported = session.discover_extension_resources(&event).await?;
 let discovered = resolve_extension_resources(&event, &reported, home.as_deref())?;
 let approved = approve_discovered_resources(discovered.candidates);
-let (grants, theme_directories) =
-    direct_grants.with_extension_grants(&direct_theme_directories, &approved);
-let snapshot = factory.load_with_theme_directories(&grants, &theme_directories)?;
+let (snapshot, loaded) = factory.load_with_resource_provenance(
+    &direct_grants,
+    &direct_theme_directories,
+    &approved,
+)?;
 ```
 
 Import `resolve_extension_resources` and the approval types from
@@ -660,15 +906,28 @@ Import `resolve_extension_resources` and the approval types from
 the approval step before any resource is opened. Each approved
 `ExtensionResourceGrant` records a candidate and the file or directory
 access the host selected. Review directory scans and symlink targets using
-the same policy as direct grants. Keep the approved proposals with the
-snapshot if the app displays extension provenance. Use the combined grants
-with the normal package-aware factory when the profile also loads packages.
+the same policy as direct grants.
+
+`loaded` contains each successfully loaded skill, prompt template and theme
+in that order, with the same order as the snapshot within each kind. Each
+entry carries the loaded name and file path plus the host file or directory
+grant, or the approved extension grant with its ID and any source path.
+Exact-file grants come before directory scans. Within each kind and
+access mode, host grants come first. The first grant that selects a path
+supplies its origin. A skill skipped by the loader has no entry. An empty
+template that loads successfully is included. Duplicate-name and validation
+errors still reject the snapshot.
+
+For a profile with prepared configured packages, use
+`load_with_prepared_package_resource_provenance` to include loaded package
+files in the same records. The package path-provenance APIs describe inputs
+to the loaders and executable candidates.
 
 Rebuild approvals from the current discovery result on reload. Prepare the
 replacement snapshot off the UI thread. Under the app's session lock, confirm
 the session and settings revision still match before applying the replacement
-prompt and publishing the snapshot. A failed resource load leaves the
-previous snapshot usable.
+prompt and publishing the snapshot with its loaded-file records. A failed
+resource load leaves the previous snapshot usable.
 
 ## Native HTML export
 

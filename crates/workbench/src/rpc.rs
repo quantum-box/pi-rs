@@ -2222,11 +2222,7 @@ pub(super) fn snapshot_response(
             }
             Ok(result)
         }
-        "get_fork_messages" => {
-            let entries = super::rpc_entries::Entries::new(session);
-            entries.ensure_valid()?;
-            Ok(entries.fork_messages())
-        }
+        "get_fork_messages" => super::rpc_entries::fork_messages(session),
         "get_last_assistant_text" => Ok(session
             .last_assistant_text()
             .map_or_else(|| json!({}), |text| json!({"text":text}))),

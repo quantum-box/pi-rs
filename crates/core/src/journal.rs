@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::{Arc, RwLock, Weak};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -470,6 +471,16 @@ pub struct Record {
     pub event: Event,
 }
 
+/// A user message that a host can select as the starting point for a fork.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForkMessage {
+    /// The source journal ID accepted by the SDK's fork operations.
+    pub entry_id: u64,
+    /// The original user text, with image content omitted.
+    pub text: String,
+}
+
 impl Record {
     /// Whether this record and its metadata encode an SDK thinking-only change.
     pub fn is_sdk_thinking_selection(&self, metadata: &serde_json::Value) -> bool {
@@ -743,7 +754,34 @@ impl SessionStore for ClosedStore {
     }
 }
 
+struct QueueProjection {
+    inputs: Vec<(u64, Arc<crate::QueuedMessage>)>,
+    steering_mode: crate::QueueMode,
+    follow_up_mode: crate::QueueMode,
+}
+
+// Readers clone only the projected pointer under the lock. Copying attachment
+// contents for an owned result does not hold up the journal writer.
+pub(crate) struct PublishedQueue(RwLock<Arc<QueueProjection>>);
+
+impl PublishedQueue {
+    pub(crate) fn snapshot(&self) -> crate::SessionQueueSnapshot {
+        let current = self.0.read().expect("published queue").clone();
+        crate::SessionQueueSnapshot {
+            inputs: current
+                .inputs
+                .iter()
+                .map(|(_, input)| input.as_ref().clone())
+                .collect(),
+            steering_mode: current.steering_mode,
+            follow_up_mode: current.follow_up_mode,
+        }
+    }
+}
+
 pub struct Session {
+    published_queue: Option<Arc<PublishedQueue>>,
+    pub(crate) compaction_status: crate::agent::CompactionStatus,
     auto_compaction: crate::AutoCompactionControl,
     retry: crate::RetryControl,
     pub(crate) live_model: Option<crate::LiveModelControl>,
@@ -768,6 +806,8 @@ impl Session {
     /// independently of the live store.
     pub(crate) fn extension_boundary_snapshot(&self) -> Self {
         Self {
+            published_queue: None,
+            compaction_status: Default::default(),
             auto_compaction: self.auto_compaction.clone(),
             retry: self.retry.clone(),
             live_model: None,
@@ -952,6 +992,8 @@ impl Session {
         let head = validated_head(&records)?;
         restore_imported_compaction_prompts(&mut records);
         let mut session = Self {
+            published_queue: None,
+            compaction_status: Default::default(),
             auto_compaction: crate::AutoCompactionControl::default(),
             retry: crate::RetryControl::default(),
             live_model: None,
@@ -1592,6 +1634,41 @@ impl Session {
 
     pub fn records(&self) -> &[Record] {
         &self.records
+    }
+
+    /// List original, nonempty user text in journal order across all branches.
+    pub fn fork_messages(&self) -> Result<Vec<ForkMessage>> {
+        let conversion_counts = self.validated_pi_conversion_counts()?;
+        let mut converted_through = 0;
+        let mut messages = Vec::new();
+        for record in &self.records {
+            if record.id <= converted_through {
+                continue;
+            }
+            let event = if let Some(&count) = conversion_counts.get(&record.id) {
+                // Use the visible source ID and read its verified native text.
+                // The derived records must not become separate choices.
+                converted_through = record.id + count;
+                if count == 0
+                    || !matches!(&record.event, Event::SourceEntry { entry, .. }
+                        if entry["type"] == "message" && entry["message"]["role"] == "user")
+                {
+                    continue;
+                }
+                &self.records[record.id as usize].event
+            } else {
+                &record.event
+            };
+            if let Event::User { content, .. } | Event::UserWithImages { content, .. } = event
+                && !content.is_empty()
+            {
+                messages.push(ForkMessage {
+                    entry_id: record.id,
+                    text: content.clone(),
+                });
+            }
+        }
+        Ok(messages)
     }
 
     pub fn branch(&self) -> Vec<&Record> {
@@ -2737,6 +2814,42 @@ impl Session {
                 _ => None,
             })
             .collect()
+    }
+
+    pub(crate) fn publish_queue(&mut self) -> Weak<PublishedQueue> {
+        if let Some(queue) = &self.published_queue {
+            return Arc::downgrade(queue);
+        }
+        let queue = Arc::new(PublishedQueue(RwLock::new(Arc::new(
+            self.queue_projection(&[]),
+        ))));
+        let weak = Arc::downgrade(&queue);
+        self.published_queue = Some(queue);
+        weak
+    }
+
+    fn queue_projection(&self, previous: &[(u64, Arc<crate::QueuedMessage>)]) -> QueueProjection {
+        let inputs = self
+            .queued_input_records()
+            .filter_map(|record| {
+                // Branch projections are ordered by journal ID. Reuse copies of
+                // unchanged inputs, especially their potentially large attachments.
+                if let Ok(index) = previous.binary_search_by_key(&record.id, |(id, _)| *id) {
+                    return Some((record.id, previous[index].1.clone()));
+                }
+                let message = match &record.event {
+                    Event::InputQueued { input } => input.clone().into(),
+                    Event::InputQueuedWithImages { input } => input.clone(),
+                    _ => return None,
+                };
+                Some((record.id, Arc::new(message)))
+            })
+            .collect();
+        QueueProjection {
+            inputs,
+            steering_mode: self.queue_mode(crate::InputKind::Steer),
+            follow_up_mode: self.queue_mode(crate::InputKind::FollowUp),
+        }
     }
 
     /// Pending text in steering and follow-up order, without copying attachments.
@@ -4144,11 +4257,34 @@ impl Session {
             self.poisoned = true;
             return Err(err);
         }
+        let queue_changed = self.published_queue.is_some()
+            && (next_head != id
+                || record.parent != Some(self.head)
+                || matches!(
+                    &record.event,
+                    Event::InputQueued { .. }
+                        | Event::InputQueuedWithImages { .. }
+                        | Event::InputQueueCleared { .. }
+                        | Event::QueueModeSelected { .. }
+                        | Event::User {
+                            input_id: Some(_),
+                            ..
+                        }
+                        | Event::UserWithImages {
+                            input_id: Some(_),
+                            ..
+                        }
+                ));
         self.head = next_head;
         if let Some(metadata) = metadata {
             self.record_metadata.insert(id, metadata);
         }
         self.records.push(record);
+        if queue_changed && let Some(queue) = &self.published_queue {
+            let current = queue.0.read().expect("published queue").clone();
+            let updated = self.queue_projection(&current.inputs);
+            *queue.0.write().expect("published queue") = Arc::new(updated);
+        }
         Ok(self.records.last().unwrap())
     }
 }
@@ -7442,6 +7578,11 @@ fn is_ecmascript_whitespace(character: char) -> bool {
         '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' |
         '\u{205f}' | '\u{3000}' | '\u{feff}'
     )
+}
+
+/// Trim the ECMAScript whitespace set used by Pi's JavaScript string operations.
+pub fn trim_ecmascript_whitespace(value: &str) -> &str {
+    value.trim_matches(is_ecmascript_whitespace)
 }
 
 /// Normalize a display name using Pi's line-break and ECMAScript whitespace rules.

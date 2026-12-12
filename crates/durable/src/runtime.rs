@@ -13,6 +13,12 @@ use crate::{
     recovery::{ReplayPolicy, ToolRecovery, UncertainPolicy, recover_tool},
     retry_policy::{Decision, Failure, RetryPolicy, RetryState, StopReason, is_context_overflow},
 };
+pub use durable_store::fork_snapshot_packing::{
+    ForkSnapshotPackingCursor, ForkSnapshotPackingPage,
+};
+pub use durable_store::transcript_packing::{
+    PackingCursor as TranscriptPackingCursor, PackingPage as TranscriptPackingPage,
+};
 use durable_store::{
     Check, Expected, Mutation,
     owner::{OwnedStore, OwnerError},
@@ -927,6 +933,14 @@ pub enum WithdrawResult {
     Settled,
     NotFound,
 }
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct PartialContextProof {
+    request_id: Uuid,
+    generation: Uuid,
+    context_sha256: [u8; 32],
+    submission: Uuid,
+}
+
 /// A persisted interrupted partial, for display only; it is never sent to a model.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AbortedGeneration {
@@ -1447,6 +1461,10 @@ pub struct Conversation {
     pub application_writes: Vec<ApplicationWrite>,
     #[serde(default)]
     pub aborted_generations: Vec<AbortedGeneration>,
+    // New interrupted attempts can be selected for display only while their
+    // exact context is unchanged. Missing legacy proofs are never inferred.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    partial_context_proof: Option<PartialContextProof>,
     #[serde(default)]
     pub resets: Vec<crate::reset::Reset>,
     #[serde(default)]
@@ -2414,6 +2432,60 @@ pub fn conversation_wake(
 }
 
 impl Conversation {
+    fn partial_context_proof(
+        &self,
+        request_id: Uuid,
+        submission: Uuid,
+    ) -> Option<PartialContextProof> {
+        use sha2::{Digest, Sha256};
+        struct HashWriter(Sha256);
+        impl std::io::Write for HashWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.update(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let generation = self.context_generation?;
+        let mut digest = HashWriter(Sha256::new());
+        serde_json::to_writer(&mut digest, &(&self.messages, &self.content_blocks)).ok()?;
+        Some(PartialContextProof {
+            request_id,
+            generation,
+            context_sha256: digest.0.finalize().into(),
+            submission,
+        })
+    }
+
+    fn record_partial_context(&mut self, request_id: Uuid, submission: Option<Uuid>, text: &str) {
+        if !pi_rs_core::trim_ecmascript_whitespace(text).is_empty() {
+            self.partial_context_proof =
+                submission.and_then(|id| self.partial_context_proof(request_id, id));
+        }
+    }
+
+    /// Latest nonempty interrupted output proven to belong to this exact
+    /// context. It is display-only and never becomes a model input message.
+    /// Older records without context proof are not guessed.
+    pub fn latest_proven_interrupted_text(&self) -> Option<&str> {
+        let partial =
+            self.aborted_generations.iter().rev().find(|partial| {
+                !pi_rs_core::trim_ecmascript_whitespace(&partial.text).is_empty()
+            })?;
+        let proof = self.partial_context_proof.as_ref()?;
+        let context = self.partial_context_proof(Uuid::nil(), Uuid::nil())?;
+        if partial.request_id != proof.request_id
+            || partial.submission != Some(proof.submission)
+            || proof.generation != context.generation
+            || proof.context_sha256 != context.context_sha256
+        {
+            return None;
+        }
+        Some(pi_rs_core::trim_ecmascript_whitespace(&partial.text))
+    }
+
     /// Identity of the current model context, changed when it is compacted or reset.
     pub fn context_generation(&self) -> Option<Uuid> {
         self.context_generation
@@ -2587,6 +2659,20 @@ impl Conversation {
     /// The current display name. A blank session-info entry clears it.
     pub fn session_name(&self) -> Option<&str> {
         self.session_info.as_ref()?.name.as_deref()
+    }
+
+    /// Identity of the active model attempt whose already-published text may
+    /// be copied, including while its completed response awaits accounting.
+    pub fn copyable_model_request_id(&self, submission: Uuid) -> Option<Uuid> {
+        if self.abort_requested || self.running_submission()?.id != submission {
+            return None;
+        }
+        match self.phase {
+            Phase::ModelRunning { request_id, .. } | Phase::Accounting { request_id, .. } => {
+                Some(request_id)
+            }
+            _ => None,
+        }
     }
 
     /// Current model request identity for a submission placed in this run.
@@ -3475,6 +3561,8 @@ pub enum ProgressHistoryChange {
         state: crate::tool_progress::State,
         partial_is_null: bool,
     },
+    /// An ordinary tool report whose inline payload was retired.
+    ExpiredTool { attempt: ToolAttempt },
     /// A committed checkpointable tool report. A park or wake may end the
     /// live attempt without producing another report.
     CheckpointableTool {
@@ -3557,17 +3645,17 @@ impl ProgressHistoryRecord {
             .ok_or_else(|| Error::Invalid("invalid generation progress history record".into()))
     }
 
-    pub(crate) fn inline_running_request(&self, conversation: Uuid) -> Option<Uuid> {
+    pub(crate) fn inline_progress_change(
+        &self,
+        conversation: Uuid,
+    ) -> Option<&ProgressHistoryChange> {
         if self.version == 1
             && self.conversation == conversation
             && self.checkpointable.is_none()
             && self.generation.is_none()
-            && let [ProgressHistoryChange::Generation { request_id, state }] =
-                self.changes.as_slice()
-            && !request_id.is_nil()
-            && matches!(state.as_ref(), crate::progress::State::Running(_))
+            && let [change] = self.changes.as_slice()
         {
-            return Some(*request_id);
+            return Some(change);
         }
         None
     }
@@ -3645,7 +3733,16 @@ fn decode_progress_history_frame(
         }
         4 if event.checkpointable.is_none()
             && event.generation.is_none()
-            && matches!(event.changes.as_slice(), [ProgressHistoryChange::ExpiredGeneration { request_id }] if !request_id.is_nil()) =>
+            && match event.changes.as_slice() {
+                [ProgressHistoryChange::ExpiredGeneration { request_id }] => !request_id.is_nil(),
+                [ProgressHistoryChange::ExpiredTool { attempt }] => {
+                    !attempt.operation_id.is_nil() && !attempt.attempt_id.is_nil()
+                }
+                [ProgressHistoryChange::ExpiredCheckpointableTool { task, attempt }] => {
+                    !task.is_nil() && !attempt.is_nil()
+                }
+                _ => false,
+            } =>
         {
             event.changes
         }
@@ -9371,6 +9468,7 @@ impl Harness {
             manual_compactions: vec![],
             active_manual_compaction: None,
             aborted_generations: vec![],
+            partial_context_proof: None,
             resets: vec![],
             pending_resets: vec![],
             pending_reset_blocks: Default::default(),
@@ -9443,6 +9541,7 @@ impl Harness {
             write.request_id = None;
         }
         state.aborted_generations.clear();
+        state.partial_context_proof = None;
         state.resets.clear();
         state.pending_resets.clear();
         state.pending_reset_blocks.clear();
@@ -9566,6 +9665,7 @@ impl Harness {
             write.request_id = None;
         }
         state.aborted_generations.clear();
+        state.partial_context_proof = None;
         state.input_modes.clear();
         state.answer_ids.clear();
         state.auto_compaction_attempted = false;
@@ -9982,6 +10082,7 @@ impl Harness {
             manual_compactions: vec![],
             active_manual_compaction: None,
             aborted_generations: vec![],
+            partial_context_proof: None,
             resets: serde_json::from_value(
                 point
                     .documents
@@ -15502,6 +15603,45 @@ impl Harness {
         }
     }
 
+    /// Capture the upper version of an explicit history-packing pass.
+    pub fn transcript_packing_start(&self) -> Result<TranscriptPackingCursor, Error> {
+        Ok(self.subagent_store()?.transcript_packing_start()?)
+    }
+
+    /// Pack one bounded page of immutable transcript entries.
+    pub fn pack_transcript_history(
+        &self,
+        cursor: &TranscriptPackingCursor,
+        limit: std::num::NonZeroUsize,
+    ) -> Result<TranscriptPackingPage, Error> {
+        Ok(self
+            .subagent_store()?
+            .pack_transcript_history(cursor, limit.get())?)
+    }
+
+    /// Begin a packing pass after fork snapshot keys have aged past the
+    /// specified window. Its eligible boundary survives process restarts.
+    pub fn fork_snapshot_packing_due(
+        &self,
+        retain_for: Duration,
+    ) -> Result<Option<ForkSnapshotPackingCursor>, Error> {
+        let retain_ms = u64::try_from(retain_for.as_millis())
+            .map_err(|_| Error::Invalid("invalid fork snapshot retention".into()))?;
+        Ok(self
+            .subagent_store()?
+            .fork_snapshot_packing_due(unix_ms(), retain_ms)?)
+    }
+
+    pub fn pack_fork_snapshot_history(
+        &self,
+        cursor: &ForkSnapshotPackingCursor,
+        limit: std::num::NonZeroUsize,
+    ) -> Result<ForkSnapshotPackingPage, Error> {
+        Ok(self
+            .subagent_store()?
+            .pack_fork_snapshot_history(cursor, limit.get())?)
+    }
+
     /// Reclaim at most `limit` attempt-local progress snapshots for a settled
     /// task. The caller chooses which terminal tasks to retain for inspection.
     /// Repeat while a full batch is returned. Published transcript, results,
@@ -15663,7 +15803,9 @@ impl Harness {
     }
 
     /// Poll committed replacement and terminal events for one attempt. Cursors
-    /// are exclusive and scoped to this attempt and database.
+    /// are exclusive and scoped to this attempt and database. The inline
+    /// retention opt-in exposes retired running reports with `expired: true`
+    /// and no partial at their original cursor.
     pub fn tool_progress_events(
         &self,
         attempt_id: Uuid,
@@ -18332,6 +18474,7 @@ impl Harness {
                             .iter()
                             .any(|entry| entry.request_id == request_id)
                     {
+                        c.record_partial_context(request_id, c.active, &partial.text);
                         c.aborted_generations.push(AbortedGeneration {
                             request_id,
                             text: partial.text.clone(),
@@ -19673,16 +19816,18 @@ impl Harness {
                     .iter()
                     .any(|p| p.request_id == request_id)
             {
+                let submission = match c.phase {
+                    Phase::ModelRunning { .. }
+                    | Phase::AbandonedModel { .. }
+                    | Phase::FailedModel { .. }
+                    | Phase::Accounting { .. } => c.active,
+                    _ => None,
+                };
+                c.record_partial_context(request_id, submission, &partial.text);
                 c.aborted_generations.push(AbortedGeneration {
                     request_id,
                     text: partial.text.clone(),
-                    submission: match c.phase {
-                        Phase::ModelRunning { .. }
-                        | Phase::AbandonedModel { .. }
-                        | Phase::FailedModel { .. }
-                        | Phase::Accounting { .. } => c.active,
-                        _ => None,
-                    },
+                    submission,
                     terminal: true,
                 });
             }
@@ -21301,6 +21446,7 @@ impl Harness {
                                     .iter()
                                     .any(|entry| entry.request_id == request_id)
                             {
+                                c.record_partial_context(request_id, c.active, &progress.text);
                                 c.aborted_generations.push(AbortedGeneration {
                                     request_id,
                                     text: progress.text.clone(),
@@ -24470,8 +24616,11 @@ pub struct Scheduler {
     foreground_worker: Option<tokio::task::JoinHandle<()>>,
     progress_retention: Option<tokio::task::JoinHandle<Result<(), Error>>>,
     published_progress_retention: Option<tokio::task::JoinHandle<Result<(), Error>>>,
+    fork_snapshot_packing: Option<tokio::task::JoinHandle<Result<(), Error>>>,
+    transcript_packing: Option<tokio::task::JoinHandle<Result<(), Error>>>,
     published_generation_retention: Option<tokio::task::JoinHandle<Result<(), Error>>>,
     inline_generation_retention: Option<tokio::task::JoinHandle<Result<(), Error>>>,
+    inline_tool_progress_retention: Option<tokio::task::JoinHandle<Result<(), Error>>>,
     reporter_error: Arc<std::sync::Mutex<Option<String>>>,
     worker_errors: Arc<std::sync::Mutex<HashMap<Uuid, String>>>,
     summary_tasks: HashMap<Uuid, SummaryTask>,
@@ -25465,8 +25614,11 @@ impl Scheduler {
             foreground_worker: None,
             progress_retention: None,
             published_progress_retention: None,
+            fork_snapshot_packing: None,
+            transcript_packing: None,
             published_generation_retention: None,
             inline_generation_retention: None,
+            inline_tool_progress_retention: None,
             reporter_error: Arc::new(std::sync::Mutex::new(None)),
         }
     }
@@ -25911,6 +26063,33 @@ impl Scheduler {
         self.harness
             .prune_finished_checkpointable_progress(task, limit)
     }
+    pub fn transcript_packing_start(&self) -> Result<TranscriptPackingCursor, Error> {
+        self.harness.transcript_packing_start()
+    }
+
+    pub fn pack_transcript_history(
+        &self,
+        cursor: &TranscriptPackingCursor,
+        limit: std::num::NonZeroUsize,
+    ) -> Result<TranscriptPackingPage, Error> {
+        self.harness.pack_transcript_history(cursor, limit)
+    }
+
+    pub fn fork_snapshot_packing_due(
+        &self,
+        retain_for: Duration,
+    ) -> Result<Option<ForkSnapshotPackingCursor>, Error> {
+        self.harness.fork_snapshot_packing_due(retain_for)
+    }
+
+    pub fn pack_fork_snapshot_history(
+        &self,
+        cursor: &ForkSnapshotPackingCursor,
+        limit: std::num::NonZeroUsize,
+    ) -> Result<ForkSnapshotPackingPage, Error> {
+        self.harness.pack_fork_snapshot_history(cursor, limit)
+    }
+
     pub fn progress_history_from_now(
         &self,
         conversation: Uuid,
@@ -27292,10 +27471,17 @@ impl Scheduler {
         let cancel = self.reporter_cancel.clone();
         self.progress_retention = Some(tokio::spawn(async move {
             let mut after = Vec::new();
+            let mut after_orphans = Vec::new();
             while !cancel.is_cancelled() {
                 crate::progress_retention::sweep(
                     reader.owner.store(),
                     &mut after,
+                    unix_ms(),
+                    retain_ms,
+                )?;
+                crate::progress_retention::sweep_orphaned_observations(
+                    reader.owner.store(),
+                    &mut after_orphans,
                     unix_ms(),
                     retain_ms,
                 )?;
@@ -27350,6 +27536,84 @@ impl Scheduler {
         Ok(())
     }
 
+    /// Losslessly pack aged fork evidence in bounded background passes.
+    /// Reattach after reopening to resume from the last completed page.
+    pub fn start_fork_snapshot_packing(
+        &mut self,
+        retain_for: Duration,
+        interval: Duration,
+    ) -> Result<(), Error> {
+        let retain_ms = u64::try_from(retain_for.as_millis())
+            .ok()
+            .filter(|time| *time > 0)
+            .ok_or_else(|| Error::Invalid("invalid fork snapshot retention".into()))?;
+        if interval.is_zero() || self.fork_snapshot_packing.is_some() {
+            return Err(Error::Invalid(
+                "fork snapshot packing needs a nonzero interval and one worker".into(),
+            ));
+        }
+        let owner = self.harness.owner.clone();
+        let cancel = self.reporter_cancel.clone();
+        self.fork_snapshot_packing = Some(tokio::spawn(async move {
+            while !cancel.is_cancelled() {
+                let owner = owner.clone();
+                tokio::task::spawn_blocking(move || {
+                    owner
+                        .store()
+                        .sweep_fork_snapshot_history(unix_ms(), retain_ms, 4)
+                })
+                .await
+                .map_err(|error| {
+                    Error::Invalid(format!("fork snapshot packing worker: {error}"))
+                })??;
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(interval) => (),
+                }
+            }
+            Ok(())
+        }));
+        Ok(())
+    }
+
+    /// Losslessly pack transcript entries after the observed retention period.
+    /// Reattach after reopening to resume the persisted sweep.
+    pub fn start_transcript_packing(
+        &mut self,
+        retain_for: Duration,
+        interval: Duration,
+    ) -> Result<(), Error> {
+        let retain_ms = u64::try_from(retain_for.as_millis())
+            .ok()
+            .filter(|time| *time > 0)
+            .ok_or_else(|| Error::Invalid("invalid transcript retention".into()))?;
+        if interval.is_zero() || self.transcript_packing.is_some() {
+            return Err(Error::Invalid(
+                "transcript packing needs a nonzero interval and one worker".into(),
+            ));
+        }
+        let owner = self.harness.owner.clone();
+        let cancel = self.reporter_cancel.clone();
+        self.transcript_packing = Some(tokio::spawn(async move {
+            while !cancel.is_cancelled() {
+                let owner = owner.clone();
+                tokio::task::spawn_blocking(move || {
+                    owner
+                        .store()
+                        .sweep_transcript_history(unix_ms(), retain_ms, 4)
+                })
+                .await
+                .map_err(|error| Error::Invalid(format!("transcript packing worker: {error}")))??;
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(interval) => (),
+                }
+            }
+            Ok(())
+        }));
+        Ok(())
+    }
+
     /// Opt into expiry of newly published running model partials after the
     /// generation's completion or abort is observed. Reattach after reopening.
     /// Terminal checkpoints and legacy inline frames keep their original data.
@@ -27394,26 +27658,66 @@ impl Scheduler {
         retain_for: Duration,
         interval: Duration,
     ) -> Result<(), Error> {
+        self.start_inline_progress_retention(
+            crate::published_progress_retention::inline::Scope::Generation,
+            retain_for,
+            interval,
+        )
+    }
+
+    /// Retire inline ordinary and checkpointable tool reports after observing
+    /// their terminal evidence. The collector preserves the terminal records
+    /// and leaves each original progress cursor at the same commit.
+    pub fn start_inline_tool_progress_retention(
+        &mut self,
+        retain_for: Duration,
+        interval: Duration,
+    ) -> Result<(), Error> {
+        self.start_inline_progress_retention(
+            crate::published_progress_retention::inline::Scope::Tools,
+            retain_for,
+            interval,
+        )
+    }
+
+    fn start_inline_progress_retention(
+        &mut self,
+        scope: crate::published_progress_retention::inline::Scope,
+        retain_for: Duration,
+        interval: Duration,
+    ) -> Result<(), Error> {
+        use crate::published_progress_retention::inline::{self, Scope};
+
         let retain_ms = u64::try_from(retain_for.as_millis())
             .ok()
             .filter(|time| *time > 0)
-            .ok_or_else(|| Error::Invalid("invalid inline generation retention".into()))?;
-        if interval.is_zero() || self.inline_generation_retention.is_some() {
+            .ok_or_else(|| Error::Invalid("invalid inline progress retention".into()))?;
+        let worker = match scope {
+            Scope::Generation => &mut self.inline_generation_retention,
+            Scope::Tools => &mut self.inline_tool_progress_retention,
+        };
+        if interval.is_zero() || worker.is_some() {
             return Err(Error::Invalid(
-                "inline generation retention needs a nonzero interval and one worker".into(),
+                "inline progress retention needs a nonzero interval and one worker per scope"
+                    .into(),
             ));
         }
         let reader = self.harness.worker();
         let cancel = self.reporter_cancel.clone();
-        self.inline_generation_retention = Some(tokio::spawn(async move {
+        *worker = Some(tokio::spawn(async move {
             let mut after = Vec::new();
+            let mut after_attempts = Vec::new();
             while !cancel.is_cancelled() {
-                crate::published_progress_retention::generation::inline::sweep(
-                    reader.owner.store(),
-                    &mut after,
-                    unix_ms(),
-                    retain_ms,
-                )?;
+                let now = unix_ms();
+                inline::sweep(reader.owner.store(), &mut after, scope, now, retain_ms)?;
+                if matches!(scope, Scope::Tools) {
+                    inline::sweep_tool_attempts(
+                        reader.owner.store(),
+                        &mut after_attempts,
+                        now,
+                        retain_ms,
+                    )?;
+                }
                 tokio::select! {
                     _ = cancel.cancelled() => break,
                     _ = tokio::time::sleep(interval) => (),
@@ -27713,8 +28017,11 @@ impl Scheduler {
         for worker in [
             self.progress_retention.take(),
             self.published_progress_retention.take(),
+            self.fork_snapshot_packing.take(),
+            self.transcript_packing.take(),
             self.published_generation_retention.take(),
             self.inline_generation_retention.take(),
+            self.inline_tool_progress_retention.take(),
         ]
         .into_iter()
         .flatten()
@@ -37088,6 +37395,7 @@ mod scheduler_tests {
             manual_compactions: vec![],
             active_manual_compaction: None,
             aborted_generations: vec![],
+            partial_context_proof: None,
             resets: vec![],
             pending_resets: vec![],
             pending_reset_blocks: Default::default(),
