@@ -3972,6 +3972,7 @@ async fn overlapping_manual_results_follow_retained_target_after_reopen() {
                             .unwrap(),
                     ),
                     restarts: 0,
+                    retry: ConversationModelRetry::default(),
                 };
                 h.save(&state, Expected::Version(version)).unwrap();
                 h.reset(id, Some("ordered reset".into())).unwrap();
@@ -8793,4 +8794,89 @@ fn paused_validation_rejects_before_recovery_changes_saved_conversation() {
         recovered.conversation(id).unwrap().phase,
         Phase::AbandonedModel { .. }
     ));
+}
+
+#[test]
+fn retry_preparation_survives_all_shared_compaction_checkpoints() {
+    let messages = vec![
+        Message::User {
+            content: "old".into(),
+        },
+        Message::Assistant {
+            content: "answer".into(),
+            calls: vec![],
+            replay: None,
+        },
+        Message::User {
+            content: "new".into(),
+        },
+    ];
+    let preparation = crate::compact::prepare(&messages, "test", 128, 0, None)
+        .unwrap()
+        .unwrap()
+        .with_provider_retry();
+    let result = preparation
+        .clone()
+        .finish(CompletedGeneration {
+            content: "summary".into(),
+            calls: vec![],
+            usage: None,
+            metadata: Default::default(),
+        })
+        .unwrap();
+    let id = Uuid::new_v4();
+    let retry = ConversationModelRetry::default();
+    let phases = [
+        Phase::CompactionHook {
+            preparation: Box::new(preparation.clone()),
+            operation_id: id,
+            reason: crate::extension::CompactionReason::Manual,
+        },
+        Phase::CompactionReady {
+            preparation: Box::new(preparation.clone()),
+            restarts: 0,
+            retry,
+        },
+        Phase::CompactionRunning {
+            preparation: Box::new(preparation.clone()),
+            request_id: id,
+            restarts: 0,
+            retry,
+        },
+        Phase::CompactionAbandoned {
+            preparation: Box::new(preparation.clone()),
+            request_id: id,
+            restarts: 1,
+            retry,
+        },
+        Phase::CompactionRetryAccounting {
+            preparation: Box::new(preparation.clone()),
+            request_id: id,
+            restarts: 0,
+            retry,
+        },
+        Phase::CompactionRetryWait {
+            preparation: Box::new(preparation),
+            restarts: 0,
+            retry,
+        },
+        Phase::CompactionAccounting {
+            result: Box::new(result.clone()),
+            request_id: id,
+        },
+        Phase::CompactionPlacement {
+            result: Box::new(result),
+            resets_before: Some(vec![]),
+        },
+    ];
+    for phase in phases {
+        let value = serde_json::to_value(&phase).unwrap();
+        let fields = value.as_object().unwrap().values().next().unwrap();
+        let saved = fields
+            .get("preparation")
+            .unwrap_or(&fields["result"]["preparation"]);
+        assert!(saved.get("retryable_v1").is_some(), "{value}");
+        let decoded: Phase = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), value);
+    }
 }

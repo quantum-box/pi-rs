@@ -326,6 +326,32 @@ fn answer_occurrence_id(
         .flatten())
 }
 
+struct ActiveCompaction {
+    operation: Uuid,
+    backoff: Option<ModelRetryBackoff>,
+}
+
+impl ActiveCompaction {
+    fn new(operation: Uuid) -> Self {
+        Self {
+            operation,
+            backoff: None,
+        }
+    }
+
+    fn publish_retry(&mut self, backoff: Option<ModelRetryBackoff>) -> io::Result<()> {
+        if self.backoff != backoff {
+            emit(&json!({
+                "type": "durable_compaction_retry",
+                "operationId": self.operation,
+                "window": backoff.map(|retry| json!({"from": retry.from_ms, "at": retry.at_ms})),
+            }))?;
+            self.backoff = backoff;
+        }
+        Ok(())
+    }
+}
+
 pub(super) async fn run(
     scheduler: &mut Scheduler,
     id: Uuid,
@@ -353,7 +379,10 @@ pub(super) async fn run(
     } else {
         None
     };
-    let mut watching = state.has_runnable_input();
+    let mut compaction = state
+        .retryable_manual_compaction()
+        .map(ActiveCompaction::new);
+    let mut watching = state.has_runnable_input() || compaction.is_some();
     if watching {
         scheduler.schedule(id);
     }
@@ -372,13 +401,13 @@ pub(super) async fn run(
             received = input.recv(), if input_open => {
                 match received {
                     Some(request) => {
-                        watching |= respond(scheduler, id, &provider_model, model.has_image_adapter, &mut active, &mut seen, &mut tools, request).await?;
+                        watching |= respond(scheduler, id, &provider_model, model.has_image_adapter, &mut active, &mut seen, &mut tools, &mut compaction, request).await?;
                     }
                     None => input_open = false,
                 }
             }
             _ = poll.tick(), if watching => {
-                watching = advance(scheduler, id, &mut active, &mut seen, &mut tools).await?;
+                watching = advance(scheduler, id, &mut active, &mut seen, &mut tools, &mut compaction).await?;
             }
         }
     }
@@ -426,6 +455,7 @@ async fn respond(
     active: &mut Option<Turn>,
     seen: &mut HashSet<Uuid>,
     tools: &mut Option<ToolEvents>,
+    compaction: &mut Option<ActiveCompaction>,
     request: Result<Value, String>,
 ) -> io::Result<bool> {
     let request = match request {
@@ -467,6 +497,43 @@ async fn respond(
                 }
                 Some(json!({"disposition": if started { "started" } else { "queued" }}))
             })
+        },
+        "durable_compact_with_retry" => {
+            let parsed = (|| -> Result<(usize, Option<&str>), String> {
+                let keep = match request.get("keepRecentTokens") {
+                    None => 0,
+                    Some(value) => value.as_u64().and_then(|value| usize::try_from(value).ok())
+                        .ok_or("keepRecentTokens must be a nonnegative integer")?,
+                };
+                let instructions = match request.get("customInstructions") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(value)) => Some(value.as_str()),
+                    Some(_) => return Err("customInstructions must be text".into()),
+                };
+                Ok((keep, instructions))
+            })();
+            match parsed {
+                Err(error) => Err(error),
+                Ok((keep, instructions)) => {
+                    let state = scheduler.conversation(id).map_err(io::Error::other)?;
+                    publish_turns(scheduler, &state, active, seen, tools, None, true, None)?;
+                    scheduler.request_manual_compaction_with_provider_retry(id, keep, instructions)
+                        .map(|operation| {
+                            *compaction = operation.map(ActiveCompaction::new);
+                            admitted = operation.is_some();
+                            Some(json!({"operationId":operation}))
+                        }).map_err(|error| error.to_string())
+                }
+            }
+        },
+        "durable_cancel_compaction" => {
+            let operation = request["operationId"].as_str().and_then(|value| Uuid::parse_str(value).ok());
+            match operation {
+                Some(operation) => scheduler.cancel_waiting_manual_compaction(id, operation).await
+                    .map(|cancelled| Some(json!({"cancelled":cancelled})))
+                    .map_err(|error| error.to_string()),
+                None => Err("operationId must be a UUID".into()),
+            }
         },
         "clear_queue" => scheduler.clear_input_queue(id).map(|withdrawn| {
             let (mut steering, mut follow_up) = (Vec::new(), Vec::new());
@@ -521,7 +588,8 @@ async fn respond(
                 "sessionId": id,
                 "model": {"id": model, "provider":"openai", "api":"openai-responses"},
                 "isStreaming": state.input_run_active(),
-                "isCompacting": false,
+                "isCompacting": state.retryable_manual_compaction().is_some(),
+                "durableCompaction": {"version": 1, "operationId": state.retryable_manual_compaction(), "cancelWaiting": true},
                 "steeringMode": state.queue_modes.steering_mode,
                 "followUpMode": state.queue_modes.follow_up_mode,
                 "messageCount": messages(&state).len(),
@@ -532,6 +600,10 @@ async fn respond(
             }
             if let Some(backoff) = state.model_retry_backoff() {
                 data["durableModelRetry"] = json!({"from": backoff.from_ms, "at": backoff.at_ms});
+            }
+            if let Some(backoff) = state.compaction_retry_backoff() {
+                data["durableCompactionRetry"] =
+                    json!({"from": backoff.from_ms, "at": backoff.at_ms});
             }
             Some(data)
         }).map_err(|error| error.to_string()),
@@ -588,7 +660,11 @@ fn prepare_input_adapter(
     has_image_adapter: bool,
 ) -> Result<Conversation, Error> {
     let state = scheduler.conversation(id)?;
-    if has_image_adapter && state.provider_adapter.is_none() && !state.input_run_active() {
+    if has_image_adapter
+        && state.provider_adapter.is_none()
+        && !state.input_run_active()
+        && state.retryable_manual_compaction().is_none()
+    {
         scheduler.select_provider_adapter(id, true)?;
         return scheduler.conversation(id);
     }
@@ -741,6 +817,7 @@ async fn advance(
     active: &mut Option<Turn>,
     seen: &mut HashSet<Uuid>,
     tools: &mut Option<ToolEvents>,
+    compaction: &mut Option<ActiveCompaction>,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     let running = scheduler
         .worker_activity()
@@ -776,6 +853,42 @@ async fn advance(
     } else {
         view.state.clone()
     };
+    if let Some(tracked) = compaction {
+        let operation = tracked.operation;
+        let status = state
+            .manual_compactions
+            .iter()
+            .find(|item| item.id == operation)
+            .map(|item| &item.status);
+        if !running
+            || status.is_some_and(|status| {
+                !matches!(
+                    status,
+                    pi_rs_durable::runtime::ManualCompactionStatus::Running
+                )
+            })
+        {
+            let end_error = failure.clone().or_else(|| {
+                if status.is_none()
+                    || matches!(
+                        status,
+                        Some(pi_rs_durable::runtime::ManualCompactionStatus::Running)
+                    )
+                {
+                    Some("compaction worker stopped before settlement".to_owned())
+                } else {
+                    None
+                }
+            });
+            emit(
+                &json!({"type":"durable_compaction_end", "operationId":operation,
+                "status":status, "error":end_error}),
+            )?;
+            *compaction = None;
+        } else {
+            tracked.publish_retry(state.compaction_retry_backoff())?;
+        }
+    }
     publish_turns(
         scheduler,
         &state,
@@ -784,7 +897,7 @@ async fn advance(
         tools,
         Some(&view),
         running,
-        failure,
+        failure.clone(),
     )?;
     if let Some(tools) = tools {
         tools.publish_progress(&state, tool_attempt, view.tool_progress.as_ref())?;

@@ -53,6 +53,11 @@ pub(crate) struct ConversationModelRetry {
 }
 
 impl ConversationModelRetry {
+    pub fn is_default(&self) -> bool {
+        self.state.retries_scheduled == 0
+            && self.state.deadline_ms.is_none()
+            && self.started_at_ms.is_none()
+    }
     pub fn failed(&mut self, policy: RetryPolicy, failure: Failure<'_>, now_ms: u64) -> Decision {
         let pending = self.state.deadline_ms.is_some();
         let decision = self.state.failed(policy, failure, now_ms);

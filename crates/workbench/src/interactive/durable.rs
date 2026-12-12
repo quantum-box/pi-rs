@@ -107,10 +107,15 @@ impl Drop for Companion {
 #[derive(Default)]
 struct Conversation {
     active: bool,
+    compaction_capability: Option<bool>,
+    compaction_cancel_waiting: bool,
+    compaction_request: Option<Uuid>,
+    compaction_operation: Option<Uuid>,
     submissions: BTreeMap<Uuid, pi_rs::QueuedMessage>,
     keybindings_warning: Option<String>,
     awaiting_history: bool,
     pending_events: Vec<Value>,
+    startup_compaction_ends: HashSet<Uuid>,
     history_pending_inputs: HashSet<Uuid>,
     history_pending_answers: HashSet<Uuid>,
     history_assistant_messages: HashSet<Uuid>,
@@ -119,7 +124,20 @@ struct Conversation {
 
 impl Conversation {
     fn busy(&self) -> bool {
-        self.active || !self.submissions.is_empty()
+        self.active || self.compaction_busy() || !self.submissions.is_empty()
+    }
+
+    fn compaction_busy(&self) -> bool {
+        self.compaction_request.is_some() || self.compaction_operation.is_some()
+    }
+
+    fn set_compaction_status(&self, view: &mut View) {
+        view.summarizing = self.compaction_busy();
+        if self.compaction_busy() {
+            view.phase = Some("Compacting");
+        } else if view.phase == Some("Compacting") {
+            view.phase = None;
+        }
     }
 
     fn event(&mut self, view: &mut View, args: &mut Cli, event: Value) {
@@ -133,9 +151,19 @@ impl Conversation {
                         | "tool_execution_start"
                         | "tool_execution_update"
                         | "tool_execution_end"
+                        | "durable_compaction_end"
                 )
             )
         {
+            // Before the initial snapshot, the companion may finish the
+            // operation it reopened before get_state can identify it.
+            if event["type"] == "durable_compaction_end"
+                && self.compaction_operation.is_none()
+                && self.compaction_request.is_none()
+                && let Some(id) = event["operationId"].as_str().and_then(|id| Uuid::parse_str(id).ok())
+            {
+                self.startup_compaction_ends.insert(id);
+            }
             self.pending_events.push(event);
             return;
         }
@@ -186,11 +214,21 @@ impl Conversation {
         }
         match event["type"].as_str() {
             Some("response") => {
+                if event["command"] == "durable_compact_with_retry" {
+                    let id = event["id"].as_str().and_then(|id| Uuid::parse_str(id).ok());
+                    if id.is_none() || id != self.compaction_request {
+                        return;
+                    }
+                }
                 let pending = event["id"]
                     .as_str()
                     .and_then(|id| Uuid::parse_str(id).ok())
                     .and_then(|id| self.submissions.remove(&id));
                 if event["success"] != true {
+                    if event["command"] == "durable_compact_with_retry" {
+                        self.compaction_request = None;
+                        self.set_compaction_status(view);
+                    }
                     if event["command"] == "get_messages" {
                         self.finish_history(view, args, None, None);
                     }
@@ -203,8 +241,18 @@ impl Conversation {
                 match event["command"].as_str() {
                     Some("get_state") => {
                         self.active = event["data"]["isStreaming"] == true;
-                        view.durable_retry_deadline_ms =
-                            event["data"]["durableModelRetry"]["at"].as_u64();
+                        self.compaction_capability = Some(event["data"]["durableCompaction"]["version"] == 1);
+                        self.compaction_cancel_waiting = self.compaction_capability == Some(true)
+                            && event["data"]["durableCompaction"]["cancelWaiting"] == true;
+                        self.compaction_operation = event["data"]["durableCompaction"]["operationId"]
+                            .as_str().and_then(|id| Uuid::parse_str(id).ok());
+                        self.set_compaction_status(view);
+                        let retry = if self.compaction_operation.is_some() {
+                            "durableCompactionRetry"
+                        } else {
+                            "durableModelRetry"
+                        };
+                        view.durable_retry_deadline_ms = event["data"][retry]["at"].as_u64();
                         if let Some(model) = event["data"]["model"]["id"].as_str() {
                             args.model = model.to_owned();
                         }
@@ -284,17 +332,65 @@ impl Conversation {
                     Some("prompt") if event["data"]["disposition"] == "started" => {
                         self.active = true;
                     }
+                    Some("durable_compact_with_retry") => {
+                        self.compaction_request = None;
+                        self.compaction_operation = event["data"]["operationId"]
+                            .as_str()
+                            .and_then(|id| Uuid::parse_str(id).ok());
+                        self.set_compaction_status(view);
+                        if self.compaction_operation.is_none() {
+                            view.append("Nothing to compact.");
+                        }
+                    }
+                    Some("durable_cancel_compaction") if event["data"]["cancelled"] == false => {
+                        view.append("That compaction is no longer active.");
+                    }
                     Some("clear_queue") => restore_queue(view, &event["data"]),
                     _ => {}
+                }
+            }
+            Some("durable_compaction_end") => {
+                let id = event["operationId"]
+                    .as_str()
+                    .and_then(|id| Uuid::parse_str(id).ok());
+                let tracked = id.is_some() && id == self.compaction_operation;
+                let was_startup = id.is_some_and(|id| self.startup_compaction_ends.remove(&id));
+                let startup = was_startup && self.compaction_operation.is_none() && self.compaction_request.is_none();
+                if tracked || startup {
+                    if tracked {
+                        self.compaction_operation = None;
+                        view.durable_retry_deadline_ms = None;
+                        self.set_compaction_status(view);
+                    }
+                    if let Some(error) = event["error"].as_str() {
+                        view.append(&format!("Compaction failed: {error}"));
+                    } else {
+                        match event["status"].as_str() {
+                            Some("Applied") => view.append("Compaction completed."),
+                            Some("Aborted") => view.append("Compaction cancelled."),
+                            Some(status) => view.append(&format!("Compaction ended: {status}")),
+                            None => view.append("Compaction ended without a result."),
+                        }
+                    }
                 }
             }
             Some("agent_start") => self.active = true,
             Some("agent_end") => {
                 self.active = false;
-                view.durable_retry_deadline_ms = None;
+                if !self.compaction_busy() {
+                    view.durable_retry_deadline_ms = None;
+                }
             }
-            Some("durable_model_retry") => {
+            Some("durable_model_retry") if !self.compaction_busy() => {
                 view.durable_retry_deadline_ms = event["window"]["at"].as_u64();
+            }
+            Some("durable_compaction_retry") => {
+                let operation = event["operationId"]
+                    .as_str()
+                    .and_then(|id| Uuid::parse_str(id).ok());
+                if operation.is_some() && operation == self.compaction_operation {
+                    view.durable_retry_deadline_ms = event["window"]["at"].as_u64();
+                }
             }
             Some("tool_execution_start") => {
                 show_tool(view, &event["durableInvocation"], &Value::Null);
@@ -356,6 +452,76 @@ impl Conversation {
         }
     }
 
+    fn submit_compaction(
+        &mut self,
+        view: &mut View,
+        args: &Cli,
+        send: impl FnOnce(&[u8]) -> Result<()>,
+    ) -> Result<bool> {
+        let text = view.editor.text.as_str();
+        let instructions = if text == "/compact" {
+            ""
+        } else if let Some(rest) = text.strip_prefix("/compact ") {
+            rest.trim()
+        } else {
+            return Ok(false);
+        };
+        if !view.draft_images.is_empty() {
+            view.append("Remove draft images before compacting.");
+            return Ok(true);
+        }
+        if self.compaction_capability != Some(true) {
+            view.append(if self.compaction_capability.is_none() {
+                "Waiting for Durable companion capabilities."
+            } else {
+                "This Durable companion does not support manual compaction."
+            });
+            return Ok(true);
+        }
+        if self.busy() {
+            view.append("Wait for the current operation to finish before compacting.");
+            return Ok(true);
+        }
+        let id = Uuid::new_v4();
+        let keep = args
+            .settings
+            .compaction_tokens(args.provider.id(), &args.model)
+            .keep_recent_tokens
+            .or(pi_rs::CompactionTokens::pi_defaults().keep_recent_tokens)
+            .unwrap_or(20_000);
+        let request = json!({"type":"durable_compact_with_retry", "id":id,
+            "keepRecentTokens":keep, "customInstructions": if instructions.is_empty() { None } else { Some(instructions) }});
+        let encoded = serde_json::to_vec(&request)?;
+        if encoded.len() >= MAX_RPC_REQUEST_BYTES {
+            view.append("Durable request exceeds 4 MiB. Shorten the draft.");
+            return Ok(true);
+        }
+        send(&encoded)?;
+        let draft = view.draft_message(text);
+        view.editor.take();
+        view.history_index = None;
+        self.submissions.insert(id, draft);
+        self.compaction_request = Some(id);
+        self.set_compaction_status(view);
+        Ok(true)
+    }
+
+    fn interrupt(&self, view: &mut View, mut send: impl FnMut(Value) -> Result<()>) -> Result<()> {
+        if self.compaction_busy() {
+            let Some(operation) = self.compaction_operation else {
+                view.append("Waiting for the compaction acknowledgement before cancelling.");
+                return Ok(());
+            };
+            if !self.compaction_cancel_waiting {
+                view.append("This companion cannot safely cancel compaction.");
+                return Ok(());
+            }
+            return send(json!({"type":"durable_cancel_compaction", "operationId":operation}));
+        }
+        send(json!({"type":"clear_queue", "includeContent":true}))?;
+        send(json!({"type":"abort"}))
+    }
+
     fn submit(
         &mut self,
         view: &mut View,
@@ -369,6 +535,10 @@ impl Conversation {
         if text.trim().is_empty() && view.draft_images.is_empty() {
             return Ok(());
         }
+        if self.compaction_busy() && !follow_up {
+            view.append("Compaction is in progress. Use follow-up to queue a message.");
+            return Ok(());
+        }
         let busy = self.busy();
         let id = Uuid::new_v4();
         let images: Vec<_> = view
@@ -376,8 +546,8 @@ impl Conversation {
             .iter()
             .map(|image| json!({"type":"image", "mimeType":image.mime_type, "data":image.data}))
             .collect();
-        let mut request = json!({"type":"prompt", "id":id, "message":text, "images":images});
-        if busy {
+        let mut request = json!({"type": if self.compaction_busy() { "follow_up" } else { "prompt" }, "id":id, "message":text, "images":images});
+        if busy && !self.compaction_busy() {
             request["streamingBehavior"] = json!(if follow_up { "followUp" } else { "steer" });
         }
         let encoded = serde_json::to_vec(&request)?;
@@ -771,11 +941,17 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                             worker.send(json!({"type":"clear_queue","includeContent":true}))?
                         }
                         "app.interrupt" if conversation.busy() => {
-                            worker.send(json!({"type":"clear_queue","includeContent":true}))?;
-                            worker.send(json!({"type":"abort"}))?;
+                            conversation.interrupt(&mut view, |request| worker.send(request))?;
                         }
                         "tui.input.submit" if view.editor.continued_line() => {}
                         "tui.input.submit" | "app.message.followUp" => {
+                            if action == "tui.input.submit"
+                                && conversation.submit_compaction(&mut view, &args, |request| {
+                                    worker.send_json(request)
+                                })?
+                            {
+                                continue;
+                            }
                             conversation.submit(
                                 &mut view,
                                 action == "app.message.followUp",
@@ -859,6 +1035,176 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compaction_capability_ack_reopen_and_cancel_preserve_drafts() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View::default();
+        let mut c = Conversation::default();
+        view.editor.replace("/compact keep context".into());
+        assert!(
+            c.submit_compaction(&mut view, &args, |_| panic!("must wait for capabilities"))
+                .unwrap()
+        );
+        assert_eq!(view.editor.text, "/compact keep context");
+        c.event(&mut view, &mut args, json!({"type":"response","command":"get_state","success":true,"data":{"isStreaming":false}}));
+        assert!(
+            c.submit_compaction(&mut view, &args, |_| panic!(
+                "old companion must not receive command"
+            ))
+            .unwrap()
+        );
+        assert_eq!(view.editor.text, "/compact keep context");
+        c.event(&mut view, &mut args, json!({"type":"response","command":"get_state","success":true,"data":{"isStreaming":false,"durableCompaction":{"version":1,"operationId":null,"cancelWaiting":true}}}));
+        let mut sent = None;
+        c.submit_compaction(&mut view, &args, |bytes| {
+            sent = Some(serde_json::from_slice::<Value>(bytes).unwrap());
+            Ok(())
+        })
+        .unwrap();
+        let request = sent.unwrap();
+        assert_eq!(request["type"], "durable_compact_with_retry");
+        assert_eq!(request["customInstructions"], "keep context");
+        assert!(c.busy());
+        assert_eq!(view.editor.text, "");
+        view.editor.replace("typed while awaiting ack".into());
+        c.event(&mut view, &mut args, json!({"type":"response","command":"durable_compact_with_retry","id":Uuid::new_v4(),"success":false,"error":"stale"}));
+        assert!(c.busy());
+        assert_eq!(view.editor.text, "typed while awaiting ack");
+        let operation = Uuid::new_v4();
+        c.event(&mut view, &mut args, json!({"type":"response","command":"durable_compact_with_retry","id":request["id"],"success":true,"data":{"operationId":operation}}));
+        assert!(c.busy());
+        assert_eq!(view.editor.text, "typed while awaiting ack");
+        let before_stale = view.lines.len();
+        c.event(&mut view, &mut args, json!({"type":"durable_compaction_end","operationId":Uuid::new_v4(),"status":"Applied","error":null}));
+        assert_eq!(view.lines.len(), before_stale);
+        assert!(
+            c.busy(),
+            "an older completion must not clear the current operation"
+        );
+        let mut staged = Value::Null;
+        c.submit(&mut view, true, |bytes| {
+            staged = serde_json::from_slice(bytes).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(staged["type"], "follow_up");
+        assert_eq!(staged["message"], "typed while awaiting ack");
+        c.event(&mut view, &mut args, json!({"type":"response","command":"follow_up","id":staged["id"],"success":true,"data":{"disposition":"queued"}}));
+        view.editor.replace("later unsent draft".into());
+        let mut cancelled = Vec::new();
+        c.interrupt(&mut view, |request| { cancelled.push(request); Ok(()) }).unwrap();
+        assert_eq!(cancelled, vec![json!({"type":"durable_cancel_compaction","operationId":operation})]);
+        c.event(&mut view, &mut args, json!({"type":"durable_compaction_end","operationId":operation,"status":"Aborted","error":null}));
+        assert!(!c.busy());
+        assert_eq!(view.editor.text, "later unsent draft");
+        assert!(
+            view.lines
+                .iter()
+                .any(|line| matches!(line, Entry::Notice(text) if text.contains("cancelled")))
+        );
+
+        let mut resumed = Conversation::default();
+        resumed.event(&mut view, &mut args, json!({"type":"response","command":"get_state","success":true,"data":{"isStreaming":false,"durableCompaction":{"version":1,"operationId":operation},"durableCompactionRetry":{"at":42}}}));
+        assert!(resumed.busy());
+        assert_eq!(view.durable_retry_deadline_ms, Some(42));
+        resumed.event(&mut view, &mut args, json!({"type":"agent_end"}));
+        assert!(resumed.busy());
+        assert_eq!(view.durable_retry_deadline_ms, Some(42));
+        resumed.event(
+            &mut view,
+            &mut args,
+            json!({"type":"durable_model_retry","window":null}),
+        );
+        resumed.event(
+            &mut view,
+            &mut args,
+            json!({"type":"durable_compaction_retry","operationId":Uuid::new_v4(), "window":null}),
+        );
+        assert_eq!(view.durable_retry_deadline_ms, Some(42));
+        resumed.event(&mut view, &mut args, json!({"type":"durable_compaction_retry","operationId":operation,"window":{"from":2,"at":100}}));
+        assert_eq!(view.durable_retry_deadline_ms, Some(100));
+        resumed.event(
+            &mut view,
+            &mut args,
+            json!({"type":"durable_compaction_retry","operationId":operation,"window":null}),
+        );
+        assert_eq!(view.durable_retry_deadline_ms, None);
+        resumed.event(&mut view, &mut args, json!({"type":"durable_compaction_end","operationId":operation,"status":"Applied","error":null}));
+        assert!(!resumed.busy());
+        assert_eq!(view.editor.text, "later unsent draft");
+        assert_eq!(view.durable_retry_deadline_ms, None);
+    }
+
+    #[test]
+    fn compaction_interrupt_does_not_fallback_to_graph_abort() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View::default();
+        let mut c = Conversation::default();
+        let operation = Uuid::new_v4();
+        c.event(&mut view, &mut args, json!({"type":"response","command":"get_state","success":true,"data":{"durableCompaction":{"version":1,"operationId":operation}}}));
+        view.editor.replace("unsent".into());
+        c.interrupt(&mut view, |_| panic!("older companion must not receive graph abort")).unwrap();
+        assert!(c.busy());
+        assert_eq!(view.editor.text, "unsent");
+        assert!(view.lines.iter().any(|line| matches!(line, Entry::Notice(text) if text.contains("cannot safely cancel"))));
+        c.compaction_operation = None;
+        c.compaction_request = Some(Uuid::new_v4());
+        c.interrupt(&mut view, |_| panic!("cannot cancel before operation ID is known")).unwrap();
+        assert_eq!(view.editor.text, "unsent");
+    }
+
+    #[test]
+    fn compaction_rejection_restores_command_and_later_draft() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View::default();
+        let mut c = Conversation::default();
+        c.event(&mut view, &mut args, json!({"type":"response","command":"get_state","success":true,"data":{"durableCompaction":{"version":1,"operationId":null}}}));
+        view.editor.replace("/compact rules".into());
+        let mut request = Value::Null;
+        c.submit_compaction(&mut view, &args, |bytes| {
+            request = serde_json::from_slice(bytes).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        view.editor.replace("later draft".into());
+        c.event(&mut view, &mut args, json!({"type":"response","command":"durable_compact_with_retry","id":request["id"],"success":false,"error":"busy"}));
+        assert!(!c.busy());
+        assert_eq!(view.editor.text, "/compact rules\n\nlater draft");
+        let mut early = Conversation {
+            awaiting_history: true,
+            ..Default::default()
+        };
+        let id = Uuid::new_v4();
+        early.event(&mut view, &mut args, json!({"type":"durable_compaction_end","operationId":id,"status":"Applied","error":null}));
+        early.event(&mut view, &mut args, json!({"type":"response","command":"get_state","success":true,"data":{"durableCompaction":{"version":1,"operationId":null}}}));
+        early.event(&mut view, &mut args, json!({"type":"response","command":"get_messages","success":true,"data":{"messages":[]}}));
+        assert!(
+            view.lines
+                .iter()
+                .any(|line| matches!(line, Entry::Notice(text) if text == "Compaction completed."))
+        );
+    }
+
+    #[test]
+    fn startup_compaction_end_keeps_newer_operation_and_retry_status() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View::default();
+        let mut c = Conversation { awaiting_history: true, ..Default::default() };
+        let old = Uuid::new_v4();
+        let current = Uuid::new_v4();
+        c.event(&mut view, &mut args, json!({"type":"durable_compaction_end","operationId":old,"status":"Applied","error":null}));
+        c.event(&mut view, &mut args, json!({"type":"response","command":"get_state","success":true,"data":{"durableCompaction":{"version":1,"operationId":current,"cancelWaiting":true},"durableCompactionRetry":{"at":42}}}));
+        c.event(&mut view, &mut args, json!({"type":"response","command":"get_messages","success":true,"data":{"messages":[]}}));
+        assert_eq!(c.compaction_operation, Some(current));
+        assert!(c.busy());
+        assert_eq!(view.durable_retry_deadline_ms, Some(42));
+        assert!(!view.lines.iter().any(|line| matches!(line, Entry::Notice(text) if text == "Compaction completed.")));
+        let count = view.lines.len();
+        c.event(&mut view, &mut args, json!({"type":"durable_compaction_end","operationId":Uuid::new_v4(),"status":"Applied","error":null}));
+        assert_eq!(view.lines.len(), count);
+        assert_eq!(c.compaction_operation, Some(current));
+    }
 
     #[test]
     fn legacy_identical_history_and_live_input_are_both_retained() {
