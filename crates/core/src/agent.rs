@@ -167,8 +167,14 @@ impl AutoCompactionControl {
     }
 }
 
+#[derive(Default)]
+struct CompactionState {
+    activities: AtomicUsize,
+    cancellation: Mutex<Option<CancellationToken>>,
+}
+
 #[derive(Clone, Default)]
-pub(crate) struct CompactionStatus(Arc<AtomicUsize>);
+pub(crate) struct CompactionStatus(Arc<CompactionState>);
 
 impl CompactionStatus {
     pub(crate) fn same_session(&self, other: &Self) -> bool {
@@ -176,20 +182,75 @@ impl CompactionStatus {
     }
 
     pub(crate) fn is_compacting(&self) -> bool {
-        self.0.load(Ordering::Acquire) != 0
+        self.0.activities.load(Ordering::Acquire) != 0
     }
 
     pub(crate) fn begin(&self) -> CompactionActivity {
-        self.0.fetch_add(1, Ordering::AcqRel);
+        self.0.activities.fetch_add(1, Ordering::AcqRel);
         CompactionActivity(self.0.clone())
+    }
+
+    fn cancellable(&self, parent: &CancellationToken) -> CompactionCancellation {
+        let token = parent.child_token();
+        *self.0.cancellation.lock().expect("compaction cancellation") = Some(token.clone());
+        CompactionCancellation {
+            token,
+            owner: Some(self.0.clone()),
+        }
+    }
+
+    pub(crate) fn abort_compaction(&self) {
+        if let Some(token) = self
+            .0
+            .cancellation
+            .lock()
+            .expect("compaction cancellation")
+            .as_ref()
+        {
+            token.cancel();
+        }
     }
 }
 
-pub(crate) struct CompactionActivity(Arc<AtomicUsize>);
+pub(crate) struct CompactionActivity(Arc<CompactionState>);
 
 impl Drop for CompactionActivity {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        self.0.activities.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct CompactionCancellation {
+    token: CancellationToken,
+    owner: Option<Arc<CompactionState>>,
+}
+
+impl CompactionCancellation {
+    fn close(&mut self) {
+        if let Some(owner) = self.owner.take() {
+            *owner.cancellation.lock().expect("compaction cancellation") = None;
+        }
+    }
+
+    fn aborted_only<T>(&self, parent: &CancellationToken, result: &Result<T>) -> bool {
+        self.token.is_cancelled()
+            && !parent.is_cancelled()
+            && matches!(result, Err(Error::Cancelled))
+    }
+
+    fn check_before_commit(&mut self) -> Result<()> {
+        // Serialize cancellation with closing the precommit window.
+        self.close();
+        if self.token.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for CompactionCancellation {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -2142,8 +2203,13 @@ impl Agent<'_> {
         // restart. Pending replies and saved summaries are charged below when
         // replayed, so exclude them here to avoid charging them twice.
         let pending_id = pending.as_ref().map(|(id, ..)| *id);
-        let mut recovered_activity = overflow_recovery_state(session, run_id)
-            .filter(|state| state.summary_started && !state.compacted)
+        let saved_summary =
+            completed_overflow_summary(session, run_id, "pi-rs:overflow-recovery", self.model_name);
+        let mut replay_cancellation = saved_summary
+            .as_ref()
+            .map(|_| session.compaction_status.cancellable(cancel));
+        let mut recovered_activity = replay_cancellation
+            .as_ref()
             .map(|_| session.compaction_status.begin());
         let mut settled = HashSet::new();
         if !settled_previous_pass {
@@ -2162,8 +2228,6 @@ impl Agent<'_> {
                 .wait_with_live_model(observer, self.settle_usage(*id, usage, metadata))
                 .await?;
         }
-        let saved_summary =
-            completed_overflow_summary(session, run_id, "pi-rs:overflow-recovery", self.model_name);
         if let Some((_, _, _, _, id, usage, metadata)) = &saved_summary
             && settled.insert(*id)
         {
@@ -2174,37 +2238,13 @@ impl Agent<'_> {
         let saved_summary_id = saved_summary.as_ref().map(|(_, _, _, _, id, _, _)| *id);
         let excluded = [pending_id, saved_summary_id];
         let branch = session.branch();
-        let completions: HashMap<_, _> = branch
-            .iter()
-            .filter_map(|record| match &record.event {
-                Event::ModelFinished {
-                    request_id, usage, ..
-                } if record.run_id == Some(run_id) => Some((*request_id, usage)),
-                _ => None,
-            })
-            .collect();
-        let mut requests_used = 0usize;
-        let mut output_used = 0u64;
-        for record in branch.iter().filter(|record| record.run_id == Some(run_id)) {
-            if let Event::ModelRequested {
-                request_id,
-                max_output_tokens,
-                ..
-            } = &record.event
-            {
-                if request_id.is_some_and(|id| excluded.contains(&Some(id))) {
-                    continue;
-                }
-                requests_used = requests_used.saturating_add(1);
-                let usage = request_id.and_then(|id| completions.get(&id).copied());
-                let spent = match usage {
-                    Some(UsageReport::Measured { usage }) => usage.output_tokens,
-                    Some(UsageReport::Estimated { output_tokens }) => *output_tokens,
-                    Some(UsageReport::Unconfirmed) | None => u64::from(*max_output_tokens),
-                };
-                output_used = output_used.saturating_add(spent);
-            }
-        }
+        let (requests_used, output_used) = request_usage(
+            branch
+                .iter()
+                .copied()
+                .filter(|record| record.run_id == Some(run_id)),
+            &excluded,
+        );
         let mut budget = self
             .limits
             .output_tokens_per_run
@@ -2282,6 +2322,9 @@ impl Agent<'_> {
             if let Some(recovery) = overflow_recovery_state(session, run_id)
                 && !recovery.compacted
             {
+                if recovery.aborted {
+                    return Err(Error::Model(OVERFLOW_RECOVERY_ABORTED_MESSAGE.into()));
+                }
                 if !session.auto_compaction_control().enabled() {
                     return Err(Error::Model(
                         "context overflow and automatic compaction is disabled".into(),
@@ -2304,7 +2347,7 @@ impl Agent<'_> {
                     // to replay. A validated completed summary can be committed
                     // without a second billable provider request.
                     if active.registry.extensions.is_empty()
-                        && let Some((summary, spent, billing, retention, _, _, _)) =
+                        && let Some((summary, spent, billing, retention, summary_id, _, _)) =
                             completed_overflow_summary(
                                 session,
                                 run_id,
@@ -2317,12 +2360,27 @@ impl Agent<'_> {
                         if spent > budget {
                             return Err(Error::Budget);
                         }
-                        active
+                        let cancellation = replay_cancellation
+                            .take()
+                            .unwrap_or_else(|| session.compaction_status.cancellable(cancel));
+                        if !active
                             .commit_recovered_overflow(
-                                session, summary, retention, &states, billing, cancel, observer,
-                                followups, true,
+                                session,
+                                summary,
+                                retention,
+                                &states,
+                                billing,
+                                cancel,
+                                observer,
+                                followups,
+                                OverflowAbort::Explicit(recovery.request_id),
+                                summary_id,
+                                cancellation,
                             )
-                            .await?;
+                            .await?
+                        {
+                            return Err(Error::Model(OVERFLOW_RECOVERY_ABORTED_MESSAGE.into()));
+                        }
                         drop(recovered_activity.take());
                         budget -= spent;
                         compacted = true;
@@ -2359,7 +2417,7 @@ impl Agent<'_> {
                 } else {
                     0
                 };
-                let Some((spent, provided, retries)) = active
+                let summary = active
                     .summarize_prefix(
                         session,
                         &states,
@@ -2380,14 +2438,21 @@ impl Agent<'_> {
                             cancellation: cancel,
                             reason: crate::CompactionTrigger::Overflow,
                             will_retry: true,
+                            recovery_abort: Some(OverflowAbort::Explicit(recovery.request_id)),
                             skip_without_model: false,
                         },
                         observer,
                         Some(followups),
                     )
-                    .await?
-                else {
-                    return Err(Error::Budget);
+                    .await?;
+                let (spent, provided, retries) = match summary {
+                    SummaryOutcome::Completed(spent, provided, retries) => {
+                        (spent, provided, retries)
+                    }
+                    SummaryOutcome::Aborted => {
+                        return Err(Error::Model(OVERFLOW_RECOVERY_ABORTED_MESSAGE.into()));
+                    }
+                    SummaryOutcome::Skipped => return Err(Error::Budget),
                 };
                 budget -= spent;
                 next_request_index += retries;
@@ -2742,6 +2807,9 @@ impl Agent<'_> {
                     if model_summary_available || exceeds {
                         abandon_turn_request_for_summary(session, observer)?;
                     }
+                    let before_summary = session.records().len();
+                    let turn_callback =
+                        open_request_callback(session, run_id, RequestPurpose::Turn);
                     let summary = Agent {
                         model: summary_model,
                         limits: active.limits.clone(),
@@ -2767,27 +2835,52 @@ impl Agent<'_> {
                             cancellation: cancel,
                             reason: crate::CompactionTrigger::Threshold,
                             will_retry: false,
+                            recovery_abort: None,
                             skip_without_model: !exceeds && !model_summary_available,
                         },
                         observer,
                         Some(followups),
                     )
                     .await?;
-                    if let Some((spent, provided, retries)) = summary {
-                        budget -= spent;
-                        next_request_index += retries;
-                        states = session.extension_states();
-                        compacted = true;
-                        if provided {
-                            // A supplied summary did not use a model request.
-                            next_request_index -= 1;
+                    match summary {
+                        SummaryOutcome::Completed(spent, provided, retries) => {
+                            budget -= spent;
+                            next_request_index += retries;
+                            states = session.extension_states();
+                            compacted = true;
+                            if provided {
+                                // A supplied summary did not use a model request.
+                                next_request_index -= 1;
+                            }
+                            continue;
                         }
-                        continue;
-                    }
-                    if exceeds {
-                        return Err(Error::Model(
-                            "context does not fit after compaction produced no summary".into(),
-                        ));
+                        SummaryOutcome::Aborted if !exceeds => {
+                            compacted = true;
+                            // An extension-only attempt keeps the ordinary request
+                            // unless it supplied a summary and closed its callback.
+                            if model_summary_available
+                                || open_request_callback(session, run_id, RequestPurpose::Turn)
+                                    != turn_callback
+                            {
+                                let (requests, spent) = request_usage(
+                                    session.records()[before_summary..]
+                                        .iter()
+                                        .filter(|record| record.run_id == Some(run_id)),
+                                    &[],
+                                );
+                                next_request_index = request_index.saturating_add(requests);
+                                budget =
+                                    budget.saturating_sub(spent.min(u64::from(u32::MAX)) as u32);
+                                states = session.extension_states();
+                                continue;
+                            }
+                        }
+                        SummaryOutcome::Aborted | SummaryOutcome::Skipped if exceeds => {
+                            return Err(Error::Model(
+                                "context does not fit after compaction produced no summary".into(),
+                            ));
+                        }
+                        SummaryOutcome::Aborted | SummaryOutcome::Skipped => {}
                     }
                 }
                 let advertised: HashSet<_> = attempt
@@ -3303,6 +3396,7 @@ impl Agent<'_> {
                 cancellation: cancel,
                 reason: crate::CompactionTrigger::Threshold,
                 will_retry: false,
+                recovery_abort: None,
                 skip_without_model: !model_summary_available,
             },
             observer,
@@ -3351,7 +3445,7 @@ impl Agent<'_> {
             // A completed summary is safe to reuse only when no external
             // hooks could have run before the interruption.
             if self.registry.extensions.is_empty()
-                && let Some((summary, _, billing, retention, request_id, usage, metadata)) =
+                && let Some((summary, _, billing, retention, summary_id, usage, metadata)) =
                     completed_overflow_summary(
                         session,
                         run_id,
@@ -3359,16 +3453,26 @@ impl Agent<'_> {
                         self.model_name,
                     )
             {
+                let cancellation = session.compaction_status.cancellable(cancel);
                 let _activity = session.compaction_status.begin();
                 session
                     .wait_with_live_model(
                         observer,
-                        self.settle_usage(request_id, &usage, &metadata),
+                        self.settle_usage(summary_id, &usage, &metadata),
                     )
                     .await?;
                 self.commit_recovered_overflow(
-                    session, summary, retention, states, billing, cancel, observer, followups,
-                    false,
+                    session,
+                    summary,
+                    retention,
+                    states,
+                    billing,
+                    cancel,
+                    observer,
+                    followups,
+                    OverflowAbort::Silent(request_id),
+                    summary_id,
+                    cancellation,
                 )
                 .await?;
                 return Ok(());
@@ -3376,7 +3480,7 @@ impl Agent<'_> {
             let marker_index = branch.iter().rposition(|record| matches!(&record.event,
                 Event::SourceEntry { format, entry } if format == "pi-rs:silent-overflow" && entry["requestId"] == request_id.to_string())).expect("marker was found");
             let following = &branch[marker_index + 1..];
-            if following.iter().any(|record| matches!(&record.event, Event::SourceEntry { format, .. } if format == "pi-rs:silent-overflow-skipped-v1")) {
+            if overflow_recovery_ended(branch[marker_index], following) {
                 return Ok(());
             }
             let summary_request = following
@@ -3415,14 +3519,7 @@ impl Agent<'_> {
                     .wait_with_live_model(observer, self.settle_usage(id, &usage, &metadata))
                     .await?;
             }
-            commit(
-                session,
-                Event::SourceEntry {
-                    format: "pi-rs:silent-overflow-skipped-v1".into(),
-                    entry: serde_json::json!({"requestId": request_id, "summaryRequestId": summary_id}),
-                },
-                observer,
-            )?;
+            skip_silent_overflow(session, request_id, summary_id, observer)?;
             return Ok(());
         }
         if !session.auto_compaction_control().enabled() {
@@ -3475,6 +3572,12 @@ impl Agent<'_> {
             return Ok(());
         }
         let request_id = *request_id;
+        if branch[index + 1..].iter().any(|record| record.run_id == Some(run_id) &&
+            matches!(&record.event, Event::SourceEntry { format, entry }
+                if format == "pi-rs:silent-overflow-skipped-v1" && entry["requestId"] == request_id.to_string()))
+        {
+            return Ok(());
+        }
         let requests_used = branch
             .iter()
             .filter(|record| {
@@ -3582,6 +3685,7 @@ impl Agent<'_> {
                     cancellation: cancel,
                     reason: crate::CompactionTrigger::Overflow,
                     will_retry: false,
+                    recovery_abort: Some(OverflowAbort::Silent(request_id)),
                     skip_without_model: false,
                 },
                 observer,
@@ -3625,9 +3729,11 @@ impl Agent<'_> {
         cancel: &CancellationToken,
         observer: &mut Observer<'_>,
         followups: &mut mpsc::Receiver<T>,
-        will_retry: bool,
-    ) -> Result<()> {
-        let _activity = session.compaction_status.begin();
+        recovery: OverflowAbort,
+        summary_id: Uuid,
+        mut cancellation: CompactionCancellation,
+    ) -> Result<bool> {
+        let will_retry = matches!(recovery, OverflowAbort::Explicit(_));
         let reason = crate::CompactionTrigger::Overflow;
         crate::sdk::publish_compaction_update(session, reason, &AutoCompactionUpdate::Started);
         notify_auto_compaction(reason, AutoCompactionUpdate::Started, observer);
@@ -3643,11 +3749,16 @@ impl Agent<'_> {
                 Some(retention),
                 None,
                 None,
-                cancel,
+                &mut cancellation,
                 observer,
                 Some(followups),
             )
             .await;
+        cancellation.close();
+        let aborted = cancellation.aborted_only(cancel, &result);
+        if aborted {
+            recovery.record(session, Some(summary_id), observer)?;
+        }
         let event = match &result {
             Ok(from_extension) => crate::LifecycleEvent::SessionCompact {
                 compaction_entry: Box::new(
@@ -3666,7 +3777,10 @@ impl Agent<'_> {
         let update = auto_compaction_update(session, event, will_retry);
         crate::sdk::publish_compaction_update(session, reason, &update);
         notify_auto_compaction(reason, update, observer);
-        result.map(|_| ())
+        if aborted {
+            return Ok(false);
+        }
+        result.map(|_| true)
     }
 
     fn migrate(
@@ -4259,6 +4373,12 @@ impl Agent<'_> {
             model_prompt_update,
         } = attempt;
         if cancel.is_cancelled() {
+            if !retain_reply {
+                return Ok(ReplyAttempt {
+                    outcome: Err(Error::Cancelled),
+                    partial_request: None,
+                });
+            }
             return Err(Error::Cancelled);
         }
         let request_id = dispatch_context.request_id;
@@ -5688,8 +5808,18 @@ impl Agent<'_> {
     ) -> Result<()> {
         ensure_settled(session.operations())?;
         let states = self.migrate(session, observer)?;
+        let mut cancellation = session.compaction_status.cancellable(cancel);
         self.commit_compaction_with_host::<AgentInput>(
-            session, compaction, &states, None, None, None, None, cancel, observer, None,
+            session,
+            compaction,
+            &states,
+            None,
+            None,
+            None,
+            None,
+            &mut cancellation,
+            observer,
+            None,
         )
         .await
         .map(|_| ())
@@ -5704,6 +5834,8 @@ impl Agent<'_> {
         observer: &mut Observer<'_>,
         inputs: &mut mpsc::Receiver<AgentInput>,
     ) -> Result<()> {
+        let mut cancellation = session.compaction_status.cancellable(cancel);
+        crate::sdk::ManualCompaction::start(session);
         ensure_settled(session.operations())?;
         let states = self.migrate(session, observer)?;
         self.commit_compaction_with_host(
@@ -5714,7 +5846,7 @@ impl Agent<'_> {
             None,
             None,
             None,
-            cancel,
+            &mut cancellation,
             observer,
             Some(inputs),
         )
@@ -5765,6 +5897,7 @@ impl Agent<'_> {
             self.compaction_tokens(session).keep_recent_tokens,
             1,
         )?;
+        let mut cancellation = session.compaction_status.cancellable(cancel);
         self.commit_compaction_with_host::<AgentInput>(
             session,
             Compaction {
@@ -5776,7 +5909,7 @@ impl Agent<'_> {
             Some(retention),
             None,
             None,
-            cancel,
+            &mut cancellation,
             observer,
             None,
         )
@@ -6409,6 +6542,8 @@ impl Agent<'_> {
         inputs: Option<&mut mpsc::Receiver<T>>,
         instructions: Option<&str>,
     ) -> Result<()> {
+        let mut cancellation = session.compaction_status.cancellable(cancel);
+        crate::sdk::ManualCompaction::start(session);
         let preparation = (|| {
             ensure_settled(session.operations())?;
             let states = self.migrate(session, observer)?;
@@ -6425,6 +6560,7 @@ impl Agent<'_> {
         let (states, retention) = match preparation {
             Ok(preparation) => preparation,
             Err(error) => {
+                cancellation.close();
                 let event =
                     compaction_failed_event(crate::CompactionTrigger::Manual, &error, cancel);
                 publish_compaction_failure(session, crate::CompactionTrigger::Manual, &event);
@@ -6453,7 +6589,7 @@ impl Agent<'_> {
             .limits
             .output_tokens_per_request
             .min(self.limits.output_tokens_per_run);
-        self.summarize_prefix(
+        self.summarize_prefix_with_cancellation(
             session,
             &states,
             SummaryScope {
@@ -6468,10 +6604,12 @@ impl Agent<'_> {
                 cancellation: cancel,
                 reason: crate::CompactionTrigger::Manual,
                 will_retry: false,
+                recovery_abort: None,
                 skip_without_model: false,
             },
             observer,
             inputs,
+            cancellation,
         )
         .await?;
         Ok(())
@@ -6484,29 +6622,79 @@ impl Agent<'_> {
         scope: SummaryScope<'_>,
         observer: &mut Observer<'_>,
         inputs: Option<&mut mpsc::Receiver<T>>,
-    ) -> Result<Option<(u32, bool, usize)>> {
+    ) -> Result<SummaryOutcome> {
+        let cancellation = session.compaction_status.cancellable(scope.cancellation);
+        self.summarize_prefix_with_cancellation(
+            session,
+            states,
+            scope,
+            observer,
+            inputs,
+            cancellation,
+        )
+        .await
+    }
+
+    async fn summarize_prefix_with_cancellation<T: Into<AgentInput> + Send>(
+        &self,
+        session: &mut Session,
+        states: &ExtensionStates,
+        scope: SummaryScope<'_>,
+        observer: &mut Observer<'_>,
+        inputs: Option<&mut mpsc::Receiver<T>>,
+        cancellation: CompactionCancellation,
+    ) -> Result<SummaryOutcome> {
         let reason = scope.reason;
         let _activity = (!matches!(reason, crate::CompactionTrigger::Manual))
             .then(|| session.compaction_status.begin());
         let will_retry = scope.will_retry;
-        let cancellation = scope.cancellation;
+        let recovery_abort = scope.recovery_abort;
+        let before_summary = session.records().len();
+        let parent = scope.cancellation;
+        let token = cancellation.token.clone();
         let prestart = scope.prestart.is_some();
-        let mut progress = SummaryProgress::default();
+        let scope = SummaryScope {
+            cancellation: &token,
+            ..scope
+        };
+        let mut progress = SummaryProgress::new(cancellation);
         let result = self
             .summarize_prefix_inner(session, states, scope, observer, inputs, &mut progress)
             .await;
+        progress.cancellation.close();
+        let cancellation = &token;
         if matches!(result, Ok(None)) {
-            return Ok(None);
+            return Ok(SummaryOutcome::Skipped);
         }
         // Only optional summary failures may fall back to the prompt. A
         // checkpoint, settlement, or allowance failure must stop the run.
+        let targeted_abort = !matches!(progress.failure, SummaryFailure::Checkpoint)
+            && progress.cancellation.aborted_only(parent, &result);
+        if targeted_abort {
+            abandon_request_callback(session, RequestPurpose::Summary, observer)?;
+            if let Some(recovery) = recovery_abort {
+                let summary_id = session.records()[before_summary..].iter().rev().find_map(
+                    |record| match &record.event {
+                        Event::ModelRequested { request_id, .. }
+                            if record.run_id == session.current_run_id() =>
+                        {
+                            *request_id
+                        }
+                        _ => None,
+                    },
+                );
+                recovery.record(session, summary_id, observer)?;
+            }
+        }
+        let targeted_auto_abort =
+            targeted_abort && !matches!(reason, crate::CompactionTrigger::Manual);
         let optional_failure = prestart
             && result
                 .as_ref()
                 .err()
                 .is_some_and(|error| match progress.failure {
                     SummaryFailure::Optional => true,
-                    SummaryFailure::Fatal => false,
+                    SummaryFailure::Fatal | SummaryFailure::Checkpoint => false,
                     SummaryFailure::ByError => matches!(
                         error,
                         Error::Model(_)
@@ -6531,7 +6719,12 @@ impl Agent<'_> {
             },
             Ok(None) => unreachable!("skipped above"),
             Err(error) => {
-                let mut event = compaction_failed_event(reason, error, cancellation);
+                let token = if matches!(error, Error::Cancelled) {
+                    cancellation
+                } else {
+                    parent
+                };
+                let mut event = compaction_failed_event(reason, error, token);
                 if let crate::LifecycleEvent::SessionCompactFailed {
                     from_extension: value,
                     ..
@@ -6595,11 +6788,17 @@ impl Agent<'_> {
                 message: &message,
             });
         }
-        if optional_failure {
-            return Ok(None);
+        if targeted_auto_abort {
+            return Ok(SummaryOutcome::Aborted);
         }
-        result.map(|value| {
-            value.map(|(spent, _)| (spent, progress.supplied_without_model, progress.retries))
+        if optional_failure {
+            return Ok(SummaryOutcome::Skipped);
+        }
+        result.map(|value| match value {
+            Some((spent, _)) => {
+                SummaryOutcome::Completed(spent, progress.supplied_without_model, progress.retries)
+            }
+            None => SummaryOutcome::Skipped,
         })
     }
 
@@ -6621,6 +6820,7 @@ impl Agent<'_> {
             cancellation: cancel,
             reason,
             will_retry,
+            recovery_abort: _,
             skip_without_model,
         } = scope;
         let has_pre_summary_hook = self
@@ -6744,7 +6944,7 @@ impl Agent<'_> {
                 Some(retained),
                 Some(&result),
                 prestart.map(|prior| prior.tokens_before),
-                cancel,
+                &mut progress.cancellation,
                 observer,
                 inputs,
             )
@@ -6834,7 +7034,7 @@ impl Agent<'_> {
                 let reply = active
                     .reply(session, attempt, false, cancel, observer, inputs.as_deref_mut(), None)
                     .await
-                    .inspect_err(|_| progress.failure = SummaryFailure::Fatal)?
+                    .inspect_err(|_| progress.failure = SummaryFailure::Checkpoint)?
                     .outcome;
                 let settings = retry_control.settings();
                 let Err(Error::RetryableModel(message)) = &reply else {
@@ -6876,7 +7076,7 @@ impl Agent<'_> {
                                 None => std::future::pending().await,
                             }
                         } => queue_input(session, input.into(), observer)
-                            .inspect_err(|_| progress.failure = SummaryFailure::Fatal)?,
+                            .inspect_err(|_| progress.failure = SummaryFailure::Checkpoint)?,
                     }
                 }
                 drop(waiting);
@@ -6889,7 +7089,7 @@ impl Agent<'_> {
             });
         }
         let (reply, allowance) = outcome.inspect_err(|error| {
-            if !matches!(progress.failure, SummaryFailure::Fatal) {
+            if !matches!(progress.failure, SummaryFailure::Checkpoint) {
                 progress.failure = SummaryFailure::from_model_error(error);
             }
         })?;
@@ -6927,7 +7127,7 @@ impl Agent<'_> {
                 Some(retention),
                 None,
                 prestart.map(|prior| prior.tokens_before),
-                cancel,
+                &mut progress.cancellation,
                 observer,
                 inputs,
             )
@@ -6976,10 +7176,11 @@ impl Agent<'_> {
         minimum_retention: Option<RetentionPlan>,
         extension_result: Option<&crate::ExtensionCompaction>,
         prior_tokens: Option<u64>,
-        cancel: &CancellationToken,
+        cancellation: &mut CompactionCancellation,
         observer: &mut Observer<'_>,
         mut inputs: Option<&mut mpsc::Receiver<T>>,
     ) -> Result<bool> {
+        let cancel = &cancellation.token;
         let file_operations = if extension_result.is_none() {
             minimum_retention.map(|retention| {
                 crate::compaction_files::FileOperations::collect(session, retention.boundary)
@@ -7116,6 +7317,7 @@ impl Agent<'_> {
         } else {
             None
         };
+        cancellation.check_before_commit()?;
         commit_compaction_record(
             session,
             event,
@@ -7229,6 +7431,98 @@ struct OverflowRecoveryState {
     started: bool,
     compacted: bool,
     summary_started: bool,
+    aborted: bool,
+}
+
+const OVERFLOW_RECOVERY_ABORTED_FORMAT: &str = "pi-rs:overflow-recovery-aborted-v1";
+const OVERFLOW_RECOVERY_ABORTED_MESSAGE: &str = "context overflow recovery was cancelled";
+
+#[derive(Clone, Copy)]
+enum OverflowAbort {
+    Explicit(Uuid),
+    Silent(Uuid),
+}
+
+impl OverflowAbort {
+    fn record(
+        self,
+        session: &mut Session,
+        summary_id: Option<Uuid>,
+        observer: &mut Observer<'_>,
+    ) -> Result<()> {
+        match self {
+            Self::Explicit(request_id) => commit(
+                session,
+                Event::SourceEntry {
+                    format: OVERFLOW_RECOVERY_ABORTED_FORMAT.into(),
+                    entry: serde_json::json!({"requestId": request_id, "summaryRequestId": summary_id}),
+                },
+                observer,
+            ),
+            Self::Silent(request_id) => {
+                skip_silent_overflow(session, request_id, summary_id, observer)
+            }
+        }
+    }
+}
+fn skip_silent_overflow(
+    session: &mut Session,
+    request_id: Uuid,
+    summary_id: Option<Uuid>,
+    observer: &mut Observer<'_>,
+) -> Result<()> {
+    commit(
+        session,
+        Event::SourceEntry {
+            format: "pi-rs:silent-overflow-skipped-v1".into(),
+            entry: serde_json::json!({"requestId": request_id, "summaryRequestId": summary_id}),
+        },
+        observer,
+    )
+}
+
+fn overflow_recovery_ended(start: &Record, following: &[&Record]) -> bool {
+    let Event::SourceEntry { format, entry } = &start.event else {
+        return false;
+    };
+    let terminal = match format.as_str() {
+        "pi-rs:overflow-recovery" => OVERFLOW_RECOVERY_ABORTED_FORMAT,
+        "pi-rs:silent-overflow" => "pi-rs:silent-overflow-skipped-v1",
+        _ => return false,
+    };
+    let Some(request_id) = entry["requestId"].as_str() else {
+        return false;
+    };
+    following.iter().any(|record| {
+        record.run_id == start.run_id
+            && matches!(&record.event, Event::SourceEntry { format, entry }
+            if format == terminal && entry["requestId"].as_str() == Some(request_id))
+    })
+}
+
+pub(crate) fn resolved_overflow_recovery(session: &Session, run_id: Uuid) -> Option<Result<()>> {
+    let branch = session.branch();
+    let epoch = overflow_recovery_epoch(&branch, run_id);
+    let marker = last_overflow_recovery_marker(epoch, run_id)?;
+    let start = epoch[marker];
+    if !overflow_recovery_ended(start, &epoch[marker + 1..]) {
+        return None;
+    }
+    let Event::SourceEntry { format, .. } = &start.event else {
+        return None;
+    };
+    Some(if format == "pi-rs:overflow-recovery" {
+        Err(Error::Model(OVERFLOW_RECOVERY_ABORTED_MESSAGE.into()))
+    } else {
+        Ok(())
+    })
+}
+
+fn last_overflow_recovery_marker(branch: &[&Record], run_id: Uuid) -> Option<usize> {
+    branch.iter().rposition(|record| {
+        record.run_id == Some(run_id) && matches!(&record.event,
+            Event::SourceEntry { format, .. } if format == "pi-rs:overflow-recovery" || format == "pi-rs:silent-overflow")
+    })
 }
 
 fn overflow_recovery_epoch<'a>(branch: &'a [&'a Record], run_id: Uuid) -> &'a [&'a Record] {
@@ -7257,6 +7551,44 @@ fn overflow_recovery_attempted(session: &Session, run_id: Uuid) -> bool {
         && matches!(&record.event, Event::SourceEntry { format, .. } if format == "pi-rs:overflow-recovery"))
 }
 
+fn request_usage<'a>(
+    records: impl Iterator<Item = &'a Record> + Clone,
+    excluded: &[Option<Uuid>],
+) -> (usize, u64) {
+    let completions: HashMap<_, _> = records
+        .clone()
+        .filter_map(|record| match &record.event {
+            Event::ModelFinished {
+                request_id, usage, ..
+            } => Some((*request_id, usage)),
+            _ => None,
+        })
+        .collect();
+    let mut requests_used = 0usize;
+    let mut output_used = 0u64;
+    for record in records {
+        if let Event::ModelRequested {
+            request_id,
+            max_output_tokens,
+            ..
+        } = &record.event
+        {
+            if request_id.is_some_and(|id| excluded.contains(&Some(id))) {
+                continue;
+            }
+            requests_used = requests_used.saturating_add(1);
+            let usage = request_id.and_then(|id| completions.get(&id).copied());
+            let spent = match usage {
+                Some(UsageReport::Measured { usage }) => usage.output_tokens,
+                Some(UsageReport::Estimated { output_tokens }) => *output_tokens,
+                Some(UsageReport::Unconfirmed) | None => u64::from(*max_output_tokens),
+            };
+            output_used = output_used.saturating_add(spent);
+        }
+    }
+    (requests_used, output_used)
+}
+
 // Settlement follows durable completion, even when a summary cannot safely be
 // replayed. Do not couple accounting to retention or response validation.
 fn durable_recovery_usage(
@@ -7267,7 +7599,7 @@ fn durable_recovery_usage(
     let epoch = overflow_recovery_epoch(&branch, run_id);
     let mut ids = Vec::new();
     if let Some(recovery) =
-        overflow_recovery_state(session, run_id).filter(|state| !state.compacted)
+        overflow_recovery_state(session, run_id).filter(|state| !state.compacted && !state.aborted)
     {
         ids.push((recovery.request_id, false));
     }
@@ -7278,12 +7610,25 @@ fn durable_recovery_usage(
         ids.push((id, false));
     }
     // A retry is dispatched only after the preceding attempt was settled.
-    if let Some(marker) = epoch.iter().rposition(|record| record.run_id == Some(run_id) && matches!(&record.event, Event::SourceEntry { format, .. } if format == "pi-rs:overflow-recovery" || format == "pi-rs:silent-overflow"))
-        && !epoch[marker + 1..].iter().any(|record| (matches!(&record.event, Event::Compacted { .. }) || matches!(&record.event, Event::SourceEntry { format, .. } if format == "pi-rs:silent-overflow-skipped-v1")))
-        && let Some(id) = epoch[marker + 1..].iter().rev().find_map(|record| match &record.event {
-            Event::ModelRequested { request_id: Some(id), .. } if record.run_id == Some(run_id) => Some(*id), _ => None,
-        }) && !ids.iter().any(|(old, _)| *old == id)
-    { ids.push((id, true)); }
+    if let Some(marker) = last_overflow_recovery_marker(epoch, run_id)
+        && !overflow_recovery_ended(epoch[marker], &epoch[marker + 1..])
+        && !epoch[marker + 1..]
+            .iter()
+            .any(|record| matches!(record.event, Event::Compacted { .. }))
+        && let Some(id) = epoch[marker + 1..]
+            .iter()
+            .rev()
+            .find_map(|record| match &record.event {
+                Event::ModelRequested {
+                    request_id: Some(id),
+                    ..
+                } if record.run_id == Some(run_id) => Some(*id),
+                _ => None,
+            })
+        && !ids.iter().any(|(old, _)| *old == id)
+    {
+        ids.push((id, true));
+    }
     ids.into_iter()
         .filter_map(|(id, unconfirmed)| {
             epoch
@@ -7328,11 +7673,7 @@ pub(crate) fn resumable_compaction_run(session: &Session) -> Option<(Uuid, Optio
             .flatten()
     })?;
     let epoch = overflow_recovery_epoch(&branch, run_id);
-    let marker = epoch.iter().rposition(|record| {
-        record.run_id == Some(run_id) && matches!(&record.event,
-            Event::SourceEntry { format, .. } if format == "pi-rs:overflow-recovery" || format == "pi-rs:silent-overflow")
-    });
-    let Some(marker) = marker else {
+    let Some(marker) = last_overflow_recovery_marker(epoch, run_id) else {
         let request_id = overflow_recovery_state(session, run_id)
             .filter(|state| !state.compacted)
             .map(|state| state.request_id)
@@ -7352,7 +7693,7 @@ pub(crate) fn resumable_compaction_run(session: &Session) -> Option<(Uuid, Optio
         return Some((run_id, model, false));
     };
     let following = &epoch[marker + 1..];
-    if following.iter().any(|record| matches!(&record.event, Event::SourceEntry { format, .. } if format == "pi-rs:silent-overflow-skipped-v1")) {
+    if overflow_recovery_ended(epoch[marker], following) {
         return None;
     }
     if following.iter().any(|record| {
@@ -7391,6 +7732,9 @@ fn completed_overflow_summary(
         record.run_id == Some(run_id)
             && matches!(&record.event, Event::SourceEntry { format, .. } if format == marker_format)
     })?;
+    if overflow_recovery_ended(branch[marker], &branch[marker + 1..]) {
+        return None;
+    }
     let mut attempts = branch
         .iter()
         .enumerate()
@@ -7569,7 +7913,8 @@ fn overflow_recovery_state(session: &Session, run_id: Uuid) -> Option<OverflowRe
         }
         let summary_started = following.iter().any(|record| record.run_id == Some(run_id)
             && matches!(record.event, Event::ModelRequested { .. }));
-        return Some(OverflowRecoveryState { request_id, started: true, compacted: compacted_at.is_some(), summary_started });
+        let aborted = overflow_recovery_ended(marker, following);
+        return Some(OverflowRecoveryState { request_id, started: true, compacted: compacted_at.is_some(), summary_started, aborted });
     }
     let request_id = branch
         .iter()
@@ -7594,6 +7939,7 @@ fn overflow_recovery_state(session: &Session, run_id: Uuid) -> Option<OverflowRe
         started: false,
         compacted: false,
         summary_started: false,
+        aborted: false,
     })
 }
 
@@ -7860,15 +8206,23 @@ struct SummaryScope<'a> {
     cancellation: &'a CancellationToken,
     reason: crate::CompactionTrigger,
     will_retry: bool,
+    recovery_abort: Option<OverflowAbort>,
     skip_without_model: bool,
 }
 
-#[derive(Default)]
+#[derive(Debug, PartialEq, Eq)]
+enum SummaryOutcome {
+    Skipped,
+    Completed(u32, bool, usize),
+    Aborted,
+}
+
 struct SummaryProgress {
     retries: usize,
     reported: bool,
     supplied_without_model: bool,
     failure: SummaryFailure,
+    cancellation: CompactionCancellation,
 }
 
 #[derive(Default)]
@@ -7877,6 +8231,7 @@ enum SummaryFailure {
     ByError,
     Optional,
     Fatal,
+    Checkpoint,
 }
 
 impl SummaryFailure {
@@ -7892,6 +8247,16 @@ impl SummaryFailure {
 }
 
 impl SummaryProgress {
+    fn new(cancellation: CompactionCancellation) -> Self {
+        Self {
+            retries: 0,
+            reported: false,
+            supplied_without_model: false,
+            failure: SummaryFailure::default(),
+            cancellation,
+        }
+    }
+
     fn start(
         &mut self,
         session: &Session,
@@ -7910,8 +8275,16 @@ fn abandon_turn_request_for_summary(
     session: &mut Session,
     observer: &mut Observer<'_>,
 ) -> Result<()> {
+    abandon_request_callback(session, RequestPurpose::Turn, observer)
+}
+
+fn abandon_request_callback(
+    session: &mut Session,
+    purpose: RequestPurpose,
+    observer: &mut Observer<'_>,
+) -> Result<()> {
     if let Some(run_id) = session.current_run_id()
-        && let Some(id) = open_request_callback(session, run_id, RequestPurpose::Turn)
+        && let Some(id) = open_request_callback(session, run_id, purpose)
     {
         commit(session, Event::RequestCallbackAbandoned { id }, observer)?;
     }
@@ -10415,7 +10788,7 @@ mod tree_tests {
                     agent
                         .summarize(&mut session, 1, &token, &mut |_| {})
                         .await
-                        .map(|()| Some((0, true, 0)))
+                        .map(|()| SummaryOutcome::Completed(0, true, 0))
                 } else {
                     agent
                         .summarize_prefix::<AgentInput>(
@@ -10430,6 +10803,7 @@ mod tree_tests {
                                 cancellation: &token,
                                 reason,
                                 will_retry: false,
+                                recovery_abort: None,
                                 skip_without_model: false,
                             },
                             &mut |_| {},
@@ -10444,7 +10818,7 @@ mod tree_tests {
                     assert_eq!(events.last().unwrap()["type"], "session_compact_failed");
                     assert_eq!(events.last().unwrap()["aborted"], cancel);
                 } else {
-                    assert_eq!(result.unwrap(), Some((0, true, 0)));
+                    assert_eq!(result.unwrap(), SummaryOutcome::Completed(0, true, 0));
                     assert!(
                         matches!(&session.records().last().unwrap().event, Event::Compacted { summary, retain_from, tokens_before: Some(123), .. } if summary == "extension summary" && *retain_from == retention.boundary)
                     );
@@ -11074,6 +11448,7 @@ mod tree_tests {
         turn: TurnModel,
         summary_id: Uuid,
         fail_once: std::sync::atomic::AtomicBool,
+        abort_during_settlement: Option<CompactionStatus>,
         settlements: std::sync::Mutex<Vec<(Uuid, UsageReport, ModelMetadata)>>,
         allowances: std::sync::Mutex<Vec<u32>>,
     }
@@ -11093,6 +11468,10 @@ mod tree_tests {
             metadata: &ModelMetadata,
         ) -> Result<()> {
             if request_id == self.summary_id {
+                if let Some(status) = &self.abort_during_settlement {
+                    assert!(status.is_compacting());
+                    status.abort_compaction();
+                }
                 self.settlements.lock().unwrap().push((
                     request_id,
                     usage.clone(),
@@ -11242,6 +11621,247 @@ mod tree_tests {
                 .iter()
                 .any(|record| matches!(record.event, Event::Compacted { .. }))
         );
+    }
+
+    async fn assert_abort_during_recovered_summary_settlement(
+        source: &Session,
+        run_id: Uuid,
+        summary_id: Uuid,
+        silent: bool,
+    ) {
+        for fail_once in [false, true] {
+            let mut session = Session::from_records(source.records().to_vec()).unwrap();
+            let model = RecoverySettlementModel {
+                turn: TurnModel(std::sync::atomic::AtomicUsize::new(0)),
+                summary_id,
+                fail_once: std::sync::atomic::AtomicBool::new(fail_once),
+                abort_during_settlement: Some(session.compaction_status.clone()),
+                settlements: std::sync::Mutex::new(Vec::new()),
+                allowances: std::sync::Mutex::new(Vec::new()),
+            };
+            let registry = Registry::default();
+            let agent = Agent {
+                model: &model,
+                model_name: "fixture",
+                registry: &registry,
+                system_prompt: "",
+                limits: Limits::default(),
+            };
+            let (_sender, mut inputs) = mpsc::channel::<String>(1);
+            let outcome = agent
+                .run_correlated(
+                    &mut session,
+                    run_id,
+                    None,
+                    &mut inputs,
+                    &CancellationToken::new(),
+                    &mut |_| {},
+                )
+                .await;
+            if fail_once {
+                assert!(
+                    matches!(outcome, Err(Error::RetryableModel(message)) if message == "settlement unavailable")
+                );
+                assert!(resumable_compaction_run(&session).is_some());
+            } else {
+                if silent {
+                    assert_eq!(outcome.unwrap(), "answer");
+                } else {
+                    assert!(
+                        matches!(outcome, Err(Error::Model(message)) if message == OVERFLOW_RECOVERY_ABORTED_MESSAGE)
+                    );
+                }
+                assert!(resumable_compaction_run(&session).is_none());
+            }
+            assert_eq!(model.settlements.lock().unwrap().len(), 1);
+            assert_eq!(model.turn.0.load(Ordering::SeqCst), 0);
+            assert!(
+                !session
+                    .records()
+                    .iter()
+                    .any(|record| matches!(record.event, Event::Compacted { .. }))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn aborting_threshold_charges_summary_requests_and_rebuilds_the_turn() {
+        let model = TurnModel(std::sync::atomic::AtomicUsize::new(0));
+        let registry = Registry::default();
+        let agent = Agent {
+            model: &model,
+            model_name: "fixture",
+            registry: &registry,
+            system_prompt: "",
+            limits: Limits {
+                model_requests: 2,
+                context_window: Some(1000),
+                output_tokens_per_request: 16,
+                output_tokens_per_run: 20,
+                compaction_tokens: Some(crate::CompactionTokens {
+                    reserve_tokens: Some(900),
+                    keep_recent_tokens: None,
+                }),
+                ..Limits::default()
+            },
+        };
+        let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+        seed_compaction_history(&mut session);
+        let status = session.compaction_status.clone();
+        let (_sender, mut inputs) = mpsc::channel(1);
+        let result = agent
+            .run(
+                &mut session,
+                Some("new information ".repeat(80)),
+                &mut inputs,
+                &CancellationToken::new(),
+                &mut |event| {
+                    if matches!(event, Notification::SummaryRequest) {
+                        status.abort_compaction();
+                    }
+                },
+            )
+            .await;
+        assert_eq!(result.unwrap(), "answer");
+        assert_eq!(model.0.load(Ordering::SeqCst), 1);
+        let allowances: Vec<_> = session
+            .records()
+            .iter()
+            .filter_map(|record| match record.event {
+                Event::ModelRequested {
+                    max_output_tokens, ..
+                } => Some(max_output_tokens),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(allowances, [10, 10]);
+        assert!(
+            !session
+                .records()
+                .iter()
+                .any(|record| matches!(record.event, Event::Compacted { .. }))
+        );
+        let run_id = session.records().last().unwrap().run_id.unwrap();
+        assert!(crate::before_agent_start::compaction_start(&session.branch(), run_id).is_none());
+    }
+
+    #[tokio::test]
+    async fn aborting_overflow_closes_recovery_across_journal_reopen() {
+        let registry = Registry::default();
+        for (silent, before_dispatch) in [(false, false), (false, true), (true, false)] {
+            let explicit_model = OverflowModel {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                always_fail: false,
+                minimum_output_tokens: 1,
+            };
+            let silent_model = SilentOverflowModel(std::sync::atomic::AtomicUsize::new(0), None);
+            let model: &dyn Model = if silent {
+                &silent_model
+            } else {
+                &explicit_model
+            };
+            let agent = Agent {
+                model,
+                model_name: "fixture",
+                registry: &registry,
+                system_prompt: "",
+                limits: Limits {
+                    model_requests: 3,
+                    context_window: Some(1000),
+                    output_tokens_per_request: 16,
+                    compaction_tokens: Some(crate::CompactionTokens {
+                        reserve_tokens: Some(0),
+                        keep_recent_tokens: None,
+                    }),
+                    ..Limits::default()
+                },
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("abort-overflow.jsonl");
+            let mut session = Session::open(&path).unwrap();
+            seed_compaction_history(&mut session);
+            let status = session.compaction_status.clone();
+            let (_sender, mut inputs) = mpsc::channel(1);
+            let cancel = CancellationToken::new();
+            let result = agent
+                .run(
+                    &mut session,
+                    Some("new".into()),
+                    &mut inputs,
+                    &cancel,
+                    &mut |event| {
+                        let cancel_now = if before_dispatch {
+                            matches!(event, Notification::Committed(record)
+                                if matches!(&record.event, Event::SourceEntry { format, .. }
+                                    if format == "pi-rs:overflow-retention-v1"))
+                        } else {
+                            matches!(event, Notification::SummaryRequest)
+                        };
+                        if cancel_now {
+                            status.abort_compaction();
+                        }
+                    },
+                )
+                .await;
+            assert!(!cancel.is_cancelled());
+            assert!(!status.is_compacting());
+            if silent {
+                assert_eq!(result.unwrap(), "answer");
+            } else {
+                assert!(
+                    matches!(result, Err(Error::Model(message)) if message == OVERFLOW_RECOVERY_ABORTED_MESSAGE)
+                );
+            }
+            let run_id = session.records().last().unwrap().run_id.unwrap();
+            drop(session);
+            let reopened = Session::open(&path).unwrap();
+            assert!(resumable_compaction_run(&reopened).is_none());
+            assert!(durable_recovery_usage(&reopened, run_id).is_empty());
+            assert!(
+                !reopened
+                    .records()
+                    .iter()
+                    .any(|record| matches!(record.event, Event::Compacted { .. }))
+            );
+            assert!(
+                matches!(
+                    resolved_overflow_recovery(&reopened, run_id),
+                    Some(Ok(())) if silent
+                ) || matches!(
+                    resolved_overflow_recovery(&reopened, run_id),
+                    Some(Err(Error::Model(message))) if !silent && message == OVERFLOW_RECOVERY_ABORTED_MESSAGE
+                )
+            );
+            assert_eq!(
+                reopened.last_assistant_text().as_deref(),
+                Some(if silent { "answer" } else { "old reply" })
+            );
+            assert_eq!(
+                reopened
+                    .records()
+                    .iter()
+                    .filter(|record| matches!(record.event, Event::ModelRequested { .. }))
+                    .count(),
+                if before_dispatch { 1 } else { 2 }
+            );
+        }
+    }
+
+    fn seed_compaction_history(session: &mut Session) {
+        session
+            .append(Event::User {
+                content: "old".into(),
+                input_id: None,
+            })
+            .unwrap();
+        session
+            .append(Event::Assistant {
+                content: "old reply".into(),
+                invocations: vec![],
+                usage: None,
+                request_id: None,
+            })
+            .unwrap();
     }
 
     struct OverflowSummaryHook {
@@ -11666,6 +12286,7 @@ mod tree_tests {
             turn: TurnModel(std::sync::atomic::AtomicUsize::new(0)),
             summary_id,
             fail_once: std::sync::atomic::AtomicBool::new(false),
+            abort_during_settlement: None,
             settlements: std::sync::Mutex::new(Vec::new()),
             allowances: std::sync::Mutex::new(Vec::new()),
         };
@@ -12573,6 +13194,7 @@ mod tree_tests {
             .unwrap();
         drop(session);
         let mut session = Session::open(&path).unwrap();
+        assert_abort_during_recovered_summary_settlement(&session, run_id, summary_id, false).await;
         for case in 0..5 {
             let mut records = session.records().to_vec();
             for record in &mut records {
@@ -12604,6 +13226,7 @@ mod tree_tests {
                 turn: TurnModel(std::sync::atomic::AtomicUsize::new(0)),
                 summary_id,
                 fail_once: std::sync::atomic::AtomicBool::new(true),
+                abort_during_settlement: None,
                 settlements: std::sync::Mutex::new(Vec::new()),
                 allowances: std::sync::Mutex::new(Vec::new()),
             };
@@ -12694,6 +13317,7 @@ mod tree_tests {
                 turn: TurnModel(std::sync::atomic::AtomicUsize::new(0)),
                 summary_id,
                 fail_once: std::sync::atomic::AtomicBool::new(false),
+                abort_during_settlement: None,
                 settlements: std::sync::Mutex::new(Vec::new()),
                 allowances: std::sync::Mutex::new(Vec::new()),
             };
@@ -12740,6 +13364,7 @@ mod tree_tests {
             turn: TurnModel(std::sync::atomic::AtomicUsize::new(0)),
             summary_id,
             fail_once: std::sync::atomic::AtomicBool::new(false),
+            abort_during_settlement: None,
             settlements: std::sync::Mutex::new(Vec::new()),
             allowances: std::sync::Mutex::new(Vec::new()),
         };
@@ -12778,6 +13403,7 @@ mod tree_tests {
             turn: TurnModel(std::sync::atomic::AtomicUsize::new(0)),
             summary_id,
             fail_once: std::sync::atomic::AtomicBool::new(true),
+            abort_during_settlement: None,
             settlements: std::sync::Mutex::new(Vec::new()),
             allowances: std::sync::Mutex::new(Vec::new()),
         };
@@ -13010,11 +13636,13 @@ mod tree_tests {
         }
         drop(session);
         let mut session = Session::open(&path).unwrap();
+        assert_abort_during_recovered_summary_settlement(&session, run_id, summary_id, true).await;
         session.auto_compaction_control().set_enabled(false);
         let model = RecoverySettlementModel {
             turn: TurnModel(std::sync::atomic::AtomicUsize::new(0)),
             summary_id,
             fail_once: std::sync::atomic::AtomicBool::new(true),
+            abort_during_settlement: None,
             settlements: std::sync::Mutex::new(Vec::new()),
             allowances: std::sync::Mutex::new(Vec::new()),
         };
@@ -13309,16 +13937,19 @@ mod tree_tests {
                         cancellation: &CancellationToken::new(),
                         reason,
                         will_retry: matches!(reason, crate::CompactionTrigger::Overflow),
+                        recovery_abort: None,
                         skip_without_model: false,
                     },
                     &mut |event| dispatch_agent_event(event, &mut observe),
                     None,
                 )
                 .await
-                .unwrap()
                 .unwrap();
             assert_eq!(updates, ["start", "request", "end"]);
-            assert!(!result.1, "a legacy edit must not refund the model request");
+            assert!(
+                matches!(result, SummaryOutcome::Completed(_, false, _)),
+                "a legacy edit must not refund the model request"
+            );
             assert_eq!(model.0.load(Ordering::SeqCst), 1);
             let record = session.records().iter().find(|r| matches!(&r.event, Event::Compacted { summary, .. } if summary == "answer [legacy]")).unwrap();
             assert_eq!(
@@ -14060,6 +14691,7 @@ mod tree_tests {
                         cancellation: &token,
                         reason: crate::CompactionTrigger::Threshold,
                         will_retry: false,
+                        recovery_abort: None,
                         skip_without_model: false,
                     },
                     &mut |_| {},

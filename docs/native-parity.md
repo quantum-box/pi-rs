@@ -1072,6 +1072,15 @@ backoff and clears on cancellation or when a pending future is dropped. A
 tree transition clears its status before notifying its completion callbacks.
 [Pi session status](https://github.com/earendil-works/pi/blob/7cf495dd7a90b837afe3ca5eaf35180f561e4b8f/packages/coding-agent/src/core/agent-session.ts#L1753-L1759)
 
+A host can call `SessionControl::abort_compaction()` from another task or
+Tauri command while manual or automatic compaction is preparing its commit.
+An aborted manual request returns cancellation. Aborting an optional threshold
+summary lets the active prompt proceed within its remaining limits. Aborting
+overflow recovery ends that recovery attempt. If the provider already produced
+a successful answer, the answer stays available. Branch summaries use separate
+cancellation.
+[Pi compaction cancellation](https://github.com/earendil-works/pi/blob/8d3d0b452c1f4fabe4bdd277df1a5dc616523fc2/packages/coding-agent/src/core/agent-session.ts#L3157-L3170)
+
 The native SDK exposes live manual, threshold, and overflow compaction on
 `AgentSession::subscribe_compaction()`. Manual start precedes compaction
 preparation. Automatic start follows the native eligibility checks. A successful
