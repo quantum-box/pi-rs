@@ -88,45 +88,53 @@ async fn manual_compaction_model_error_remains_running_until_abort_after_reopen(
             ModelStub.stream(request).await
         }
     }
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("db");
-    let cancel = CancellationToken::new();
-    let options = || Options {
-        model: Arc::new(FailingSummary),
-        ..opts()
-    };
-    let id;
-    let op;
-    {
+    for retry in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let cancel = CancellationToken::new();
+        let options = || Options {
+            model: Arc::new(FailingSummary),
+            ..opts()
+        };
+        let id;
+        let op;
+        {
+            let mut h = Harness::open_paused(&path, options()).unwrap();
+            id = h
+                .create_conversation(Config {
+                    model: "test".into(),
+                    system_prompt: "".into(),
+                    max_output_tokens: 128,
+                })
+                .unwrap();
+            h.submit_and_run(id, None, "old".into(), &cancel)
+                .await
+                .unwrap();
+            h.submit_and_run(id, None, "new".into(), &cancel)
+                .await
+                .unwrap();
+            op = if retry {
+                h.request_manual_compaction_with_provider_retry(id, 0, None)
+            } else {
+                h.request_manual_compaction(id, 0, None)
+            }
+            .unwrap()
+            .unwrap();
+            assert!(h.resume(&cancel).await.is_err());
+        }
         let mut h = Harness::open_paused(&path, options()).unwrap();
-        id = h
-            .create_conversation(Config {
-                model: "test".into(),
-                system_prompt: "".into(),
-                max_output_tokens: 128,
-            })
-            .unwrap();
-        h.submit_and_run(id, None, "old".into(), &cancel)
-            .await
-            .unwrap();
-        h.submit_and_run(id, None, "new".into(), &cancel)
-            .await
-            .unwrap();
-        op = h.request_manual_compaction(id, 0, None).unwrap().unwrap();
-        assert!(h.resume(&cancel).await.is_err());
+        assert_eq!(
+            h.conversation(id).unwrap().manual_compactions[0].status,
+            ManualCompactionStatus::Running
+        );
+        h.request_abort(id).unwrap();
+        h.resume(&cancel).await.unwrap();
+        drop(h);
+        let h = Harness::open_paused(&path, options()).unwrap();
+        let record = &h.conversation(id).unwrap().manual_compactions[0];
+        assert_eq!(record.id, op);
+        assert_eq!(record.status, ManualCompactionStatus::Aborted);
     }
-    let mut h = Harness::open_paused(&path, options()).unwrap();
-    assert_eq!(
-        h.conversation(id).unwrap().manual_compactions[0].status,
-        ManualCompactionStatus::Running
-    );
-    h.request_abort(id).unwrap();
-    h.resume(&cancel).await.unwrap();
-    drop(h);
-    let h = Harness::open_paused(&path, options()).unwrap();
-    let record = &h.conversation(id).unwrap().manual_compactions[0];
-    assert_eq!(record.id, op);
-    assert_eq!(record.status, ManualCompactionStatus::Aborted);
 }
 
 #[tokio::test]
@@ -2034,6 +2042,55 @@ fn hook(
         wait,
         fail,
     })
+}
+
+#[tokio::test]
+async fn retry_opt_in_hook_decline_clears_active_format() {
+    use pi_rs_durable::extension::BeforeCompact;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut h = Harness::open_paused(&path, opts()).unwrap();
+    let seen = Arc::new(std::sync::Mutex::new(vec![]));
+    h.install_extension(compact_extension(vec![hook(
+        BeforeCompact::Decline,
+        &seen,
+        false,
+        false,
+    )]))
+    .unwrap();
+    let id = h
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: "".into(),
+            max_output_tokens: 128,
+        })
+        .unwrap();
+    h.select_extensions(id, vec!["compact".into()]).unwrap();
+    let cancel = CancellationToken::new();
+    h.submit_and_run(id, None, "old".into(), &cancel)
+        .await
+        .unwrap();
+    h.submit_and_run(id, None, "new".into(), &cancel)
+        .await
+        .unwrap();
+    h.request_manual_compaction_with_provider_retry(id, 0, None)
+        .unwrap()
+        .unwrap();
+    let before = serde_json::to_value(h.conversation(id).unwrap()).unwrap();
+    assert!(
+        before["phase"]["CompactionHook"]["preparation"]
+            .get("retryable_v1")
+            .is_some()
+    );
+    h.resume(&cancel).await.unwrap();
+    let state = h.conversation(id).unwrap();
+    assert_eq!(
+        state.manual_compactions[0].status,
+        pi_rs_durable::runtime::ManualCompactionStatus::Declined
+    );
+    let after = serde_json::to_value(state).unwrap();
+    assert_eq!(after["phase"], "Idle");
+    assert!(!after.to_string().contains("retryable_v1"));
 }
 #[tokio::test]
 async fn before_compact_replays_memo_after_cancellation_and_first_decision_wins() {
@@ -5142,4 +5199,799 @@ async fn session_equal_messages_keep_distinct_identity_across_reset_and_fork() {
         })
         .collect();
     assert_eq!(found, vec![ids[1]]);
+}
+
+#[tokio::test]
+async fn prototype_compaction_transient_settles_before_retry() {
+    use std::sync::Mutex;
+    #[derive(Default)]
+    struct Provider(Mutex<Vec<(&'static str, uuid::Uuid, Option<ModelRequest>)>>);
+    #[async_trait]
+    impl Model for Provider {
+        async fn stream(&self, request: ModelRequest) -> Result<ModelStream, Error> {
+            ModelStub.stream(request).await
+        }
+        async fn stream_for_summary(
+            &self,
+            id: uuid::Uuid,
+            _: uuid::Uuid,
+            request: ModelRequest,
+        ) -> Result<ModelStream, Error> {
+            let first = {
+                let mut log = self.0.lock().unwrap();
+                let first = !log.iter().any(|event| event.0 == "summary");
+                log.push(("summary", id, Some(request.clone())));
+                first
+            };
+            if first {
+                return Err(Error::RetryableModel("temporary failure".into()));
+            }
+            ModelStub.stream(request).await
+        }
+        async fn record_usage(
+            &self,
+            id: uuid::Uuid,
+            _: &pi_rs_core::UsageReport,
+        ) -> Result<(), Error> {
+            self.0.lock().unwrap().push(("usage", id, None));
+            Ok(())
+        }
+    }
+    for abort in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Arc::new(Provider::default());
+        let options = || Options {
+            model: provider.clone(),
+            ..opts()
+        };
+        let token = CancellationToken::new();
+        let path = dir.path().join("db");
+        let mut h = Harness::open_paused(&path, options()).unwrap();
+        let id = h
+            .create_conversation(Config {
+                model: "test".into(),
+                system_prompt: "".into(),
+                max_output_tokens: 128,
+            })
+            .unwrap();
+        h.submit_and_run(id, None, "old".into(), &token)
+            .await
+            .unwrap();
+        h.submit_and_run(id, None, "new".into(), &token)
+            .await
+            .unwrap();
+        h.request_manual_compaction_with_provider_retry(id, 0, None)
+            .unwrap()
+            .unwrap();
+        let stop = CancellationToken::new();
+        let trigger = stop.clone();
+        let observed = provider.clone();
+        tokio::spawn(async move {
+            loop {
+                let done = {
+                    let log = observed.0.lock().unwrap();
+                    log.iter().position(|e| e.0 == "summary").is_some_and(|i| {
+                        log[i + 1..]
+                            .iter()
+                            .any(|e| e.0 == "usage" && e.1 == log[i].1)
+                    })
+                };
+                if done {
+                    trigger.cancel();
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        });
+        assert!(h.resume(&stop).await.is_err());
+        drop(h);
+        let raw = durable_store::Store::open(&path).unwrap();
+        let key = format!("runtime/conversation/{id}");
+        let before: serde_json::Value =
+            serde_json::from_slice(&raw.get(key.as_bytes()).unwrap().unwrap().value).unwrap();
+        drop(raw);
+        let encoded = before.to_string();
+        assert!(
+            encoded.contains("CompactionRetryWait")
+                || encoded.contains("CompactionRetryAccounting")
+        );
+        assert!(encoded.contains("started_at_ms") && encoded.contains("deadline_ms"));
+        let mut h = Harness::open_paused(&path, options()).unwrap();
+        assert_eq!(
+            serde_json::to_value(h.conversation(id).unwrap()).unwrap()["phase"],
+            before["phase"]
+        );
+        if abort {
+            h.request_abort(id).unwrap();
+            h.resume(&token).await.unwrap();
+            assert_eq!(
+                provider
+                    .0
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|e| e.0 == "summary")
+                    .count(),
+                1
+            );
+            assert_eq!(
+                h.conversation(id).unwrap().manual_compactions[0].status,
+                pi_rs_durable::runtime::ManualCompactionStatus::Aborted
+            );
+            continue;
+        }
+        h.resume(&token).await.unwrap();
+        let log = provider.0.lock().unwrap();
+        let indices: Vec<_> = log
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.0 == "summary")
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(indices.len(), 2);
+        let first = &log[indices[0]];
+        let second = &log[indices[1]];
+        assert_ne!(first.1, second.1);
+        assert_eq!(
+            serde_json::to_value(&first.2).unwrap(),
+            serde_json::to_value(&second.2).unwrap()
+        );
+        assert!(
+            log[indices[0] + 1..indices[1]]
+                .iter()
+                .any(|event| event.0 == "usage" && event.1 == first.1)
+        );
+    }
+}
+
+#[cfg(feature = "text-cli")]
+#[path = "support/compaction_rpc.rs"]
+mod compaction_rpc;
+
+struct CrashRetryProvider(std::path::PathBuf);
+#[async_trait]
+impl Model for CrashRetryProvider {
+    async fn stream(&self, request: ModelRequest) -> Result<ModelStream, Error> {
+        ModelStub.stream(request).await
+    }
+    async fn stream_for_summary(
+        &self,
+        id: uuid::Uuid,
+        _: uuid::Uuid,
+        request: ModelRequest,
+    ) -> Result<ModelStream, Error> {
+        let path = self.0.join("first-request");
+        if !path.exists() {
+            std::fs::write(path, id.to_string()).unwrap();
+            return Err(Error::RetryableModel("temporary failure".into()));
+        }
+        std::fs::write(self.0.join("second-request"), id.to_string()).unwrap();
+        if std::env::var_os("PI_COMPACTION_BLOCK_SECOND").is_some() {
+            std::future::pending::<()>().await;
+        }
+        ModelStub.stream(request).await
+    }
+    async fn record_usage(
+        &self,
+        id: uuid::Uuid,
+        report: &pi_rs_core::UsageReport,
+    ) -> Result<(), Error> {
+        use std::io::Write;
+        if matches!(report, pi_rs_core::UsageReport::Unconfirmed) {
+            writeln!(
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(self.0.join("usage"))
+                    .unwrap(),
+                "{id}"
+            )
+            .unwrap();
+            if std::env::var_os("PI_COMPACTION_BLOCK_SETTLEMENT").is_some()
+                && std::fs::read_to_string(self.0.join("first-request"))
+                    .ok()
+                    .as_deref()
+                    == Some(id.to_string().as_str())
+            {
+                std::fs::write(self.0.join("settlement-entered"), b"yes").unwrap();
+                std::future::pending::<()>().await;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "text-cli")]
+// A named loopback keeps the companion in its text-only adapter mode for this inspection.
+const COMPACTION_RETRY_PROBE_ENDPOINT: &str = "http://localhost:1/v1/responses";
+
+#[cfg(feature = "text-cli")]
+#[tokio::test]
+#[ignore = "requires the pre-retry companion binary"]
+async fn retry_opt_in_fences_old_companion_until_compaction_settles() {
+    use sha2::Digest;
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    let old = std::env::var_os("PI_COMPACTION_OLDER_COMPANION").expect("old companion required");
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("db");
+    let mut harness = Harness::open_paused(&db, opts()).unwrap();
+    let id = harness
+        .create_conversation(Config {
+            model: format!(
+                "test|openai-responses:{:x}",
+                sha2::Sha256::digest(COMPACTION_RETRY_PROBE_ENDPOINT.as_bytes())
+            ),
+            system_prompt: "".into(),
+            max_output_tokens: 128,
+        })
+        .unwrap();
+    let cancel = CancellationToken::new();
+    harness
+        .submit_and_run(id, None, "old".into(), &cancel)
+        .await
+        .unwrap();
+    harness
+        .submit_and_run(id, None, "new".into(), &cancel)
+        .await
+        .unwrap();
+    harness
+        .request_manual_compaction_with_provider_retry(id, 0, None)
+        .unwrap()
+        .unwrap();
+    drop(harness);
+    let cut = || {
+        let store = durable_store::Store::open(&db).unwrap();
+        (
+            store
+                .get(format!("runtime/conversation/{id}").as_bytes())
+                .unwrap()
+                .unwrap(),
+            store.commit_sequence().unwrap(),
+        )
+    };
+    let old_open = |target: uuid::Uuid| {
+        let mut process = Command::new(&old)
+            .env("OPENAI_API_KEY", "fixture-key")
+            .arg("--db")
+            .arg(&db)
+            .args([
+                "--endpoint",
+                COMPACTION_RETRY_PROBE_ENDPOINT,
+                "--conversation",
+                &target.to_string(),
+                "--rpc",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(
+            process.stdin.take().unwrap(),
+            "{{\"type\":\"get_messages\"}}"
+        )
+        .unwrap();
+        process.wait_with_output().unwrap()
+    };
+    let before = cut();
+    let encoded: serde_json::Value = serde_json::from_slice(&before.0.value).unwrap();
+    assert!(
+        encoded["phase"]["CompactionHook"]["preparation"]
+            .get("retryable_v1")
+            .is_some()
+    );
+    let rejected = old_open(id);
+    assert!(!rejected.status.success());
+    assert!(
+        String::from_utf8_lossy(&rejected.stderr).contains("missing field `source`"),
+        "{rejected:?}"
+    );
+    assert_eq!(cut(), before);
+
+    let mut harness = Harness::open_paused(&db, opts()).unwrap();
+    harness.resume(&cancel).await.unwrap();
+    assert_eq!(
+        harness.conversation(id).unwrap().manual_compactions[0].status,
+        pi_rs_durable::runtime::ManualCompactionStatus::Applied
+    );
+    let child = harness.fork(id).unwrap();
+    drop(harness);
+    let after = cut();
+    let encoded: serde_json::Value = serde_json::from_slice(&after.0.value).unwrap();
+    assert_eq!(encoded["phase"], "Idle");
+    let reopened = old_open(id);
+    assert!(reopened.status.success(), "{reopened:?}");
+    assert!(String::from_utf8_lossy(&reopened.stdout).contains("summary of prior work"));
+    let forked = old_open(child);
+    assert!(forked.status.success(), "{forked:?}");
+    assert!(String::from_utf8_lossy(&forked.stdout).contains("summary of prior work"));
+}
+
+#[cfg(feature = "text-cli")]
+#[tokio::test]
+#[ignore = "requires the pre-retry companion binary"]
+async fn retry_opt_in_fences_old_companion_during_retried_request() {
+    use std::process::{Command, Stdio};
+    struct Child(std::process::Child);
+    impl Drop for Child {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let old = std::env::var_os("PI_COMPACTION_OLDER_COMPANION").expect("old companion required");
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = Child(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "prototype_compaction_retry_kill_child"])
+            .env("PI_COMPACTION_RETRY_FIXTURE", dir.path())
+            .env("PI_COMPACTION_BLOCK_SECOND", "1")
+            .spawn()
+            .unwrap(),
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        while !dir.path().join("second-request").exists() {
+            assert!(child.0.try_wait().unwrap().is_none());
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    child.0.kill().unwrap();
+    child.0.wait().unwrap();
+    let id: uuid::Uuid = std::fs::read_to_string(dir.path().join("id"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let db = dir.path().join("db");
+    let cut = || {
+        let store = durable_store::Store::open(&db).unwrap();
+        (
+            store
+                .get(format!("runtime/conversation/{id}").as_bytes())
+                .unwrap()
+                .unwrap(),
+            store.commit_sequence().unwrap(),
+        )
+    };
+    let before = cut();
+    let value: serde_json::Value = serde_json::from_slice(&before.0.value).unwrap();
+    let running = &value["phase"]["CompactionRunning"];
+    assert!(running["preparation"].get("retryable_v1").is_some());
+    assert_eq!(running["retry"]["retries_scheduled"], 1);
+    let rejected = Command::new(old)
+        .env("OPENAI_API_KEY", "fixture-key")
+        .arg("--db")
+        .arg(&db)
+        .args([
+            "--endpoint",
+            COMPACTION_RETRY_PROBE_ENDPOINT,
+            "--conversation",
+            &id.to_string(),
+            "--rpc",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    assert!(
+        String::from_utf8_lossy(&rejected.stderr).contains("missing field `source`"),
+        "{rejected:?}"
+    );
+    assert_eq!(cut(), before);
+    let model = Arc::new(CrashRetryProvider(dir.path().to_owned()));
+    let mut h = Harness::open_paused(&db, Options { model, ..opts() }).unwrap();
+    let recovered = serde_json::to_value(h.conversation(id).unwrap()).unwrap();
+    assert!(
+        recovered["phase"]["CompactionAbandoned"]["preparation"]
+            .get("retryable_v1")
+            .is_some()
+    );
+    h.resume(&CancellationToken::new()).await.unwrap();
+    assert_eq!(
+        h.conversation(id).unwrap().manual_compactions[0].status,
+        pi_rs_durable::runtime::ManualCompactionStatus::Applied
+    );
+}
+
+#[tokio::test]
+async fn prototype_compaction_retry_kill_child() {
+    let Some(path) = std::env::var_os("PI_COMPACTION_RETRY_FIXTURE") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(path);
+    let model = Arc::new(CrashRetryProvider(dir.clone()));
+    let mut h = Harness::open_paused(dir.join("db"), Options { model, ..opts() }).unwrap();
+    #[cfg(not(feature = "text-cli"))]
+    let model = "test".to_owned();
+    #[cfg(feature = "text-cli")]
+    let model = {
+        use sha2::Digest;
+        format!(
+            "test|openai-responses:{:x}",
+            sha2::Sha256::digest(COMPACTION_RETRY_PROBE_ENDPOINT.as_bytes()),
+        )
+    };
+    let id = h
+        .create_conversation(Config {
+            model,
+            system_prompt: "".into(),
+            max_output_tokens: 128,
+        })
+        .unwrap();
+    std::fs::write(dir.join("id"), id.to_string()).unwrap();
+    let cancel = CancellationToken::new();
+    h.submit_and_run(id, None, "old".into(), &cancel)
+        .await
+        .unwrap();
+    h.submit_and_run(id, None, "new".into(), &cancel)
+        .await
+        .unwrap();
+    h.request_manual_compaction_with_provider_retry(id, 0, None)
+        .unwrap()
+        .unwrap();
+    h.resume(&cancel).await.unwrap();
+}
+
+#[tokio::test]
+async fn prototype_compaction_retry_survives_process_kill() {
+    struct Child(std::process::Child);
+    impl Drop for Child {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    for during_settlement in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "prototype_compaction_retry_kill_child"])
+            .env("PI_COMPACTION_RETRY_FIXTURE", dir.path());
+        if during_settlement {
+            command.env("PI_COMPACTION_BLOCK_SETTLEMENT", "1");
+        }
+        let mut child = Child(command.spawn().unwrap());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let before = loop {
+            assert!(
+                child.0.try_wait().unwrap().is_none(),
+                "child exited before retry"
+            );
+            if let Ok(id) = std::fs::read_to_string(dir.path().join("id"))
+                && let Ok(db) = durable_store::Store::open(dir.path().join("db"))
+                && let Ok(Some(entry)) = db.get(format!("runtime/conversation/{id}").as_bytes())
+                && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&entry.value)
+                && ((!during_settlement && value["phase"].get("CompactionRetryWait").is_some())
+                    || (during_settlement
+                        && value["phase"].get("CompactionRetryAccounting").is_some()
+                        && dir.path().join("settlement-entered").exists()))
+            {
+                break value;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "retry did not persist"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        };
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
+        let id: uuid::Uuid = std::fs::read_to_string(dir.path().join("id"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        #[cfg(not(feature = "experimental-graph-revision"))]
+        if let Some(old) = std::env::var_os("PI_COMPACTION_OLDER_COMPANION") {
+            let db = dir.path().join("db");
+            let key = format!("runtime/conversation/{id}");
+            let cut = |path: &std::path::Path| {
+                let store = durable_store::Store::open(path).unwrap();
+                (
+                    store.get(key.as_bytes()).unwrap().unwrap(),
+                    store.commit_sequence().unwrap(),
+                )
+            };
+            let before_old_open = cut(&db);
+            let result = std::process::Command::new(old)
+                .env("OPENAI_API_KEY", "fixture-key")
+                .arg("--db")
+                .arg(&db)
+                .args([
+                    "--endpoint",
+                    "http://127.0.0.1:1/v1/responses",
+                    "--conversation",
+                    &id.to_string(),
+                    "--rpc",
+                ])
+                .output()
+                .unwrap();
+            assert!(!result.status.success());
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            let expected = if during_settlement {
+                "CompactionRetryAccounting"
+            } else {
+                "CompactionRetryWait"
+            };
+            assert!(stderr.contains("unknown variant"), "{stderr}");
+            assert!(stderr.contains(expected), "{stderr}");
+            assert_eq!(cut(&db), before_old_open);
+        }
+        #[cfg(feature = "text-cli")]
+        {
+            use durable_store::{Check, Expected, Mutation, Store};
+            use serde_json::json;
+
+            // The RPC host resumes the operation on open. Give it a separate
+            // snapshot so it cannot consume the checkpoint under SDK test.
+            let probe = dir.path().join("probe.sqlite");
+            rusqlite::Connection::open(dir.path().join("db"))
+                .unwrap()
+                .execute("VACUUM INTO ?1", [probe.to_str().unwrap()])
+                .unwrap();
+            let phase = if during_settlement {
+                "CompactionRetryAccounting"
+            } else {
+                "CompactionRetryWait"
+            };
+            // Move the same retry window into the future on the probe only.
+            // Recovery can finish accounting before the first state request.
+            let mut snapshot = before.clone();
+            let retry = &mut snapshot["phase"][phase]["retry"];
+            let old_from = retry["started_at_ms"].as_u64().unwrap();
+            let old_at = retry["deadline_ms"].as_u64().unwrap();
+            let at = 4_102_444_800_000_u64;
+            let from = at - (old_at - old_from);
+            retry["started_at_ms"] = json!(from);
+            retry["deadline_ms"] = json!(at);
+            {
+                let store = Store::open(&probe).unwrap();
+                let key = format!("runtime/conversation/{id}").into_bytes();
+                let entry = store.get(&key).unwrap().unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&entry.value).unwrap(),
+                    before
+                );
+                store
+                    .commit(
+                        &[Check {
+                            key: key.clone(),
+                            expected: Expected::Version(entry.version),
+                        }],
+                        &[Mutation::Put {
+                            key,
+                            value: serde_json::to_vec(&snapshot).unwrap(),
+                        }],
+                    )
+                    .unwrap();
+            }
+            let mut rpc = compaction_rpc::Rpc::start(
+                &probe,
+                COMPACTION_RETRY_PROBE_ENDPOINT,
+                &["--conversation", &id.to_string()],
+            );
+            let event = rpc.until(|frame| frame["type"] == "durable_compaction_retry");
+            assert_eq!(event["operationId"], before["active_manual_compaction"]);
+            assert_eq!(event["window"], json!({"from":from, "at":at}));
+            rpc.send(json!({"type":"get_state", "id":"restored"}));
+            let state = rpc.until(|frame| frame["id"] == "restored");
+            assert_eq!(state["success"], true);
+            assert_eq!(state["data"]["durableCompactionRetry"], event["window"]);
+            if during_settlement {
+                rpc.stop();
+            } else {
+                rpc.send(json!({"type":"durable_cancel_compaction", "id":"cancel", "operationId":event["operationId"]}));
+                assert_eq!(
+                    rpc.until(|f| f["id"] == "cancel")["data"]["cancelled"],
+                    true
+                );
+                let end = rpc.until(|f| f["type"] == "durable_compaction_end");
+                assert_eq!(end["operationId"], event["operationId"]);
+                assert_eq!(end["status"], "Aborted");
+                rpc.finish_after_eof();
+            }
+        }
+        let model = Arc::new(CrashRetryProvider(dir.path().to_owned()));
+        let mut h =
+            Harness::open_paused(dir.path().join("db"), Options { model, ..opts() }).unwrap();
+        assert_eq!(
+            serde_json::to_value(h.conversation(id).unwrap()).unwrap()["phase"],
+            before["phase"]
+        );
+        if during_settlement {
+            assert!(
+                h.conversation(id)
+                    .unwrap()
+                    .compaction_retry_backoff()
+                    .is_none()
+            );
+        } else {
+            let window = h
+                .conversation(id)
+                .unwrap()
+                .compaction_retry_backoff()
+                .unwrap();
+            let retry = &before["phase"]["CompactionRetryWait"]["retry"];
+            assert_eq!(window.from_ms, retry["started_at_ms"].as_u64().unwrap());
+            assert_eq!(window.at_ms, retry["deadline_ms"].as_u64().unwrap());
+        }
+        h.resume(&CancellationToken::new()).await.unwrap();
+        let first = std::fs::read_to_string(dir.path().join("first-request")).unwrap();
+        let second = std::fs::read_to_string(dir.path().join("second-request")).unwrap();
+        assert_ne!(first, second);
+        let usage = std::fs::read_to_string(dir.path().join("usage")).unwrap();
+        assert!(usage.lines().any(|id| id == first));
+        if during_settlement {
+            assert!(usage.lines().filter(|id| *id == first).count() >= 2);
+        }
+        assert_eq!(
+            h.conversation(id).unwrap().manual_compactions[0].status,
+            pi_rs_durable::runtime::ManualCompactionStatus::Applied
+        );
+    }
+}
+
+#[cfg(feature = "text-cli")]
+#[tokio::test]
+async fn prototype_compaction_retries_openai_responses_429() {
+    use pi_rs_core::{HostAuthBuilder, HostCredential, HostCredentialKind};
+    use pi_rs_workbench::model_factory::{ModelClientFactory, NativeModelApi};
+    use serde_json::json;
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let endpoint = format!("http://{}/v1/responses", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let mut requests = Vec::new();
+        for i in 0..4 {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            requests.push(serde_json::from_slice::<serde_json::Value>(&body).unwrap());
+            if i == 2 {
+                let body = r#"{"error":{"code":"rate_limit_exceeded"}}"#;
+                write!(socket, "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            } else {
+                let delta = json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"summary or answer"});
+                let complete = json!({"type":"response.completed","response":{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"summary or answer"}]}],"usage":{"input_tokens":1,"output_tokens":1}}});
+                let body = format!("data: {delta}\n\ndata: {complete}\n\n");
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        }
+        requests
+    });
+    let mut credentials = HostAuthBuilder::new();
+    credentials
+        .register(
+            "openai",
+            &endpoint,
+            HostCredential::new(HostCredentialKind::ApiKey, "fixture").unwrap(),
+        )
+        .unwrap();
+    let model = ModelClientFactory::new(credentials.build())
+        .client(NativeModelApi::OpenAiResponses, "openai", &endpoint)
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut scheduler =
+        pi_rs_durable::runtime::Scheduler::open(dir.path().join("db"), Options { model, ..opts() })
+            .unwrap();
+    let id = scheduler
+        .create_conversation(Config {
+            model: "fixture".into(),
+            system_prompt: "".into(),
+            max_output_tokens: 128,
+        })
+        .unwrap();
+    scheduler.submit(id, None, "old".into()).unwrap();
+    scheduler.wait(id).await.unwrap();
+    scheduler.submit(id, None, "new".into()).unwrap();
+    scheduler.wait(id).await.unwrap();
+    scheduler
+        .request_manual_compaction_with_provider_retry(id, 0, None)
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(15), scheduler.wait(id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        scheduler.conversation(id).unwrap().manual_compactions[0].status,
+        pi_rs_durable::runtime::ManualCompactionStatus::Applied
+    );
+    scheduler.shutdown().await.unwrap();
+    let requests = server.join().unwrap();
+    assert_eq!(requests[2], requests[3]);
+}
+
+#[tokio::test]
+async fn prototype_scheduler_retries_compaction_without_external_reschedule() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(CrashRetryProvider(dir.path().to_owned()));
+    let mut scheduler =
+        pi_rs_durable::runtime::Scheduler::open(dir.path().join("db"), Options { model, ..opts() })
+            .unwrap();
+    let id = scheduler
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: "".into(),
+            max_output_tokens: 128,
+        })
+        .unwrap();
+    scheduler.submit(id, None, "old".into()).unwrap();
+    scheduler.wait(id).await.unwrap();
+    scheduler.submit(id, None, "new".into()).unwrap();
+    scheduler.wait(id).await.unwrap();
+    scheduler
+        .request_manual_compaction_with_provider_retry(id, 0, None)
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), scheduler.wait(id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        scheduler.conversation(id).unwrap().manual_compactions[0].status,
+        pi_rs_durable::runtime::ManualCompactionStatus::Applied
+    );
+    assert!(dir.path().join("second-request").exists());
+    scheduler.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn prototype_default_compaction_preserves_provider_cancelled_error() {
+    struct CancelledSummary;
+    #[async_trait]
+    impl Model for CancelledSummary {
+        async fn stream(&self, request: ModelRequest) -> Result<ModelStream, Error> {
+            if request.messages.iter().any(|message| matches!(message, Message::System { content } if content.starts_with("You are a context summarization"))) {
+                return Err(Error::Cancelled);
+            }
+            ModelStub.stream(request).await
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::open_paused(
+        dir.path().join("db"),
+        Options {
+            model: Arc::new(CancelledSummary),
+            ..opts()
+        },
+    )
+    .unwrap();
+    let id = h
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: "".into(),
+            max_output_tokens: 128,
+        })
+        .unwrap();
+    let token = CancellationToken::new();
+    h.submit_and_run(id, None, "old".into(), &token)
+        .await
+        .unwrap();
+    h.submit_and_run(id, None, "new".into(), &token)
+        .await
+        .unwrap();
+    h.request_manual_compaction(id, 0, None).unwrap().unwrap();
+    assert!(matches!(
+        h.resume(&token).await,
+        Err(pi_rs_durable::runtime::Error::Model(Error::Cancelled))
+    ));
 }

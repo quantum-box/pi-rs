@@ -1529,6 +1529,89 @@ for line in sys.stdin:
     }
 }
 
+fn durable_compaction_command_and_cancel_preserve_draft() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        home.join("settings.json"),
+        serde_json::json!({"tuiMode":"regular","quietStartup":true,"theme":"dark"}).to_string(),
+    )
+    .unwrap();
+    let binary = root.path().join("pi");
+    std::fs::copy(env!("CARGO_BIN_EXE_pi"), &binary).unwrap();
+    let companion = root.path().join("pi-rs-durable");
+    std::fs::write(&companion, r##"#!/usr/bin/env python3
+import json, os, sys, time
+operation = '00000000-0000-0000-0000-000000000042'
+for line in sys.stdin:
+    r = json.loads(line)
+    with open(os.environ['TEST_REQUEST_LOG'], 'a') as f:
+        f.write(json.dumps(r) + '\n')
+    t = r['type']
+    if t == 'get_state':
+        data = {'sessionId':'00000000-0000-0000-0000-000000000001','isStreaming':False,'durableCompaction':{'version':1,'operationId':None,'cancelWaiting':True}}
+    elif t == 'get_messages':
+        data = {'messages':[]}
+    elif t == 'durable_compact_with_retry':
+        data = {'operationId':operation}
+    elif t == 'durable_cancel_compaction':
+        data = {'cancelled':True}
+    else:
+        data = None
+    response = {'type':'response','command':t,'success':True,'id':r.get('id'),'data':data}
+    print(json.dumps(response), flush=True)
+    if t == 'durable_compact_with_retry':
+        now = int(time.time() * 1000)
+        print(json.dumps({'type':'durable_compaction_retry','operationId':operation,'window':{'from':now,'at':now+60000}}), flush=True)
+    if t == 'durable_cancel_compaction':
+        print(json.dumps({'type':'durable_compaction_end','operationId':operation,'status':'Aborted','error':None}), flush=True)
+"##).unwrap();
+    std::fs::set_permissions(&companion, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let log = root.path().join("requests");
+    let mut command = Command::new(binary);
+    command
+        .current_dir(root.path())
+        .env("PI_RS_HOME", &home)
+        .env("TERM", "xterm-256color")
+        .env("TEST_REQUEST_LOG", &log)
+        .args(["--durable", "--tui"]);
+    let (mut master, _process) = spawn_capability_test_terminal(&mut command);
+    output_until(&mut master, |text| text.contains("Durable session ID"));
+    master.write_all(b"/compact instructions\r").unwrap();
+    output_until(&mut master, |text| text.contains("再試行待ち"));
+    master.write_all(b"unsent draft").unwrap();
+    output_until(&mut master, |text| text.contains("unsent draft"));
+    master.write_all(b"\x1b").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("Compaction cancelled") && text.contains("unsent draft")
+    });
+    let requests = std::fs::read_to_string(log).unwrap();
+    let requests: Vec<serde_json::Value> = requests
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let compact = requests
+        .iter()
+        .find(|r| r["type"] == "durable_compact_with_retry")
+        .unwrap();
+    assert_eq!(compact["customInstructions"], "instructions");
+    let cancel = requests
+        .iter()
+        .find(|r| r["type"] == "durable_cancel_compaction")
+        .unwrap();
+    assert_eq!(
+        cancel["operationId"],
+        "00000000-0000-0000-0000-000000000042"
+    );
+    assert!(
+        !requests
+            .iter()
+            .any(|r| r["type"] == "abort" || r["type"] == "clear_queue")
+    );
+}
+
 fn durable_empty_snapshot_keeps_overtaking_events() {
     use std::os::unix::fs::PermissionsExt;
     for mode in ["regular", "fullscreen"] {
@@ -11621,6 +11704,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         durable_retry_countdown_updates_without_input_or_rpc_events,
         durable_delayed_history_preserves_messages_and_startup_warning,
         durable_empty_snapshot_keeps_overtaking_events,
+        durable_compaction_command_and_cancel_preserve_draft,
         hotkeys_keeps_active_bindings_until_reload,
         explicit_text_mode_opens_interactive_terminal,
         auth_login_uses_a_hidden_prompt_and_saves_the_selected_endpoint,

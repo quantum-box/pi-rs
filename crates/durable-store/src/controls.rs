@@ -317,9 +317,26 @@ pub struct ConversationControls {
     // while acquiring any other lock. This is safe under task/poll gates.
     start_gates: Mutex<HashMap<Uuid, std::sync::Weak<std::sync::atomic::AtomicUsize>>>,
     worker_errors: Arc<Mutex<HashMap<Uuid, String>>>,
+    retry_wait_wakes: Mutex<HashMap<Uuid, std::sync::Weak<tokio::sync::Notify>>>,
 }
 
 impl ConversationControls {
+    /// A process-local wake for a parked retry driver. Lookup never holds this
+    /// registry while acquiring another lock; weak entries do not retain IDs.
+    pub fn retry_wait_wake(&self, id: Uuid) -> Arc<tokio::sync::Notify> {
+        let mut wakes = self
+            .retry_wait_wakes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        wakes.retain(|_, wake| wake.strong_count() != 0);
+        if let Some(wake) = wakes.get(&id).and_then(std::sync::Weak::upgrade) {
+            return wake;
+        }
+        let wake = Arc::new(tokio::sync::Notify::new());
+        wakes.insert(id, Arc::downgrade(&wake));
+        wake
+    }
+
     pub fn start_gate(&self, id: Uuid) -> CallbackStartGate {
         let mut gates = self.start_gates.lock().unwrap_or_else(|e| e.into_inner());
         gates.retain(|_, gate| gate.strong_count() != 0);
