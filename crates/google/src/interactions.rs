@@ -1,6 +1,8 @@
 use super::{
-    Google, MAX_RESPONSE_BYTES, Progress, check_status, identity, model_id, report_progress,
-    valid_model_id,
+    AI_ULTRA_MAX_TOKENS, AI_ULTRA_PROVIDER_ID, Google, MAX_RESPONSE_BYTES, Progress,
+    ai_ultra_models, check_status, identity,
+    interactions_errors::{UltraResponse, classify_stream_error},
+    model_id, report_progress, valid_model_id,
 };
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
@@ -17,7 +19,19 @@ const REPLAY_ORIGIN: &str = "pi-rs:google-interactions-origin";
 const SKIP_THOUGHT_SIGNATURE: &str = "skip_thought_signature_validator";
 
 impl Google {
-    fn interactions_url(&self) -> reqwest::Url {
+    pub(super) fn interactions_model_id<'a>(&self, model: &'a str) -> &'a str {
+        let model = if self.ai_ultra {
+            model
+                .strip_prefix(AI_ULTRA_PROVIDER_ID)
+                .and_then(|rest| rest.strip_prefix('/'))
+                .unwrap_or(model)
+        } else {
+            model
+        };
+        model_id(model)
+    }
+
+    pub(super) fn interactions_url(&self) -> reqwest::Url {
         let resource = if self.bearer.is_some() {
             "interactions:createPerUserQuota"
         } else {
@@ -49,8 +63,10 @@ impl Google {
                 replay: Some(replay),
                 ..
             } if replay.identity
-                == self
-                    .interactions_identity(model_id(&request.model), &self.interactions_url())
+                == self.interactions_identity(
+                    self.interactions_model_id(&request.model),
+                    &self.interactions_url(),
+                )
                 && replay.supports_api(API) =>
             {
                 visible.max(pi_rs_core::estimate_replay_tokens(&replay.blocks))
@@ -61,12 +77,20 @@ impl Google {
 
     pub(super) async fn stream_interactions(
         &self,
-        request: ModelRequest,
+        mut request: ModelRequest,
     ) -> Result<DetailedModelStream> {
         let boundaries = pi_rs_core::model_tool_call_boundaries_requested();
-        let model = model_id(&request.model);
+        let model = self.interactions_model_id(&request.model);
         if !valid_model_id(model) {
             return Err(Error::Config("invalid Google Gemini model ID".into()));
+        }
+        if self.ai_ultra {
+            if self.cached_model(model).is_none() {
+                return Err(Error::Config(
+                    "model is outside the Google AI Ultra catalog".into(),
+                ));
+            }
+            request.max_output_tokens = request.max_output_tokens.min(AI_ULTRA_MAX_TOKENS);
         }
         let url = self.interactions_url();
         let replay_identity = self.interactions_identity(model, &url);
@@ -91,40 +115,51 @@ impl Google {
             .authenticate(self.client.post(url))
             .header(reqwest::header::ACCEPT, "text/event-stream")
             .json(&body);
-        let response = self
-            .provider_retry
-            .send_status_only(
-                || async {
-                    request_builder
-                        .try_clone()
-                        .ok_or_else(|| {
-                            Error::Config("Google Interactions request cannot be replayed".into())
-                        })?
-                        .send()
-                        .await
-                        .map_err(|error| {
-                            Error::RetryableModel(
-                                if error.is_timeout() && !error.is_connect() {
-                                    "HTTP idle timeout"
-                                } else {
-                                    "Google Interactions request failed"
-                                }
-                                .into(),
-                            )
-                        })
-                },
-                |response| response.status().as_u16(),
-            )
-            .await?;
+        let send = || async {
+            request_builder
+                .try_clone()
+                .ok_or_else(|| {
+                    Error::Config("Google Interactions request cannot be replayed".into())
+                })?
+                .send()
+                .await
+                .map_err(|error| {
+                    Error::RetryableModel(
+                        if error.is_timeout() && !error.is_connect() {
+                            "HTTP idle timeout"
+                        } else {
+                            "Google Interactions request failed"
+                        }
+                        .into(),
+                    )
+                })
+        };
         let secrets = self.error_secrets();
-        pi_rs_core::observe_provider_response(
-            response.status(),
-            response.headers(),
-            &secrets,
-            &self.headers,
-        )
-        .await;
-        let response = check_status(response, &secrets).await?;
+        let ai_ultra = self.ai_ultra;
+        let response = if ai_ultra {
+            self.provider_retry
+                .send_inspecting(
+                    send,
+                    |response| UltraResponse::inspect(response, model, &secrets, &self.headers),
+                    UltraResponse::retry_info,
+                )
+                .await?
+                .into_streaming_response()?
+        } else {
+            let response = self
+                .provider_retry
+                .send_status_only(send, |response| response.status().as_u16())
+                .await?;
+            pi_rs_core::observe_provider_response(
+                response.status(),
+                response.headers(),
+                &secrets,
+                &self.headers,
+            )
+            .await;
+            check_status(response, &secrets).await?
+        };
+        let model = model.to_owned();
         let progress = self.progress.clone();
         let observe_reasoning = self.reasoning.clone();
         let provider = self.provider.clone();
@@ -168,7 +203,11 @@ impl Google {
                         yield complete.into();
                         return;
                     }
-                    "error" => Err(stream_error(&value["error"], &secrets))?,
+                    "error" => {
+                        let error = &value["error"];
+                        let classified = ai_ultra.then(|| classify_stream_error(error, &model, &secrets)).flatten();
+                        Err(classified.unwrap_or_else(|| stream_error(error, &secrets)))?
+                    }
                     _ => None,
                 };
                 if let Some(event) = event {
@@ -225,12 +264,11 @@ fn function_call(call: &ToolCall, arguments: Value) -> Value {
 
 // Pi's Google AI Ultra models share these wire limits with the public route.
 pub fn interactions_thinking_levels(model: &str) -> Option<&'static [&'static str]> {
-    match model_id(model) {
-        "gemini-4-hydrogen" | "gemini-4-neon" => Some(&["low", "medium", "high", "xhigh"]),
-        "gemini-4-carbon" => Some(&["low", "medium", "high"]),
-        "gemini-3.5-flash-lite" => Some(&["minimal", "low", "medium", "high"]),
-        _ => None,
-    }
+    let id = model_id(model);
+    ai_ultra_models()
+        .iter()
+        .find(|model| model.id == id)
+        .map(|model| model.thinking_levels)
 }
 
 fn resolve_thinking_level(model: &str, requested: Option<&str>) -> Option<&'static str> {

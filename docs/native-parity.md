@@ -32,6 +32,14 @@ Visible thinking blocks render Markdown with the thinking text style and
 preserve the Markdown theme's explicit colors. As in Pi, Mermaid fences in
 thinking remain code rather than being transformed into diagrams.
 
+During live assistant and visible thinking output, the terminal reuses a
+bounded set of completed Markdown paragraph rows across appends and
+unchanged redraws. Each draw checks the current block boundaries, and the
+active tail still renders from source. Reference definitions, footnotes,
+extension replacements, and a fallback from the frame budget use the ordinary
+rendering path. Reused rows follow the same width and theme as freshly
+rendered paragraphs.
+
 OpenAI Responses streams both reasoning text and reasoning summary text as
 thinking deltas. Completed reasoning items retain their summary when present,
 otherwise their content or streamed text, in the completed turn metadata.
@@ -1037,6 +1045,22 @@ retain the details supplied by the tool.
 - Compare each remaining surface against the pinned reference before marking
   that row complete. Existing core acceptance is recorded in [acceptance.md](acceptance.md).
 
+### Terminal test runner
+
+The Unix PTY harness follows the selected Rust toolchain's libtest CLI for
+`--fail-fast`. Rust 1.89.0 rejects the unknown flag. Toolchains that register it
+require `-Z unstable-options`, which stable libtest permits when
+`RUSTC_BOOTSTRAP` is set to a valid Unicode value. The harness probes host
+libtest during the build, with host compiler settings during a cross build.
+
+On macOS, kqueue records fixture process exit order. Linux uses pidfd and
+epoll when the kernel and execution environment allow them. The runner orders
+completed cases by their wrapper timestamps when all have one. Otherwise it
+uses the observed exit order when available and falls back to reporting
+untimed exits before timestamped completions. Cases remain in the runner's
+process group. A case receiving an individual signal pauses until the runner
+cleans up its descendants, then exits with the original signal.
+
 ### Native SDK tool renderers
 
 Rust embedding hosts can resolve call and result renderers for owned,
@@ -1062,6 +1086,15 @@ results stay on the existing record stream. The JavaScript browser wrapper
 continues to return completed prompt and resume results.
 [Pinned Pi event dispatch](https://github.com/earendil-works/pi/blob/bf3f6a2228710cf457604f74b0aceb7bcc8a6b9e/packages/coding-agent/src/core/agent-session.ts#L1209-L1213)
 
+
+### SDK response retry attempt
+
+Pi exposes the current response retry attempt separately from whether the
+session is waiting in backoff. The Rust SDK provides both through
+`SessionControl::retry_attempt()` and `SessionControl::is_retrying()`. The
+attempt is one-based, remains available while the retried response runs, and
+returns to zero after success, failure or cancellation. Compaction and branch
+summarization report their own retries through the existing event APIs.
 
 ### SDK compaction events
 
@@ -2118,6 +2151,14 @@ validation and availability refresh remain with the host. The strict
 `ModelClientFactory::catalog` build continues to require every binding.
 [Pinned Pi model registry](https://github.com/earendil-works/pi/blob/82edea440bb6a49224ea92cad8bf2fdd1caee2f1/packages/coding-agent/src/core/model-registry.ts#L64-L85)
 
+For file-backed pickers, `ModelFileReadGrants::snapshot_availability_with_api_keys`
+uses the same granted declarations and override selection as the strict
+loader. The result pairs an ordinary snapshot of ready clients with exact
+model identities missing credentials after applying host binding and
+opted-in file key precedence. Ready models retain their file-based thinking
+bindings. Pi queries its current availability snapshot. Native availability
+here describes local bindings and client construction.
+
 ### Native SDK model file catalogs
 
 Embedded hosts can build an immutable catalog with
@@ -2203,10 +2244,13 @@ eligible route, and key commands remain outside this factory.
 `--tui-mode regular` (or `tuiMode` in settings) keeps completed messages and
 overflowing live text in normal terminal scrollback. If later Markdown
 changes a line above the viewport, regular mode rebuilds the transcript.
-Matching rows are retained when the turn completes. Live overflow stops at
-the first image row, whose placement follows the existing image path.
-Resizing during a live turn with a picker or dialog open rebuilds committed
-history and the modal. Live transcript rows resume when the modal closes.
+Matching rows are retained when the turn completes. A complete image can
+move to scrollback with following live text. A partially visible image uses
+the active crop until all of its reserved rows leave the visible body.
+iTerm2 history output uses screen-sized bands for images taller than the
+terminal. This path was checked with synthetic placement commands and crops.
+Resizing during a live turn rebuilds the transcript and composites any
+picker or dialog over the visible body. Popup rows do not enter scrollback.
 The fullscreen default remains available. Both
 modes passed the same PTY sequence for project trust, quoted prompt expansion,
 model/thinking selection, settings, tools, exports and terminal restoration.
@@ -5126,12 +5170,12 @@ exposure.
 ### SDK queued input inspection
 
 Pi exposes the pending steering and follow-up text and each queue's delivery
-mode. The owned Rust SDK exposes `AgentSession::queued_inputs` and
-`AgentSession::queue_mode` for a host to inspect the active branch. The input
-snapshot preserves queue IDs, kinds and images, including after reopening a
-session. It reflects committed journal state. Input still in the SDK control
-channel appears once committed, and a journal in use returns the same busy error
-as other synchronous snapshots.
+mode. The Rust SDK exposes `AgentSession::queue_snapshot` and
+`SessionControl::queue_snapshot`, returning the selected branch's committed
+IDs, kinds, text and images alongside both queue modes. A cloned control reads
+the snapshot during a model response or an extension callback, even while the
+owner holds the journal. Inputs waiting in the control channel appear when
+committed. The individual owned queue accessors also remain available.
 
 Clearing through idle `AgentSession::clear_queued_inputs` or active
 `SessionControl::clear_queued_inputs` publishes `SessionEvent::QueueUpdated`
@@ -5657,9 +5701,16 @@ startup without a remote catalog and model listing against local Ollama.
 
 The tree's copy binding copies the full selected text and keeps the tree open.
 Shell entries copy their command, and structured tool results copy their text
-blocks. Selecting the current head is a no-op. The fork picker opens on the
-most recent user message and reports when the branch contains none. A PTY
-fixture exercised full Unicode clipboard text and the fork preselection.
+blocks. Selecting the current head is a no-op. A PTY fixture exercised full
+Unicode clipboard text.
+
+The fork picker lists original nonempty user text from all journal branches
+in journal order and preselects the last entry. Empty and image-only inputs
+are omitted from the picker.
+Selecting an entry forks immediately before it and restores its original text
+and images in the editor. Explicit numeric `/fork` IDs can still select native
+user records, including image-only inputs. Imported picker entries use the
+journal ID of the source entry.
 
 ### Branch summary checkpoint
 
@@ -5971,11 +6022,8 @@ models can declare their levels through `thinkingLevelMap`.
 
 The Rust Google adapter also accepts a caller-supplied bearer access token
 through `Google::new(base_url, token)?.with_interactions(true)?` for Pi's
-`interactions:createPerUserQuota` route. Google approves OAuth clients per
-application, so this slice leaves the Ultra catalog, account sign-in,
-token refresh, and plan-specific quota reset reporting outside Workbench.
-Both auth routes were exercised against loopback with synthetic credentials.
-Google account access, entitlement, and live model behavior remain unverified.
+`interactions:createPerUserQuota` route. Both auth routes were exercised
+against loopback with synthetic credentials.
 
 Requests use `store: false` and replay text, image inputs, local function
 calls and results, and thought signatures scoped to the same model and
@@ -5989,6 +6037,54 @@ fall back to text and local calls without signed Interactions steps.
 [Pi Interactions source](https://github.com/earendil-works/pi/blob/e456b5e5da54effd788ba16e93c68b6835f8879a/packages/ai/src/api/google-interactions.ts)
 · [Google Interactions overview](https://aistudio.google.com/docs/interactions-overview)
 · [Google streaming guide](https://aistudio.google.com/docs/streaming)
+
+### Google AI Ultra plan
+
+Workbench opts in when `PI_GOOGLE_AI_ULTRA_CLIENT_ID` and
+`PI_GOOGLE_AI_ULTRA_CLIENT_SECRET` point to its own Google-approved Desktop
+OAuth client. Use `pi auth login google-ai-ultra` or `/login google-ai-ultra`.
+The catalog matches Pi's Gemini 4 Hydrogen, Neon and Carbon and Gemini 3.5
+Flash-Lite. Hydrogen is the provider default. Select the plan explicitly with
+`--provider google-ai-ultra` or choose one of its models in the model picker.
+The app configuration variables follow Workbench's usual environment
+inheritance for local child processes.
+
+The browser flow uses a loopback callback, PKCE, state, and an OpenID Connect
+nonce. Google binds the refresh token to a DPoP key generated at sign-in.
+Workbench saves the credential in its private `auth.json` and refreshes it
+before expiry. A client ID change requires signing in again. For a remote
+terminal, use `pi auth login google-ai-ultra --no-browser` and paste the full
+redirect URL. The prompt masks the redirect to keep the authorization code
+out of terminal scrollback. `pi auth logout google-ai-ultra` removes the local
+credential.
+
+Model requests use the app's `app/version` User-Agent and send the access
+token directly to Google's per-user quota endpoint. Workbench reserves these
+credentials for that route. Configure a separate Gemini API key for paid usage.
+Short per-minute throttles follow the HTTP retry policy. An exhausted monthly
+allowance or unavailable model ends the request. When Google provides a reset
+interval, the error includes it.
+
+Native Rust SDK hosts can enable the `google` feature and use
+`pi_rs::google::oauth::GoogleAiUltraClient` with their approved client ID and
+secret. Bind `127.0.0.1` on an ephemeral port with the `/oauth2callback` path,
+start the login, open its authorization URL in the system browser, and pass
+the final callback URL to `finish`. Store the resulting credential privately.
+Under the credential store's lock, reload the credential, check
+`matches_credential`, and check `needs_refresh`. When refresh is due, call
+`refresh` and save the result atomically before using the new access token.
+Create the model adapter with `Google::new_ai_ultra(credential.access(),
+"your-approved-app/1.0")`. `pi_rs::google::ai_ultra_models()` exposes the fixed
+catalog without a network request.
+
+Google's published pilot runs through January 9, 2027 and lists approved apps,
+including Earendil's Pi. Using pi-rs with real accounts requires separate
+approval for the app and a personal Google Account with an eligible Ultra
+subscription. Google applies the Gemini API Unpaid Services terms to these
+requests. Live Google eligibility and inference require an approved test app
+and account. [Google pilot guide](https://aistudio.google.com/docs/google-ai-plan-in-other-apps)
+· [Google Desktop OAuth and DPoP](https://developers.google.com/identity/protocols/oauth2/native-app)
+· [Pi provider](https://github.com/earendil-works/pi/blob/19c74a4721814d4e125d0bc8511e5df250456e0c/packages/ai/src/providers/google-ai-ultra.ts)
 
 ### Interactive MCP sign-in checkpoint
 
@@ -7645,6 +7741,11 @@ completion and leave the draft in the editor. Tab inserts the selected
 completion, and Escape keeps the original draft.
 `autocompleteMaxVisible` sets the row limit. `enableSkillCommands` controls
 skill suggestions while preserving manual skill invocation and discovery.
+Both regular and fullscreen autocomplete list every upstream built-in slash
+command alongside the native commands, with descriptions and inline argument
+hints. Built-in command metadata takes precedence over a same-named prompt
+template. Native command-name matching uses prefixes.
+[Pinned Pi command catalog](https://github.com/earendil-works/pi/blob/8d3d0b452c1f4fabe4bdd277df1a5dc616523fc2/packages/coding-agent/src/core/slash-commands.ts#L19-L43)
 [Pi follow-up autocomplete fix](https://github.com/earendil-works/pi/commit/27157503ed1d5150ac89843e3ba2227654c03f58)
 
 ### Model image delivery setting
@@ -9142,6 +9243,37 @@ executable loading. Pi's default SDK resource loader can install missing
 configured packages while resolving their resources. Native installation is an
 explicit call. npm acquisition and JavaScript extension loading remain specific
 to upstream Pi. [Pinned Pi package manager](https://github.com/earendil-works/pi/blob/0483b4a8b3fb5188731ffc6c953a319cb372638a/packages/coding-agent/src/core/package-manager.ts#L1464)
+
+### Native SDK configured package preparation
+
+`plan_configured_packages` combines host-admitted settings with approved
+local directories and exact native install sources. Project precedence
+is resolved before acquisition. A project delta uses its matching user
+base, and relative resource and executable selections remain effective
+across later versions of that package. Git identity and Cargo names group
+declarations. Install permission is bound separately to the declaration's
+scope, exact repository spelling and commit or crate version. Both the CLI
+and the SDK preserve Git's SSH shorthand. The package identity groups
+equivalent declarations for precedence. Absolute shorthand paths keep a
+separate identity in SDK settings. Each installation uses its approved
+spelling and full commit ID so a home-relative path stays relative.
+The native SDK also requires the host's SSH command on a cache miss.
+
+`prepare_configured_packages` installs or reuses exact host-approved sources.
+It requires host approval of resource reads after acquisition, then
+`ResourceFactory::load_with_prepared_package_settings` loads the snapshot and
+filters manifest and receipt candidates.
+`ResourceFactory::load_with_prepared_package_resource_provenance` combines
+the same prepared package resources with direct and approved extension grants
+and reports the winning grant of each loaded skill, template and theme.
+Package records identify the approved root that contributed the file.
+Executable candidates still require separate authorization. After comparing
+the session identity and settings revision, a host can use
+`AgentSession::reload_with_host_state` to apply its authorized registry and
+swap the snapshot and loaded-file records together at reload acceptance.
+The native SDK delegates settings access, tool permissions, symlink-target
+reads, and executable authorization to the host.
+[Pinned Pi package resolution and reload inputs](https://github.com/earendil-works/pi/blob/82edea440bb6a49224ea92cad8bf2fdd1caee2f1/packages/coding-agent/src/core/package-manager.ts#L1464-L1569)
 
 ### Native SDK package resources
 

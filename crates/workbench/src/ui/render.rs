@@ -28,6 +28,9 @@ use super::{
     theme::Theme,
 };
 
+mod streaming_markdown;
+pub(crate) use streaming_markdown::StreamingMarkdownCache;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Span {
     pub text: String,
@@ -590,6 +593,29 @@ impl Entry {
         show_thinking: bool,
         options: TranscriptOptions<'_>,
     ) -> Vec<Line> {
+        self.render_with_markdown_cache(theme, width, expand_tools, show_thinking, options, None)
+    }
+
+    pub(crate) fn render_streaming(
+        &self,
+        theme: &Theme,
+        width: usize,
+        show_thinking: bool,
+        options: TranscriptOptions<'_>,
+        cache: &mut StreamingMarkdownCache,
+    ) -> Vec<Line> {
+        self.render_with_markdown_cache(theme, width, false, show_thinking, options, Some(cache))
+    }
+
+    fn render_with_markdown_cache(
+        &self,
+        theme: &Theme,
+        width: usize,
+        expand_tools: bool,
+        show_thinking: bool,
+        options: TranscriptOptions<'_>,
+        cache: Option<&mut StreamingMarkdownCache>,
+    ) -> Vec<Line> {
         let padding = options.padding.min(width.saturating_sub(1) / 2);
         let inner = width.saturating_sub(2 * padding).max(1);
         let mut lines = match self {
@@ -711,8 +737,7 @@ impl Entry {
                 lines
             }
             Self::Assistant(text) => {
-                let mut lines =
-                    transcript_markdown(text.at_width(inner), theme, inner, options, false);
+                let mut lines = message_markdown(text, theme, inner, options, cache);
                 lines.push(Line::default());
                 lines
             }
@@ -832,9 +857,15 @@ impl Entry {
                     .trim_matches(crate::resources::is_prompt_space)
                     .is_empty()
                 {
+                    if let Some(cache) = cache {
+                        cache.clear();
+                    }
                     return vec![];
                 }
                 let mut lines = if !expanded.unwrap_or(show_thinking) {
+                    if let Some(cache) = cache {
+                        cache.clear();
+                    }
                     let label = options.hidden_thinking_label.unwrap_or("Thinking...");
                     if label
                         .trim_matches(|ch: char| ch.is_whitespace() || ch == '\u{feff}')
@@ -849,15 +880,15 @@ impl Entry {
                     // Pi renders thinking as Markdown, but deliberately excludes it
                     // from the Mermaid transformer. Only default text inherits the
                     // thinking style; explicit Markdown roles keep their colors.
-                    let mut lines = transcript_markdown(
-                        text.at_width(inner),
+                    let mut lines = message_markdown(
+                        text,
                         theme,
                         inner,
                         TranscriptOptions {
                             mermaid: super::mermaid::Mermaid::Off,
                             ..options
                         },
-                        false,
+                        cache,
                     );
                     for span in lines.iter_mut().flat_map(|line| &mut line.spans) {
                         if span.base_text {
@@ -2415,12 +2446,39 @@ struct MarkdownOptions<'a> {
     terminal_block: bool,
 }
 
+fn message_markdown(
+    text: &TranscriptMarkdown,
+    theme: &Theme,
+    width: usize,
+    options: TranscriptOptions<'_>,
+    mut cache: Option<&mut StreamingMarkdownCache>,
+) -> Vec<Line> {
+    let source = text.at_width(width);
+    if source != text.original
+        && let Some(cache) = cache.take()
+    {
+        cache.clear();
+    }
+    transcript_markdown_cached(source, theme, width, options, false, cache)
+}
+
 fn transcript_markdown(
     text: &str,
     theme: &Theme,
     width: usize,
     options: TranscriptOptions<'_>,
     preserve_source: bool,
+) -> Vec<Line> {
+    transcript_markdown_cached(text, theme, width, options, preserve_source, None)
+}
+
+fn transcript_markdown_cached(
+    text: &str,
+    theme: &Theme,
+    width: usize,
+    options: TranscriptOptions<'_>,
+    preserve_source: bool,
+    cache: Option<&mut StreamingMarkdownCache>,
 ) -> Vec<Line> {
     render_markdown(
         text,
@@ -2436,6 +2494,7 @@ fn transcript_markdown(
                 .unwrap_or(crate::config::DEFAULT_CODE_BLOCK_INDENT),
             terminal_block: true,
         },
+        cache,
     )
 }
 
@@ -2460,16 +2519,19 @@ fn markdown_at_depth(
             code_block_indent: crate::config::DEFAULT_CODE_BLOCK_INDENT,
             terminal_block: true,
         },
+        None,
     )
 }
 
 fn render_markdown(
-    text: &str,
+    raw: &str,
     theme: &Theme,
     width: usize,
     depth: usize,
     markdown: MarkdownOptions<'_>,
+    cache: Option<&mut StreamingMarkdownCache>,
 ) -> Vec<Line> {
+    let text = raw;
     // Pi expands tabs before lexing Markdown, including fenced code. Use the
     // same normalized text for block parsing and reference definitions.
     let normalized = text
@@ -2487,6 +2549,7 @@ fn render_markdown(
         width,
         depth,
         markdown,
+        cache.map(|cache| (raw, cache)),
     )
 }
 
@@ -2496,6 +2559,7 @@ fn markdown_at_depth_with_refs(
     width: usize,
     depth: usize,
     markdown: MarkdownOptions<'_>,
+    streaming: Option<(&str, &mut StreamingMarkdownCache)>,
 ) -> Vec<Line> {
     let parsed = super::markdown_spaces::inline_indented_comments(parsed);
     let parsed = parsed.as_ref();
@@ -2505,6 +2569,7 @@ fn markdown_at_depth_with_refs(
         width,
         depth,
         markdown,
+        streaming,
     ) {
         return lines;
     }
@@ -2568,11 +2633,24 @@ fn markdown_with_block_spacing(
     width: usize,
     depth: usize,
     markdown: MarkdownOptions<'_>,
+    streaming: Option<(&str, &mut StreamingMarkdownCache)>,
 ) -> Option<Vec<Line>> {
     use super::markdown_spaces::{BlockFlavor, BlockTokenKind};
     if text.trim().is_empty() {
+        if let Some((_, cache)) = streaming {
+            cache.clear();
+        }
         return Some(Vec::new());
     }
+    let mut reuse = streaming.and_then(|(raw, cache)| {
+        cache.begin(
+            raw,
+            (text, parsed, reference_source),
+            theme,
+            width,
+            markdown,
+        )
+    });
     let mut tokens = super::markdown_spaces::block_inventory(parsed)?;
     for index in (0..tokens.len()).rev() {
         let Some(token) = tokens.get(index) else {
@@ -2611,6 +2689,24 @@ fn markdown_with_block_spacing(
     if tokens.len() > 1024 || text.len().saturating_mul(count) > 1024 * 1024 {
         return None;
     }
+    let last = reuse.as_ref().and_then(|_| {
+        tokens.iter().rposition(|token| {
+            matches!(token.kind, BlockTokenKind::Block(_) | BlockTokenKind::Math)
+        })
+    });
+    if let Some(frame) = &reuse
+        && (tokens.iter().any(|token| {
+            matches!(
+                token.kind,
+                BlockTokenKind::Math | BlockTokenKind::Definition
+            )
+        }) || !tokens[..last.unwrap_or(0)].iter().any(|token| {
+            token.kind == BlockTokenKind::Block(BlockFlavor::Paragraph)
+                && frame.candidate(&token.range)
+        }) || !empty_streaming_references(reference_source))
+    {
+        reuse = None;
+    }
     let mut lines = Vec::new();
     for (index, token) in tokens.iter().enumerate() {
         if super::strike::frame_expired() {
@@ -2632,14 +2728,25 @@ fn markdown_with_block_spacing(
                 lines.extend(wrap(&[Span::themed(rendered, theme, "text")], width));
             }
             BlockTokenKind::Block(flavor) => {
-                let masked = masked_math_segment(parsed, token.range.clone());
-                let mut block_lines = markdown_plain_at_depth(
-                    (text, &masked, reference_source),
-                    theme,
-                    width,
-                    depth,
-                    markdown,
-                );
+                let render = || {
+                    let masked = masked_math_segment(parsed, token.range.clone());
+                    markdown_plain_at_depth(
+                        (text, &masked, reference_source),
+                        theme,
+                        width,
+                        depth,
+                        markdown,
+                    )
+                };
+                let mut block_lines = if flavor == BlockFlavor::Paragraph
+                    && last.is_some_and(|last| index < last)
+                    && let Some(frame) = &mut reuse
+                    && frame.candidate(&token.range)
+                {
+                    frame.block(token.range.clone(), render)
+                } else {
+                    render()
+                };
                 // Masking preserves source newlines after the HTML token for
                 // offset stability; Marked trims them from HTML output.
                 if flavor == BlockFlavor::Html {
@@ -2668,7 +2775,24 @@ fn markdown_with_block_spacing(
     if lines.is_empty() {
         lines.push(Line::default());
     }
+    if let Some(frame) = reuse {
+        frame.finish();
+    }
     Some(lines)
+}
+
+fn empty_streaming_references(source: &str) -> bool {
+    if !source.as_bytes().contains(&b'[') {
+        return true;
+    }
+    // Only the empty authoritative map is reusable. Leave footnote syntax
+    // to the ordinary renderer even when it has no link definitions.
+    !source.as_bytes().windows(2).any(|bytes| bytes == b"[^")
+        && Parser::new_ext(source, Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS)
+            .reference_definitions()
+            .iter()
+            .next()
+            .is_none()
 }
 
 // Preserve offsets into the original message. Reference links are resolved
@@ -3724,6 +3848,7 @@ fn markdown_plain_at_depth(
                                 && !text.ends_with('\n'),
                             ..markdown
                         },
+                        None,
                     )
                 } else {
                     wrap(&[Span::themed(body, theme, "mdQuote")], content_width)

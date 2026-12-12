@@ -417,6 +417,23 @@ impl Theme {
         }
     }
 
+    pub(super) fn can_retain_markdown_style(&self) -> bool {
+        self.colors.len() <= 256
+            && self.dim.len() <= 256
+            && self.name.len() <= 1024
+            && self
+                .path
+                .as_ref()
+                .is_none_or(|path| path.as_os_str().as_encoded_bytes().len() <= 4096)
+            && self
+                .colors
+                .keys()
+                .chain(&self.dim)
+                .map(String::len)
+                .sum::<usize>()
+                <= 16 * 1024
+    }
+
     pub fn is_dim(&self, role: &str) -> bool {
         self.dim.contains(role)
     }
