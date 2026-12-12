@@ -482,6 +482,23 @@ pub struct ModelCycleResult {
     pub is_scoped: bool,
 }
 
+/// Read-only picker state for the current session model in a host catalog.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionThinkingOptions {
+    pub provider: String,
+    pub model: String,
+    /// The effective selection on the current branch, even if the catalog changed.
+    pub level: String,
+    /// The catalog's reasoning flag, if supplied.
+    pub supports_thinking: Option<bool>,
+    /// Host order, or Pi defaults when only the reasoning flag is known.
+    /// An empty list disables all choices. None means no information is available.
+    pub levels: Option<Vec<String>>,
+    /// Whether the host supplied an explicit list, including an empty one.
+    pub levels_declared: bool,
+}
+
 /// Host-authorized effective thinking levels for one exact provider and model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ThinkingLevelCapabilities<'a> {
@@ -3448,6 +3465,44 @@ impl AgentSession {
         Ok(self
             .registered_model_level(&journal)?
             .unwrap_or_else(|| "off".into()))
+    }
+
+    /// Read the current thinking selection and its display choices together.
+    ///
+    /// Uses the same session checks as [Self::thinking_level]. Returns `None`
+    /// for provider-less history and for identities outside this catalog.
+    /// Defaults describe Pi's picker. Hosts still authorize and bind any change.
+    pub fn thinking_options(
+        &self,
+        catalog: &crate::ModelCatalog,
+    ) -> Result<Option<SessionThinkingOptions>> {
+        let level = self.thinking_level()?;
+        let Some(provider) = self.model_provider.as_deref() else {
+            return Ok(None);
+        };
+        let Some(entry) = catalog.find(provider, &self.model_name) else {
+            return Ok(None);
+        };
+        let supports_thinking = entry.info.and_then(|info| info.reasoning);
+        let declared = catalog.thinking_levels(entry.provider, entry.model);
+        let levels = match (declared, supports_thinking) {
+            (Some(levels), _) => Some(levels.to_vec()),
+            (None, Some(true)) => Some(
+                ["off", "minimal", "low", "medium", "high"]
+                    .map(str::to_owned)
+                    .into(),
+            ),
+            (None, Some(false)) => Some(vec!["off".into()]),
+            (None, None) => None,
+        };
+        Ok(Some(SessionThinkingOptions {
+            provider: entry.provider.to_owned(),
+            model: entry.model.to_owned(),
+            level,
+            supports_thinking,
+            levels,
+            levels_declared: declared.is_some(),
+        }))
     }
 
     fn registered_model_level(&self, journal: &Session) -> Result<Option<String>> {
@@ -7287,6 +7342,126 @@ mod tests {
             level: level.into(),
             client: Arc::new(WaitingModel),
         }
+    }
+
+    #[tokio::test]
+    async fn sdk_thinking_options_preserve_provider_order_and_effective_branch_selection() {
+        let mut models = crate::ModelCatalogBuilder::new();
+        for provider in ["fixture", "Fixture"] {
+            models
+                .register_with_info(
+                    provider,
+                    "shared",
+                    Arc::new(WaitingModel),
+                    crate::CatalogModelInfo {
+                        reasoning: Some(true),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        models.set_thinking_levels("Fixture", "shared", []).unwrap();
+        let levels = ["off", "high", "low"];
+        models
+            .set_thinking_levels("fixture", "shared", levels.map(str::to_owned))
+            .unwrap();
+        let catalog = models.build();
+        let mut session = catalog
+            .session_builder("fixture", "shared")
+            .unwrap()
+            .in_memory()
+            .unwrap();
+        let before = session.journal().unwrap().head();
+        let initial = session.thinking_options(&catalog).unwrap().unwrap();
+        assert_eq!(initial.level, "off");
+        assert_eq!(initial.levels.as_deref().unwrap(), levels);
+        assert!(initial.levels_declared);
+        assert_eq!(initial.supports_thinking, Some(true));
+        assert_eq!(session.journal().unwrap().head(), before);
+        session
+            .set_thinking_level(
+                thinking_capabilities(&levels),
+                "max",
+                |provider, model, _| Ok(thinking_client(provider, model, "high")),
+            )
+            .await
+            .unwrap();
+        let changed = session.thinking_options(&catalog).unwrap().unwrap();
+        assert_eq!(changed.level, "high");
+        session.checkout(before).unwrap();
+        assert_eq!(
+            session.thinking_options(&catalog).unwrap().unwrap(),
+            initial
+        );
+        let other = catalog
+            .session_builder("Fixture", "shared")
+            .unwrap()
+            .in_memory()
+            .unwrap();
+        let disabled = other.thinking_options(&catalog).unwrap().unwrap();
+        assert!(disabled.levels_declared);
+        assert_eq!(disabled.levels, Some(vec![]));
+        assert!(
+            session
+                .thinking_options(&crate::ModelCatalog::default())
+                .unwrap()
+                .is_none()
+        );
+        let busy = session.journal().unwrap();
+        assert!(session.thinking_options(&catalog).is_err());
+        drop(busy);
+        session.close().await.unwrap();
+        assert!(session.thinking_options(&catalog).is_err());
+    }
+
+    #[test]
+    fn sdk_thinking_options_distinguish_defaults_unknown_and_providerless_models() {
+        let mut models = crate::ModelCatalogBuilder::new();
+        for (name, reasoning) in [
+            ("enabled", Some(true)),
+            ("disabled", Some(false)),
+            ("unknown", None),
+        ] {
+            models
+                .register_with_info(
+                    "fixture",
+                    name,
+                    Arc::new(WaitingModel),
+                    crate::CatalogModelInfo {
+                        reasoning,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        let catalog = models.build();
+        for (name, flag, expected) in [
+            (
+                "enabled",
+                Some(true),
+                Some(vec!["off", "minimal", "low", "medium", "high"]),
+            ),
+            ("disabled", Some(false), Some(vec!["off"])),
+            ("unknown", None, None),
+        ] {
+            let session = catalog
+                .session_builder("fixture", name)
+                .unwrap()
+                .in_memory()
+                .unwrap();
+            let options = session.thinking_options(&catalog).unwrap().unwrap();
+            assert_eq!(options.supports_thinking, flag);
+            assert_eq!(
+                options.levels,
+                expected.map(|v| v.into_iter().map(str::to_owned).collect())
+            );
+            assert!(!options.levels_declared);
+            assert!(catalog.thinking_levels("fixture", name).is_none());
+        }
+        let legacy = SessionBuilder::new(Arc::new(WaitingModel), "enabled")
+            .in_memory()
+            .unwrap();
+        assert!(legacy.thinking_options(&catalog).unwrap().is_none());
     }
 
     #[tokio::test]

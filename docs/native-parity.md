@@ -5571,6 +5571,14 @@ The Rust SDK exposes the active branch's effective level with
 `AgentSession::thinking_level()`, matching Pi's `AgentSession.thinkingLevel`.
 It checks the session's exact registered client binding before reporting the
 selection and uses `off` when the branch has no explicit level.
+`AgentSession::thinking_options(&catalog)` also returns the active model's
+reasoning flag and display choices, following Pi's
+[session methods](https://github.com/earendil-works/pi/blob/c37506648fd2a4327296e577ec7b4fd19d173840/packages/coding-agent/src/core/agent-session.ts#L2899-L2913)
+and [default levels](https://github.com/earendil-works/pi/blob/c37506648fd2a4327296e577ec7b4fd19d173840/packages/ai/src/models.ts#L1312-L1325).
+Native hosts can supply their own ordered list, including an empty list,
+which takes precedence. Missing reasoning metadata remains unknown. Only
+the exact provider and model from the supplied snapshot can supply choices.
+Display defaults leave the catalog and explicit client binding policy unchanged.
 The SDK also supports standalone thinking changes on the active
 provider-qualified model. Hosts supply the ordered capabilities, clamp policy,
 and an explicitly identified client. An effective change journals the exact
