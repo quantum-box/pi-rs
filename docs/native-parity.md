@@ -8346,6 +8346,20 @@ pre-navigation extension hook. Branch-local input extension state and
 model selection are restored after navigation. Subscribers receive the
 committed records, and `SessionControl::abort` cancels a pending summary.
 
+`AgentSession::subscribe_branch_summary_retry` exposes the branch-summary
+retry phases on a bounded SDK stream. A scheduled retry emits `Scheduled`
+with the attempt, maximum attempts, delay and error. `AttemptStarted` marks
+the end of backoff and the start of retry preparation. Every sequence ends
+with one `Finished`, including preparation errors, cancellation and dropped
+navigation futures. Branch summaries that schedule no retry publish no phases.
+The generic retry notifications and the compaction stream keep their
+existing scope. `abort_branch_summary()` or `abort_retry()` during backoff
+ends the sequence before another request or branch transition.
+Serialized events match Pi's three `summarization_retry_*` payloads,
+including `source: "branchSummary"` only when a retry attempt starts.
+[Pi retry callbacks](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L3966-L3994) ·
+[Pi branch-summary wiring](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L4311-L4323)
+
 ### Session lifecycle extension checkpoint
 
 Native extensions that opt into session lifecycle events receive

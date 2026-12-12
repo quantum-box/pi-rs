@@ -328,6 +328,31 @@ the branch transition starts committing. A cancelled navigation returns
 `Error::Cancelled` and preserves the current branch. Request accounting and
 extension messages already accepted during preparation remain in the journal.
 
+### Observe branch-summary retries
+
+Call `session.subscribe_branch_summary_retry()` before `navigate_tree()` to
+observe retries for a model-generated branch summary. The receiver yields
+`BranchSummaryRetryEvent::Scheduled` with the attempt, maximum attempts, delay
+and error, then `AttemptStarted` when backoff ends and retry preparation
+begins. Each sequence ends with one `Finished`, including failed attempts,
+preparation errors, cancellation and dropped navigation futures. A summary
+that schedules no retry produces an empty stream. The navigation result and
+committed record report the outcome.
+
+Tauri commands can serialize each event directly. The `type` values are
+`summarization_retry_scheduled`, `summarization_retry_attempt_start`, and
+`summarization_retry_finished`. Only the second event includes
+`source: "branchSummary"`. The scheduled event includes the provider's error
+message. Treat it as private when forwarding it to a WebView.
+
+Use `abort_retry()` during backoff to stop before the next request.
+`abort_branch_summary()` also covers tree preparation and a dispatched
+summary. Either cancellation during backoff preserves the selected branch.
+The stream retains up to 32 events, reports lag to slow receivers, and
+closes with the session. Hosts can continue to use `SessionEvent::Retry`
+for the existing generic notifications.
+[Pi branch-summary retry phases](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L3966-L3994)
+
 ## Model cycling
 
 Call `AgentSession::cycle_model` with the current ordered snapshot of models

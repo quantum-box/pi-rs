@@ -6362,10 +6362,14 @@ impl Agent<'_> {
         observer: &mut Observer<'_>,
     ) -> Result<Reply> {
         let control = session.retry_control();
+        let mut retry_events = crate::sdk::BranchSummaryRetryPublication::default();
         let mut retries = 0_u32;
         let outcome = loop {
             if cancel.is_cancelled() {
                 break Err(Error::Cancelled);
+            }
+            if retries > 0 {
+                retry_events.attempt_started();
             }
             let prepared = self
                 .prepare_attempt::<AgentInput>(
@@ -6405,11 +6409,19 @@ impl Agent<'_> {
                 delay_ms,
                 error_message: message.clone(),
             }));
+            retry_events.scheduled(session, retries, settings.max_retries, delay_ms, message);
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => break Err(Error::Cancelled),
                 _ = waiting.cancel.cancelled() => break Err(Error::Cancelled),
                 _ = platform_time::sleep(Duration::from_millis(delay_ms)) => {}
+            }
+            // Close backoff admission before checking for a retry cancellation
+            // that raced the timer. Accepted cancellation must win the handoff.
+            let retry_cancel = waiting.cancel.clone();
+            drop(waiting);
+            if retry_cancel.is_cancelled() {
+                break Err(Error::Cancelled);
             }
         };
         if retries > 0 {
