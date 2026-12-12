@@ -1058,7 +1058,7 @@ struct IdleChildRequest {
 enum IdleChildAction {
     Input(crate::AgentInput),
     AppendEntry(
-        crate::CustomEntry,
+        crate::extension::SessionAppend,
         tokio::sync::oneshot::Sender<crate::ExtensionResult<()>>,
     ),
     ReadEntries(
@@ -1117,6 +1117,20 @@ impl IdleInputScope {
 struct ScopedIdleHost {
     inner: Arc<dyn crate::ToolHost>,
     scope: IdleInputScope,
+    usage_scope: Option<CancellationToken>,
+}
+
+impl ScopedIdleHost {
+    async fn append(&self, entry: crate::extension::SessionAppend) -> crate::ExtensionResult<()> {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        self.scope
+            .submit_action(IdleChildAction::AppendEntry(entry, reply))
+            .await
+            .map_err(|error| error.to_string())?;
+        result
+            .await
+            .map_err(|_| "session append response lost".to_owned())?
+    }
 }
 
 #[async_trait::async_trait]
@@ -1143,14 +1157,37 @@ impl crate::ToolHost for ScopedIdleHost {
     }
     async fn append_entry(&self, entry: crate::CustomEntry) -> crate::ExtensionResult<()> {
         crate::journal::validate_custom_entry(&entry).map_err(|error| error.to_string())?;
-        let (reply, result) = tokio::sync::oneshot::channel();
-        self.scope
-            .submit_action(IdleChildAction::AppendEntry(entry, reply))
+        self.append(crate::extension::SessionAppend::Custom(entry))
             .await
-            .map_err(|error| error.to_string())?;
-        result
-            .await
-            .map_err(|_| "custom entry response lost".to_owned())?
+    }
+    fn with_callback_lifetime(
+        &self,
+        lifetime: CancellationToken,
+    ) -> Option<Arc<dyn crate::ToolHost>> {
+        Some(Arc::new(Self {
+            inner: self.inner.clone(),
+            scope: self.scope.clone(),
+            usage_scope: Some(lifetime),
+        }))
+    }
+    fn supports_usage_records(&self) -> bool {
+        self.supports_custom_entries()
+            && !self
+                .usage_scope
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+    }
+    async fn append_usage(&self, record: crate::UsageRecord) -> crate::ExtensionResult<()> {
+        if !self.supports_usage_records() {
+            return Err("extension callback has ended".into());
+        }
+        self.append(crate::extension::SessionAppend::Usage(
+            Box::new(record),
+            self.usage_scope
+                .clone()
+                .or_else(|| Some(self.scope.lifetime.clone())),
+        ))
+        .await
     }
     async fn custom_entries(
         &self,
@@ -1194,6 +1231,7 @@ impl crate::ToolHost for ScopedIdleHost {
             Arc::new(Self {
                 inner,
                 scope: self.scope.clone(),
+                usage_scope: self.usage_scope.clone(),
             }) as Arc<dyn crate::ToolHost>
         })
     }
@@ -1264,7 +1302,11 @@ impl crate::ToolHost for ScopedIdleHost {
 pub(crate) fn scope_callback_host(host: Arc<dyn crate::ToolHost>) -> Arc<dyn crate::ToolHost> {
     match IDLE_INPUT_SCOPE.try_with(|scope| scope.clone()) {
         Ok(scope) if host.callback_scope_owner() == Some(scope.owner.id) => {
-            Arc::new(ScopedIdleHost { inner: host, scope })
+            Arc::new(ScopedIdleHost {
+                inner: host,
+                scope,
+                usage_scope: None,
+            })
         }
         _ => host,
     }
@@ -1287,6 +1329,23 @@ impl crate::ToolHost for OwnerBoundHost {
     }
     fn supports_prevalidated_call_accounting(&self) -> bool {
         self.inner.supports_prevalidated_call_accounting()
+    }
+    fn with_callback_lifetime(
+        &self,
+        lifetime: CancellationToken,
+    ) -> Option<Arc<dyn crate::ToolHost>> {
+        self.inner.with_callback_lifetime(lifetime).map(|inner| {
+            Arc::new(Self {
+                inner,
+                owner_id: self.owner_id,
+            }) as Arc<dyn crate::ToolHost>
+        })
+    }
+    fn supports_usage_records(&self) -> bool {
+        self.inner.supports_usage_records()
+    }
+    async fn append_usage(&self, record: crate::UsageRecord) -> crate::ExtensionResult<()> {
+        self.inner.append_usage(record).await
     }
     fn callback_scope_owner(&self) -> Option<Uuid> {
         Some(self.owner_id)
@@ -1374,7 +1433,24 @@ pub struct SessionControl {
 struct InputMessageHost {
     classifier: Option<Arc<dyn crate::Classifier>>,
     input: mpsc::Sender<crate::AgentInput>,
+    run: CancellationToken,
+    callback: Option<CancellationToken>,
 }
+
+impl InputMessageHost {
+    async fn usage_scope_ended(&self) {
+        tokio::select! {
+            _ = self.run.cancelled() => {}
+            _ = async {
+                match &self.callback {
+                    Some(callback) => callback.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            } => {}
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl crate::ToolHost for InputMessageHost {
     async fn classify(
@@ -1386,6 +1462,46 @@ impl crate::ToolHost for InputMessageHost {
             biased;
             _ = self.input.closed() => crate::ClassifierResult::failure(request, Error::Cancelled),
             result = crate::classification::classify(self.classifier.as_ref(), request, cancellation, None) => result,
+        }
+    }
+
+    fn with_callback_lifetime(
+        &self,
+        lifetime: CancellationToken,
+    ) -> Option<Arc<dyn crate::ToolHost>> {
+        Some(Arc::new(Self {
+            classifier: self.classifier.clone(),
+            input: self.input.clone(),
+            run: self.run.clone(),
+            callback: Some(lifetime),
+        }))
+    }
+
+    fn supports_usage_records(&self) -> bool {
+        !self.input.is_closed()
+            && !self.run.is_cancelled()
+            && !self
+                .callback
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+    }
+    async fn append_usage(&self, record: crate::UsageRecord) -> crate::ExtensionResult<()> {
+        let (reply, response) = tokio::sync::oneshot::channel();
+        let input = crate::AgentInput::AppendUsage {
+            record,
+            run: self.run.clone(),
+            callback: self.callback.clone(),
+            reply,
+        };
+        tokio::select! {
+            biased;
+            _ = self.usage_scope_ended() => return Err("extension callback has ended".into()),
+            sent = self.input.send(input) => sent.map_err(|_| "session is closed".to_owned())?,
+        }
+        tokio::select! {
+            biased;
+            result = response => result.map_err(|_| "usage recording response lost".to_owned())?.map_err(|error| error.to_string()),
+            _ = self.usage_scope_ended() => Err("extension callback has ended".into()),
         }
     }
 
@@ -1653,7 +1769,12 @@ impl SessionControl {
                 _ = active_token.as_ref().expect("active operation").cancelled() => return Err(Error::Cancelled),
                 result = async {
                     if streaming {
-                        crate::extension::prepare_input_with_host(&hooks.extensions, event, &hooks.states, Arc::new(InputMessageHost { input: self.input.clone(), classifier: hooks.classifier.clone() })).await
+                        crate::extension::prepare_input_with_host(&hooks.extensions, event, &hooks.states, Arc::new(InputMessageHost {
+                            input: self.input.clone(),
+                            classifier: hooks.classifier.clone(),
+                            run: active_token.as_ref().expect("active operation").clone(),
+                            callback: None,
+                        })).await
                     } else {
                         crate::extension::prepare_input(&hooks.extensions, event, &hooks.states).await
                     }
@@ -1798,6 +1919,7 @@ impl SessionControl {
         let (sender, mut incoming) = mpsc::channel(32);
         let host: Arc<dyn crate::ToolHost> = Arc::new(OwnerBoundHost {
             inner: Arc::new(crate::agent::LifecycleMessageHost {
+                usage_scope: None,
                 sender,
                 idle: true,
                 classifier: hooks.classifier.clone(),
@@ -1950,6 +2072,7 @@ impl SessionControl {
         let (sender, mut incoming) = mpsc::channel(32);
         let host: Arc<dyn crate::ToolHost> = Arc::new(OwnerBoundHost {
             inner: Arc::new(crate::agent::LifecycleMessageHost {
+                usage_scope: None,
                 sender,
                 idle: true,
                 classifier,
@@ -2012,6 +2135,7 @@ impl SessionControl {
         let (sender, mut incoming) = mpsc::channel(32);
         let host: Arc<dyn crate::ToolHost> = Arc::new(OwnerBoundHost {
             inner: Arc::new(crate::agent::LifecycleMessageHost {
+                usage_scope: None,
                 sender,
                 idle: true,
                 classifier: registry.classifier.clone(),
@@ -2143,11 +2267,12 @@ impl SessionControl {
             None
         };
         let name = crate::sanitize_session_name(&name.into());
-        self.queue_control(|reply| crate::AgentInput::SetSessionName {
-            name: name.clone(),
-            reply,
-        })
-        .await?;
+        let ((), run) = self
+            .queue_control_with_run(|reply| crate::AgentInput::SetSessionName {
+                name: name.clone(),
+                reply,
+            })
+            .await?;
         let hooks = self.callback_input_hooks(scope.as_ref());
         if let Some(registry) = hooks.lifecycle {
             let events = self.events.upgrade();
@@ -2163,6 +2288,8 @@ impl SessionControl {
                     Arc::new(InputMessageHost {
                         input: self.input.clone(),
                         classifier: registry.classifier.clone(),
+                        run: run.expect("active operation acknowledged rename"),
+                        callback: None,
                     })
                 });
             let future = crate::lifecycle::notify_with_host(
@@ -2186,6 +2313,15 @@ impl SessionControl {
         &self,
         input: impl FnOnce(tokio::sync::oneshot::Sender<Result<T>>) -> crate::AgentInput,
     ) -> Result<T> {
+        self.queue_control_with_run(input)
+            .await
+            .map(|(result, _)| result)
+    }
+
+    async fn queue_control_with_run<T>(
+        &self,
+        input: impl FnOnce(tokio::sync::oneshot::Sender<Result<T>>) -> crate::AgentInput,
+    ) -> Result<(T, Option<CancellationToken>)> {
         drop(self.scoped_guard()?);
         let (reply, receiver) = tokio::sync::oneshot::channel();
         let child = self.callback_scope();
@@ -2193,7 +2329,8 @@ impl SessionControl {
             scope.submit(input(reply)).await?;
             return receiver
                 .await
-                .map_err(|_| Error::Config("queue control response was lost".into()))?;
+                .map_err(|_| Error::Config("queue control response was lost".into()))?
+                .map(|result| (result, None));
         }
         let token = {
             let _order = tokio::select! {
@@ -2218,7 +2355,9 @@ impl SessionControl {
         };
         tokio::select! {
             biased;
-            result = receiver => result.map_err(|_| Error::Config("queue control response was lost".into()))?,
+            result = receiver => result
+                .map_err(|_| Error::Config("queue control response was lost".into()))?
+                .map(|result| (result, Some(token.clone()))),
             _ = token.cancelled() => Err(Error::Cancelled),
         }
     }
@@ -6306,6 +6445,7 @@ pub(crate) async fn scope_extension_callback<F: std::future::Future>(
         scope.host = Arc::new(ScopedIdleHost {
             inner: scope.host.clone(),
             scope: scope.clone(),
+            usage_scope: None,
         });
         let _guard = IdleScopeGuard {
             lifetime: scope.lifetime.clone(),
@@ -6320,10 +6460,7 @@ pub(crate) async fn scope_extension_callback<F: std::future::Future>(
 async fn pump_idle_callback<T, F>(
     journal: &mut Session,
     observer: &mut Observer<'_>,
-    incoming: &mut mpsc::Receiver<(
-        crate::QueuedCustomMessage,
-        tokio::sync::oneshot::Sender<std::result::Result<(), String>>,
-    )>,
+    incoming: &mut mpsc::Receiver<crate::agent::CallbackWriteRequest>,
     children: &mut mpsc::UnboundedReceiver<IdleChildRequest>,
     scope: &IdleInputScope,
     future: F,
@@ -6339,7 +6476,7 @@ where
     let mut entry_error = None;
     enum Work {
         Message(
-            crate::QueuedCustomMessage,
+            crate::agent::CallbackWrite,
             tokio::sync::oneshot::Sender<crate::ExtensionResult<()>>,
         ),
         Child(IdleChildRequest),
@@ -6358,17 +6495,8 @@ where
                 }
             } => match work {
             Work::Message(input, reply) => {
-                let result = if matches!(input.delivery, crate::CustomMessageDelivery::NextTurn | crate::CustomMessageDelivery::TriggerTurn) {
-                    crate::agent::queue_custom_message(journal, input, observer)
-                } else {
-                    journal.append_custom_message(input.message).map(|()| observer(Notification::Committed(journal.records().last().expect("appended custom message"))))
-                };
-                match result {
-                    Ok(()) => { let _ = reply.send(Ok(())); }
-                    Err(error) => {
-                        let _ = reply.send(Err(error.to_string()));
-                        entry_error.get_or_insert(error);
-                    }
+                if let Err(error) = input.acknowledge(journal, observer, true, reply) {
+                    entry_error.get_or_insert(error);
                 }
             }
             Work::Child(child) => {
@@ -6384,21 +6512,10 @@ where
                         let _ = child.reply.send(result);
                     }
                     IdleChildAction::AppendEntry(entry, reply) => {
-                        if reply.is_closed() { let _ = child.reply.send(Ok(())); continue; }
-                        if let Err(error) = journal.ensure_settled() {
-                            let _ = reply.send(Err(error.to_string()));
-                            let _ = child.reply.send(Ok(()));
-                            continue;
+                        if let Err(error) = entry.acknowledge(journal, reply, |_, record| observer(Notification::Committed(record))) {
+                            entry_error.get_or_insert(error);
                         }
-                        let result = journal.append_custom_entry(entry).map(|()| observer(Notification::Committed(journal.records().last().expect("appended custom entry"))));
-                        match result {
-                            Ok(()) => { let _ = reply.send(Ok(())); let _ = child.reply.send(Ok(())); }
-                            Err(error) => {
-                                let _ = reply.send(Err(error.to_string()));
-                                let _ = child.reply.send(Ok(()));
-                                if entry_error.is_none() { entry_error = Some(error); }
-                            }
-                        }
+                        let _ = child.reply.send(Ok(()));
                     }
                     IdleChildAction::ReadEntries(custom_type, mut reply) => {
                         drop(guard);
@@ -6436,6 +6553,7 @@ async fn prepare_idle_input_with_host(
     let states = session.extension_states();
     let (sender, mut incoming) = mpsc::channel(32);
     let host: Arc<dyn crate::ToolHost> = Arc::new(crate::agent::LifecycleMessageHost {
+        usage_scope: None,
         sender,
         idle: true,
         classifier: registry.classifier.clone(),
@@ -6477,17 +6595,7 @@ async fn prepare_idle_input_with_host(
         tokio::select! {
             biased;
             Some((input, reply)) = incoming.recv() => {
-                let result = if matches!(input.delivery, crate::CustomMessageDelivery::NextTurn | crate::CustomMessageDelivery::TriggerTurn) {
-                    crate::agent::queue_custom_message(session, input, observer)
-                } else {
-                    session.append_custom_message(input.message).map(|()| {
-                        observer(Notification::Committed(session.records().last().expect("appended custom message")));
-                    })
-                };
-                match result {
-                    Ok(()) => { let _ = reply.send(Ok(())); }
-                    Err(error) => { let _ = reply.send(Err(error.to_string())); return Err(error); }
-                }
+                input.acknowledge(session, observer, true, reply)?;
             }
             _ = cancellation.cancelled() => return Err(Error::Cancelled),
             result = &mut future => return result,
@@ -6725,6 +6833,102 @@ mod reload_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn scoped_idle_usage_rechecks_callback_lifetime_at_commit() {
+        let session = SessionBuilder::new(Arc::new(WaitingModel), "fixture")
+            .in_memory()
+            .unwrap();
+        let owner = session.controls().owner.clone();
+        let (sender, _messages) = mpsc::channel(1);
+        let inner = Arc::new(OwnerBoundHost {
+            owner_id: owner.id,
+            inner: Arc::new(crate::agent::LifecycleMessageHost {
+                classifier: None,
+                sender,
+                idle: true,
+                usage_scope: None,
+            }),
+        });
+        let (children, mut requests) = mpsc::unbounded_channel();
+        let host = ScopedIdleHost {
+            scope: IdleInputScope {
+                owner,
+                detached_hooks: None,
+                children,
+                host: inner.clone(),
+                states: Default::default(),
+                cancellation: CancellationToken::new(),
+                lifetime: CancellationToken::new(),
+                gate: Arc::new(Mutex::new(())),
+                depth: 0,
+            },
+            inner,
+            usage_scope: None,
+        };
+        let lifetime = CancellationToken::new();
+        let scoped = crate::ToolHost::with_callback_lifetime(&host, lifetime.clone()).unwrap();
+        let record: crate::UsageRecord = serde_json::from_value(serde_json::json!({
+            "kind":"delegate","provider":"fixture","model":"child",
+            "usage":{"input":1,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":1,
+                     "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}}
+        }))
+        .unwrap();
+        let pending = tokio::spawn(async move { scoped.append_usage(record).await });
+        let request = requests.recv().await.unwrap();
+        lifetime.cancel();
+        assert!(!request.lifetime.is_cancelled());
+        let IdleChildAction::AppendEntry(entry, reply) = request.action else {
+            panic!("expected the usage append request");
+        };
+        let mut journal = Session::with_store(crate::MemoryStore::default()).unwrap();
+        entry
+            .acknowledge(&mut journal, reply, |_, _| {
+                panic!("expired callback committed usage")
+            })
+            .unwrap();
+        request.reply.send(Ok(())).unwrap();
+        assert!(pending.await.unwrap().is_err());
+        assert_eq!(journal.statistics().tokens.total, 0);
+    }
+
+    #[tokio::test]
+    async fn expired_input_callback_cannot_write_usage_when_another_operation_drains_the_queue() {
+        let (input, mut requests) = mpsc::channel(1);
+        let active = CancellationToken::new();
+        let host = InputMessageHost {
+            classifier: None,
+            input,
+            run: active.clone(),
+            callback: None,
+        };
+        let lifetime = CancellationToken::new();
+        let host = crate::ToolHost::with_callback_lifetime(&host, lifetime.clone()).unwrap();
+        let record: crate::UsageRecord = serde_json::from_value(serde_json::json!({
+            "kind":"delegate","provider":"fixture","model":"child",
+            "usage":{"input":1,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":1,
+                     "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}}
+        }))
+        .unwrap();
+        let callback = host.clone();
+        let pending =
+            tokio::spawn(async move { crate::ToolHost::append_usage(&*callback, record).await });
+        let request = requests.recv().await.unwrap();
+        lifetime.cancel();
+        assert!(!active.is_cancelled());
+        assert!(!crate::ToolHost::supports_usage_records(&*host));
+
+        let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+        session
+            .append_user_with_images("a later operation".into(), vec![], None)
+            .unwrap();
+        let head = session.head();
+        request.apply(&mut session, &mut |_| {}).unwrap();
+        assert_eq!(session.head(), head);
+        assert_eq!(session.statistics().tokens.total, 0);
+        assert!(pending.await.unwrap().is_err());
+    }
+
     use crate::{ModelEvent, ModelStream, ToolHost};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -6826,11 +7030,13 @@ mod tests {
         let scoped = ScopedIdleHost {
             inner: inner.clone(),
             scope,
+            usage_scope: None,
         };
         assert!(scoped.supports_prevalidated_call_accounting());
         let default_scoped = ScopedIdleHost {
             inner: default_inner.clone(),
             scope: scoped.scope.clone(),
+            usage_scope: None,
         };
         assert!(!default_scoped.supports_prevalidated_call_accounting());
         assert_eq!(
@@ -17457,6 +17663,7 @@ mod tests {
                 detached_hooks: None,
                 children: children_sender.clone(),
                 host: Arc::new(crate::agent::LifecycleMessageHost {
+                    usage_scope: None,
                     sender,
                     idle: true,
                     classifier: None,
@@ -17475,10 +17682,10 @@ mod tests {
                 children_sender
                     .send(IdleChildRequest {
                         action: IdleChildAction::AppendEntry(
-                            crate::CustomEntry {
+                            crate::extension::SessionAppend::Custom(crate::CustomEntry {
                                 custom_type: "queued".into(),
                                 data: None
-                            },
+                            }),
                             inner
                         ),
                         reply: outer,

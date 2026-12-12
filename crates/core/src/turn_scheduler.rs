@@ -852,6 +852,102 @@ mod strict_argument_tests {
     }
 
     #[tokio::test]
+    async fn active_tool_records_usage_without_adding_context() {
+        struct UsageTool;
+        #[async_trait::async_trait]
+        impl crate::Tool for UsageTool {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec {
+                    name: "usage_tool".into(),
+                    description: "Fixture".into(),
+                    parameters: json!({"type":"object"}),
+                }
+            }
+            async fn invoke(&self, _: serde_json::Value, _: ToolContext) -> Outcome {
+                unreachable!("fixture needs a host")
+            }
+            async fn invoke_with_host(
+                &self,
+                _: serde_json::Value,
+                _: ToolContext,
+                _: Option<&crate::ExtensionState>,
+                host: Arc<dyn ToolHost>,
+            ) -> Outcome {
+                assert!(host.supports_usage_records());
+                host.append_usage(serde_json::from_value(json!({
+                    "kind":"subagent","provider":"fixture","model":"child","note":"delegated",
+                    "usage":{"input":10,"output":20,"cacheRead":30,"cacheWrite":40,"totalTokens":100,
+                             "cost":{"input":0.1,"output":0.2,"cacheRead":0.3,"cacheWrite":0.4,"total":1}}
+                })).unwrap()).await.unwrap();
+                Outcome::Succeeded("done".into())
+            }
+        }
+        struct UsageExtension;
+        impl crate::Extension for UsageExtension {
+            fn id(&self) -> &str {
+                "usage-owner"
+            }
+            fn tools(&self) -> Vec<Arc<dyn crate::Tool>> {
+                vec![Arc::new(UsageTool)]
+            }
+        }
+
+        let mut registry = Registry::default();
+        registry.register(Arc::new(UsageExtension)).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("usage.jsonl");
+        let mut session = Session::open(&path).unwrap();
+        let invocation = recorded_turn(&mut session, crate::Tool::spec(&UsageTool), false);
+        let agent = Agent {
+            model: &FixtureModel,
+            model_name: "model",
+            registry: &registry,
+            system_prompt: "",
+            limits: Limits::default(),
+        };
+        let scope = DispatchScope {
+            cancellation: &CancellationToken::new(),
+            advertised: &HashSet::from(["usage_tool".into()]),
+            depth: 0,
+            call_count: Arc::new(AtomicUsize::new(0)),
+        };
+        let mut committed = Vec::new();
+        agent
+            .dispatch_turn::<String>(
+                &mut session,
+                &[invocation],
+                &scope,
+                &mut ExtensionStates::new(),
+                &mut |event| {
+                    if let Notification::Committed(record) = event
+                        && let Event::UsageRecorded { record } = &record.event
+                    {
+                        committed.push(record.clone());
+                    }
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(committed.len(), 1);
+        assert_eq!(committed[0].note.as_deref(), Some("delegated"));
+        drop(session);
+        let session = Session::open_existing(&path).unwrap();
+        assert_eq!(session.current_messages().len(), 2);
+        assert!(!format!("{:?}", session.current_messages()).contains("delegated"));
+        let stats = session.statistics();
+        assert_eq!(
+            (
+                stats.tokens.input,
+                stats.tokens.output,
+                stats.tokens.cache_read,
+                stats.tokens.cache_write
+            ),
+            (10, 20, 30, 40)
+        );
+    }
+
+    #[tokio::test]
     async fn strict_execution_persists_exact_authorized_arguments() {
         let (result, session, invocation, tool) = run_fixture(false, None, true, false).await;
         result.unwrap();
@@ -934,6 +1030,89 @@ mod strict_argument_tests {
         result.unwrap();
         assert!(!tool.seen.lock().unwrap().is_empty());
         assert!(session.records().iter().any(|record| matches!(&record.event, Event::ToolStarted { operation_id, tool_execution: Some(_) } if *operation_id == invocation.operation_id)));
+    }
+
+    #[tokio::test]
+    async fn poll_authorization_usage_host_expires_between_hooks() {
+        type RetainedHost = Arc<std::sync::Mutex<Option<Arc<dyn ToolHost>>>>;
+
+        struct PollUsageHook(&'static str, RetainedHost);
+        #[async_trait::async_trait]
+        impl crate::Extension for PollUsageHook {
+            fn id(&self) -> &str {
+                self.0
+            }
+
+            async fn before_tool_with_host(
+                &self,
+                _: &str,
+                _: &serde_json::Value,
+                _: &ToolContext,
+                _: Option<&crate::ExtensionState>,
+                host: Arc<dyn ToolHost>,
+            ) -> crate::ExtensionResult<Decision> {
+                assert!(host.supports_usage_records());
+                let previous = self.1.lock().unwrap().replace(host);
+                if let Some(previous) = previous {
+                    assert!(!previous.supports_usage_records());
+                }
+                Ok(Decision::Allow)
+            }
+        }
+
+        let tool = Arc::new(FixtureTool {
+            pollable: true,
+            pending: true,
+            identity: Some("backend:v1"),
+            seen: Arc::default(),
+            callbacks: Arc::default(),
+        });
+        let retained = RetainedHost::default();
+        let mut registry = Registry::default();
+        registry
+            .register(Arc::new(FixtureExtension(tool.clone())))
+            .unwrap();
+        for id in ["poll-usage-first", "poll-usage-second"] {
+            registry
+                .register(Arc::new(PollUsageHook(id, retained.clone())))
+                .unwrap();
+        }
+        let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+        let mut invocation = recorded_turn(&mut session, crate::Tool::spec(tool.as_ref()), false);
+        invocation.call.arguments = r#"{"path":"file"}"#.into();
+        let cancel = CancellationToken::new();
+        let timeout = Duration::from_secs(10);
+        let prepared = Agent::turn_poll_normalize(&registry, timeout, &invocation, &cancel)
+            .await
+            .unwrap();
+        let (sender, _incoming) = mpsc::channel(1);
+        let host = Arc::new(LifecycleMessageHost {
+            usage_scope: None,
+            classifier: None,
+            sender,
+            idle: false,
+        });
+        let outcome = Agent::turn_poll_authorize_and_run(
+            &registry,
+            timeout,
+            &invocation,
+            "job",
+            prepared,
+            &ExtensionStates::new(),
+            &cancel,
+            Some(host),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, Outcome::Succeeded("complete".into()));
+        assert!(
+            !retained
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .supports_usage_records()
+        );
     }
 
     #[tokio::test]
@@ -1840,13 +2019,18 @@ impl Agent<'_> {
                     extension.as_ref(),
                     match &host {
                         Some(host) => {
+                            let lifetime = context.cancellation.child_token();
+                            let _revoke = lifetime.clone().drop_guard();
+                            let scoped = host
+                                .with_callback_lifetime(lifetime)
+                                .unwrap_or_else(|| host.clone());
                             extension
                                 .before_tool_with_host(
                                     &invocation.call.name,
                                     &args,
                                     &context,
                                     states.get(extension.id()),
-                                    host.clone(),
+                                    scoped,
                                 )
                                 .await
                         }
@@ -2047,13 +2231,18 @@ impl Agent<'_> {
                 extension.as_ref(),
                 match &host {
                     Some(host) => {
+                        let lifetime = context.cancellation.child_token();
+                        let _revoke = lifetime.clone().drop_guard();
+                        let scoped = host
+                            .with_callback_lifetime(lifetime)
+                            .unwrap_or_else(|| host.clone());
                         extension
                             .tool_call_with_host(
                                 name,
                                 args,
                                 context,
                                 states.get(extension.id()),
-                                host.clone(),
+                                scoped,
                             )
                             .await
                     }
@@ -2172,7 +2361,10 @@ impl Agent<'_> {
                 biased;
                 _ = cancel.cancelled() => break,
                 result = platform_time::timeout(tool_timeout, async {
-                    let scoped_host = host.as_ref().map(|host| host.for_extension(extension.id()).unwrap_or_else(|| host.clone()));
+                    let scoped_host = host.as_ref().map(|host| {
+                        let host = host.for_extension(extension.id()).unwrap_or_else(|| host.clone());
+                        host.with_callback_lifetime(context.cancellation.clone()).unwrap_or(host)
+                    });
                     crate::track_tool_result_presence(extension.as_ref(), &invocation.call, &reply.outcome, &context, states.get(extension.id()), scoped_host).await
                 }) => result,
             };
@@ -2422,6 +2614,7 @@ impl Agent<'_> {
         let (progress_output, mut progress) = mpsc::channel::<TurnProgress>(32);
         let (lifecycle_sender, mut lifecycle_messages) = mpsc::channel(32);
         let lifecycle_host = Arc::new(LifecycleMessageHost {
+            usage_scope: None,
             classifier: self.registry.classifier.clone(),
             sender: lifecycle_sender.clone(),
             idle: false,
@@ -3015,7 +3208,7 @@ impl Agent<'_> {
                                                     }
                                                 }
                                             }
-                                            TurnProgress::Custom(input, reply) => { let _ = progress_output.send(TurnProgress::Custom(input, reply)).await; }
+                                            TurnProgress::Write(request) => { let _ = progress_output.send(TurnProgress::Write(request)).await; }
                                             TurnProgress::Flush(reply) => { let _ = progress_output.send(TurnProgress::Flush(reply)).await; }
                                         }
                                     }
@@ -3168,10 +3361,9 @@ impl Agent<'_> {
                         }
                     },
                 },
-                Some(message) = progress.recv() => match message { TurnProgress::Event(event) => observer(Notification::ToolProgress(&event)), TurnProgress::Custom(input, reply) => { let result = queue_custom_message(session, input, observer).map_err(|error| error.to_string()); let _ = reply.send(result); }, TurnProgress::Flush(reply) => { let _ = reply.send(()); } },
+                Some(message) = progress.recv() => match message { TurnProgress::Event(event) => observer(Notification::ToolProgress(&event)), TurnProgress::Write((input, reply)) => { let _ = input.acknowledge(session, observer, false, reply); }, TurnProgress::Flush(reply) => { let _ = reply.send(()); } },
                 Some((message, reply)) = lifecycle_messages.recv() => {
-                    let result = queue_custom_message(session, message, observer).map_err(|error| error.to_string());
-                    let _ = reply.send(result);
+                    let _ = message.acknowledge(session, observer, false, reply);
                 },
                 control = crate::LiveModelControl::ready(live_model.as_ref()) => {
                     control.commit_pending(session, observer);
@@ -3184,10 +3376,8 @@ impl Agent<'_> {
         while let Some(message) = progress.recv().await {
             match message {
                 TurnProgress::Event(event) => observer(Notification::ToolProgress(&event)),
-                TurnProgress::Custom(input, reply) => {
-                    let result = queue_custom_message(session, input, observer)
-                        .map_err(|error| error.to_string());
-                    let _ = reply.send(result);
+                TurnProgress::Write((input, reply)) => {
+                    let _ = input.acknowledge(session, observer, false, reply);
                 }
                 TurnProgress::Flush(reply) => {
                     let _ = reply.send(());

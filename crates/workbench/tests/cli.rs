@@ -15171,3 +15171,477 @@ fn before_agent_start_cli_resumes_saved_plans_on_the_same_run_id() {
         );
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn usage_entries_stream_from_headless_commands_and_rpc_startup() {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let extension = root.path().join("report.py");
+    std::fs::write(
+        &extension,
+        r##"#!/usr/bin/env python3
+import json, os, sys
+usage={'input':2,'output':3,'cacheRead':0,'cacheWrite':0,'totalTokens':5,
+       'cost':{'input':0,'output':0,'cacheRead':0,'cacheWrite':0,'total':0.125}}
+record={'kind':'fixture','provider':'fixture','model':'child','usage':usage}
+if '--pi-rs-extension-v1' in sys.argv:
+    request=json.load(sys.stdin)
+    if request['type']=='describe':
+        result={'id':'usage-fixture','dependencies':[],'commands':['account','account_and_run'],'tools':[],
+                'command_effects':True,'lifecycle_hook':True,'session_lifecycle_hook':True,
+                'lifecycle_host_calls':True,'resource_discovery_hook':True,'resources_hook_host_calls':True,
+                'input_hook':True,'input_hook_host_calls':True}
+    elif request['type']=='command_effects':
+        result={'actions':[{'type':'usage','record':{**record,'note':'command'}}]}
+        if request['name']=='account_and_run':
+            result['actions'].append({'type':'trigger_message',
+                'message':{'customType':'fixture','content':'run','display':False}})
+    elif request['type'] in ('context', 'before_request'):
+        result=request['request']
+    else:
+        result=None
+    print(json.dumps({'version':1,'response':{'Ok':result}}))
+else:
+    frame=json.loads(sys.stdin.readline())
+    request=frame['request']
+    note=None
+    result=None
+    if request['type']=='discover_resources':
+        note='discovery'
+        result={'skillPaths':[],'promptPaths':[],'themePaths':[]}
+    elif request['type']=='input':
+        note='input'
+        result={'action':'handled'}
+    elif request.get('event',{}).get('type')=='session_start' and not os.getenv('PI_USAGE_FIXTURE_SKIP_STARTUP'):
+        note='startup'
+    elif request.get('event',{}).get('type')=='session_shutdown' and os.getenv('PI_USAGE_FIXTURE_RECORD_SHUTDOWN'):
+        note='shutdown'
+    if note:
+        assert frame['has_usage_records']
+        print(json.dumps({'type':'append_usage','record':{**record,'note':note}}),flush=True)
+        assert json.loads(sys.stdin.readline())=={'Ok':None}
+        if note=='input' and os.getenv('PI_USAGE_FIXTURE_TRIGGER_INPUT'):
+            assert frame['has_custom_messages']
+            print(json.dumps({'type':'send_message','delivery':'triggerTurn',
+                 'message':{'customType':'fixture','content':'trigger from input','display':False}}),flush=True)
+            assert json.loads(sys.stdin.readline())=={'Ok':None}
+    print(json.dumps({'type':'complete','response':{'Ok':result}}),flush=True)
+"##,
+    )
+    .unwrap();
+    std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    for (name, mode, commands, notes) in [
+        (
+            "command",
+            "json",
+            &["extension", "usage-fixture", "account"][..],
+            &["startup", "discovery", "command", "shutdown"][..],
+        ),
+        (
+            "input",
+            "json",
+            &["handled prompt"][..],
+            &["startup", "discovery", "input", "shutdown"][..],
+        ),
+        (
+            "command_then_run",
+            "json",
+            &["extension", "usage-fixture", "account_and_run"][..],
+            &["startup", "discovery", "command", "discovery", "shutdown"][..],
+        ),
+        (
+            "input_then_run",
+            "json",
+            &["handled prompt"][..],
+            &["startup", "discovery", "input", "shutdown"][..],
+        ),
+        (
+            "resume_trigger",
+            "json",
+            &["resume"][..],
+            &["startup", "discovery", "shutdown"][..],
+        ),
+        (
+            "explicit_resume",
+            "json",
+            &["resume"][..],
+            &["startup", "discovery", "shutdown"][..],
+        ),
+        (
+            "resume_off_branch",
+            "json",
+            &["resume"][..],
+            &["startup", "discovery", "shutdown"][..],
+        ),
+        (
+            "resume_trigger_ancestor",
+            "json",
+            &["resume"][..],
+            &["startup", "discovery", "shutdown"][..],
+        ),
+        ("rpc", "rpc", &[][..], &["startup", "discovery"][..]),
+        ("rpc_recovery", "rpc", &[][..], &["discovery"][..]),
+    ] {
+        let path = root.path().join(format!("{name}.jsonl"));
+        if name == "rpc_recovery" {
+            let session = Session::open(&path).unwrap();
+            let mut marker = session.records()[0].clone();
+            drop(session);
+            marker.id = 2;
+            marker.parent = Some(1);
+            marker.event = pi_rs::Event::TreeTriggerHandoff {
+                run_id: uuid::Uuid::new_v4(),
+                return_to: 1,
+            };
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
+            writeln!(file, "{}", serde_json::to_string(&marker).unwrap()).unwrap();
+        }
+        let mut resumed_id = None;
+        let explicit_id = (name == "explicit_resume").then(uuid::Uuid::new_v4);
+        let off_branch = name == "resume_off_branch";
+        let handoff = off_branch || name == "resume_trigger_ancestor";
+        if name == "resume_trigger" || explicit_id.is_some() || handoff {
+            let session = Session::open(&path).unwrap();
+            let mut queued = session.records()[0].clone();
+            drop(session);
+            let id = uuid::Uuid::new_v4();
+            resumed_id = Some(id);
+            queued.id = 2;
+            queued.parent = Some(1);
+            queued.event = pi_rs::Event::CustomMessageQueued {
+                input: pi_rs::QueuedCustomMessage {
+                    id,
+                    delivery: pi_rs::CustomMessageDelivery::TriggerTurn,
+                    message: pi_rs::CustomMessage {
+                        custom_type: "fixture".into(),
+                        content: pi_rs::ContextContent::Text("resumed trigger".into()),
+                        display: false,
+                        details: None,
+                    },
+                },
+            };
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
+            if handoff {
+                let mut user = queued.clone();
+                user.event = pi_rs::Event::User {
+                    content: "selected prompt".into(),
+                    input_id: None,
+                };
+                writeln!(file, "{}", serde_json::to_string(&user).unwrap()).unwrap();
+                let pi_rs::Event::CustomMessageQueued { input } = queued.event else {
+                    unreachable!()
+                };
+                queued.id = 3;
+                queued.parent = Some(2);
+                queued.event = pi_rs::Event::TreeMessageQueued { input };
+                writeln!(file, "{}", serde_json::to_string(&queued).unwrap()).unwrap();
+                queued.id = 4;
+                queued.parent = Some(3);
+                queued.run_id = Some(id);
+                queued.event = pi_rs::Event::Run {
+                    state: pi_rs::RunState::Running,
+                    initial: None,
+                };
+                if off_branch {
+                    writeln!(file, "{}", serde_json::to_string(&queued).unwrap()).unwrap();
+                    queued.id = 5;
+                    queued.parent = Some(4);
+                    queued.run_id = None;
+                    queued.event = pi_rs::Event::Checkout { target: 2 };
+                }
+            }
+            writeln!(file, "{}", serde_json::to_string(&queued).unwrap()).unwrap();
+            if let Some(id) = explicit_id {
+                let mut sibling = queued.clone();
+                sibling.id = 3;
+                sibling.parent = Some(2);
+                sibling.run_id = Some(id);
+                sibling.event = pi_rs::Event::Run {
+                    state: pi_rs::RunState::Completed,
+                    initial: None,
+                };
+                writeln!(file, "{}", serde_json::to_string(&sibling).unwrap()).unwrap();
+                sibling.id = 4;
+                sibling.parent = Some(3);
+                sibling.run_id = None;
+                sibling.event = pi_rs::Event::Checkout { target: 2 };
+                writeln!(file, "{}", serde_json::to_string(&sibling).unwrap()).unwrap();
+            }
+        }
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_pi"));
+        if let Some(id) = explicit_id {
+            command.arg("--run-id").arg(id.to_string());
+        }
+        let server = if matches!(
+            name,
+            "command_then_run"
+                | "input_then_run"
+                | "resume_trigger"
+                | "explicit_resume"
+                | "resume_off_branch"
+                | "resume_trigger_ancestor"
+        ) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+            std::fs::write(
+                home.join("models.json"),
+                json!({"providers":{"fixture":{
+                    "api":"openai-completions", "baseUrl":endpoint, "apiKey":"fixture",
+                    "models":[{"id":"fixture","contextWindow":65536,"maxTokens":4096}]
+                }}})
+                .to_string(),
+            )
+            .unwrap();
+            command.args(["--provider", "fixture"]);
+            if matches!(
+                name,
+                "input_then_run"
+                    | "resume_trigger"
+                    | "explicit_resume"
+                    | "resume_off_branch"
+                    | "resume_trigger_ancestor"
+            ) {
+                command.args(["--model", "fixture"]);
+            }
+            if name == "input_then_run" {
+                command.env("PI_USAGE_FIXTURE_TRIGGER_INPUT", "1");
+            }
+            explicit_id.is_none().then(|| std::thread::spawn(move || {
+                let mut seen = 0;
+                handle_proxy_requests(listener, |mut socket, mut reader, first| {
+                    if first.starts_with("GET /v1/models ") {
+                        let body = r#"{"data":[{"id":"fixture"}]}"#;
+                        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                        return None;
+                    }
+                    assert!(first.starts_with("POST /v1/chat/completions "), "{first}");
+                    let mut length = 0;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                            break;
+                        }
+                        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                            length = value.trim().parse().unwrap();
+                        }
+                    }
+                    let mut body = vec![0; length];
+                    reader.read_exact(&mut body).unwrap();
+                    seen += 1;
+                    if handoff && seen == 2 {
+                        let request: Value = serde_json::from_slice(&body).unwrap();
+                        assert!(request["messages"].as_array().unwrap().iter().any(|message| {
+                            message["role"] == "user" && message["content"] == "selected prompt"
+                        }), "{request}");
+                    }
+                    let events = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                    write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}", events.len()).unwrap();
+                    (seen == if handoff { 2 } else { 1 }).then_some(())
+                });
+            }))
+        } else {
+            None
+        };
+        if name == "rpc_recovery" {
+            command.env("PI_USAGE_FIXTURE_SKIP_STARTUP", "1");
+        }
+        if mode == "json" {
+            command.env("PI_USAGE_FIXTURE_RECORD_SHUTDOWN", "1");
+        }
+        command
+            .current_dir(root.path())
+            .env("PI_RS_HOME", &home)
+            .args(["--no-mcp", "--no-trust", "--offline", "--extension"])
+            .arg(&extension)
+            .arg("--session")
+            .arg(&path)
+            .args(["--mode", mode])
+            .args(commands)
+            .stdin(if mode == "rpc" {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let is_usage =
+            |event: &Value| event["type"] == "entry_appended" && event["entry"]["type"] == "usage";
+        let mut child = command.spawn().unwrap();
+        let mut entries = Vec::new();
+        if mode == "rpc" {
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(b"{\"type\":\"get_commands\",\"id\":\"start\"}\n")
+                .await
+                .unwrap();
+            let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+            let _ = tokio::time::timeout(Duration::from_secs(15), async {
+                while entries.len() < notes.len() {
+                    let Some(line) = lines.next_line().await.unwrap() else {
+                        break;
+                    };
+                    let event: Value = serde_json::from_str(&line).unwrap();
+                    if is_usage(&event) {
+                        entries.push(event["entry"].clone());
+                    }
+                }
+            })
+            .await;
+            drop(child.stdin.take());
+            tokio::time::timeout(Duration::from_secs(15), async {
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    let event: Value = serde_json::from_str(&line).unwrap();
+                    if is_usage(&event) {
+                        entries.push(event["entry"].clone());
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        }
+        let result = tokio::time::timeout(Duration::from_secs(15), child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            result.status.success(),
+            explicit_id.is_none(),
+            "{name}: {result:?}"
+        );
+        if let Some(id) = explicit_id {
+            assert!(
+                String::from_utf8_lossy(&result.stderr).contains(&id.to_string()),
+                "{result:?}"
+            );
+        }
+        if let Some(server) = server {
+            server.join().unwrap();
+        }
+        let stdout = String::from_utf8(result.stdout).unwrap();
+        let events: Vec<Value> = stdout
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        if matches!(name, "input_then_run" | "resume_trigger") {
+            assert!(events.iter().any(|event| event["type"] == "agent_start"));
+            assert!(events.iter().any(|event| event["type"] == "agent_settled"
+                && event["aborted"].as_bool() == Some(false)));
+        }
+        entries.extend(
+            events
+                .into_iter()
+                .filter(is_usage)
+                .map(|event| event["entry"].clone()),
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry["note"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            notes,
+            "{mode}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let journal = Session::open_existing(&path).unwrap();
+        if let Some(id) = resumed_id {
+            if handoff {
+                assert!(journal.pending_custom_trigger().is_none());
+                let completed: Vec<_> = journal
+                    .records()
+                    .iter()
+                    .filter(|record| {
+                        matches!(
+                            record.event,
+                            pi_rs::Event::Run {
+                                state: pi_rs::RunState::Completed,
+                                ..
+                            }
+                        )
+                    })
+                    .map(|record| record.run_id)
+                    .collect();
+                assert_eq!(completed.len(), 2);
+                assert_eq!(completed[0], Some(id));
+                assert_ne!(completed[1], Some(id));
+            } else if explicit_id.is_some() {
+                assert_eq!(journal.pending_custom_trigger(), Some(id));
+                assert!(
+                    !journal
+                        .records()
+                        .iter()
+                        .any(|record| record.run_id == Some(id))
+                );
+            } else {
+                assert!(journal.pending_custom_trigger().is_none());
+                assert!(
+                    journal
+                        .records()
+                        .iter()
+                        .filter(|record| matches!(
+                            record.event,
+                            pi_rs::Event::Run {
+                                state: pi_rs::RunState::Completed,
+                                ..
+                            }
+                        ))
+                        .map(|record| record.run_id)
+                        .eq([Some(id)])
+                );
+            }
+        }
+        if name == "input_then_run" {
+            assert!(journal.pending_custom_trigger().is_none());
+            assert!(journal.records().iter().any(|record| {
+                matches!(
+                    record.event,
+                    pi_rs::Event::Run {
+                        state: pi_rs::RunState::Completed,
+                        ..
+                    }
+                )
+            }));
+        }
+        if name == "rpc_recovery" {
+            assert!(
+                journal
+                    .records()
+                    .iter()
+                    .any(|record| { matches!(record.event, pi_rs::Event::Checkout { target: 1 }) })
+            );
+        }
+        if name == "command" {
+            let command = journal.records().iter().find(|entry| {
+                matches!(&entry.event, pi_rs::Event::UsageRecorded { record } if record.note.as_deref() == Some("command"))
+            }).unwrap();
+            let parent = entries[2]["parentId"]
+                .as_str()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap();
+            let startup = entries[0]["id"].as_str().unwrap().parse::<u64>().unwrap();
+            assert_eq!(
+                entries[2]["id"].as_str().unwrap().parse::<u64>().unwrap(),
+                command.id
+            );
+            // The runtime can persist additional visible setup entries between the hooks.
+            assert!(parent >= startup && parent < command.id);
+            assert!(journal.branch().iter().any(|entry| entry.id == parent));
+        }
+        assert_eq!(journal.statistics().tokens.total, 5 * notes.len() as u64);
+    }
+}

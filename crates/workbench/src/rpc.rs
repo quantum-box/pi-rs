@@ -3186,10 +3186,12 @@ mod tests {
         assert_eq!(stats["tokens"]["total"], 9);
         assert_eq!(stats["tokens"]["output"], 3);
         assert_eq!(stats["cost"], 0.125);
-        let summary =
-            serde_json::to_value(super::super::sessions::summary(&path, &session)).unwrap();
-        assert_eq!(summary["operation_usage"], usage);
-        assert_eq!(summary["output_tokens"], 3);
+        let summary = super::super::sessions::summary(&path, &session);
+        let breakdown = super::super::sessions::usage_breakdown(&session, &summary);
+        assert_eq!(serde_json::to_value(breakdown).unwrap(), json!([{"key":"Tools/summaries","tokens":9,"cost":0.125}]));
+        assert_eq!(summary.total_tokens, 9);
+        assert_eq!(serde_json::to_value(summary.operation_usage).unwrap(), usage);
+        assert_eq!(summary.output_tokens, 3);
         let (messages, _) = super::super::rpc_messages::snapshot(&session);
         let results: Vec<_> = messages
             .iter()

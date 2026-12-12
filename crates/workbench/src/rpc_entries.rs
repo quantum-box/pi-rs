@@ -28,6 +28,7 @@ struct Position {
 
 pub(super) struct Entries {
     values: Vec<Value>,
+
     leaf: Option<String>,
     validation_error: Option<String>,
 }
@@ -145,6 +146,7 @@ impl Entries {
             Err(error) => {
                 return Self {
                     values: Vec::new(),
+
                     leaf: None,
                     validation_error: Some(error.to_string()),
                 };
@@ -155,12 +157,7 @@ impl Entries {
             .records()
             .iter()
             .flat_map(|record| {
-                cursor.append(
-                    session.records(),
-                    record,
-                    Some(MetadataSource::Session(session)),
-                    None,
-                )
+                cursor.append(session.records(), record, Some(MetadataSource::Session(session)), None)
             })
             .collect();
         Self {
@@ -592,6 +589,11 @@ impl Cursor {
                 self.messages
                     .turn_partial(records, record)
                     .map(|message| json!({"type":"message", "message":message}))
+            }
+            Event::UsageRecorded { record } => {
+                let mut entry = serde_json::to_value(record).expect("serializable usage record");
+                entry["type"] = json!("usage");
+                Some(entry)
             }
             Event::CacheWarm {
                 metadata,
@@ -2174,6 +2176,48 @@ mod tests {
     }
 
     #[test]
+    fn extension_usage_projects_and_groups_across_branches() {
+        let mut session = Session::with_store(pi_rs::MemoryStore::default()).unwrap();
+        session
+            .append_user_with_images("question".into(), vec![], None)
+            .unwrap();
+        let parent = session.head();
+        let payload = json!({
+            "kind":"subagent","provider":"fixture","model":"child","note":"",
+            "usage":{"input":10,"output":20,"cacheRead":30,"cacheWrite":40,"totalTokens":123,
+                     "cacheWrite1h":9,"imageOutput":4,"reasoning":3,
+                     "cost":{"input":0.1,"output":0.2,"cacheRead":0.3,"cacheWrite":0.4,"total":1,"totalFromProvider":true}}
+        });
+        let record: pi_rs::UsageRecord = serde_json::from_value(payload.clone()).unwrap();
+        let before = session.records().len();
+        session.append_usage(record.clone()).unwrap();
+        let changes = changes(&session, before).unwrap();
+        assert_eq!(changes.len(), 1);
+        let entry = &changes[0];
+        assert_eq!(entry["type"], "usage");
+        assert_eq!(entry["parentId"], parent.to_string());
+        assert_eq!(entry["usage"], payload["usage"]);
+        assert!(entry.get("note").is_none());
+        session.checkout(parent).unwrap();
+        session
+            .append_usage(pi_rs::UsageRecord {
+                kind: "other".into(),
+                ..record
+            })
+            .unwrap();
+        assert_eq!(session.current_messages().len(), 1);
+        assert_eq!(session.statistics().tokens.total, 200);
+        let summary = super::super::sessions::summary(std::path::Path::new("usage.jsonl"), &session);
+        let breakdown = super::super::sessions::usage_breakdown(&session, &summary);
+        assert_eq!(
+            serde_json::to_value(breakdown).unwrap(),
+            json!([
+                {"key":"fixture/child","tokens":200,"cost":2.0}
+            ])
+        );
+    }
+
+    #[test]
     fn native_custom_entries_are_visible_without_entering_messages() {
         let mut session = Session::with_store(pi_rs::MemoryStore::default()).unwrap();
         session
@@ -2237,6 +2281,7 @@ mod tests {
     #[test]
     fn forking_accepts_only_visible_user_message_entries() {
         let entries = Entries {
+
             values: vec![
                 json!({"id":"1","type":"custom_message","content":"text"}),
                 json!({"id":"2","type":"message","message":{"role":"user","content":[]}}),
@@ -2370,6 +2415,7 @@ mod tests {
                     .push(json!({"id":index.to_string(),"parentId":"root","timestamp":timestamp}));
             }
             let tree = Entries {
+
                 values,
                 leaf: None,
                 validation_error: None,
@@ -2400,6 +2446,7 @@ mod tests {
             values.push(json!({"id":index.to_string(),"parentId":"root","timestamp":timestamp}));
         }
         let tree = Entries {
+
             values,
             leaf: None,
             validation_error: None,
@@ -2452,6 +2499,7 @@ mod tests {
     #[test]
     fn tree_exposes_orphan_and_self_parented_entries_as_roots() {
         let entries = Entries {
+
             values: vec![
                 json!({"id":"root","parentId":null}),
                 json!({"id":"orphan","parentId":"missing"}),

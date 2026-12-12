@@ -54,7 +54,7 @@ use crate::ui::cell_width::{grapheme_width, text_width};
 mod durable;
 pub(super) use durable::run as run_durable;
 
-fn plain_notice_text(text: &str) -> String {
+pub(crate) fn plain_notice_text(text: &str) -> String {
     // Keep U+0085 for transcript search. Span rendering strips it from terminal output.
     text.chars()
         .filter(|character| !character.is_control() || matches!(*character, '\n' | '\t' | '\u{85}'))
@@ -707,6 +707,7 @@ struct RegularState {
     // Rows already written above the mutable region, but still subject to
     // streaming Markdown, tool updates, or changes to the layout.
     live_prefix: Vec<Line>,
+    live_cache_warm: Option<usize>,
     max_rows: usize,
     cursor_row: usize,
     region_height: usize,
@@ -1740,6 +1741,7 @@ struct View {
     scrollbar_dragging: bool,
     flash: Option<(String, Instant)>,
     tokens: u64,
+    usage_cost: f64,
     cache_stats: super::cache_stats::Tracker,
     pending_reasoning_drop: Option<(uuid::Uuid, ReasoningDrop)>,
     pending_aborted_turn_partial: Option<(u64, uuid::Uuid)>,
@@ -2514,16 +2516,20 @@ impl View {
             return crate::ui::render::extension_rows_bounded(rows, theme, width, max.min(16));
         }
         let model = self.model_display(args);
+        let mut totals = format!("{} tokens", self.tokens);
+        if self.usage_cost > 0.0 {
+            totals.push_str(&format!(" · ${:.3}", self.usage_cost));
+        }
         let usage = if fullscreen {
             let model_width = text_width(&model);
             let usage = clip(
-                &format!("↑↓ 確定 {} tokens", self.tokens),
+                &format!("↑↓ 確定 {totals}"),
                 width.saturating_sub(model_width + 1),
             );
             let padding = width.saturating_sub(text_width(&usage) + model_width);
             format!("{usage}{}{model}", " ".repeat(padding))
         } else {
-            format!("↑↓ {} tokens · {model}", self.tokens)
+            format!("↑↓ {totals} · {model}")
         };
         vec![
             Line::themed(&args.workspace.display().to_string(), theme, "dim"),
@@ -2937,6 +2943,7 @@ impl View {
             }
         }
         self.regular.committed = self.regular.committed.saturating_sub(removed);
+        self.regular.live_cache_warm = self.regular.live_cache_warm.and_then(|index| index.checked_sub(removed));
     }
 
     fn show_custom_entry(&mut self, id: u64, entry: &pi_rs::CustomEntry) {
@@ -3775,22 +3782,31 @@ impl View {
     }
 
     fn observe_cache(&mut self, record: &pi_rs::Record, args: &Cli) {
-        let Some(text) = self.cache_stats.observe(record, &args.model_profiles) else {
-            return;
-        };
-        if matches!(
-            record.event,
-            pi_rs::Event::SourceEntry { .. } | pi_rs::Event::CacheWarm { .. }
-        ) {
-            self.append_entry(Entry::TranscriptNotice {
-                kind: NoticeKind::CacheWarming,
-                text: plain_notice_text(&text),
-            });
-        } else {
-            self.lines.push(Entry::TranscriptNotice {
+        use super::cache_stats::Notice;
+
+        match self.cache_stats.observe(record, &args.model_profiles) {
+            Some(Notice::Warm { cost, note }) => {
+                let tail = self.lines.len().checked_sub(1);
+                let tail_is_mutable = (self.lines.len() > self.regular.committed
+                    && tail != self.regular.live_cache_warm)
+                    || !args.settings.notices().shows(NoticeKind::CacheWarming);
+                if let Some(Entry::CacheWarm { cost: previous_cost, note: previous_note }) =
+                    self.lines.last_mut()
+                    && previous_note.as_deref() == note
+                    && tail_is_mutable
+                {
+                    if let Some(cost) = cost {
+                        *previous_cost = Some(pi_rs::add_reported_cost(previous_cost.unwrap_or_default(), cost));
+                    }
+                } else {
+                    self.append_entry(Entry::CacheWarm { cost, note: note.map(str::to_owned) });
+                }
+            }
+            Some(Notice::Miss(text)) => self.lines.push(Entry::TranscriptNotice {
                 kind: NoticeKind::CacheMisses,
                 text,
-            });
+            }),
+            None => {}
         }
     }
 
@@ -4183,7 +4199,12 @@ impl View {
             self.complete_queue_restore(value, args.tui_mode);
             return;
         }
+        let parent_totals = value.get("review_child_session").map(|_| (self.tokens, self.usage_cost));
         self.receive(&value);
+        if let Some((tokens, cost)) = parent_totals {
+            self.tokens = tokens;
+            self.usage_cost = cost;
+        }
         if value["type"] == "record"
             && (matches!(
                 value["record"]["event"]["type"].as_str(),
@@ -4192,6 +4213,7 @@ impl View {
                         | "model_requested"
                         | "model_finished"
                         | "cache_warm"
+                        | "usage_recorded"
                         | "assistant"
                         | "compacted"
                         | "branch_summary"
@@ -4199,9 +4221,39 @@ impl View {
                         | "custom_message_delivered"
                         | "custom_entry"
                 )
-            ) || value["record"]["event"]["format"] == "pi-rs:aborted-turn-partial")
+            ) || value["record"]["event"]["format"] == "pi-rs:aborted-turn-partial"
+                || (value["record"]["event"]["format"] == "pi"
+                    && value["record"]["event"]["entry"]["type"] == "usage"))
             && let Ok(record) = serde_json::from_value::<pi_rs::Record>(value["record"].take())
         {
+            if parent_totals.is_none() {
+                match &record.event {
+                    pi_rs::Event::UsageRecorded { record } => {
+                        self.tokens = self
+                            .tokens
+                            .saturating_add(record.usage.input_with_cache())
+                            .saturating_add(record.usage.output);
+                        self.usage_cost = pi_rs::add_reported_cost(
+                            self.usage_cost, record.usage.cost.reported_total().unwrap_or_default());
+
+                    }
+                    pi_rs::Event::CacheWarm { metadata, .. }
+                    | pi_rs::Event::ModelFinished {
+                        metadata,
+                        usage: pi_rs::UsageReport::Measured { .. },
+                        ..
+                    } => {
+                        let cost = metadata.cost_usd.as_ref()
+                            .and_then(serde_json::Number::as_f64).unwrap_or_default();
+                        self.usage_cost = pi_rs::add_reported_cost(self.usage_cost, cost);
+                    }
+                    _ => {}
+                }
+                if let Some((usage, None)) = record.summary_usage(&[]) {
+                    // Model-backed summaries carry the already-accounted request's metadata.
+                    self.tokens = self.tokens.saturating_add(usage.input_tokens).saturating_add(usage.output_tokens);
+                }
+            }
             if let pi_rs::Event::CustomMessage { message }
             | pi_rs::Event::CustomMessageDelivered { message, .. } = &record.event
             {
@@ -4255,6 +4307,7 @@ impl View {
         self.graphics.reset();
         self.session_name = session.name().map(str::to_owned);
         self.regular.committed = 0;
+        self.regular.live_cache_warm = None;
         self.regular.redraw = true;
         self.lines.clear();
         self.clear_markdown_renderings();
@@ -4295,7 +4348,6 @@ impl View {
         self.footer_data.update_statuses(&self.ui_status);
         self.widgets.clear();
         self.history_index = None;
-        self.tokens = 0;
         self.cache_stats = super::cache_stats::Tracker::default();
         self.pending_reasoning_drop = None;
         self.pending_aborted_turn_partial = None;
@@ -4439,7 +4491,6 @@ impl View {
                 }
                 pi_rs::Event::ModelFinished {
                     metadata,
-                    usage,
                     request_id,
                     ..
                 } => {
@@ -4457,18 +4508,6 @@ impl View {
                             expanded: None,
                         });
                     }
-                    if let pi_rs::UsageReport::Measured { usage } = usage {
-                        self.tokens = self
-                            .tokens
-                            .saturating_add(usage.input_tokens)
-                            .saturating_add(usage.output_tokens);
-                    }
-                }
-                pi_rs::Event::CacheWarm { usage, .. } => {
-                    self.tokens = self
-                        .tokens
-                        .saturating_add(usage.input_tokens)
-                        .saturating_add(usage.output_tokens);
                 }
                 pi_rs::Event::Assistant {
                     content,
@@ -4513,6 +4552,9 @@ impl View {
             self.observe_cache(record, args);
             self.observe_reasoning_drop(record);
         }
+        let usage = sessions::summary(&args.session, session);
+        self.tokens = usage.total_tokens;
+        self.usage_cost = usage.cost;
         if show_startup_header(args) {
             self.append(if crate::ui::keys::windows_keybindings() {
                 "Enter to send · Ctrl+Q to queue · Ctrl+O tools · Ctrl+T thinking · /help"
@@ -4579,6 +4621,7 @@ impl View {
         if self.model_operations.remove(operation) {
             if let Some(usage) = pi_rs_extensions::codemode::ModelUsage::from_outcome(outcome) {
                 self.tokens = self.tokens.saturating_add(usage.total_tokens);
+                self.usage_cost = pi_rs::add_reported_cost(self.usage_cost, usage.cost.total);
             }
             return;
         }
@@ -5930,10 +5973,18 @@ render_call_id: None,
             entry.render(theme, width, self.expand_tools, !self.hide_thinking, output)
         };
         let committing = !busy && !modal;
-        // A trailing status can still be replaced by another status.
-        let trailing_status = matches!(self.lines.last(), Some(Entry::Status(_)));
+        // A status can be replaced and a cache warming receipt can accumulate cost.
+        let trailing_warm = args.settings.notices().shows(NoticeKind::CacheWarming)
+            && matches!(self.lines.last(), Some(Entry::CacheWarm { .. }));
+        let warm_fits = trailing_warm && self.lines.last().is_some_and(|entry| {
+            let body_rows = height.saturating_sub(editor_region + below.len());
+            let above = self.widget_lines(theme, width, pi_rs::WidgetPlacement::AboveEditor);
+            render_entry(entry).len() <= body_rows.saturating_sub(above.len())
+                && self.regular.live_cache_warm != self.lines.len().checked_sub(1)
+        });
+        let mutable_tail = warm_fits || matches!(self.lines.last(), Some(Entry::Status(_)));
         let commit_end = if committing {
-            (self.lines.len() - usize::from(trailing_status)).max(self.regular.committed)
+            (self.lines.len() - usize::from(mutable_tail)).max(self.regular.committed)
         } else {
             self.regular.committed
         };
@@ -5943,10 +5994,14 @@ render_call_id: None,
             .iter()
             .flat_map(render_entry)
             .collect();
-        let mut active: Vec<_> = self.lines[commit_end..]
-            .iter()
-            .flat_map(render_entry)
-            .collect();
+        let mut active = Vec::new();
+        let mut warm_start = None;
+        for (offset, entry) in self.lines[commit_end..].iter().enumerate() {
+            if trailing_warm && commit_end + offset + 1 == self.lines.len() {
+                warm_start = Some(active.len());
+            }
+            active.extend(render_entry(entry));
+        }
         if !committing {
             active.extend(self.render_live_markdown(args, theme, width, true));
             active.extend(self.render_live_markdown(args, theme, width, false));
@@ -6090,6 +6145,9 @@ render_call_id: None,
             }
             self.regular.live_prefix = live_prefix;
         }
+        self.regular.live_cache_warm = warm_start
+            .filter(|start| *start < self.regular.live_prefix.len())
+            .and_then(|_| self.lines.len().checked_sub(1));
         let total_rows =
             self.regular.committed_rows + self.regular.live_prefix.len() + region_height;
         self.regular.max_rows = if redraw {
@@ -6272,10 +6330,13 @@ fn slash(
         }
         "/session" => {
             let session = Session::snapshot(&args.session)?;
-            view.append(&serde_json::to_string_pretty(&sessions::summary(
-                &args.session,
-                &session,
-            ))?);
+            let summary = sessions::summary(&args.session, &session);
+            view.append(&serde_json::to_string_pretty(&summary)?);
+            let breakdown = sessions::usage_breakdown(&session, &summary);
+            if !breakdown.is_empty() {
+                view.append("Usage by model");
+                view.append(&serde_json::to_string_pretty(&breakdown)?);
+            }
             view.append(&super::cache_warming::status::describe(
                 view.cache_warming_status.as_ref(),
                 args.settings.cache_warming_mode(),
@@ -13752,6 +13813,314 @@ mod tests {
             dialog.input(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &Keys::default()),
             Some(pi_rs::UiResponse::Text(value)) if value.is_empty()
         ));
+    }
+
+    #[test]
+    fn extension_usage_updates_live_and_restored_footer_without_chat_rows() {
+        use super::*;
+        use clap::Parser;
+
+        let mut args = Cli::parse_from(["pi", "--offline"]);
+        let mut view = View::default();
+        let mut session = Session::with_store(pi_rs::MemoryStore::default()).unwrap();
+        session
+            .append_user_with_images("question".into(), vec![], None)
+            .unwrap();
+        let parent = session.head();
+        let usage = json!({"input":10,"output":20,"cacheRead":30,"cacheWrite":40,"totalTokens":100,
+                           "cost":{"input":0.1,"output":0.2,"cacheRead":0.3,"cacheWrite":0.4,"total":1}});
+        for (index, kind) in ["subagent", "cache_warm", "cache_warm"]
+            .into_iter()
+            .enumerate()
+        {
+            let record = session
+                .append_usage(
+                    serde_json::from_value(json!({
+                        "kind":kind,"provider":"fixture","model":"child","usage":usage,
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+            view.receive_worker(json!({"type":"record","record":record}), &mut args);
+            assert_eq!(view.tokens, (index as u64 + 1) * 100);
+            assert_eq!(view.usage_cost, (index + 1) as f64);
+            if kind == "subagent" {
+                assert!(view.lines.is_empty());
+            } else {
+                assert!(matches!(view.lines.as_slice(),
+                    [Entry::CacheWarm { cost: Some(cost), note: None }] if *cost == index as f64
+                ));
+            }
+        }
+        session.checkout(parent).unwrap();
+        view.restore_session(&args, &session).unwrap();
+        assert_eq!(view.tokens, 300);
+        assert_eq!(view.usage_cost, 3.0);
+        assert!(
+            !view
+                .lines
+                .iter()
+                .any(|entry| matches!(entry, Entry::CacheWarm { .. }))
+        );
+
+        let negative = session.append_usage(serde_json::from_value(json!({
+            "kind":"subagent","provider":"fixture","model":"child",
+            "usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,
+                     "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":-1}}
+        })).unwrap()).unwrap();
+        view.receive_worker(json!({"type":"record","record":negative}), &mut args);
+        assert_eq!(view.usage_cost, 3.0);
+        assert_eq!(session.statistics().cost, None);
+        view.restore_session(&args, &session).unwrap();
+        assert_eq!(view.usage_cost, 3.0);
+    }
+
+    #[tokio::test]
+    async fn usage_totals_include_billed_assistants_and_extensions_on_sibling_branches() {
+        use super::*;
+        use clap::Parser;
+        use pi_rs::{ModelEvent, ModelMetadata, ResolvedModelIdentity, Usage};
+
+        struct BilledModel;
+        #[async_trait::async_trait]
+        impl pi_rs::Model for BilledModel {
+            async fn stream(&self, _: pi_rs::ModelRequest) -> Result<pi_rs::ModelStream> {
+                Ok(Box::pin(futures_util::stream::iter([
+                    Ok(ModelEvent::Metadata(ModelMetadata {
+                        resolved_model: Some(ResolvedModelIdentity {
+                            provider: "fixture".into(),
+                            model: "chat".into(),
+                        }),
+                        cost_usd: json!(0.25).as_number().cloned(),
+                        ..Default::default()
+                    })),
+                    Ok(ModelEvent::Text("answer".into())),
+                    Ok(ModelEvent::Complete {
+                        calls: vec![],
+                        usage: Some(Usage {input_tokens:4, output_tokens:6}),
+                    }),
+                ])))
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut args = Cli::parse_from(["pi", "--offline"]);
+        args.session = directory.path().join("test.jsonl");
+        let mut session = Session::open(&args.session).unwrap();
+        let root = session.head();
+        let registry = pi_rs::Registry::default();
+        let agent = pi_rs::Agent {
+            model: &BilledModel,
+            model_name: "chat",
+            registry: &registry,
+            system_prompt: "",
+            limits: pi_rs::Limits::default(),
+        };
+        let mut view = View::default();
+        let mut leaves = Vec::new();
+        for branch in [1u64, 2] {
+            if branch == 2 {
+                session.checkout(root).unwrap();
+                view.restore_session(&args, &session).unwrap();
+            }
+            let (_sender, mut inputs) = tokio::sync::mpsc::channel(1);
+            agent.run_with_events(
+                &mut session, Some(format!("branch {branch}")), &mut inputs,
+                &pi_rs::CancellationToken::new(), &mut |event| {
+                    if let pi_rs::AgentEvent::Notification(pi_rs::Notification::Committed(record)) = event {
+                        view.receive_worker(json!({"type":"record","record":record}), &mut args);
+                    }
+                },
+            ).await.unwrap();
+            let record = session.append_usage(serde_json::from_value(json!({
+                "kind":"delegate","provider":"external","model":"child","note":"accounting only",
+                "usage":{"input":branch * 10,"output":branch * 20,"cacheRead":branch * 30,
+                         "cacheWrite":branch * 40,"totalTokens":branch * 100,
+                         "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":branch}}
+            })).unwrap()).unwrap();
+            leaves.push(record.id);
+            view.receive_worker(json!({"type":"record","record":record}), &mut args);
+            assert_eq!(view.tokens, if branch == 1 { 110 } else { 320 });
+            assert_eq!(view.usage_cost, if branch == 1 { 1.25 } else { 3.5 });
+        }
+
+        let assert_session_totals = |view: &mut View, args: &mut Cli| {
+            let rows = view.footer_lines(args, &Theme::system(), 100, 2, false);
+            let footer: String = rows.into_iter().flat_map(|line| line.spans).map(|span| span.text).collect();
+            assert!(footer.contains("320 tokens · $3.500"), "{footer}");
+            let before = view.lines.len();
+            slash("/session", args, view, None).unwrap();
+            let Entry::Notice(summary) = &view.lines[before] else { panic!("missing session totals"); };
+            let summary: Value = serde_json::from_str(summary).unwrap();
+            assert_eq!(summary["input_tokens"], 248);
+            assert_eq!(summary["output_tokens"], 72);
+            assert_eq!(summary["cost"], 3.5);
+            let Entry::Notice(breakdown) = &view.lines[before + 2] else { panic!("missing model totals"); };
+            assert_eq!(serde_json::from_str::<Value>(breakdown).unwrap(), json!([
+                {"key":"external/child","tokens":300,"cost":3.0},
+                {"key":"fixture/chat","tokens":20,"cost":0.5},
+            ]));
+        };
+        assert_session_totals(&mut view, &mut args);
+        let html = pi_rs_workbench::session_html::render(&session);
+        assert!(html.contains("Input: 24 · Output: 46 · Cache read: 60 · Cache write: 80 · Cost: $2.250"), "{html}");
+        assert!(html.contains("branch 2") && !html.contains("branch 1"));
+        assert!(!html.contains("accounting only"));
+
+        session.checkout(leaves[0]).unwrap();
+        view.restore_session(&args, &session).unwrap();
+        assert_session_totals(&mut view, &mut args);
+        let html = pi_rs_workbench::session_html::render(&session);
+        assert!(html.contains("Input: 14 · Output: 26 · Cache read: 30 · Cache write: 40 · Cost: $1.250"), "{html}");
+        assert!(html.contains("branch 1") && !html.contains("branch 2"));
+        drop(session);
+
+        let mut resumed = View::default();
+        resumed.restore(&args).unwrap();
+        assert_session_totals(&mut resumed, &mut args);
+    }
+
+    #[test]
+    fn footer_preserves_codemode_billed_attempts_and_extension_compaction_on_resume() {
+        use super::*;
+        use clap::Parser;
+        use pi_rs::{Invocation, ModelMetadata, Outcome, Record, ToolCall, Usage, UsageReport};
+
+        let mut args = Cli::parse_from(["pi", "--offline"]);
+        let mut records = Session::with_store(pi_rs::MemoryStore::default()).unwrap().records().to_vec();
+        let mut view = View::default();
+        let parent = uuid::Uuid::new_v4();
+        let child = uuid::Uuid::new_v4();
+        let invocation = |operation_id, name: &str| Invocation {
+            operation_id,
+            call: ToolCall { id: operation_id.to_string(), name: name.into(), arguments: "{}".into() },
+        };
+        for event in [
+            pi_rs::Event::ModelFinished {
+                request_id: uuid::Uuid::new_v4(),
+                metadata: ModelMetadata { cost_usd: json!(0.25).as_number().cloned(), ..Default::default() },
+                usage: UsageReport::Measured { usage: Usage { input_tokens:2, output_tokens:3 } },
+                failure: None,
+                partial: String::new(),
+                reply: None,
+            },
+            pi_rs::Event::Assistant {
+                content: String::new(),
+                invocations: vec![invocation(parent, "codemode")],
+                usage: None,
+                request_id: None,
+            },
+            pi_rs::Event::ToolStarted { operation_id: parent, tool_execution: None },
+            pi_rs::Event::ToolPlanned {
+                invocation: invocation(child, super::super::operation_models::TOOL),
+                parent_operation: parent,
+            },
+            pi_rs::Event::ToolStarted { operation_id: child, tool_execution: None },
+            pi_rs::Event::ToolFinished {
+                operation_id: child,
+                outcome: Outcome::Structured {
+                    data: json!({"usage":{"input":1,"output":3,"cacheRead":1,"cacheWrite":0,"totalTokens":9,
+                                         "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0.125}}}),
+                    attachments: Vec::new(),
+                },
+                states: Default::default(),
+            },
+            pi_rs::Event::ToolFinished {
+                operation_id: parent,
+                outcome: Outcome::Succeeded("done".into()),
+                states: Default::default(),
+            },
+            pi_rs::Event::Compacted {
+                summary: "extension summary".into(),
+                system_prompt: None,
+                retain_from: None,
+                tokens_before: Some(100),
+                states: Default::default(),
+                usage: Some(Usage { input_tokens: 10, output_tokens: 2 }),
+                usage_metadata: None,
+            },
+        ] {
+            let last = records.last().unwrap();
+            let record = Record {
+                id: last.id + 1, parent: Some(last.id), version: last.version,
+                timestamp: None, run_id: None, event,
+            };
+            view.receive_worker(json!({"type":"record","record":record}), &mut args);
+            if matches!(record.event, pi_rs::Event::ModelFinished { .. }) {
+                view.receive_worker(json!({"type":"record","record":record, "review_child_session":"child"}), &mut args);
+            }
+            records.push(record);
+        }
+        assert_eq!((view.tokens, view.usage_cost), (26, 0.375));
+        let directory = tempfile::tempdir().unwrap();
+        args.session = directory.path().join("native.jsonl");
+        Session::from_records(records).unwrap().export_jsonl(&args.session).unwrap();
+        view.restore(&args).unwrap();
+        assert_eq!((view.tokens, view.usage_cost), (26, 0.375));
+
+        let session = Session::snapshot(&args.session).unwrap();
+        let summary = sessions::summary(&args.session, &session);
+        assert_eq!(summary.operation_usage.as_ref().unwrap().total_tokens, 9);
+        assert_eq!((summary.total_tokens, summary.cost), (26, 0.375));
+    }
+
+    #[test]
+    fn cache_warming_notices_merge_imported_builtin_and_extension_usage_live_and_on_resume() {
+        use super::*;
+        use clap::Parser;
+        use pi_rs::{ModelMetadata, Usage};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("upstream.jsonl");
+        let mut args = Cli::parse_from(["pi", "--offline"]);
+        args.session = directory.path().join("native.jsonl");
+        let entries = [
+            json!({"type":"session","version":3}),
+            json!({"type":"message","id":"u","parentId":null,"message":{"role":"user","content":"hello"}}),
+            json!({"type":"usage","id":"w","parentId":"u","kind":"cache_warm","provider":"fixture",
+                   "model":"chat","note":"shared","usage":{"input":5,"output":1,"cacheRead":0,
+                   "cacheWrite":0,"totalTokens":6,"cost":{"total":0.125}}}),
+        ];
+        std::fs::write(&path, entries.iter().map(|entry| format!("{entry}\n")).collect::<String>()).unwrap();
+        super::super::session_import::read(&path).unwrap().export_jsonl(&args.session).unwrap();
+        let mut session = Session::open(&args.session).unwrap();
+        let mut view = View::default();
+        let imported = session.records().iter().find(|record| {
+            matches!(&record.event, pi_rs::Event::SourceEntry { entry, .. } if entry["id"] == "w")
+        }).unwrap();
+        view.receive_worker(json!({"type":"record","record":imported}), &mut args);
+        assert!(!args.settings.notices().shows(NoticeKind::CacheWarming));
+        view.regular.committed = view.lines.len();
+        view.regular.redraw = false;
+
+        let built_in = session.record_cache_warm_with_note(
+            session.session_id(), session.head(),
+            ModelMetadata { cost_usd: json!(0.25).as_number().cloned(), ..Default::default() },
+            Usage { input_tokens: 5, output_tokens: 1 }, Some("shared".into()),
+        ).unwrap().unwrap();
+        view.receive_worker(json!({"type":"record","record":built_in}), &mut args);
+        assert!(!view.regular.redraw);
+
+        for (note, cost) in [("shared", 0.5), ("distinct", 0.25)] {
+            let record = session.append_usage(serde_json::from_value(json!({
+                "kind":"cache_warm","provider":"fixture","model":"chat","note":note,
+                "usage":{"input":5,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":6,
+                         "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":cost}}
+            })).unwrap()).unwrap();
+            view.receive_worker(json!({"type":"record","record":record}), &mut args);
+        }
+
+        let assert_notices = |view: &View| {
+            let warm: Vec<_> = view.lines.iter().filter_map(|entry| match entry {
+                Entry::CacheWarm { cost, note } => Some((*cost, note.as_deref())),
+                _ => None,
+            }).collect();
+            assert_eq!(warm, [(Some(0.875), Some("shared")), (Some(0.25), Some("distinct"))]);
+        };
+        assert_notices(&view);
+        drop(session);
+        view.restore(&args).unwrap();
+        assert_notices(&view);
     }
 
     #[test]

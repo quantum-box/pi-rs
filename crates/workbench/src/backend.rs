@@ -870,6 +870,78 @@ impl SessionSnapshot {
     }
 }
 
+/// A headless entry stream creates its projection on the first usage commit.
+pub(super) struct JsonUsageEntries {
+    enabled: bool,
+    projection: Option<JsonUsageProjection>,
+}
+
+struct JsonUsageProjection {
+    cursor: super::rpc_entries::Cursor,
+    records: Vec<pi_rs::Record>,
+    metadata: std::collections::BTreeMap<u64, serde_json::Value>,
+}
+
+impl JsonUsageEntries {
+    pub(super) fn new(args: &Cli) -> Self {
+        Self { enabled: args.mode == Some(super::OutputMode::Json), projection: None }
+    }
+
+    pub(super) fn observe(&mut self, args: &Cli, event: &pi_rs::Notification<'_>) {
+        let pi_rs::Notification::Committed(record) = event else { return; };
+        if !self.enabled || (self.projection.is_none() && !matches!(record.event, pi_rs::Event::UsageRecorded { .. })) {
+            return;
+        }
+
+        let next_index = self.projection.as_ref().map_or(
+            record.id.saturating_sub(1) as usize,
+            |projection| projection.cursor.processed(),
+        );
+        if record.id as usize <= next_index {
+            return;
+        }
+        if self.projection.is_none() || record.id as usize > next_index + 1 {
+            // An implicit compatibility marker can advance the journal without
+            // an observer event. Reconcile only at first use or when one is missing.
+            let result = Session::snapshot(&args.session).and_then(|session| {
+                let mut cursor = super::rpc_entries::Cursor::default();
+                cursor.set_verified_counts(&session.validated_pi_conversion_counts()?);
+                let prefix = session.records().get(..next_index)
+                    .ok_or_else(|| Error::Session("session changed while projecting usage".into()))?;
+                cursor.advance(prefix, Some(MetadataSource::Session(&session)));
+                Ok(JsonUsageProjection {
+                    cursor,
+                    records: session.records().to_vec(),
+                    metadata: session.records().iter()
+                        .filter_map(|record| session.record_metadata(record.id).cloned().map(|metadata| (record.id, metadata)))
+                        .collect(),
+                })
+            });
+            match result {
+                Ok(projection) => self.projection = Some(projection),
+                Err(error) => {
+                    output(json!({"type":"session_projection_error","error":error.to_string()}));
+                    return;
+                }
+            }
+        } else if let Some(projection) = &mut self.projection {
+            projection.records.push((*record).clone());
+            if let Some(metadata) = pi_rs::record_event_metadata(record.id) {
+                projection.metadata.insert(record.id, metadata);
+            }
+        }
+
+        let projection = self.projection.as_mut().expect("usage projection");
+        for index in next_index..projection.records.len() {
+            for entry in projection.cursor.appended(&projection.records, index, None, &projection.metadata) {
+                if entry["type"] == "usage" {
+                    output(json!({"type":"entry_appended","entry":entry}));
+                }
+            }
+        }
+    }
+}
+
 fn emit_refreshed_entries(entries: Vec<serde_json::Value>) {
     for entry in entries {
         output(json!({"type":"entry_appended","entry":entry}));
@@ -1182,9 +1254,10 @@ async fn run_worker(
         .await;
     }
     super::startup_ready(&mut ready);
-    notify_session_lifecycle(
+    notify_startup_lifecycle(
         &args,
         &runtime,
+        &snapshot,
         LifecycleEvent::SessionStart {
             reason: startup_reason,
             previous_session_file,
@@ -1197,8 +1270,13 @@ async fn run_worker(
     if (!args.terminal_managed_worker || discover_resources) && session.host_binding().is_none() {
         session = args.open_session()?;
     }
+    let needs_recovery_refresh =
+        snapshot.lock().expect("session snapshot").records.len() != session.records().len();
+    if needs_recovery_refresh {
+        refresh_snapshot(&snapshot, &session);
+    }
     let discovered = runtime
-        .discover_resources(
+        .discover_resources_observed(
             &args,
             &mut session,
             if matches!(startup_reason, SessionStartReason::Reload) {
@@ -1206,6 +1284,7 @@ async fn run_worker(
             } else {
                 pi_rs::ResourceDiscoveryReason::Startup
             },
+            &mut |event| observe_snapshot(event, args.trace, &snapshot),
         )
         .await?;
     let refreshed = {
@@ -1496,9 +1575,10 @@ async fn run_worker(
             refresh_snapshot(&snapshot, &args.open_session()?);
             if switched {
                 ui.refresh_themes(&base_theme_paths);
-                notify_session_lifecycle(
+                notify_startup_lifecycle(
                     &args,
                     &runtime,
+                    &snapshot,
                     LifecycleEvent::SessionStart {
                         reason: SessionStartReason::Resume,
                         previous_session_file: Some(previous_session),
@@ -1510,10 +1590,11 @@ async fn run_worker(
                     session = args.open_session()?;
                 }
                 let discovered = runtime
-                    .discover_resources(
+                    .discover_resources_observed(
                         &args,
                         &mut session,
                         pi_rs::ResourceDiscoveryReason::Startup,
+                        &mut |event| observe_snapshot(event, args.trace, &snapshot),
                     )
                     .await?;
                 refresh_snapshot(&snapshot, &session);
@@ -1821,13 +1902,13 @@ async fn run_worker(
                             },
                             streaming_behavior: None,
                         };
-                        let states = session.extension_states();
                         let prepared = tokio::select! {
                             biased;
                             _ = cancel.cancelled() => return Err(Error::Cancelled),
-                            result = runtime.registry.prepare_input(event, &states) => result?,
+                            result = runtime.registry.prepare_input_in_session(event, session, &mut observer) => result?,
                         };
                         let Some(prepared) = prepared else {
+                            pending_discovery_trigger = session.pending_custom_trigger();
                             return Ok(());
                         };
                         content = Some(prepared.text);
@@ -2300,6 +2381,49 @@ fn pending_worker_run(session: &Session) -> Option<Uuid> {
         .pending_extension_boundary_run()
         .or_else(|| session.pending_before_agent_start_run())
         .or_else(|| session.pending_custom_trigger())
+}
+
+async fn notify_startup_lifecycle(
+    args: &Cli,
+    runtime: &runtime::Runtime,
+    snapshot: &Mutex<SessionSnapshot>,
+    event: LifecycleEvent,
+) {
+    if !runtime.registry.has_session_lifecycle_hooks() {
+        return;
+    }
+    let session = match Session::snapshot(&args.session) {
+        Ok(session) => session,
+        Err(error) => {
+            output(json!({"type":"error","message":error.to_string()}));
+            return;
+        }
+    };
+    if session.host_binding().is_some() {
+        return;
+    }
+    let session_id = session.session_id();
+    pi_rs::notify_session_start_with_usage(
+        &runtime.registry,
+        event,
+        &session.extension_states(),
+        args.tool_timeout(),
+        &mut |event| observe(event, args.trace),
+        args.terminal_managed_worker,
+        |usage| {
+            let mut journal = args.open_session().map_err(|error| error.to_string())?;
+            if journal.session_id() != session_id || journal.host_binding().is_some() {
+                return Err("session changed during the startup callback".into());
+            }
+            if snapshot.lock().expect("session snapshot").records.len() != journal.records().len() {
+                refresh_snapshot(snapshot, &journal);
+            }
+            let record = journal.append_usage(usage).map_err(|error| error.to_string())?.clone();
+            drop(journal);
+            observe_snapshot(pi_rs::Notification::Committed(&record), args.trace, snapshot);
+            Ok(())
+        },
+    ).await;
 }
 
 async fn notify_session_lifecycle(args: &Cli, runtime: &runtime::Runtime, event: LifecycleEvent) {

@@ -345,6 +345,9 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
     },
+    UsageRecorded {
+        record: crate::UsageRecord,
+    },
     TurnFinished {
         assistant_record: u64,
     },
@@ -2688,6 +2691,18 @@ impl Session {
             .filter_map(|id| self.tree_trigger_run_head(id))
     }
 
+    /// The journal position a pending tree trigger would temporarily check out.
+    #[doc(hidden)]
+    pub fn tree_trigger_handoff_target(&self, run_id: Uuid) -> Option<u64> {
+        let is_tree_trigger = self.records.iter().any(|record| matches!(&record.event,
+            Event::TreeMessageQueued { input } if input.id == run_id && input.delivery == crate::CustomMessageDelivery::TriggerTurn));
+        if !is_tree_trigger || self.pending_custom_trigger() != Some(run_id) {
+            return None;
+        }
+        self.tree_trigger_run_head(run_id)
+            .filter(|target| *target != self.head)
+    }
+
     /// Restore the branch that owns an interrupted session-wide tree trigger.
     /// The current branch must be settled; the destination may contain the
     /// pending operation that recovery is about to reconcile.
@@ -2695,17 +2710,9 @@ impl Session {
         &mut self,
         run_id: Uuid,
     ) -> Result<Option<(u64, Vec<Record>)>> {
-        let is_tree_trigger = self.records.iter().any(|record| matches!(&record.event,
-            Event::TreeMessageQueued { input } if input.id == run_id && input.delivery == crate::CustomMessageDelivery::TriggerTurn));
-        if !is_tree_trigger || self.pending_custom_trigger() != Some(run_id) {
-            return Ok(None);
-        }
-        let Some(target) = self.tree_trigger_run_head(run_id) else {
+        let Some(target) = self.tree_trigger_handoff_target(run_id) else {
             return Ok(None);
         };
-        if self.head == target {
-            return Ok(None);
-        }
         ensure_settled(self.operations())?;
         let return_to = self.head;
         let marker = self
@@ -3008,6 +3015,46 @@ impl Session {
         self.ensure_settled()?;
         validate_custom_entry(&entry)?;
         self.append(Event::CustomEntry { entry })?;
+        Ok(())
+    }
+
+    /// Record external model usage without changing the model context.
+    pub fn append_usage(&mut self, record: crate::UsageRecord) -> Result<&Record> {
+        self.append(Event::UsageRecorded { record })
+    }
+
+    pub(crate) fn preflight_usage_command(&self, events: &[Event]) -> Result<()> {
+        let mut id = self.records.len() as u64 + 1;
+        let mut parent = (self.head != 0).then_some(self.head);
+        let version = self
+            .records
+            .last()
+            .map_or(TURN_END_JOURNAL_VERSION, |record| {
+                record.version.max(TURN_END_JOURNAL_VERSION)
+            });
+        for (index, event) in events.iter().enumerate() {
+            if index == 0 && self.needs_native_custom_message_marker(event) {
+                parent = Some(id);
+                id += 1;
+            }
+            if let Event::UsageRecorded { record } = event {
+                let mut record = record.clone();
+                record.note = record.note.filter(|note| !note.is_empty());
+                self.ensure_exportable_record(
+                    &Record {
+                        timestamp: Some(record_timestamp()),
+                        run_id: self.run_id,
+                        version,
+                        id,
+                        parent,
+                        event: Event::UsageRecorded { record },
+                    },
+                    None,
+                )?;
+            }
+            parent = Some(id);
+            id += 1;
+        }
         Ok(())
     }
 
@@ -4081,9 +4128,35 @@ impl Session {
         self.append_inner_with_metadata(event, true, metadata, true)
     }
 
+    fn needs_native_custom_message_marker(&self, event: &Event) -> bool {
+        matches!(event, Event::CustomMessage { .. } | Event::CustomMessageDelivered { .. })
+            && (self.head != 0)
+            && self.records.get(self.head.saturating_sub(1) as usize).is_some_and(|record| {
+                matches!(&record.event, Event::SourceEntry { format, entry }
+                    if format == "pi" && entry["type"] == "message"
+                        && matches!(entry["message"]["role"].as_str(), Some("custom" | "hookMessage")))
+            })
+    }
+
+    fn ensure_exportable_record(
+        &self,
+        record: &Record,
+        metadata: Option<&serde_json::Value>,
+    ) -> Result<()> {
+        let limit = self
+            .store
+            .encoded_record_limit()
+            .unwrap_or(MAX_RECORD_BYTES)
+            .min(MAX_RECORD_BYTES);
+        if encode_record(record, metadata)?.len().saturating_add(1) > limit {
+            return Err(Error::Session("journal record exceeds size limit".into()));
+        }
+        Ok(())
+    }
+
     fn append_inner_with_metadata(
         &mut self,
-        event: Event,
+        mut event: Event,
         model_marker: bool,
         mut metadata: Option<serde_json::Value>,
         advisory: bool,
@@ -4121,15 +4194,14 @@ impl Session {
         {
             return Err(Error::Session("marked tool start requires metadata".into()));
         }
+        if let Event::UsageRecorded { record } = &mut event
+            && record.note.as_deref() == Some("")
+        {
+            record.note = None;
+        }
         // A native message branching directly from a legacy Pi source needs a
         // distinct parent, even if its content is identical to the old message.
-        if matches!(&event, Event::CustomMessage { .. } | Event::CustomMessageDelivered { .. })
-            && self.records.get(self.head.saturating_sub(1) as usize).is_some_and(|record| {
-                matches!(&record.event, Event::SourceEntry { format, entry }
-                    if format == "pi" && entry["type"] == "message"
-                        && matches!(entry["message"]["role"].as_str(), Some("custom" | "hookMessage")))
-            })
-        {
+        if self.needs_native_custom_message_marker(&event) {
             self.append(Event::SourceEntry {
                 format: "pi-rs:native-custom-message".into(),
                 entry: serde_json::Value::Null,
@@ -4220,23 +4292,14 @@ impl Session {
         };
         if matches!(
             &record.event,
-            Event::ToolStarted {
-                tool_execution: Some(_),
-                ..
-            }
+            Event::UsageRecorded { .. }
+                | Event::ToolStarted {
+                    tool_execution: Some(_),
+                    ..
+                }
         ) {
-            let limit = self
-                .store
-                .encoded_record_limit()
-                .unwrap_or(MAX_RECORD_BYTES)
-                .min(MAX_RECORD_BYTES);
-            if encode_record(&record, metadata.as_ref())?
-                .len()
-                .saturating_add(1)
-                > limit
-            {
-                return Err(Error::Session("journal record exceeds size limit".into()));
-            }
+            // These events must remain exportable even when the active store has no limit.
+            self.ensure_exportable_record(&record, metadata.as_ref())?;
         }
         // Reject an oversized metadata record before a store write is attempted;
         // this is a deterministic validation failure, not an ambiguous I/O error.

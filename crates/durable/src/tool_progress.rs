@@ -294,6 +294,14 @@ impl ToolHost for ProgressHost {
     fn close_custom_entry_scope(&self) {
         self.inner.close_custom_entry_scope();
     }
+    fn supports_usage_records(&self) -> bool {
+        self.inner.supports_usage_records()
+    }
+
+    async fn append_usage(&self, record: pi_rs_core::UsageRecord) -> ExtensionResult<()> {
+        self.inner.append_usage(record).await
+    }
+
     async fn append_entry(&self, entry: CustomEntry) -> ExtensionResult<()> {
         self.inner.append_entry(entry).await
     }
