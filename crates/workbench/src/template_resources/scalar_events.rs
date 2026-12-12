@@ -10,7 +10,9 @@ use regex::Regex;
 use unsafe_libyaml as unsafe_yaml;
 
 mod anchors;
+mod tab_indent;
 pub(super) use anchors::normalize_anchors;
+pub(super) use tab_indent::repair_implicit_tab_indent;
 
 // YAML 1.2 core numeric spellings used by Pi's yaml parser. Match syntax
 // without converting to a Rust number, which would impose Rust's range.
