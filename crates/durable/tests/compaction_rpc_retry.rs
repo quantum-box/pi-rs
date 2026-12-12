@@ -691,10 +691,9 @@ fn opted_in_rpc_recovers_only_selected_detached_input_after_abort_and_reopen() {
         &["--model", "gpt-4.1", "--resume-deferred-compaction-inputs"],
     );
     other.send(json!({"type":"durable_get_detached_compaction_input", "id":"other", "operationId":operation, "submissionId":submission}));
-    assert_eq!(
-        other.until(|f| f["id"] == "other")["data"]["payload"],
-        Value::Null
-    );
+    let missing = other.until(|f| f["id"] == "other");
+    assert_eq!(missing["success"], true, "{missing}");
+    assert_eq!(missing["data"].get("payload"), Some(&Value::Null));
     other.stop();
     let mut reopened = Rpc::start(
         &db,
@@ -707,10 +706,9 @@ fn opted_in_rpc_recovers_only_selected_detached_input_after_abort_and_reopen() {
     assert_eq!(page["data"]["operationIds"], json!([operation]));
     assert_eq!(page["data"]["nextCursor"], Value::Null);
     reopened.send(json!({"type":"durable_get_detached_compaction_input", "id":"wrong", "operationId":operation, "submissionId":uuid::Uuid::new_v4()}));
-    assert_eq!(
-        reopened.until(|f| f["id"] == "wrong")["data"]["payload"],
-        Value::Null
-    );
+    let missing = reopened.until(|f| f["id"] == "wrong");
+    assert_eq!(missing["success"], true, "{missing}");
+    assert_eq!(missing["data"].get("payload"), Some(&Value::Null));
     reopened.send(json!({"type":"durable_get_detached_compaction_input", "id":"read", "operationId":operation, "submissionId":submission}));
     let read = reopened.until(|f| f["id"] == "read");
     assert_eq!(read["data"]["operationId"], operation);
