@@ -12,8 +12,7 @@ use pi_rs_durable::progress;
 use pi_rs_durable::retry_policy::ModelRetryBackoff;
 use pi_rs_durable::runtime::{
     AdmissionError, AdmissionOptions, CommittedViewCursor, Conversation, ConversationStatusView,
-    Error, InputMode, OnAbort, QueueMode, Scheduler, Status, Submission, SubmissionKind,
-    ToolAttempt,
+    Error, InputMode, OnAbort, QueueMode, Scheduler, Status, Submission, ToolAttempt,
 };
 use pi_rs_durable::tool_progress;
 use pi_rs_durable::worker_activity::WorkerKind;
@@ -326,6 +325,12 @@ fn answer_occurrence_id(
         .flatten())
 }
 
+struct RpcInputContext {
+    has_image_adapter: bool,
+    #[cfg(feature = "experimental-compaction-deferred")]
+    deferred: Option<pi_rs_durable::runtime::DeferredCompactionAuthority>,
+}
+
 struct ActiveCompaction {
     operation: Uuid,
     backoff: Option<ModelRetryBackoff>,
@@ -359,6 +364,19 @@ pub(super) async fn run(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let state = prepare_input_adapter(scheduler, id, model.has_image_adapter)?;
     let provider_model = model.provider_model(&state.config.model)?.to_owned();
+    let inputs = RpcInputContext {
+        has_image_adapter: model.has_image_adapter,
+        #[cfg(feature = "experimental-compaction-deferred")]
+        deferred: if model.resume_deferred_compaction_inputs {
+            let authority = scheduler.deferred_compaction_authority(id, |saved| {
+                model.provider_model(saved).map(|_| ()).map_err(Error::from)
+            })?;
+            scheduler.arm_foreground_compaction_inputs(authority.clone())?;
+            Some(authority)
+        } else {
+            None
+        },
+    };
     let mut seen = state
         .submissions
         .iter()
@@ -401,13 +419,13 @@ pub(super) async fn run(
             received = input.recv(), if input_open => {
                 match received {
                     Some(request) => {
-                        watching |= respond(scheduler, id, &provider_model, model.has_image_adapter, &mut active, &mut seen, &mut tools, &mut compaction, request).await?;
+                        watching |= respond(scheduler, id, &provider_model, &inputs, &mut active, &mut seen, &mut tools, &mut compaction, request).await?;
                     }
                     None => input_open = false,
                 }
             }
             _ = poll.tick(), if watching => {
-                watching = advance(scheduler, id, &mut active, &mut seen, &mut tools, &mut compaction).await?;
+                watching = advance(scheduler, id, &inputs, &mut active, &mut seen, &mut tools, &mut compaction).await?;
             }
         }
     }
@@ -451,7 +469,7 @@ async fn respond(
     scheduler: &mut Scheduler,
     id: Uuid,
     model: &str,
-    has_image_adapter: bool,
+    inputs: &RpcInputContext,
     active: &mut Option<Turn>,
     seen: &mut HashSet<Uuid>,
     tools: &mut Option<ToolEvents>,
@@ -470,7 +488,7 @@ async fn respond(
     let mut staged_run_start = None;
     let result = match command {
         "prompt" | "steer" | "follow_up" => {
-            let state = prepare_input_adapter(scheduler, id, has_image_adapter)
+            let state = prepare_input_adapter(scheduler, id, inputs.has_image_adapter)
                 .map_err(io::Error::other)?;
             publish_turns(scheduler, &state, active, seen, tools, None, true, None)?;
             let idle_queue = command != "prompt" && !state.input_run_active();
@@ -481,7 +499,7 @@ async fn respond(
             {
                 // The previous run settled during fitting. Publish its result
                 // before admission can clear its persisted failure record.
-                let settled = prepare_input_adapter(scheduler, id, has_image_adapter)
+                let settled = prepare_input_adapter(scheduler, id, inputs.has_image_adapter)
                     .map_err(io::Error::other)?;
                 publish_turns(scheduler, &settled, active, seen, tools, None, true, None)?;
                 result = submit_input(scheduler, &settled, command, &request, true)
@@ -498,6 +516,53 @@ async fn respond(
                 Some(json!({"disposition": if started { "started" } else { "queued" }}))
             })
         },
+        #[cfg(feature = "experimental-compaction-deferred")]
+        "durable_defer_compaction_input" => match &inputs.deferred {
+            Some(authority) => defer_compaction_input(scheduler, authority, &request).await.map(Some).map_err(|error| error.to_string()),
+            None => Err("deferred compaction inputs require explicit RPC opt-in".into()),
+        },
+        #[cfg(feature = "experimental-compaction-deferred")]
+        "durable_get_deferred_compaction_status" => (|| {
+            let authority = inputs.deferred.as_ref()
+                .ok_or("deferred compaction inputs require explicit RPC opt-in")?;
+            let operation = request["operationId"].as_str()
+                .and_then(|value| Uuid::parse_str(value).ok())
+                .ok_or("operationId must be a UUID")?;
+            let status = scheduler.foreground_compaction_batch_status(authority, operation)
+                .map_err(|error| error.to_string())?;
+            serde_json::to_value(status).map(Some).map_err(|error| error.to_string())
+        })(),
+        #[cfg(feature = "experimental-compaction-deferred")]
+        "durable_list_detached_compaction_batches" => (|| {
+            let authority = inputs.deferred.as_ref().ok_or("deferred compaction inputs require explicit RPC opt-in")?;
+            let limit = request.get("limit").and_then(Value::as_u64)
+                .and_then(|value| usize::try_from(value).ok()).ok_or("limit must be an integer from 1 to 64")?;
+            let cursor = match request.get("cursor") {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(serde_json::from_value(value.clone()).map_err(|_| "invalid detached cursor")?),
+            };
+            let page = scheduler.foreground_detached_compaction_page(authority, cursor.as_ref(), limit)
+                .map_err(|error| error.to_string())?;
+            Ok(Some(json!({"operationIds":page.operation_ids, "nextCursor":page.next})))
+        })(),
+        #[cfg(feature = "experimental-compaction-deferred")]
+        "durable_get_detached_compaction_input" => (|| {
+            use pi_rs_durable::runtime::DetachedCompactionPayload;
+            let authority = inputs.deferred.as_ref().ok_or("deferred compaction inputs require explicit RPC opt-in")?;
+            let parse = |key: &str| request[key].as_str().and_then(|value| Uuid::parse_str(value).ok())
+                .filter(|id| !id.is_nil()).ok_or_else(|| format!("{key} must be a non-nil UUID"));
+            let operation = parse("operationId")?;
+            let submission = parse("submissionId")?;
+            let payload = scheduler.foreground_detached_compaction_payload(authority, operation, submission)
+                .map_err(|error| error.to_string())?;
+            let payload = match payload {
+                None => Value::Null,
+                Some(DetachedCompactionPayload::Text(content)) => json!({"type":"text", "content":content}),
+                Some(DetachedCompactionPayload::Blocks(blocks)) => json!({"type":"blocks", "blocks":blocks}),
+                Some(DetachedCompactionPayload::OriginalUnavailable) => json!({"type":"original_unavailable"}),
+            };
+            Ok(Some(json!({"operationId":operation, "submissionId":submission, "payload":payload})))
+        })(),
         "durable_compact_with_retry" => {
             let parsed = (|| -> Result<(usize, Option<&str>), String> {
                 let keep = match request.get("keepRecentTokens") {
@@ -517,11 +582,24 @@ async fn respond(
                 Ok((keep, instructions)) => {
                     let state = scheduler.conversation(id).map_err(io::Error::other)?;
                     publish_turns(scheduler, &state, active, seen, tools, None, true, None)?;
-                    scheduler.request_manual_compaction_with_provider_retry(id, keep, instructions)
-                        .map(|operation| {
+                    #[cfg(feature = "experimental-compaction-deferred")]
+                    let result = match &inputs.deferred {
+                        Some(authority) => scheduler.request_foreground_manual_compaction(authority, keep, instructions, true),
+                        None => scheduler.request_manual_compaction_with_provider_retry(id, keep, instructions),
+                    };
+                    #[cfg(not(feature = "experimental-compaction-deferred"))]
+                    let result = scheduler.request_manual_compaction_with_provider_retry(id, keep, instructions);
+                    result.map(|operation| {
                             *compaction = operation.map(ActiveCompaction::new);
                             admitted = operation.is_some();
-                            Some(json!({"operationId":operation}))
+                            let data = json!({"operationId":operation});
+                            #[cfg(feature = "experimental-compaction-deferred")]
+                            let data = if operation.is_some() && inputs.deferred.is_some() {
+                                json!({"operationId":operation,"deferredInputAdmission":true})
+                            } else {
+                                data
+                            };
+                            Some(data)
                         }).map_err(|error| error.to_string())
                 }
             }
@@ -595,6 +673,13 @@ async fn respond(
                 "messageCount": messages(&state).len(),
                 "pendingMessageCount": state.submissions.iter().filter(|s| matches!(s.status, Status::Queued)).count()
             });
+            #[cfg(feature = "experimental-compaction-deferred")]
+            if inputs.deferred.is_some() {
+                data["durableDeferredCompactionInputs"] = json!({
+                    "version": 1, "operationId": state.deferred_input_compaction(),
+                    "statusQuery": true, "terminalStatus": true, "detachedRecovery": true,
+                });
+            }
             if let Some(name) = state.session_name() {
                 data["sessionName"] = json!(name);
             }
@@ -623,7 +708,7 @@ async fn respond(
         "get_messages" => scheduler.conversation(id).and_then(|state| {
             let ids = scheduler.message_render_ids(&state)?;
             let pending_visible_inputs: Vec<_> = state.submissions.iter()
-                .filter(|input| input.kind == SubmissionKind::Input && input.status != Status::Queued && !seen.contains(&input.id))
+                .filter(|input| input.kind.is_input() && input.status != Status::Queued && !seen.contains(&input.id))
                 .map(|input| input.id).collect();
             let pending_visible_answers: HashSet<_> = state.submissions.iter()
                 .filter(|input| matches!(input.status, Status::Done { .. }) && (!seen.contains(&input.id) || active.as_ref().is_some_and(|turn| turn.submission == input.id)))
@@ -678,16 +763,7 @@ async fn submit_input(
     request: &Value,
     continue_after_settlement: bool,
 ) -> Result<(Uuid, bool), Error> {
-    let attachments = match request.get("images") {
-        Some(value) => value
-            .as_array()
-            .ok_or_else(|| Error::Invalid("images must be an array".into()))?
-            .as_slice(),
-        None => &[],
-    };
-    let message = request["message"]
-        .as_str()
-        .ok_or_else(|| Error::Invalid("input message must be text".into()))?;
+    let (message, attachments) = rpc_input_content(request)?;
     let behavior = match (command, request.get("streamingBehavior")) {
         ("steer", _) => Some(InputMode::Steer),
         ("follow_up", _) => Some(InputMode::FollowUp),
@@ -721,15 +797,7 @@ async fn submit_input(
             scheduler.submit_with_options(state.id, None, message.to_owned(), options)
         }
     } else {
-        if attachments.iter().any(|image| {
-            image["type"] != "image" || !image["data"].is_string() || !image["mimeType"].is_string()
-        }) {
-            return Err(Error::Invalid(
-                "images must contain image blocks with data and mimeType".into(),
-            ));
-        }
-        let mut blocks = vec![json!({"type": "text", "text": message})];
-        blocks.extend_from_slice(attachments);
+        let blocks = input_blocks(message, attachments)?;
         let admission = UserImageAdmission::new(Arc::new(BuiltinImageProcessor));
         let cancel = CancellationToken::default();
         let fitted = if hold {
@@ -746,6 +814,86 @@ async fn submit_input(
         fitted.map(|input| input.submission_id)
     };
     submission.map(|id| (id, !queued))
+}
+
+fn rpc_input_content(request: &Value) -> Result<(&str, &[Value]), Error> {
+    let attachments = match request.get("images") {
+        Some(value) => value
+            .as_array()
+            .ok_or_else(|| Error::Invalid("images must be an array".into()))?
+            .as_slice(),
+        None => &[],
+    };
+    let message = request["message"]
+        .as_str()
+        .ok_or_else(|| Error::Invalid("input message must be text".into()))?;
+    Ok((message, attachments))
+}
+
+fn input_blocks(message: &str, attachments: &[Value]) -> Result<Vec<Value>, Error> {
+    if attachments.iter().any(|image| {
+        image["type"] != "image" || !image["data"].is_string() || !image["mimeType"].is_string()
+    }) {
+        return Err(Error::Invalid(
+            "images must contain image blocks with data and mimeType".into(),
+        ));
+    }
+    let mut blocks = vec![json!({"type": "text", "text": message})];
+    blocks.extend_from_slice(attachments);
+    Ok(blocks)
+}
+
+#[cfg(feature = "experimental-compaction-deferred")]
+async fn defer_compaction_input(
+    scheduler: &mut Scheduler,
+    authority: &pi_rs_durable::runtime::DeferredCompactionAuthority,
+    request: &Value,
+) -> Result<Value, Error> {
+    let uuid = |key: &str| {
+        request[key]
+            .as_str()
+            .and_then(|value| Uuid::parse_str(value).ok())
+            .filter(|id| !id.is_nil())
+            .ok_or_else(|| Error::Invalid(format!("{key} must be a non-nil UUID")))
+    };
+    let operation = uuid("operationId")?;
+    let submission = uuid("submissionId")?;
+    let mode = match request.get("streamingBehavior") {
+        None => InputMode::FollowUp,
+        Some(value) if value == "steer" => InputMode::Steer,
+        Some(value) if value == "followUp" => InputMode::FollowUp,
+        _ => {
+            return Err(Error::Invalid(
+                "streamingBehavior must be steer or followUp".into(),
+            ));
+        }
+    };
+    let (message, attachments) = rpc_input_content(request)?;
+    let notes = if attachments.is_empty() {
+        scheduler.stage_foreground_compaction_input(
+            authority,
+            operation,
+            submission,
+            message.into(),
+            mode,
+        )?;
+        Vec::new()
+    } else {
+        let blocks = input_blocks(message, attachments)?;
+        scheduler
+            .stage_fitted_foreground_compaction_input(
+                authority,
+                operation,
+                submission,
+                blocks,
+                &UserImageAdmission::new(Arc::new(BuiltinImageProcessor)),
+                mode,
+                &CancellationToken::default(),
+            )
+            .await?
+            .notes
+    };
+    Ok(json!({"submissionId": submission, "disposition": "deferred", "imageNotes": notes}))
 }
 
 fn set_queue_mode(
@@ -814,6 +962,7 @@ fn reply(request: &Value, result: Result<Option<Value>, String>) -> io::Result<(
 async fn advance(
     scheduler: &mut Scheduler,
     id: Uuid,
+    _inputs: &RpcInputContext,
     active: &mut Option<Turn>,
     seen: &mut HashSet<Uuid>,
     tools: &mut Option<ToolEvents>,
@@ -859,7 +1008,7 @@ async fn advance(
             .manual_compactions
             .iter()
             .find(|item| item.id == operation)
-            .map(|item| &item.status);
+            .map(|item| item.status.outcome());
         if !running
             || status.is_some_and(|status| {
                 !matches!(
@@ -880,10 +1029,21 @@ async fn advance(
                     None
                 }
             });
-            emit(
-                &json!({"type":"durable_compaction_end", "operationId":operation,
-                "status":status, "error":end_error}),
-            )?;
+            let event = json!({"type":"durable_compaction_end", "operationId":operation,
+                "status":status, "error":end_error});
+            #[cfg(feature = "experimental-compaction-deferred")]
+            let event = {
+                let mut event = event;
+                if let Some(status) = _inputs.deferred.as_ref().and_then(|authority| {
+                    scheduler
+                        .foreground_compaction_batch_status(authority, operation)
+                        .ok()
+                }) {
+                    event["deferredInputs"] = json!(status);
+                }
+                event
+            };
+            emit(&event)?;
             *compaction = None;
         } else {
             tracked.publish_retry(state.compaction_retry_backoff())?;
