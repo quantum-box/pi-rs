@@ -532,7 +532,6 @@ pub(super) fn run(mut cases: Vec<Case>) {
         }
         return;
     }
-    let signal_handlers = install_signal_handlers();
     cases.sort_unstable_by_key(|&(name, _)| name);
     let mut command = Arguments::command()
         .disable_help_flag(true)
@@ -769,6 +768,7 @@ pub(super) fn run(mut cases: Vec<Case>) {
     let mut failed = Vec::new();
     let mut successes = Vec::new();
     let mut ignored = 0;
+    let signal_handlers = install_signal_handlers();
     let output = {
         let mut stdout = std::io::stdout().lock();
         (|| -> std::io::Result<()> {
@@ -960,45 +960,45 @@ pub(super) fn run(mut cases: Vec<Case>) {
         })()
     };
 
-    if let Err(error) = output {
+    if output.is_err() || INTERRUPTED.load(Ordering::Relaxed) != 0 {
         cancel_cases(std::mem::take(active));
-        finish_signal_handlers(signal_handlers);
+    }
+    // At this point no cases are running. Restore signal dispositions before
+    // output can block again so a subsequent interrupt terminates the runner.
+    finish_signal_handlers(signal_handlers);
+    if let Err(error) = output.and_then(|()| {
+        let mut stdout = std::io::stdout().lock();
+        if json {
+            writeln!(
+                stdout,
+                "{}",
+                serde_json::json!({
+                    "type":"suite", "event":if failed.is_empty() {"ok"} else {"failed"},
+                    "passed":passed, "failed":failed.len(), "ignored":ignored,
+                    "measured":0, "filtered_out":filtered, "exec_time":start.elapsed().as_secs_f64()
+                })
+            )
+        } else {
+            successes.sort_unstable_by_key(|(name, _)| *name);
+            failed.sort_unstable_by_key(|(name, _)| *name);
+            write_results(&mut stdout, "successes", &successes)?;
+            write_results(&mut stdout, "failures", &failed)?;
+            writeln!(
+                stdout,
+                "\ntest result: {}. {passed} passed; {} failed; {ignored} ignored; 0 measured; {filtered} filtered out; finished in {:.2}s\n",
+                styled(
+                    if failed.is_empty() { "ok" } else { "FAILED" },
+                    if failed.is_empty() { "32" } else { "31" },
+                    color
+                ),
+                failed.len(),
+                start.elapsed().as_secs_f64()
+            )
+        }
+    }) {
         let _ = writeln!(std::io::stderr().lock(), "error: {error}");
         std::process::exit(101);
     }
-
-    if INTERRUPTED.load(Ordering::Relaxed) != 0 {
-        cancel_cases(std::mem::take(active));
-        finish_signal_handlers(signal_handlers);
-        return;
-    }
-
-    if json {
-        println!(
-            "{}",
-            serde_json::json!({
-                "type":"suite", "event":if failed.is_empty() {"ok"} else {"failed"},
-                "passed":passed, "failed":failed.len(), "ignored":ignored,
-                "measured":0, "filtered_out":filtered, "exec_time":start.elapsed().as_secs_f64()
-            })
-        );
-    } else {
-        successes.sort_unstable_by_key(|(name, _)| *name);
-        failed.sort_unstable_by_key(|(name, _)| *name);
-        print_results("successes", &successes);
-        print_results("failures", &failed);
-        println!(
-            "\ntest result: {}. {passed} passed; {} failed; {ignored} ignored; 0 measured; {filtered} filtered out; finished in {:.2}s\n",
-            styled(
-                if failed.is_empty() { "ok" } else { "FAILED" },
-                if failed.is_empty() { "32" } else { "31" },
-                color
-            ),
-            failed.len(),
-            start.elapsed().as_secs_f64()
-        );
-    }
-    finish_signal_handlers(signal_handlers);
     if !failed.is_empty() {
         std::process::exit(101);
     }
@@ -1012,20 +1012,25 @@ fn styled(value: &str, color_code: &str, enabled: bool) -> String {
     }
 }
 
-fn print_results(label: &str, results: &[(&str, String)]) {
+fn write_results(
+    out: &mut impl Write,
+    label: &str,
+    results: &[(&str, String)],
+) -> std::io::Result<()> {
     if results.is_empty() {
-        return;
+        return Ok(());
     }
-    println!("\n{label}:");
+    writeln!(out, "\n{label}:")?;
     for (name, output) in results {
         if !output.is_empty() {
-            println!("\n---- {name} stdout ----\n{output}");
+            writeln!(out, "\n---- {name} stdout ----\n{output}")?;
         }
     }
-    println!("\n{label}:");
+    writeln!(out, "\n{label}:")?;
     for (name, _) in results {
-        println!("    {name}");
+        writeln!(out, "    {name}")?;
     }
+    Ok(())
 }
 
 fn source_location(name: &str) -> (&'static str, usize, usize) {
