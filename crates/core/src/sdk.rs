@@ -11,9 +11,9 @@ use tokio::sync::{broadcast, mpsc};
 use uuid::Uuid;
 
 use crate::{
-    Agent, CancellationToken, Compaction, Error, Extension, InputKind, Limits, MemoryStore,
-    Message, Model, ModelRequest, Notification, Observer, QueuedInput, QueuedMessage, Record,
-    Registry, Result, Session,
+    Agent, CancellationToken, Compaction, Error, Extension, InputKind, InputSource, Limits,
+    MemoryStore, Message, Model, ModelRequest, Notification, Observer, QueuedInput, QueuedMessage,
+    Record, Registry, Result, Session,
 };
 
 /// Owned notifications. Request and record payloads can include private context.
@@ -1589,33 +1589,80 @@ impl SessionControl {
     }
 
     pub async fn steer(&self, content: impl Into<String>) -> Result<Uuid> {
-        self.enqueue(InputKind::Steer, content.into(), Vec::new())
-            .await
+        self.enqueue(
+            InputKind::Steer,
+            content.into(),
+            Vec::new(),
+            InputSource::Extension,
+        )
+        .await
     }
     pub async fn follow_up(&self, content: impl Into<String>) -> Result<Uuid> {
-        self.enqueue(InputKind::FollowUp, content.into(), Vec::new())
-            .await
+        self.enqueue(
+            InputKind::FollowUp,
+            content.into(),
+            Vec::new(),
+            InputSource::Extension,
+        )
+        .await
     }
     pub async fn steer_with_images(
         &self,
         content: impl Into<String>,
         images: Vec<crate::ImageContent>,
     ) -> Result<Uuid> {
-        self.enqueue(InputKind::Steer, content.into(), images).await
+        self.enqueue(
+            InputKind::Steer,
+            content.into(),
+            images,
+            InputSource::Extension,
+        )
+        .await
     }
     pub async fn follow_up_with_images(
         &self,
         content: impl Into<String>,
         images: Vec<crate::ImageContent>,
     ) -> Result<Uuid> {
-        self.enqueue(InputKind::FollowUp, content.into(), images)
+        self.enqueue(
+            InputKind::FollowUp,
+            content.into(),
+            images,
+            InputSource::Extension,
+        )
+        .await
+    }
+
+    /// Queue steering input with an explicit source for extension input hooks.
+    /// Submissions within the session's callback scope use [InputSource::Extension].
+    pub async fn steer_with_source(
+        &self,
+        content: impl Into<String>,
+        images: Vec<crate::ImageContent>,
+        source: InputSource,
+    ) -> Result<Uuid> {
+        self.enqueue(InputKind::Steer, content.into(), images, source)
             .await
     }
+
+    /// Queue a follow-up with an explicit source for extension input hooks.
+    /// Submissions within the session's callback scope use [InputSource::Extension].
+    pub async fn follow_up_with_source(
+        &self,
+        content: impl Into<String>,
+        images: Vec<crate::ImageContent>,
+        source: InputSource,
+    ) -> Result<Uuid> {
+        self.enqueue(InputKind::FollowUp, content.into(), images, source)
+            .await
+    }
+
     async fn enqueue(
         &self,
         kind: InputKind,
         content: String,
         images: Vec<crate::ImageContent>,
+        source: InputSource,
     ) -> Result<Uuid> {
         let id = Uuid::new_v4();
         let mut message = QueuedMessage {
@@ -1639,12 +1686,12 @@ impl SessionControl {
                 .as_ref()
                 .is_some_and(|token| !token.is_cancelled());
             if !streaming {
-                return self.enqueue_idle(message, hooks, order).await;
+                return self.enqueue_idle(message, source, hooks, order).await;
             }
             let event = crate::InputEvent {
                 text: message.input.content,
                 images: message.images,
-                source: crate::InputSource::Extension,
+                source,
                 streaming_behavior: streaming.then_some(kind),
             };
             let prepared = tokio::select! {
@@ -1692,7 +1739,7 @@ impl SessionControl {
             let event = crate::InputEvent {
                 text: std::mem::take(&mut message.input.content),
                 images: std::mem::take(&mut message.images),
-                source: crate::InputSource::Extension,
+                source: InputSource::Extension,
                 streaming_behavior: None,
             };
             let prepared = tokio::select! {
@@ -1716,6 +1763,7 @@ impl SessionControl {
     async fn enqueue_idle(
         &self,
         mut message: QueuedMessage,
+        source: InputSource,
         hooks: InputHooks,
         order: InputPermit,
     ) -> Result<Uuid> {
@@ -1808,7 +1856,7 @@ impl SessionControl {
         let event = crate::InputEvent {
             text: std::mem::take(&mut message.input.content),
             images: std::mem::take(&mut message.images),
-            source: crate::InputSource::Extension,
+            source,
             streaming_behavior: None,
         };
         let states = journal.extension_states();
@@ -5587,7 +5635,7 @@ impl AgentSession {
             Some(input.into()),
             None,
             Uuid::new_v4(),
-            true,
+            Some(InputSource::Extension),
             false,
             &mut |_| {},
         )
@@ -5603,7 +5651,25 @@ impl AgentSession {
             Some(text.into()),
             Some(images),
             Uuid::new_v4(),
-            true,
+            Some(InputSource::Extension),
+            false,
+            &mut |_| {},
+        )
+        .await
+    }
+    /// Submit a host prompt with a source for extension input hooks.
+    /// Pass an empty image list for a text-only prompt. Source is hook metadata.
+    pub async fn prompt_with_source(
+        &mut self,
+        text: impl Into<String>,
+        images: Vec<crate::ImageContent>,
+        source: InputSource,
+    ) -> Result<String> {
+        self.run_input(
+            Some(text.into()),
+            (!images.is_empty()).then_some(images),
+            Uuid::new_v4(),
+            Some(source),
             false,
             &mut |_| {},
         )
@@ -5618,7 +5684,7 @@ impl AgentSession {
             Some(input.into()),
             None,
             Uuid::new_v4(),
-            true,
+            Some(InputSource::Extension),
             false,
             observer,
         )
@@ -5682,7 +5748,7 @@ impl AgentSession {
                 None,
                 None,
                 run_id.unwrap_or_else(Uuid::new_v4),
-                false,
+                None,
                 true,
                 &mut |_| {},
             )
@@ -5706,7 +5772,7 @@ impl AgentSession {
         run_id: Uuid,
         observer: &mut Observer<'_>,
     ) -> Result<String> {
-        self.run_input(input, None, run_id, false, false, observer)
+        self.run_input(input, None, run_id, None, false, observer)
             .await
     }
     /// Run with ordered provider text and reasoning item events.
@@ -5716,7 +5782,7 @@ impl AgentSession {
         run_id: Uuid,
         observer: &mut crate::AgentObserver<'_>,
     ) -> Result<String> {
-        self.run_input_with_events(input, None, run_id, false, false, observer)
+        self.run_input_with_events(input, None, run_id, None, false, observer)
             .await
     }
 
@@ -5725,7 +5791,7 @@ impl AgentSession {
         input: Option<String>,
         images: Option<Vec<crate::ImageContent>>,
         run_id: Uuid,
-        prepare: bool,
+        input_source: Option<InputSource>,
         already_started: bool,
         observer: &mut Observer<'_>,
     ) -> Result<String> {
@@ -5741,7 +5807,7 @@ impl AgentSession {
             input,
             images,
             run_id,
-            prepare,
+            input_source,
             already_started,
             &mut adapter,
         )
@@ -5752,7 +5818,7 @@ impl AgentSession {
         mut input: Option<String>,
         mut images: Option<Vec<crate::ImageContent>>,
         run_id: Uuid,
-        prepare: bool,
+        input_source: Option<InputSource>,
         already_started: bool,
         observer: &mut crate::AgentObserver<'_>,
     ) -> Result<String> {
@@ -5760,7 +5826,7 @@ impl AgentSession {
             false
         } else {
             let correlated_preflight =
-                (!prepare && input.is_none() && images.is_none()).then_some(run_id);
+                (input_source.is_none() && input.is_none() && images.is_none()).then_some(run_id);
             let (_, error, resume_preflight) = self
                 .start_with_fallback(None, true, false, correlated_preflight)
                 .await?;
@@ -5817,11 +5883,13 @@ impl AgentSession {
             limits: config.limits.clone(),
         };
         let run = async {
-            if prepare && self.registry.has_input_hooks() {
+            if let Some(source) = input_source
+                && self.registry.has_input_hooks()
+            {
                 let event = crate::InputEvent {
                     text: input.take().unwrap_or_default(),
                     images: images.take().unwrap_or_default(),
-                    source: crate::InputSource::Extension,
+                    source,
                     streaming_behavior: None,
                 };
                 let prepared = prepare_idle_input_with_host(
@@ -20550,13 +20618,19 @@ mod tests {
             _: Option<&crate::ExtensionState>,
             _: Arc<dyn crate::ToolHost>,
         ) -> crate::ExtensionResult<crate::InputAction> {
+            let expected_source = if event.text == "parent" {
+                InputSource::Interactive
+            } else {
+                InputSource::Extension
+            };
+            assert_eq!(event.source, expected_source);
             self.events.lock().unwrap().push(event.text.clone());
             if event.text == "parent" {
                 self.entered.notify_one();
                 self.release.notified().await;
                 let control = self.control.lock().unwrap().clone().unwrap();
                 control
-                    .steer("child")
+                    .steer_with_source("child", Vec::new(), InputSource::Rpc)
                     .await
                     .map_err(|error| error.to_string())?;
                 control
@@ -20589,18 +20663,21 @@ mod tests {
         let parent = control.clone();
         let external = control.clone();
         let (first, second) = platform_time::timeout(std::time::Duration::from_secs(3), async {
-            tokio::join!(parent.steer("parent"), async {
-                entered.notified().await;
-                let task = tokio::spawn(async move { external.follow_up("external").await });
-                loop {
-                    if control.input_order.state.lock().unwrap().next >= 2 {
-                        break;
+            tokio::join!(
+                parent.steer_with_source("parent", Vec::new(), InputSource::Interactive),
+                async {
+                    entered.notified().await;
+                    let task = tokio::spawn(async move { external.follow_up("external").await });
+                    loop {
+                        if control.input_order.state.lock().unwrap().next >= 2 {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
                     }
-                    tokio::task::yield_now().await;
+                    release.notify_one();
+                    task.await.unwrap()
                 }
-                release.notify_one();
-                task.await.unwrap()
-            })
+            )
         })
         .await
         .expect("scoped idle control deadlocked");
