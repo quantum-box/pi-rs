@@ -2271,9 +2271,16 @@ The checkpoint passed 76 workspace tests and all-target Clippy.
 
 ### Owned SDK checkpoint
 
-Native SDK hosts can expand prompt template arguments using the same Pi-style
-substitution implementation as the CLI, including quoted arguments, defaults,
-slices, and non-recursive insertion. The host chooses when to apply expansion.
+Native SDK hosts can expand slash commands against an already loaded
+`&[PromptTemplate]` with `template_resources::expand_prompt_template`.
+The SDK and CLI share exact, case-sensitive name matching and Pi-style quoted
+arguments, defaults, slices and non-recursive insertion. The SDK uses the first
+match in the supplied slice, and the CLI keeps its existing resource ordering
+and skill dispatch precedence. The Rust helper returns `None` for a non-match,
+so hosts can handle the original input according to their own dispatch policy.
+A matched empty body returns `Some(String::new())`. The helper only uses the
+in-memory snapshot. Hosts control resource grants and submission.
+[Pi prompt-template command expansion](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/prompt-templates.ts#L321-L341)
 
 `SessionBuilder` and `AgentSession` own a model, registry and journal across
 multiple prompts. `SessionControl` supports steering, follow-up input and abort
