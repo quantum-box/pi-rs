@@ -6887,6 +6887,8 @@ mod tests {
         let host = InputMessageHost {
             classifier: None,
             input,
+            session_id: None,
+            custom_messages: true,
             run: active.clone(),
             callback: None,
         };

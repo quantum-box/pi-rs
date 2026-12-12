@@ -36,7 +36,7 @@ request = json.loads(sys.stdin.readline())['request'] if duplex else json.load(s
 result = None
 if request['type'] == 'describe':
     result = dict(id='wire-probe', dependencies=[], commands=[], tools=[], lifecycle_hook=True,
-                  model_selection_hook=True, lifecycle_host_calls=True)
+                  model_selection_hook=True)
 elif request['type'] == 'lifecycle':
     with pathlib.Path('wire.jsonl').open('a') as log:
         log.write(json.dumps([duplex, request['event']['type']]) + '\n')
