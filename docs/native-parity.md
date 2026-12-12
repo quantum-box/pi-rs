@@ -201,7 +201,7 @@ or custom models through the native fallback.
 | Codemode | Bounded QuickJS execution, journaled native tool calls, parallel reads, transactional branch-local store, discovery, text/image output and console capture, classifier and image model calls via System One and OpenRouter, catalog and durable usage | Additional non-chat provider APIs, complete chat-model catalog, provider retries and remaining execution-limit fidelity |
 | Themes | Pi theme schema, system/dark/light themes, indexed/hex/OKHSL/OKLCH colors, variables, user and trusted-project loading, `/theme`, `/reload`, live custom-file reload and VT appearance notifications on Unix and Windows | Real Windows Terminal acceptance and remaining palette synchronization |
 | SDK | Public Rust agent/session/model/tool/extension interfaces, owned session builder, host-owned exact-identity model catalog and recovery, coherent local and remote coding/read-only tool factories, host-granted prompt, context, skill, template, theme and package resource snapshots, explicit native extension composition, controls, event subscriptions, in-memory/persistent forks, JSONL export, compaction, idle custom-message turn triggering and lifecycle shutdown | Automatic SDK package discovery, install and reload, remaining model/auth factory and other Pi SDK equivalents |
-| Browser SDK | Experimental text-only Rust `AgentSession` via a Fetch gateway; localStorage journal with Web Locks, cancellation, timeout, reload restoration, interrupted-run resumption, in-session tree navigation, labels, opt-in branch summaries and forks to a new browser key tested in Chrome | Native tools and extensions, provider-specific adapters, streaming UI events, multimodal input and other browsers |
+| Browser SDK | Experimental Rust `AgentSession` with text and image prompts via a Fetch gateway or host-supplied session adapter; Web Locks and localStorage recovery; live gateway events; tree navigation, labels, summaries and forks; host tool callbacks with text and image results | Native tools and extensions, built-in provider clients, live-provider acceptance and broader browser coverage |
 | Packages | Native Cargo/git/local install, remove, update, list, per-source build cache, dependency builds and filtered resources | Remaining native source/filter edge cases |
 
 Package list emits native JSON events for every configured entry in user then
@@ -711,9 +711,10 @@ Version and session export still take precedence over the attachment check.
 Completed tool-call JSON parsing and incremental argument previews live in the
 portable `pi-rs-tool-arguments` crate, shared by the SDK and terminal/RPC
 frontends. The standalone crate is compile-checked for
-`wasm32-unknown-unknown`; the experimental browser SDK supports the text-only
-sessions described above. Preview behavior retains the existing native parser's documented
-differences from Pi's streaming parser.
+`wasm32-unknown-unknown`. The [experimental browser SDK](browser-sdk.md)
+supports text and image prompts through a gateway. Tool argument previews
+retain the existing native parser's documented differences from Pi's
+streaming parser.
 
 RPC `extension_error` events include Pi's `extensionPath` and `error` fields
 alongside the native `extension` and `message` fields. `extensionPath` is the
@@ -1063,6 +1064,13 @@ continues to return completed prompt and resume results.
 
 
 ### SDK compaction events
+
+The SDK's `SessionControl::is_compacting()` mirrors Pi's live status for manual
+and automatic compaction and for tree navigation. Host tasks can read it
+without holding the journal or subscribing to events. It includes summary
+backoff and clears on cancellation or when a pending future is dropped. A
+tree transition clears its status before notifying its completion callbacks.
+[Pi session status](https://github.com/earendil-works/pi/blob/7cf495dd7a90b837afe3ca5eaf35180f561e4b8f/packages/coding-agent/src/core/agent-session.ts#L1753-L1759)
 
 The native SDK exposes live manual, threshold, and overflow compaction on
 `AgentSession::subscribe_compaction()`. Manual start precedes compaction
@@ -2089,6 +2097,17 @@ Pi's snapshot retention on auth reload errors. A replacement changes future
 lookups. Retained clients keep their original credentials and exact routes.
 The SDK rebuild is explicit and performs no provider discovery or OAuth
 refresh. See [the embedding guide](sdk-embedding.md#reload-saved-keys-and-model-routes).
+
+### Native SDK model availability
+
+Pi's model registry exposes `getAll` for known models and `getAvailable` for
+its current availability snapshot. Native hosts that supply model
+definitions can use `ModelClientFactory::catalog_availability` to obtain a ready catalog
+and an ordered list of model identities missing an exact provider/endpoint
+credential binding. This covers local configuration for a picker. Provider credential
+validation and availability refresh remain with the host. The strict
+`ModelClientFactory::catalog` build continues to require every binding.
+[Pinned Pi model registry](https://github.com/earendil-works/pi/blob/82edea440bb6a49224ea92cad8bf2fdd1caee2f1/packages/coding-agent/src/core/model-registry.ts#L64-L85)
 
 ### Native SDK model file catalogs
 
@@ -3260,6 +3279,13 @@ and clone, fork or switch sessions. Selection restores with the chosen branch.
 Forking returns the selected user text and starts its copy before that message.
 Source journals remain intact. `get_entries` accepts a native record ID in
 `since`; entries and tree nodes retain the native journal schema.
+
+The native `AgentSession::fork_messages` SDK method and RPC
+`get_fork_messages` use the same journal projection, matching Pi's all-branch
+fork picker. They use the source ID for each imported user entry, retain text
+from mixed text and image inputs, and omit empty and image-only entries. The
+SDK uses a numeric journal ID for `fork_with_hooks`; RPC preserves its
+string `entryId` format.
 
 During an RPC prompt, `set_thinking_level` records each effective change in
 the session journal before the success response, including while waiting for
@@ -4924,6 +4950,11 @@ disabling retry. A PTY check verifies the retry phase and attempt display,
 recovered output and terminal restoration. The complete workspace test suite
 and all-target Clippy also pass.
 
+
+Native SDK hosts can query automatic retry settings and the active backoff
+through a cloned `SessionControl`. Toggling automatic retries preserves
+the configured count and delay. `abort_retry()` cancels the current backoff.
+The SDK publishes the attempt and outcome through `SessionEvent::Retry`.
 
 ### Retry settings UI checkpoint
 
@@ -7036,8 +7067,9 @@ the configured classifier through Codemode against the published Pi adapter.
 Native snapshots the router catalog at Codemode startup from the Pi-format
 `llama.cpp` API-key entry in `auth.json` or from `LLAMA_BASE_URL`. A saved URL
 takes precedence, and the optional key is scoped to its configured router.
-Native Codemode applies its existing transport policy to these endpoints.
-Use HTTPS for remote servers. Plain HTTP is supported on loopback.
+Discovery and requests to a configured plain HTTP loopback router connect
+directly for chat and classification. HTTPS router traffic and standalone
+model routes follow the configured proxy policy.
 Single-model servers can be registered explicitly. Automatic discovery
 requires the router catalog, as in Pi.
 Loaded and sleeping models appear first. When the router confirms autoload,
@@ -7062,10 +7094,28 @@ When a refresh omits the runtime and configured context windows, it reuses
 a cached runtime window. A newly reported training window takes precedence
 over a cached estimate.
 Offline discovery uses a configured literal key or a keyless router without
-resolving credential commands. This refresh is scoped to the native Codemode
-classifier catalog. Pi also refreshes its chat catalog. A llama-server 1.0.0
-router run discovered an unloaded preset and exercised autoload and
-classification via Codemode. An authenticated run verified saved endpoint and
+resolving credential commands.
+
+The same configured router supplies the native chat provider when no explicit
+llama.cpp chat profile is present. Its OpenAI-compatible chat endpoint uses
+the same server prefix and the router's optional key. Router credentials are
+bound to the generated endpoint. Legacy credentials without a router or
+endpoint binding apply only to explicit provider profiles. Native discovery
+admits decision models with text output and filters decision-only models.
+The CLI lists router context limits, image input support, labels, and ranks.
+Generated router models use discovered image support when no model profile
+supplies a capability.
+Chat uses the discovered context and output limits as defaults, with explicit
+context and output settings taking precedence. The output allowance fits the
+space remaining after the prompt. When a worker switches models, it loads limits
+for the selected router and model if they are missing from its catalog. Live
+selection keeps the worker's controls responsive while it waits for discovery.
+Live refreshes read the shared cache and keep new metadata in memory.
+Offline selection uses the credential-scoped cache. Interactive router
+management and template-based thinking discovery remain separate.
+
+A llama-server 1.0.0 router run discovered an unloaded preset and exercised
+autoload and classification via Codemode. An authenticated run verified saved endpoint and
 key precedence. The native score and confidence matched Pi 1.5.0. The System
 One route was checked with a loopback catalog fixture.
 
@@ -9013,10 +9063,17 @@ direct and package resources. An identical path found through more than one
 grant is loaded at its first position. Separate files with the same name
 follow the existing collision rules. Grants include symlink targets.
 
-Upstream Pi extends the default loader with the paths returned by the active
-extension runner and rebuilds the prompt. Native SDK hosts authorize paths,
-keep the transient provenance and apply the new snapshot themselves.
-[Pinned Pi resource discovery](https://github.com/earendil-works/pi/blob/0483b4a8b3fb5188731ffc6c953a319cb372638a/packages/coding-agent/src/core/agent-session.ts#L3517-L3558)
+Upstream Pi extends the default loader with paths from the active extension
+runner, annotates the loaded resources with source information and rebuilds
+the prompt. Native SDK hosts authorize paths and apply the new snapshot.
+`ResourceFactory::load_with_resource_provenance` returns the snapshot and
+ordered records for its loaded skills, templates and themes. Each record
+identifies the loaded file and the winning direct or approved extension
+grant, including the directory when a scan found the file. The original
+selection order and collision rules apply. This API reports loaded files
+from direct and extension grants. Package path provenance and executable
+candidate discovery remain separate.
+[Pinned Pi resource loader](https://github.com/earendil-works/pi/blob/82edea440bb6a49224ea92cad8bf2fdd1caee2f1/packages/coding-agent/src/core/resource-loader.ts#L888)
 
 ### Combined native SDK resource snapshots
 
@@ -9080,14 +9137,32 @@ include, exclude and exact-override precedence as CLI package settings.
 An `autoload: false` delta contributes only its matching votes. The first
 vote for an equal path wins when the host supplies overlapping grants.
 Repeated grants with the same root spelling reuse discovered candidates.
-Absolute filters match against the candidate spelling produced by that root.
-On Windows, drive and UNC paths that allow both ordinary and verbatim spellings
+Absolute filters try the spelling produced by that root first, then a safe
+lexical alias of the candidate when available. Reads and provenance keep the
+host's spelling. On Windows, drive and UNC paths that allow both ordinary and verbatim spellings
 compare equivalently. Provenance retains the original spelling. Package filters
 leave direct file grants independent. Home-relative filters use the optional
 directory the host provides. Matching filters is lexical.
-The host resolves declarations to approved local roots and authorizes
-extension execution independently.
+The host authorizes extension execution independently.
 [Pi package filter implementation](https://github.com/earendil-works/pi/blob/574ed1e87e07c7a5ac7d2ab08b50f0c6da4cbb94/packages/coding-agent/src/core/package-manager.ts)
+
+`resolve_local_package_grants` plans directory grants from explicit user
+and optional project declaration arrays, their absolute bases, an optional
+home and the host's approved roots. It follows Pi's lexical local source
+identity and project-first ordering. Later project duplicates replace their
+first slot, and project deltas retain the matching user declarations after
+the project grants. The plan retains the host's approved root spelling for
+each grant and lists unsupported sources, home-relative sources without a
+supplied home, and unmatched approvals by layer and declaration index. For
+Windows case-sensitive directories, the SDK keeps case in identity and
+approval matching. Pi folds case on Windows. Windows namespace paths without
+a safe ordinary spelling require an exact match and cannot resolve relative
+sources.
+Missing or invalid source fields and invalid filters on retained declarations
+are configuration errors. The planner does no filesystem access or settings
+discovery. Installed remote-source lookup, acquisition, single-file extensions
+and session reload policy remain host-owned.
+[Pi package identity and ordering](https://github.com/earendil-works/pi/blob/574ed1e87e07c7a5ac7d2ab08b50f0c6da4cbb94/packages/coding-agent/src/core/package-manager.ts#L1931-L1974)
 
 Discovery shares the native CLI's manifest
 precedence of `pi-package.json`, Cargo metadata and Pi `package.json`. Explicit

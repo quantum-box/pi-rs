@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 
 use pi_rs::{Error, Result};
 
+use crate::resource_factory::SelectedResourceGrant;
+
 mod scalar_events;
 
 const MAX_FILES: usize = 128;
@@ -37,11 +39,25 @@ impl TemplateReadGrants {
     /// The grant follows symlinks and is not a filesystem sandbox. A read or
     /// scan failure rejects the whole snapshot, as do duplicate names and limits.
     pub fn load_with_directories(&self, directories: &[PathBuf]) -> Result<Vec<PromptTemplate>> {
+        self.load_with_selection(directories, |_, _| {})
+    }
+
+    pub(crate) fn load_with_selection(
+        &self,
+        directories: &[PathBuf],
+        mut selected: impl FnMut(&Path, SelectedResourceGrant<'_>),
+    ) -> Result<Vec<PromptTemplate>> {
         if directories.len() > MAX_FILES || self.files.len() > MAX_FILES {
             return Err(Error::Config("too many prompt template paths".into()));
         }
         let mut files = self.files.clone();
-        let mut seen: HashSet<_> = files.iter().cloned().collect();
+        let mut seen: HashSet<_> = files
+            .iter()
+            .map(|path| {
+                selected(path, SelectedResourceGrant::File(path));
+                path.clone()
+            })
+            .collect();
         let mut examined = 0usize;
         for directory in directories {
             let mut entries = Vec::new();
@@ -70,6 +86,7 @@ impl TemplateReadGrants {
                     if files.len() + entries.len() >= MAX_FILES {
                         return Err(Error::Config("too many prompt templates".into()));
                     }
+                    selected(&path, SelectedResourceGrant::Directory(directory));
                     entries.push(path);
                 }
             }

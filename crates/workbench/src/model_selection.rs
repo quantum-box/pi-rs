@@ -239,6 +239,7 @@ pub struct Catalog {
     pub models: Vec<String>,
     aliases: Vec<(String, String)>,
     ranks: BTreeMap<String, f64>,
+    pub(super) llama_chat: Option<std::sync::Arc<super::operation_models::LlamaChatCatalog>>,
     probe_details: bool,
     pub advertised_models: Option<Vec<String>>,
 }
@@ -253,6 +254,7 @@ impl Catalog {
             models,
             aliases,
             ranks,
+            llama_chat: Default::default(),
             probe_details: false,
             advertised_models: None,
         }
@@ -282,8 +284,23 @@ impl Catalog {
             })
     }
 
-    fn rank(&self, model: &str) -> f64 {
-        self.ranks.get(model).copied().unwrap_or_default()
+    pub(super) fn rank(&self, model: &str) -> f64 {
+        self.ranks
+            .get(model)
+            .copied()
+            .or_else(|| {
+                self.llama_model(model)
+                    .and_then(|metadata| metadata.rank)
+                    .map(f64::from)
+            })
+            .unwrap_or_default()
+    }
+
+    pub(super) fn llama_model(
+        &self,
+        model: &str,
+    ) -> Option<&super::operation_models::LlamaChatModel> {
+        self.llama_chat.as_ref()?.models.get(model)
     }
 
     pub fn display_name<'a>(&'a self, model: &'a str) -> &'a str {
@@ -306,6 +323,12 @@ impl Catalog {
             Default::default()
         };
         for model in models {
+            if let Some(router) = self.llama_model(model) {
+                let detail = details.entry(model.clone()).or_default();
+                detail.context_window = Some(router.context_window);
+                detail.max_output_tokens = Some(router.context_window);
+                detail.images = Some(router.images);
+            }
             if let Some(metadata) = profiles.model(&self.provider, model) {
                 metadata.apply(
                     profiles.model_adapter(&self.provider, model),
@@ -411,7 +434,25 @@ async fn catalog_with_client(
         || super::builtin_chat::find(provider.id())
             .is_some_and(|builtin| builtin.is_default_endpoint(args.endpoint_for(&provider)));
     let mut advertised_models = None;
-    if let Some(client) = &client
+    let llama_chat = super::operation_models::llama_chat_models(
+        args,
+        &provider,
+        args.endpoint_for(&provider),
+        probe,
+        super::operation_models::LlamaCachePolicy::ReadWrite,
+    )
+    .await;
+    if let Some(discovered) = &llama_chat {
+        let mut seen: std::collections::BTreeSet<_> = models.iter().cloned().collect();
+        models.extend(
+            discovered
+                .models
+                .keys()
+                .filter(|id| seen.insert((*id).clone()))
+                .cloned(),
+        );
+        advertised_models = Some(discovered.models.keys().cloned().collect());
+    } else if let Some(client) = &client
         && ((probe && !bundled) || provider == Provider::Radius)
     {
         match client.models(args.model_profiles.azure_api_version()).await {
@@ -457,6 +498,7 @@ async fn catalog_with_client(
         models,
         aliases,
         ranks,
+        llama_chat,
         probe_details,
         advertised_models,
     })
@@ -469,9 +511,12 @@ pub async fn catalogs(args: &Cli, automatic: bool) -> Result<Vec<Catalog>> {
             .filter(|provider| *provider != args.provider),
     );
     let discovered = futures_util::future::join_all(providers.filter_map(|provider| {
-        let probe = !automatic || args.allow_endpoint_probes(args.endpoint_for(&provider));
+        let endpoint = args.endpoint_for(&provider);
+        let probe = !automatic || args.allow_endpoint_probes(endpoint);
         (probe
             || provider == Provider::Radius
+            || (provider.id() == "llama.cpp"
+                && args.model_profiles.llama_router(endpoint).is_some())
             || !args.model_profiles.model_ids(&provider).is_empty())
         .then_some(catalog(args, provider, probe))
     }))
@@ -562,12 +607,18 @@ fn local_catalogs(args: &Cli, include_workspace_models: bool) -> Vec<Catalog> {
             }
             let aliases = aliases(&args.model_profiles, &provider, &models);
             let ranks = catalog_ranks(&args.model_profiles, &provider, &models);
+            let llama_chat = args
+                .llama_chat_catalog
+                .as_ref()
+                .filter(|catalog| catalog.matches(args, &provider, args.endpoint_for(&provider)))
+                .cloned();
             Some(Catalog {
                 provider,
                 client,
                 models,
                 aliases,
                 ranks,
+                llama_chat,
                 probe_details: false,
                 advertised_models: None,
             })
@@ -1567,6 +1618,7 @@ mod tests {
                 .to_vec(),
                 aliases: Vec::new(),
                 ranks: Default::default(),
+                llama_chat: Default::default(),
                 probe_details: false,
                 advertised_models: None,
             },
@@ -1585,6 +1637,7 @@ mod tests {
                 .to_vec(),
                 aliases: vec![("exact".into(), "alias".into())],
                 ranks: Default::default(),
+                llama_chat: Default::default(),
                 probe_details: false,
                 advertised_models: None,
             },

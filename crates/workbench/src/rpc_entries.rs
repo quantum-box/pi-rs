@@ -323,30 +323,16 @@ impl Entries {
         result
     }
 
-    pub(super) fn fork_messages(self) -> Value {
-        let messages: Vec<_> = self
-            .values
-            .into_iter()
-            .filter_map(|entry| {
-                if entry["type"] != "message" || entry["message"]["role"] != "user" {
-                    return None;
-                }
-                let content = &entry["message"]["content"];
-                let text = content.as_str().map(str::to_owned).or_else(|| {
-                    content.as_array().map(|blocks| {
-                        blocks
-                            .iter()
-                            .filter(|block| block["type"] == "text")
-                            .filter_map(|block| block["text"].as_str())
-                            .collect::<Vec<_>>()
-                            .join("")
-                    })
-                })?;
-                (!text.is_empty()).then(|| json!({"entryId":entry["id"],"text":text}))
-            })
-            .collect();
-        json!({"messages":messages})
-    }
+}
+
+pub(super) fn fork_messages(session: &Session) -> Result<Value> {
+    let messages: Vec<_> = session
+        .fork_messages()
+        .map_err(|error| Error::Session(error.to_string()))?
+        .into_iter()
+        .map(|message| json!({"entryId":message.entry_id.to_string(),"text":message.text}))
+        .collect();
+    Ok(json!({"messages":messages}))
 }
 
 // V8's Date comparator treats a comparison involving an invalid date as
@@ -2492,7 +2478,7 @@ mod tests {
             json!({"type":"session","version":3}),
             json!({"type":"message","id":"one","parentId":null,"message":{"role":"user","content":"root"}}),
             json!({"type":"message","id":"two","parentId":"one","message":{"role":"user","content":"first branch"}}),
-            json!({"type":"message","id":"three","parentId":"one","message":{"role":"user","content":"second branch"}}),
+            json!({"type":"message","id":"three","parentId":"one","message":{"role":"user","content":[{"type":"text","text":"second "},{"type":"image","mimeType":"image/png","data":"AA=="},{"type":"text","text":"branch"}]}}),
             json!({"type":"label","id":"four","parentId":"three","targetId":"two","label":"bookmark"}),
             json!({"type":"context_edit","id":"five","parentId":"four","targetId":"three","replacement":{"content":"edited"}}),
         ] {
@@ -2505,11 +2491,17 @@ mod tests {
         assert_eq!(entries[2]["parentId"], entries[0]["id"]);
         assert_eq!(entries[3]["targetId"], entries[1]["id"]);
         assert_eq!(entries[4]["targetId"], entries[2]["id"]);
-        assert_eq!(entries[2]["message"]["content"], "second branch");
+        assert_eq!(entries[2]["message"]["content"][0]["text"], "second ");
+        assert_eq!(entries[2]["message"]["content"][1]["type"], "image");
         assert_eq!(result["leafId"], entries[4]["id"]);
-        let messages = Entries::new(&session).fork_messages();
-        assert_eq!(messages["messages"].as_array().unwrap().len(), 3);
-        assert_eq!(messages["messages"][2]["entryId"], entries[2]["id"]);
+        assert_eq!(
+            fork_messages(&session).unwrap(),
+            json!({"messages":[
+                {"entryId":entries[0]["id"],"text":"root"},
+                {"entryId":entries[1]["id"],"text":"first branch"},
+                {"entryId":entries[2]["id"],"text":"second branch"},
+            ]})
+        );
         let tree = Entries::new(&session).tree();
         assert_eq!(tree["tree"][0]["children"][0]["label"], "bookmark");
         let target = entries[2]["id"].as_str().unwrap().parse().unwrap();
