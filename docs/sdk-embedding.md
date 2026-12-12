@@ -152,6 +152,23 @@ cloned catalogs and existing sessions retain their original bindings. Hosts
 needing automatic fallback can provide their own `HistoricalModelResolver`.
 This provider-neutral API does not depend on Tauri or a desktop runtime.
 
+### Offline availability for a model picker
+
+For a host-supplied list of `NativeModelDefinition` values, use
+`ModelClientFactory::catalog_availability` to build an immutable picker snapshot.
+`ready` contains a `ModelCatalog` of clients constructed from the exact
+provider and endpoint bindings in the host's credential snapshot.
+`missing_credentials` lists provider and model IDs in input order for routes without
+an exact binding. Keep the original definitions to display the full list and
+its metadata. The missing status carries only the model identity.
+
+Every definition needs a nonempty provider, model and endpoint, and the
+provider/model pairs must be unique. Bound routes use the usual native
+client validation. A malformed bound route or unsupported credential kind
+returns an error. Construction performs no discovery, provider requests,
+environment configuration, credential fallback, or refresh.
+Use the strict `ModelClientFactory::catalog` method when every route must be bound.
+
 ### Reload saved keys and model routes
 
 Native hosts using the workspace's `pi-rs-workbench` crate can rebuild a live
@@ -234,6 +251,22 @@ session UUID. This includes alternate branches and compacted history. The
 workbench RPC counts Pi-projected message entries and adds usage from its
 native model operations, so message counts and usage totals can differ from
 the SDK snapshot.
+
+## Fork picker
+
+Call `AgentSession::fork_messages()` to get the original text of user messages
+across all branches in journal order. The list includes alternate and compacted
+branches and uses the original text even after a context edit. For messages
+with text and images, the list includes the text. Image-only and empty
+messages are omitted.
+
+Each `ForkMessage` serializes to `{ entryId, text }` for a host picker such
+as a Tauri command. To reopen the selected prompt for editing in a new branch,
+pass `entry_id` and `ForkPosition::Before` to
+`AgentSession::fork_with_hooks`, then put the chosen text in the host editor.
+The caller chooses whether to store the fork in memory or at a host-approved
+path. Listing choices makes no model calls and leaves the source journal
+untouched.
 
 ## Model cycling
 
@@ -342,10 +375,55 @@ precede a user declaration for the same root. An explicit disable masks the
 same package path in later grants. Direct file grants are independent of
 those filters. The optional home directory makes `~/` patterns available.
 
-Use the Tauri Rust backend's blocking worker for file discovery. The host
-resolves or installs package sources and chooses which extension candidates
-to authorize. The returned snapshot and its provenance can be offered to the
-host's reload flow once they have both been validated.
+For configured local directories, pass the loaded settings layers and the
+exact directory roots the host approves. Supply the user agent directory as
+the user base, and the workspace's `.pi` directory as the project base.
+Omit the project layer when the host has not admitted its settings.
+
+```rust,ignore
+use pi_rs_workbench::package_resources::{
+    PackageSettingsLayer, resolve_local_package_grants,
+};
+
+let plan = resolve_local_package_grants(
+    PackageSettingsLayer { base: user_base, packages: &user_packages },
+    admitted_project_layer,
+    approved_home.as_deref(),
+    &approved_package_roots,
+)?;
+let (snapshot, selected) = ResourceFactory::default().load_with_package_filters(
+    &ResourceReadGrants::default(),
+    &[],
+    &plan.grants,
+    approved_home.as_deref(),
+)?;
+```
+
+The planner uses lexical directory identities and returns the host's original
+root spellings. A project declaration takes precedence over its matching user
+declaration. A project delta keeps matching user declarations as fallbacks
+after the project grants. Relative sources use their own layer's base.
+Home-relative sources need the supplied home. Only `file://` invokes native
+file URL conversion, so a Unix directory such as `file:fixtures` remains a
+literal source. Absolute settings filters try the candidate's original spelling
+and then a safe lexical alias. Reads and provenance keep the original path.
+Approval matching and deduplication preserve case on
+Windows for case-sensitive directories. Windows namespace paths that cannot
+be safely expressed in ordinary form require exact spelling and cannot expand
+relative sources.
+
+`plan.excluded` identifies unapproved roots, unsupported sources such as Git,
+Cargo, npm, and built-ins, and home-relative sources without an explicit home.
+Entries carry the layer and zero-based declaration index, so mixed settings
+can still select their approved directories. A missing, non-string, or blank
+source, a malformed local file URL, or invalid filters in a retained
+declaration fail the plan. Bases, home, and approved roots must be absolute
+without parent components.
+
+Planning performs no file reads, environment lookups, or package operations.
+Use a blocking worker for the separate file discovery step. The host handles
+package acquisition, single-file extension inputs, and executable authorization.
+A later plan and load produce a new snapshot for the host's reload flow.
 
 ## Native state and Tauri
 
@@ -513,7 +591,26 @@ The JavaScript browser SDK uses a separate `wasm-bindgen` wrapper around the cor
 session. Its prompt and resume methods return promises for completed answers,
 and its current bindings do not expose this subscription.
 
+## Automatic retry controls
+
+Keep a clone of `SessionControl` in a Tauri command or another host task to
+read `retry_settings()` and `is_retrying()` while a prompt owns the session.
+`is_retrying()` describes the backoff wait. Use `SessionEvent::Retry` from
+`AgentSession::subscribe()` to display the attempt number and result.
+
+`set_auto_retry_enabled(enabled)` keeps the current retry count and delay
+settings. It changes the decision to schedule later retries. Use
+`abort_retry()` to cancel a backoff that is already in progress.
+
 ## Compaction events
+
+Keep a clone of `SessionControl` to read `is_compacting()` while a prompt,
+manual compaction, or tree transition holds the journal. The check covers
+manual and automatic compaction, including summary retries, and tree navigation
+from preparation through the branch switch. It is available without an event
+subscription. The status clears on completion, cancellation, or drop.
+It clears before terminal manual compaction events and before the
+completion callbacks for a tree transition.
 
 Call `AgentSession::subscribe_compaction()` before running a prompt, resuming a
 run, or calling a manual compaction method. It delivers transient
@@ -650,9 +747,11 @@ identities. The host supplies the workspace and approval policy.
 let reported = session.discover_extension_resources(&event).await?;
 let discovered = resolve_extension_resources(&event, &reported, home.as_deref())?;
 let approved = approve_discovered_resources(discovered.candidates);
-let (grants, theme_directories) =
-    direct_grants.with_extension_grants(&direct_theme_directories, &approved);
-let snapshot = factory.load_with_theme_directories(&grants, &theme_directories)?;
+let (snapshot, loaded) = factory.load_with_resource_provenance(
+    &direct_grants,
+    &direct_theme_directories,
+    &approved,
+)?;
 ```
 
 Import `resolve_extension_resources` and the approval types from
@@ -660,15 +759,28 @@ Import `resolve_extension_resources` and the approval types from
 the approval step before any resource is opened. Each approved
 `ExtensionResourceGrant` records a candidate and the file or directory
 access the host selected. Review directory scans and symlink targets using
-the same policy as direct grants. Keep the approved proposals with the
-snapshot if the app displays extension provenance. Use the combined grants
-with the normal package-aware factory when the profile also loads packages.
+the same policy as direct grants.
+
+`loaded` contains each successfully loaded skill, prompt template and theme
+in that order, with the same order as the snapshot within each kind. Each
+entry carries the loaded name and file path plus the host file or directory
+grant, or the approved extension grant with its ID and any source path.
+Exact-file grants come before directory scans. Within each kind and
+access mode, host grants come first. The first grant that selects a path
+supplies its origin. A skill skipped by the loader has no entry. An empty
+template that loads successfully is included. Duplicate-name and validation
+errors still reject the snapshot.
+
+For a profile that also loads packages, use `with_extension_grants` with
+the package-aware factory. Its path provenance describes the inputs to the
+loaders. Loaded-file provenance above applies to direct host and approved
+extension grants.
 
 Rebuild approvals from the current discovery result on reload. Prepare the
 replacement snapshot off the UI thread. Under the app's session lock, confirm
 the session and settings revision still match before applying the replacement
-prompt and publishing the snapshot. A failed resource load leaves the
-previous snapshot usable.
+prompt and publishing the snapshot with its loaded-file records. A failed
+resource load leaves the previous snapshot usable.
 
 ## Native HTML export
 
