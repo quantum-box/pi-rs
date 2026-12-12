@@ -3424,11 +3424,17 @@ async fn execute(
             json_session,
         )
         .await?;
+    let mut usage_entries = backend::JsonUsageEntries::new(&args);
+    let mut observer = |event: Notification<'_>| {
+        usage_entries.observe(&args, &event);
+        observe(event, args.trace);
+    };
     runtime
-        .discover_resources(&args, &mut session, pi_rs::ResourceDiscoveryReason::Startup)
+        .discover_resources_observed(
+            &args, &mut session, pi_rs::ResourceDiscoveryReason::Startup, &mut observer,
+        )
         .await?;
-    run_pending_custom_trigger(&args, &runtime, &mut session).await?;
-        let mut usage_entries = backend::JsonUsageEntries::new(&args);
+    run_pending_custom_trigger(&args, &runtime, &mut session, &mut observer).await?;
         if let Command::Extension { extension_id, command: extension_command, arguments } = &command {
             if let Some(run_id) = args.run_id
                 && session.records().iter().any(|record| record.run_id == Some(run_id))
@@ -3437,10 +3443,7 @@ async fn execute(
             }
             let trigger = runtime.agent(&args, &session).extension_command_with_trigger(
                 &mut session, extension_id, extension_command, arguments,
-                &mut |event| {
-                    usage_entries.observe(&args, &event);
-                    observe(event, args.trace);
-                },
+                &mut observer,
             )?;
             if !trigger { return Ok(()); }
             if !args.model_explicit && args.model_is_literal && !args.model.is_empty() {
@@ -3461,8 +3464,14 @@ async fn execute(
                 runtime = runtime::configure(&args, false).await?;
                 session.set_auto_compaction_control(runtime.auto_compaction.clone());
                 session.set_retry_control(runtime.retry.clone());
-                runtime.discover_resources(&args, &mut session, pi_rs::ResourceDiscoveryReason::Startup).await?;
-                run_pending_custom_trigger(&args, &runtime, &mut session).await?;
+                let mut observer = |event: Notification<'_>| {
+                    usage_entries.observe(&args, &event);
+                    observe(event, args.trace);
+                };
+                runtime.discover_resources_observed(
+                    &args, &mut session, pi_rs::ResourceDiscoveryReason::Startup, &mut observer,
+                ).await?;
+                run_pending_custom_trigger(&args, &runtime, &mut session, &mut observer).await?;
             }
             command = Command::Resume;
         }
@@ -3541,7 +3550,7 @@ async fn execute(
                 ).await,
                 None => agent.compact_configured_with_host(&mut session, summary, &cancel, &mut observer).await,
             };
-            let triggered = run_pending_custom_trigger(&args, &runtime, &mut session).await;
+            let triggered = run_pending_custom_trigger(&args, &runtime, &mut session, &mut observer).await;
             return compacted.and(triggered);
         }
         Command::Compact {
@@ -3555,7 +3564,7 @@ async fn execute(
                     &mut session, &cancel, &mut observer, None, instructions.as_deref(),
                 ).await,
             };
-            let triggered = run_pending_custom_trigger(&args, &runtime, &mut session).await;
+            let triggered = run_pending_custom_trigger(&args, &runtime, &mut session, &mut observer).await;
             return compacted.and(triggered);
         }
         Command::Run { prompt } => Some(prompt),
@@ -3862,6 +3871,7 @@ async fn run_pending_custom_trigger(
     args: &Cli,
     runtime: &runtime::Runtime,
     session: &mut Session,
+    observer: &mut pi_rs::Observer<'_>,
 ) -> Result<()> {
     if session.pending_extension_boundary_run().is_some()
         || session.pending_before_agent_start_run().is_some()
@@ -3875,7 +3885,6 @@ async fn run_pending_custom_trigger(
         return Ok(());
     }
     let agent = runtime.agent(args, session);
-    let mut usage_entries = backend::JsonUsageEntries::new(args);
     let (_sender, mut inputs) = mpsc::channel::<pi_rs::AgentInput>(32);
     let answer = agent
         .run_correlated(
@@ -3884,10 +3893,7 @@ async fn run_pending_custom_trigger(
             None,
             &mut inputs,
             &CancellationToken::new(),
-            &mut |event| {
-                usage_entries.observe(args, &event);
-                observe(event, args.trace);
-            },
+            observer,
         )
         .await?;
     output(json!({"type":"answer", "content":answer}));

@@ -98,16 +98,6 @@ impl Runtime {
         }
     }
 
-    pub async fn discover_resources(
-        &mut self,
-        args: &Cli,
-        session: &mut Session,
-        reason: pi_rs::ResourceDiscoveryReason,
-    ) -> Result<pi_rs::DiscoveredResources> {
-        self.discover_resources_checked(args, session, reason, false, None)
-            .await
-    }
-
     pub(super) async fn discover_resources_observed(
         &mut self,
         args: &Cli,

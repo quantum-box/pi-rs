@@ -15040,23 +15040,30 @@ async fn usage_entries_stream_from_headless_commands_and_rpc_startup() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
     let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir(&home).unwrap();
     let extension = root.path().join("report.py");
     std::fs::write(
         &extension,
         r##"#!/usr/bin/env python3
-import json, sys
+import json, os, sys
 usage={'input':2,'output':3,'cacheRead':0,'cacheWrite':0,'totalTokens':5,
        'cost':{'input':0,'output':0,'cacheRead':0,'cacheWrite':0,'total':0.125}}
 record={'kind':'fixture','provider':'fixture','model':'child','usage':usage}
 if '--pi-rs-extension-v1' in sys.argv:
     request=json.load(sys.stdin)
     if request['type']=='describe':
-        result={'id':'usage-fixture','dependencies':[],'commands':['account'],'tools':[],
+        result={'id':'usage-fixture','dependencies':[],'commands':['account','account_and_run'],'tools':[],
                 'command_effects':True,'lifecycle_hook':True,'session_lifecycle_hook':True,
                 'lifecycle_host_calls':True,'resource_discovery_hook':True,'resources_hook_host_calls':True,
                 'input_hook':True,'input_hook_host_calls':True}
     elif request['type']=='command_effects':
         result={'actions':[{'type':'usage','record':{**record,'note':'command'}}]}
+        if request['name']=='account_and_run':
+            result['actions'].append({'type':'trigger_message',
+                'message':{'customType':'fixture','content':'run','display':False}})
+    elif request['type'] in ('context', 'before_request'):
+        result=request['request']
     else:
         result=None
     print(json.dumps({'version':1,'response':{'Ok':result}}))
@@ -15071,7 +15078,7 @@ else:
     elif request['type']=='input':
         note='input'
         result={'action':'handled'}
-    elif request.get('event',{}).get('type')=='session_start':
+    elif request.get('event',{}).get('type')=='session_start' and not os.getenv('PI_USAGE_FIXTURE_SKIP_STARTUP'):
         note='startup'
     if note:
         assert frame['has_usage_records']
@@ -15096,13 +15103,84 @@ else:
             &["handled prompt"][..],
             &["startup", "discovery", "input"][..],
         ),
+        (
+            "command_then_run",
+            "json",
+            &["extension", "usage-fixture", "account_and_run"][..],
+            &["startup", "discovery", "command", "discovery"][..],
+        ),
         ("rpc", "rpc", &[][..], &["startup", "discovery"][..]),
+        ("rpc_recovery", "rpc", &[][..], &["discovery"][..]),
     ] {
         let path = root.path().join(format!("{name}.jsonl"));
+        if name == "rpc_recovery" {
+            let session = Session::open(&path).unwrap();
+            let mut marker = session.records()[0].clone();
+            drop(session);
+            marker.id = 2;
+            marker.parent = Some(1);
+            marker.event = pi_rs::Event::TreeTriggerHandoff {
+                run_id: uuid::Uuid::new_v4(),
+                return_to: 1,
+            };
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
+            writeln!(file, "{}", serde_json::to_string(&marker).unwrap()).unwrap();
+        }
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_pi"));
+        let server = if name == "command_then_run" {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+            std::fs::write(
+                home.join("models.json"),
+                json!({"providers":{"fixture":{
+                    "api":"openai-completions", "baseUrl":endpoint, "apiKey":"fixture",
+                    "models":[{"id":"fixture","contextWindow":65536,"maxTokens":4096}]
+                }}})
+                .to_string(),
+            )
+            .unwrap();
+            command.args(["--provider", "fixture"]);
+            Some(std::thread::spawn(move || {
+                let (mut socket, mut reader) = handle_proxy_requests(
+                    listener,
+                    |mut socket, reader, first| {
+                        if first.starts_with("GET /v1/models ") {
+                            let body = r#"{"data":[{"id":"fixture"}]}"#;
+                            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                            None
+                        } else {
+                            assert!(first.starts_with("POST /v1/chat/completions "), "{first}");
+                            Some((socket, reader))
+                        }
+                    },
+                );
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let events = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}", events.len()).unwrap();
+            }))
+        } else {
+            None
+        };
+        if name == "rpc_recovery" {
+            command.env("PI_USAGE_FIXTURE_SKIP_STARTUP", "1");
+        }
         command
             .current_dir(root.path())
-            .env("PI_RS_HOME", root.path().join("home"))
+            .env("PI_RS_HOME", &home)
             .args(["--no-mcp", "--no-trust", "--offline", "--extension"])
             .arg(&extension)
             .arg("--session")
@@ -15158,7 +15236,10 @@ else:
             .await
             .unwrap()
             .unwrap();
-        assert!(result.status.success(), "{mode}: {result:?}");
+        assert!(result.status.success(), "{name}: {result:?}");
+        if let Some(server) = server {
+            server.join().unwrap();
+        }
         entries.extend(
             String::from_utf8(result.stdout)
                 .unwrap()
@@ -15177,6 +15258,14 @@ else:
             String::from_utf8_lossy(&result.stderr)
         );
         let journal = Session::open_existing(&path).unwrap();
+        if name == "rpc_recovery" {
+            assert!(
+                journal
+                    .records()
+                    .iter()
+                    .any(|record| { matches!(record.event, pi_rs::Event::Checkout { target: 1 }) })
+            );
+        }
         if name == "command" {
             let command = journal.records().iter().find(|entry| {
                 matches!(&entry.event, pi_rs::Event::UsageRecorded { record } if record.note.as_deref() == Some("command"))

@@ -1033,6 +1033,89 @@ mod strict_argument_tests {
     }
 
     #[tokio::test]
+    async fn poll_authorization_usage_host_expires_between_hooks() {
+        type RetainedHost = Arc<std::sync::Mutex<Option<Arc<dyn ToolHost>>>>;
+
+        struct PollUsageHook(&'static str, RetainedHost);
+        #[async_trait::async_trait]
+        impl crate::Extension for PollUsageHook {
+            fn id(&self) -> &str {
+                self.0
+            }
+
+            async fn before_tool_with_host(
+                &self,
+                _: &str,
+                _: &serde_json::Value,
+                _: &ToolContext,
+                _: Option<&crate::ExtensionState>,
+                host: Arc<dyn ToolHost>,
+            ) -> crate::ExtensionResult<Decision> {
+                assert!(host.supports_usage_records());
+                let previous = self.1.lock().unwrap().replace(host);
+                if let Some(previous) = previous {
+                    assert!(!previous.supports_usage_records());
+                }
+                Ok(Decision::Allow)
+            }
+        }
+
+        let tool = Arc::new(FixtureTool {
+            pollable: true,
+            pending: true,
+            identity: Some("backend:v1"),
+            seen: Arc::default(),
+            callbacks: Arc::default(),
+        });
+        let retained = RetainedHost::default();
+        let mut registry = Registry::default();
+        registry
+            .register(Arc::new(FixtureExtension(tool.clone())))
+            .unwrap();
+        for id in ["poll-usage-first", "poll-usage-second"] {
+            registry
+                .register(Arc::new(PollUsageHook(id, retained.clone())))
+                .unwrap();
+        }
+        let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+        let mut invocation = recorded_turn(&mut session, crate::Tool::spec(tool.as_ref()), false);
+        invocation.call.arguments = r#"{"path":"file"}"#.into();
+        let cancel = CancellationToken::new();
+        let timeout = Duration::from_secs(10);
+        let prepared = Agent::turn_poll_normalize(&registry, timeout, &invocation, &cancel)
+            .await
+            .unwrap();
+        let (sender, _incoming) = mpsc::channel(1);
+        let host = Arc::new(LifecycleMessageHost {
+            usage_scope: None,
+            classifier: None,
+            sender,
+            idle: false,
+        });
+        let outcome = Agent::turn_poll_authorize_and_run(
+            &registry,
+            timeout,
+            &invocation,
+            "job",
+            prepared,
+            &ExtensionStates::new(),
+            &cancel,
+            Some(host),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, Outcome::Succeeded("complete".into()));
+        assert!(
+            !retained
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .supports_usage_records()
+        );
+    }
+
+    #[tokio::test]
     async fn unexpected_pending_requires_reconciliation() {
         let (result, session, invocation, _) = run_fixture(false, None, true, true).await;
         assert!(result.is_err());
@@ -1936,13 +2019,18 @@ impl Agent<'_> {
                     extension.as_ref(),
                     match &host {
                         Some(host) => {
+                            let lifetime = context.cancellation.child_token();
+                            let _revoke = lifetime.clone().drop_guard();
+                            let scoped = host
+                                .with_callback_lifetime(lifetime)
+                                .unwrap_or_else(|| host.clone());
                             extension
                                 .before_tool_with_host(
                                     &invocation.call.name,
                                     &args,
                                     &context,
                                     states.get(extension.id()),
-                                    host.clone(),
+                                    scoped,
                                 )
                                 .await
                         }

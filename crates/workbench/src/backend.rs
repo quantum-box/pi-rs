@@ -1270,6 +1270,11 @@ async fn run_worker(
     if (!args.terminal_managed_worker || discover_resources) && session.host_binding().is_none() {
         session = args.open_session()?;
     }
+    let needs_recovery_refresh =
+        snapshot.lock().expect("session snapshot").records.len() != session.records().len();
+    if needs_recovery_refresh {
+        refresh_snapshot(&snapshot, &session);
+    }
     let discovered = runtime
         .discover_resources_observed(
             &args,
