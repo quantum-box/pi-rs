@@ -117,10 +117,14 @@ impl Drop for BoundedProcess {
     }
 }
 
-fn settings_row_shows(text: &str, label: &str, value: &str) -> bool {
+fn strip_sgr(text: &str) -> std::borrow::Cow<'_, str> {
     static COLORS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let colors = COLORS.get_or_init(|| regex::Regex::new(r"\x1b\[[0-9;]*m").unwrap());
-    let text = colors.replace_all(text, "");
+    colors.replace_all(text, "")
+}
+
+fn settings_row_shows(text: &str, label: &str, value: &str) -> bool {
+    let text = strip_sgr(text);
     text.match_indices(label).any(|(index, _)| {
         let tail = &text[index + label.len()..];
         tail.starts_with(' ')
@@ -1612,6 +1616,161 @@ fn auth_login_sigint_exits_while_waiting_for_browser_authorization() {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+    assert!(!root.path().join("auth.json").exists());
+}
+
+fn google_ai_ultra_login_validates_loopback_and_masks_manual_redirect() {
+    use std::net::TcpStream;
+
+    let root = tempfile::tempdir().unwrap();
+    for manual in [false, true] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+        command
+            .current_dir(root.path())
+            .env("PI_RS_HOME", root.path())
+            .env("TERM", "xterm-256color")
+            .env(
+                "PI_GOOGLE_AI_ULTRA_CLIENT_ID",
+                "123-test.apps.googleusercontent.com",
+            )
+            .env("PI_GOOGLE_AI_ULTRA_CLIENT_SECRET", "fixture-client-secret")
+            .args(["auth", "login", "google-ai-ultra", "--no-browser"]);
+        let (mut master, slave, mut process) = spawn_child_pty(&mut command);
+        let authorization = std::cell::RefCell::new(None);
+        output_until(&mut master, |text| {
+            assert!(!text.contains("fixture-client-secret"));
+            if !text.contains("Paste the final redirect URL") {
+                return false;
+            }
+            assert!(text.contains("Unpaid Services terms"));
+            let url = text
+                .lines()
+                .find_map(|line| line.strip_prefix("Continue with Google in your browser: "))
+                .unwrap()
+                .trim();
+            *authorization.borrow_mut() = Some(reqwest::Url::parse(url).unwrap());
+            true
+        });
+        let authorization = authorization.into_inner().unwrap();
+        assert_eq!(authorization.host_str(), Some("accounts.google.com"));
+        let callback = authorization
+            .query_pairs()
+            .find(|(key, _)| key == "redirect_uri")
+            .unwrap()
+            .1;
+        let state = authorization
+            .query_pairs()
+            .find(|(key, _)| key == "state")
+            .unwrap()
+            .1;
+        let mut callback = reqwest::Url::parse(&callback).unwrap();
+        assert_eq!(callback.host_str(), Some("127.0.0.1"));
+        let request = |url: &reqwest::Url| {
+            let mut socket = TcpStream::connect(("127.0.0.1", url.port().unwrap())).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            write!(
+                socket,
+                "GET {}?{} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+                url.path(),
+                url.query().unwrap()
+            )
+            .unwrap();
+            let mut body = String::new();
+            socket.read_to_string(&mut body).unwrap();
+            body
+        };
+        callback.set_query(Some("state=unrelated&code=unrelated"));
+        assert!(request(&callback).contains("Invalid callback."));
+        callback.set_query(None);
+        callback
+            .query_pairs_mut()
+            .append_pair("state", &state)
+            .append_pair("error", "access_denied");
+        if manual {
+            master.write_all(callback.as_str().as_bytes()).unwrap();
+            master.write_all(b"\r").unwrap();
+        } else {
+            assert!(request(&callback).contains("Authorization failed."));
+        }
+        output_until(&mut master, |text| {
+            assert!(!text.contains("error=access_denied"), "redirect echoed");
+            text.contains("Google AI Ultra sign-in was canceled")
+        });
+        assert!(!process.0.wait().unwrap().success());
+        let mut settings = std::mem::MaybeUninit::<libc::termios>::uninit();
+        assert_eq!(
+            unsafe { libc::tcgetattr(slave.as_raw_fd(), settings.as_mut_ptr()) },
+            0
+        );
+        assert_ne!(unsafe { settings.assume_init() }.c_lflag & libc::ECHO, 0);
+        assert!(!root.path().join("auth.json").exists());
+    }
+}
+
+fn google_ai_ultra_tui_login_shows_terms_and_masks_redirect_input() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let opener = root.path().join(if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    });
+    std::fs::write(&opener, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&opener, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(root.path().to_path_buf()).chain(
+            std::env::var_os("PATH")
+                .iter()
+                .flat_map(std::env::split_paths),
+        ),
+    )
+    .unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+    command
+        .current_dir(root.path())
+        .env("PI_RS_HOME", root.path())
+        .env("TERM", "xterm-256color")
+        .env("PATH", path)
+        .env(
+            "PI_GOOGLE_AI_ULTRA_CLIENT_ID",
+            "123-test.apps.googleusercontent.com",
+        )
+        .env("PI_GOOGLE_AI_ULTRA_CLIENT_SECRET", "fixture-client-secret")
+        .args([
+            "--offline",
+            "--no-session",
+            "--no-trust",
+            "--no-mcp",
+            "--no-extensions",
+            "--model",
+            "fixture",
+            "--tui-mode",
+            "fullscreen",
+        ]);
+    let (mut master, _slave, _process) = spawn_child_pty(&mut command);
+    output_until(&mut master, |text| text.contains("Enter to send"));
+    master.write_all(b"/login google-ai-ultra\r").unwrap();
+    output_until(&mut master, |text| {
+        let text = strip_sgr(text);
+        assert!(!text.contains("Paste or enter your API key"));
+        text.contains("Sign in with Google (AI Ultra)")
+            && text.contains("Unpaid Services terms")
+            && text.contains("https://accounts.google.com/")
+            && text.contains("Paste the final redirect URL")
+    });
+    master.write_all(b"fixture-redirect-secret").unwrap();
+    output_until(&mut master, |text| {
+        let text = strip_sgr(text);
+        assert!(!text.contains("fixture-redirect-secret"));
+        text.contains("••••")
+    });
+    master.write_all(b"\x1b").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("Google AI Ultra sign-in cancelled")
+    });
     assert!(!root.path().join("auth.json").exists());
 }
 
@@ -11223,6 +11382,8 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         explicit_text_mode_opens_interactive_terminal,
         auth_login_uses_a_hidden_prompt_and_saves_the_selected_endpoint,
         auth_login_sigint_exits_while_waiting_for_browser_authorization,
+        google_ai_ultra_login_validates_loopback_and_masks_manual_redirect,
+        google_ai_ultra_tui_login_shows_terms_and_masks_redirect_input,
         bug_report_completion_consent_and_branch_export_in_both_modes,
         typing_redraws_in_a_synchronized_frame,
         dialog_prefill_scrolls_to_unicode_tail_and_keeps_empty_rename_open,
