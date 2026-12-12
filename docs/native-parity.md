@@ -1061,6 +1061,13 @@ untimed exits before timestamped completions. Cases remain in the runner's
 process group. A case receiving an individual signal pauses until the runner
 cleans up its descendants, then exits with the original signal.
 
+### Native SDK tool inventory
+
+Hosts can query model-facing names, nested-call names and declared script output
+schemas separately. The [SDK inventory notes](sdk-tool-inventory.md) describe
+the native exposure rules and the distinction between the configured registry
+and a per-request refresh. The scheduler uses the same registry schema query.
+
 ### Native SDK tool renderers
 
 Rust embedding hosts can resolve call and result renderers for owned,

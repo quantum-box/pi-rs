@@ -3212,6 +3212,21 @@ impl AgentSession {
     pub fn tools(&self) -> Vec<crate::ToolSpec> {
         self.registry.tool_specs()
     }
+    /// Names available for nested calls in the configured registry, ordered
+    /// by name. Includes inactive tools. Per-request refreshes and dispatch
+    /// policies can change availability during a run.
+    pub fn callable_tool_names(&self) -> Vec<String> {
+        self.registry.callable_tool_names()
+    }
+
+    /// Declared output schemas for programmatic calls in the configured registry.
+    /// Tools without a schema are absent, even when callable.
+    pub fn script_output_schemas(
+        &self,
+    ) -> std::collections::BTreeMap<String, Arc<serde_json::Value>> {
+        self.registry.script_output_schemas()
+    }
+
     /// Names of the configured tools selected for model advertisement.
     /// Branch system checkpoints and per-request registry refreshes can
     /// narrow or otherwise change the tools sent with an individual request.

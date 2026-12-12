@@ -2436,18 +2436,7 @@ impl Agent<'_> {
         let mut nested_groups = HashMap::<usize, (Vec<usize>, bool)>::new();
         let all_tools: HashSet<String> = self.registry.tools.keys().cloned().collect();
         let specs = Arc::new(self.registry.tool_specs());
-        let script_output_schemas = Arc::new(
-            self.registry
-                .tools
-                .iter()
-                .filter_map(|(name, registered)| {
-                    registered
-                        .tool
-                        .script_output_schema()
-                        .map(|schema| (name.clone(), schema))
-                })
-                .collect::<BTreeMap<_, _>>(),
-        );
+        let script_output_schemas = Arc::new(self.registry.script_output_schemas());
         let mut first_error = None;
         let mut error_origin = None;
         for invocation in invocations {
