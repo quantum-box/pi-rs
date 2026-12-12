@@ -1061,6 +1061,13 @@ untimed exits before timestamped completions. Cases remain in the runner's
 process group. A case receiving an individual signal pauses until the runner
 cleans up its descendants, then exits with the original signal.
 
+### Native SDK tool inventory
+
+Hosts can query model-facing names, nested-call names and declared script output
+schemas separately. The [SDK inventory notes](sdk-tool-inventory.md) describe
+the native exposure rules and the distinction between the configured registry
+and a per-request refresh. The scheduler uses the same registry schema query.
+
 ### Native SDK tool renderers
 
 Rust embedding hosts can resolve call and result renderers for owned,
@@ -2244,10 +2251,13 @@ eligible route, and key commands remain outside this factory.
 `--tui-mode regular` (or `tuiMode` in settings) keeps completed messages and
 overflowing live text in normal terminal scrollback. If later Markdown
 changes a line above the viewport, regular mode rebuilds the transcript.
-Matching rows are retained when the turn completes. Live overflow stops at
-the first image row, whose placement follows the existing image path.
-Resizing during a live turn with a picker or dialog open rebuilds committed
-history and the modal. Live transcript rows resume when the modal closes.
+Matching rows are retained when the turn completes. A complete image can
+move to scrollback with following live text. A partially visible image uses
+the active crop until all of its reserved rows leave the visible body.
+iTerm2 history output uses screen-sized bands for images taller than the
+terminal. This path was checked with synthetic placement commands and crops.
+Resizing during a live turn rebuilds the transcript and composites any
+picker or dialog over the visible body. Popup rows do not enter scrollback.
 The fullscreen default remains available. Both
 modes passed the same PTY sequence for project trust, quoted prompt expansion,
 model/thinking selection, settings, tools, exports and terminal restoration.
@@ -5560,7 +5570,11 @@ Model cycling leaves the current selection intact for lists with fewer than
 two choices. If the current model is outside the list, forward and backward
 cycling start from the first slot, as in Pi.
 
-The Rust SDK also supports standalone thinking changes on the active
+The Rust SDK exposes the active branch's effective level with
+`AgentSession::thinking_level()`, matching Pi's `AgentSession.thinkingLevel`.
+It checks the session's exact registered client binding before reporting the
+selection and uses `off` when the branch has no explicit level.
+The SDK also supports standalone thinking changes on the active
 provider-qualified model. Hosts supply the ordered capabilities, clamp policy,
 and an explicitly identified client. An effective change journals the exact
 binding and emits only the thinking selection hook. Native journals preserve a
@@ -5701,9 +5715,16 @@ startup without a remote catalog and model listing against local Ollama.
 
 The tree's copy binding copies the full selected text and keeps the tree open.
 Shell entries copy their command, and structured tool results copy their text
-blocks. Selecting the current head is a no-op. The fork picker opens on the
-most recent user message and reports when the branch contains none. A PTY
-fixture exercised full Unicode clipboard text and the fork preselection.
+blocks. Selecting the current head is a no-op. A PTY fixture exercised full
+Unicode clipboard text.
+
+The fork picker lists original nonempty user text from all journal branches
+in journal order and preselects the last entry. Empty and image-only inputs
+are omitted from the picker.
+Selecting an entry forks immediately before it and restores its original text
+and images in the editor. Explicit numeric `/fork` IDs can still select native
+user records, including image-only inputs. Imported picker entries use the
+journal ID of the source entry.
 
 ### Branch summary checkpoint
 
@@ -7766,6 +7787,11 @@ completion and leave the draft in the editor. Tab inserts the selected
 completion, and Escape keeps the original draft.
 `autocompleteMaxVisible` sets the row limit. `enableSkillCommands` controls
 skill suggestions while preserving manual skill invocation and discovery.
+Both regular and fullscreen autocomplete list every upstream built-in slash
+command alongside the native commands, with descriptions and inline argument
+hints. Built-in command metadata takes precedence over a same-named prompt
+template. Native command-name matching uses prefixes.
+[Pinned Pi command catalog](https://github.com/earendil-works/pi/blob/8d3d0b452c1f4fabe4bdd277df1a5dc616523fc2/packages/coding-agent/src/core/slash-commands.ts#L19-L43)
 [Pi follow-up autocomplete fix](https://github.com/earendil-works/pi/commit/27157503ed1d5150ac89843e3ba2227654c03f58)
 
 ### Model image delivery setting
