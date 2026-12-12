@@ -28,6 +28,7 @@ struct Position {
 
 pub(super) struct Entries {
     values: Vec<Value>,
+    native_codemode_results: HashSet<usize>,
     leaf: Option<String>,
     validation_error: Option<String>,
 }
@@ -76,7 +77,7 @@ impl Entries {
     pub(super) fn usage_breakdown(&self, summary: &super::sessions::SessionSummary) -> Vec<ModelUsageTotal> {
         let mut indices = HashMap::new();
         let mut totals: Vec<ModelUsageTotal> = Vec::new();
-        for entry in &self.values {
+        for (index, entry) in self.values.iter().enumerate() {
             let Some((key, usage)) = attributed_usage(entry) else {
                 continue;
             };
@@ -94,7 +95,7 @@ impl Entries {
                     sum.saturating_add(usage[field].as_u64().unwrap_or_default())
                 })
             };
-            let tokens = if entry["message"]["toolName"] == "codemode" {
+            let tokens = if self.native_codemode_results.contains(&index) {
                 usage["totalTokens"].as_u64().unwrap_or_else(components)
             } else {
                 components()
@@ -231,26 +232,33 @@ impl Entries {
             Err(error) => {
                 return Self {
                     values: Vec::new(),
+                    native_codemode_results: HashSet::new(),
                     leaf: None,
                     validation_error: Some(error.to_string()),
                 };
             }
         };
         cursor.set_verified_counts(&counts);
-        let values = session
-            .records()
-            .iter()
-            .flat_map(|record| {
-                cursor.append(
-                    session.records(),
-                    record,
-                    Some(MetadataSource::Session(session)),
-                    None,
-                )
-            })
-            .collect();
+        let mut values = Vec::new();
+        let mut native_codemode_results = HashSet::new();
+        for record in session.records() {
+            for entry in cursor.append(
+                session.records(),
+                record,
+                Some(MetadataSource::Session(session)),
+                None,
+            ) {
+                if matches!(record.event, Event::ToolFinished { .. } | Event::ToolReconciled { .. })
+                    && entry["message"]["toolName"] == "codemode"
+                {
+                    native_codemode_results.insert(values.len());
+                }
+                values.push(entry);
+            }
+        }
         Self {
             values,
+            native_codemode_results,
             leaf: wire_id(cursor.positions[session.head() as usize].visible),
             validation_error: None,
         }
@@ -2370,6 +2378,7 @@ mod tests {
     #[test]
     fn forking_accepts_only_visible_user_message_entries() {
         let entries = Entries {
+            native_codemode_results: HashSet::new(),
             values: vec![
                 json!({"id":"1","type":"custom_message","content":"text"}),
                 json!({"id":"2","type":"message","message":{"role":"user","content":[]}}),
@@ -2503,6 +2512,7 @@ mod tests {
                     .push(json!({"id":index.to_string(),"parentId":"root","timestamp":timestamp}));
             }
             let tree = Entries {
+                native_codemode_results: HashSet::new(),
                 values,
                 leaf: None,
                 validation_error: None,
@@ -2533,6 +2543,7 @@ mod tests {
             values.push(json!({"id":index.to_string(),"parentId":"root","timestamp":timestamp}));
         }
         let tree = Entries {
+            native_codemode_results: HashSet::new(),
             values,
             leaf: None,
             validation_error: None,
@@ -2585,6 +2596,7 @@ mod tests {
     #[test]
     fn tree_exposes_orphan_and_self_parented_entries_as_roots() {
         let entries = Entries {
+            native_codemode_results: HashSet::new(),
             values: vec![
                 json!({"id":"root","parentId":null}),
                 json!({"id":"orphan","parentId":"missing"}),

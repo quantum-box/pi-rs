@@ -2193,8 +2193,14 @@ eligible route, and key commands remain outside this factory.
 
 ### Regular terminal checkpoint
 
-`--tui-mode regular` (or `tuiMode` in settings) keeps completed messages in
-normal terminal scrollback. The fullscreen default remains available. Both
+`--tui-mode regular` (or `tuiMode` in settings) keeps completed messages and
+overflowing live text in normal terminal scrollback. If later Markdown
+changes a line above the viewport, regular mode rebuilds the transcript.
+Matching rows are retained when the turn completes. Live overflow stops at
+the first image row, whose placement follows the existing image path.
+Resizing during a live turn with a picker or dialog open rebuilds committed
+history and the modal. Live transcript rows resume when the modal closes.
+The fullscreen default remains available. Both
 modes passed the same PTY sequence for project trust, quoted prompt expansion,
 model/thinking selection, settings, tools, exports and terminal restoration.
 Display options, theme changes and terminal resizing now redraw the retained

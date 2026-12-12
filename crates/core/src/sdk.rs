@@ -1377,6 +1377,7 @@ pub struct SessionControl {
 struct InputMessageHost {
     classifier: Option<Arc<dyn crate::Classifier>>,
     input: mpsc::Sender<crate::AgentInput>,
+    run: CancellationToken,
 }
 #[async_trait::async_trait]
 impl crate::ToolHost for InputMessageHost {
@@ -1393,18 +1394,25 @@ impl crate::ToolHost for InputMessageHost {
     }
 
     fn supports_usage_records(&self) -> bool {
-        !self.input.is_closed()
+        !self.input.is_closed() && !self.run.is_cancelled()
     }
     async fn append_usage(&self, record: crate::UsageRecord) -> crate::ExtensionResult<()> {
         let (reply, response) = tokio::sync::oneshot::channel();
-        self.input
-            .send(crate::AgentInput::AppendUsage { record, reply })
-            .await
-            .map_err(|_| "session is closed".to_owned())?;
-        response
-            .await
-            .map_err(|_| "usage recording response lost".to_owned())?
-            .map_err(|error| error.to_string())
+        let input = crate::AgentInput::AppendUsage {
+            record,
+            run: self.run.clone(),
+            reply,
+        };
+        tokio::select! {
+            biased;
+            _ = self.run.cancelled() => return Err("session operation has ended".into()),
+            sent = self.input.send(input) => sent.map_err(|_| "session is closed".to_owned())?,
+        }
+        tokio::select! {
+            biased;
+            result = response => result.map_err(|_| "usage recording response lost".to_owned())?.map_err(|error| error.to_string()),
+            _ = self.run.cancelled() => Err("session operation has ended".into()),
+        }
     }
 
     fn tools(&self) -> Vec<crate::ToolSpec> {
@@ -1662,7 +1670,11 @@ impl SessionControl {
                 _ = active_token.as_ref().expect("active operation").cancelled() => return Err(Error::Cancelled),
                 result = async {
                     if streaming {
-                        crate::extension::prepare_input_with_host(&hooks.extensions, event, &hooks.states, Arc::new(InputMessageHost { input: self.input.clone(), classifier: hooks.classifier.clone() })).await
+                        crate::extension::prepare_input_with_host(&hooks.extensions, event, &hooks.states, Arc::new(InputMessageHost {
+                            input: self.input.clone(),
+                            classifier: hooks.classifier.clone(),
+                            run: active_token.as_ref().expect("active operation").clone(),
+                        })).await
                     } else {
                         crate::extension::prepare_input(&hooks.extensions, event, &hooks.states).await
                     }
@@ -2119,11 +2131,12 @@ impl SessionControl {
             None
         };
         let name = crate::sanitize_session_name(&name.into());
-        self.queue_control(|reply| crate::AgentInput::SetSessionName {
-            name: name.clone(),
-            reply,
-        })
-        .await?;
+        let ((), run) = self
+            .queue_control_with_run(|reply| crate::AgentInput::SetSessionName {
+                name: name.clone(),
+                reply,
+            })
+            .await?;
         let hooks = self.callback_input_hooks(scope.as_ref());
         if let Some(registry) = hooks.lifecycle {
             let events = self.events.upgrade();
@@ -2139,6 +2152,7 @@ impl SessionControl {
                     Arc::new(InputMessageHost {
                         input: self.input.clone(),
                         classifier: registry.classifier.clone(),
+                        run: run.expect("active operation acknowledged rename"),
                     })
                 });
             let future = crate::lifecycle::notify_with_host(
@@ -2162,6 +2176,15 @@ impl SessionControl {
         &self,
         input: impl FnOnce(tokio::sync::oneshot::Sender<Result<T>>) -> crate::AgentInput,
     ) -> Result<T> {
+        self.queue_control_with_run(input)
+            .await
+            .map(|(result, _)| result)
+    }
+
+    async fn queue_control_with_run<T>(
+        &self,
+        input: impl FnOnce(tokio::sync::oneshot::Sender<Result<T>>) -> crate::AgentInput,
+    ) -> Result<(T, Option<CancellationToken>)> {
         drop(self.scoped_guard()?);
         let (reply, receiver) = tokio::sync::oneshot::channel();
         let child = self.callback_scope();
@@ -2169,7 +2192,8 @@ impl SessionControl {
             scope.submit(input(reply)).await?;
             return receiver
                 .await
-                .map_err(|_| Error::Config("queue control response was lost".into()))?;
+                .map_err(|_| Error::Config("queue control response was lost".into()))?
+                .map(|result| (result, None));
         }
         let token = {
             let _order = tokio::select! {
@@ -2194,7 +2218,9 @@ impl SessionControl {
         };
         tokio::select! {
             biased;
-            result = receiver => result.map_err(|_| Error::Config("queue control response was lost".into()))?,
+            result = receiver => result
+                .map_err(|_| Error::Config("queue control response was lost".into()))?
+                .map(|result| (result, Some(token.clone()))),
             _ = token.cancelled() => Err(Error::Cancelled),
         }
     }
@@ -6621,6 +6647,40 @@ mod reload_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn expired_input_callback_cannot_write_usage_when_another_operation_drains_the_queue() {
+        let (input, mut requests) = mpsc::channel(1);
+        let run = CancellationToken::new();
+        let host = Arc::new(InputMessageHost {
+            classifier: None,
+            input,
+            run: run.clone(),
+        });
+        let record: crate::UsageRecord = serde_json::from_value(serde_json::json!({
+            "kind":"delegate","provider":"fixture","model":"child",
+            "usage":{"input":1,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":1,
+                     "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}}
+        }))
+        .unwrap();
+        let callback = host.clone();
+        let pending =
+            tokio::spawn(async move { crate::ToolHost::append_usage(&*callback, record).await });
+        let request = requests.recv().await.unwrap();
+        run.cancel();
+        assert!(!crate::ToolHost::supports_usage_records(&*host));
+
+        let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+        session
+            .append_user_with_images("a later operation".into(), vec![], None)
+            .unwrap();
+        let head = session.head();
+        request.apply(&mut session, &mut |_| {}).unwrap();
+        assert_eq!(session.head(), head);
+        assert_eq!(session.statistics().tokens.total, 0);
+        assert!(pending.await.unwrap().is_err());
+    }
+
     use crate::{ModelEvent, ModelStream, ToolHost};
     use std::sync::atomic::{AtomicUsize, Ordering};
 

@@ -87,6 +87,7 @@ pub enum AgentInput {
     /// Persist external model usage through the session owner.
     AppendUsage {
         record: crate::UsageRecord,
+        run: crate::CancellationToken,
         reply: tokio::sync::oneshot::Sender<Result<()>>,
     },
     EnqueueCustom {

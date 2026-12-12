@@ -3684,6 +3684,24 @@ mod tests {
     }
 
     #[test]
+    fn imported_codemode_breakdown_uses_pi_token_components() {
+        let session = import_pi(vec![
+            json!({"type":"session","version":3}),
+            json!({"type":"message","id":"u","parentId":null,"message":{"role":"user","content":"question"}}),
+            json!({"type":"message","id":"a","parentId":"u","message":{"role":"assistant",
+                   "content":[{"type":"toolCall","id":"call","name":"codemode","arguments":{}}]}}),
+            json!({"type":"message","id":"t","parentId":"a","message":{
+                "role":"toolResult","toolCallId":"call","toolName":"codemode","content":"done",
+                "usage":{"input":1,"output":3,"cacheRead":1,"cacheWrite":0,"totalTokens":9,"cost":{"total":0.125}}
+            }}),
+        ]).unwrap();
+        let summary = super::super::sessions::summary(std::path::Path::new("fixture.jsonl"), &session);
+        assert_eq!(summary.total_tokens, 5);
+        let breakdown = super::super::rpc_entries::Entries::new(&session).usage_breakdown(&summary);
+        assert_eq!(serde_json::to_value(breakdown).unwrap(), json!([{"key":"Tools/summaries","tokens":5,"cost":0.125}]));
+    }
+
+    #[test]
     fn statistics_include_all_branches_and_imported_cached_and_summary_usage() {
         let entries = vec![
             json!({"type":"session","version":3,"cwd":"/tmp/import"}),

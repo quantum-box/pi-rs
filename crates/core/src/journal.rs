@@ -2955,10 +2955,9 @@ impl Session {
     }
 
     pub(crate) fn preflight_usage_command(&self, events: &[Event]) -> Result<()> {
-        if self.store.encoded_record_limit().is_some()
-            && events
-                .iter()
-                .any(|event| matches!(event, Event::UsageRecorded { .. }))
+        if events
+            .iter()
+            .any(|event| matches!(event, Event::UsageRecorded { .. }))
         {
             let mut preview = self.extension_boundary_snapshot();
             for event in events {
@@ -4182,11 +4181,13 @@ impl Session {
         };
         if matches!(
             &record.event,
-            Event::ToolStarted {
-                tool_execution: Some(_),
-                ..
-            }
+            Event::UsageRecorded { .. }
+                | Event::ToolStarted {
+                    tool_execution: Some(_),
+                    ..
+                }
         ) {
+            // These events must remain exportable even when the active store has no limit.
             let limit = self
                 .store
                 .encoded_record_limit()
@@ -4199,17 +4200,6 @@ impl Session {
             {
                 return Err(Error::Session("journal record exceeds size limit".into()));
             }
-        }
-        // An oversized extension payload is a validation error. The append
-        // must fail before entering the store's ambiguous write-error path.
-        if matches!(&record.event, Event::UsageRecorded { .. })
-            && let Some(limit) = self.store.encoded_record_limit()
-            && encode_record(&record, metadata.as_ref())?
-                .len()
-                .saturating_add(1)
-                > limit
-        {
-            return Err(Error::Session("journal record exceeds size limit".into()));
         }
         // Reject an oversized metadata record before a store write is attempted;
         // this is a deterministic validation failure, not an ambiguous I/O error.

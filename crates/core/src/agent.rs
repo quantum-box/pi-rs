@@ -9486,8 +9486,12 @@ pub(crate) fn queue_input(
         AgentInput::Enqueue { message, reply } => {
             return reply_to_control(queue_message(session, message, observer), reply);
         }
-        AgentInput::AppendUsage { record, reply } => {
+        AgentInput::AppendUsage { record, run, reply } => {
             if reply.is_closed() {
+                return Ok(());
+            }
+            if run.is_cancelled() {
+                let _ = reply.send(Err(Error::Cancelled));
                 return Ok(());
             }
             let result = CallbackWrite::Usage(Box::new(record)).persist(session, observer, false);
@@ -14043,6 +14047,15 @@ mod tree_tests {
         );
         assert_eq!(session.head(), head);
         assert_eq!(std::fs::read(&path).unwrap(), original);
+
+        let mut memory = Session::with_store(crate::MemoryStore::default()).unwrap();
+        let memory_head = memory.head();
+        assert!(memory.append_usage(command_usage(Some(oversized))).is_err());
+        assert_eq!(memory.head(), memory_head);
+        memory.append_usage(command_usage(None)).unwrap();
+        memory
+            .export_jsonl(&directory.path().join("export.jsonl"))
+            .unwrap();
 
         session.append_usage(command_usage(None)).unwrap();
         agent
