@@ -1082,6 +1082,7 @@ impl Agent<'_> {
             succeeded: result.is_ok(),
             error: error.as_deref(),
         });
+        // A run-wide abort leaves any callback-triggered work queued.
         while !cancel.is_cancelled()
             && ensure_settled(session.operations()).is_ok()
             && !(result.is_err() && resumable_compaction_run(session).is_some())
@@ -1222,7 +1223,7 @@ impl Agent<'_> {
         let lifecycle = crate::lifecycle::enabled(self.registry);
         if let Some(RecoveredBoundary::Stop(result)) = recovered {
             *settlement = self
-                .finish_run(session, run_id, &result, lifecycle, true, observer)
+                .finish_run(session, run_id, &result, lifecycle, true, None, observer)
                 .await?
                 .filter(|_| session.ensure_settled().is_ok());
             return result;
@@ -1476,18 +1477,25 @@ impl Agent<'_> {
                     &result,
                     lifecycle && !preflight_failed,
                     ended,
+                    Some(cancel),
                     observer,
                 )
                 .await;
-            // A poisoned journal can also reject the final run marker. Keep
-            // the original preparation error that caused the failure.
-            if !preflight_failed {
-                *settlement = finish?.filter(|_| settled);
-            }
+            let finished = if preflight_failed {
+                // Preserve the preparation error if the final write fails. A
+                // recorded run can still settle after an abort before dispatch.
+                finish.unwrap_or_default().filter(|settlement| {
+                    settlement.aborted && matches!(&result, Err(Error::Cancelled))
+                })
+            } else {
+                finish?
+            };
+            *settlement = finished.filter(|_| settled);
             return result;
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn finish_run(
         &self,
         session: &mut Session,
@@ -1495,6 +1503,7 @@ impl Agent<'_> {
         result: &Result<String>,
         lifecycle: bool,
         ended: bool,
+        run_cancellation: Option<&CancellationToken>,
         observer: &mut Observer<'_>,
     ) -> Result<Option<crate::RunSettlement>> {
         let state = run_state(result);
@@ -1502,7 +1511,7 @@ impl Agent<'_> {
             state,
             RunState::Completed | RunState::Cancelled | RunState::Failed
         );
-        let aborted = state == RunState::Cancelled;
+        let cancelled = state == RunState::Cancelled;
         commit(
             session,
             Event::Run {
@@ -1511,23 +1520,24 @@ impl Agent<'_> {
             },
             observer,
         )?;
-        if lifecycle {
-            if !ended {
-                self.notify_agent_end(session, run_id, state, observer)
-                    .await?;
-            }
-            if terminal {
-                session.run_status.settle();
-                let _ = AGENT_ACTIVITY_CALLBACK.try_with(|callback| callback(false));
-                crate::lifecycle::notify_idle_with_host(
-                    self.registry,
-                    session,
-                    crate::LifecycleEvent::AgentSettled { aborted },
-                    self.limits.model_timeout,
-                    observer,
-                )
+        if lifecycle && !ended {
+            self.notify_agent_end(session, run_id, state, observer)
                 .await?;
-            }
+        }
+        // Read the run token before entering the idle hook. Backoff uses its own
+        // token, while a recovered boundary carries the saved abort in its result.
+        let aborted = run_cancellation.map_or(cancelled, CancellationToken::is_cancelled);
+        if lifecycle && terminal {
+            session.run_status.settle();
+            let _ = AGENT_ACTIVITY_CALLBACK.try_with(|callback| callback(false));
+            crate::lifecycle::notify_idle_with_host(
+                self.registry,
+                session,
+                crate::LifecycleEvent::AgentSettled { aborted: cancelled },
+                self.limits.model_timeout,
+                observer,
+            )
+            .await?;
         }
         Ok(terminal.then_some(crate::RunSettlement { run_id, aborted }))
     }

@@ -769,24 +769,29 @@ nested prompts.
 Call `AgentSession::subscribe_run_settlement()` before starting work to receive
 live `RunSettlement` notifications for this owned SDK session. This is the Rust
 SDK's `agent_settled` event. Each notification carries a `run_id` that matches
-`SessionEvent::RunStarted` and an `aborted` flag. An ordinary terminal failure
-has `aborted: false`.
+`SessionEvent::RunStarted`. The `aborted` flag records a run-wide abort. For a
+recorded run, `abort()` during `before_agent_start` can settle it with
+`aborted: true` before model dispatch. Calling `abort_retry()` on its own stops
+the retry wait and the prompt still returns `Error::Cancelled`. Its settlement
+has `aborted: false`, as does an ordinary terminal failure.
 
 Publication follows the run's terminal journal record and settled extension
 callbacks. Automatic retries, compaction, and continuations inside a run share
 one settlement. A settled callback can schedule a separate run. The first
 settlement is published before that run starts, and the triggered run has its
 own ID and settlement. A waiter registered while busy can remain pending until
-both runs finish. Use `SessionControl::wait_for_idle()` to wait for the SDK
-operation, including standalone compaction or tree navigation.
+both runs finish. After a run-wide abort, a trigger queued by a settled hook
+stays in the journal for a later SDK operation. The current waiter is released
+without starting that trigger. Use `SessionControl::wait_for_idle()` to wait
+for the SDK operation, including standalone compaction or tree navigation.
 
 A notification requires a run to reach its terminal boundary with its tool
-operations resolved. Preparation failures, unresolved work, and dropping a
-prompt future can still release idle waiters. The existing `subscribe()` stream
+operations resolved. A preparation error, unresolved work, or a dropped prompt
+future can still release idle waiters. The existing `subscribe()` stream
 continues to provide run records and diagnostics, including `RunEnded` and
 `RunFailed`. The settlement stream retains up to 32 events, reports lag, and
-closes with the session. It delivers future events only. Hosts that read both
-streams can correlate them by `run_id`.
+closes with the session. Hosts that read both streams can correlate future
+events by `run_id`.
 
 ## Compaction events
 

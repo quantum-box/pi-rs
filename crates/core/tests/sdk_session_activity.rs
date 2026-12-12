@@ -12,7 +12,7 @@ use std::{
 use futures_util::FutureExt;
 use pi_rs_core::{
     AgentBeforeSettle, AgentSession, BeforeAgentStartEvent, BeforeAgentStartResult,
-    BoundaryDecision, CompactionTokens, Error, Extension, ExtensionResult, ExtensionState,
+    BoundaryDecision, CompactionTokens, Error, Event, Extension, ExtensionResult, ExtensionState,
     ImageContent, LifecycleEvent, Limits, Message, MessageLifecycleEvent, Model, ModelEvent,
     ModelRequest, ModelStream, RetryEvent, RetrySettings, Session, SessionBuilder, SessionControl,
     SessionEvent, Usage,
@@ -639,7 +639,7 @@ async fn status_tracks_the_run_through_the_settled_boundary() {
 }
 
 #[tokio::test]
-async fn abort_during_preparation_does_not_publish_run_settlement() {
+async fn abort_during_before_agent_start_settles_without_dispatching() {
     let extension = Arc::new(BoundaryFixture::default());
     let mut session = SessionBuilder::new(Arc::new(FixtureModel::default()), "fixture")
         .extension(extension.clone())
@@ -650,24 +650,34 @@ async fn abort_during_preparation_does_not_publish_run_settlement() {
     assert!(extension.control.set(control.clone()).is_ok());
     let mut events = session.subscribe();
     let mut settlements = session.subscribe_run_settlement();
-    let prompt = session.prompt("abort before starting");
-    tokio::pin!(prompt);
+    let mut prompt = Box::pin(session.prompt("abort before starting"));
     extension.preparation.wait(prompt.as_mut()).await;
+    let mut wait = Box::pin(control.wait_for_idle());
+    assert!(futures_util::poll!(wait.as_mut()).is_pending());
+    assert_eq!(settlements.try_recv(), Err(TryRecvError::Empty));
     control.abort();
     extension.preparation.release.notify_one();
-    assert!(matches!(
-        timeout(TIMEOUT, prompt).await.unwrap(),
-        Err(Error::Cancelled)
-    ));
-    assert!(
-        std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
-            event,
-            SessionEvent::RunEnded {
-                succeeded: false,
-                ..
-            }
-        ))
-    );
+    let (result, settlement) = timeout(TIMEOUT, async {
+        tokio::join!(prompt, async {
+            wait.await.unwrap();
+            settlements.try_recv().unwrap()
+        })
+    })
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(Error::Cancelled)));
+    assert!(settlement.aborted);
+    assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
+        matches!(event, SessionEvent::RunEnded { run_id, succeeded: false }
+            if run_id == settlement.run_id)
+    }));
     assert_eq!(settlements.try_recv(), Err(TryRecvError::Empty));
-    assert!(control.wait_for_idle().now_or_never().unwrap().is_ok());
+    assert!(
+        !session
+            .journal()
+            .unwrap()
+            .records()
+            .iter()
+            .any(|record| { matches!(record.event, Event::ModelRequested { .. }) })
+    );
 }

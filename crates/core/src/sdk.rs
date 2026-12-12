@@ -66,7 +66,7 @@ pub enum SessionEvent {
 pub struct RunSettlement {
     /// The ID reported by [`SessionEvent::RunStarted`].
     pub run_id: Uuid,
-    /// Whether the run reached its terminal boundary through cancellation.
+    /// Whether a run-wide abort was requested before settlement.
     pub aborted: bool,
 }
 
@@ -3234,7 +3234,8 @@ impl AgentSession {
     /// Subscribe to future `agent_settled` notifications for SDK-owned runs.
     ///
     /// A run publishes after its settled lifecycle callbacks, before a separate
-    /// run triggered by those callbacks starts. A busy idle waiter is released
+    /// run triggered by those callbacks starts. A run-wide abort preserves
+    /// queued triggers for a later operation. A busy idle waiter is released
     /// when its SDK operation finishes, which may include additional runs.
     /// The stream retains up to 32 notifications, reports lag, and closes when
     /// the session closes. Subscribe before starting work to observe its settlement.
@@ -18070,6 +18071,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn aborted_run_leaves_its_settled_hook_trigger_queued() {
+        let mut session = SessionBuilder::new(Arc::new(WaitingModel), "fixture")
+            .extension(Arc::new(TriggerFromLifecycle {
+                settled: true,
+                fired: std::sync::atomic::AtomicBool::new(false),
+            }))
+            .unwrap()
+            .in_memory()
+            .unwrap();
+        let control = session.controls();
+        let mut events = session.subscribe();
+        let mut settlements = session.subscribe_run_settlement();
+        let prompt_id = Uuid::new_v4();
+        let (result, settlement) =
+            platform_time::timeout(std::time::Duration::from_secs(3), async {
+                tokio::join!(
+                    session.run(Some("user".into()), prompt_id, &mut |_| {}),
+                    async {
+                        while !matches!(events.recv().await.unwrap(), SessionEvent::Request(_)) {}
+                        let mut wait = std::pin::pin!(control.wait_for_idle());
+                        assert!(futures_util::poll!(wait.as_mut()).is_pending());
+                        control.abort();
+                        wait.await.unwrap();
+                        settlements.try_recv().unwrap()
+                    }
+                )
+            })
+            .await
+            .expect("aborting the prompt must finish with its trigger still queued");
+        assert!(matches!(result, Err(Error::Cancelled)));
+        assert_eq!(
+            settlement,
+            RunSettlement {
+                run_id: prompt_id,
+                aborted: true
+            }
+        );
+        assert_eq!(
+            settlements.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        );
+        assert!(control.is_idle().unwrap());
+        let journal = session.journal().unwrap();
+        let trigger_id = journal
+            .pending_custom_trigger()
+            .expect("settled hook queued a trigger");
+        assert_ne!(trigger_id, prompt_id);
+        assert_eq!(journal.queued_custom_messages().len(), 1);
+        assert!(!journal.records().iter().any(|record| {
+            record.run_id == Some(trigger_id)
+                || matches!(record.event, crate::Event::CustomMessageDelivered { id, .. } if id == trigger_id)
+        }));
+    }
+
+    #[tokio::test]
     async fn interrupted_trigger_handoff_resumes_same_run_without_duplicate_delivery() {
         for phase in 0..4 {
             let id = Uuid::new_v4();
@@ -19389,6 +19445,7 @@ mod tests {
         assert!(control.retry_settings().unwrap().enabled);
 
         let mut events = session.subscribe();
+        let mut settlements = session.subscribe_run_settlement();
         let (result, ()) = platform_time::timeout(std::time::Duration::from_secs(3), async {
             tokio::join!(session.prompt("retry from the host"), async {
                 loop {
@@ -19423,6 +19480,16 @@ mod tests {
         .await
         .expect("the host should cancel the backoff");
         assert!(matches!(result, Err(Error::Cancelled)));
+        let settlement = settlements.try_recv().unwrap();
+        assert!(!settlement.aborted);
+        assert_eq!(
+            settlements.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        );
+        assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
+            matches!(event, SessionEvent::RunEnded { run_id, succeeded: false }
+                if run_id == settlement.run_id)
+        }));
         assert_eq!(control.retry_attempt().unwrap(), 0);
         assert!(!control.is_retrying().unwrap());
         assert_eq!(model.0.load(Ordering::SeqCst), 1);

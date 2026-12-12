@@ -1112,6 +1112,21 @@ share the terminal notification. The subscription is separate from the legacy
 resolved tool operations. The idle waiter also covers standalone operations
 and the release of abandoned futures. Hosts using the Browser or Tauri
 fixtures can expose settlement through their own adapter.
+
+A run-wide `abort()` during `before_agent_start` publishes an aborted
+settlement for a recorded SDK run. Rust preserves cancellation of the pending
+hook and stops before dispatching a model request. Cancelling only the backoff
+with `abort_retry()` produces `aborted: false` on the SDK settlement stream.
+The prompt still returns `Error::Cancelled`, and the existing extension and
+RPC notifications keep their native cancellation reporting.
+[Pi startup abort](https://github.com/earendil-works/pi/blob/c37506648fd2a4327296e577ec7b4fd19d173840/packages/coding-agent/src/core/agent-session.ts#L1190-L1194),
+[Pi retry abort](https://github.com/earendil-works/pi/blob/c37506648fd2a4327296e577ec7b4fd19d173840/packages/coding-agent/src/core/agent-session.ts#L4054-L4059).
+
+Pi processes actions deferred by settled handlers after publishing settlement,
+including after an abort. The owned Rust SDK keeps its current operation
+cancelled and retains triggers in the journal for a later operation. The
+aborted run publishes its settlement before the idle waiter is released, with
+its queued triggers still pending.
 [Pi settlement dispatch](https://github.com/earendil-works/pi/blob/c37506648fd2a4327296e577ec7b4fd19d173840/packages/coding-agent/src/core/agent-session.ts#L1166-L1188)
 
 ### SDK compaction events
