@@ -298,6 +298,10 @@ mod tests {
             }
         }
 
+        fn script_output_schema(&self) -> Option<Arc<serde_json::Value>> {
+            Some(Arc::new(serde_json::json!({"type":"string"})))
+        }
+
         async fn invoke(
             &self,
             _: serde_json::Value,
@@ -318,6 +322,58 @@ mod tests {
                 .unwrap();
             pi_rs_core::Outcome::Succeeded("final".into())
         }
+    }
+
+    #[tauri::command]
+    async fn tool_inventory(
+        state: tauri::State<'_, AppState>,
+    ) -> Result<serde_json::Value, String> {
+        let session = state.session.lock().await;
+        let session = session.as_ref().ok_or("session closed")?;
+        let schemas = session
+            .script_output_schemas()
+            .into_iter()
+            .map(|(name, schema)| (name, Arc::unwrap_or_clone(schema)))
+            .collect::<serde_json::Map<_, _>>();
+        Ok(serde_json::json!({
+            "active": session.active_tool_names(),
+            "callable": session.callable_tool_names(),
+            "outputSchemas": schemas,
+        }))
+    }
+
+    #[test]
+    fn mock_ipc_reads_programmatic_tools_without_advertising_them() {
+        let mut session = SessionBuilder::new(Arc::new(ProgressFixture), "fixture")
+            .extension(Arc::new(ProgressFixture))
+            .unwrap()
+            .in_memory()
+            .unwrap();
+        session.set_active_tools([]).unwrap();
+        let app = tauri::test::mock_builder()
+            .manage(session_state_from_session(session))
+            .invoke_handler(tauri::generate_handler![tool_inventory, commands::close])
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let invoke = |command| {
+            tauri::test::get_ipc_response(&webview, request(command, serde_json::json!({})))
+        };
+        assert_eq!(
+            invoke("tool_inventory")
+                .unwrap()
+                .deserialize::<serde_json::Value>()
+                .unwrap(),
+            serde_json::json!({
+                "active": [],
+                "callable": ["preview"],
+                "outputSchemas": {"preview": {"type":"string"}},
+            })
+        );
+        invoke("close").unwrap();
+        assert_eq!(invoke("tool_inventory").unwrap_err(), "session closed");
     }
 
     #[test]

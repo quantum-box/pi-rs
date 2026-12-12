@@ -115,11 +115,66 @@ struct Conversation {
     history_pending_answers: HashSet<Uuid>,
     history_assistant_messages: HashSet<Uuid>,
     history_tool_invocations: HashSet<Uuid>,
+    copy_request: Option<CopyRequest>,
+}
+
+struct CopyRequest {
+    id: Uuid,
+    flash_confirmation: bool,
+}
+
+impl CopyRequest {
+    fn apply(
+        self,
+        view: &mut View,
+        mode: Option<TuiMode>,
+        event: &Value,
+        copy: impl FnOnce(&str) -> Result<()>,
+    ) {
+        if event["success"] != true {
+            view.append(
+                event["error"]
+                    .as_str()
+                    .unwrap_or("Could not retrieve the last assistant message"),
+            );
+            return;
+        }
+        let Some(text) = event["data"]["text"]
+            .as_str()
+            .filter(|text| !text.is_empty())
+        else {
+            view.append("No agent messages to copy yet.");
+            return;
+        };
+        match copy(text) {
+            Ok(()) if self.flash_confirmation && mode != Some(TuiMode::Regular) => {
+                view.flash = Some(("Copied!".into(), Instant::now()));
+            }
+            Ok(()) => view.show_status(mode, "Copied last agent message to clipboard".into()),
+            Err(error) => view.append(&error.to_string()),
+        }
+    }
 }
 
 impl Conversation {
     fn busy(&self) -> bool {
         self.active || !self.submissions.is_empty()
+    }
+
+    fn request_copy(&mut self, worker: &mut Companion, flash_confirmation: bool) -> Result<()> {
+        let id = Uuid::new_v4();
+        worker.send(json!({"type":"get_last_assistant_text","id":id}))?;
+        self.copy_request = Some(CopyRequest {
+            id,
+            flash_confirmation,
+        });
+        Ok(())
+    }
+
+    fn copy_selection(&mut self, view: &mut View, text: &str) {
+        // A newer clipboard action supersedes any pending assistant response.
+        self.copy_request = None;
+        view.copy_selected_text(text);
     }
 
     fn event(&mut self, view: &mut View, args: &mut Cli, event: Value) {
@@ -155,6 +210,7 @@ impl Conversation {
                 .and_then(|value| Uuid::parse_str(value).ok())
             && self.history_pending_answers.remove(&id)
         {
+            view.clear_streaming_markdown_cache();
             view.streaming.clear();
             return;
         }
@@ -166,6 +222,7 @@ impl Conversation {
                 .and_then(|value| Uuid::parse_str(value).ok())
             && self.history_assistant_messages.remove(&id)
         {
+            view.clear_streaming_markdown_cache();
             view.streaming.clear();
             return;
         }
@@ -181,15 +238,20 @@ impl Conversation {
                     .is_some_and(|id| self.history_tool_invocations.contains(&id))
             })
         {
+            view.clear_streaming_markdown_cache();
             view.streaming.clear();
             return;
         }
         match event["type"].as_str() {
             Some("response") => {
-                let pending = event["id"]
-                    .as_str()
-                    .and_then(|id| Uuid::parse_str(id).ok())
-                    .and_then(|id| self.submissions.remove(&id));
+                let id = event["id"].as_str().and_then(|id| Uuid::parse_str(id).ok());
+                if event["command"] == "get_last_assistant_text" {
+                    if let Some(request) = self.copy_request.take_if(|copy| Some(copy.id) == id) {
+                        request.apply(view, args.tui_mode, &event, sessions::copy_text);
+                    }
+                    return;
+                }
+                let pending = id.and_then(|id| self.submissions.remove(&id));
                 if event["success"] != true {
                     if event["command"] == "get_messages" {
                         self.finish_history(view, args, None, None);
@@ -203,12 +265,18 @@ impl Conversation {
                 match event["command"].as_str() {
                     Some("get_state") => {
                         self.active = event["data"]["isStreaming"] == true;
+                        view.durable_retry_deadline_ms =
+                            event["data"]["durableModelRetry"]["at"].as_u64();
                         if let Some(model) = event["data"]["model"]["id"].as_str() {
                             args.model = model.to_owned();
                         }
                         if let Some(session) = event["data"]["sessionId"].as_str()
                             && view.session_name.as_deref() != Some(session)
                         {
+                            view.clear_streaming_markdown_cache();
+                            if view.session_name.is_some() {
+                                self.copy_request = None;
+                            }
                             view.session_name = Some(session.to_owned());
                             append_session_reference(view);
                         }
@@ -287,7 +355,13 @@ impl Conversation {
                 }
             }
             Some("agent_start") => self.active = true,
-            Some("agent_end") => self.active = false,
+            Some("agent_end") => {
+                self.active = false;
+                view.durable_retry_deadline_ms = None;
+            }
+            Some("durable_model_retry") => {
+                view.durable_retry_deadline_ms = event["window"]["at"].as_u64();
+            }
             Some("tool_execution_start") => {
                 show_tool(view, &event["durableInvocation"], &Value::Null);
             }
@@ -299,10 +373,18 @@ impl Conversation {
                 append_message(view, &event["message"]);
                 view.viewport.follow();
             }
+            Some("message_start") if event["message"]["role"] == "assistant" => {
+                view.clear_streaming_markdown_cache();
+            }
             Some("message_update") if event["message"]["role"] == "assistant" => {
-                view.streaming = message_text(&event["message"]);
+                let text = message_text(&event["message"]);
+                if !text.starts_with(&view.streaming) {
+                    view.assistant_markdown_cache.get_mut().clear();
+                }
+                view.streaming = text;
             }
             Some("message_end") if event["message"]["role"] == "assistant" => {
+                view.clear_streaming_markdown_cache();
                 view.streaming.clear();
                 append_message(view, &event["message"]);
                 if let Some(error) = event["message"]["errorMessage"].as_str() {
@@ -339,6 +421,7 @@ impl Conversation {
                 )
                 && sequence <= watermark
             {
+                view.clear_streaming_markdown_cache();
                 view.streaming.clear();
                 continue;
             }
@@ -682,6 +765,7 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
     let mut deferred_input = VecDeque::new();
     let mut dirty = true;
     let mut last_theme_check = Instant::now();
+    let mut last_retry_seconds = None;
     let outcome = (|| -> Result<()> {
         loop {
             loop {
@@ -697,7 +781,12 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                 }
                 dirty = true;
             }
+            dirty |= view.expire_flash();
             dirty |= view.poll_clipboard();
+            // The companion reports changes to the window, not each tick.
+            let retry_seconds = view.durable_retry_seconds();
+            dirty |= retry_seconds != last_retry_seconds;
+            last_retry_seconds = retry_seconds;
             if last_theme_check.elapsed() >= Duration::from_millis(500) {
                 dirty |= poll_theme(&mut watcher, &mut theme, &mut view);
                 last_theme_check = Instant::now();
@@ -738,7 +827,7 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                         continue;
                     }
                     if copy_selection_if_requested(&mut view, &args, &keys, key, |view, text| {
-                        view.copy_selected_text(text)
+                        conversation.copy_selection(view, text)
                     }) {
                         continue;
                     }
@@ -757,6 +846,7 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                     }
                     match action {
                         "app.exit" => return Ok(()),
+                        "app.message.copy" => conversation.request_copy(&mut worker, true)?,
                         "app.clear" => {
                             view.editor.take();
                             view.draft_images.clear();
@@ -770,6 +860,13 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                             worker.send(json!({"type":"abort","restoreQueue":true}))?;
                         }
                         "tui.input.submit" if view.editor.continued_line() => {}
+                        "tui.input.submit"
+                            if view.editor.text.trim() == "/copy"
+                                && view.draft_images.is_empty() =>
+                        {
+                            view.editor.take();
+                            conversation.request_copy(&mut worker, false)?;
+                        }
                         "tui.input.submit" | "app.message.followUp" => {
                             conversation.submit(
                                 &mut view,
@@ -791,7 +888,9 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                 Some(InputEvent::Event(Event::Mouse(mouse)))
                     if args.tui_mode != Some(TuiMode::Regular) =>
                 {
-                    dirty = view.fullscreen_mouse(mouse, &args);
+                    dirty = view.fullscreen_mouse_with_copy(mouse, &args, |view, text| {
+                        conversation.copy_selection(view, text)
+                    });
                 }
                 Some(InputEvent::Event(Event::Paste(text))) => view.paste_editor_text(&text),
                 Some(InputEvent::Event(Event::Resize(_, _))) => {
@@ -854,6 +953,97 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn assistant_copy_confirms_in_the_visible_terminal_region() {
+        let event = json!({"success":true,"data":{"text":"answer"}});
+        for (mode, shortcut, flash) in [
+            (TuiMode::Regular, true, false),
+            (TuiMode::Regular, false, false),
+            (TuiMode::Fullscreen, true, true),
+            (TuiMode::Fullscreen, false, false),
+        ] {
+            let mut view = View::default();
+            view.editor.type_character('x');
+            let request = CopyRequest {
+                id: Uuid::new_v4(),
+                flash_confirmation: shortcut,
+            };
+            request.apply(&mut view, Some(mode), &event, |text| {
+                assert_eq!(text, "answer");
+                Ok(())
+            });
+            assert_eq!(view.editor.text, "x");
+            if flash {
+                assert!(view.lines.is_empty());
+                let (message, at) = view.flash.as_mut().unwrap();
+                assert_eq!(message, "Copied!");
+                *at = Instant::now() - Duration::from_secs(3);
+                assert!(view.expire_flash());
+                assert!(view.flash.is_none());
+                assert!(!view.expire_flash());
+            } else {
+                assert!(view.flash.is_none());
+                assert!(matches!(
+                    view.lines.as_slice(),
+                    [Entry::Status(text)] if text == "Copied last agent message to clipboard"
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn last_assistant_copy_requires_the_current_request_and_session() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View::default();
+        let mut conversation = Conversation::default();
+        let id = Uuid::new_v4();
+        let request = || CopyRequest {
+            id,
+            flash_confirmation: true,
+        };
+        let failure = |id: Uuid| {
+            json!({"type":"response","command":"get_last_assistant_text","id":id,
+                "success":false,"error":"Copy request failed"})
+        };
+        conversation.copy_request = Some(request());
+        conversation.event(&mut view, &mut args, failure(Uuid::new_v4()));
+        assert!(conversation.copy_request.is_some());
+        assert!(view.lines.is_empty());
+
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"response","command":"get_last_assistant_text","id":id,
+                "success":true,"data":{"text":null}}),
+        );
+        assert!(conversation.copy_request.is_none());
+        assert!(view.lines.iter().any(
+            |entry| matches!(entry, Entry::Notice(text) if text == "No agent messages to copy yet.")
+        ));
+
+        conversation.copy_request = Some(request());
+        conversation.event(&mut view, &mut args, failure(id));
+        assert!(conversation.copy_request.is_none());
+        assert!(
+            view.lines
+                .iter()
+                .any(|entry| matches!(entry, Entry::Notice(text) if text == "Copy request failed"))
+        );
+
+        conversation.copy_request = Some(request());
+        view.session_name = Some(Uuid::new_v4().to_string());
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"response","command":"get_state","success":true,
+                "data":{"sessionId":Uuid::new_v4()}}),
+        );
+        assert!(conversation.copy_request.is_none());
+        let displayed = view.lines.len();
+        conversation.event(&mut view, &mut args, failure(id));
+        assert_eq!(view.lines.len(), displayed);
+    }
 
     #[test]
     fn legacy_identical_history_and_live_input_are_both_retained() {
@@ -1157,6 +1347,66 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn retry_border_reserves_two_cells_for_a_single_regional_indicator() {
+        let theme = Theme::parse(include_str!("../../assets/themes/dark.json"), None).unwrap();
+        let mut view = View::default();
+        let status = "🇯";
+        assert_eq!(view.input_border(status, 4, &theme).spans[0].text, "🇯──");
+        view.durable_retry_deadline_ms = Some(1);
+        let border = view.input_border(status, 4, &theme);
+        assert_eq!(border.spans[0].text, status);
+        assert_eq!(border.spans[1].text, "──");
+    }
+
+    #[test]
+    fn retry_status_recovers_then_follows_live_events() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View::default();
+        let mut conversation = Conversation::default();
+        let keys = Keys::default();
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({
+                "type":"response", "command":"get_state", "success":true,
+                "data":{"isStreaming":true,"durableModelRetry":{"from":0,"at":1}}
+            }),
+        );
+        for mode in [TuiMode::Regular, TuiMode::Fullscreen] {
+            args.tui_mode = Some(mode);
+            let status = view.border_status(&args, conversation.busy(), Instant::now(), 80, &keys);
+            assert!(status.contains("再試行待ち 0s"), "{status}");
+            assert!(status.contains("Escで取消"), "{status}");
+            for palette in [
+                include_str!("../../assets/themes/dark.json"),
+                include_str!("../../assets/themes/light.json"),
+            ] {
+                let theme = Theme::parse(palette, None).unwrap();
+                let border = view.input_border(&status, 80, &theme);
+                assert_eq!(border.spans[0].color, theme.color("warning"));
+                assert_eq!(border.spans[1].color, theme.color("border"));
+            }
+        }
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"durable_model_retry","window":null}),
+        );
+        assert!(conversation.busy());
+        assert!(!view.working_phase().contains("再試行"));
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"durable_model_retry","window":{"from":2,"at":3}}),
+        );
+        assert_eq!(view.durable_retry_deadline_ms, Some(3));
+        conversation.event(&mut view, &mut args, json!({"type":"agent_end"}));
+        assert!(!conversation.busy());
+        assert_eq!(view.durable_retry_deadline_ms, None);
+        assert!(view.lines.is_empty());
     }
 
     #[test]

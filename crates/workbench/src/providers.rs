@@ -3,7 +3,7 @@ use futures_util::StreamExt;
 use std::collections::BTreeMap;
 
 use pi_rs::anthropic::Anthropic;
-use pi_rs::google::Google;
+use pi_rs::google::{AI_ULTRA_PROVIDER_ID, AI_ULTRA_PROVIDER_NAME, Google};
 use pi_rs::ollama::{ModelDetails, Ollama};
 use pi_rs::{CacheRetention, Error, Model, ModelRequest, ModelStream, Result};
 use reqwest::header::HeaderMap;
@@ -18,11 +18,13 @@ enum RequestAuth {
     Automatic,
     Bearer,
     HeaderBearer,
+    GoogleAiUltra,
 }
 
 impl RequestAuth {
     fn for_credential(credential: Option<&Credential>) -> Self {
         match credential {
+            Some(Credential::GoogleAiUltra) => Self::GoogleAiUltra,
             Some(Credential::Bearer(_)) => Self::HeaderBearer,
             Some(credential) if credential.is_bearer() => Self::Bearer,
             _ => Self::Automatic,
@@ -122,6 +124,26 @@ impl Provider {
         }
     }
 
+    pub fn google_ai_ultra() -> Self {
+        Self::Custom {
+            id: Arc::from(AI_ULTRA_PROVIDER_ID),
+            adapter: Adapter::GoogleInteractions,
+        }
+    }
+
+    pub fn is_google_ai_ultra(&self) -> bool {
+        self.id() == AI_ULTRA_PROVIDER_ID
+    }
+
+    pub fn check_google_ai_ultra_route(&self, adapter: Adapter, endpoint: &str) -> Result<()> {
+        if adapter != Adapter::GoogleInteractions || endpoint != self.default_endpoint() {
+            return Err(Error::Config(
+                "Google AI Ultra requires the official Google Interactions endpoint".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn api(&self) -> &'static str {
         self.adapter().api()
     }
@@ -151,6 +173,7 @@ impl Provider {
             "fireworks" => "Fireworks",
             "github-copilot" => "GitHub Copilot",
             "google" => "Google",
+            AI_ULTRA_PROVIDER_ID => AI_ULTRA_PROVIDER_NAME,
             "google-vertex" => "Google Vertex AI",
             "groq" => "Groq",
             "huggingface" => "Hugging Face",
@@ -208,6 +231,9 @@ impl Provider {
             Self::Bedrock => "",
             Self::Radius => super::radius_auth::DEFAULT_MODEL_ENDPOINT,
             Self::Custom { id, .. } => {
+                if self.is_google_ai_ultra() {
+                    return pi_rs::google::DEFAULT_ENDPOINT;
+                }
                 if id.as_ref() == "openai-chatgpt" {
                     return pi_rs::openai::DEFAULT_ENDPOINT;
                 }
@@ -274,6 +300,20 @@ impl Provider {
         auth: RequestAuth,
         radius_checked: bool,
     ) -> Result<Client> {
+        if self.is_google_ai_ultra() {
+            self.check_google_ai_ultra_route(adapter, endpoint)?;
+            let token = token
+                .filter(|_| auth == RequestAuth::GoogleAiUltra)
+                .ok_or_else(|| {
+                    Error::Config(
+                        "sign in with /login google-ai-ultra to use Google AI Ultra".into(),
+                    )
+                })?;
+            return Ok(Client::Google(Google::new_ai_ultra(
+                &token,
+                concat!("pi-rs/", env!("CARGO_PKG_VERSION")),
+            )?));
+        }
         let missing_key = || {
             Error::Config(match self {
                 Self::Anthropic => "set ANTHROPIC_API_KEY or pass --api-key".into(),
@@ -451,8 +491,19 @@ impl Deferred {
         self.estimator
             .get_or_init(|| {
                 let credential = (self.adapter != Adapter::Bedrock).then(|| "estimate".into());
-                self.provider
-                    .connect(self.adapter, &self.endpoint, credential, false)
+                let client = if self.provider.is_google_ai_ultra() {
+                    self.provider.connect_prechecked(
+                        self.adapter,
+                        &self.endpoint,
+                        credential,
+                        RequestAuth::GoogleAiUltra,
+                        false,
+                    )
+                } else {
+                    self.provider
+                        .connect(self.adapter, &self.endpoint, credential, false)
+                };
+                client
                     .and_then(|client| match &self.options {
                         Some((args, reported)) => client.with_model_options(args, *reported),
                         None => Ok(client),
@@ -607,6 +658,10 @@ impl Deferred {
     }
 
     async fn connect_at(&self, auth_path: &std::path::Path) -> Result<(Client, HeaderMap)> {
+        if self.provider.is_google_ai_ultra() {
+            self.provider
+                .check_google_ai_ultra_route(self.adapter, &self.endpoint)?;
+        }
         let mut endpoint = self.endpoint.clone();
         let token = match &self.credential {
             Some(Credential::BedrockProfile(_) | Credential::BedrockChain) => None,
@@ -639,6 +694,14 @@ impl Deferred {
                         .await?;
                 endpoint = super::copilot_auth::routed_endpoint(&endpoint, &credential)?;
                 Some(credential.access)
+            }
+            Some(Credential::GoogleAiUltra) if self.provider.is_google_ai_ultra() => {
+                Some(super::google_ai_ultra_auth::access(auth_path, false).await?)
+            }
+            Some(Credential::GoogleAiUltra) => {
+                return Err(Error::Config(
+                    "Google AI Ultra credentials require the Google AI Ultra provider".into(),
+                ));
             }
             Some(Credential::Kimi) if self.http_settings.is_some() => Some(
                 super::kimi_auth::access(

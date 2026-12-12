@@ -192,6 +192,11 @@ fn record_key(parent: Uuid, key: &str) -> Vec<u8> {
     format!("durable/keyed-child/{parent}/{hex}").into_bytes()
 }
 
+pub(crate) fn valid_key(key: &str) -> bool {
+    let positive_integer = !key.starts_with('0') && key.bytes().all(|b| b.is_ascii_digit());
+    !(key.is_empty() || key.contains('/') || key == "__proto__" || positive_integer)
+}
+
 /// Child IDs supplied on duplicate requests are candidates, not identity. The
 /// original ID wins. A successful return is linearized against parent closure.
 pub(crate) fn admit(
@@ -215,15 +220,11 @@ pub(crate) fn prepare(
     arguments: &Value,
     child: &Task,
 ) -> Result<Prepared, Error> {
-    let positive_integer = !key.starts_with('0') && key.bytes().all(|b| b.is_ascii_digit());
     let kind = child
         .kind()
         .filter(|s| !s.is_empty())
         .ok_or(Error::Invalid)?;
-    if key.is_empty()
-        || key.contains('/')
-        || key == "__proto__"
-        || positive_integer
+    if !valid_key(key)
         || tool.is_empty()
         || child.owner() != &TaskOwner::Task(parent.task.id())
         || child.id().is_nil()
@@ -322,15 +323,11 @@ pub(crate) fn prepare_staged_parent(
     key: &str,
     child: &Task,
 ) -> Result<crate::task_store::OwnedBatch, Error> {
-    let positive_integer = !key.starts_with('0') && key.bytes().all(|b| b.is_ascii_digit());
     let kind = child
         .kind()
         .filter(|s| !s.is_empty())
         .ok_or(Error::Invalid)?;
-    if key.is_empty()
-        || key.contains('/')
-        || key == "__proto__"
-        || positive_integer
+    if !valid_key(key)
         || child.owner() != &TaskOwner::Task(parent.id())
         || child.id().is_nil()
         || child.id() == parent.id()
@@ -535,14 +532,18 @@ mod tests {
                 .update(&current, |t| {
                     t.start()?;
                     t.wait(WaitFor::TypedSleep {
-                        until_millis: Some(if expired { 10 } else { 60_000 }),
+                        until_millis: Some(60_000),
                         signals: vec![token.key("a").unwrap()],
                     })
                 })
                 .unwrap();
             let mut docs = crate::document::TaskDocuments::new(&db, &p.task).unwrap();
+            // The conservative commit fence subtracts one millisecond. Stage
+            // just inside the deadline so the expired case is already fenced
+            // at commit, without depending on a sleep or writer scheduling.
+            let staged_at = if expired { 59_999 } else { 0 };
             assert!(matches!(
-                docs.signal_at(child.id(), &token, "a", json!(1), 0)
+                docs.signal_at(child.id(), &token, "a", json!(1), staged_at)
                     .unwrap(),
                 SignalResult::Delivered
             ));
@@ -554,7 +555,10 @@ mod tests {
             .unwrap();
             let tx = prepare_park_with_documents(&db, &p, cp("parked"), &["a"], docs).unwrap();
             if expired {
-                std::thread::sleep(std::time::Duration::from_millis(30));
+                assert!(tx.checks().iter().any(|check| {
+                    check.key == crate::task_store::key(child.id())
+                        && matches!(check.expected, Expected::VersionBefore(_, at) if at <= std::time::Instant::now())
+                }));
                 assert!(matches!(
                     tx.commit(&db),
                     Err(crate::document::Error::Store(
@@ -581,6 +585,7 @@ mod tests {
                         .is_some()
                 );
             }
+            // Probe the committed receipt independently with a fresh clock.
             let result = tasks
                 .deliver_signal_at(child.id(), &token, "a", json!(1), 0)
                 .unwrap();

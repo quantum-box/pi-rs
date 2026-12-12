@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::ffi::CStr;
 use std::mem::MaybeUninit;
 use std::ops::Range;
@@ -601,13 +602,19 @@ fn repair_bare_root_tab(
     let (header, content) = implicit_block(input.get(marker..)?)?;
     let start = marker + header.len() + 1;
     // With zero indentation, a leading blank line may not contain spaces.
-    if start + content.bytes().take_while(|byte| *byte == b'\n').count() != tab
-        || !is_bare_root_header(input.get(..start)?, marker)
-    {
+    if start + content.bytes().take_while(|byte| *byte == b'\n').count() != tab {
         return None;
     }
-
-    lift_bare_root(input, source, marker, start)
+    let node = bare_root_block(input.get(..start)?)?;
+    if node.0.start_mark.index as usize > marker || node.0.end_mark.index as usize != start {
+        return None;
+    }
+    // SAFETY: bare_root_block returned a scalar event. Its tag remains live.
+    let allow_non_breaks = unsafe {
+        let tag = node.0.data.scalar.tag;
+        tag.is_null() || CStr::from_ptr(tag.cast()).to_bytes() == b"tag:yaml.org,2002:str"
+    };
+    lift_bare_root(input, source, marker, start, allow_non_breaks)
 }
 
 fn repair_bare_root_text(input: &str, source: &str) -> Option<(String, String)> {
@@ -659,7 +666,7 @@ fn repair_bare_root_text(input: &str, source: &str) -> Option<(String, String)> 
     {
         return None;
     }
-    lift_bare_root(input, source, marker, start)
+    lift_bare_root(input, source, marker, start, false)
 }
 
 fn lift_bare_root(
@@ -667,14 +674,19 @@ fn lift_bare_root(
     source: &str,
     marker: usize,
     start: usize,
+    allow_non_breaks: bool,
 ) -> Option<(String, String)> {
     let mut end = start;
+    let mut has_non_breaks = false;
     for line in input.get(start..)?.split_inclusive('\n') {
         if document_boundary(line) {
             break;
         }
         if line.contains(['\u{0085}', '\u{2028}', '\u{2029}']) {
-            return None;
+            if !allow_non_breaks {
+                return None;
+            }
+            has_non_breaks = true;
         }
         end += line.len();
     }
@@ -685,8 +697,24 @@ fn lift_bare_root(
     {
         return None;
     }
+    let validation = if has_non_breaks {
+        // YAML 1.2 treats these as content, while libyaml treats them as
+        // breaks. Replace them only in the validation copy of this verified
+        // bare root string. The scalar has no metadata keys. The replacements
+        // have the same byte width and leave the real trailer and all other
+        // characters visible to the whole-document parser.
+        let mut validation = input.to_owned();
+        let payload = input
+            .get(start..end)?
+            .replace('\u{0085}', "xx")
+            .replace(['\u{2028}', '\u{2029}'], "xxx");
+        validation.replace_range(start..end, &payload);
+        Cow::Owned(validation)
+    } else {
+        Cow::Borrowed(input)
+    };
     Some((
-        lift_whitespace(input, marker, start..end, end, 0, None)?.0,
+        lift_whitespace(&validation, marker, start..end, end, 0, None)?.0,
         lift_whitespace(source, marker, start..shared, shared, 0, None)?.0,
     ))
 }
@@ -695,12 +723,6 @@ fn document_boundary(line: &str) -> bool {
     line.strip_prefix("...")
         .or_else(|| line.strip_prefix("---"))
         .is_some_and(|tail| tail.is_empty() || tail.starts_with([' ', '\t', '\n']))
-}
-
-fn is_bare_root_header(input: &str, marker: usize) -> bool {
-    bare_root_block(input).is_some_and(|node| {
-        node.0.start_mark.index as usize <= marker && node.0.end_mark.index as usize == input.len()
-    })
 }
 
 fn bare_root_block(input: &str) -> Option<Event> {
