@@ -33,12 +33,23 @@ fn main() {
     ).expect("write probe manifest");
     std::fs::copy(PROBE, project.join("src/main.rs")).expect("copy probe source");
     let mut cargo = Command::new(std::env::var_os("CARGO").expect("CARGO"));
-    if !native {
+    if native {
+        // Keep the native compiler and linker flags, but always build a
+        // normal unwinding libtest even if the outer build uses panic=abort.
+        let mut flags = std::env::var_os("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
+        if !flags.is_empty() {
+            flags.push("\x1f");
+        }
+        flags.push("-Cpanic=unwind");
+        cargo.env("CARGO_ENCODED_RUSTFLAGS", flags);
+    } else {
         // Cargo exports the outer target's effective rustflags to build scripts.
-        // Let nested Cargo resolve flags for its own (host) target.
+        // Let nested Cargo resolve flags and the linker for its own host target.
         cargo
             .env_remove("CARGO_ENCODED_RUSTFLAGS")
-            .env_remove("RUSTFLAGS");
+            .env_remove("CARGO_BUILD_RUSTFLAGS")
+            .env_remove("RUSTFLAGS")
+            .env_remove("RUSTC_LINKER");
     }
     // Cargo exposes the effective target linker to build scripts, including
     // values supplied through its --config command-line option.
@@ -51,6 +62,7 @@ fn main() {
         );
         cargo.env(key, linker);
     }
+    let build_dir = project.join("target");
     cargo
         .args([
             "test",
@@ -62,7 +74,9 @@ fn main() {
         .arg(project.join("Cargo.toml"))
         .arg("--target")
         .arg(&host)
-        .env("CARGO_TARGET_DIR", project.join("target"));
+        // Keep the nested Cargo invocation off the outer Cargo's build locks.
+        .env("CARGO_TARGET_DIR", &build_dir)
+        .env("CARGO_BUILD_BUILD_DIR", &build_dir);
     let mut output = cargo.output().expect("build native libtest probe");
     // During cross builds Cargo exposes the target linker, but not host
     // linker settings supplied by --config. If the host has no usable default
@@ -75,7 +89,7 @@ fn main() {
                 .to_ascii_uppercase()
         );
         if std::env::var_os(&key).is_none()
-            && let Some(linker) = std::env::var_os("HOST_CC").or_else(|| std::env::var_os("CC"))
+            && let Some(linker) = std::env::var_os("HOST_CC")
         {
             cargo.env(key, linker);
             output = cargo.output().expect("retry native libtest probe");
