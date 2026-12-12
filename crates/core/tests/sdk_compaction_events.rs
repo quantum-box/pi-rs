@@ -198,6 +198,7 @@ async fn manual_preparation_failure_is_published_before_the_failure_callback_fin
         .in_memory()
         .unwrap();
     let mut events = session.subscribe_compaction();
+    let control = session.controls();
     let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         tokio::join!(session.summarize(0), async {
             assert!(matches!(
@@ -215,6 +216,7 @@ async fn manual_preparation_failure_is_published_before_the_failure_callback_fin
                 error_message: Some(message),
             } if message.contains("Nothing to compact"))
             );
+            assert!(!control.is_compacting().unwrap());
             release.notify_one();
         })
     })
@@ -682,7 +684,18 @@ async fn saved_retried_overflow_summary_recovers_with_follow_up_queued_during_ba
             );
         }
 
-        assert_eq!(session.resume().await.unwrap(), "response");
+        settlement.seen.store(false, Ordering::SeqCst);
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(session.resume(), async {
+                settlement.saved.notified().await;
+                assert!(control.is_compacting().unwrap());
+                settlement.release.notify_one();
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap(), "response");
+        assert!(!control.is_compacting().unwrap());
         assert_eq!(model.summary_attempts.load(Ordering::SeqCst), 2);
         let journal = session.journal().unwrap();
         let compacted = journal.records().iter().find(|record|
