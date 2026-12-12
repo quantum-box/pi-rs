@@ -18178,6 +18178,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn replay_with_a_queued_next_turn_and_idle_resume_skip_settlement() {
+        struct QueueOnReplay(AtomicUsize);
+        #[async_trait::async_trait]
+        impl Extension for QueueOnReplay {
+            fn id(&self) -> &str {
+                "queue-on-replay"
+            }
+            fn handles_lifecycle(&self) -> bool {
+                true
+            }
+            async fn lifecycle_with_host(
+                &self,
+                event: &crate::LifecycleEvent,
+                _: Option<&crate::ExtensionState>,
+                host: Arc<dyn crate::ToolHost>,
+            ) -> crate::ExtensionResult<()> {
+                if matches!(event, crate::LifecycleEvent::AgentStart { .. })
+                    && self.0.fetch_add(1, Ordering::SeqCst) == 1
+                {
+                    host.send_message(
+                        crate::CustomMessage {
+                            custom_type: "later".into(),
+                            content: crate::ContextContent::Text("next turn".into()),
+                            display: false,
+                            details: None,
+                        },
+                        crate::CustomMessageDelivery::NextTurn,
+                    )
+                    .await?;
+                }
+                Ok(())
+            }
+        }
+
+        let model = Arc::new(EchoModel(AtomicUsize::new(0)));
+        let mut session = SessionBuilder::new(model.clone(), "fixture")
+            .extension(Arc::new(QueueOnReplay(AtomicUsize::new(0))))
+            .unwrap()
+            .in_memory()
+            .unwrap();
+        let mut settlements = session.subscribe_run_settlement();
+        let mut observe = |_: Notification<'_>| {};
+        let id = Uuid::new_v4();
+        session
+            .run(Some("first".into()), id, &mut observe)
+            .await
+            .unwrap();
+        assert_eq!(settlements.try_recv().unwrap().run_id, id);
+        assert_eq!(
+            session.run(None, id, &mut observe).await.unwrap(),
+            "answer 1"
+        );
+        assert_eq!(session.journal().unwrap().queued_custom_messages().len(), 1);
+        assert_eq!(
+            settlements.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        );
+        assert_eq!(session.resume().await.unwrap(), "answer 1");
+        assert_eq!(
+            settlements.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        );
+        assert_eq!(model.0.load(Ordering::SeqCst), 1);
+
+        assert_eq!(session.prompt("second").await.unwrap(), "answer 2");
+        assert_ne!(settlements.try_recv().unwrap().run_id, id);
+        assert_eq!(
+            settlements.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        );
+        assert!(
+            session
+                .journal()
+                .unwrap()
+                .queued_custom_messages()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
     async fn aborted_undelivered_trigger_settles_only_after_restart() {
         struct BlockPreflight(tokio::sync::Notify);
 
@@ -18270,7 +18350,9 @@ mod tests {
             .build(restored)
             .unwrap();
         let mut settlements = restarted.subscribe_run_settlement();
-        restarted.start().await.unwrap();
+        // resume() drains the pending trigger, then reads its answer with a
+        // fresh run ID. Only the completed trigger publishes a settlement.
+        assert_eq!(restarted.resume().await.unwrap(), "answer 1");
         restarted.start().await.unwrap();
         assert_eq!(model.0.load(Ordering::SeqCst), 1);
         assert_eq!(restarted.journal().unwrap().pending_custom_trigger(), None);

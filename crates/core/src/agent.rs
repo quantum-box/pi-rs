@@ -526,6 +526,11 @@ fn dispatch_legacy_event(event: Notification<'_>, observer: &mut Observer<'_>) {
     observer(event);
 }
 
+enum DriveReply {
+    Saved(String),
+    Generated(String),
+}
+
 struct DriveStart {
     input: Option<(Uuid, String)>,
     force_request: bool,
@@ -1253,12 +1258,21 @@ impl Agent<'_> {
             .clone()
             .or(pending_initial)
             .map(|content| (run_id, content));
-        let previously_completed = effective_input.is_none()
+        // A saved reply can still finish an interrupted run. An idle resume
+        // uses a fresh UUID, so it has no previous run marker to check.
+        let can_replay = effective_input.is_none()
             && recovered.is_none()
-            && branch.iter().rev().find_map(|record| match record.event {
-                Event::Run { state, .. } if record.run_id == Some(run_id) => Some(state),
-                _ => None,
-            }) == Some(RunState::Completed);
+            && !matches!(
+                branch.iter().rev().find_map(|record| match record.event {
+                    Event::Run { state, .. } if record.run_id == Some(run_id) => Some(state),
+                    _ => None,
+                }),
+                Some(
+                    RunState::Running
+                        | RunState::WaitingForOperation
+                        | RunState::WaitingForReconciliation
+                )
+            );
         commit(
             session,
             Event::Run {
@@ -1267,7 +1281,6 @@ impl Agent<'_> {
             },
             observer,
         )?;
-        let replay_start = previously_completed.then(|| session.records().len());
         let mut prior_result = if recovered_summary_overrun {
             Err(Error::Budget)
         } else {
@@ -1349,6 +1362,7 @@ impl Agent<'_> {
 
             let started = resuming_failed_activity || start.is_ok();
             let mut retry_attempt = 0;
+            let mut replayed_reply = false;
             let mut result = match start {
                 Ok(()) => {
                     if !in_process_continuation {
@@ -1387,7 +1401,15 @@ impl Agent<'_> {
                         )))
                         .await;
                     ui_events.finish(&mut retry_observer).await;
-                    result
+                    result.map(|reply| match reply {
+                        // Start hooks may append entries for a future turn.
+                        // Only the driver knows whether it reused an answer.
+                        DriveReply::Saved(answer) => {
+                            replayed_reply = can_replay && !in_process_continuation;
+                            answer
+                        }
+                        DriveReply::Generated(answer) => answer,
+                    })
                 }
                 Err(error) => Err(error),
             };
@@ -1416,9 +1438,6 @@ impl Agent<'_> {
             {
                 return Err(error);
             }
-            // A saved reply can complete without recording any work after the
-            // run marker. New turns, recovery, and continuations advance the journal.
-            let replayed_reply = result.is_ok() && replay_start == Some(session.records().len());
             let mut ended = false;
             if boundary
                 && started
@@ -1500,7 +1519,7 @@ impl Agent<'_> {
             } else {
                 finish?
             };
-            *settlement = finished.filter(|_| settled && !replayed_reply);
+            *settlement = finished.filter(|_| settled && (!replayed_reply || result.is_err()));
             return result;
         }
     }
@@ -2006,7 +2025,7 @@ impl Agent<'_> {
         cancel: &CancellationToken,
         observer: &mut Observer<'_>,
         tool_call_sink: Option<&crate::sdk::ModelToolCallSink>,
-    ) -> Result<String> {
+    ) -> Result<DriveReply> {
         let DriveStart {
             input,
             force_request,
@@ -2251,7 +2270,7 @@ impl Agent<'_> {
                 if !recovering_compaction {
                     self.compact_silent_overflow(session, run_id, &states, cancel, observer, followups).await?;
                 }
-                return Ok(answer);
+                return Ok(DriveReply::Saved(answer));
             }
         } else if !recovering_compaction && !session.branch().iter().any(|record| {
             matches!(
@@ -3285,7 +3304,7 @@ impl Agent<'_> {
                             session, run_id, &states, cancel, observer, followups,
                         )
                         .await?;
-                    return Ok(answer);
+                    return Ok(DriveReply::Generated(answer));
                 }
             }
         }
