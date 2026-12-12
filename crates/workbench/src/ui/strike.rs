@@ -30,6 +30,11 @@ pub(crate) fn frame_budget() -> FrameBudget {
     FrameBudget(FRAME_DEADLINE.with(|cell| cell.replace(Some(Instant::now() + FRAME_TIME))))
 }
 
+#[cfg(test)]
+pub(super) fn expired_frame_budget() -> FrameBudget {
+    FrameBudget(FRAME_DEADLINE.with(|cell| cell.replace(Some(Instant::now()))))
+}
+
 pub(super) fn frame_expired() -> bool {
     FRAME_DEADLINE.with(|cell| {
         cell.get()

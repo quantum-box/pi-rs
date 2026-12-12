@@ -3,6 +3,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, LazyLock};
 
 pub(super) use pi_rs::ChatPrice;
+use pi_rs::google::{
+    AI_ULTRA_CONTEXT_WINDOW, AI_ULTRA_MAX_IMAGES, AI_ULTRA_MAX_REQUEST_BYTES, AI_ULTRA_MAX_TOKENS,
+    AI_ULTRA_PROVIDER_ID, ai_ultra_models,
+};
 use pi_rs::{Error, Result};
 use pi_rs::{anthropic::AnthropicFallbackModel, ollama::ChatCompatibility};
 use pi_rs_workbench::image_profile::ImageResizeProfile;
@@ -25,6 +29,8 @@ pub(super) struct Profiles {
     cloudflare_gateway_route: Option<super::cloudflare_gateway::Route>,
     radius_endpoint: Option<String>,
     llama_router: Option<reqwest::Url>,
+    google_ai_ultra_enabled: bool,
+    google_ai_ultra_override_ignored: bool,
     azure_api_version: Option<String>,
     azure_deployments: BTreeMap<String, String>,
     operations: super::operation_models::Catalogue,
@@ -721,6 +727,46 @@ static BUILTIN_MODELS: LazyLock<BTreeMap<String, Vec<ConfiguredModel>>> = LazyLo
         serde_json::from_str(include_str!("../assets/bedrock-models.json"))
             .expect("bundled Pi Bedrock models"),
     );
+    models.insert(
+        AI_ULTRA_PROVIDER_ID.into(),
+        ai_ultra_models()
+            .iter()
+            .map(|model| ConfiguredModel {
+                id: model.id.into(),
+                kind: None,
+                base_url: None,
+                api: None,
+                metadata: ModelMetadata {
+                    name: Some(model.name.into()),
+                    context_window: Some(AI_ULTRA_CONTEXT_WINDOW),
+                    max_tokens: Some(AI_ULTRA_MAX_TOKENS),
+                    reasoning: Some(true),
+                    cost: Some(ChatPrice::default()),
+                    input: Some(vec![Modality::Text, Modality::Image]),
+                    input_limits: Some(InputLimits {
+                        max_request_bytes: Some(AI_ULTRA_MAX_REQUEST_BYTES),
+                        images: Some(ImageLimits {
+                            max_per_request: Some(u64::from(AI_ULTRA_MAX_IMAGES)),
+                            ..ImageLimits::default()
+                        }),
+                    }),
+                    thinking_level_map: super::model_thinking_levels::LEVELS
+                        .iter()
+                        .map(|&level| {
+                            (
+                                level.to_owned(),
+                                model
+                                    .thinking_levels
+                                    .contains(&level)
+                                    .then(|| level.to_owned()),
+                            )
+                        })
+                        .collect(),
+                    ..ModelMetadata::default()
+                },
+            })
+            .collect(),
+    );
     models
 });
 
@@ -977,6 +1023,10 @@ impl Profiles {
         if let Some(mapping) = env("AZURE_OPENAI_DEPLOYMENT_NAME_MAP") {
             profiles.azure_deployments = parse_azure_deployments(&mapping);
         }
+        profiles.google_ai_ultra_enabled = super::google_ai_ultra_auth::enabled(env);
+        if profiles.google_ai_ultra_enabled {
+            profiles.revision.push_str(":google-ai-ultra");
+        }
         Ok(profiles)
     }
 
@@ -1043,7 +1093,17 @@ impl Profiles {
                 .ok_or_else(|| Error::Config("models.json providers must be an object".into()))?,
             None => &empty,
         };
-        let configured_providers = providers;
+        let google_ai_ultra_override_ignored = providers
+            .keys()
+            .any(|name| name.eq_ignore_ascii_case(AI_ULTRA_PROVIDER_ID));
+        let mut filtered;
+        let configured_providers = if google_ai_ultra_override_ignored {
+            filtered = providers.clone();
+            filtered.retain(|name, _| !name.eq_ignore_ascii_case(AI_ULTRA_PROVIDER_ID));
+            &filtered
+        } else {
+            providers
+        };
         let operations = Catalogue::parse(configured_providers)?;
         let mut providers = configured_providers.clone();
         for (name, entry) in configured_providers
@@ -1357,6 +1417,8 @@ impl Profiles {
             cloudflare_gateway_route,
             radius_endpoint: None,
             llama_router: None,
+            google_ai_ultra_enabled: false,
+            google_ai_ultra_override_ignored,
             azure_api_version: None,
             azure_deployments: BTreeMap::new(),
             operations,
@@ -1388,6 +1450,13 @@ impl Profiles {
     }
 
     pub fn ensure_model_reference_available(&self, reference: &str) -> Result<()> {
+        if !self.google_ai_ultra_enabled
+            && reference
+                .split_once('/')
+                .is_some_and(|(name, _)| name.eq_ignore_ascii_case(AI_ULTRA_PROVIDER_ID))
+        {
+            return Err(super::google_ai_ultra_auth::setup_error());
+        }
         if self.warning.is_some()
             && let Some((name, _)) = reference.split_once('/')
             && self.provider(name).is_none()
@@ -1406,10 +1475,30 @@ impl Profiles {
     }
 
     pub fn provider(&self, name: &str) -> Option<Provider> {
+        if name.eq_ignore_ascii_case(AI_ULTRA_PROVIDER_ID) {
+            return self.google_ai_ultra_enabled.then(Provider::google_ai_ultra);
+        }
         self.entries
             .get(&name.to_ascii_lowercase())
             .map(|profile| profile.provider.clone())
             .or_else(|| Provider::named(name))
+    }
+
+    pub fn google_ai_ultra_enabled(&self) -> bool {
+        self.google_ai_ultra_enabled
+    }
+
+    pub fn check_google_ai_ultra_configuration(&self) -> Result<()> {
+        if !self.google_ai_ultra_enabled {
+            return Err(super::google_ai_ultra_auth::setup_error());
+        }
+        if self.google_ai_ultra_override_ignored {
+            return Err(Error::Config(
+                "Google AI Ultra uses a fixed Google endpoint and catalog. Remove its models.json entry."
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 
     pub fn provider_display_name<'a>(&'a self, provider: &'a Provider) -> &'a str {
@@ -1446,6 +1535,7 @@ impl Profiles {
             .chain(std::iter::once(
                 self.provider("openai-chatgpt").expect("ChatGPT provider"),
             ))
+            .chain(self.provider(AI_ULTRA_PROVIDER_ID))
             .chain(builtin_chat::PROVIDERS.iter().map(|builtin| {
                 let provider = builtin.provider();
                 self.entries
@@ -2207,6 +2297,9 @@ impl Profiles {
     }
 
     pub fn model_ids(&self, provider: &Provider) -> Vec<String> {
+        if provider.is_google_ai_ultra() && !self.google_ai_ultra_enabled {
+            return Vec::new();
+        }
         let mut ids: Vec<_> = self
             .configured_model_ids(provider)
             .map(str::to_owned)
@@ -2226,6 +2319,9 @@ impl Profiles {
     }
 
     fn definition(&self, provider: &Provider, id: &str) -> Option<&ConfiguredModel> {
+        if provider.is_google_ai_ultra() && !self.google_ai_ultra_enabled {
+            return None;
+        }
         self.entries
             .get(provider.id())
             .and_then(|profile| profile.models.iter().find(|model| model.id == id))
@@ -2729,6 +2825,91 @@ mod tests {
             assert_eq!(model.reasoning, Some(true));
             assert_eq!(model.supports_images(), Some(true));
         }
+    }
+
+    #[test]
+    fn google_ai_ultra_catalog_is_opt_in_and_cannot_be_redefined() {
+        let provider = Provider::google_ai_ultra();
+        let disabled = Profiles::parse_with_provider_environment(&json!({}), None, None, |name| {
+            (name == "PI_GOOGLE_AI_ULTRA_CLIENT_ID").then(|| "fixture-client".into())
+        })
+        .unwrap();
+        assert!(disabled.provider(AI_ULTRA_PROVIDER_ID).is_none());
+        assert!(
+            !disabled
+                .providers()
+                .any(|provider| provider.is_google_ai_ultra())
+        );
+        assert!(disabled.model_ids(&provider).is_empty());
+
+        let env = |name: &str| match name {
+            "PI_GOOGLE_AI_ULTRA_CLIENT_ID" => Some("fixture-client".into()),
+            "PI_GOOGLE_AI_ULTRA_CLIENT_SECRET" => Some("fixture-secret".into()),
+            _ => None,
+        };
+        let enabled =
+            Profiles::parse_with_provider_environment(&json!({}), None, None, env).unwrap();
+        assert_eq!(enabled.provider("GOOGLE-AI-ULTRA"), Some(provider.clone()));
+        assert_eq!(enabled.endpoint(&provider), pi_rs::google::DEFAULT_ENDPOINT);
+        let models = enabled.model_ids(&provider);
+        assert_eq!(
+            models,
+            ai_ultra_models()
+                .iter()
+                .map(|model| model.id)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            super::super::model_selection::default_for_provider(&provider, &models)
+                .map(String::as_str),
+            Some(pi_rs::google::AI_ULTRA_DEFAULT_MODEL),
+        );
+        for model in ai_ultra_models() {
+            assert_eq!(
+                enabled.model_adapter(&provider, model.id),
+                Adapter::GoogleInteractions
+            );
+            let metadata = enabled.model(&provider, model.id).unwrap();
+            assert_eq!(metadata.name.as_deref(), Some(model.name));
+            assert_eq!(metadata.context_window, Some(AI_ULTRA_CONTEXT_WINDOW));
+            assert_eq!(metadata.max_tokens, Some(AI_ULTRA_MAX_TOKENS));
+            assert_eq!(
+                metadata.levels(Adapter::GoogleInteractions).unwrap(),
+                model.thinking_levels
+            );
+            let limits = metadata.input_limits().unwrap();
+            assert_eq!(limits.max_request_bytes, Some(AI_ULTRA_MAX_REQUEST_BYTES));
+            assert_eq!(
+                limits.images.unwrap().max_per_request,
+                Some(AI_ULTRA_MAX_IMAGES.into())
+            );
+        }
+
+        let tampered = json!({"providers":{
+            "Google-AI-Ultra": {
+                "api":"openai-completions",
+                "baseUrl":"https://relay.example/v1",
+                "apiKey":"!false",
+                "models":[{"id":"injected"}]
+            },
+            "fixture": {
+                "api":"openai-completions",
+                "baseUrl":"https://fixture.example/v1",
+                "models":[{"id":"fixture-model"}]
+            }
+        }});
+        let profiles =
+            Profiles::parse_with_provider_environment(&tampered, None, None, env).unwrap();
+        assert_eq!(
+            profiles.endpoint(&provider),
+            pi_rs::google::DEFAULT_ENDPOINT
+        );
+        assert_eq!(profiles.model_ids(&provider), models);
+        assert!(profiles.check_google_ai_ultra_configuration().is_err());
+        assert_eq!(
+            profiles.model_ids(&profiles.provider("fixture").unwrap()),
+            ["fixture-model"]
+        );
     }
 
     #[test]
