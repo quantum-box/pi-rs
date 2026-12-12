@@ -3580,7 +3580,13 @@ async fn execute(
     } else {
         pending_cli_trigger(&args, &session)
     };
-    let supersedes_resume = input.is_none() && startup_trigger.is_some();
+    let supersedes_resume = input.is_none() && startup_trigger.is_some_and(|id| {
+        let trigger_head = session.records().iter().rev().find(|record| {
+            record.run_id == Some(id) && !matches!(record.event, Event::Checkout { .. })
+        });
+        trigger_head.is_none_or(|head| session.branch().iter().any(|record| record.id == head.id))
+    });
+    let (_startup_sender, mut startup_inputs) = mpsc::channel(1);
     let startup = startup_trigger.map(|id| (None, None, Some(id)));
     let prompts = std::iter::once(input).chain(follow_up_prompts.into_iter().map(Some))
         .enumerate()
@@ -3699,8 +3705,15 @@ async fn execute(
         if let Some(record) = image_record {
             observer(Notification::Committed(record));
         }
+        // Preliminary startup turns can run on another branch. Keep prompt
+        // inputs buffered for the requested run while sharing cancellation.
+        let run_inputs = if index.is_none() && !supersedes_resume {
+            &mut startup_inputs
+        } else {
+            &mut receiver
+        };
         let answer = agent.run_correlated_with_events(
-            &mut session, run_id, input, &mut receiver, &cancel, &mut event_observer,
+            &mut session, run_id, input, run_inputs, &cancel, &mut event_observer,
         ).await;
         if let Some(stream) = &mut stream {
             let aborted = matches!(&answer, Err(Error::Cancelled));

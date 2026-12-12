@@ -15134,6 +15134,12 @@ else:
             &["resume"][..],
             &["startup", "discovery", "shutdown"][..],
         ),
+        (
+            "resume_off_branch",
+            "json",
+            &["resume"][..],
+            &["startup", "discovery", "shutdown"][..],
+        ),
         ("rpc", "rpc", &[][..], &["startup", "discovery"][..]),
         ("rpc_recovery", "rpc", &[][..], &["discovery"][..]),
     ] {
@@ -15156,7 +15162,8 @@ else:
         }
         let mut resumed_id = None;
         let explicit_id = (name == "explicit_resume").then(uuid::Uuid::new_v4);
-        if name == "resume_trigger" || explicit_id.is_some() {
+        let off_branch = name == "resume_off_branch";
+        if name == "resume_trigger" || explicit_id.is_some() || off_branch {
             let session = Session::open(&path).unwrap();
             let mut queued = session.records()[0].clone();
             drop(session);
@@ -15180,6 +15187,33 @@ else:
                 .append(true)
                 .open(&path)
                 .unwrap();
+            if off_branch {
+                let mut user = queued.clone();
+                user.event = pi_rs::Event::User {
+                    content: "selected prompt".into(),
+                    input_id: None,
+                };
+                writeln!(file, "{}", serde_json::to_string(&user).unwrap()).unwrap();
+                let pi_rs::Event::CustomMessageQueued { input } = queued.event else {
+                    unreachable!()
+                };
+                queued.id = 3;
+                queued.parent = Some(2);
+                queued.event = pi_rs::Event::TreeMessageQueued { input };
+                writeln!(file, "{}", serde_json::to_string(&queued).unwrap()).unwrap();
+                queued.id = 4;
+                queued.parent = Some(3);
+                queued.run_id = Some(id);
+                queued.event = pi_rs::Event::Run {
+                    state: pi_rs::RunState::Running,
+                    initial: None,
+                };
+                writeln!(file, "{}", serde_json::to_string(&queued).unwrap()).unwrap();
+                queued.id = 5;
+                queued.parent = Some(4);
+                queued.run_id = None;
+                queued.event = pi_rs::Event::Checkout { target: 2 };
+            }
             writeln!(file, "{}", serde_json::to_string(&queued).unwrap()).unwrap();
             if let Some(id) = explicit_id {
                 let mut sibling = queued.clone();
@@ -15204,7 +15238,11 @@ else:
         }
         let server = if matches!(
             name,
-            "command_then_run" | "input_then_run" | "resume_trigger" | "explicit_resume"
+            "command_then_run"
+                | "input_then_run"
+                | "resume_trigger"
+                | "explicit_resume"
+                | "resume_off_branch"
         ) {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
@@ -15220,7 +15258,7 @@ else:
             command.args(["--provider", "fixture"]);
             if matches!(
                 name,
-                "input_then_run" | "resume_trigger" | "explicit_resume"
+                "input_then_run" | "resume_trigger" | "explicit_resume" | "resume_off_branch"
             ) {
                 command.args(["--model", "fixture"]);
             }
@@ -15228,33 +15266,37 @@ else:
                 command.env("PI_USAGE_FIXTURE_TRIGGER_INPUT", "1");
             }
             explicit_id.is_none().then(|| std::thread::spawn(move || {
-                let (mut socket, mut reader) = handle_proxy_requests(
-                    listener,
-                    |mut socket, reader, first| {
-                        if first.starts_with("GET /v1/models ") {
-                            let body = r#"{"data":[{"id":"fixture"}]}"#;
-                            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
-                            None
-                        } else {
-                            assert!(first.starts_with("POST /v1/chat/completions "), "{first}");
-                            Some((socket, reader))
+                let mut seen = 0;
+                handle_proxy_requests(listener, |mut socket, mut reader, first| {
+                    if first.starts_with("GET /v1/models ") {
+                        let body = r#"{"data":[{"id":"fixture"}]}"#;
+                        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                        return None;
+                    }
+                    assert!(first.starts_with("POST /v1/chat/completions "), "{first}");
+                    let mut length = 0;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                            break;
                         }
-                    },
-                );
-                let mut length = 0;
-                loop {
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
-                        break;
+                        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                            length = value.trim().parse().unwrap();
+                        }
                     }
-                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                        length = value.trim().parse().unwrap();
+                    let mut body = vec![0; length];
+                    reader.read_exact(&mut body).unwrap();
+                    seen += 1;
+                    if off_branch && seen == 2 {
+                        let request: Value = serde_json::from_slice(&body).unwrap();
+                        assert!(request["messages"].as_array().unwrap().iter().any(|message| {
+                            message["role"] == "user" && message["content"] == "selected prompt"
+                        }), "{request}");
                     }
-                }
-                let mut body = vec![0; length];
-                reader.read_exact(&mut body).unwrap();
-                let events = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
-                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}", events.len()).unwrap();
+                    let events = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                    write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}", events.len()).unwrap();
+                    (seen == if off_branch { 2 } else { 1 }).then_some(())
+                });
             }))
         } else {
             None
@@ -15364,7 +15406,26 @@ else:
         );
         let journal = Session::open_existing(&path).unwrap();
         if let Some(id) = resumed_id {
-            if explicit_id.is_some() {
+            if off_branch {
+                assert!(journal.pending_custom_trigger().is_none());
+                let completed: Vec<_> = journal
+                    .records()
+                    .iter()
+                    .filter(|record| {
+                        matches!(
+                            record.event,
+                            pi_rs::Event::Run {
+                                state: pi_rs::RunState::Completed,
+                                ..
+                            }
+                        )
+                    })
+                    .map(|record| record.run_id)
+                    .collect();
+                assert_eq!(completed.len(), 2);
+                assert_eq!(completed[0], Some(id));
+                assert_ne!(completed[1], Some(id));
+            } else if explicit_id.is_some() {
                 assert_eq!(journal.pending_custom_trigger(), Some(id));
                 assert!(
                     !journal
