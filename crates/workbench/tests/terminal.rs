@@ -1276,7 +1276,7 @@ for command in ('get_state', 'get_messages'):
     assert json.loads(sys.stdin.readline())['type'] == command
 now = int(time.time() * 1000)
 for command, data in [
-    ('get_state', {'isStreaming':True, 'durableModelRetry':{'from':now,'at':now+30000}}),
+    ('get_state', {'isStreaming':True, 'durableModelRetry':{'from':now,'at':now+30000,'attempt':2,'maxAttempts':3}}),
     ('get_messages', {'messages':[]}),
 ]:
     print(json.dumps(dict(type='response', command=command, success=True, data=data)), flush=True)
@@ -1305,7 +1305,7 @@ sys.stdin.read()
                         continue;
                     };
                     let text = completion_terminal_text(frame);
-                    let Some((_, status)) = text.split_once("再試行待ち ") else {
+                    let Some((_, status)) = text.split_once("再試行待ち (2/3) ") else {
                         continue;
                     };
                     let Some((seconds, _)) = status.split_once('s') else {
@@ -1546,7 +1546,7 @@ for line in sys.stdin:
     print(json.dumps(response), flush=True)
     if t == 'durable_compact_with_retry':
         now = int(time.time() * 1000)
-        print(json.dumps({'type':'durable_compaction_retry','operationId':operation,'window':{'from':now,'at':now+60000}}), flush=True)
+        print(json.dumps({'type':'durable_compaction_retry','operationId':operation,'window':{'from':now,'at':now+60000,'attempt':1,'maxAttempts':3}}), flush=True)
     if t == 'durable_cancel_compaction':
         end = {'type':'durable_compaction_end','operationId':operation,'status':'Aborted','error':None}
         print(json.dumps(end), flush=True)
@@ -1566,7 +1566,7 @@ for line in sys.stdin:
     let (mut master, _process) = spawn_capability_test_terminal(&mut command);
     output_until(&mut master, |text| text.contains("Durable session ID"));
     master.write_all(b"/compact instructions\r").unwrap();
-    output_until(&mut master, |text| text.contains("再試行待ち"));
+    output_until(&mut master, |text| text.contains("再試行待ち (1/3)"));
     if deferred {
         master.write_all(b"deferred draft\r").unwrap();
         output_until(&mut master, |text| {

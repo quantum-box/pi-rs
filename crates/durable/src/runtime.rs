@@ -12,8 +12,8 @@ use crate::{
     },
     recovery::{ReplayPolicy, ToolRecovery, UncertainPolicy, recover_tool},
     retry_policy::{
-        ConversationModelRetry, Decision, Failure, ModelRetryBackoff, RetryPolicy, StopReason,
-        is_context_overflow,
+        ConversationModelRetry, Decision, Failure, ModelRetryBackoff, RetryPolicy, ScheduledRetry,
+        StopReason, is_context_overflow,
     },
 };
 use durable_store::{
@@ -3054,16 +3054,26 @@ impl Conversation {
     /// Observe the scheduled window while the conversation waits to retry generation.
     /// A legacy backoff without a recorded start returns its deadline for both times.
     pub fn model_retry_backoff(&self) -> Option<ModelRetryBackoff> {
+        self.model_retry_status().map(|retry| retry.window)
+    }
+
+    /// Waiting generation, including the persisted retry number and current limit.
+    pub fn model_retry_status(&self) -> Option<ScheduledRetry> {
         if !matches!(self.phase, Phase::RetryWait { .. }) {
             return None;
         }
-        self.retry_state.backoff()
+        self.retry_state.scheduled(RetryPolicy::default())
     }
 
     /// Observe the scheduled retry window for an opted-in manual compaction.
     pub fn compaction_retry_backoff(&self) -> Option<ModelRetryBackoff> {
+        self.compaction_retry_status().map(|retry| retry.window)
+    }
+
+    /// Waiting manual compaction, excluding unrelated generation attempts.
+    pub fn compaction_retry_status(&self) -> Option<ScheduledRetry> {
         match &self.phase {
-            Phase::CompactionRetryWait { retry, .. } => retry.backoff(),
+            Phase::CompactionRetryWait { retry, .. } => retry.scheduled(RetryPolicy::default()),
             _ => None,
         }
     }

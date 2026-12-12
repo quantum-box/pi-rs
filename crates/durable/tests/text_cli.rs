@@ -79,7 +79,7 @@ fn rpc_reports_persisted_model_retry_window() {
     assert_eq!(reopened[0]["success"], true);
     assert_eq!(
         reopened[0]["data"]["durableModelRetry"],
-        json!({"from": from, "at": at})
+        json!({"from": from, "at": at, "attempt": 1, "maxAttempts": 3})
     );
 }
 
@@ -671,6 +671,8 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
     let from = retry_events[0]["window"]["from"].as_u64().unwrap();
     let at = retry_events[0]["window"]["at"].as_u64().unwrap();
     assert!(at > from);
+    assert_eq!(retry_events[0]["window"]["attempt"], 1);
+    assert_eq!(retry_events[0]["window"]["maxAttempts"], 3);
     assert!(retry_events[1]["window"].is_null());
     let end = image_frames.last().unwrap();
     assert_eq!(end["messages"][0]["content"][1], image);

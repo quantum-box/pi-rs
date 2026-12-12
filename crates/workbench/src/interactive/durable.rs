@@ -17,6 +17,24 @@ use crate::ui::input::{InputEvent, Reader};
 const MAX_RPC_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DEFERRED_DRAFT_BYTES: usize = 16 * 1024 * 1024;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RetryWindow {
+    pub(super) deadline_ms: u64,
+    pub(super) attempts: Option<(u32, u32)>,
+}
+
+impl RetryWindow {
+    fn read(window: &Value) -> Option<Self> {
+        let count = |name: &str| u32::try_from(window[name].as_u64()?).ok();
+        Some(Self {
+            deadline_ms: window["at"].as_u64()?,
+            attempts: count("attempt")
+                .zip(count("maxAttempts"))
+                .filter(|&(attempt, max)| (1..=max).contains(&attempt)),
+        })
+    }
+}
+
 struct Companion {
     child: Child,
     input: Option<ChildStdin>,
@@ -346,7 +364,7 @@ impl Conversation {
                         } else {
                             "durableModelRetry"
                         };
-                        view.durable_retry_deadline_ms = event["data"][retry]["at"].as_u64();
+                        view.durable_retry = RetryWindow::read(&event["data"][retry]);
                         if let Some(model) = event["data"]["model"]["id"].as_str() {
                             args.model = model.to_owned();
                         }
@@ -461,7 +479,7 @@ impl Conversation {
                     if tracked {
                         self.compaction_operation = None;
                         self.deferred_compaction_operation = None;
-                        view.durable_retry_deadline_ms = None;
+                        view.durable_retry = None;
                         self.set_compaction_status(view);
                     }
                     if let Some(error) = event["error"].as_str() {
@@ -492,18 +510,18 @@ impl Conversation {
             Some("agent_end") => {
                 self.active = false;
                 if !self.compaction_busy() {
-                    view.durable_retry_deadline_ms = None;
+                    view.durable_retry = None;
                 }
             }
             Some("durable_model_retry") if !self.compaction_busy() => {
-                view.durable_retry_deadline_ms = event["window"]["at"].as_u64();
+                view.durable_retry = RetryWindow::read(&event["window"]);
             }
             Some("durable_compaction_retry") => {
                 let operation = event["operationId"]
                     .as_str()
                     .and_then(|id| Uuid::parse_str(id).ok());
                 if operation.is_some() && operation == self.compaction_operation {
-                    view.durable_retry_deadline_ms = event["window"]["at"].as_u64();
+                    view.durable_retry = RetryWindow::read(&event["window"]);
                 }
             }
             Some("tool_execution_start") => {
@@ -2152,10 +2170,10 @@ mod tests {
         let mut resumed = Conversation::default();
         resumed.event(&mut view, &mut args, json!({"type":"response","command":"get_state","success":true,"data":{"isStreaming":false,"durableCompaction":{"version":1,"operationId":operation},"durableCompactionRetry":{"at":42}}}));
         assert!(resumed.busy());
-        assert_eq!(view.durable_retry_deadline_ms, Some(42));
+        assert_eq!(view.durable_retry.map(|w| w.deadline_ms), Some(42));
         resumed.event(&mut view, &mut args, json!({"type":"agent_end"}));
         assert!(resumed.busy());
-        assert_eq!(view.durable_retry_deadline_ms, Some(42));
+        assert_eq!(view.durable_retry.map(|w| w.deadline_ms), Some(42));
         resumed.event(
             &mut view,
             &mut args,
@@ -2166,19 +2184,25 @@ mod tests {
             &mut args,
             json!({"type":"durable_compaction_retry","operationId":Uuid::new_v4(), "window":null}),
         );
-        assert_eq!(view.durable_retry_deadline_ms, Some(42));
-        resumed.event(&mut view, &mut args, json!({"type":"durable_compaction_retry","operationId":operation,"window":{"from":2,"at":100}}));
-        assert_eq!(view.durable_retry_deadline_ms, Some(100));
+        assert_eq!(view.durable_retry.map(|w| w.deadline_ms), Some(42));
+        resumed.event(&mut view, &mut args, json!({"type":"durable_compaction_retry","operationId":operation,"window":{"from":2,"at":100,"attempt":2,"maxAttempts":3}}));
+        assert_eq!(
+            view.durable_retry,
+            Some(RetryWindow {
+                deadline_ms: 100,
+                attempts: Some((2, 3))
+            })
+        );
         resumed.event(
             &mut view,
             &mut args,
             json!({"type":"durable_compaction_retry","operationId":operation,"window":null}),
         );
-        assert_eq!(view.durable_retry_deadline_ms, None);
+        assert_eq!(view.durable_retry, None);
         resumed.event(&mut view, &mut args, json!({"type":"durable_compaction_end","operationId":operation,"status":"Applied","error":null}));
         assert!(!resumed.busy());
         assert_eq!(view.editor.text, "later unsent draft");
-        assert_eq!(view.durable_retry_deadline_ms, None);
+        assert_eq!(view.durable_retry, None);
     }
 
     #[test]
@@ -2254,7 +2278,7 @@ mod tests {
         c.event(&mut view, &mut args, json!({"type":"response","command":"get_messages","success":true,"data":{"messages":[]}}));
         assert_eq!(c.compaction_operation, Some(current));
         assert!(c.busy());
-        assert_eq!(view.durable_retry_deadline_ms, Some(42));
+        assert_eq!(view.durable_retry.map(|w| w.deadline_ms), Some(42));
         assert!(
             !view
                 .lines
@@ -2577,10 +2601,73 @@ mod tests {
         let mut view = View::default();
         let status = "🇯";
         assert_eq!(view.input_border(status, 4, &theme).spans[0].text, "🇯──");
-        view.durable_retry_deadline_ms = Some(1);
+        view.durable_retry = RetryWindow::read(&json!({"at": 1}));
         let border = view.input_border(status, 4, &theme);
         assert_eq!(border.spans[0].text, status);
         assert_eq!(border.spans[1].text, "──");
+    }
+
+    #[test]
+    fn retry_attempts_follow_the_snapshot_and_live_window_without_hiding_cancel() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View::default();
+        let mut conversation = Conversation::default();
+        let keys = Keys::default();
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({
+                "type":"response", "command":"get_state", "success":true,
+                "data":{"isStreaming":true,"durableModelRetry":{"at":1,"attempt":1,"maxAttempts":3}}
+            }),
+        );
+        for mode in [TuiMode::Regular, TuiMode::Fullscreen] {
+            args.tui_mode = Some(mode);
+            let status = |width| {
+                view.border_status(&args, conversation.busy(), Instant::now(), width, &keys)
+            };
+            let full = status(80);
+            assert!(full.contains("再試行待ち (1/3) 0s"), "{full}");
+            let width = text_width(&full);
+            assert!(status(width).contains("(1/3)"));
+            let narrow = status(width - 1);
+            assert!(!narrow.contains("(1/3)"));
+            assert!(
+                narrow.contains("0s") && narrow.contains("Escで取消"),
+                "{narrow}"
+            );
+        }
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({
+                "type":"durable_model_retry","window":{"at":2,"attempt":2,"maxAttempts":3}
+            }),
+        );
+        assert!(
+            view.border_status(&args, true, Instant::now(), 80, &keys)
+                .contains("(2/3)")
+        );
+        for window in [
+            json!({"at":3}),
+            json!({"at":3,"attempt":1}),
+            json!({"at":3,"attempt":0,"maxAttempts":3}),
+            json!({"at":3,"attempt":4,"maxAttempts":3}),
+            json!({"at":3,"attempt":1,"maxAttempts":u64::MAX}),
+        ] {
+            conversation.event(
+                &mut view,
+                &mut args,
+                json!({"type":"durable_model_retry","window":window}),
+            );
+            assert_eq!(
+                view.durable_retry,
+                Some(RetryWindow {
+                    deadline_ms: 3,
+                    attempts: None
+                })
+            );
+        }
     }
 
     #[test]
@@ -2624,10 +2711,16 @@ mod tests {
             &mut args,
             json!({"type":"durable_model_retry","window":{"from":2,"at":3}}),
         );
-        assert_eq!(view.durable_retry_deadline_ms, Some(3));
+        assert_eq!(
+            view.durable_retry,
+            Some(RetryWindow {
+                deadline_ms: 3,
+                attempts: None
+            })
+        );
         conversation.event(&mut view, &mut args, json!({"type":"agent_end"}));
         assert!(!conversation.busy());
-        assert_eq!(view.durable_retry_deadline_ms, None);
+        assert_eq!(view.durable_retry, None);
         assert!(view.lines.is_empty());
     }
 
