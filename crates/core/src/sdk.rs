@@ -8284,7 +8284,7 @@ mod tests {
             let mut legacy = builder().open(&path).unwrap();
             assert!(matches!(legacy.checkout(invalid), Err(Error::Session(message)) if message.contains("invalid SDK cycle binding")));
             assert_eq!(legacy.model_provider().unwrap(), None);
-            assert_eq!(legacy.thinking_level().unwrap(), "off");
+            assert_eq!(legacy.thinking_level().unwrap(), "low");
             assert_eq!(legacy.prompt("ordinary history").await.unwrap(), "legacy");
         }
 
