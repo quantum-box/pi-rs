@@ -1045,6 +1045,22 @@ retain the details supplied by the tool.
 - Compare each remaining surface against the pinned reference before marking
   that row complete. Existing core acceptance is recorded in [acceptance.md](acceptance.md).
 
+### Terminal test runner
+
+The Unix PTY harness follows the selected Rust toolchain's libtest CLI for
+`--fail-fast`. Rust 1.89.0 rejects the unknown flag. Toolchains that register it
+require `-Z unstable-options`, which stable libtest permits when
+`RUSTC_BOOTSTRAP` is set to a valid Unicode value. The harness probes host
+libtest during the build, with host compiler settings during a cross build.
+
+On macOS, kqueue records fixture process exit order. Linux uses pidfd and
+epoll when the kernel and execution environment allow them. The runner orders
+completed cases by their wrapper timestamps when all have one. Otherwise it
+uses the observed exit order when available and falls back to reporting
+untimed exits before timestamped completions. Cases remain in the runner's
+process group. A case receiving an individual signal pauses until the runner
+cleans up its descendants, then exits with the original signal.
+
 ### Native SDK tool renderers
 
 Rust embedding hosts can resolve call and result renderers for owned,
