@@ -236,6 +236,9 @@ fn rpc_compaction_recovers_killed_request_and_retries() {
         let wait = &value["phase"]["CompactionRetryWait"]["retry"];
         assert_eq!(wait["started_at_ms"], retry["from"], "{value}");
         assert_eq!(wait["deadline_ms"], retry["at"], "{value}");
+        assert_eq!(retry["attempt"], wait["retries_scheduled"]);
+        assert_eq!(retry["attempt"], 2);
+        assert_eq!(retry["maxAttempts"], 3);
     }
     let mut reopened = Rpc::start(&db, &endpoint, &["--conversation", &id]);
     let end = reopened.until(|v| {
@@ -407,7 +410,7 @@ fn rpc_compaction_recovers_killed_request_and_retries() {
     assert_eq!(fixed["data"]["isCompacting"], true, "{fixed}");
     assert_eq!(
         fixed["data"]["durableCompactionRetry"],
-        json!({"from":4102444798000_u64,"at":4102444800000_u64}),
+        json!({"from":4102444798000_u64,"at":4102444800000_u64,"attempt":1,"maxAttempts":3}),
         "{fixed}"
     );
     final_wait.send(

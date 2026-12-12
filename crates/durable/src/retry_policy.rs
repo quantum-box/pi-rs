@@ -44,6 +44,15 @@ pub struct ModelRetryBackoff {
     pub at_ms: u64,
 }
 
+/// A pending retry, numbered from one. The initial request is not a retry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScheduledRetry {
+    pub window: ModelRetryBackoff,
+    pub attempt: u32,
+    /// The policy applied by the current runtime, including after reopening.
+    pub max_attempts: u32,
+}
+
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct ConversationModelRetry {
     #[serde(flatten)]
@@ -73,6 +82,14 @@ impl ConversationModelRetry {
             self.started_at_ms = None;
         }
         decision
+    }
+
+    pub fn scheduled(&self, policy: RetryPolicy) -> Option<ScheduledRetry> {
+        Some(ScheduledRetry {
+            window: self.backoff()?,
+            attempt: self.state.retries_scheduled,
+            max_attempts: policy.max_retries,
+        })
     }
 
     pub fn backoff(&self) -> Option<ModelRetryBackoff> {

@@ -9,7 +9,7 @@ use std::time::Duration;
 use pi_rs_core::{CancellationToken, Invocation, Message, Outcome, ToolCall};
 use pi_rs_durable::images::{BuiltinImageProcessor, UserImageAdmission};
 use pi_rs_durable::progress;
-use pi_rs_durable::retry_policy::ModelRetryBackoff;
+use pi_rs_durable::retry_policy::ScheduledRetry;
 use pi_rs_durable::runtime::{
     AdmissionError, AdmissionOptions, CommittedViewCursor, Conversation, ConversationStatusView,
     Error, InputMode, OnAbort, QueueMode, Scheduler, Status, Submission, ToolAttempt,
@@ -27,6 +27,17 @@ const MAX_REQUEST_BYTES: u64 = 4 * 1024 * 1024;
 static USER_EVENT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static ASSISTANT_EVENT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+fn retry_window(retry: ScheduledRetry) -> Value {
+    let mut window = json!({"from": retry.window.from_ms, "at": retry.window.at_ms});
+    // A legacy or future policy may not describe this attempt. Keep its
+    // original deadline without presenting a misleading fraction.
+    if (1..=retry.max_attempts).contains(&retry.attempt) {
+        window["attempt"] = json!(retry.attempt);
+        window["maxAttempts"] = json!(retry.max_attempts);
+    }
+    window
+}
+
 struct Turn {
     submission: Uuid,
     emitting_answer_id: Option<Uuid>,
@@ -37,7 +48,7 @@ struct Turn {
     assistant_open: bool,
     emitted_failures: HashSet<Uuid>,
     foreground_subagents: Vec<Uuid>,
-    retry_backoff: Option<ModelRetryBackoff>,
+    retry_backoff: Option<ScheduledRetry>,
 }
 
 impl Turn {
@@ -204,11 +215,11 @@ impl Turn {
         Ok(())
     }
 
-    fn update_retry_backoff(&mut self, backoff: Option<ModelRetryBackoff>) -> io::Result<()> {
+    fn update_retry_backoff(&mut self, backoff: Option<ScheduledRetry>) -> io::Result<()> {
         if self.retry_backoff != backoff {
             emit(&json!({
                 "type": "durable_model_retry",
-                "window": backoff.map(|retry| json!({"from": retry.from_ms, "at": retry.at_ms})),
+                "window": backoff.map(retry_window),
             }))?;
             self.retry_backoff = backoff;
         }
@@ -333,7 +344,7 @@ struct RpcInputContext {
 
 struct ActiveCompaction {
     operation: Uuid,
-    backoff: Option<ModelRetryBackoff>,
+    backoff: Option<ScheduledRetry>,
 }
 
 impl ActiveCompaction {
@@ -344,12 +355,12 @@ impl ActiveCompaction {
         }
     }
 
-    fn publish_retry(&mut self, backoff: Option<ModelRetryBackoff>) -> io::Result<()> {
+    fn publish_retry(&mut self, backoff: Option<ScheduledRetry>) -> io::Result<()> {
         if self.backoff != backoff {
             emit(&json!({
                 "type": "durable_compaction_retry",
                 "operationId": self.operation,
-                "window": backoff.map(|retry| json!({"from": retry.from_ms, "at": retry.at_ms})),
+                "window": backoff.map(retry_window),
             }))?;
             self.backoff = backoff;
         }
@@ -388,7 +399,7 @@ pub(super) async fn run(
         .map(|input| {
             seen.insert(input.id);
             let mut turn = Turn::start(input)?;
-            turn.update_retry_backoff(state.model_retry_backoff())?;
+            turn.update_retry_backoff(state.model_retry_status())?;
             Ok::<_, io::Error>(turn)
         })
         .transpose()?;
@@ -683,12 +694,12 @@ async fn respond(
             if let Some(name) = state.session_name() {
                 data["sessionName"] = json!(name);
             }
-            if let Some(backoff) = state.model_retry_backoff() {
-                data["durableModelRetry"] = json!({"from": backoff.from_ms, "at": backoff.at_ms});
+            if let Some(backoff) = state.model_retry_status() {
+                data["durableModelRetry"] = retry_window(backoff);
             }
-            if let Some(backoff) = state.compaction_retry_backoff() {
+            if let Some(backoff) = state.compaction_retry_status() {
                 data["durableCompactionRetry"] =
-                    json!({"from": backoff.from_ms, "at": backoff.at_ms});
+                    retry_window(backoff);
             }
             Some(data)
         }).map_err(|error| error.to_string()),
@@ -1046,7 +1057,7 @@ async fn advance(
             emit(&event)?;
             *compaction = None;
         } else {
-            tracked.publish_retry(state.compaction_retry_backoff())?;
+            tracked.publish_retry(state.compaction_retry_status())?;
         }
     }
     publish_turns(
@@ -1118,7 +1129,7 @@ fn publish_turns(
                 turn.update_foreground_subagents(view.foreground_subagents.clone())?;
             }
             turn.emit_retried_attempts(state)?;
-            turn.update_retry_backoff(state.model_retry_backoff())?;
+            turn.update_retry_backoff(state.model_retry_status())?;
             if let Some(request_id) = state.model_request_id(turn.submission)
                 && let Some(progress::State::Running(partial)) =
                     view.and_then(|view| view.live.as_ref())
