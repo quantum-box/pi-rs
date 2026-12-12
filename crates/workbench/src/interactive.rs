@@ -797,6 +797,7 @@ enum ModelListIntent {
 struct DiscoveredModelNames {
     models: Vec<String>,
     provider_count: Option<usize>,
+    llama_chat: Option<std::sync::Arc<super::operation_models::LlamaChatCatalog>>,
 }
 
 struct ModelDiscovery {
@@ -4035,6 +4036,9 @@ impl View {
         let mut selected = self.model_choice(args).clone();
         selected.settings = args.settings.clone();
         selected.model_scope.clone_from(&args.model_scope);
+        selected
+            .llama_chat_catalog
+            .clone_from(&args.llama_chat_catalog);
         selected.selection_events.clear();
         selected
     }
@@ -4080,6 +4084,41 @@ impl View {
             return;
         };
         if value["success"] == true {
+            if let Some(thinking) = value["data"].get("thinking") {
+                let previous_level = self
+                    .accepted_model(args)
+                    .thinking
+                    .as_deref()
+                    .unwrap_or("off");
+                let level = thinking.as_str().unwrap_or("off");
+                let events = &mut choice.selected.selection_events;
+                events.retain(|event| {
+                    !matches!(event, pi_rs::LifecycleEvent::ThinkingLevelSelect { .. })
+                });
+                if level != previous_level {
+                    events.insert(
+                        0,
+                        pi_rs::LifecycleEvent::ThinkingLevelSelect {
+                            level: level.to_owned(),
+                            previous_level: previous_level.to_owned(),
+                        },
+                    );
+                }
+                let cycled = events.iter().any(|event| {
+                    matches!(
+                        event,
+                        pi_rs::LifecycleEvent::ModelSelect {
+                            source: pi_rs::ModelSelectSource::Cycle,
+                            ..
+                        }
+                    )
+                });
+                choice.selected.thinking = thinking.as_str().map(str::to_owned);
+                if cycled {
+                    choice.status =
+                        model_cycle_status(&choice.selected, value["data"]["reasoning"].as_bool());
+                }
+            }
             if let Some(previous) = self.live_model_applied.take() {
                 choice
                     .selected
@@ -7775,8 +7814,12 @@ pub(super) async fn run(
                 Ok(Ok(DiscoveredModelNames {
                     models,
                     provider_count,
+                    llama_chat,
                 })) => {
                     view.model_list = None;
+                    if let Some(catalog) = llama_chat {
+                        args.llama_chat_catalog = Some(catalog);
+                    }
                     if provider_count.is_some() {
                         view.footer_data.catalog_provider_count = provider_count;
                     }
@@ -10515,6 +10558,7 @@ fn select_model(
             selection.model,
             selection.thinking,
             pi_rs::ModelSelectSource::Set,
+            crate::ModelChangeMode::Live,
         )?;
         let persist = save_default.then_some(SelectionDefault::Model);
         return view.stage_model_choice(worker, selected, status, persist);
@@ -10613,8 +10657,9 @@ fn cycle_model(
             choice.model,
             choice.thinking,
             pi_rs::ModelSelectSource::Cycle,
+            crate::ModelChangeMode::Live,
         )?;
-        let status = model_cycle_status(&selected);
+        let status = model_cycle_status(&selected, None);
         return view.stage_model_choice(worker, selected, status, None);
     }
     args.change_model(
@@ -10623,11 +10668,11 @@ fn cycle_model(
         choice.thinking,
         pi_rs::ModelSelectSource::Cycle,
     )?;
-    view.show_status(args.tui_mode, model_cycle_status(args));
+    view.show_status(args.tui_mode, model_cycle_status(args, None));
     Ok(())
 }
 
-fn model_cycle_status(args: &Cli) -> String {
+fn model_cycle_status(args: &Cli, reasoning: Option<bool>) -> String {
     let name = args
         .model_profiles
         .model(&args.provider, &args.model)
@@ -10636,7 +10681,7 @@ fn model_cycle_status(args: &Cli) -> String {
         .unwrap_or_else(|| args.model.clone());
     let mut status = format!("Switched to {name}");
     if let Some(level) = args.thinking.as_deref().filter(|level| *level != "off")
-        && super::thinking::adopted_reasoning(args) == Some(true)
+        && reasoning.or_else(|| super::thinking::adopted_reasoning(args)) == Some(true)
     {
         status.push_str(&format!(" (thinking: {level})"));
     }
@@ -11157,7 +11202,11 @@ fn start_model_picker(args: &Cli, view: &mut View, intent: ModelListIntent) {
                 .enable_all()
                 .build()?;
             let (catalogs, provider_count) =
-                match runtime.block_on(super::model_selection::catalogs(&args, false)) {
+                match runtime.block_on(super::model_selection::catalogs_with_llama_cache(
+                    &args,
+                    false,
+                    super::operation_models::LlamaCachePolicy::ReadOnly,
+                )) {
                     Ok(catalogs) => {
                         let provider_count =
                             super::model_selection::available_provider_count(&catalogs);
@@ -11166,6 +11215,9 @@ fn start_model_picker(args: &Cli, view: &mut View, intent: ModelListIntent) {
                     Err(_) if thinking => (Vec::new(), None),
                     Err(error) => return Err(error),
                 };
+            let llama_chat = catalogs
+                .iter()
+                .find_map(|catalog| catalog.llama_chat.clone());
             let mut models: Vec<_> = catalogs
                 .into_iter()
                 .flat_map(|catalog| {
@@ -11183,6 +11235,7 @@ fn start_model_picker(args: &Cli, view: &mut View, intent: ModelListIntent) {
             Ok(DiscoveredModelNames {
                 models,
                 provider_count,
+                llama_chat,
             })
         })();
         let _ = sender.send(result);
@@ -12540,6 +12593,9 @@ fn apply_session(args: &mut Cli, view: &mut View, mut next: Cli) -> Result<()> {
 async fn prepare_initial_session_async(mut args: Cli) -> Result<Cli> {
     if std::mem::take(&mut args.terminal_resume) {
         let mut session = args.open_session()?;
+        args.restore_session_model(&session)?;
+        args.load_llama_chat_catalog(super::operation_models::LlamaCachePolicy::ReadWrite)
+            .await;
         initialize_open_session(&mut args, &mut session)?;
         return Ok(args);
     }
@@ -12552,6 +12608,8 @@ async fn prepare_initial_session_async(mut args: Cli) -> Result<Cli> {
     let mut args = receiver
         .await
         .map_err(|_| Error::Config("workspace discovery stopped".into()))??;
+    args.load_llama_chat_catalog(super::operation_models::LlamaCachePolicy::ReadWrite)
+        .await;
     initialize_session(&mut args)?;
     Ok(args)
 }
@@ -13541,6 +13599,7 @@ mod tests {
                 "after".into(),
                 None,
                 pi_rs::ModelSelectSource::Cycle,
+                crate::ModelChangeMode::Live,
             )
             .unwrap();
         assert_eq!(selected.thinking.as_deref(), Some("high"));
@@ -13660,6 +13719,7 @@ mod tests {
                 .send(Ok(super::DiscoveredModelNames {
                     models: Vec::new(),
                     provider_count: Some(0),
+                    llama_chat: None,
                 }))
                 .is_err()
         );
@@ -13705,6 +13765,60 @@ mod tests {
         assert_eq!(args.model, "after");
         assert!(view.live_model_choices.is_empty());
     }
+    #[test]
+    fn live_router_acknowledgement_adopts_the_worker_level_and_events() {
+        use super::*;
+        use clap::Parser;
+
+        let mut args = Cli::parse_from(["pi", "--offline", "--thinking", "off"]);
+        let mut view = View::default();
+        for (requested, effective) in [("high", "medium"), ("off", "off")] {
+            let mut selected = view.prepare_live_choice(&args);
+            selected.thinking = Some(requested.into());
+            if requested == "high" {
+                selected.model = "chat".into();
+                selected
+                    .selection_events
+                    .push(pi_rs::LifecycleEvent::ModelSelect {
+                        model: json!({"id":"chat"}),
+                        previous_model: None,
+                        source: pi_rs::ModelSelectSource::Cycle,
+                    });
+            }
+            let id = uuid::Uuid::new_v4();
+            view.live_model_choices.push_back(LiveModelChoice {
+                id,
+                selected,
+                status: "Model: chat".into(),
+                persist: None,
+            });
+            view.accept_model_choice(
+                &json!({"id":id, "success":true, "data":{"thinking":effective,"reasoning":true}}),
+                &mut args,
+            );
+            assert_eq!(
+                view.accepted_model(&args).thinking.as_deref(),
+                Some(effective)
+            );
+            if requested == "high" {
+                assert!(matches!(
+                    view.lines.last(),
+                    Some(Entry::Status(status)) if status == "Switched to chat (thinking: medium)"
+                ));
+            }
+        }
+        assert!(view.finish_model_choice(&mut args));
+        assert_eq!(args.thinking.as_deref(), Some("off"));
+        assert!(matches!(
+            args.selection_events.as_slice(),
+            [
+                pi_rs::LifecycleEvent::ThinkingLevelSelect { level: medium, previous_level: off },
+                pi_rs::LifecycleEvent::ModelSelect { .. },
+                pi_rs::LifecycleEvent::ThinkingLevelSelect { level, previous_level },
+            ] if medium == "medium" && off == "off" && level == "off" && previous_level == "medium"
+        ));
+    }
+
     #[test]
     fn extension_controls_tool_expansion_without_opening_a_dialog() {
         use pi_rs::{UiRequest, UiResponse};
@@ -17350,6 +17464,7 @@ exit {exit}
                 .send(Ok(super::DiscoveredModelNames {
                     models: vec!["stale".into()],
                     provider_count: Some(1),
+                    llama_chat: None,
                 }))
                 .is_err()
         );
