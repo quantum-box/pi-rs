@@ -325,6 +325,10 @@ fn normalize(value: &str) -> String {
 }
 
 pub(super) fn fuzzy_score(query: &str, text: &str) -> Option<i64> {
+    fuzzy_score_exact(query, text).map(|score| (score * 10.0).round() as i64)
+}
+
+pub(crate) fn fuzzy_score_exact(query: &str, text: &str) -> Option<f64> {
     let query: Vec<_> = query.encode_utf16().collect();
     let text: Vec<_> = text.encode_utf16().collect();
     if let Some(score) = alignment_score(&query, &text) {
@@ -347,11 +351,11 @@ pub(super) fn fuzzy_score(query: &str, text: &str) -> Option<i64> {
         return None;
     }
     let swapped: Vec<_> = second.iter().chain(first).copied().collect();
-    alignment_score(&swapped, &text).map(|score| score + 50)
+    alignment_score(&swapped, &text).map(|score| score + 5.0)
 }
-fn alignment_score(query: &[u16], text: &[u16]) -> Option<i64> {
+fn alignment_score(query: &[u16], text: &[u16]) -> Option<f64> {
     if query.is_empty() {
-        return Some(0);
+        return Some(0.0);
     }
     let mut positions = Vec::with_capacity(query.len());
     let mut start = 0;
@@ -371,29 +375,29 @@ fn alignment_score(query: &[u16], text: &[u16]) -> Option<i64> {
             score = score.min(position_score(text, &positions));
         }
     }
-    Some(score - if query == text { 1000 } else { 0 })
+    Some(score - if query == text { 100.0 } else { 0.0 })
 }
-fn position_score(text: &[u16], positions: &[usize]) -> i64 {
-    let mut score = 0;
+fn position_score(text: &[u16], positions: &[usize]) -> f64 {
+    let mut score = 0.0;
     let mut previous = None;
     let mut consecutive = 0;
     for &position in positions {
         if previous.map_or(position == 0, |previous| previous + 1 == position) {
             consecutive += 1;
-            score -= consecutive * 50;
+            score -= consecutive as f64 * 5.0;
         } else {
             consecutive = 0;
             if let Some(previous) = previous {
-                score += (position - previous - 1) as i64 * 20;
+                score += (position - previous - 1) as f64 * 2.0;
             }
         }
         if position == 0
             || char::from_u32(u32::from(text[position - 1]))
                 .is_some_and(|character| is_whitespace(character) || "-_./:".contains(character))
         {
-            score -= 100;
+            score -= 10.0;
         }
-        score += position as i64;
+        score += position as f64 * 0.1;
         previous = Some(position);
     }
     score

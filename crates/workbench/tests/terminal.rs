@@ -5602,7 +5602,7 @@ if event['type'] == 'session_start':
         output_until(&mut master, |text| {
             text.contains("Thinking completion ready")
         });
-        master.write_all(b"/think").unwrap();
+        master.write_all(b"/ThK").unwrap();
         wait_for_fixture_frame(
             &mut master,
             root.path(),
