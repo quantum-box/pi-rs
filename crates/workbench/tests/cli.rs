@@ -15128,6 +15128,12 @@ else:
             &["resume"][..],
             &["startup", "discovery", "shutdown"][..],
         ),
+        (
+            "explicit_resume",
+            "json",
+            &["resume"][..],
+            &["startup", "discovery", "shutdown"][..],
+        ),
         ("rpc", "rpc", &[][..], &["startup", "discovery"][..]),
         ("rpc_recovery", "rpc", &[][..], &["discovery"][..]),
     ] {
@@ -15149,7 +15155,8 @@ else:
             writeln!(file, "{}", serde_json::to_string(&marker).unwrap()).unwrap();
         }
         let mut resumed_id = None;
-        if name == "resume_trigger" {
+        let explicit_id = (name == "explicit_resume").then(uuid::Uuid::new_v4);
+        if name == "resume_trigger" || explicit_id.is_some() {
             let session = Session::open(&path).unwrap();
             let mut queued = session.records()[0].clone();
             drop(session);
@@ -15174,11 +15181,30 @@ else:
                 .open(&path)
                 .unwrap();
             writeln!(file, "{}", serde_json::to_string(&queued).unwrap()).unwrap();
+            if let Some(id) = explicit_id {
+                let mut sibling = queued.clone();
+                sibling.id = 3;
+                sibling.parent = Some(2);
+                sibling.run_id = Some(id);
+                sibling.event = pi_rs::Event::Run {
+                    state: pi_rs::RunState::Completed,
+                    initial: None,
+                };
+                writeln!(file, "{}", serde_json::to_string(&sibling).unwrap()).unwrap();
+                sibling.id = 4;
+                sibling.parent = Some(3);
+                sibling.run_id = None;
+                sibling.event = pi_rs::Event::Checkout { target: 2 };
+                writeln!(file, "{}", serde_json::to_string(&sibling).unwrap()).unwrap();
+            }
         }
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_pi"));
+        if let Some(id) = explicit_id {
+            command.arg("--run-id").arg(id.to_string());
+        }
         let server = if matches!(
             name,
-            "command_then_run" | "input_then_run" | "resume_trigger"
+            "command_then_run" | "input_then_run" | "resume_trigger" | "explicit_resume"
         ) {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
@@ -15192,7 +15218,10 @@ else:
             )
             .unwrap();
             command.args(["--provider", "fixture"]);
-            if matches!(name, "input_then_run" | "resume_trigger") {
+            if matches!(
+                name,
+                "input_then_run" | "resume_trigger" | "explicit_resume"
+            ) {
                 command.args(["--model", "fixture"]);
             }
             if name == "input_then_run" {
@@ -15294,7 +15323,17 @@ else:
             .await
             .unwrap()
             .unwrap();
-        assert!(result.status.success(), "{name}: {result:?}");
+        assert_eq!(
+            result.status.success(),
+            explicit_id.is_none(),
+            "{name}: {result:?}"
+        );
+        if let Some(id) = explicit_id {
+            assert!(
+                String::from_utf8_lossy(&result.stderr).contains(&id.to_string()),
+                "{result:?}"
+            );
+        }
         if let Some(server) = server {
             server.join().unwrap();
         }
@@ -15339,6 +15378,7 @@ else:
                             }
                         )
                     })
+                    .filter(|record| record.run_id != explicit_id)
                     .map(|record| record.run_id)
                     .eq([Some(id)])
             );
