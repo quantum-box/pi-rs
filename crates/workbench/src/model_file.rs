@@ -12,7 +12,9 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::auth_factory::{MAX_API_KEY_BYTES, expand_config_value, valid_api_key};
-use crate::model_factory::{ModelClientFactory, NativeModelApi, NativeRouteClient};
+use crate::model_factory::{
+    MissingModelCredential, ModelClientFactory, NativeModelApi, NativeRouteClient,
+};
 use crate::model_thinking_levels::mapped_levels;
 
 mod bound_model;
@@ -36,6 +38,14 @@ pub struct ModelFileRoute {
 pub struct ModelFileReadGrants {
     pub file: PathBuf,
     pub routes: Vec<ModelFileRoute>,
+}
+
+/// Picker snapshot for a host-granted model file.
+pub struct ModelFileAvailability {
+    /// The usual file snapshot and thinking bindings for locally ready models.
+    pub ready: ModelFileSnapshot,
+    /// Models with no exact credential after the granted lookup, in selection order.
+    pub missing_credentials: Vec<MissingModelCredential>,
 }
 
 impl ModelFileReadGrants {
@@ -63,7 +73,7 @@ impl ModelFileReadGrants {
         key_routes: &[ModelFileRoute],
         lookup: impl FnMut(&ModelFileRoute, &str) -> Option<String>,
     ) -> Result<ModelCatalog> {
-        self.read(factory, key_routes, lookup, None)
+        self.read(factory, key_routes, lookup, None, None)
     }
 
     /// Read a catalog and its opt-in thinking bindings using host credentials.
@@ -82,8 +92,37 @@ impl ModelFileReadGrants {
         lookup: impl FnMut(&ModelFileRoute, &str) -> Option<String>,
     ) -> Result<ModelFileSnapshot> {
         let mut entries = BindingEntries::new();
-        let catalog = self.read(factory, key_routes, lookup, Some(&mut entries))?;
+        let catalog = self.read(factory, key_routes, lookup, Some(&mut entries), None)?;
         Ok(ModelFileSnapshot::new(catalog, entries))
+    }
+
+    /// Read the granted chat models for an offline picker.
+    ///
+    /// An exact host credential takes precedence over a file key. The explicit
+    /// key grants and lookup follow [Self::snapshot_with_api_keys]. Selection
+    /// and binding preserve the ordinary snapshot's metadata and overrides.
+    /// Only an absent credential is reported in the missing list. Malformed
+    /// definitions and errors constructing a bound client fail the snapshot.
+    /// Ready clients use explicit configuration and construction sends no requests.
+    pub fn snapshot_availability_with_api_keys(
+        &self,
+        factory: &ModelClientFactory,
+        key_routes: &[ModelFileRoute],
+        lookup: impl FnMut(&ModelFileRoute, &str) -> Option<String>,
+    ) -> Result<ModelFileAvailability> {
+        let mut entries = BindingEntries::new();
+        let mut missing_credentials = Vec::new();
+        let catalog = self.read(
+            factory,
+            key_routes,
+            lookup,
+            Some(&mut entries),
+            Some(&mut missing_credentials),
+        )?;
+        Ok(ModelFileAvailability {
+            ready: ModelFileSnapshot::new(catalog, entries),
+            missing_credentials,
+        })
     }
 
     fn read(
@@ -92,7 +131,9 @@ impl ModelFileReadGrants {
         key_routes: &[ModelFileRoute],
         mut lookup: impl FnMut(&ModelFileRoute, &str) -> Option<String>,
         mut entries: Option<&mut BindingEntries>,
+        mut missing_credentials: Option<&mut Vec<MissingModelCredential>>,
     ) -> Result<ModelCatalog> {
+        let report_missing = missing_credentials.is_some();
         if !self.file.is_absolute()
             || self
                 .file
@@ -204,6 +245,9 @@ impl ModelFileReadGrants {
                 let model = ModelMetadata::deserialize(model_value)
                     .map_err(|_| invalid_provider(provider))?;
                 let id = model.id;
+                if report_missing && id.trim().is_empty() {
+                    return Err(Error::Config("provider or model name is empty".into()));
+                }
                 if ungranted_ids.contains(id)
                     || selected
                         .get(id)
@@ -249,7 +293,18 @@ impl ModelFileReadGrants {
                         file_key_routes.contains(&(provider, key)),
                         value,
                         &mut lookup,
+                        report_missing,
                     )?),
+                };
+                let Some(client) = client else {
+                    missing_credentials
+                        .as_deref_mut()
+                        .expect("only availability returns missing credentials")
+                        .push(MissingModelCredential {
+                            provider: provider.into(),
+                            model: id.into(),
+                        });
+                    continue;
                 };
                 if let Some(entries) = entries.as_deref_mut() {
                     entries.entry(provider.into()).or_default().insert(
@@ -294,32 +349,48 @@ fn client_for_route(
     allow_file_key: bool,
     declaration: &Value,
     lookup: &mut impl FnMut(&ModelFileRoute, &str) -> Option<String>,
-) -> Result<NativeRouteClient> {
+    report_missing: bool,
+) -> Result<Option<NativeRouteClient>> {
     let provider = &route.provider;
     let endpoint = &route.endpoint;
-    if factory.has_credential(provider, endpoint) || !allow_file_key {
-        return factory.route_client(route.api, provider, endpoint);
+    let mut file_factory = None;
+    if allow_file_key
+        && !factory.has_credential(provider, endpoint)
+        && let Some(value) = declaration.get("apiKey")
+    {
+        let value = value
+            .as_str()
+            .ok_or_else(|| Error::Config("configured model API key must be a string".into()))?;
+        if let Some(key) =
+            expand_config_value(value, MAX_API_KEY_BYTES, |name| lookup(route, name))?
+        {
+            if !valid_api_key(&key) {
+                return Err(Error::Config("invalid configured model API key".into()));
+            }
+            let mut auth = HostAuthBuilder::new();
+            auth.register(
+                provider,
+                endpoint,
+                HostCredential::new(HostCredentialKind::ApiKey, key)?,
+            )?;
+            file_factory = Some(ModelClientFactory::new(auth.build()));
+        }
     }
-    let Some(value) = declaration.get("apiKey") else {
-        return factory.route_client(route.api, provider, endpoint);
-    };
-    let value = value
-        .as_str()
-        .ok_or_else(|| Error::Config("configured model API key must be a string".into()))?;
-    let Some(key) = expand_config_value(value, MAX_API_KEY_BYTES, |name| lookup(route, name))?
-    else {
-        return factory.route_client(route.api, provider, endpoint);
-    };
-    if !valid_api_key(&key) {
-        return Err(Error::Config("invalid configured model API key".into()));
+
+    let factory = file_factory.as_ref().unwrap_or(factory);
+    if report_missing {
+        if !factory.has_credential(provider, endpoint) {
+            return Ok(None);
+        }
+        factory
+            .route_client_without_environment(route.api, provider, endpoint)
+            .map(Some)
+    } else {
+        // Keep strict constructor validation and error ordering even without a key.
+        factory
+            .route_client(route.api, provider, endpoint)
+            .map(Some)
     }
-    let mut auth = HostAuthBuilder::new();
-    auth.register(
-        provider,
-        endpoint,
-        HostCredential::new(HostCredentialKind::ApiKey, key)?,
-    )?;
-    ModelClientFactory::new(auth.build()).route_client(route.api, provider, endpoint)
 }
 
 fn api_name(api: NativeModelApi) -> &'static str {
