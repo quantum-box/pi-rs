@@ -6284,13 +6284,8 @@ where
                 }
             } => match work {
             Work::Message(input, reply) => {
-                let result = input.persist(journal, observer, true);
-                match result {
-                    Ok(()) => { let _ = reply.send(Ok(())); }
-                    Err(error) => {
-                        let _ = reply.send(Err(error.to_string()));
-                        entry_error.get_or_insert(error);
-                    }
+                if let Err(error) = input.acknowledge(journal, observer, true, reply) {
+                    entry_error.get_or_insert(error);
                 }
             }
             Work::Child(child) => {
@@ -6306,21 +6301,10 @@ where
                         let _ = child.reply.send(result);
                     }
                     IdleChildAction::AppendEntry(entry, reply) => {
-                        if reply.is_closed() { let _ = child.reply.send(Ok(())); continue; }
-                        if entry.requires_settled() && let Err(error) = journal.ensure_settled() {
-                            let _ = reply.send(Err(error.to_string()));
-                            let _ = child.reply.send(Ok(()));
-                            continue;
+                        if let Err(error) = entry.acknowledge(journal, reply, |_, record| observer(Notification::Committed(record))) {
+                            entry_error.get_or_insert(error);
                         }
-                        let result = entry.persist(journal).map(|()| observer(Notification::Committed(journal.records().last().expect("appended custom entry"))));
-                        match result {
-                            Ok(()) => { let _ = reply.send(Ok(())); let _ = child.reply.send(Ok(())); }
-                            Err(error) => {
-                                let _ = reply.send(Err(error.to_string()));
-                                let _ = child.reply.send(Ok(()));
-                                if entry_error.is_none() { entry_error = Some(error); }
-                            }
-                        }
+                        let _ = child.reply.send(Ok(()));
                     }
                     IdleChildAction::ReadEntries(custom_type, mut reply) => {
                         drop(guard);
@@ -6399,11 +6383,7 @@ async fn prepare_idle_input_with_host(
         tokio::select! {
             biased;
             Some((input, reply)) = incoming.recv() => {
-                let result = input.persist(session, observer, true);
-                match result {
-                    Ok(()) => { let _ = reply.send(Ok(())); }
-                    Err(error) => { let _ = reply.send(Err(error.to_string())); return Err(error); }
-                }
+                input.acknowledge(session, observer, true, reply)?;
             }
             _ = cancellation.cancelled() => return Err(Error::Cancelled),
             result = &mut future => return result,

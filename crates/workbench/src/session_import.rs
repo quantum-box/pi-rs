@@ -3666,6 +3666,10 @@ mod tests {
             Event::ModelFinished { metadata, usage: pi_rs::UsageReport::Measured { usage }, .. }
                 if usage.input_tokens == 10 && metadata.cost_usd.is_none())));
         assert_eq!(reopened.statistics().cost, Some(0.5));
+        let summary = super::super::sessions::summary(&path, &reopened);
+        assert_eq!(summary.cost, 0.5);
+        let breakdown = super::super::rpc_entries::Entries::new(&reopened).usage_breakdown(&summary);
+        assert_eq!(serde_json::to_value(breakdown).unwrap(), json!([{"key":"/","cost":0.5,"tokens":11}]));
         assert!(pi_rs_workbench::session_html::render(&reopened).contains("Cost: $0.500"));
         drop(reopened);
 

@@ -4446,8 +4446,8 @@ impl View {
             self.observe_reasoning_drop(record);
         }
         let usage = sessions::summary(&args.session, session);
-        self.tokens = usage.input_tokens.saturating_add(usage.output_tokens);
-        self.usage_cost = super::rpc_entries::Entries::new(session).usage_cost();
+        self.tokens = usage.total_tokens;
+        self.usage_cost = usage.cost;
         if show_startup_header(args) {
             self.append(if crate::ui::keys::windows_keybindings() {
                 "Enter to send · Ctrl+Q to queue · Ctrl+O tools · Ctrl+T thinking · /help"
@@ -4514,6 +4514,7 @@ impl View {
         if self.model_operations.remove(operation) {
             if let Some(usage) = pi_rs_extensions::codemode::ModelUsage::from_outcome(outcome) {
                 self.tokens = self.tokens.saturating_add(usage.total_tokens);
+                self.usage_cost += usage.cost.total;
             }
             return;
         }
@@ -6197,10 +6198,9 @@ fn slash(
         "/session" => {
             let session = Session::snapshot(&args.session)?;
             let entries = super::rpc_entries::Entries::new(&session);
-            let mut summary = serde_json::to_value(sessions::summary(&args.session, &session))?;
-            summary["cost"] = json!(entries.usage_cost());
+            let summary = sessions::summary(&args.session, &session);
             view.append(&serde_json::to_string_pretty(&summary)?);
-            let breakdown = entries.usage_breakdown();
+            let breakdown = entries.usage_breakdown(&summary);
             if !breakdown.is_empty() {
                 view.append("Usage by model");
                 view.append(&serde_json::to_string_pretty(&breakdown)?);
@@ -13724,6 +13724,78 @@ mod tests {
         let mut resumed = View::default();
         resumed.restore(&args).unwrap();
         assert_session_totals(&mut resumed, &mut args);
+    }
+
+    #[test]
+    fn footer_preserves_codemode_reported_totals_and_billed_attempts_on_resume() {
+        use super::*;
+        use clap::Parser;
+        use pi_rs::{Invocation, ModelMetadata, Outcome, Record, ToolCall, Usage, UsageReport};
+
+        let mut args = Cli::parse_from(["pi", "--offline"]);
+        let mut records = Session::with_store(pi_rs::MemoryStore::default()).unwrap().records().to_vec();
+        let mut view = View::default();
+        let parent = uuid::Uuid::new_v4();
+        let child = uuid::Uuid::new_v4();
+        let invocation = |operation_id, name: &str| Invocation {
+            operation_id,
+            call: ToolCall { id: operation_id.to_string(), name: name.into(), arguments: "{}".into() },
+        };
+        for event in [
+            pi_rs::Event::ModelFinished {
+                request_id: uuid::Uuid::new_v4(),
+                metadata: ModelMetadata { cost_usd: json!(0.25).as_number().cloned(), ..Default::default() },
+                usage: UsageReport::Measured { usage: Usage { input_tokens:2, output_tokens:3 } },
+                failure: None,
+                partial: String::new(),
+                reply: None,
+            },
+            pi_rs::Event::Assistant {
+                content: String::new(),
+                invocations: vec![invocation(parent, "codemode")],
+                usage: None,
+                request_id: None,
+            },
+            pi_rs::Event::ToolStarted { operation_id: parent, tool_execution: None },
+            pi_rs::Event::ToolPlanned {
+                invocation: invocation(child, super::super::operation_models::TOOL),
+                parent_operation: parent,
+            },
+            pi_rs::Event::ToolStarted { operation_id: child, tool_execution: None },
+            pi_rs::Event::ToolFinished {
+                operation_id: child,
+                outcome: Outcome::Structured {
+                    data: json!({"usage":{"input":1,"output":3,"cacheRead":1,"cacheWrite":0,"totalTokens":9,
+                                         "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0.125}}}),
+                    attachments: Vec::new(),
+                },
+                states: Default::default(),
+            },
+            pi_rs::Event::ToolFinished {
+                operation_id: parent,
+                outcome: Outcome::Succeeded("done".into()),
+                states: Default::default(),
+            },
+        ] {
+            let last = records.last().unwrap();
+            let record = Record {
+                id: last.id + 1, parent: Some(last.id), version: last.version,
+                timestamp: None, run_id: None, event,
+            };
+            view.receive_worker(json!({"type":"record","record":record}), &mut args);
+            records.push(record);
+        }
+        assert_eq!((view.tokens, view.usage_cost), (14, 0.375));
+        let directory = tempfile::tempdir().unwrap();
+        args.session = directory.path().join("native.jsonl");
+        Session::from_records(records).unwrap().export_jsonl(&args.session).unwrap();
+        view.restore(&args).unwrap();
+        assert_eq!((view.tokens, view.usage_cost), (14, 0.375));
+
+        let session = Session::snapshot(&args.session).unwrap();
+        let summary = sessions::summary(&args.session, &session);
+        assert_eq!(summary.operation_usage.as_ref().unwrap().total_tokens, 9);
+        assert_eq!((summary.total_tokens, summary.cost), (14, 0.375));
     }
 
     #[test]

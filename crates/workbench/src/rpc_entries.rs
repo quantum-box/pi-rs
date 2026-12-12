@@ -72,16 +72,8 @@ fn attributed_usage(entry: &Value) -> Option<(String, &Value)> {
     usage.is_object().then_some((key, usage))
 }
 
-fn usage_entry_cost(entry: &Value) -> Option<f64> {
-    attributed_usage(entry)?.1["cost"]["total"].as_f64()
-}
-
 impl Entries {
-    pub(super) fn usage_cost(&self) -> f64 {
-        self.values.iter().filter_map(usage_entry_cost).sum()
-    }
-
-    pub(super) fn usage_breakdown(&self) -> Vec<ModelUsageTotal> {
+    pub(super) fn usage_breakdown(&self, summary: &super::sessions::SessionSummary) -> Vec<ModelUsageTotal> {
         let mut indices = HashMap::new();
         let mut totals: Vec<ModelUsageTotal> = Vec::new();
         for entry in &self.values {
@@ -97,12 +89,30 @@ impl Entries {
                 totals.len() - 1
             });
             let total = &mut totals[index];
-            for field in ["input", "output", "cacheRead", "cacheWrite"] {
-                total.tokens = total
-                    .tokens
-                    .saturating_add(usage[field].as_u64().unwrap_or_default());
-            }
-            total.cost += usage["cost"]["total"].as_f64().unwrap_or_default();
+            let components = || {
+                ["input", "output", "cacheRead", "cacheWrite"].into_iter().fold(0u64, |sum, field| {
+                    sum.saturating_add(usage[field].as_u64().unwrap_or_default())
+                })
+            };
+            let tokens = if entry["message"]["toolName"] == "codemode" {
+                usage["totalTokens"].as_u64().unwrap_or_else(components)
+            } else {
+                components()
+            };
+            total.tokens = total.tokens.saturating_add(tokens);
+            let cost = usage["cost"]["total"].as_f64().or_else(|| {
+                self.validation_error.is_none().then(|| pi_rs::pi_import::legacy_usage_cost(usage)).flatten()
+            });
+            total.cost += cost.unwrap_or_default();
+        }
+        let other_tokens = summary.total_tokens.saturating_sub(
+            totals.iter().fold(0_u64, |sum, entry| sum.saturating_add(entry.tokens)),
+        );
+        let other_cost = summary.cost - totals.iter().map(|entry| entry.cost).sum::<f64>();
+        // A billed attempt can be journaled without a corresponding Pi session entry.
+        let other_cost = if other_cost > f64::EPSILON * summary.cost.abs().max(1.0) { other_cost } else { 0.0 };
+        if other_tokens > 0 || other_cost > 0.0 {
+            totals.push(ModelUsageTotal { key: "Other recorded usage".into(), cost: other_cost, tokens: other_tokens });
         }
         totals.retain(|total| total.cost > 0.0 || total.tokens > 0);
         totals.sort_by(|a, b| b.cost.total_cmp(&a.cost));
@@ -2286,7 +2296,8 @@ mod tests {
             .unwrap();
         assert_eq!(session.current_messages().len(), 1);
         assert_eq!(session.statistics().tokens.total, 200);
-        let breakdown = Entries::new(&session).usage_breakdown();
+        let summary = super::super::sessions::summary(std::path::Path::new("usage.jsonl"), &session);
+        let breakdown = Entries::new(&session).usage_breakdown(&summary);
         assert_eq!(
             serde_json::to_value(breakdown).unwrap(),
             json!([

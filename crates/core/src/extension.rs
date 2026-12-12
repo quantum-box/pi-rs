@@ -370,16 +370,42 @@ pub(crate) enum SessionAppend {
 }
 
 impl SessionAppend {
-    pub(crate) fn persist(self, session: &mut crate::Session) -> crate::Result<()> {
-        match self {
+    pub(crate) fn acknowledge(
+        self,
+        session: &mut crate::Session,
+        reply: tokio::sync::oneshot::Sender<ExtensionResult<()>>,
+        on_commit: impl FnOnce(&crate::Session, &crate::Record),
+    ) -> Result<()> {
+        if reply.is_closed() {
+            return Ok(());
+        }
+        if matches!(self, Self::Custom(_))
+            && let Err(error) = session.ensure_settled()
+        {
+            return acknowledge_write(Err(error), reply, true);
+        }
+        let usage = matches!(self, Self::Usage(_));
+        let result = match self {
             Self::Custom(entry) => session.append_custom_entry(entry),
             Self::Usage(record) => session.append_usage(*record).map(|_| ()),
+        };
+        if result.is_ok() {
+            on_commit(
+                session,
+                session.records().last().expect("appended session entry"),
+            );
         }
+        acknowledge_write(result, reply, usage && session.ensure_writable().is_ok())
     }
+}
 
-    pub(crate) fn requires_settled(&self) -> bool {
-        matches!(self, Self::Custom(_))
-    }
+pub(crate) fn acknowledge_write(
+    result: Result<()>,
+    reply: tokio::sync::oneshot::Sender<ExtensionResult<()>>,
+    recoverable: bool,
+) -> Result<()> {
+    let _ = reply.send(result.as_ref().map_err(ToString::to_string).copied());
+    if recoverable { Ok(()) } else { result }
 }
 
 pub(crate) enum SessionEntryRequest {
@@ -461,13 +487,7 @@ where
                 }
             } => match request {
             Request::Entry(SessionEntryRequest::Append(entry, reply)) => {
-                if reply.is_closed() { continue; }
-                if entry.requires_settled() && let Err(error) = session.ensure_settled() {
-                    let _ = reply.send(Err(error.to_string()));
-                    continue;
-                }
-                let persisted = entry.persist(session).map(|()| observer(crate::Notification::Committed(session.records().last().expect("appended custom entry"))));
-                match persisted { Ok(()) => { let _ = reply.send(Ok(())); }, Err(error) => { let _ = reply.send(Err(error.to_string())); return Err(error); } }
+                entry.acknowledge(session, reply, |_, record| observer(crate::Notification::Committed(record)))?;
             }
             Request::Entry(SessionEntryRequest::List(custom_type, mut reply)) => {
                 if reply.is_closed() { continue; }
@@ -479,8 +499,7 @@ where
                 }
             }
             Request::Message(input, reply) => {
-                let persisted = input.persist(session, observer, true);
-                match persisted { Ok(()) => { let _ = reply.send(Ok(())); }, Err(error) => { let _ = reply.send(Err(error.to_string())); return Err(error); } }
+                input.acknowledge(session, observer, true, reply)?;
             }}
         }
     }

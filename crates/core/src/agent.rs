@@ -1638,15 +1638,7 @@ impl Agent<'_> {
                         _ = &mut notify => break,
                     }
                 };
-                match message.persist(session, observer, false) {
-                    Ok(()) => {
-                        let _ = reply.send(Ok(()));
-                    }
-                    Err(error) => {
-                        let _ = reply.send(Err(error.to_string()));
-                        return Err(error);
-                    }
-                }
+                message.acknowledge(session, observer, false, reply)?;
             }
         }
         drop(agent_start_incoming);
@@ -3917,10 +3909,7 @@ impl Agent<'_> {
                     tokio::select! {
                         biased;
                         Some((message, reply)) = incoming.recv() => {
-                            match message.persist(session, observer, false) {
-                                Ok(()) => { let _ = reply.send(Ok(())); }
-                                Err(error) => { let _ = reply.send(Err(error.to_string())); return Err(error); }
-                            }
+                            message.acknowledge(session, observer, false, reply)?;
                         }
                         _ = cancel.cancelled() => return Err(Error::Cancelled),
                         control = crate::LiveModelControl::ready(live_model.as_ref()) => {
@@ -4022,10 +4011,7 @@ impl Agent<'_> {
                     tokio::select! {
                         biased;
                         Some((message, reply)) = incoming.recv() => {
-                            match message.persist(session, observer, false) {
-                                Ok(()) => { let _ = reply.send(Ok(())); }
-                                Err(error) => { let _ = reply.send(Err(error.to_string())); return Err(error); }
-                            }
+                            message.acknowledge(session, observer, false, reply)?;
                         }
                         _ = cancel.cancelled() => return Err(Error::Cancelled),
                         control = crate::LiveModelControl::ready(live_model.as_ref()) => {
@@ -5291,10 +5277,7 @@ impl Agent<'_> {
                     tokio::select! {
                         biased;
                         Some((input, response)) = incoming.recv() => {
-                            match input.persist(session, observer, false) {
-                                Ok(()) => { let _ = response.send(Ok(())); },
-                                Err(error) => { let _ = response.send(Err(error.to_string())); return Err(error); }
-                            }
+                            input.acknowledge(session, observer, false, response)?;
                         }
                         result = &mut future => break result?,
                     }
@@ -5995,15 +5978,12 @@ impl Agent<'_> {
                             biased;
                             _ = cancel.cancelled() => return Err(Error::Cancelled),
                             Some((input, reply)) = incoming.recv() => {
-                                let result = match input {
+                                match input {
                                     CallbackWrite::Message(input) if matches!(input.delivery, crate::CustomMessageDelivery::NextTurn | crate::CustomMessageDelivery::TriggerTurn) => {
-                                        commit(session, Event::TreeMessageQueued { input }, observer)
+                                        let result = commit(session, Event::TreeMessageQueued { input }, observer);
+                                        crate::extension::acknowledge_write(result, reply, false)?;
                                     }
-                                    input => input.persist(session, observer, true),
-                                };
-                                match result {
-                                    Ok(()) => { let _ = reply.send(Ok(())); }
-                                    Err(error) => { let _ = reply.send(Err(error.to_string())); return Err(error); }
+                                    input => input.acknowledge(session, observer, true, reply)?,
                                 }
                             }
                             result = &mut future => break result,
@@ -8052,6 +8032,22 @@ pub(crate) type CallbackWriteRequest = (CallbackWrite, oneshot::Sender<crate::Ex
 type CallbackMessageSender = mpsc::Sender<CallbackWriteRequest>;
 
 impl CallbackWrite {
+    pub(crate) fn acknowledge(
+        self,
+        session: &mut Session,
+        observer: &mut Observer<'_>,
+        idle: bool,
+        reply: oneshot::Sender<crate::ExtensionResult<()>>,
+    ) -> Result<()> {
+        let usage = matches!(self, Self::Usage(_));
+        let result = self.persist(session, observer, idle);
+        crate::extension::acknowledge_write(
+            result,
+            reply,
+            usage && session.ensure_writable().is_ok(),
+        )
+    }
+
     pub(crate) fn persist(
         self,
         session: &mut Session,
@@ -8100,8 +8096,7 @@ async fn serve_compaction_hook<T, I: Into<AgentInput> + Send>(
             biased;
             _ = cancel.cancelled() => return Err(Error::Cancelled),
             Some((input, reply)) = incoming.recv() => {
-                let result = input.persist(session, observer, idle);
-                match result { Ok(()) => { let _ = reply.send(Ok(())); }, Err(error) => { let _ = reply.send(Err(error.to_string())); return Err(error); } }
+                input.acknowledge(session, observer, idle, reply)?;
             }
             control = crate::LiveModelControl::ready(live_model.as_ref()) => {
                 control.commit_pending(session, observer);
@@ -9495,10 +9490,12 @@ pub(crate) fn queue_input(
             if reply.is_closed() {
                 return Ok(());
             }
-            return reply_to_control(
-                CallbackWrite::Usage(Box::new(record)).persist(session, observer, false),
-                reply,
-            );
+            let result = CallbackWrite::Usage(Box::new(record)).persist(session, observer, false);
+            if result.is_err() && session.ensure_writable().is_ok() {
+                let _ = reply.send(result);
+                return Ok(());
+            }
+            return reply_to_control(result, reply);
         }
         AgentInput::EnqueueCustom { mut message, reply } => {
             if message.delivery == crate::CustomMessageDelivery::TriggerTurn {

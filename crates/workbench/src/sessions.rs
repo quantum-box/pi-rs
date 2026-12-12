@@ -214,6 +214,8 @@ pub struct SessionSummary {
     pub messages: usize,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub cost: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub operation_usage: Option<ModelUsage>,
 }
@@ -258,6 +260,8 @@ pub fn summary(path: &Path, session: &Session) -> SessionSummary {
         messages: 0,
         input_tokens: 0,
         output_tokens: 0,
+        total_tokens: 0,
+        cost: 0.0,
         operation_usage: None,
     };
     for record in session.branch() {
@@ -265,9 +269,12 @@ pub fn summary(path: &Path, session: &Session) -> SessionSummary {
             summary.messages += 1;
         }
     }
-    let tokens = session.statistics().tokens;
+    let (stats, cost) = session.statistics_with_reported_cost();
+    let tokens = stats.tokens;
     summary.input_tokens = tokens.input.saturating_add(tokens.cache_read).saturating_add(tokens.cache_write);
     summary.output_tokens = tokens.output;
+    summary.total_tokens = tokens.total;
+    summary.cost = cost;
     if let Some(operations) = model_operation_usage(session.records()) {
         summary.input_tokens = summary
             .input_tokens
@@ -275,6 +282,8 @@ pub fn summary(path: &Path, session: &Session) -> SessionSummary {
             .saturating_add(operations.cache_read)
             .saturating_add(operations.cache_write);
         summary.output_tokens = summary.output_tokens.saturating_add(operations.output);
+        summary.total_tokens = summary.total_tokens.saturating_add(operations.total_tokens);
+        summary.cost += operations.cost.total;
         summary.operation_usage = Some(operations);
     }
     summary

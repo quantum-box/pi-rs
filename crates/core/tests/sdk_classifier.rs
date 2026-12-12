@@ -7,7 +7,7 @@ use pi_rs_core::{
     ClassifierOptions, ClassifierQuestion, ClassifierRequest, ClassifierResult,
     ClassifierStopReason, Error, Event, Extension, ExtensionResult, ExtensionState, ImageContent,
     LifecycleEvent, Model, ModelEvent, ModelRequest, ModelStream, Outcome, Registry, Result,
-    SessionBuilder, Tool, ToolCall, ToolContext, ToolHost, ToolSpec,
+    SessionBuilder, Tool, ToolCall, ToolContext, ToolHost, ToolSpec, UsageRecord,
 };
 use serde_json::json;
 
@@ -139,15 +139,20 @@ impl Extension for NativeExtension {
         if matches!(event, LifecycleEvent::AgentStart { .. }) {
             let result = host.classify(&request(), &CancellationToken::new()).await;
             assert!(host.supports_usage_records());
-            host.append_usage(
-                serde_json::from_value(json!({
-                    "kind":"classifier", "provider":result.provider, "model":result.model,
-                    "usage":{"input":2,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":3,
-                             "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}}
-                }))
-                .unwrap(),
-            )
-            .await?;
+            let usage: UsageRecord = serde_json::from_value(json!({
+                "kind":"classifier", "provider":result.provider, "model":result.model,
+                "usage":{"input":2,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":3,
+                         "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}}
+            }))
+            .unwrap();
+            let mut oversized = usage.clone();
+            oversized.note = Some("\0".repeat(3 * 1024 * 1024));
+            let error = host.append_usage(oversized).await.unwrap_err();
+            assert!(
+                error.contains("journal record exceeds size limit"),
+                "{error}"
+            );
+            host.append_usage(usage).await?;
             self.seen.lock().unwrap().push(result);
         }
         Ok(())
@@ -190,11 +195,12 @@ async fn sdk_and_native_extension_share_the_host_classifier() {
         began: tokio::sync::Notify::new(),
     });
     let extension = Arc::new(NativeExtension::default());
+    let directory = tempfile::tempdir().unwrap();
     let mut session = SessionBuilder::new(Arc::new(Chat), "chat")
         .classifier(backend.clone())
         .extension(extension.clone())
         .unwrap()
-        .in_memory()
+        .open(directory.path().join("classifier.jsonl"))
         .unwrap();
     let initial_records = session.journal().unwrap().records().len();
     let result = session

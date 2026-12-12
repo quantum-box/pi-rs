@@ -769,13 +769,8 @@ async fn notify_session_callback(
             tokio::select! {
                 biased;
                 Some((input, reply)) = incoming.recv() => {
-                    let result = input.persist(session, observer, idle);
-                    match result {
-                        Ok(()) => { let _ = reply.send(Ok(())); }
-                        Err(error) => {
-                            let _ = reply.send(Err(error.to_string()));
-                            if host_error.is_none() { host_error = Some(error); }
-                        }
+                    if let Err(error) = input.acknowledge(session, observer, idle, reply) {
+                        host_error.get_or_insert(error);
                     }
                 }
                 control = crate::LiveModelControl::ready(live_model.as_ref()) => {
@@ -871,18 +866,13 @@ pub(crate) async fn notify_idle_session_entries(
                         }
                     } => match request {
                         Request::Entry(SessionEntryRequest::Append(entry, reply)) => {
-                            if reply.is_closed() { continue; }
-                            if entry.requires_settled() && let Err(error) = session.ensure_settled() { let _ = reply.send(Err(error.to_string())); continue; }
-                            let result = entry.persist(session).map(|()| {
-                                let record = session.records().last().expect("appended custom entry");
+                            if let Err(error) = entry.acknowledge(session, reply, |session, record| {
                                 if let Some(on_entry) = &mut on_entry {
                                     on_entry(session, record);
                                 }
                                 observer(Notification::Committed(record));
-                            });
-                            match result {
-                                Ok(()) => { let _ = reply.send(Ok(())); }
-                                Err(error) => { let _ = reply.send(Err(error.to_string())); if host_error.is_none() { host_error = Some(error); } }
+                            }) {
+                                host_error.get_or_insert(error);
                             }
                         }
                         Request::Entry(SessionEntryRequest::List(custom_type, mut reply)) => {
@@ -895,10 +885,8 @@ pub(crate) async fn notify_idle_session_entries(
                             }
                         }
                         Request::Message(input, reply) => {
-                            let result = input.persist(session, observer, true);
-                            match result {
-                                Ok(()) => { let _ = reply.send(Ok(())); }
-                                Err(error) => { let _ = reply.send(Err(error.to_string())); if host_error.is_none() { host_error = Some(error); } }
+                            if let Err(error) = input.acknowledge(session, observer, true, reply) {
+                                host_error.get_or_insert(error);
                             }
                         }
                     }

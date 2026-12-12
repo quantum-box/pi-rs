@@ -15,14 +15,19 @@ pub struct SessionStats {
     pub tokens: TokenTotals,
     pub cost: Option<f64>,
 }
-impl SessionStats {
+struct Accounting {
+    stats: SessionStats,
+    reported_cost: f64,
+}
+
+impl Accounting {
     fn add_usage(
         &mut self,
         usage: crate::Usage,
         metadata: Option<&crate::ModelMetadata>,
         recovered_cost: Option<f64>,
     ) {
-        self.tokens.add(usage, metadata);
+        self.stats.tokens.add(usage, metadata);
         let cost = metadata
             .and_then(|metadata| metadata.cost_usd.as_ref())
             .and_then(serde_json::Number::as_f64)
@@ -32,7 +37,11 @@ impl SessionStats {
     }
 
     fn add_cost(&mut self, cost: Option<f64>) {
-        self.cost = self
+        if let Some(cost) = cost {
+            self.reported_cost += cost;
+        }
+        self.stats.cost = self
+            .stats
             .cost
             .zip(cost)
             .map(|(total, cost)| total + cost)
@@ -84,7 +93,7 @@ fn statistics<'a>(
     session: &Session,
     records: impl Iterator<Item = &'a crate::Record> + Clone,
     selected_branch: bool,
-) -> SessionStats {
+) -> Accounting {
     let measured: std::collections::BTreeMap<_, _> = records
         .clone()
         .filter_map(|record| match &record.event {
@@ -104,11 +113,14 @@ fn statistics<'a>(
             _ => None,
         })
         .collect();
-    let mut stats = SessionStats {
-        session_id: session.session_id(),
-        session_name: session.name().map(str::to_owned),
-        cost: Some(0.0),
-        ..SessionStats::default()
+    let mut accounting = Accounting {
+        stats: SessionStats {
+            session_id: session.session_id(),
+            session_name: session.name().map(str::to_owned),
+            cost: Some(0.0),
+            ..SessionStats::default()
+        },
+        reported_cost: 0.0,
     };
     let legacy_costs: std::collections::BTreeMap<_, _> = measured
         .iter()
@@ -126,14 +138,14 @@ fn statistics<'a>(
         let recovered_cost = legacy_costs.get(id).and_then(|(source, cost)| {
             (verified.as_ref()?.get(source).copied()? > 0).then_some(*cost)
         });
-        stats.add_usage(*usage, Some(metadata), recovered_cost);
+        accounting.add_usage(*usage, Some(metadata), recovered_cost);
     }
     let mut pending_summary = None;
     for record in records {
         match &record.event {
             Event::User { .. } | Event::UserWithImages { .. } => {
-                stats.user_messages += 1;
-                stats.total_messages += 1;
+                accounting.stats.user_messages += 1;
+                accounting.stats.total_messages += 1;
             }
             Event::Assistant {
                 invocations,
@@ -141,27 +153,30 @@ fn statistics<'a>(
                 request_id,
                 ..
             } => {
-                stats.assistant_messages += 1;
-                stats.total_messages += 1;
-                stats.tool_calls = stats.tool_calls.saturating_add(invocations.len() as u64);
+                accounting.stats.assistant_messages += 1;
+                accounting.stats.total_messages += 1;
+                accounting.stats.tool_calls = accounting
+                    .stats
+                    .tool_calls
+                    .saturating_add(invocations.len() as u64);
                 if let Some(usage) = usage
                     && request_id.is_none_or(|id| !measured.contains_key(&id))
                 {
-                    stats.add_usage(*usage, None, None);
+                    accounting.add_usage(*usage, None, None);
                 }
                 pending_summary = None;
             }
             Event::ToolFinished { operation_id, .. } if !nested.contains(operation_id) => {
-                stats.tool_results += 1;
-                stats.total_messages += 1;
+                accounting.stats.tool_results += 1;
+                accounting.stats.total_messages += 1;
             }
             Event::BashExecution { .. } => {
-                stats.total_messages += 1;
+                accounting.stats.total_messages += 1;
             }
             Event::ModelRequested { request_id, .. } => {
                 pending_summary = None;
                 if request_id.is_none_or(|id| !measured.contains_key(&id)) {
-                    stats.cost = None;
+                    accounting.stats.cost = None;
                 }
             }
             Event::ModelFinished { usage, reply, .. } => {
@@ -170,23 +185,23 @@ fn statistics<'a>(
                     _ => None,
                 };
                 if !matches!(usage, crate::UsageReport::Measured { .. }) {
-                    stats.cost = None;
+                    accounting.stats.cost = None;
                 }
             }
             Event::UsageRecorded { record } => {
                 let usage = &record.usage;
-                stats.tokens.add_counts(
+                accounting.stats.tokens.add_counts(
                     usage.input,
                     usage.output,
                     usage.cache_read,
                     usage.cache_write,
                 );
-                stats.add_cost(usage.cost.total.as_f64());
+                accounting.add_cost(usage.cost.total.as_f64());
             }
             Event::CacheWarm {
                 usage, metadata, ..
             } => {
-                stats.add_usage(*usage, Some(metadata), None);
+                accounting.add_usage(*usage, Some(metadata), None);
             }
             Event::Compacted { .. } | Event::BranchSummary { .. } => {
                 // An unlinked, physically adjacent completion can be from an
@@ -204,7 +219,7 @@ fn statistics<'a>(
                             measured.contains_key(&details.request_id)
                         });
                     if !counted {
-                        stats.add_usage(
+                        accounting.add_usage(
                             usage,
                             details.as_ref().map(|details| &details.metadata),
                             None,
@@ -216,7 +231,7 @@ fn statistics<'a>(
             _ => {}
         }
     }
-    stats
+    accounting
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -230,12 +245,18 @@ pub struct ContextUsage {
 impl Session {
     /// Durable totals across all branches and compacted history, as in Pi.
     pub fn statistics(&self) -> SessionStats {
-        statistics(self, self.records().iter(), false)
+        statistics(self, self.records().iter(), false).stats
+    }
+
+    /// Session statistics and the subtotal of recorded costs, even if other costs are unknown.
+    pub fn statistics_with_reported_cost(&self) -> (SessionStats, f64) {
+        let accounting = statistics(self, self.records().iter(), false);
+        (accounting.stats, accounting.reported_cost)
     }
 
     /// Totals for the selected branch, including its compacted history.
     pub fn branch_statistics(&self) -> SessionStats {
-        statistics(self, self.branch().into_iter(), true)
+        statistics(self, self.branch().into_iter(), true).stats
     }
 
     /// Current branch usage for a known context window. Zero means unknown.
