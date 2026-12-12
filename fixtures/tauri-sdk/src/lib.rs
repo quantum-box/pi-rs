@@ -101,6 +101,15 @@ pub mod commands {
     }
 
     #[tauri::command]
+    pub async fn wait_for_idle(state: tauri::State<'_, AppState>) -> Result<(), String> {
+        state
+            .control
+            .wait_for_idle()
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    #[tauri::command]
     pub async fn close(state: tauri::State<'_, AppState>) -> Result<(), String> {
         let mut result = state.close_result.subscribe();
         if !state

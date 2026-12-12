@@ -658,13 +658,18 @@ fn abort(state: tauri::State<'_, AppState>) {
     state.control.abort();
 }
 
+#[tauri::command]
+async fn wait_for_idle(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    state.control.wait_for_idle().await.map_err(|e| e.to_string())
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let model = Arc::new(Ollama::new("http://127.0.0.1:11434/v1/chat/completions", None)?);
     let session = SessionBuilder::new(model, "qwen2.5:7b").in_memory()?;
     let control = session.controls();
     tauri::Builder::default()
         .manage(AppState { session: Mutex::new(session), control })
-        .invoke_handler(tauri::generate_handler![prompt, abort])
+        .invoke_handler(tauri::generate_handler![prompt, abort, wait_for_idle])
         .run(tauri::generate_context!())?;
     Ok(())
 }
@@ -672,7 +677,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 Call `invoke('prompt', { text: 'Hello' })` or `invoke('abort')` from the
 frontend using `@tauri-apps/api/core`. Prompt calls are serialized by the async
-mutex. Abort uses a cloned control and does not wait for the prompt's lock.
+mutex. A separate `invoke('wait_for_idle')` can await settlement through the
+cloned control while the prompt owns that mutex. Abort also uses the control.
 For streaming, subscribe before starting a prompt with `session.subscribe()`
 and forward only the events the frontend needs; slow receivers can lag, and
 request/record events may contain private context. Call `close().await` when
@@ -743,6 +749,16 @@ make the session busy while streaming stays false. Clearing streaming status
 before the settled hook lets a host observe the same lifecycle boundary as Pi.
 Activity describes work started through the SDK. A separate `Agent` driven
 directly against a journal has its own activity.
+
+Use `SessionControl::wait_for_idle().await` when a host command needs to await
+settlement. The SDK shares the completion signal among concurrent waiters. A
+call that observes idle returns immediately, including during the settled hook.
+A call that observes a busy run waits through its settled callbacks. Dropping
+a waiter leaves the operation running. Cancelling or dropping the operation
+releases its waiters. Closing the session reports a closed-session error to
+pending waiters. An attempt to wait for settlement from the busy operation's
+own task or callback-scoped control returns an error. Expired callback-scoped
+controls remain invalid.
 
 ## Compaction events
 

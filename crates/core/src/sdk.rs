@@ -146,7 +146,7 @@ tokio::task_local! {
 // One scope covers one SDK operation. Its drop also runs when the operation
 // is abandoned during a provider call, a retry wait, or an extension hook.
 struct CompactionPublication {
-    status: crate::agent::CompactionStatus,
+    activity: Arc<SessionActivity>,
     manual_activity: Option<crate::agent::CompactionActivity>,
     sender: broadcast::WeakSender<Arc<CompactionEvent>>,
     active: Option<crate::CompactionTrigger>,
@@ -212,7 +212,11 @@ impl Drop for CompactionPublication {
 fn with_compaction_publication(session: &Session, update: impl FnOnce(&mut CompactionPublication)) {
     let _ = COMPACTION_EVENTS.try_with(|state| {
         let mut state = state.borrow_mut();
-        if state.status.same_session(&session.compaction_status) {
+        if state
+            .activity
+            .compaction
+            .same_session(&session.compaction_status)
+        {
             update(&mut state);
         }
     });
@@ -278,7 +282,12 @@ pub(crate) struct ManualCompaction;
 
 pub(crate) fn finish_manual_compaction_activity(session: &Session) {
     with_compaction_publication(session, |state| {
-        drop(state.manual_activity.take());
+        if let Some(manual) = state.manual_activity.take() {
+            drop(manual);
+            if state.activity.is_idle() {
+                state.activity.settled.cancel();
+            }
+        }
     });
 }
 
@@ -374,6 +383,17 @@ pub enum ModelToolCallUpdate {
 struct SessionActivity {
     run: crate::agent::RunStatus,
     compaction: crate::agent::CompactionStatus,
+    settled: CancellationToken,
+}
+
+impl SessionActivity {
+    fn is_idle(&self) -> bool {
+        !self.run.is_active() && !self.compaction.is_compacting()
+    }
+}
+
+tokio::task_local! {
+    static SDK_ACTIVITY: Arc<SessionActivity>;
 }
 
 type SessionActivitySlot = Arc<Mutex<Option<Arc<SessionActivity>>>>;
@@ -381,6 +401,12 @@ type SessionActivitySlot = Arc<Mutex<Option<Arc<SessionActivity>>>>;
 struct RegisteredActivity {
     slot: SessionActivitySlot,
     handles: Arc<SessionActivity>,
+}
+
+impl RegisteredActivity {
+    async fn scope<F: Future>(&self, future: F) -> F::Output {
+        SDK_ACTIVITY.scope(self.handles.clone(), future).await
+    }
 }
 
 impl Drop for RegisteredActivity {
@@ -392,6 +418,8 @@ impl Drop for RegisteredActivity {
         {
             *activity = None;
         }
+        drop(activity);
+        self.handles.settled.cancel();
     }
 }
 
@@ -413,7 +441,7 @@ impl SessionEvents {
         COMPACTION_EVENTS
             .scope(
                 RefCell::new(CompactionPublication {
-                    status: activity.handles.compaction.clone(),
+                    activity: activity.handles.clone(),
                     manual_activity: None,
                     sender: self.compaction.clone(),
                     active: None,
@@ -1640,10 +1668,52 @@ impl SessionControl {
             return Err(Error::Config("session is closed".into()));
         }
         Ok(self
-            .with_active_activity(|activity| {
-                !activity.run.is_active() && !activity.compaction.is_compacting()
-            })
+            .with_active_activity(SessionActivity::is_idle)
             .unwrap_or(true))
+    }
+
+    /// Wait for the current SDK operation to settle, returning immediately if idle.
+    ///
+    /// This does not lock the session journal. Use a cloned control in a separate
+    /// host task or command. A busy operation cannot wait for itself from one of
+    /// its callbacks. Dropping the waiter leaves the operation running.
+    pub async fn wait_for_idle(&self) -> Result<()> {
+        let closed = || Error::Config("session is closed".into());
+        let settled = {
+            let _guard = self.scoped_guard()?;
+            if self.owner.closed.is_cancelled() || self.input.is_closed() {
+                return Err(closed());
+            }
+            // Capture the completion latch under the same lock that registers
+            // and clears the operation. Completion remains visible to a waiter
+            // even if it happens before the future below first polls the latch.
+            let slot = self.activity.lock().expect("SDK session activity");
+            let Some(activity) = slot.as_ref().filter(|activity| !activity.is_idle()) else {
+                return Ok(());
+            };
+            let same_activity = SDK_ACTIVITY
+                .try_with(|current| Arc::ptr_eq(current, activity))
+                .unwrap_or(false)
+                || COMPACTION_EVENTS
+                    .try_with(|state| {
+                        state
+                            .try_borrow()
+                            .is_ok_and(|state| Arc::ptr_eq(&state.activity, activity))
+                    })
+                    .unwrap_or(false);
+            if same_activity || self.callback_scope().is_some() {
+                return Err(Error::Config(
+                    "cannot wait for idle from an active session callback".into(),
+                ));
+            }
+            activity.settled.clone()
+        };
+        tokio::select! {
+            biased;
+            _ = self.owner.closed.cancelled() => Err(closed()),
+            _ = self.input.closed() => Err(closed()),
+            _ = settled.cancelled() => Ok(()),
+        }
     }
 
     fn with_active_activity<T>(&self, operation: impl FnOnce(&SessionActivity) -> T) -> Option<T> {
@@ -1658,6 +1728,7 @@ impl SessionControl {
         let handles = Arc::new(SessionActivity {
             run: journal.run_status.clone(),
             compaction: journal.compaction_status.clone(),
+            settled: CancellationToken::new(),
         });
         *self.activity.lock().expect("SDK session activity") = Some(handles.clone());
         RegisteredActivity {
@@ -3066,6 +3137,13 @@ impl AgentSession {
     pub fn controls(&self) -> SessionControl {
         self.control.clone()
     }
+
+    /// Wait for the current SDK operation to settle.
+    /// A host task that cannot borrow the session can use [SessionControl::wait_for_idle].
+    pub async fn wait_for_idle(&self) -> Result<()> {
+        self.control.wait_for_idle().await
+    }
+
     /// A slow subscriber receives a broadcast lag error instead of blocking execution.
     /// Once close begins teardown, new subscribers receive a closed channel.
     pub fn subscribe(&self) -> broadcast::Receiver<SessionEvent> {
@@ -4846,15 +4924,15 @@ impl AgentSession {
                 revoked: revoked.clone(),
             }),
         };
-        let mut result = agent
-            .navigate_tree_with_resolution(
+        let mut result = activity
+            .scope(agent.navigate_tree_with_resolution(
                 &mut journal,
                 selected,
                 options,
                 &active.token,
                 &mut observer,
                 tree_resolution,
-            )
+            ))
             .await;
         if result.is_ok()
             || journal.records()[first_record..].iter().any(|record| {
@@ -5667,7 +5745,7 @@ impl AgentSession {
             && !self.registry.extensions.is_empty()
         {
             let journal = self.journal_async().await;
-            let _activity = self.control.register_activity(&journal);
+            let activity = self.control.register_activity(&journal);
             let agent = Agent {
                 model: self.model.as_ref(),
                 model_name: &self.model_name,
@@ -5675,8 +5753,8 @@ impl AgentSession {
                 system_prompt: &self.system_prompt,
                 limits: self.limits.clone(),
             };
-            agent
-                .settle_recovery_before_hooks(&journal, *run_id)
+            activity
+                .scope(agent.settle_recovery_before_hooks(&journal, *run_id))
                 .await?;
             return Err(Error::Session(
                 "pending compaction recovery requires reconciliation after extensions changed"
@@ -5902,8 +5980,8 @@ impl AgentSession {
                 .await
         };
         let mut result = events.with_run_events(&activity, run).await;
-        drop(activity);
         let final_inputs = active.finish_inputs(&mut journal, &mut input_queue, &mut observe);
+        drop(activity);
         if result.is_ok()
             && let Err(error) = final_inputs
         {
@@ -20905,6 +20983,14 @@ mod tests {
             } else {
                 let stale = self.saved.lock().unwrap().clone().unwrap();
                 assert!(stale.scoped().is_err());
+                assert!(
+                    stale
+                        .wait_for_idle()
+                        .await
+                        .unwrap_err()
+                        .to_string()
+                        .contains("callback has finished")
+                );
                 assert!(stale.steer("late").await.is_err());
                 assert!(
                     stale

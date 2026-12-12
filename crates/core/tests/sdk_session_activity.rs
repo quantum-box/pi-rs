@@ -1,10 +1,21 @@
-use std::{fmt::Debug, future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    fmt::Debug,
+    future::Future,
+    pin::Pin,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
+use futures_util::FutureExt;
 use pi_rs_core::{
     AgentBeforeSettle, BeforeAgentStartEvent, BeforeAgentStartResult, BoundaryDecision,
-    CompactionTokens, Extension, ExtensionResult, ExtensionState, ImageContent, LifecycleEvent,
-    Limits, Message, MessageLifecycleEvent, Model, ModelEvent, ModelRequest, ModelStream, Session,
-    SessionBuilder, SessionControl, Usage,
+    CompactionTokens, Error, Extension, ExtensionResult, ExtensionState, ImageContent,
+    LifecycleEvent, Limits, Message, MessageLifecycleEvent, Model, ModelEvent, ModelRequest,
+    ModelStream, RetryEvent, RetrySettings, Session, SessionBuilder, SessionControl, SessionEvent,
+    Usage,
 };
 use tokio::{sync::Notify, time::timeout};
 
@@ -44,6 +55,7 @@ fn assert_status(control: &SessionControl, streaming: bool, compacting: bool) {
 struct FixtureModel {
     answer: Gate,
     summary: Gate,
+    attempts: AtomicUsize,
 }
 
 #[async_trait::async_trait]
@@ -57,7 +69,10 @@ impl Model for FixtureModel {
             self.summary.pause().await;
             "summary"
         } else {
-            if content == "blocked" {
+            if content == "retry" && self.attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+                return Err(Error::RetryableModel("fixture retry".into()));
+            }
+            if matches!(content.as_str(), "blocked" | "retry") {
                 self.answer.pause().await;
             }
             "answer"
@@ -92,12 +107,30 @@ async fn control_status_clears_after_completion_drop_and_close() {
             Session::from_records(records).unwrap(),
         );
         assert_status(&control, false, false);
-        {
+        assert!(active.wait_for_idle().now_or_never().unwrap().is_ok());
+        let waiters = {
             let prompt = active.prompt("blocked");
             tokio::pin!(prompt);
             model.answer.wait(prompt.as_mut()).await;
             assert_status(&control, true, false);
             assert_status(&other.controls(), false, false);
+            assert!(other.wait_for_idle().now_or_never().unwrap().is_ok());
+            let mut waiters = Vec::new();
+            for _ in 0..2 {
+                let (entered, observed) = tokio::sync::oneshot::channel();
+                let control = control.clone();
+                waiters.push(tokio::spawn(async move {
+                    let mut wait = std::pin::pin!(control.wait_for_idle());
+                    assert!(futures_util::poll!(wait.as_mut()).is_pending());
+                    entered.send(()).unwrap();
+                    wait.await
+                }));
+                timeout(TIMEOUT, observed).await.unwrap().unwrap();
+            }
+            {
+                let mut abandoned = Box::pin(control.wait_for_idle());
+                assert!(futures_util::poll!(abandoned.as_mut()).is_pending());
+            }
 
             let registry = pi_rs_core::Registry::default();
             let agent = pi_rs_core::Agent {
@@ -126,11 +159,27 @@ async fn control_status_clears_after_completion_drop_and_close() {
                 model.answer.release.notify_one();
                 assert_eq!(timeout(TIMEOUT, prompt).await.unwrap().unwrap(), "answer");
             }
+            waiters
+        };
+        for waiter in waiters {
+            timeout(TIMEOUT, waiter)
+                .await
+                .expect("registered idle waiter did not wake")
+                .unwrap()
+                .unwrap();
         }
         assert_status(&control, false, false);
         active.close().await.unwrap();
         assert!(control.is_streaming().is_err());
         assert!(control.is_idle().is_err());
+        assert!(
+            control
+                .wait_for_idle()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("session is closed")
+        );
     }
 }
 
@@ -172,6 +221,7 @@ async fn a_direct_agent_run_is_independent_of_the_sdk_controls() {
     tokio::pin!(summary);
     model.summary.wait(summary.as_mut()).await;
     assert_status(&control, false, false);
+    assert!(control.wait_for_idle().now_or_never().unwrap().is_ok());
     control.abort_compaction();
     model.summary.release.notify_one();
     timeout(TIMEOUT, summary).await.unwrap().unwrap();
@@ -196,12 +246,15 @@ async fn manual_and_automatic_compaction_have_distinct_streaming_status() {
         restored.set_auto_compaction_control(journal.auto_compaction_control());
         *journal = restored;
     }
+    let mut manual_wait = Box::pin(control.wait_for_idle());
     {
         let summary = session.summarize(0);
         tokio::pin!(summary);
         model.summary.wait(summary.as_mut()).await;
         assert_status(&control, false, true);
+        assert!(futures_util::poll!(manual_wait.as_mut()).is_pending());
     }
+    timeout(TIMEOUT, manual_wait).await.unwrap().unwrap();
     assert_status(&control, false, false);
     control
         .set_compaction_tokens(CompactionTokens {
@@ -213,17 +266,80 @@ async fn manual_and_automatic_compaction_have_distinct_streaming_status() {
     tokio::pin!(prompt);
     model.summary.wait(prompt.as_mut()).await;
     assert_status(&control, true, true);
+    let mut wait = Box::pin(control.wait_for_idle());
+    assert!(futures_util::poll!(wait.as_mut()).is_pending());
     model.summary.release.notify_one();
 
     model.answer.wait(prompt.as_mut()).await;
     assert_status(&control, true, false);
+    assert!(futures_util::poll!(wait.as_mut()).is_pending());
     model.answer.release.notify_one();
-    timeout(TIMEOUT, prompt).await.unwrap().unwrap();
+    let (answer, idle) = timeout(TIMEOUT, async { tokio::join!(prompt, wait) })
+        .await
+        .unwrap();
+    answer.unwrap();
+    idle.unwrap();
     assert_status(&control, false, false);
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_wait_spans_retry_backoff_and_the_retried_request() {
+    for abort in [false, true] {
+        let model = Arc::new(FixtureModel::default());
+        let mut session = SessionBuilder::new(model.clone(), "fixture")
+            .in_memory()
+            .unwrap();
+        let control = session.controls();
+        control
+            .set_retry_settings(RetrySettings {
+                enabled: true,
+                max_retries: 1,
+                base_delay_ms: 100,
+                max_agent_delay_ms: 100,
+            })
+            .unwrap();
+        let mut events = session.subscribe();
+        let prompt = session.prompt("retry");
+        tokio::pin!(prompt);
+        timeout(TIMEOUT, async {
+            loop {
+                tokio::select! {
+                    result = prompt.as_mut() => panic!("prompt finished before retry backoff: {result:?}"),
+                    event = events.recv() => {
+                        if matches!(event.unwrap(), SessionEvent::Retry(RetryEvent::Start { attempt: 1, .. })) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }).await.unwrap();
+        let mut wait = Box::pin(control.wait_for_idle());
+        assert!(control.is_retrying().unwrap());
+        assert!(futures_util::poll!(wait.as_mut()).is_pending());
+        tokio::time::advance(Duration::from_millis(100)).await;
+        model.answer.wait(prompt.as_mut()).await;
+        assert!(!control.is_retrying().unwrap());
+        assert!(futures_util::poll!(wait.as_mut()).is_pending());
+        if abort {
+            control.abort();
+        } else {
+            model.answer.release.notify_one();
+        }
+        let (result, idle) = timeout(TIMEOUT, async { tokio::join!(prompt, wait) })
+            .await
+            .unwrap();
+        if abort {
+            assert!(matches!(result, Err(Error::Cancelled)));
+        } else {
+            assert_eq!(result.unwrap(), "answer");
+        }
+        idle.unwrap();
+    }
 }
 
 #[derive(Default)]
 struct BoundaryFixture {
+    control: OnceLock<SessionControl>,
     image_start: Gate,
     preparation: Gate,
     before_settle: Gate,
@@ -245,6 +361,14 @@ impl Extension for BoundaryFixture {
         _: &BeforeAgentStartEvent,
         _: Option<&ExtensionState>,
     ) -> ExtensionResult<BeforeAgentStartResult> {
+        let error = self
+            .control
+            .get()
+            .unwrap()
+            .wait_for_idle()
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("active session callback"));
         self.preparation.pause().await;
         Ok(BeforeAgentStartResult::default())
     }
@@ -308,6 +432,7 @@ async fn status_tracks_the_run_through_the_settled_boundary() {
             .in_memory()
             .unwrap();
         let control = session.controls();
+        extension.control.set(control.clone()).ok().unwrap();
         let prompt = async {
             if with_image {
                 let attachment = ImageContent {
@@ -330,6 +455,8 @@ async fn status_tracks_the_run_through_the_settled_boundary() {
         }
         extension.preparation.wait(prompt.as_mut()).await;
         assert_status(&control, true, false);
+        let mut wait = Box::pin(control.wait_for_idle());
+        assert!(futures_util::poll!(wait.as_mut()).is_pending());
         extension.preparation.release.notify_one();
 
         extension.before_settle.wait(prompt.as_mut()).await;
@@ -338,7 +465,13 @@ async fn status_tracks_the_run_through_the_settled_boundary() {
 
         extension.settled.wait(prompt.as_mut()).await;
         assert_status(&control, false, false);
+        assert!(control.wait_for_idle().now_or_never().unwrap().is_ok());
+        assert!(futures_util::poll!(wait.as_mut()).is_pending());
         extension.settled.release.notify_one();
-        assert_eq!(timeout(TIMEOUT, prompt).await.unwrap().unwrap(), "answer");
+        let (answer, idle) = timeout(TIMEOUT, async { tokio::join!(prompt, wait) })
+            .await
+            .unwrap();
+        assert_eq!(answer.unwrap(), "answer");
+        idle.unwrap();
     }
 }

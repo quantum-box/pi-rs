@@ -234,10 +234,44 @@ async fn replacing_or_sharing_settings_does_not_move_session_status() {
     assert!(!control.is_compacting().unwrap());
 }
 
+#[derive(Default)]
+struct ManualFailureHook {
+    failure: Gate,
+}
+
+#[async_trait::async_trait]
+impl Extension for ManualFailureHook {
+    fn id(&self) -> &str {
+        "manual-compaction-failure"
+    }
+
+    fn handles_lifecycle(&self) -> bool {
+        true
+    }
+
+    fn handles_session_lifecycle(&self) -> bool {
+        true
+    }
+
+    async fn lifecycle(
+        &self,
+        event: &LifecycleEvent,
+        _: Option<&ExtensionState>,
+    ) -> ExtensionResult<()> {
+        if matches!(event, LifecycleEvent::SessionCompactFailed { .. }) {
+            self.failure.block().await;
+        }
+        Ok(())
+    }
+}
+
 #[tokio::test]
-async fn cancelling_manual_compaction_clears_status() {
+async fn cancelling_manual_compaction_releases_idle_wait_before_failure_callback_finishes() {
     let model = Arc::new(Fixture::default());
+    let hooks = Arc::new(ManualFailureHook::default());
     let mut session = SessionBuilder::new(model.clone(), "fixture")
+        .extension(hooks.clone())
+        .unwrap()
         .in_memory()
         .unwrap();
     session.prompt("older context").await.unwrap();
@@ -247,7 +281,13 @@ async fn cancelling_manual_compaction_clears_status() {
     model.summary.wait(summary.as_mut()).await;
     assert!(control.is_compacting().unwrap());
 
+    let mut wait = Box::pin(control.wait_for_idle());
+    assert!(futures_util::poll!(wait.as_mut()).is_pending());
     control.abort();
+    hooks.failure.wait(summary.as_mut()).await;
+    assert!(control.is_idle().unwrap());
+    timeout(TIMEOUT, wait).await.unwrap().unwrap();
+    hooks.failure.open();
     assert!(matches!(
         timeout(TIMEOUT, summary).await.unwrap(),
         Err(Error::Cancelled)
@@ -335,6 +375,8 @@ async fn branch_compaction_status_ends_before_the_session_tree_hook() {
     tokio::pin!(navigation);
     hooks.preflight.wait(navigation.as_mut()).await;
     assert!(control.is_compacting().unwrap());
+    let mut wait = Box::pin(control.wait_for_idle());
+    assert!(futures_util::poll!(wait.as_mut()).is_pending());
     hooks.preflight.open();
 
     model.summary.wait(navigation.as_mut()).await;
@@ -345,9 +387,15 @@ async fn branch_compaction_status_ends_before_the_session_tree_hook() {
 
     hooks.completion.wait(navigation.as_mut()).await;
     assert!(!control.is_compacting().unwrap());
+    assert!(control.is_idle().unwrap());
+    assert!(futures_util::poll!(wait.as_mut()).is_pending());
     hooks.completion.open();
 
-    let result = timeout(TIMEOUT, navigation).await.unwrap().unwrap();
+    let (result, idle) = timeout(TIMEOUT, async { tokio::join!(navigation, wait) })
+        .await
+        .unwrap();
+    idle.unwrap();
+    let result = result.unwrap();
     assert!(matches!(
         result.summary_entry.unwrap().event,
         Event::BranchSummary { summary, .. } if summary == "fixture summary"
