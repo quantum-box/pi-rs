@@ -52,6 +52,7 @@ impl Models {
 struct Model {
     id: String,
     status: Status,
+    progress: Option<Value>,
     source: Option<String>,
     architecture: Option<Architecture>,
     meta: Option<Meta>,
@@ -64,7 +65,6 @@ struct Status {
     #[serde(default)]
     failed: bool,
     exit_code: Option<i32>,
-    progress: Option<Value>,
     #[serde(default)]
     args: Vec<String>,
 }
@@ -580,7 +580,7 @@ impl<'a> RouterModels<'a> {
                         match model.status.value.as_str() {
                             "downloading" => {
                                 saw_downloading = true;
-                                if let Some(value) = &model.status.progress {
+                                if let Some(value) = &model.progress {
                                     download_progress(value, progress);
                                 }
                             }
@@ -1226,7 +1226,8 @@ mod tests {
             for snapshot in [
                 initial,
                 json!({"data":[sibling.clone(), {
-                    "id":"org/selected","source":"cache","status":{"value":"downloading"}
+                    "id":"org/selected","source":"cache","status":{"value":"downloading"},
+                    "progress":{"weights-1":{"done":10,"total":30},"weights-2":{"done":26,"total":70}}
                 }]}),
                 json!({"data":[sibling, {
                     "id":"org/selected:Q4_K_M","source":"cache","status":{"value":"unloaded"}
@@ -1243,7 +1244,7 @@ mod tests {
         let client = Client::builder().no_proxy().build().unwrap();
         let router = RouterModels::new(&client, &root, Some("fixture"));
         let (_stop, stopped) = tokio::sync::oneshot::channel();
-        let (progress, _updates) = tokio::sync::watch::channel(String::new());
+        let (progress, updates) = tokio::sync::watch::channel("Starting download…".into());
         let outcome = tokio::time::timeout(
             Duration::from_secs(5),
             router.download_and_wait("org/selected", TIMEOUT, stopped, &progress),
@@ -1252,6 +1253,7 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(outcome, DownloadOutcome::Downloaded);
+        assert_eq!(updates.borrow().as_str(), "36% · 36 / 100 bytes");
         server.await.unwrap();
     }
 

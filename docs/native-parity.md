@@ -7151,8 +7151,9 @@ controls independent of the selected chat model.
 `owner/repo:quant`. **Search Hugging Face** submits a public GGUF search
 and opens the selected repository in the same editable input. A separate
 confirmation starts the router download with `POST /models` and the exact
-model ID. The picker uses selected-model SSE progress and catalog polling,
-then reloads the catalog on completion. For a bare repository ID, Workbench
+model ID. The picker follows selected-model SSE events and polls catalog status.
+Catalog polls update the displayed progress when the router provides it.
+The picker reloads the catalog on completion. For a bare repository ID, Workbench
 records existing quantizations before starting the download. If the bare ID
 disappears, a single new completed cache row for that repository can confirm
 completion.
