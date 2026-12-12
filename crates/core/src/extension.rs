@@ -653,6 +653,18 @@ pub trait ToolHost: Send + Sync {
         None
     }
     async fn call(&self, name: &str, arguments: Value) -> Outcome;
+    /// Call or reattach to a registered child under a key scoped to this tool
+    /// invocation. A host that cannot persist this identity must skip the call.
+    /// Pass a token derived from the invoking tool's `ToolContext`.
+    async fn call_with_key(
+        &self,
+        _key: &str,
+        _name: &str,
+        _arguments: Value,
+        _cancellation: CancellationToken,
+    ) -> Outcome {
+        Outcome::Skipped("keyed nested tool calls are unavailable".into())
+    }
     /// Opt in only when dropping a pending `call` future prevents any work
     /// that has not already begun from starting later.
     fn cancellation_safe_calls(&self) -> bool {

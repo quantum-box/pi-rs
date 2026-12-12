@@ -704,7 +704,7 @@ struct RegularLayout {
 struct RegularState {
     committed: usize,
     committed_rows: usize,
-    // Text already written above the mutable region, but still subject to
+    // Rows already written above the mutable region, but still subject to
     // streaming Markdown, tool updates, or changes to the layout.
     live_prefix: Vec<Line>,
     max_rows: usize,
@@ -719,7 +719,7 @@ impl RegularState {
     fn live_prefix_matches(&self, rows: &[Line]) -> bool {
         rows.get(..self.live_prefix.len()).is_some_and(|prefix| {
             prefix.iter().zip(&self.live_prefix).all(|(row, previous)| {
-                row.image.is_none()
+                row.image == previous.image
                     && row.background == previous.background
                     && row.spans == previous.spans
             })
@@ -739,6 +739,7 @@ enum LocalEditor {
     OpenRouterCode(Option<tokio::sync::oneshot::Sender<String>>),
     AnthropicCode(Option<tokio::sync::oneshot::Sender<String>>),
     CodexCode(Option<tokio::sync::oneshot::Sender<String>>),
+    GoogleAiUltraRedirect(Option<super::google_ai_ultra_auth::ManualRedirect>),
 }
 
 enum VertexLoginField {
@@ -825,10 +826,17 @@ struct PendingThinking {
 
 enum RemoteEvent {
     Notice(String),
-    DeviceCode { url: String, code: String },
+    DeviceCode {
+        url: String,
+        code: String,
+    },
     OpenRouterCode(tokio::sync::oneshot::Sender<String>),
     AnthropicCode(tokio::sync::oneshot::Sender<String>),
     CodexCode(tokio::sync::oneshot::Sender<String>),
+    GoogleAiUltraRedirect {
+        authorization_url: reqwest::Url,
+        input: super::google_ai_ultra_auth::ManualRedirect,
+    },
     ForgetModelKey(&'static str),
     RefreshModelKeys,
     Finished(Result<Vec<String>>),
@@ -5869,14 +5877,15 @@ render_call_id: None,
             code_block_indent: Some(args.settings.code_block_indent()),
             ..self.base_transcript_options(args, false)
         };
-        let width = usize::from(terminal::size()?.0.max(1));
+        let (width, height) = terminal::size()?;
+        let width = usize::from(width.max(1));
         let mut out = std::io::stdout().lock();
         queue!(out, MoveToColumn(0), Print("\r\n"))?;
         for entry in &self.lines {
             for line in entry.render(theme, width, self.expand_tools, !self.hide_thinking, output) {
                 line.draw(&mut out, width, color_mode)?;
                 self.graphics
-                    .paint(&line, &mut out, usize::MAX, usize::MAX)?;
+                    .paint_history(&line, &mut out, usize::from(height))?;
                 queue!(out, Print("\r\n"))?;
             }
         }
@@ -5894,13 +5903,14 @@ render_call_id: None,
     ) -> Result<BTreeSet<uuid::Uuid>> {
         let (width, height) = terminal::size()?;
         let width = usize::from(width.max(1));
-        let height = usize::from(height.max(7));
+        let screen_rows = usize::from(height.max(1));
+        let height = screen_rows.max(7);
         let hardware_cursor = args.settings.show_hardware_cursor();
         let base_output = self.base_transcript_options(args, false);
         let layout = RegularLayout {
             color_mode,
             width,
-            height,
+            height: screen_rows,
             cell: images::cell_dimensions(),
             theme: theme.clone(),
             expand_tools: self.expand_tools,
@@ -5982,46 +5992,43 @@ render_call_id: None,
             for entry in self.streaming_tool_entries() {
                 active.extend(render_entry(&entry));
             }
-            if let Some(picker) = &self.picker {
-                active = picker.render_in_terminal(
-                    theme,
-                    width,
-                    height - editor_region - below.len(),
-                    height,
-                    keys,
-                );
-            }
         }
         let dialog_height = height - editor_region - below.len();
-        let (mut hidden, widgets, modal_cursor) = if let Some(dialog) = self.dialog() {
-            active = dialog.render(theme, width, dialog_height, keys);
-            (0, Vec::new(), dialog.cursor(width, dialog_height))
+        let mut widgets = if self.dialog().is_some() {
+            Vec::new()
         } else {
-            let mut widgets = self.widget_lines(theme, width, pi_rs::WidgetPlacement::AboveEditor);
-            widgets.truncate(dialog_height);
-            let keep = dialog_height.saturating_sub(widgets.len());
-            let hidden = active.len().saturating_sub(keep);
-            let cursor = self
-                .picker
-                .as_ref()
-                .and_then(|picker| picker.input_cursor(width, dialog_height))
-                .and_then(|(row, column)| row.checked_sub(hidden).map(|row| (row, column)))
-                .filter(|(row, _)| *row < keep);
-            (hidden, widgets, cursor)
+            self.widget_lines(theme, width, pi_rs::WidgetPlacement::AboveEditor)
         };
+        widgets.truncate(dialog_height);
+        let keep = dialog_height - widgets.len();
+        let (overlay, modal_cursor) = if let Some(dialog) = self.dialog() {
+            (
+                dialog.render(theme, width, dialog_height, keys),
+                dialog.cursor(width, dialog_height),
+            )
+        } else if let Some(picker) = &self.picker {
+            let mut rows = picker.render_in_terminal(theme, width, dialog_height, height, keys);
+            let clipped = rows.len().saturating_sub(keep);
+            rows.drain(..clipped);
+            let cursor = picker
+                .input_cursor(width, dialog_height)
+                .and_then(|(row, column)| row.checked_sub(clipped).map(|row| (row, column)))
+                .filter(|(row, _)| *row < keep);
+            (rows, cursor)
+        } else {
+            (Vec::new(), None)
+        };
+        let mut hidden = active.len().saturating_sub(keep);
         // Compare against the untrimmed rows: offscreen Markdown changes still
         // need a redraw, even if the editor now leaves more room for the body.
         let transcript = if committing { &pending } else { &active };
-        let live_prefix_changed = !modal && !self.regular.live_prefix_matches(transcript);
+        let live_prefix_changed = !self.regular.live_prefix_matches(transcript);
         let mut live_prefix_len = 0;
-        if !modal && !committing {
-            // Leave multi-row images in the existing active-image path.
-            live_prefix_len = active[..hidden]
-                .iter()
-                .take_while(|line| line.image.is_none())
-                .count();
+        if !committing {
+            live_prefix_len = images::history_boundary(&active, hidden);
         }
-        let projected_region = active.len() - hidden + widgets.len() + editor_region + below.len();
+        let projected_region =
+            (active.len() - hidden).max(overlay.len()) + widgets.len() + editor_region + below.len();
         let projected_rows =
             self.regular.committed_rows + pending.len() + live_prefix_len + projected_region;
         let redraw = redraw
@@ -6029,7 +6036,7 @@ render_call_id: None,
             || (args.settings.clear_terminal_on_shrink()
                 && !modal
                 && projected_rows < self.regular.max_rows);
-        if !redraw && !modal && !committing {
+        if !redraw && !committing {
             // More room under a shorter editor does not invalidate matching
             // rows already in scrollback. Keep the mutable region after them.
             let already_written = self.regular.live_prefix.len();
@@ -6037,6 +6044,21 @@ render_call_id: None,
             live_prefix_len = live_prefix_len.max(already_written);
         }
         let live_prefix: Vec<_> = active.drain(..hidden).take(live_prefix_len).collect();
+        if !overlay.is_empty() {
+            // Composite only the mutable body. Popup rows must never become history.
+            let covered = 0..overlay.len();
+            let columns = 0..width;
+            for (row, line) in active.iter_mut().enumerate() {
+                if line
+                    .image
+                    .as_ref()
+                    .is_some_and(|image| image.intersects(row, &covered, &columns))
+                {
+                    line.image = None;
+                }
+            }
+            active.splice(..covered.end.min(active.len()), overlay);
+        }
         active.extend(widgets);
         if !hardware_cursor
             && let Some((row, column)) = modal_cursor
@@ -6082,34 +6104,35 @@ render_call_id: None,
             {
                 line.draw(&mut out, width, color_mode)?;
                 self.graphics
-                    .paint(&line, &mut out, usize::MAX, usize::MAX)?;
+                    .paint_history(&line, &mut out, screen_rows)?;
                 queue!(out, Print("\r\n"))?;
                 self.regular.committed_rows += 1;
             }
         }
-        let newly_written_prefix = if committing {
+        let scrollback_start = if committing {
             let already_written = self.regular.live_prefix.len();
             for line in &pending[already_written..] {
                 line.draw(&mut out, width, color_mode)?;
                 self.graphics
-                    .paint(line, &mut out, usize::MAX, usize::MAX)?;
+                    .paint_history(line, &mut out, screen_rows)?;
                 queue!(out, Print("\r\n"))?;
                 self.regular.committed_rows += 1;
             }
             self.regular.committed_rows += already_written;
             self.regular.live_prefix.clear();
             self.regular.committed = commit_end;
-            None
-        } else if !modal {
+            0
+        } else {
+            // The overlay replaces only mutable rows. Fresh transcript rows
+            // can reach scrollback even while a picker or dialog is open.
             let start = self.regular.live_prefix.len();
             for line in &live_prefix[start..] {
                 line.draw(&mut out, width, color_mode)?;
+                self.graphics.paint_history(line, &mut out, screen_rows)?;
                 queue!(out, Print("\r\n"))?;
             }
             self.regular.live_prefix = live_prefix;
-            Some(start)
-        } else {
-            None
+            start
         };
         let total_rows =
             self.regular.committed_rows + self.regular.live_prefix.len() + region_height;
@@ -6181,8 +6204,7 @@ render_call_id: None,
         }
         self.regular.started = true;
         out.finish()?;
-        let scrollback =
-            newly_written_prefix.map_or(&[][..], |start| &self.regular.live_prefix[start..]);
+        let scrollback = &self.regular.live_prefix[scrollback_start..];
         Ok(Self::take_presented_edit_previews(
             &mut self.lines,
             scrollback.iter().chain(&active),
@@ -6599,6 +6621,12 @@ fn slash(
             super::Provider::named("google-vertex").expect("Vertex provider"),
             view,
         ),
+        "/login" if rest.eq_ignore_ascii_case(pi_rs::google::AI_ULTRA_PROVIDER_ID) => {
+            start_google_ai_ultra_login(view, args)?;
+        }
+        "/logout" if rest.eq_ignore_ascii_case(pi_rs::google::AI_ULTRA_PROVIDER_ID) => {
+            remove_provider_key(super::Provider::google_ai_ultra(), args, view)?;
+        }
         "/login" if rest.eq_ignore_ascii_case("kimi-coding") => {
             start_kimi_login(view, &args.settings)
         }
@@ -6679,7 +6707,11 @@ fn slash(
                     .filter(|provider| provider.id() != "openai-chatgpt")
                     .filter(|provider| login || args.model_keys.has(provider))
                     .map(|provider| Item {
-                        label: provider.id().into(),
+                        label: if login && provider.is_google_ai_ultra() {
+                            "Sign in with Google (AI Ultra)".into()
+                        } else {
+                            provider.id().into()
+                        },
                         selection: if login {
                             Selection::LoginProvider(provider)
                         } else {
@@ -8279,6 +8311,23 @@ pub(super) async fn run(
                     ));
                     dirty = true;
                 }
+                Ok(RemoteEvent::GoogleAiUltraRedirect {
+                    authorization_url,
+                    input,
+                }) => {
+                    view.local_editor = Some((
+                        LocalEditor::GoogleAiUltraRedirect(Some(input)),
+                        crate::ui::dialog::Dialog::masked_input(
+                            "Sign in with Google (AI Ultra)".into(),
+                            "Paste the final redirect URL if the browser is on another machine",
+                            Some(format!(
+                                "{}\nContinue with Google: {authorization_url}",
+                                super::google_ai_ultra_auth::SIGN_IN_TERMS,
+                            )),
+                        ),
+                    ));
+                    dirty = true;
+                }
                 Ok(RemoteEvent::ForgetModelKey(provider)) => {
                     let mut keys = args.model_keys.clone();
                     keys.forget(provider);
@@ -8924,6 +8973,12 @@ pub(super) async fn run(
                                     if let Some(sender) = sender.take() { let _ = sender.send(text); }
                                     Ok(())
                                 }
+                                LocalEditor::GoogleAiUltraRedirect(sender) => {
+                                    if let Some(sender) = sender.take() {
+                                        let _ = sender.send(Ok(text));
+                                    }
+                                    Ok(())
+                                }
                                 LocalEditor::BedrockChain => super::model_auth::save_bedrock_profile(None)
                                     .and_then(|()| super::model_auth::Keys::load())
                                     .map(|keys| { args.model_keys = keys; view.invalidate_model_catalog(); view.append("Using existing AWS credential chain for amazon-bedrock"); }),
@@ -8976,7 +9031,9 @@ pub(super) async fn run(
                                 confirm_tree(&mut view, id);
                             } else if matches!(
                                 editor,
-                                LocalEditor::AnthropicCode(_) | LocalEditor::CodexCode(_)
+                                LocalEditor::AnthropicCode(_)
+                                    | LocalEditor::CodexCode(_)
+                                    | LocalEditor::GoogleAiUltraRedirect(_)
                             ) {
                                 interrupt_remote_task(&mut view);
                             }
@@ -10310,6 +10367,14 @@ fn remove_provider_key(provider: super::Provider, args: &mut Cli, view: &mut Vie
     keys.forget(provider.id());
     let result = args.replace_model_keys(keys);
     view.invalidate_model_catalog();
+    if provider.is_google_ai_ultra() {
+        view.append(if removed {
+            "Signed out of Google AI Ultra"
+        } else {
+            "No saved Google AI Ultra credentials"
+        });
+        return result;
+    }
     view.append(&format!(
         "{} for {}",
         if removed {
@@ -10821,6 +10886,37 @@ fn start_codex_login(
     view.remote_task = Some(task);
 }
 
+fn start_google_ai_ultra_login(view: &mut View, args: &Cli) -> Result<()> {
+    use super::google_ai_ultra_auth;
+
+    args.model_profiles.check_google_ai_ultra_configuration()?;
+    let control = super::meta_auth::LoginControl::default();
+    let task_control = control.clone();
+    let mut task = RemoteTask::start(
+        "Signing in to Google AI Ultra",
+        "Google AI Ultra sign-in cancelled",
+        move |sender| async move {
+            google_ai_ultra_auth::login(task_control, true, |url| {
+                let _ = sender.send(RemoteEvent::Notice(format!(
+                    "Continue with Google in your browser: {url}"
+                )));
+                let (send, receive) = tokio::sync::oneshot::channel();
+                let _ = sender.send(RemoteEvent::GoogleAiUltraRedirect {
+                    authorization_url: url.clone(),
+                    input: send,
+                });
+                Some(receive)
+            })
+            .await?;
+            let _ = sender.send(RemoteEvent::RefreshModelKeys);
+            Ok(vec!["Google AI Ultra plan connected".into()])
+        },
+    );
+    task.meta_login_control = Some(control);
+    view.remote_task = Some(task);
+    Ok(())
+}
+
 fn edit_copilot_enterprise(view: &mut View) {
     let dialog = crate::ui::dialog::Dialog::new(
         uuid::Uuid::new_v4(),
@@ -11024,6 +11120,8 @@ fn interrupt_remote_task(view: &mut View) {
             "GitHub Copilot sign-in is completing; waiting for the result"
         } else if task.status == "Signing in to Anthropic" {
             "Anthropic sign-in is completing; waiting for the result"
+        } else if task.status == "Signing in to Google AI Ultra" {
+            "Google AI Ultra sign-in is completing; waiting for the result"
         } else {
             "Meta sign-in is completing; waiting for the result"
         });
@@ -11038,7 +11136,8 @@ fn clear_openrouter_editor(view: &mut View) {
         Some((
             LocalEditor::OpenRouterCode(_)
                 | LocalEditor::AnthropicCode(_)
-                | LocalEditor::CodexCode(_),
+                | LocalEditor::CodexCode(_)
+                | LocalEditor::GoogleAiUltraRedirect(_),
             _
         ))
     ) {
@@ -12060,6 +12159,9 @@ fn select(
         }
         Selection::LoginProvider(provider) if provider.id() == "google-vertex" => {
             show_vertex_methods(view)
+        }
+        Selection::LoginProvider(provider) if provider.is_google_ai_ultra() => {
+            start_google_ai_ultra_login(view, args)?;
         }
         Selection::LoginProvider(provider) if uses_cloudflare_login(&provider, args) => {
             edit_cloudflare_login(view, CloudflareLoginField::Key(provider));
@@ -13093,7 +13195,7 @@ fn builtin_candidates(
     command_names: bool,
 ) -> Option<EditorCandidates> {
     enum CompletionSource {
-        Builtin,
+        Builtin(&'static str),
         Skill,
         Prompt(Option<String>),
         QuotedDirectory(String),
@@ -13110,35 +13212,44 @@ fn builtin_candidates(
     let start = boundary + start_in_prefix;
     let mut candidates = if command {
         [
-            "/help",
-            "/hotkeys",
-            "/new",
-            "/resume",
-            "/session",
-            "/model",
-            "/scoped-models",
-            "/login",
-            "/logout",
-            "/compact",
-            "/tree",
-            "/checkout",
-            "/quit",
-            "/extensions",
-            "/extension",
-            "/notes",
-            "/todo",
-            "/plan",
-            "/review",
-            "/theme",
-            "/settings",
-            "/debug",
-            "/bug",
-            "/changelog",
-            "/reload",
+            ("/settings", "Open the settings menu"),
+            ("/model", "<provider/model> — Select a model"),
+            ("/tree", "Navigate and switch session branches"),
+            ("/thinking", "<level> — Select a thinking level"),
+            ("/scoped-models", "Choose models for Ctrl+P cycling"),
+            ("/export", "Export the session as HTML or JSONL"),
+            ("/import", "Import a Pi JSONL session"),
+            ("/share", "Share the session through Radius or GitHub Gist"),
+            ("/bug", "<description> — Report an issue with pi-rs"),
+            ("/copy", "Copy the last assistant message"),
+            ("/name", "Set the session display name"),
+            ("/session", "Show session details and statistics"),
+            ("/changelog", "Show changes in recent releases"),
+            ("/hotkeys", "Show keyboard shortcuts"),
+            ("/fork", "Fork from an earlier user message"),
+            ("/clone", "Duplicate the session at the current position"),
+            ("/trust", "Save a project trust decision"),
+            ("/login", "<provider> — Configure provider authentication"),
+            ("/logout", "Remove saved provider authentication"),
+            ("/new", "Start a new session"),
+            ("/compact", "Compact the current conversation"),
+            ("/resume", "Resume another session"),
+            ("/reload", "Reload keybindings, resources, and extensions"),
+            ("/quit", "Exit pi-rs"),
+            ("/help", "Show common commands and controls"),
+            ("/checkout", "Switch to a session entry"),
+            ("/extensions", "List loaded extensions"),
+            ("/extension", "Run an extension command"),
+            ("/notes", "Read or edit session notes"),
+            ("/todo", "Show or update the task list"),
+            ("/plan", "Start, accept, or discard a plan"),
+            ("/review", "Start a review"),
+            ("/theme", "Select a terminal theme"),
+            ("/debug", "Show diagnostic information"),
         ]
         .into_iter()
-        .filter(|name| name.starts_with(word))
-        .map(|name| (name.to_owned(), CompletionSource::Builtin))
+        .filter(|(name, _)| name.starts_with(word))
+        .map(|(name, description)| (name.to_owned(), CompletionSource::Builtin(description)))
         .collect::<Vec<_>>()
     } else {
         let file_word = word.strip_prefix('@').unwrap_or(word);
@@ -13230,6 +13341,7 @@ fn builtin_candidates(
         .into_iter()
         .map(|(value, source)| {
             let (label, description) = match source {
+                CompletionSource::Builtin(description) => (None, Some(description.to_owned())),
                 CompletionSource::Prompt(description) => (None, description),
                 CompletionSource::QuotedDirectory(label) => (Some(label), None),
                 _ => (None, None),
@@ -16564,6 +16676,32 @@ exit {exit}
     }
 
     #[test]
+    fn builtin_completion_covers_every_upstream_command() {
+        use super::*;
+        use clap::Parser;
+        let args = Cli::parse_from(["pi"]);
+        let mut view = View::default();
+        view.editor.replace("/".into());
+        let (_, suggestions) = builtin_candidates(&args, &view.editor, &view.resources, true)
+            .expect("built-in command suggestions");
+        // Upstream's BUILTIN_SLASH_COMMANDS at 8d3d0b452.
+        for command in [
+            "/settings", "/model", "/tree", "/thinking", "/scoped-models", "/export",
+            "/import", "/share", "/bug", "/copy", "/name", "/session", "/changelog",
+            "/hotkeys", "/fork", "/clone", "/trust", "/login", "/logout", "/new",
+            "/compact", "/resume", "/reload", "/quit",
+        ] {
+            let found = suggestions.iter().find(|item| item.value == command)
+                .unwrap_or_else(|| panic!("missing built-in command {command}"));
+            assert!(found.description.as_deref().is_some_and(|text| !text.is_empty()));
+        }
+
+        view.editor.replace("/think".into());
+        complete_input(&args, &mut view);
+        assert_eq!(view.editor.text, "/thinking");
+    }
+
+    #[test]
     fn builtin_completion_never_uses_same_named_template_metadata() {
         use super::*;
         use clap::Parser;
@@ -16597,6 +16735,7 @@ exit {exit}
             .flat_map(|line| line.spans.iter().map(|span| span.text.as_str()))
             .collect::<String>();
         assert!(rendered.contains("/model"));
+        assert!(rendered.contains("<provider/model> — Select a model"));
         assert!(!rendered.contains("<wrong>"));
         assert!(!rendered.contains("Wrong template"));
         let input = picker.input(
@@ -16607,7 +16746,7 @@ exit {exit}
             &keys,
         );
         assert!(
-            matches!(input, crate::ui::picker::Input::Select(crate::ui::picker::Selection::Completion { text, description: None, .. }) if text == "/model")
+            matches!(input, crate::ui::picker::Input::Select(crate::ui::picker::Selection::Completion { text, .. }) if text == "/model")
         );
     }
 

@@ -9,8 +9,9 @@ use reqwest::Url;
 use tokio::sync::oneshot;
 
 use super::{
-    Cli, Provider, anthropic_auth, chatgpt_auth, codex_auth, config, copilot_auth, kimi_auth,
-    meta_auth, model_auth, model_profiles, openrouter_auth, radius_auth, vertex_auth, xai_auth,
+    Cli, Provider, anthropic_auth, chatgpt_auth, codex_auth, config, copilot_auth,
+    google_ai_ultra_auth, kimi_auth, meta_auth, model_auth, model_profiles, openrouter_auth,
+    radius_auth, vertex_auth, xai_auth,
 };
 
 pub(super) struct OAuthOptions<'a> {
@@ -66,6 +67,39 @@ fn read_authorization_line(sender: oneshot::Sender<String>, is_openrouter: bool)
             }
         }
     });
+}
+
+struct GoogleRedirectPrompt {
+    cancel: CancellationToken,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl GoogleRedirectPrompt {
+    fn start(sender: google_ai_ultra_auth::ManualRedirect) -> Self {
+        let cancel = CancellationToken::new();
+        let prompt_cancel = cancel.clone();
+        let thread = std::thread::spawn(move || {
+            let result = read_prompt(
+                "Paste the final redirect URL if the browser is on another machine",
+                true,
+                &prompt_cancel,
+            );
+            let _ = sender.send(result);
+        });
+        Self {
+            cancel,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for GoogleRedirectPrompt {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 pub(super) async fn oauth(
@@ -164,6 +198,28 @@ pub(super) async fn oauth(
             announce_device,
         )
         .await
+    } else if provider == pi_rs::google::AI_ULTRA_PROVIDER_ID {
+        if options.device_code {
+            return Err(Error::Config(
+                "Google AI Ultra uses browser authorization".into(),
+            ));
+        }
+        let mut prompt = None;
+        google_ai_ultra_auth::login(
+            meta_auth::LoginControl::default(),
+            options.open_browser,
+            |url| {
+                eprintln!("Continue with Google in your browser: {url}");
+                eprintln!("{}", google_ai_ultra_auth::SIGN_IN_TERMS);
+                if !options.interactive {
+                    return None;
+                }
+                let (send, receive) = oneshot::channel();
+                prompt = Some(GoogleRedirectPrompt::start(send));
+                Some(receive)
+            },
+        )
+        .await
     } else if provider == "openrouter" {
         if options.device_code {
             return Err(Error::Config(
@@ -203,8 +259,16 @@ pub(super) async fn oauth(
 fn account_provider(id: &str) -> Option<&str> {
     match id {
         "openai" => Some("openai-chatgpt"),
-        "anthropic" | "openai-chatgpt" | "openai-codex" | "github-copilot" | "xai"
-        | "kimi-coding" | "meta" | "openrouter" | "radius" => Some(id),
+        "anthropic"
+        | "openai-chatgpt"
+        | "openai-codex"
+        | "github-copilot"
+        | "xai"
+        | "kimi-coding"
+        | "meta"
+        | "openrouter"
+        | "radius"
+        | pi_rs::google::AI_ULTRA_PROVIDER_ID => Some(id),
         _ => None,
     }
 }
@@ -221,6 +285,13 @@ pub(super) async fn login(
         ));
     }
     let profiles = model_profiles::Profiles::load(&model_auth::Keys::load_async().await?)?;
+    if reference
+        .trim()
+        .eq_ignore_ascii_case(pi_rs::google::AI_ULTRA_PROVIDER_ID)
+        && !profiles.google_ai_ultra_enabled()
+    {
+        return Err(google_ai_ultra_auth::setup_error());
+    }
     let Some(provider) = profiles.auth_provider(reference)? else {
         eprintln!("Unknown provider {reference:?}.");
         let mut providers: Vec<_> = profiles
@@ -231,6 +302,9 @@ pub(super) async fn login(
         eprintln!("Providers: {}", providers.join(", "));
         return Ok(1);
     };
+    if provider.is_google_ai_ultra() {
+        profiles.check_google_ai_ultra_configuration()?;
+    }
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(Error::Config(
             "\"pi auth login <provider> [--api-key] [--no-browser]\" requires an interactive terminal".into(),
@@ -281,7 +355,9 @@ pub(super) async fn login(
             println!("Subscription models are available under {id}.");
         }
     } else {
-        if matches!(provider.id(), "openai-codex" | "openai-chatgpt") {
+        if provider.is_google_ai_ultra()
+            || matches!(provider.id(), "openai-codex" | "openai-chatgpt")
+        {
             return Err(Error::Config(format!(
                 "{name} has no API key login. Omit --api-key to sign in."
             )));
