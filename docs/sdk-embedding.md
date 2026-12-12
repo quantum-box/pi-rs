@@ -697,6 +697,13 @@ keeps the result format supplied by the tool. Hosts can use it to update their
 tool renderer while the call is running. Final results still arrive as
 committed records on `AgentSession::subscribe()`.
 
+Key rows by `operation_id` (`operationId` in Tauri JSON). It matches the
+invocation and its committed `ToolStarted` and `ToolFinished` records.
+A provider may reuse `tool_call_id` on a later turn. A nested tool receives
+its own operation ID, which appears in the `ToolPlanned` invocation.
+When consuming the progress and record streams at different speeds, ignore
+buffered updates for an operation whose final result is already on screen.
+
 The progress stream retains up to 32 updates per session. A slow subscription
 reports `RecvError::Lagged` and can then continue with the retained updates.
 Existing subscriptions continue across extension reload. Once close begins

@@ -1081,7 +1081,11 @@ partial content before the committed result.
 Rust SDK hosts can opt in to live `tool_execution_update` payloads with
 `AgentSession::subscribe_tool_progress()`. Direct and control-triggered runs
 forward the scheduler's partial results, including parent call IDs for nested
-tools. The bounded stream reports lag and closes with the session. Final tool
+tools. The Rust update also carries the journal operation ID so a delayed
+receiver can distinguish repeated provider call IDs. This extra identity is
+local to the SDK. Pi's [extension event fields](https://github.com/earendil-works/pi/blob/9fc4b72cf86c6892f46a59965e93e4f67f563bfd/packages/coding-agent/src/core/agent-session.ts#L1453-L1461)
+and the native JSON and RPC projections stay unchanged.
+The bounded stream reports lag and closes with the session. Final tool
 results stay on the existing record stream. The JavaScript browser wrapper
 continues to return completed prompt and resume results.
 [Pinned Pi event dispatch](https://github.com/earendil-works/pi/blob/bf3f6a2228710cf457604f74b0aceb7bcc8a6b9e/packages/coding-agent/src/core/agent-session.ts#L1209-L1213)

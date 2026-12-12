@@ -346,6 +346,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(update.as_ref()).unwrap(),
             serde_json::json!({
+                "operationId":update.operation_id,
                 "toolCallId":"preview-call", "toolName":"preview", "args":{},
                 "partialResult":{"content":[{"type":"text","text":"preview"}]}
             })
