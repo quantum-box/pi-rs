@@ -780,7 +780,13 @@ callbacks. Automatic retries, compaction, and continuations inside a run share
 one settlement. A settled callback can schedule a separate run. The first
 settlement is published before that run starts, and the triggered run has its
 own ID and settlement. A waiter registered while busy can remain pending until
-both runs finish. After a run-wide abort, a trigger queued by a settled hook
+both runs finish. During a temporary tree handoff, the SDK runs these triggers
+on the branch where the hook queued them, using that branch's model and
+restoring the selected branch after each run. If the drain is interrupted,
+reopening restores the selected branch and pending hook triggers remain
+reachable from their owning branch.
+
+After a run-wide abort, a trigger queued by a settled hook
 stays in the journal for a later SDK operation. The current waiter is released
 without starting that trigger. If a trigger itself is aborted before delivery,
 startup can resume its original ID. Its settlement is deferred while that ID
@@ -789,7 +795,9 @@ run's saved reply with `run(None, run_id, ...)` or `resume()` emits no new
 settlement, even when an extension queues a message for the next turn.
 Retrying an interrupted replay also skips publication. A call that processes
 a queued follow-up or completes an unfinished turn-end callback still publishes
-a settlement, even when recovery uses a fresh run ID. Use `SessionControl::wait_for_idle()`
+a settlement, even when recovery uses a fresh run ID.
+
+Use `SessionControl::wait_for_idle()`
 to wait for the SDK operation, including standalone compaction or tree navigation.
 
 A notification requires a run to reach its terminal boundary with its tool

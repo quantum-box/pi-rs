@@ -18073,6 +18073,195 @@ mod tests {
         );
     }
 
+    struct SettledHandoffModel {
+        resumed: Uuid,
+        followup_state: crate::RunState,
+        settlements: Mutex<Option<broadcast::Receiver<RunSettlement>>>,
+        entered_followup: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl Model for SettledHandoffModel {
+        async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
+            assert_eq!(request.model, "model-A");
+            let has_user_text = |text| {
+                request
+                    .messages
+                    .iter()
+                    .any(|message| matches!(message, Message::User { content } if content == text))
+            };
+            assert!(has_user_text("branch A"));
+            assert!(!has_user_text("branch B"));
+            assert!(!has_user_text("unrelated branch trigger"));
+            if has_user_text("triggered") {
+                assert_eq!(
+                    self.settlements
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .unwrap()
+                        .try_recv()
+                        .unwrap(),
+                    RunSettlement {
+                        run_id: self.resumed,
+                        aborted: false,
+                    }
+                );
+                if self.followup_state == crate::RunState::Cancelled {
+                    self.entered_followup.notify_one();
+                    return std::future::pending().await;
+                }
+                if self.followup_state == crate::RunState::Failed {
+                    return Err(Error::Model("settled followup failed".into()));
+                }
+            }
+            NamedBranchModel("model-A").stream(request).await
+        }
+    }
+
+    #[tokio::test]
+    async fn settled_hook_trigger_drains_on_its_tree_handoff_branch() {
+        for state in [
+            crate::RunState::Completed,
+            crate::RunState::Failed,
+            crate::RunState::Cancelled,
+        ] {
+            let mut journal = Session::with_store(MemoryStore::default()).unwrap();
+            journal.select_model("model-A", None).unwrap();
+            journal
+                .append_user_with_images("branch A".into(), vec![], None)
+                .unwrap();
+            let resumed = Uuid::new_v4();
+            let unrelated = Uuid::new_v4();
+            let message = crate::CustomMessage {
+                custom_type: "tree".into(),
+                content: crate::ContextContent::Text("resume here".into()),
+                display: false,
+                details: None,
+            };
+            journal
+                .append(crate::Event::CustomMessageQueued {
+                    input: crate::QueuedCustomMessage {
+                        id: unrelated,
+                        message: crate::CustomMessage {
+                            content: crate::ContextContent::Text("unrelated branch trigger".into()),
+                            ..message.clone()
+                        },
+                        delivery: crate::CustomMessageDelivery::TriggerTurn,
+                    },
+                })
+                .unwrap();
+            journal
+                .append(crate::Event::TreeMessageQueued {
+                    input: crate::QueuedCustomMessage {
+                        id: resumed,
+                        message: message.clone(),
+                        delivery: crate::CustomMessageDelivery::TriggerTurn,
+                    },
+                })
+                .unwrap();
+            journal.set_run_id(Some(resumed));
+            journal
+                .append(crate::Event::Run {
+                    state: crate::RunState::Running,
+                    initial: None,
+                })
+                .unwrap();
+            journal
+                .append(crate::Event::CustomMessageDelivered {
+                    id: resumed,
+                    message,
+                })
+                .unwrap();
+            journal.set_run_id(None);
+            journal.checkout(1).unwrap();
+            journal.select_model("model-B", None).unwrap();
+            journal
+                .append_user_with_images("branch B".into(), vec![], None)
+                .unwrap();
+            let selected = journal.head();
+
+            let origin = Arc::new(SettledHandoffModel {
+                resumed,
+                followup_state: state,
+                settlements: Mutex::new(None),
+                entered_followup: tokio::sync::Notify::new(),
+            });
+            let mut session = SessionBuilder::new(Arc::new(NamedBranchModel("model-B")), "model-B")
+                .branch_model("model-A", origin.clone())
+                .unwrap()
+                .extension(Arc::new(TriggerFromLifecycle {
+                    settled: true,
+                    fired: std::sync::atomic::AtomicBool::new(false),
+                }))
+                .unwrap()
+                .build(journal)
+                .unwrap();
+            *origin.settlements.lock().unwrap() = Some(session.subscribe_run_settlement());
+            let mut settlements = session.subscribe_run_settlement();
+            let control = session.controls();
+            platform_time::timeout(std::time::Duration::from_secs(3), async {
+                let (result, ()) = tokio::join!(session.start(), async {
+                    if state == crate::RunState::Cancelled {
+                        origin.entered_followup.notified().await;
+                        control.abort();
+                    }
+                });
+                result.unwrap();
+            })
+            .await
+            .unwrap();
+
+            let journal = session.journal().unwrap();
+            let trigger = journal
+                .records()
+                .iter()
+                .find_map(|record| match &record.event {
+                    crate::Event::CustomMessageQueued { input }
+                        if record.run_id == Some(resumed) =>
+                    {
+                        Some(input.id)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(settlements.try_recv().unwrap().run_id, resumed);
+            assert_eq!(
+                settlements.try_recv().unwrap(),
+                RunSettlement {
+                    run_id: trigger,
+                    aborted: state == crate::RunState::Cancelled,
+                }
+            );
+            let terminal = journal.records().iter().rev().find(|record| {
+                record.run_id == Some(trigger)
+                    && matches!(record.event, crate::Event::Run { state: actual, .. } if actual == state)
+            }).unwrap();
+            assert!(journal.path(terminal.id).iter().any(|record| {
+                matches!(record.event, crate::Event::CustomMessageDelivered { id, .. } if id == trigger)
+            }));
+            assert!(
+                !journal
+                    .records()
+                    .iter()
+                    .any(|record| record.run_id == Some(unrelated))
+            );
+            assert_eq!(journal.head(), selected);
+            assert!(journal.pending_tree_trigger_handoff().is_none());
+            assert_eq!(journal.pending_custom_trigger(), None);
+            assert_eq!(
+                settlements.try_recv(),
+                Err(broadcast::error::TryRecvError::Empty)
+            );
+            assert!(journal.branch().iter().all(|record| {
+                record.run_id != Some(resumed) && record.run_id != Some(trigger)
+            }));
+            drop(journal);
+            assert_eq!(session.model_name(), "model-B");
+            assert_eq!(session.prompt("selected branch").await.unwrap(), "model-B");
+        }
+    }
+
     #[tokio::test]
     async fn aborted_run_leaves_its_settled_hook_trigger_queued() {
         let mut session = SessionBuilder::new(Arc::new(WaitingModel), "fixture")

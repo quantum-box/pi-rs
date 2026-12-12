@@ -2695,6 +2695,15 @@ impl Session {
         let Some(target) = self.tree_trigger_run_head(run_id) else {
             return Ok(None);
         };
+        self.begin_tree_trigger_handoff_to(run_id, target)
+    }
+
+    /// Temporarily enter the known branch of a trigger owned by the current drain.
+    pub(crate) fn begin_tree_trigger_handoff_to(
+        &mut self,
+        run_id: Uuid,
+        target: u64,
+    ) -> Result<Option<(u64, Vec<Record>)>> {
         if self.head == target {
             return Ok(None);
         }
