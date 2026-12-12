@@ -7,6 +7,8 @@ license = "MIT"
 description = "Experimental durable agent runtime for pi-rs"
 
 [features]
+# Experimental opt-in for fenced foreground compaction inputs.
+experimental-compaction-deferred = []
 default = []
 experimental-graph-scope = ["durable-store/experimental-graph-scope"]
 experimental-graph-revision = ["durable-store/experimental-graph-revision"]
