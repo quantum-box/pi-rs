@@ -104,8 +104,19 @@ pub(crate) fn signal_worker() {
     let path = directory();
     let mut child = std::process::Command::new("/bin/sh");
     child
-        .args(["-c", "sleep 2; printf done > \"$1\"", "fixture"])
-        .arg(path.join(format!("grandchild_marker-{}", std::process::id())));
+        .args([
+            "-c",
+            r#"i=0
+               while [ ! -e "$2" ]; do
+                   [ "$i" -lt 750 ] || exit 1
+                   i=$((i+1))
+                   sleep 0.02
+               done
+               printf done > "$1""#,
+            "fixture",
+        ])
+        .arg(path.join(format!("grandchild_marker-{}", std::process::id())))
+        .arg(path.join("allow_descendants_to_finish"));
     unsafe {
         child.pre_exec(|| {
             if setsid() < 0 {

@@ -1049,7 +1049,9 @@ On macOS, kqueue records fixture process exit order. Linux uses pidfd and
 epoll when the kernel and execution environment allow them. The runner orders
 completed cases by their wrapper timestamps when all have one. Otherwise it
 uses the observed exit order when available and falls back to reporting
-untimed exits before timestamped completions.
+untimed exits before timestamped completions. Cases remain in the runner's
+process group. A case receiving an individual signal pauses until the runner
+cleans up its descendants, then exits with the original signal.
 
 ### Native SDK tool renderers
 

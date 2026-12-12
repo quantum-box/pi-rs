@@ -43,6 +43,8 @@ fn argument_error(error: clap::Error) -> ! {
     error.exit();
 }
 
+const CASE_SIGNAL_HANDLED: i32 = -1;
+
 struct SharedSignal {
     address: *mut AtomicI32,
 }
@@ -67,8 +69,12 @@ impl SharedSignal {
         })
     }
 
-    fn take(&self) -> i32 {
-        unsafe { (*self.address).swap(0, Ordering::SeqCst) }
+    fn pending(&self) -> bool {
+        unsafe { (*self.address).load(Ordering::SeqCst) > 0 }
+    }
+
+    fn acknowledge(&self) {
+        unsafe { (*self.address).store(CASE_SIGNAL_HANDLED, Ordering::SeqCst) };
     }
 }
 
@@ -218,7 +224,7 @@ fn next_finished(
         for (index, (_, case)) in active.iter_mut().enumerate() {
             let failed = match case {
                 Ok(case) => {
-                    if case.case_signal.take() != 0 {
+                    if case.pending_case_signal.is_none() && case.case_signal.pending() {
                         case.pending_case_signal = Some(Instant::now());
                     }
                     // Give a simultaneous process-group signal time to
@@ -250,6 +256,7 @@ fn next_finished(
                             if INTERRUPTED.load(Ordering::Relaxed) != 0 {
                                 return None;
                             }
+                            case.case_signal.acknowledge();
                             unsafe { libc::kill(root, libc::SIGCONT) };
                             case.pending_case_signal = None;
                         }
@@ -361,6 +368,9 @@ fn stop_process_tree(mut processes: Vec<libc::pid_t>) -> Vec<libc::pid_t> {
     }
     loop {
         let output = Command::new("/bin/ps")
+            // A second terminal-group signal must not interrupt discovery.
+            .process_group(0)
+            .stdin(Stdio::null())
             .args(["-axo", "pid=,ppid="])
             .output();
         let Ok(output) = output else {
@@ -436,7 +446,12 @@ fn install_signal_handlers() -> Vec<(libc::c_int, signal_hook_registry::SigId)> 
             // Atomic stores are safe in signal handlers.
             let handler = unsafe {
                 signal_hook_registry::register(signal, move || {
-                    INTERRUPTED.store(signal, Ordering::Relaxed)
+                    let _ = INTERRUPTED.compare_exchange(
+                        0,
+                        signal,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    );
                 })
             }
             .expect("register terminal runner signal handler");
@@ -482,11 +497,26 @@ pub(super) fn run(mut cases: Vec<Case>) {
             let address = signal.address as usize;
             std::mem::forget(signal);
             for signal in handled_signals() {
-                // The atomic store and kill are async-signal-safe.
+                // Atomic operations and the POSIX calls here are async-signal-safe.
                 unsafe {
                     signal_hook_registry::register(signal, move || {
-                        (*(address as *const AtomicI32)).store(signal, Ordering::SeqCst);
+                        let notification = &*(address as *const AtomicI32);
+                        if notification
+                            .compare_exchange(0, signal, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_err()
+                        {
+                            return;
+                        }
                         libc::kill(libc::getpid(), libc::SIGSTOP);
+                        // SIGSTOP delivery can be deferred. Do not re-raise
+                        // until the runner has stopped and cleaned up the tree.
+                        let delay = libc::timespec {
+                            tv_sec: 0,
+                            tv_nsec: 1_000_000,
+                        };
+                        while notification.load(Ordering::SeqCst) != CASE_SIGNAL_HANDLED {
+                            libc::nanosleep(&delay, std::ptr::null_mut());
+                        }
                         libc::signal(signal, libc::SIG_DFL);
                         libc::kill(libc::getpid(), signal);
                     })

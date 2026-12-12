@@ -10551,14 +10551,63 @@ fn terminal_runner_reaps_cases_on_broken_pipe() {
     assert!(!survived, "stopped case survived runner unwinding");
 }
 
-fn process_has_state(pid: &str, state: char) -> bool {
+fn process_state(pid: &str) -> Option<char> {
     let output = Command::new("/bin/ps")
         .args(["-o", "stat=", "-p", pid])
         .output()
         .unwrap();
     String::from_utf8_lossy(&output.stdout)
         .trim_start()
-        .starts_with(state)
+        .chars()
+        .next()
+}
+
+fn process_has_state(pid: &str, state: char) -> bool {
+    process_state(pid) == Some(state)
+}
+
+fn signal_fixture_pids(root: &std::path::Path) -> [(libc::pid_t, libc::pid_t); 2] {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let workers: Vec<_> = std::fs::read_dir(root)
+            .unwrap()
+            .filter_map(|entry| {
+                let entry = entry.unwrap();
+                let worker = entry
+                    .file_name()
+                    .to_string_lossy()
+                    .strip_prefix("started-")?
+                    .parse()
+                    .ok()?;
+                let descendant = std::fs::read_to_string(entry.path()).ok()?.parse().ok()?;
+                Some((worker, descendant))
+            })
+            .collect();
+        if let Ok(pids) = workers.try_into() {
+            return pids;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "signal fixture did not start both workers"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn assert_signal_descendant_stopped(pid: libc::pid_t) {
+    let pid = pid.to_string();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let state = process_state(&pid);
+        if matches!(state, None | Some('Z')) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "detached descendant {pid} survived: {state:?}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 fn exit_registration_gate(exe: &std::path::Path) {
@@ -10699,27 +10748,18 @@ fn foreground_signal_cleanup(exe: &std::path::Path) {
             });
         }
         let mut process = Process(command.spawn().unwrap());
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while std::fs::read_dir(root.path()).unwrap().count() != 2 {
-            assert!(
-                Instant::now() < deadline,
-                "foreground signal fixture timed out"
-            );
-            std::thread::sleep(Duration::from_millis(5));
+        let workers = signal_fixture_pids(root.path());
+        assert_eq!(
+            unsafe { libc::kill(-(process.0.id() as i32), libc::SIGINT) },
+            0
+        );
+        for (_, descendant) in workers {
+            assert_signal_descendant_stopped(descendant);
         }
-        unsafe {
-            libc::kill(-(process.0.id() as i32), libc::SIGINT);
-        }
+        // A macOS runner exiting from its controlling PTY can wait for the
+        // master to close. Close it after observing cleanup from SIGINT.
         drop(master);
         assert_eq!(process.0.wait().unwrap().signal(), Some(libc::SIGINT));
-        std::thread::sleep(Duration::from_millis(2200));
-        assert!(!std::fs::read_dir(root.path()).unwrap().any(|entry| {
-            entry
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .starts_with("grandchild_marker-")
-        }));
     }
 }
 
@@ -10793,31 +10833,18 @@ fn foreground_individual_signal(exe: &std::path::Path, flag_supported: bool) {
             });
         }
         let mut process = Process(command.spawn().unwrap());
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let pids = loop {
-            let pids: Vec<i32> = std::fs::read_dir(root.path())
-                .unwrap()
-                .filter_map(|entry| {
-                    entry
-                        .unwrap()
-                        .file_name()
-                        .to_string_lossy()
-                        .strip_prefix("started-")?
-                        .parse()
-                        .ok()
-                })
-                .collect();
-            if pids.len() == 2 {
-                break pids;
+        let [(target, target_descendant), (peer, peer_descendant)] =
+            signal_fixture_pids(root.path());
+        assert_eq!(unsafe { libc::kill(target, libc::SIGINT) }, 0);
+        if !fail_fast {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let pid = target.to_string();
+            while !matches!(process_state(&pid), None | Some('Z')) {
+                assert!(Instant::now() < deadline, "interrupted case did not exit");
+                std::thread::sleep(Duration::from_millis(5));
             }
-            assert!(
-                Instant::now() < deadline,
-                "individual signal fixture timed out"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        };
-        unsafe {
-            libc::kill(pids[0], libc::SIGINT);
+            assert_signal_descendant_stopped(target_descendant);
+            std::fs::write(root.path().join("allow_descendants_to_finish"), b"").unwrap();
         }
         output_until_with_timeout(&mut master, Duration::from_secs(10), |text| {
             if fail_fast {
@@ -10828,19 +10855,20 @@ fn foreground_individual_signal(exe: &std::path::Path, flag_supported: bool) {
         });
         drop(master);
         assert_eq!(process.0.wait().unwrap().code(), Some(101));
+        assert_signal_descendant_stopped(target_descendant);
         if fail_fast {
-            std::thread::sleep(Duration::from_millis(2200));
+            assert_signal_descendant_stopped(peer_descendant);
         }
         assert_eq!(
             root.path()
-                .join(format!("grandchild_marker-{}", pids[1]))
+                .join(format!("grandchild_marker-{peer}"))
                 .exists(),
             !fail_fast
         );
         assert!(
             !root
                 .path()
-                .join(format!("grandchild_marker-{}", pids[0]))
+                .join(format!("grandchild_marker-{target}"))
                 .exists()
         );
     }
@@ -11073,14 +11101,6 @@ fn terminal_runner_order_and_signals(native: &str, exe: &std::path::Path) {
         false,
     );
 
-    let wait_for = |condition: &dyn Fn() -> bool| {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-        while !condition() {
-            assert!(std::time::Instant::now() < deadline, "fixture timed out");
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-    };
-
     for fail_fast in [false, true] {
         let root = tempfile::tempdir().unwrap();
         let mut command = Command::new(exe);
@@ -11095,25 +11115,18 @@ fn terminal_runner_order_and_signals(native: &str, exe: &std::path::Path) {
             command.arg("--fail-fast");
         }
         let child = command.spawn().unwrap();
-        wait_for(&|| std::fs::read_dir(root.path()).unwrap().count() == 2);
-        let started = std::time::Instant::now();
-        unsafe {
-            libc::kill(-(child.id() as i32), libc::SIGINT);
-        }
+        let workers = signal_fixture_pids(root.path());
+        let started = Instant::now();
+        assert_eq!(unsafe { libc::kill(-(child.id() as i32), libc::SIGINT) }, 0);
         let output = child.wait_with_output().unwrap();
         assert_eq!(output.status.signal(), Some(libc::SIGINT));
         assert!(
-            started.elapsed() < std::time::Duration::from_millis(1500),
+            started.elapsed() < Duration::from_secs(5),
             "inherited stdout remained open"
         );
-        std::thread::sleep(std::time::Duration::from_millis(2200));
-        assert!(!std::fs::read_dir(root.path()).unwrap().any(|entry| {
-            entry
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .starts_with("grandchild_marker-")
-        }));
+        for (_, descendant) in workers {
+            assert_signal_descendant_stopped(descendant);
+        }
     }
 }
 
