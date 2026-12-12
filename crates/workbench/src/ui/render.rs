@@ -1,4 +1,5 @@
 //! Styled, terminal-safe transcript rendering shared by all themes.
+use std::borrow::Cow;
 use std::io::Write;
 use std::ops::Range;
 use std::sync::{Arc, LazyLock};
@@ -15,12 +16,17 @@ use syntect::{
     highlighting::{Color as SyntaxColor, StyleModifier, Theme as SyntaxTheme, ThemeItem},
     parsing::SyntaxSet,
 };
-use unicode_segmentation::UnicodeSegmentation;
+use unicode_segmentation::{GraphemeCursor, GraphemeIncomplete, UnicodeSegmentation};
+#[cfg(test)]
 use unicode_width::UnicodeWidthStr;
 
 use crate::backend::TranscriptMarkdownKind;
 
-use super::{color::ColorMode, theme::Theme};
+use super::{
+    cell_width::{grapheme_width, text_width},
+    color::ColorMode,
+    theme::Theme,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Span {
@@ -192,19 +198,10 @@ impl Line {
 
     pub fn mark_cursor(&mut self, column: usize) {
         let mut used = 0;
-        let mut offset = 0;
-        let mut cursor = None;
-        'spans: for span in &self.spans {
-            for (start, grapheme) in span.text.grapheme_indices(true) {
-                let size = UnicodeWidthStr::width(grapheme);
-                if column < used + size {
-                    cursor = Some(offset + start..offset + start + grapheme.len());
-                    break 'spans;
-                }
-                used += size;
-            }
-            offset += span.text.len();
-        }
+        let cursor = DisplayGraphemes::new(&self.spans).find_map(|(bytes, cells)| {
+            used += cells;
+            (column < used).then_some(bytes)
+        });
         if let Some(bytes) = cursor {
             self.style_bytes(bytes, |span| span.inverse = !span.inverse);
         } else {
@@ -219,6 +216,43 @@ impl Line {
         }
     }
 
+    pub(crate) fn link_ranges(&self, width: usize) -> Vec<(Range<usize>, Arc<str>)> {
+        if !self.spans.iter().any(|span| span.hyperlink.is_some()) {
+            return Vec::new();
+        }
+        let mut glyphs = StyledGraphemes::new(&self.spans);
+        let mut links: Vec<(Range<usize>, Arc<str>)> = Vec::new();
+        let mut columns = 0..0;
+        for span in &self.spans {
+            for (_, cells) in glyphs.pieces(&span.text) {
+                if let Some(cells) = cells {
+                    columns = columns.end..columns.end + cells;
+                    if columns.end > width {
+                        return links;
+                    }
+                }
+                let Some(url) = span.hyperlink.as_ref().filter(|url| !url.starts_with('-')) else {
+                    continue;
+                };
+                if columns.is_empty() {
+                    continue;
+                }
+                if let Some((range, previous)) = links.last_mut() {
+                    // A split glyph can occupy only one target range.
+                    if range.end > columns.start {
+                        continue;
+                    }
+                    if range.end == columns.start && previous == url {
+                        range.end = columns.end;
+                        continue;
+                    }
+                }
+                links.push((columns.clone(), url.clone()));
+            }
+        }
+        links
+    }
+
     pub fn draw(&self, out: &mut impl Write, width: usize, mode: ColorMode) -> std::io::Result<()> {
         let background = mode.encode(self.background.unwrap_or(Color::Reset));
         queue!(
@@ -227,8 +261,22 @@ impl Line {
             SetBackgroundColor(background)
         )?;
         let mut used = 0;
+        let mut end = 0;
+        for (bytes, cells) in DisplayGraphemes::new(&self.spans) {
+            if used + cells > width {
+                break;
+            }
+            used += cells;
+            end = bytes.end;
+        }
+        let mut remaining = end;
         let mut active_link: Option<(&Arc<str>, Option<&Arc<Osc8>>)> = None;
         for span in &self.spans {
+            if remaining == 0 && !span.text.is_empty() {
+                break;
+            }
+            let len = remaining.min(span.text.len());
+            remaining -= len;
             let link = span.hyperlink.as_ref().map(|url| (url, span.osc8.as_ref()));
             if link != active_link {
                 if let Some((_, metadata)) = active_link {
@@ -303,14 +351,7 @@ impl Line {
             if span.hidden {
                 queue!(out, SetAttribute(Attribute::Hidden))?;
             }
-            for grapheme in span.text.graphemes(true) {
-                let size = UnicodeWidthStr::width(grapheme);
-                if used + size > width {
-                    break;
-                }
-                queue!(out, Print(grapheme))?;
-                used += size;
-            }
+            queue!(out, Print(&span.text[..len]))?;
             if span.blink {
                 queue!(out, SetAttribute(Attribute::NoBlink))?;
             }
@@ -1208,62 +1249,180 @@ pub fn wrap(spans: &[Span], width: usize) -> Vec<Line> {
     wrap_bounded(spans, width, usize::MAX)
 }
 
+fn display_text(spans: &[Span]) -> Cow<'_, str> {
+    match spans {
+        [] => Cow::Borrowed(""),
+        [span] => Cow::Borrowed(&span.text),
+        _ => Cow::Owned(spans.iter().map(|span| span.text.as_str()).collect()),
+    }
+}
+
+/// Segment a contiguous prefix, extending it only when its last grapheme needs
+/// more input. Keeping the prefix contiguous lets the cursor see all Unicode
+/// context without treating a style boundary as a grapheme boundary.
+struct DisplayGraphemes<'a> {
+    cursor: GraphemeCursor,
+    prefix: Cow<'a, str>,
+    spans: std::slice::Iter<'a, Span>,
+    tail: &'a str,
+}
+
+impl<'a> DisplayGraphemes<'a> {
+    fn new(spans: &'a [Span]) -> Self {
+        let length = spans.iter().map(|span| span.text.len()).sum();
+        let mut spans = spans.iter();
+        let first = spans
+            .find(|span| !span.text.is_empty())
+            .map_or("", |span| span.text.as_str());
+        Self {
+            cursor: GraphemeCursor::new(0, length, true),
+            prefix: Cow::Borrowed(first),
+            spans,
+            tail: "",
+        }
+    }
+
+    fn extend_prefix(&mut self) {
+        if self.tail.is_empty() {
+            self.tail = &self
+                .spans
+                .find(|span| !span.text.is_empty())
+                .expect("incomplete cursor has more display text")
+                .text;
+        }
+        // Bound lookahead into the next span. The cursor retains its progress
+        // even if a single cluster needs many such extensions.
+        let mut length = self.tail.len().min(128);
+        while !self.tail.is_char_boundary(length) {
+            length -= 1;
+        }
+        let (part, rest) = self.tail.split_at(length);
+        match &mut self.prefix {
+            Cow::Borrowed(prefix) => {
+                let mut text = String::with_capacity(prefix.len() + length);
+                text.push_str(prefix);
+                text.push_str(part);
+                self.prefix = Cow::Owned(text);
+            }
+            Cow::Owned(prefix) => prefix.push_str(part),
+        }
+        self.tail = rest;
+    }
+}
+
+impl Iterator for DisplayGraphemes<'_> {
+    type Item = (Range<usize>, usize);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let start = self.cursor.cur_cursor();
+        loop {
+            match self.cursor.next_boundary(&self.prefix, 0) {
+                Ok(Some(end)) => {
+                    return Some((start..end, grapheme_width(&self.prefix[start..end])));
+                }
+                Ok(None) => return None,
+                Err(GraphemeIncomplete::NextChunk) => self.extend_prefix(),
+                Err(_) => unreachable!("display prefix always starts at byte zero"),
+            }
+        }
+    }
+}
+
+/// Project a displayed grapheme back into its original styled pieces. Only
+/// the first piece advances the terminal column.
+struct StyledGraphemes<'a> {
+    glyphs: DisplayGraphemes<'a>,
+    offset: usize,
+    glyph_end: usize,
+}
+
+impl<'a> StyledGraphemes<'a> {
+    fn new(spans: &'a [Span]) -> Self {
+        Self {
+            glyphs: DisplayGraphemes::new(spans),
+            offset: 0,
+            glyph_end: 0,
+        }
+    }
+
+    fn pieces(&mut self, text: &'a str) -> impl Iterator<Item = (&'a str, Option<usize>)> + '_ {
+        let span_start = self.offset;
+        let span_end = span_start + text.len();
+        std::iter::from_fn(move || {
+            if self.offset == span_end {
+                return None;
+            }
+            let cells = if self.offset == self.glyph_end {
+                let (bytes, cells) = self.glyphs.next().expect("span is in the display text");
+                self.glyph_end = bytes.end;
+                Some(cells)
+            } else {
+                None
+            };
+            let end = span_end.min(self.glyph_end);
+            let piece = &text[self.offset - span_start..end - span_start];
+            self.offset = end;
+            Some((piece, cells))
+        })
+    }
+}
+
 fn wrap_bounded(spans: &[Span], width: usize, limit: usize) -> Vec<Line> {
     let width = width.max(1);
     let mut lines = vec![Line::default()];
     let mut used = 0;
-    let mut full = false;
+    let mut glyphs = StyledGraphemes::new(spans);
+    let mut show_glyph = false;
     for span in spans {
         if span.text.is_empty() && span.search_text.is_some() {
             lines.last_mut().unwrap().spans.push(span.clone());
             continue;
         }
-        let mut fragment = span.clone();
-        fragment.text.clear();
-        fragment.search_text = span.search_text.as_ref().map(|_| String::new());
-        search_graphemes(span.searchable(), |range, grapheme| {
-            if full {
-                return;
-            }
-            let size = UnicodeWidthStr::width(grapheme);
-            let source = &span.searchable()[range];
-            let (before_newline, after_newline) = if grapheme == "\n" {
-                source.split_once('\n').unwrap_or(("", ""))
-            } else {
-                ("", "")
-            };
-            if let Some(raw) = &mut fragment.search_text {
-                raw.push_str(before_newline);
-            }
-            if grapheme == "\n" || (used + size > width && used > 0) {
-                lines.last_mut().unwrap().spans.push(fragment.clone());
-                if lines.len() == limit {
-                    full = true;
-                    return;
-                }
-                fragment.text.clear();
-                if let Some(raw) = &mut fragment.search_text {
-                    raw.clear();
-                }
-                lines.push(Line::default());
-                used = 0;
-                if grapheme == "\n" {
-                    if let Some(raw) = &mut fragment.search_text {
-                        raw.push_str(after_newline);
+        let mut fragment = span.fragment(
+            String::new(),
+            span.search_text.as_ref().map(|_| String::new()),
+        );
+        let mut cursor = SearchCursor::new(span);
+        let mut offset = 0;
+        for (piece, cells) in glyphs.pieces(&span.text) {
+            offset += piece.len();
+            let raw = cursor
+                .take_until(offset, offset == span.text.len())
+                .unwrap_or(piece);
+            if let Some(cells) = cells {
+                let newline = piece == "\n";
+                if newline || (used + cells > width && used > 0) {
+                    let (before, after) = if newline {
+                        raw.split_once('\n').unwrap_or_default()
+                    } else {
+                        ("", "")
+                    };
+                    if let Some(search) = &mut fragment.search_text {
+                        search.push_str(before);
                     }
-                    return;
+                    lines.last_mut().unwrap().spans.push(fragment.clone());
+                    if lines.len() == limit {
+                        return lines;
+                    }
+                    fragment.text.clear();
+                    if let Some(search) = &mut fragment.search_text {
+                        search.clear();
+                        search.push_str(after);
+                    }
+                    lines.push(Line::default());
+                    used = 0;
+                }
+                show_glyph = !newline && cells <= width;
+                if show_glyph {
+                    used += cells;
                 }
             }
-            if size <= width {
-                fragment.text.push_str(grapheme);
-                if let Some(raw) = &mut fragment.search_text {
-                    raw.push_str(source);
+            if show_glyph {
+                fragment.text.push_str(piece);
+                if let Some(search) = &mut fragment.search_text {
+                    search.push_str(raw);
                 }
-                used += size;
             }
-        });
-        if full {
-            break;
         }
         lines.last_mut().unwrap().spans.push(fragment);
     }
@@ -1288,11 +1447,15 @@ impl<'a> SearchCursor<'a> {
     }
 
     fn take(&mut self, end: usize) -> Option<&'a str> {
+        self.take_until(end, true)
+    }
+
+    fn take_until(&mut self, end: usize, trailing_controls: bool) -> Option<&'a str> {
         let source = self.source?;
         let start = self.raw_offset;
         while self.raw_offset < source.len() {
             let ch = source[self.raw_offset..].chars().next().unwrap();
-            if self.visible_offset >= end && ch != '\u{85}' {
+            if self.visible_offset >= end && (!trailing_controls || ch != '\u{85}') {
                 break;
             }
             self.raw_offset += ch.len_utf8();
@@ -1344,14 +1507,24 @@ fn javascript_whitespace(ch: char) -> bool {
 }
 
 fn wrap_word_row(spans: &[Span], width: usize) -> Vec<Line> {
-    let text: String = spans.iter().map(|span| span.text.as_str()).collect();
     // Keep control-only spans and embedded breaks in the existing wrapper.
     if width < 2
-        || spans
-            .iter()
-            .any(|span| span.text.is_empty() && span.search_text.is_some())
-        || text.contains(['\n', '\r', '\t'])
-        || text.width() <= width
+        || spans.iter().any(|span| {
+            (span.text.is_empty() && span.search_text.is_some())
+                || span.text.contains(['\n', '\r', '\t'])
+        })
+    {
+        return wrap(spans, width);
+    }
+    let text = display_text(spans);
+    // More than `width` ASCII spaces already exceed the row, even with
+    // contextual ligatures elsewhere. Only compute the full width if needed.
+    if text
+        .bytes()
+        .filter(|&byte| byte == b' ')
+        .nth(width)
+        .is_none()
+        && text_width(&text) <= width
     {
         return wrap(spans, width);
     }
@@ -1432,14 +1605,14 @@ fn wrapped_ranges(text: &str, width: usize) -> Option<Vec<Range<usize>>> {
     let mut row_start = 0;
     let mut used = 0;
     while let Some((start, first)) = glyphs.next() {
-        let mut token_width = first.width();
+        let mut token_width = grapheme_width(first);
         if !is_cjk(first) {
             let space = first == " ";
             while let Some(&(_, next)) = glyphs.peek() {
                 if (next == " ") != space || is_cjk(next) {
                     break;
                 }
-                token_width += next.width();
+                token_width += grapheme_width(next);
                 glyphs.next();
             }
         }
@@ -1456,7 +1629,7 @@ fn wrapped_ranges(text: &str, width: usize) -> Option<Vec<Range<usize>>> {
         }
         if token_width > width && !whitespace {
             for (offset, glyph) in text[start..end].grapheme_indices(true) {
-                let size = glyph.width();
+                let size = grapheme_width(glyph);
                 if size > width {
                     return None;
                 }
@@ -1649,9 +1822,12 @@ impl Table {
                 self.rows
                     .iter()
                     .filter_map(|row| row.get(column))
-                    .flatten()
-                    .flat_map(|span| span.text.graphemes(true))
-                    .map(UnicodeWidthStr::width)
+                    .map(|cell| {
+                        DisplayGraphemes::new(cell)
+                            .map(|(_, cells)| cells)
+                            .max()
+                            .unwrap_or(0)
+                    })
                     .max()
                     .unwrap_or(1)
                     .max(1)
@@ -1673,11 +1849,7 @@ impl Table {
                 self.rows
                     .iter()
                     .filter_map(|row| row.get(column))
-                    .map(|cell| {
-                        cell.iter()
-                            .map(|span| UnicodeWidthStr::width(span.text.as_str()))
-                            .sum()
-                    })
+                    .map(|cell| DisplayGraphemes::new(cell).map(|(_, cells)| cells).sum())
                     .max()
                     .unwrap_or(1)
                     .max(1)
@@ -1695,7 +1867,7 @@ impl Table {
                     .map(|cell| {
                         let text: String = cell.iter().map(|span| span.text.as_str()).collect();
                         text.split_whitespace()
-                            .map(UnicodeWidthStr::width)
+                            .map(|word| word.graphemes(true).map(grapheme_width).sum())
                             .max()
                             .unwrap_or(1)
                             .min(30)
@@ -1750,10 +1922,9 @@ impl Table {
                         .get(line_index)
                         .map(|line| line.spans.as_slice())
                         .unwrap_or(&[]);
-                    let used: usize = spans
-                        .iter()
-                        .map(|span| UnicodeWidthStr::width(span.text.as_str()))
-                        .sum();
+                    // Match the cells advanced by Line::draw, including
+                    // grapheme boundaries within contextual ligatures.
+                    let used = DisplayGraphemes::new(spans).map(|(_, cells)| cells).sum();
                     let padding = widths[column].saturating_sub(used);
                     let left = match self.alignments[column] {
                         Alignment::Right => padding,
@@ -2382,11 +2553,7 @@ fn markdown_at_depth_with_refs(
         let rendered = (!block.pending)
             .then(|| super::math_parser::render(expression, true))
             .flatten()
-            .filter(|value| {
-                value
-                    .lines()
-                    .all(|line| UnicodeWidthStr::width(line) <= width)
-            })
+            .filter(|value| value.lines().all(|line| text_width(line) <= width))
             .unwrap_or_else(|| super::math_parser::trim_js(raw).to_owned());
         append_math_section(
             &mut lines,
@@ -2473,11 +2640,7 @@ fn markdown_with_block_spacing(
                 let rendered = (!token.pending)
                     .then(|| super::math_parser::render(expression, true))
                     .flatten()
-                    .filter(|value| {
-                        value
-                            .lines()
-                            .all(|line| UnicodeWidthStr::width(line) <= width)
-                    })
+                    .filter(|value| value.lines().all(|line| text_width(line) <= width))
                     .unwrap_or_else(|| {
                         super::math_parser::trim_js(&text[token.range.clone()]).to_owned()
                     });
@@ -3337,7 +3500,7 @@ fn markdown_plain_at_depth(
                     let block_width = width.saturating_sub(
                         item_prefixes
                             .last()
-                            .map_or(0, |prefix| UnicodeWidthStr::width(prefix.text.as_str())),
+                            .map_or(0, |prefix| text_width(&prefix.text)),
                     );
                     if fenced && terminal_block && range.end == text.len() {
                         trim_partial_closing_fence(&text[range.clone()], &mut code_text);
@@ -3388,7 +3551,7 @@ fn markdown_plain_at_depth(
                     let mut indent_width = 0;
                     let mut indent_end = 0;
                     for (offset, grapheme) in indent.grapheme_indices(true) {
-                        let next_width = indent_width + UnicodeWidthStr::width(grapheme);
+                        let next_width = indent_width + grapheme_width(grapheme);
                         if next_width > indent_limit {
                             break;
                         }
@@ -3558,7 +3721,7 @@ fn markdown_plain_at_depth(
                     .saturating_sub(
                         item_prefixes
                             .last()
-                            .map_or(0, |prefix| UnicodeWidthStr::width(prefix.text.as_str())),
+                            .map_or(0, |prefix| text_width(&prefix.text)),
                     )
                     .max(1);
                 let bordered = available_width >= 3;
@@ -3810,17 +3973,13 @@ fn markdown_plain_at_depth(
                 let available = width.saturating_sub(
                     item_prefixes
                         .last()
-                        .map_or(0, |prefix| UnicodeWidthStr::width(prefix.text.as_str())),
+                        .map_or(0, |prefix| text_width(&prefix.text)),
                 );
                 let expression = super::math_parser::trim_js(&block.expression);
                 let rendered = (!block.pending)
                     .then(|| super::math_parser::render(expression, true))
                     .flatten()
-                    .filter(|value| {
-                        value
-                            .lines()
-                            .all(|line| UnicodeWidthStr::width(line) <= available)
-                    })
+                    .filter(|value| value.lines().all(|line| text_width(line) <= available))
                     .unwrap_or_else(|| super::math_parser::trim_js(&block.raw).to_owned());
                 spans.push(Span::themed(rendered, theme, "text"));
                 flush(&mut spans, &mut lines, width, item_prefixes.last());
@@ -3947,7 +4106,7 @@ fn markdown_plain_at_depth(
                     if spans.as_slice() != [prefix.clone()] {
                         flush(&mut spans, &mut lines, width, Some(prefix));
                     }
-                    let indent = prefix.text.width().min(width.saturating_sub(1));
+                    let indent = text_width(&prefix.text).min(width.saturating_sub(1));
                     let rule_width = width.saturating_sub(indent).min(80);
                     spans.push(Span::themed("─".repeat(rule_width), theme, "mdHr"));
                     flush(&mut spans, &mut lines, width, Some(prefix));
@@ -4017,7 +4176,7 @@ fn prefix_item_block(
     marker: bool,
     width: usize,
 ) {
-    let indent = UnicodeWidthStr::width(prefix.text.as_str()).min(width.saturating_sub(1));
+    let indent = text_width(&prefix.text).min(width.saturating_sub(1));
     let block: Vec<_> = lines.drain(start..).collect();
     let mut first = true;
     for line in block {
@@ -4041,7 +4200,7 @@ fn flush(spans: &mut Vec<Span>, lines: &mut Vec<Line>, width: usize, prefix: Opt
     }
     if let Some(prefix) = prefix {
         let has_marker = spans.first() == Some(prefix);
-        let indent = UnicodeWidthStr::width(prefix.text.as_str()).min(width.saturating_sub(1));
+        let indent = text_width(&prefix.text).min(width.saturating_sub(1));
         let body = if has_marker {
             &spans[1..]
         } else {
@@ -7950,6 +8109,168 @@ mod tests {
             false
         ));
     }
+    #[test]
+    fn table_padding_uses_the_same_cells_as_terminal_drawing() {
+        let theme = Theme::system();
+        let lines = markdown("| xx |\n| --- |\n| **ل**ا |", &theme, 6);
+        let data = lines
+            .iter()
+            .find(|line| line.spans.iter().any(|span| span.text == "ل"))
+            .unwrap();
+        assert!(data.spans.iter().any(|span| span.text == "ل" && span.bold));
+        let mut output = Vec::new();
+        data.draw(&mut output, 6, ColorMode::Indexed).unwrap();
+        assert_eq!(
+            strip_shell_ansi(&String::from_utf8(output).unwrap()),
+            "│ لا │"
+        );
+    }
+
+    #[test]
+    fn display_prefix_keeps_full_grapheme_context_without_copying_unread_text() {
+        for text in ["🇯🇵🇺🇸🇯\u{301}B", "e\u{301}👩🏽‍💻", "क्\u{200d}ष", "\r\nلا"]
+        {
+            let expected: Vec<_> = text
+                .grapheme_indices(true)
+                .map(|(start, glyph)| (start..start + glyph.len(), grapheme_width(glyph)))
+                .collect();
+            // Try each two-span split, and also put every code point in its own span.
+            for (split, _) in text.char_indices() {
+                let spans = [
+                    Span::new("", Color::Reset),
+                    Span {
+                        text: text[..split].into(),
+                        ..Span::new("", Color::Reset)
+                    },
+                    Span {
+                        text: text[split..].into(),
+                        ..Span::new("", Color::Reset)
+                    },
+                ];
+                assert_eq!(
+                    DisplayGraphemes::new(&spans).collect::<Vec<_>>(),
+                    expected,
+                    "{text:?} at {split}"
+                );
+            }
+            let spans: Vec<_> = text
+                .chars()
+                .map(|ch| Span {
+                    text: ch.to_string(),
+                    ..Span::new("", Color::Reset)
+                })
+                .collect();
+            assert_eq!(
+                DisplayGraphemes::new(&spans).collect::<Vec<_>>(),
+                expected,
+                "{text:?}"
+            );
+        }
+        let suffix = format!("{}🇵{}", "\u{301}".repeat(129), "x".repeat(64 * 1024));
+        let spans = [
+            Span::new("🇯", Color::Reset),
+            Span::new(suffix, Color::Reset),
+        ];
+        let mut glyphs = DisplayGraphemes::new(&spans);
+        assert_eq!(glyphs.next(), Some((0..262, 2)));
+        assert_eq!(glyphs.next(), Some((262..266, 2)));
+        assert!(glyphs.prefix.len() < 512);
+    }
+
+    #[test]
+    fn regional_indicator_review_styled_flag_is_atomic() {
+        let theme = Theme::system();
+        let source = "**🇯**🇵";
+        let text = |line: &Line| {
+            line.spans
+                .iter()
+                .map(|span| span.text.as_str())
+                .collect::<String>()
+        };
+        let expected = "🇯🇵";
+        let rendered = markdown(source, &theme, 2);
+        let visible: Vec<_> = rendered
+            .iter()
+            .map(text)
+            .filter(|row| !row.is_empty())
+            .collect();
+        assert_eq!(visible, [expected]);
+        let styled = &rendered[0].spans;
+        assert!(styled.iter().any(|span| span.text == "🇯" && span.bold));
+        assert!(styled.iter().any(|span| span.text == "🇵" && !span.bold));
+
+        let mut line = Line::plain("🇯", Color::Green);
+        line.spans[0].bold = true;
+        line.spans.push(Span::new("🇵", Color::Red));
+        line.spans[1].hyperlink = Some("https://example.test/".into());
+        line.spans.push(Span::new("B", Color::Blue));
+        for width in [1, 2, 3] {
+            let mut output = Vec::new();
+            line.draw(&mut output, width, ColorMode::Indexed).unwrap();
+            let output = String::from_utf8(output).unwrap();
+            assert_eq!(
+                strip_shell_ansi(&output).trim_end(),
+                ["", "", expected, "🇯🇵B"][width]
+            );
+            assert_eq!(output.contains("https://example.test/"), width >= 2);
+        }
+        assert!(line.link_ranges(1).is_empty());
+        assert_eq!(
+            line.link_ranges(2),
+            [(0..2, "https://example.test/".into())]
+        );
+        for col in [0, 1, 2] {
+            let mut marked = line.clone();
+            marked.mark_cursor(col);
+            let inverse: String = marked
+                .spans
+                .iter()
+                .filter(|span| span.inverse)
+                .map(|span| span.text.as_str())
+                .collect();
+            assert_eq!(inverse, if col < 2 { expected } else { "B" });
+            assert!(
+                marked
+                    .spans
+                    .iter()
+                    .any(|span| span.text == "🇵" && span.hyperlink.is_some())
+            );
+        }
+    }
+
+    #[test]
+    fn regional_indicator_width_wraps_marks_cursor_and_clips() {
+        for glyph in ["🇯", "🇯🇵", "界"] {
+            let text = format!("A{glyph}B");
+            let mut line = Line::plain(&text, Color::Green);
+            let wrapped = wrap_words(&line.spans, 3);
+            let prefix = format!("A{glyph}");
+            let rows: Vec<String> = wrapped
+                .iter()
+                .map(|line| line.spans.iter().map(|span| span.text.as_str()).collect())
+                .collect();
+            assert_eq!(rows, [prefix.as_str(), "B"]);
+
+            let mut output = Vec::new();
+            line.draw(&mut output, 3, ColorMode::Indexed).unwrap();
+            let output = String::from_utf8(output).unwrap();
+            assert!(output.contains(&prefix));
+            assert!(!output.contains('B'));
+
+            line.mark_cursor(2);
+            let marked = line.spans.iter().find(|span| span.inverse).unwrap();
+            assert_eq!(marked.text, glyph);
+            assert_eq!(marked.color, Color::Green);
+        }
+
+        let line = Line::plain("e\u{301}·B", Color::Green);
+        let mut output = Vec::new();
+        line.draw(&mut output, 2, ColorMode::Indexed).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("e\u{301}·"));
+        assert!(!output.contains('B'));
+    }
+
     #[test]
     fn wraps_styles_without_splitting_graphemes_or_allowing_escapes() {
         let lines = wrap(&[Span::new("日本👩‍💻\x1b[31m", Color::Green)], 4);

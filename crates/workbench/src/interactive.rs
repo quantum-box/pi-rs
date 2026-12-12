@@ -45,9 +45,11 @@ use pi_rs::{Error, Result, Session};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use unicode_segmentation::UnicodeSegmentation;
+#[cfg(test)]
 use unicode_width::UnicodeWidthStr;
 
 use super::{Cli, Provider, TuiMode, changelog, process::Worker, radius_auth, sessions};
+use crate::ui::cell_width::{grapheme_width, text_width};
 
 mod durable;
 pub(super) use durable::run as run_durable;
@@ -2506,13 +2508,12 @@ impl View {
             totals.push_str(&format!(" · ${:.3}", self.usage_cost));
         }
         let usage = if fullscreen {
-            let model_width = UnicodeWidthStr::width(model.as_str());
+            let model_width = text_width(&model);
             let usage = clip(
                 &format!("↑↓ 確定 {totals}"),
                 width.saturating_sub(model_width + 1),
             );
-            let padding =
-                width.saturating_sub(UnicodeWidthStr::width(usage.as_str()) + model_width);
+            let padding = width.saturating_sub(text_width(&usage) + model_width);
             format!("{usage}{}{model}", " ".repeat(padding))
         } else {
             format!("↑↓ {totals} · {model}")
@@ -2652,7 +2653,7 @@ impl View {
             let _ = write!(suffix, "· {label}で取消 ");
         }
         if agent && (working.message.is_some() || working.indicator.is_some()) {
-            let suffix_width = UnicodeWidthStr::width(suffix.as_str());
+            let suffix_width = text_width(&suffix);
             if suffix_width > width {
                 return String::new();
             }
@@ -2661,7 +2662,7 @@ impl View {
                 return suffix;
             }
             if let Some((overflow, _)) = label.grapheme_indices(true).find(|(_, grapheme)| {
-                let size = UnicodeWidthStr::width(*grapheme);
+                let size = grapheme_width(grapheme);
                 if size > columns {
                     return true;
                 }
@@ -2729,7 +2730,7 @@ impl View {
             other.push_str(message);
             other.push(' ');
         }
-        let remaining = width.saturating_sub(UnicodeWidthStr::width(other.as_str()));
+        let remaining = width.saturating_sub(text_width(&other));
         let working = self.working_status(
             busy,
             fullscreen,
@@ -5113,25 +5114,7 @@ render_call_id: None,
     fn cache_links(&mut self, lines: &[Line], start_row: usize, width: usize) {
         self.link_rows.clear();
         for (row, line) in lines.iter().enumerate() {
-            let mut col = 0;
-            let mut links = Vec::new();
-            for span in &line.spans {
-                let mut end = col;
-                for grapheme in span.text.graphemes(true) {
-                    let cells = UnicodeWidthStr::width(grapheme);
-                    if end + cells > width {
-                        break;
-                    }
-                    end += cells;
-                }
-                if let Some(url) = &span.hyperlink
-                    && !url.starts_with('-')
-                    && col < end
-                {
-                    links.push((col..end, url.clone()));
-                }
-                col = end;
-            }
+            let links = line.link_ranges(width);
             if !links.is_empty() {
                 self.link_rows.push(((row + start_row) as u16, links));
             }
@@ -5520,7 +5503,7 @@ render_call_id: None,
             &format!(
                 "{}{}",
                 status,
-                "─".repeat(width.saturating_sub(UnicodeWidthStr::width(status.as_str())))
+                "─".repeat(width.saturating_sub(text_width(&status)))
             ),
             theme,
             "border",
@@ -6081,7 +6064,7 @@ render_call_id: None,
             &format!(
                 "{}{}",
                 status,
-                "─".repeat(width.saturating_sub(UnicodeWidthStr::width(status.as_str())))
+                "─".repeat(width.saturating_sub(text_width(&status)))
             ),
             theme,
             "border",
@@ -13263,7 +13246,7 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
         let mut line = String::new();
         let mut columns = 0;
         for grapheme in logical.graphemes(true) {
-            let size = UnicodeWidthStr::width(grapheme);
+            let size = grapheme_width(grapheme);
             if columns + size > width && !line.is_empty() {
                 lines.push(std::mem::take(&mut line));
                 columns = 0;
