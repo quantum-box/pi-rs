@@ -1031,9 +1031,19 @@ struct SessionOwner {
     pending_start: Mutex<Option<PendingStart>>,
     closed: CancellationToken,
     journal: std::sync::Weak<tokio::sync::Mutex<Session>>,
-    published_queue: Weak<crate::journal::PublishedQueue>,
+    published_queue: Mutex<Weak<crate::journal::PublishedQueue>>,
     input: std::sync::Weak<tokio::sync::Mutex<mpsc::Receiver<crate::AgentInput>>>,
     config: Mutex<RunConfig>,
+}
+
+impl SessionOwner {
+    fn publish_queue(&self, journal: &mut Session) {
+        let current = journal.publish_queue();
+        *self
+            .published_queue
+            .lock()
+            .expect("session queue publication") = current;
+    }
 }
 
 const MAX_IDLE_INPUT_DEPTH: usize = 16;
@@ -1723,6 +1733,7 @@ impl SessionControl {
         if closed.is_cancelled() {
             return Err(Error::Config("session is closed".into()));
         }
+        self.owner.publish_queue(&mut journal);
         let active = ActiveRun::register(&self.active, self.shutdown.child_token());
         let events = self
             .events
@@ -2069,11 +2080,24 @@ impl SessionControl {
         if self.owner.closed.is_cancelled() {
             return Err(Error::Config("session is closed".into()));
         }
-        self.owner
-            .published_queue
+        let journal = self
+            .owner
+            .journal
             .upgrade()
-            .ok_or_else(|| Error::Config("session is closed".into()))
-            .map(|queue| queue.snapshot())
+            .ok_or_else(|| Error::Config("session is closed".into()))?;
+        // The public journal guard can also replace the journal in place.
+        // Refresh the publication when the current journal is available.
+        if let Ok(mut current) = journal.try_lock() {
+            self.owner.publish_queue(&mut current);
+        }
+        let queue = self
+            .owner
+            .published_queue
+            .lock()
+            .expect("session queue publication")
+            .upgrade()
+            .ok_or_else(|| Error::Config("session queue is unavailable".into()))?;
+        Ok(queue.snapshot())
     }
 
     /// Clear a running model operation's queue. Use the owned session method while idle.
@@ -2669,7 +2693,7 @@ impl SessionBuilder {
             ))),
             closed: CancellationToken::new(),
             journal: Arc::downgrade(&session),
-            published_queue,
+            published_queue: Mutex::new(published_queue),
             input: Arc::downgrade(&input),
             config: Mutex::new(RunConfig {
                 model: Arc::downgrade(&self.model),
@@ -3083,14 +3107,19 @@ impl AgentSession {
 
     /// Try to borrow the journal. Drop the guard before another session operation.
     pub fn journal(&self) -> Result<tokio::sync::MutexGuard<'_, Session>> {
-        self.session
+        let mut journal = self
+            .session
             .try_lock()
-            .map_err(|_| Error::Session("session journal is in use".into()))
+            .map_err(|_| Error::Session("session journal is in use".into()))?;
+        self.control.owner.publish_queue(&mut journal);
+        Ok(journal)
     }
 
     /// Wait asynchronously until the journal is available.
     pub async fn journal_async(&self) -> tokio::sync::MutexGuard<'_, Session> {
-        self.session.lock().await
+        let mut journal = self.session.lock().await;
+        self.control.owner.publish_queue(&mut journal);
+        journal
     }
     pub fn messages(&self) -> Result<Vec<Message>> {
         {
@@ -6181,10 +6210,12 @@ impl AgentSession {
     }
     fn ensure_open(&self) -> Result<()> {
         if self.closed {
-            Err(Error::Config("session is closed".into()))
-        } else {
-            Ok(())
+            return Err(Error::Config("session is closed".into()));
         }
+        if let Ok(mut journal) = self.session.try_lock() {
+            self.control.owner.publish_queue(&mut journal);
+        }
+        Ok(())
     }
     fn begin_run(&self) -> ActiveRun {
         // A run triggered by reload inherits cancellation from the handoff.
@@ -22073,6 +22104,28 @@ mod tests {
         assert!(control.queue_snapshot().is_err());
     }
 
+    #[test]
+    fn queue_snapshot_rebinds_after_a_host_restores_the_journal() {
+        let session = SessionBuilder::new(Arc::new(WaitingModel), "wait")
+            .in_memory()
+            .unwrap();
+        let control = session.controls();
+        let mut replacement =
+            Session::from_records(session.journal().unwrap().records().to_vec()).unwrap();
+        replacement
+            .set_queue_mode(InputKind::FollowUp, crate::QueueMode::OneAtATime)
+            .unwrap();
+        let mut original = std::mem::replace(&mut *session.journal().unwrap(), replacement);
+        let restored = control.queue_snapshot().unwrap();
+        assert_eq!(restored.follow_up_mode, crate::QueueMode::OneAtATime);
+        original
+            .set_queue_mode(InputKind::Steer, crate::QueueMode::OneAtATime)
+            .unwrap();
+        assert_eq!(session.queue_snapshot().unwrap(), restored);
+        drop(original);
+        assert_eq!(control.queue_snapshot().unwrap(), restored);
+    }
+
     #[derive(Default)]
     struct QueueReadHooks {
         control: Mutex<Option<SessionControl>>,
@@ -22153,9 +22206,18 @@ mod tests {
         ) -> crate::ExtensionResult<()> {
             match event {
                 crate::LifecycleEvent::SessionStart { .. } => self.capture("startup"),
-                crate::LifecycleEvent::SessionCompact { .. } => self.capture("compaction"),
                 _ => Ok(()),
             }
+        }
+
+        async fn after_compaction_with_host(
+            &self,
+            _: &Compaction,
+            _: Option<&crate::ExtensionState>,
+            _: Arc<dyn crate::ToolHost>,
+        ) -> crate::ExtensionResult<Option<crate::ExtensionState>> {
+            self.capture("compaction")?;
+            Ok(None)
         }
     }
 

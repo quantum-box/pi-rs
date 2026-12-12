@@ -2817,6 +2817,9 @@ impl Session {
     }
 
     pub(crate) fn publish_queue(&mut self) -> Weak<PublishedQueue> {
+        if let Some(queue) = &self.published_queue {
+            return Arc::downgrade(queue);
+        }
         let queue = Arc::new(PublishedQueue(RwLock::new(Arc::new(
             self.queue_projection(&[]),
         ))));
