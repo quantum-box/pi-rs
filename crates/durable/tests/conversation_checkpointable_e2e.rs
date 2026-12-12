@@ -1355,22 +1355,91 @@ async fn checkpointable_stream_is_live_and_fills_only_omitted_success_output() {
             let id = scheduler.fork(id).unwrap();
             (id, scheduler.conversation(id).unwrap().messages)
         });
+        let mut preserved_markers = None;
         if mode == "bounded" {
+            use durable_store::Mutation;
+            let prefix = format!("durable/checkpointable-progress/{task}/");
+            let entries = store.list(prefix.as_bytes()).unwrap();
+            assert_eq!(entries.len(), 1);
+            let orphan_progress = format!("{prefix}{}", uuid::Uuid::new_v4()).into_bytes();
+            let observation = |key: &[u8]| [b"runtime/retention/".as_slice(), key].concat();
+            let orphan_marker = observation(&orphan_progress);
+            let malformed = b"runtime/retention/durable/checkpointable-progress/00000000-0000-0000-0000-000000000000/00000000-0000-0000-0000-000000000000".to_vec();
+            let oversized_value = b"runtime/retention/durable/checkpointable-progress/00000000-0000-0000-0000-000000000001/00000000-0000-0000-0000-000000000000".to_vec();
+            let mut oversized_key = malformed.clone();
+            oversized_key.extend_from_slice(&[b'x'; 100]);
+            let published_marker = b"runtime/expired-progress-payload/unrelated".to_vec();
+            let put = |key, value| Mutation::Put { key, value };
+            store
+                .commit(
+                    &[],
+                    &[
+                        put(orphan_progress.clone(), entries[0].1.value.clone()),
+                        put(malformed.clone(), b"not json".to_vec()),
+                        put(oversized_key.clone(), b"unknown".to_vec()),
+                        put(oversized_value.clone(), vec![b'x'; 257]),
+                        put(published_marker.clone(), b"keep".to_vec()),
+                    ],
+                )
+                .unwrap();
             scheduler
                 .start_checkpointable_progress_retention(
-                    Duration::from_millis(75),
+                    Duration::from_secs(2),
                     Duration::from_millis(10),
                 )
                 .unwrap();
-            let prefix = format!("durable/checkpointable-progress/{task}/");
-            assert_eq!(store.list(prefix.as_bytes()).unwrap().len(), 1);
+            // Wait for the real worker to persist the observation, then mimic
+            // old prune, which removed progress without removing this marker.
             tokio::time::timeout(Duration::from_secs(15), async {
-                while !store.list(prefix.as_bytes()).unwrap().is_empty() {
+                while store.get(&orphan_marker).unwrap().is_none() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("worker did not observe the terminal progress");
+            let marker_version = store.get(&orphan_marker).unwrap().unwrap().version;
+            let progress_version = store.get(&orphan_progress).unwrap().unwrap().version;
+            store
+                .commit(
+                    &[
+                        durable_store::Check {
+                            key: orphan_marker.clone(),
+                            expected: durable_store::Expected::Version(marker_version),
+                        },
+                        durable_store::Check {
+                            key: orphan_progress.clone(),
+                            expected: durable_store::Expected::Version(progress_version),
+                        },
+                    ],
+                    &[Mutation::Delete {
+                        key: orphan_progress,
+                    }],
+                )
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(15), async {
+                while !store.list(prefix.as_bytes()).unwrap().is_empty()
+                    || store.get(&orphan_marker).unwrap().is_some()
+                {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             })
             .await
-            .expect("automatic retention removed the terminal attempt checkpoint");
+            .expect("worker did not expire progress and reclaim the old-prune orphan");
+            for marker in [
+                &malformed,
+                &oversized_key,
+                &oversized_value,
+                &published_marker,
+            ] {
+                assert!(store.contains_key(marker).unwrap());
+            }
+            preserved_markers = Some((
+                malformed,
+                oversized_key,
+                oversized_value,
+                published_marker,
+                orphan_marker,
+            ));
         } else {
             let mut deleted = 0;
             loop {
@@ -1497,6 +1566,33 @@ async fn checkpointable_stream_is_live_and_fills_only_omitted_success_output() {
             let reopened = Scheduler::open(&path, options).unwrap();
             assert_eq!(reopened.conversation(child).unwrap().messages, history);
             assert_eq!(reopened.conversation(id).unwrap().messages, published);
+            if let Some((
+                malformed,
+                oversized_key,
+                oversized_value,
+                published_marker,
+                orphan_marker,
+            )) = preserved_markers
+            {
+                let reopened_store = durable_store::Store::open(&path).unwrap();
+                for marker in [
+                    &malformed,
+                    &oversized_key,
+                    &oversized_value,
+                    &published_marker,
+                ] {
+                    assert!(reopened_store.contains_key(marker).unwrap());
+                }
+                assert!(reopened_store.get(&orphan_marker).unwrap().is_none());
+                assert_eq!(
+                    reopened_store
+                        .get(&published_marker)
+                        .unwrap()
+                        .unwrap()
+                        .value,
+                    b"keep"
+                );
+            }
             reopened.shutdown().await.unwrap();
         }
     }

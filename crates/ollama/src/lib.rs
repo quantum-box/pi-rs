@@ -49,6 +49,7 @@ pub struct Ollama {
     sampling: BTreeMap<String, Value>,
     deployments: Arc<BTreeMap<String, String>>,
     native_probes: bool,
+    bound_context_window: Option<(Arc<str>, u32)>,
     mistral: Option<mistral::Options>,
     progress: Option<Arc<dyn Fn(ModelProgress) + Send + Sync>>,
     reasoning: Option<ReasoningObserver>,
@@ -210,6 +211,22 @@ impl Ollama {
 
     /// Accept a loopback HTTP service or a TLS-protected relay, without redirects or proxy discovery.
     pub fn new(endpoint: &str, token: Option<String>) -> Result<Self> {
+        Self::new_with_cache_preference(endpoint, token, || {
+            std::env::var("PI_CACHE_RETENTION").is_ok_and(|value| value == "long")
+        })
+    }
+
+    /// Construct an explicit-route client with the default prompt cache retention
+    /// and no environment configuration.
+    pub fn new_without_environment(endpoint: &str, token: Option<String>) -> Result<Self> {
+        Self::new_with_cache_preference(endpoint, token, || false)
+    }
+
+    fn new_with_cache_preference(
+        endpoint: &str,
+        token: Option<String>,
+        long_prompt_cache: impl FnOnce() -> bool,
+    ) -> Result<Self> {
         let openai_endpoint = endpoint.contains("api.openai.com");
         let endpoint =
             Url::parse(endpoint).map_err(|_| Error::Config("invalid model endpoint".into()))?;
@@ -242,8 +259,7 @@ impl Ollama {
             headers: HeaderMap::new(),
             cache_retention: CacheRetention::None,
             prompt_cache_key_enabled: openai_endpoint,
-            prompt_cache_long: openai_endpoint
-                && std::env::var("PI_CACHE_RETENTION").is_ok_and(|value| value == "long"),
+            prompt_cache_long: openai_endpoint && long_prompt_cache(),
             session_cache_key: None,
             reasoning_effort: None,
             template_reasoning_effort: None,
@@ -257,6 +273,7 @@ impl Ollama {
             tool_transcript: None,
             deployments: Arc::default(),
             native_probes: true,
+            bound_context_window: None,
             mistral: None,
             progress: None,
             reasoning: None,
@@ -362,6 +379,12 @@ impl Ollama {
             (None, _) => request,
         };
         request.headers(self.headers.clone())
+    }
+
+    /// Use a route-discovered context window for this model and fit its output allowance.
+    pub fn with_bound_context_window(mut self, model: &str, window: u32) -> Self {
+        self.bound_context_window = (window > 0).then(|| (Arc::from(model), window));
+        self
     }
 
     /// Enable or suppress auxiliary native endpoint probes.
@@ -1252,7 +1275,18 @@ impl Model for Ollama {
         )
     }
 
+    fn fit_output_to_context(&self, model: &str) -> bool {
+        self.bound_context_window
+            .as_ref()
+            .is_some_and(|(bound, _)| bound.as_ref() == model)
+    }
+
     async fn context_window(&self, model: &str) -> Option<u32> {
+        if let Some((bound, window)) = &self.bound_context_window
+            && bound.as_ref() == model
+        {
+            return Some(*window);
+        }
         let value = self.running_models().await?;
         running_context_window(&value, model)
     }
@@ -3023,6 +3057,17 @@ mod content_tests {
     }
 
     use super::*;
+
+    #[test]
+    fn explicit_chat_constructor_keeps_default_openai_cache_retention() {
+        let client = Ollama::new_without_environment(
+            "https://fixture.invalid/api.openai.com/v1/chat/completions",
+            None,
+        )
+        .unwrap();
+        assert!(client.prompt_cache_key_enabled);
+        assert!(!client.prompt_cache_long);
+    }
 
     #[test]
     fn chat_prompt_cache_policy_is_part_of_recovery_identity() {
