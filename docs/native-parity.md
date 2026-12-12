@@ -3675,7 +3675,10 @@ Edit tool panels retain unified hunk information, show original and updated line
 numbers, and highlight changed words for one-line replacements. Added, removed
 and context lines use their dedicated theme colors. Tabs expand to three spaces,
 and word comparison follows Pi's `diffWords` token grouping and whitespace
-deduplication, including the first changed fragment's indentation treatment.
+deduplication. After tab expansion, the common leading whitespace is kept
+on both rows before the word comparison. This keeps the indentation visible
+and free of inverse styling when a word is inserted at the start of a line,
+matching [Pi at `9fc4b72cf`](https://github.com/earendil-works/pi/blob/9fc4b72cf86c6892f46a59965e93e4f67f563bfd/packages/coding-agent/src/modes/interactive/components/diff.ts#L25-L40).
 Numbered diff gutters use JavaScript's whitespace and line-terminator rules,
 including its treatment of BOM and U+0085.
 Completed edits show the full bounded numbered diff in the call panel,
