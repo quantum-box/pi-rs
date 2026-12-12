@@ -2253,6 +2253,8 @@ impl Agent<'_> {
         // pre-request compaction attempt. It may already have called a provider.
         let mut compacted = crate::before_agent_start::compaction_start(&branch, run_id).is_some()
             || overflow_recovery_state(session, run_id).is_some_and(|state| state.compacted);
+        let retry_control = session.retry_control();
+        let reported_attempt = retry_control.track_response_attempt();
         let mut retry_attempt = 0;
         let mut recovery_marker_created_in_run = false;
         let lifecycle = crate::lifecycle::enabled(self.registry);
@@ -2611,7 +2613,7 @@ impl Agent<'_> {
                     Ok(prepared) => prepared,
                     Err(Error::RetryableModel(message))
                         if session.retry_control().settings().enabled
-                            && retry_attempt < session.retry_control().settings().max_retries
+                            && retry_attempt < retry_control.settings().max_retries
                             && request_index + 1 < active.limits.model_requests =>
                     {
                         if lifecycle && retry_attempt == 0 {
@@ -2629,6 +2631,7 @@ impl Agent<'_> {
                         let control = session.retry_control();
                         let settings = control.settings();
                         retry_attempt += 1;
+                        reported_attempt.set(retry_attempt);
                         let delay_ms = settings.delay_ms(retry_attempt);
                         let retry_wait = control.begin_wait();
                         observer(Notification::Retry(crate::RetryEvent::Start {
@@ -2687,7 +2690,7 @@ impl Agent<'_> {
                     Ok(attempt) => attempt,
                     Err(Error::RetryableModel(message))
                         if session.retry_control().settings().enabled
-                            && retry_attempt < session.retry_control().settings().max_retries
+                            && retry_attempt < retry_control.settings().max_retries
                             && request_index + 1 < active.limits.model_requests =>
                     {
                         if lifecycle && retry_attempt == 0 {
@@ -2705,6 +2708,7 @@ impl Agent<'_> {
                         let control = session.retry_control();
                         let settings = control.settings();
                         retry_attempt += 1;
+                        reported_attempt.set(retry_attempt);
                         let delay_ms = settings.delay_ms(retry_attempt);
                         let retry_wait = control.begin_wait();
                         observer(Notification::Retry(crate::RetryEvent::Start {
@@ -2803,6 +2807,7 @@ impl Agent<'_> {
                     let before_summary = session.records().len();
                     let turn_callback =
                         open_request_callback(session, run_id, RequestPurpose::Turn);
+                    let previous_attempt = reported_attempt.pause();
                     let summary = Agent {
                         model: summary_model,
                         limits: active.limits.clone(),
@@ -2835,6 +2840,14 @@ impl Agent<'_> {
                         Some(followups),
                     )
                     .await?;
+                    // Preserve the pending response retry after skipping or
+                    // aborting optional compaction, including when the
+                    // response request needs another preparation pass.
+                    if !exceeds
+                        && matches!(summary, SummaryOutcome::Aborted | SummaryOutcome::Skipped)
+                    {
+                        reported_attempt.set(previous_attempt);
+                    }
                     match summary {
                         SummaryOutcome::Completed(spent, provided, retries) => {
                             budget -= spent;
@@ -2924,6 +2937,7 @@ impl Agent<'_> {
                     )
                     .is_ok_and(|retention| has_summary_prefix(session, retention.boundary))
                 {
+                    reported_attempt.set(0);
                     continue;
                 }
                 if let Err(Error::Model(message) | Error::RetryableModel(message)) = &result
@@ -2957,6 +2971,7 @@ impl Agent<'_> {
                         )?;
                     }
                     retry_attempt += 1;
+                    reported_attempt.set(retry_attempt);
                     let delay_ms = settings.delay_ms(retry_attempt);
                     let retry_wait = control.begin_wait();
                     observer(Notification::Retry(crate::RetryEvent::Start {
@@ -2994,6 +3009,7 @@ impl Agent<'_> {
                         final_error: None,
                     }));
                     retry_attempt = 0;
+                    reported_attempt.set(0);
                 }
                 (reply, advertised, allowance)
             };

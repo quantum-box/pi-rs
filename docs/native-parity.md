@@ -32,6 +32,14 @@ Visible thinking blocks render Markdown with the thinking text style and
 preserve the Markdown theme's explicit colors. As in Pi, Mermaid fences in
 thinking remain code rather than being transformed into diagrams.
 
+During live assistant and visible thinking output, the terminal reuses a
+bounded set of completed Markdown paragraph rows across appends and
+unchanged redraws. Each draw checks the current block boundaries, and the
+active tail still renders from source. Reference definitions, footnotes,
+extension replacements, and a fallback from the frame budget use the ordinary
+rendering path. Reused rows follow the same width and theme as freshly
+rendered paragraphs.
+
 OpenAI Responses streams both reasoning text and reasoning summary text as
 thinking deltas. Completed reasoning items retain their summary when present,
 otherwise their content or streamed text, in the completed turn metadata.
@@ -1062,6 +1070,15 @@ results stay on the existing record stream. The JavaScript browser wrapper
 continues to return completed prompt and resume results.
 [Pinned Pi event dispatch](https://github.com/earendil-works/pi/blob/bf3f6a2228710cf457604f74b0aceb7bcc8a6b9e/packages/coding-agent/src/core/agent-session.ts#L1209-L1213)
 
+
+### SDK response retry attempt
+
+Pi exposes the current response retry attempt separately from whether the
+session is waiting in backoff. The Rust SDK provides both through
+`SessionControl::retry_attempt()` and `SessionControl::is_retrying()`. The
+attempt is one-based, remains available while the retried response runs, and
+returns to zero after success, failure or cancellation. Compaction and branch
+summarization report their own retries through the existing event APIs.
 
 ### SDK compaction events
 
@@ -2126,6 +2143,14 @@ credential binding. This covers local configuration for a picker. Provider crede
 validation and availability refresh remain with the host. The strict
 `ModelClientFactory::catalog` build continues to require every binding.
 [Pinned Pi model registry](https://github.com/earendil-works/pi/blob/82edea440bb6a49224ea92cad8bf2fdd1caee2f1/packages/coding-agent/src/core/model-registry.ts#L64-L85)
+
+For file-backed pickers, `ModelFileReadGrants::snapshot_availability_with_api_keys`
+uses the same granted declarations and override selection as the strict
+loader. The result pairs an ordinary snapshot of ready clients with exact
+model identities missing credentials after applying host binding and
+opted-in file key precedence. Ready models retain their file-based thinking
+bindings. Pi queries its current availability snapshot. Native availability
+here describes local bindings and client construction.
 
 ### Native SDK model file catalogs
 
@@ -9151,6 +9176,37 @@ executable loading. Pi's default SDK resource loader can install missing
 configured packages while resolving their resources. Native installation is an
 explicit call. npm acquisition and JavaScript extension loading remain specific
 to upstream Pi. [Pinned Pi package manager](https://github.com/earendil-works/pi/blob/0483b4a8b3fb5188731ffc6c953a319cb372638a/packages/coding-agent/src/core/package-manager.ts#L1464)
+
+### Native SDK configured package preparation
+
+`plan_configured_packages` combines host-admitted settings with approved
+local directories and exact native install sources. Project precedence
+is resolved before acquisition. A project delta uses its matching user
+base, and relative resource and executable selections remain effective
+across later versions of that package. Git identity and Cargo names group
+declarations. Install permission is bound separately to the declaration's
+scope, exact repository spelling and commit or crate version. Both the CLI
+and the SDK preserve Git's SSH shorthand. The package identity groups
+equivalent declarations for precedence. Absolute shorthand paths keep a
+separate identity in SDK settings. Each installation uses its approved
+spelling and full commit ID so a home-relative path stays relative.
+The native SDK also requires the host's SSH command on a cache miss.
+
+`prepare_configured_packages` installs or reuses exact host-approved sources.
+It requires host approval of resource reads after acquisition, then
+`ResourceFactory::load_with_prepared_package_settings` loads the snapshot and
+filters manifest and receipt candidates.
+`ResourceFactory::load_with_prepared_package_resource_provenance` combines
+the same prepared package resources with direct and approved extension grants
+and reports the winning grant of each loaded skill, template and theme.
+Package records identify the approved root that contributed the file.
+Executable candidates still require separate authorization. After comparing
+the session identity and settings revision, a host can use
+`AgentSession::reload_with_host_state` to apply its authorized registry and
+swap the snapshot and loaded-file records together at reload acceptance.
+The native SDK delegates settings access, tool permissions, symlink-target
+reads, and executable authorization to the host.
+[Pinned Pi package resolution and reload inputs](https://github.com/earendil-works/pi/blob/82edea440bb6a49224ea92cad8bf2fdd1caee2f1/packages/coding-agent/src/core/package-manager.ts#L1464-L1569)
 
 ### Native SDK package resources
 
