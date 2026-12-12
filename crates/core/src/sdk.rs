@@ -3144,6 +3144,22 @@ impl AgentSession {
     pub fn get_last_assistant_text(&self) -> Result<Option<String>> {
         Ok(self.journal()?.last_assistant_text())
     }
+    /// Read the recorded model of the latest successful assistant response on the active branch.
+    ///
+    /// Failed and cancelled responses are skipped. The latest successful response
+    /// returns `None` if its matching completion or resolved model is absent.
+    /// Compaction and context omissions affect which responses are visible.
+    /// Returns an error if the session is closed, its journal is busy, or it is
+    /// restoring a branch. This makes no provider calls.
+    pub fn last_response_model(&self) -> Result<Option<crate::ResolvedModelIdentity>> {
+        self.ensure_open()?;
+        let journal = self.journal()?;
+        if journal.pending_tree_trigger_handoff().is_some() {
+            return Err(Error::Session("session is restoring a branch".into()));
+        }
+        Ok(journal.last_response_model().cloned())
+    }
+
     /// List fork choices in journal order across all branches.
     ///
     /// Each choice contains original user text and the entry ID to pass to
@@ -14399,6 +14415,193 @@ mod tests {
                     usage: None,
                 }),
             ])))
+        }
+    }
+
+    #[tokio::test]
+    async fn sdk_last_response_model_tracks_failures_checkout_and_reopen() {
+        struct ResponseModel(AtomicUsize);
+        #[async_trait::async_trait]
+        impl Model for ResponseModel {
+            async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
+                assert_eq!(request.model, "selected");
+                let index = self.0.fetch_add(1, Ordering::SeqCst);
+                let name = ["first", "failed", "cancelled", "second", "sibling"][index];
+                let terminal = match index {
+                    1 => Err(Error::Model("fixture failure".into())),
+                    2 => Err(Error::Cancelled),
+                    _ => Ok(ModelEvent::Complete {
+                        calls: vec![],
+                        usage: None,
+                    }),
+                };
+                Ok(Box::pin(futures_util::stream::iter([
+                    Ok(ModelEvent::Metadata(crate::ModelMetadata {
+                        resolved_model: Some(response_identity(name)),
+                        ..Default::default()
+                    })),
+                    Ok(ModelEvent::Text(name.into())),
+                    terminal,
+                ])))
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("responses.jsonl");
+        let model = Arc::new(ResponseModel(AtomicUsize::new(0)));
+        let mut session = SessionBuilder::new(model.clone(), "selected")
+            .open(&path)
+            .unwrap();
+        assert_eq!(session.last_response_model().unwrap(), None);
+        session.prompt("first").await.unwrap();
+        let first = session.journal().unwrap().head();
+        assert_response_model(&session, "first");
+
+        assert!(session.prompt("failure").await.is_err());
+        assert_response_model(&session, "first");
+        assert!(matches!(
+            session.prompt("cancel").await,
+            Err(Error::Cancelled)
+        ));
+        assert_response_model(&session, "first");
+
+        session.prompt("second").await.unwrap();
+        let second = session.journal().unwrap().head();
+        assert_response_model(&session, "second");
+        session.checkout(first).unwrap();
+        assert_response_model(&session, "first");
+        session.prompt("sibling").await.unwrap();
+        assert_response_model(&session, "sibling");
+        session.checkout(second).unwrap();
+
+        session.close().await.unwrap();
+        assert!(
+            matches!(session.last_response_model(), Err(Error::Config(message)) if message == "session is closed")
+        );
+        drop(session);
+
+        let reopened = SessionBuilder::new(model.clone(), "selected")
+            .open(&path)
+            .unwrap();
+        assert_response_model(&reopened, "second");
+        assert_eq!(reopened.model_name(), "selected");
+        let journal = reopened.journal().unwrap();
+        assert!(
+            matches!(reopened.last_response_model(), Err(Error::Session(message)) if message == "session journal is in use")
+        );
+        drop(journal);
+        assert_eq!(model.0.load(Ordering::SeqCst), 5);
+    }
+
+    #[test]
+    fn sdk_last_response_model_requires_a_matching_prior_completion() {
+        use crate::{Event, ModelFailure, ModelMetadata, UsageReport};
+
+        let session = SessionBuilder::new(Arc::new(EchoModel(AtomicUsize::new(0))), "selected")
+            .in_memory()
+            .unwrap();
+        let completion = |request_id, model: Option<&str>, failure| Event::ModelFinished {
+            request_id,
+            metadata: ModelMetadata {
+                finish_reason: Some("length".into()),
+                resolved_model: model.map(response_identity),
+                replay_identity: Some(response_identity("replay")),
+                ..Default::default()
+            },
+            usage: UsageReport::Unconfirmed,
+            failure,
+            partial: String::new(),
+            reply: None,
+        };
+        let assistant = |request_id| Event::Assistant {
+            content: String::new(),
+            invocations: vec![],
+            usage: None,
+            request_id,
+        };
+        let mut journal = session.journal().unwrap();
+        let first = Uuid::new_v4();
+        journal
+            .append(completion(first, Some("first"), None))
+            .unwrap();
+        journal
+            .append(completion(Uuid::new_v4(), Some("unmatched"), None))
+            .unwrap();
+        journal.append(assistant(Some(first))).unwrap();
+        for failure in [ModelFailure::Failed, ModelFailure::Cancelled] {
+            let id = Uuid::new_v4();
+            journal
+                .append(completion(id, Some("failed"), Some(failure)))
+                .unwrap();
+            journal.append(assistant(Some(id))).unwrap();
+        }
+        drop(journal);
+        assert_response_model(&session, "first");
+
+        let no_metadata = Uuid::new_v4();
+        session
+            .journal()
+            .unwrap()
+            .append(completion(no_metadata, None, None))
+            .unwrap();
+        for id in [Some(no_metadata), Some(Uuid::new_v4()), None] {
+            let mut journal = session.journal().unwrap();
+            let reply = journal.append(assistant(id)).unwrap().id;
+            if let Some(id) = id.filter(|id| *id != no_metadata) {
+                journal
+                    .append(completion(id, Some("too-late"), None))
+                    .unwrap();
+            }
+            drop(journal);
+            assert_eq!(session.last_response_model().unwrap(), None);
+            session
+                .journal()
+                .unwrap()
+                .edit_context(reply, None)
+                .unwrap();
+            assert_response_model(&session, "first");
+        }
+
+        session
+            .journal()
+            .unwrap()
+            .append(Event::Compacted {
+                summary: "no responses retained".into(),
+                system_prompt: None,
+                retain_from: None,
+                tokens_before: None,
+                states: Default::default(),
+                usage: None,
+                usage_metadata: None,
+            })
+            .unwrap();
+        assert_eq!(session.last_response_model().unwrap(), None);
+
+        let mut journal = session.journal().unwrap();
+        let return_to = journal.head();
+        journal
+            .append(Event::TreeTriggerHandoff {
+                run_id: Uuid::new_v4(),
+                return_to,
+            })
+            .unwrap();
+        drop(journal);
+        assert!(
+            matches!(session.last_response_model(), Err(Error::Session(message)) if message == "session is restoring a branch")
+        );
+    }
+
+    fn assert_response_model(session: &AgentSession, name: &str) {
+        assert_eq!(
+            session.last_response_model().unwrap(),
+            Some(response_identity(name))
+        );
+    }
+
+    fn response_identity(model: &str) -> crate::ResolvedModelIdentity {
+        crate::ResolvedModelIdentity {
+            provider: "fixture-provider".into(),
+            model: model.into(),
         }
     }
 

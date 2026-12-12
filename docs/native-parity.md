@@ -9000,6 +9000,18 @@ unmodified imported blocks, including signed thinking, when restoring an empty
 normal reply after tool-call repair.
 [Pinned Pi assistant text selection](https://github.com/earendil-works/pi/blob/db79712854e5154f48f10564c3f235abadfcefdc/packages/coding-agent/src/core/agent-session.ts#L4522-L4549)
 
+### SDK latest response model
+
+`AgentSession::last_response_model()` matches
+[Pi's latest successful response selection](https://github.com/earendil-works/pi/blob/9fc4b72cf86c6892f46a59965e93e4f67f563bfd/packages/coding-agent/src/core/virtual-models.ts)
+on the current branch. Successful tool-use and length-limited responses
+qualify alongside ordinary replies. The Rust query reads the recorded
+response provider and model for any selection, including a native server-side
+fallback. Pi's `routedModel` uses that response under a virtual selection and
+also exposes its thinking level. Rust returns `None` when the latest
+qualifying response has no matched, recorded identity. See the
+[SDK embedding guide](sdk-embedding.md#latest-response-model).
+
 ### SDK skill commands
 
 `SkillResources::expand_command` renders Pi-style `/skill:name` invocations
