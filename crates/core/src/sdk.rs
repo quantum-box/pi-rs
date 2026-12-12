@@ -5375,6 +5375,16 @@ impl AgentSession {
             None => self.fork_snapshot(snapshot, resolution),
         }
     }
+    /// Serialize the committed selected branch in Pi's session JSONL format.
+    ///
+    /// The caller owns the destination. A busy or closed session returns an
+    /// error. Sessions without a recorded working directory use ".".
+    pub fn export_branch_jsonl(&self) -> Result<String> {
+        self.ensure_open()?;
+        let journal = self.journal()?;
+        crate::pi_session::export_branch_jsonl(&journal)
+    }
+
     pub fn export_jsonl(&self, destination: impl AsRef<Path>) -> Result<()> {
         self.ensure_open()?;
         self.session

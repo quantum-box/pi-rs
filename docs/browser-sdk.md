@@ -56,6 +56,14 @@ is held in memory and is not written to the journal. The application controls
 the gateway URL and credentials and must arrange CORS; Fetch omits ambient
 cookies and rejects redirects.
 
+## Export the selected branch
+
+Call `session.export_branch_jsonl()` on an idle, open session to get a Pi v3
+JSONL string. The result contains the selected branch, including history
+before compaction. The caller can use the string to create a download. The
+call leaves localStorage unchanged and fails while another operation owns
+the session.
+
 ## Live session events
 
 Call `session.subscribe(listener)` while the session is idle and before
