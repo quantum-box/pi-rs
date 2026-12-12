@@ -37,11 +37,16 @@ async fn queue_follow_up(
 }
 
 #[tauri::command]
-async fn queue_snapshot(
+fn queue_snapshot(
     control: tauri::State<'_, SessionControl>,
 ) -> Result<SessionQueueSnapshot, String> {
+    control.queue_snapshot().map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn confirm_queue_mode(control: tauri::State<'_, SessionControl>) -> Result<(), String> {
     control
-        .queue_snapshot()
+        .set_queue_mode(InputKind::FollowUp, QueueMode::OneAtATime)
         .await
         .map_err(|error| error.to_string())
 }
@@ -123,6 +128,7 @@ fn mock_ipc_reads_queue_snapshot_while_prompt_holds_session() {
         .manage(pi_rs_tauri_sdk_fixture::session_state_from_session(session))
         .invoke_handler(tauri::generate_handler![
             queue_follow_up,
+            confirm_queue_mode,
             queue_snapshot,
             pi_rs_tauri_sdk_fixture::commands::prompt,
             pi_rs_tauri_sdk_fixture::commands::abort,
@@ -158,6 +164,13 @@ fn mock_ipc_reads_queue_snapshot_while_prompt_holds_session() {
             .deserialize::<String>()
             .unwrap()
         });
+        // The mode acknowledgement confirms that the owner has drained the
+        // earlier buffered follow-ups before the committed snapshot is read.
+        tauri::test::get_ipc_response(
+            &queue_view,
+            request("confirm_queue_mode", serde_json::json!({})),
+        )
+        .unwrap();
         let snapshot = tauri::test::get_ipc_response(
             &queue_view,
             request("queue_snapshot", serde_json::json!({})),

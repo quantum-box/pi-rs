@@ -777,7 +777,7 @@ impl Agent<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn run_correlated_with_tool_calls<T: Into<RuntimeInput> + Send>(
+    pub(crate) async fn run_correlated_with_tool_calls<T: Into<AgentInput> + Send>(
         &self,
         session: &mut Session,
         run_id: Uuid,
@@ -810,19 +810,6 @@ impl Agent<'_> {
         cancel: &CancellationToken,
         observer: &mut Observer<'_>,
     ) -> Result<String> {
-        self.run_correlated_with_runtime_inputs(session, run_id, input, followups, cancel, observer)
-            .await
-    }
-
-    pub(crate) async fn run_correlated_with_runtime_inputs<T: Into<RuntimeInput> + Send>(
-        &self,
-        session: &mut Session,
-        run_id: Uuid,
-        input: Option<String>,
-        followups: &mut mpsc::Receiver<T>,
-        cancel: &CancellationToken,
-        observer: &mut Observer<'_>,
-    ) -> Result<String> {
         let mut adapter = |event: Notification<'_>| dispatch_legacy_event(event, observer);
         self.run_correlated_inner(
             session,
@@ -838,7 +825,7 @@ impl Agent<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn run_correlated_inner<T: Into<RuntimeInput> + Send>(
+    async fn run_correlated_inner<T: Into<AgentInput> + Send>(
         &self,
         session: &mut Session,
         run_id: Uuid,
@@ -1107,7 +1094,7 @@ impl Agent<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn run_turns<T: Into<RuntimeInput> + Send>(
+    async fn run_turns<T: Into<AgentInput> + Send>(
         &self,
         session: &mut Session,
         run_id: Uuid,
@@ -1526,7 +1513,7 @@ impl Agent<'_> {
         .await
     }
 
-    async fn observe_active_lifecycle_with_inputs<T: Into<RuntimeInput> + Send>(
+    async fn observe_active_lifecycle_with_inputs<T: Into<AgentInput> + Send>(
         &self,
         session: &mut Session,
         event: crate::LifecycleEvent,
@@ -1631,7 +1618,7 @@ impl Agent<'_> {
                             continue;
                         }
                         Some(input) = receive_input(&mut inputs) => {
-                            queue_input(session, input, observer)?;
+                            queue_input(session, input.into(), observer)?;
                             continue;
                         }
                     }
@@ -1644,7 +1631,7 @@ impl Agent<'_> {
                             continue;
                         }
                         Some(input) = receive_input(&mut inputs) => {
-                            queue_input(session, input, observer)?;
+                            queue_input(session, input.into(), observer)?;
                             continue;
                         }
                         _ = cancel.cancelled() => break,
@@ -1881,7 +1868,7 @@ impl Agent<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn drive<T: Into<RuntimeInput> + Send>(
+    async fn drive<T: Into<AgentInput> + Send>(
         &self,
         session: &mut Session,
         run_id: Uuid,
@@ -2598,7 +2585,7 @@ impl Agent<'_> {
                                     control.commit_pending(session, observer);
                                 }
                                 Some(input) = followups.recv() => {
-                                    if let Err(error) = queue_input(session, input, observer) { break Err(error); }
+                                    if let Err(error) = queue_input(session, input.into(), observer) { break Err(error); }
                                 }
                             }
                         };
@@ -2674,7 +2661,7 @@ impl Agent<'_> {
                                     control.commit_pending(session, observer);
                                 }
                                 Some(input) = followups.recv() => {
-                                    if let Err(error) = queue_input(session, input, observer) { break Err(error); }
+                                    if let Err(error) = queue_input(session, input.into(), observer) { break Err(error); }
                                 }
                             }
                         };
@@ -2905,7 +2892,7 @@ impl Agent<'_> {
                                 control.commit_pending(session, observer);
                             }
                             Some(input) = followups.recv() => {
-                                if let Err(error) = queue_input(session, input, observer) { break Err(error); }
+                                if let Err(error) = queue_input(session, input.into(), observer) { break Err(error); }
                             }
                         }
                     };
@@ -3192,7 +3179,7 @@ impl Agent<'_> {
         Ok(false)
     }
 
-    pub(crate) async fn compact_before_start<T: Into<RuntimeInput> + Send>(
+    pub(crate) async fn compact_before_start<T: Into<AgentInput> + Send>(
         &self,
         session: &mut Session,
         run_id: Uuid,
@@ -3328,7 +3315,7 @@ impl Agent<'_> {
         Ok(true)
     }
 
-    async fn compact_silent_overflow<T: Into<RuntimeInput> + Send>(
+    async fn compact_silent_overflow<T: Into<AgentInput> + Send>(
         &self,
         session: &mut Session,
         run_id: Uuid,
@@ -3628,7 +3615,7 @@ impl Agent<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn commit_recovered_overflow<T: Into<RuntimeInput> + Send>(
+    async fn commit_recovered_overflow<T: Into<AgentInput> + Send>(
         &self,
         session: &mut Session,
         summary: String,
@@ -4156,7 +4143,7 @@ impl Agent<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn prepare_attempt<'a, T: Into<RuntimeInput> + Send>(
+    async fn prepare_attempt<'a, T: Into<AgentInput> + Send>(
         &'a self,
         session: &mut Session,
         mut request: ModelRequest,
@@ -4218,7 +4205,7 @@ impl Agent<'_> {
                     control = crate::LiveModelControl::ready(live_model.as_ref()) => {
                         control.commit_pending(session, observer);
                     }
-                    Some(input) = receive_input(&mut inputs) => queue_input(session, input, observer)?,
+                    Some(input) = receive_input(&mut inputs) => queue_input(session, input.into(), observer)?,
                 }
             };
             if let Some(prepared) = &prepared {
@@ -4250,7 +4237,7 @@ impl Agent<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn reply<T: Into<RuntimeInput> + Send>(
+    async fn reply<T: Into<AgentInput> + Send>(
         &self,
         session: &mut Session,
         attempt: PreparedAttempt<'_>,
@@ -4429,7 +4416,7 @@ impl Agent<'_> {
                         control.commit_pending(session, observer);
                     }
                     Some(input) = receive_input(&mut inputs) => {
-                        queue_input(session, input, observer).inspect_err(|_| input_failed = true)?;
+                        queue_input(session, input.into(), observer).inspect_err(|_| input_failed = true)?;
                     }
                 }
             };
@@ -4441,7 +4428,7 @@ impl Agent<'_> {
                         continue;
                     }
                     Some(input) = receive_input(&mut inputs) => {
-                        queue_input(session, input, observer).inspect_err(|_| input_failed = true)?;
+                        queue_input(session, input.into(), observer).inspect_err(|_| input_failed = true)?;
                         continue;
                     }
                 };
@@ -5717,18 +5704,6 @@ impl Agent<'_> {
         observer: &mut Observer<'_>,
         inputs: &mut mpsc::Receiver<AgentInput>,
     ) -> Result<()> {
-        self.compact_with_runtime_inputs(session, compaction, cancel, observer, inputs)
-            .await
-    }
-
-    pub(crate) async fn compact_with_runtime_inputs<T: Into<RuntimeInput> + Send>(
-        &self,
-        session: &mut Session,
-        compaction: Compaction,
-        cancel: &CancellationToken,
-        observer: &mut Observer<'_>,
-        inputs: &mut mpsc::Receiver<T>,
-    ) -> Result<()> {
         ensure_settled(session.operations())?;
         let states = self.migrate(session, observer)?;
         self.commit_compaction_with_host(
@@ -5843,11 +5818,12 @@ impl Agent<'_> {
         inputs: Option<&mut mpsc::Receiver<T>>,
         instructions: Option<&str>,
     ) -> Result<()> {
-        self.summarize_with_runtime_inputs(
+        let mut adapter = |event: Notification<'_>| dispatch_legacy_event(event, observer);
+        self.summarize_selected(
             session,
             Some(keep_turns),
             cancel,
-            observer,
+            &mut adapter,
             inputs,
             instructions,
         )
@@ -5863,29 +5839,9 @@ impl Agent<'_> {
         inputs: Option<&mut mpsc::Receiver<T>>,
         instructions: Option<&str>,
     ) -> Result<()> {
-        self.summarize_with_runtime_inputs(session, None, cancel, observer, inputs, instructions)
-            .await
-    }
-
-    pub(crate) async fn summarize_with_runtime_inputs<T: Into<RuntimeInput> + Send>(
-        &self,
-        session: &mut Session,
-        keep_turns: Option<usize>,
-        cancel: &CancellationToken,
-        observer: &mut Observer<'_>,
-        inputs: Option<&mut mpsc::Receiver<T>>,
-        instructions: Option<&str>,
-    ) -> Result<()> {
         let mut adapter = |event: Notification<'_>| dispatch_legacy_event(event, observer);
-        self.summarize_selected(
-            session,
-            keep_turns,
-            cancel,
-            &mut adapter,
-            inputs,
-            instructions,
-        )
-        .await
+        self.summarize_selected(session, None, cancel, &mut adapter, inputs, instructions)
+            .await
     }
 
     /// Summarize the abandoned path and attach the result at the new branch point.
@@ -6444,7 +6400,7 @@ impl Agent<'_> {
         outcome
     }
 
-    async fn summarize_selected<T: Into<RuntimeInput> + Send>(
+    async fn summarize_selected<T: Into<AgentInput> + Send>(
         &self,
         session: &mut Session,
         keep_turns: Option<usize>,
@@ -6521,7 +6477,7 @@ impl Agent<'_> {
         Ok(())
     }
 
-    async fn summarize_prefix<T: Into<RuntimeInput> + Send>(
+    async fn summarize_prefix<T: Into<AgentInput> + Send>(
         &self,
         session: &mut Session,
         states: &ExtensionStates,
@@ -6647,7 +6603,7 @@ impl Agent<'_> {
         })
     }
 
-    async fn summarize_prefix_inner<T: Into<RuntimeInput> + Send>(
+    async fn summarize_prefix_inner<T: Into<AgentInput> + Send>(
         &self,
         session: &mut Session,
         states: &ExtensionStates,
@@ -6919,7 +6875,7 @@ impl Agent<'_> {
                                 Some(inputs) => inputs.recv().await,
                                 None => std::future::pending().await,
                             }
-                        } => queue_input(session, input, observer)
+                        } => queue_input(session, input.into(), observer)
                             .inspect_err(|_| progress.failure = SummaryFailure::Fatal)?,
                     }
                 }
@@ -7011,7 +6967,7 @@ impl Agent<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn commit_compaction_with_host<T: Into<RuntimeInput> + Send>(
+    async fn commit_compaction_with_host<T: Into<AgentInput> + Send>(
         &self,
         session: &mut Session,
         mut compaction: Compaction,
@@ -8092,7 +8048,7 @@ type CallbackMessageSender = mpsc::Sender<(
 )>;
 
 #[allow(clippy::too_many_arguments)]
-async fn serve_compaction_hook<T, I: Into<RuntimeInput> + Send>(
+async fn serve_compaction_hook<T, I: Into<AgentInput> + Send>(
     session: &mut Session,
     mut incoming: mpsc::Receiver<(
         crate::QueuedCustomMessage,
@@ -8123,7 +8079,7 @@ async fn serve_compaction_hook<T, I: Into<RuntimeInput> + Send>(
             control = crate::LiveModelControl::ready(live_model.as_ref()) => {
                 control.commit_pending(session, observer);
             }
-            Some(input) = receive_input(inputs) => queue_input(session, input, observer)?,
+            Some(input) = receive_input(inputs) => queue_input(session, input.into(), observer)?,
             result = &mut future => return result.map_err(|_| Error::Config("compaction hook timed out".into())),
         }
     }
@@ -9404,7 +9360,7 @@ async fn receive_input<T>(inputs: &mut Option<&mut mpsc::Receiver<T>>) -> Option
     }
 }
 
-pub(crate) fn queue_inputs<T: Into<RuntimeInput>>(
+pub(crate) fn queue_inputs<T: Into<AgentInput>>(
     session: &mut Session,
     followups: &mut mpsc::Receiver<T>,
     observer: &mut Observer<'_>,
@@ -9413,7 +9369,7 @@ pub(crate) fn queue_inputs<T: Into<RuntimeInput>>(
         let Ok(input) = followups.try_recv() else {
             break;
         };
-        queue_input(session, input, observer)?;
+        queue_input(session, input.into(), observer)?;
     }
     Ok(())
 }
@@ -9430,17 +9386,6 @@ fn reply_to_control<T>(result: Result<T>, reply: oneshot::Sender<Result<T>>) -> 
         }
     }
 }
-pub(crate) enum RuntimeInput {
-    Input(AgentInput),
-    InspectQueue(crate::sdk::QueueRead),
-}
-
-impl<T: Into<AgentInput>> From<T> for RuntimeInput {
-    fn from(input: T) -> Self {
-        Self::Input(input.into())
-    }
-}
-
 impl AgentInput {
     /// Apply one message or queue control from an embedding application's event loop.
     pub fn apply(self, session: &mut Session, observer: &mut Observer<'_>) -> Result<()> {
@@ -9466,16 +9411,9 @@ impl AgentInput {
 
 pub(crate) fn queue_input(
     session: &mut Session,
-    input: impl Into<RuntimeInput>,
+    input: AgentInput,
     observer: &mut Observer<'_>,
 ) -> Result<()> {
-    let input = match input.into() {
-        RuntimeInput::Input(input) => input,
-        RuntimeInput::InspectQueue(query) => {
-            query.respond(session);
-            return Ok(());
-        }
-    };
     let input = match input {
         AgentInput::Message(message) => message,
         AgentInput::CacheWarm {

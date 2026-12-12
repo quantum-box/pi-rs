@@ -2385,7 +2385,7 @@ fn record_turn_error(
 }
 
 impl Agent<'_> {
-    pub(super) async fn dispatch_turn<T: Into<RuntimeInput> + Send>(
+    pub(super) async fn dispatch_turn<T: Into<AgentInput> + Send>(
         &self,
         session: &mut Session,
         invocations: &[Invocation],
@@ -3187,7 +3187,7 @@ impl Agent<'_> {
                 control = crate::LiveModelControl::ready(live_model.as_ref()) => {
                     control.commit_pending(session, observer);
                 }
-                Some(input) = receive_input(&mut inputs) => queue_input(session,input,observer)?,
+                Some(input) = receive_input(&mut inputs) => queue_input(session,input.into(),observer)?,
                 else => return Err(Error::Config("turn scheduler lost its active work".into())),
             }
         }

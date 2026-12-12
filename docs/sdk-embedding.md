@@ -591,22 +591,18 @@ The JavaScript browser SDK uses a separate `wasm-bindgen` wrapper around the cor
 session. Its prompt and resume methods return promises for completed answers,
 and its current bindings do not expose this subscription.
 
-## Read the input queue during a prompt
+## Read the committed input queue
 
-Keep a clone of `SessionControl` in a separate host command. Await
-`control.queue_snapshot()` while the model operation owns the session. The
-snapshot contains committed steering and follow-up inputs in journal order,
-including IDs, text, and image attachments, plus both queue delivery modes.
-It reflects earlier submissions and queue controls that the session has
-processed. A read advances neither the journal nor the queue, and results do
-not require an event subscription.
+Use `control.queue_snapshot()` from a separate host command while a prompt
+owns the session. The same synchronous call works while idle and inside an
+extension callback. The snapshot includes IDs, text, images and both delivery
+modes in the selected branch's journal order.
 
-From the host, use `session.queue_snapshot()` while idle. Live reads are
-available during model operations that service the control channel. Operations
-such as tree navigation return an availability error. An outstanding live query
-is cancelled when its operation ends before the owner can answer it.
-Inside a scoped idle callback, the read includes earlier committed callback
-input. Buffered host input appears after the owner drains the control channel.
+Inputs returned by `control.follow_up()` or `control.steer()` can still be
+buffered in the control channel. Wait for their committed queue event when the
+caller needs to see a specific input. A snapshot reads the latest published
+journal state and emits no event. The owned `AgentSession::queue_snapshot()`
+method reads the same state.
 [Pi's queue accessors](https://github.com/earendil-works/pi/blob/8d3d0b452c1f4fabe4bdd277df1a5dc616523fc2/packages/coding-agent/src/core/agent-session.ts#L2657-L2680)
 
 ## Automatic retry controls
