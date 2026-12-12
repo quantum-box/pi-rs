@@ -2,12 +2,16 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(test)]
+use pi_rs::pi_session::wire::tool_result_value;
+pub(super) use pi_rs::pi_session::wire::{
+    add_codemode_usage, tool_call_value, tool_duration_ms, tool_event_result_value, tool_failed,
+    usage_value, user_content,
+};
 use pi_rs::{
     Event, Invocation, ModelFailure, ModelMetadata, Notification, Outcome, Record, ToolCallDelta,
     Usage, UsageReport,
 };
-use pi_rs_workbench::native_pi_messages::tool_result_content;
-pub(super) use pi_rs_workbench::native_pi_messages::{tool_call_value, usage_value};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -55,10 +59,6 @@ enum RetryAttempt {
 struct ToolResultMetadata {
     structured_content: Option<Value>,
     duration_ms: Option<u64>,
-}
-
-pub(super) fn tool_duration_ms(metadata: Option<&Value>) -> Option<u64> {
-    metadata.and_then(|metadata| metadata["durationMs"].as_u64())
 }
 
 struct PendingTool {
@@ -961,137 +961,6 @@ impl Stream {
             self.update(json!({"type":format!("{kind}_end"),"contentIndex":index,"content":self.assistant["content"][index][kind]}), events);
         }
     }
-}
-
-pub(super) fn user_content(content: &str, images: &[pi_rs::ImageContent]) -> Value {
-    let mut blocks = vec![json!({"type":"text", "text":content})];
-    blocks.extend(
-        images
-            .iter()
-            .map(|image| json!({"type":"image", "data":image.data, "mimeType":image.mime_type})),
-    );
-    json!(blocks)
-}
-
-pub(super) fn tool_failed(outcome: &Outcome) -> bool {
-    outcome.is_error()
-}
-
-pub(super) fn tool_result_value(
-    text: &str,
-    outcome: Option<&Outcome>,
-    is_structured: Option<bool>,
-) -> Value {
-    let mut result = json!({"content":tool_result_content(text, is_structured)});
-    if matches!(outcome, Some(Outcome::Failed(_) | Outcome::Skipped(_))) {
-        result["details"] = json!({});
-    }
-    if let Some(
-        Outcome::SucceededWithDetails { details, .. }
-        | Outcome::StructuredWithDetails { details, .. },
-    ) = outcome
-    {
-        result["details"] = details.clone();
-    }
-    if let Some(
-        Outcome::TextResult {
-            details: Some(details),
-            ..
-        }
-        | Outcome::TextResultWithStructuredContent {
-            details: Some(details),
-            ..
-        },
-    ) = outcome
-    {
-        result["details"] = details.clone();
-    }
-    if let Some(Outcome::TextResultWithStructuredContent {
-        structured_content, ..
-    }) = outcome
-    {
-        result["structuredContent"] = structured_content.clone();
-    }
-    result
-}
-
-pub(super) fn add_codemode_usage(result: &mut Value, name: &str, outcome: Option<&Outcome>) {
-    if name == "codemode"
-        && let Some(usage) = outcome.and_then(pi_rs_extensions::codemode::ModelUsage::from_outcome)
-    {
-        result["usage"] = json!(usage);
-    }
-}
-
-/// Project native content-block results as Pi events without changing the
-/// separate model-facing native tool envelope.
-pub(super) fn tool_event_result_value(
-    text: &str,
-    outcome: Option<&Outcome>,
-    is_structured: Option<bool>,
-) -> Value {
-    let mut result = tool_result_value(text, outcome, is_structured);
-    if !pi_rs::tool_content_is_structured(text, is_structured) {
-        return result;
-    }
-    let Ok(envelope) = serde_json::from_str::<Value>(text) else {
-        return result;
-    };
-    let Some(data) = envelope.get("data").and_then(Value::as_object) else {
-        return result;
-    };
-    let mut content = Vec::new();
-    let mut rejected = Vec::new();
-    let blocks = data.get("content").and_then(Value::as_array);
-    for (index, block) in blocks.into_iter().flatten().enumerate() {
-        let valid = match block["type"].as_str() {
-            Some("text") => block["text"].is_string(),
-            Some("image") => {
-                block["data"]
-                    .as_str()
-                    .is_some_and(|data| data.len() <= 8 * 1024 * 1024)
-                    && block["mimeType"].is_string()
-            }
-            _ => false,
-        };
-        if valid {
-            content.push(block.clone());
-        } else {
-            rejected.push(json!({"index":index,"block":block}));
-        }
-    }
-    if let Some(blocks) = blocks
-        && (!content.is_empty() || blocks.is_empty())
-    {
-        result["content"] = json!(content);
-    }
-    if let Some(structured_content) = data.get("structuredContent") {
-        result["structuredContent"] = structured_content.clone();
-    }
-    if !rejected.is_empty() {
-        result["nativeRejectedBlocks"] = json!(rejected);
-    }
-    // Preserve native fields that used to be present in the text envelope.
-    let mut native = data.clone();
-    native.remove("content");
-    if let Some(attachments) = envelope
-        .get("attachments")
-        .filter(|value| value.as_array().is_some_and(|values| !values.is_empty()))
-    {
-        result["nativeAttachments"] = attachments.clone();
-    }
-    if !native.is_empty() {
-        result["nativeData"] = Value::Object(native);
-    }
-    if let Some(fields) = envelope.as_object() {
-        let mut extra = fields.clone();
-        extra.remove("data");
-        extra.remove("attachments");
-        if !extra.is_empty() {
-            result["nativeEnvelope"] = Value::Object(extra);
-        }
-    }
-    result
 }
 
 pub(super) fn auto_compaction_value(

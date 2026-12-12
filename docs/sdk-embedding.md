@@ -913,6 +913,17 @@ the session and settings revision still match before applying the replacement
 prompt and publishing the snapshot with its loaded-file records. A failed
 resource load leaves the previous snapshot usable.
 
+## Selected-branch Pi JSONL export
+
+Use `AgentSession::export_branch_jsonl()` to get a UTF-8 JSONL string for the
+committed selected branch. The Pi v3 header keeps the session ID and recorded
+working directory, with `.` as the fallback for sessions without a directory.
+The export includes entries before compaction and omits sibling branches,
+undelivered inputs and private native extension-state checkpoints. A busy,
+closed or managed session returns an error. The caller handles any display,
+download or filesystem write. `AgentSession::export_jsonl(path)` remains the
+complete native journal backup.
+
 ## Native HTML export
 
 Use `pi_rs_workbench::session_html::export_agent_session(&session, &path)`

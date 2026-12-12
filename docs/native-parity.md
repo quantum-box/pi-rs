@@ -3152,7 +3152,12 @@ Interactive `/export <path>.jsonl` writes the complete native journal, including
 messages and other records on branches that are not currently selected. It is
 not an upstream Pi branch-only JSONL export; review the entire file before
 sharing it. Selected-branch content can itself include sensitive information.
-Core and SDK JSONL exports also publish complete native journals.
+The Core and SDK `export_jsonl` methods also publish complete native journals.
+`AgentSession::export_branch_jsonl()` and the browser SDK's
+`export_branch_jsonl()` return the committed selected branch as Pi v3 JSONL.
+They reuse the native share entry projection, retain imported Pi IDs and leave
+the destination to the host.
+[Pi branch serializer](https://github.com/earendil-works/pi/blob/f7513e1fb8cd193ca30cecce3be3b79b17a89d42/packages/coding-agent/src/core/session-export.ts#L8-L44).
 
 `--export <input> [output]` exports native or imported Pi sessions to HTML and
 exits. The default destination is `pi-session-<input-basename>.html` in the
