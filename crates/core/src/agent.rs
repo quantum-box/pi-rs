@@ -8415,16 +8415,18 @@ fn publish_compaction_failure(
         ..
     } = event
     {
-        if matches!(reason, crate::CompactionTrigger::Manual) {
-            crate::sdk::finish_manual_compaction_activity(session);
-        }
-        crate::sdk::publish_compaction_event(session, || crate::CompactionEvent::Ended {
+        let ended = || crate::CompactionEvent::Ended {
             reason,
             result: None,
             aborted: *aborted,
             will_retry: false,
             error_message: error_message.clone(),
-        });
+        };
+        if matches!(reason, crate::CompactionTrigger::Manual) {
+            crate::sdk::publish_manual_compaction_end(session, ended);
+        } else {
+            crate::sdk::publish_compaction_event(session, ended);
+        }
     }
 }
 

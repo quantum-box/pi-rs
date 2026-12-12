@@ -1089,6 +1089,18 @@ the settled lifecycle hook. Idle status also accounts for manual and automatic
 compaction and tree transitions.
 [Pi session activity](https://github.com/earendil-works/pi/blob/f7513e1fb8cd193ca30cecce3be3b79b17a89d42/packages/coding-agent/src/core/agent-session.ts#L1570-L1578)
 
+Rust hosts can await the same activity through `AgentSession::wait_for_idle()`
+or a cloned `SessionControl::wait_for_idle()`. The latter can run in a second
+IPC command while the prompt owns the session. A call made while idle returns
+immediately. A waiter already waiting on a run or tree transition resumes
+after its settlement callbacks. Manual compaction clears its busy status
+before publishing the terminal event, then releases existing waiters after
+publication and before any failure callback finishes. Several waiters can observe the same settlement, including
+when the operation is cancelled or its future is dropped.
+[Pi idle waiter and settlement](https://github.com/earendil-works/pi/blob/c37506648/packages/coding-agent/src/core/agent-session.ts#L1147-L1188),
+[waitForIdle API](https://github.com/earendil-works/pi/blob/c37506648/packages/coding-agent/src/core/agent-session.ts#L2686-L2705),
+[manual compaction boundary](https://github.com/earendil-works/pi/blob/c37506648/packages/coding-agent/src/core/agent-session.ts#L3121-L3154).
+
 ### SDK compaction events
 
 The SDK's `SessionControl::is_compacting()` mirrors Pi's live status for manual

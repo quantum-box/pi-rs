@@ -3033,7 +3033,7 @@ impl Agent<'_> {
                                     errors
                                 };
                                 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-                                let progress_worker = tokio::spawn(progress_worker);
+                                let progress_worker = tokio::spawn(crate::sdk::inherit_activity(progress_worker));
                                 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
                                 let progress_worker = async move { progress_worker.await.unwrap_or_else(|error| vec![("tool-progress".into(), "tool_execution_update", error.to_string())]) };
                                 let reporter = ProgressReporter {

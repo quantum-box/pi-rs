@@ -101,6 +101,15 @@ pub mod commands {
     }
 
     #[tauri::command]
+    pub async fn wait_for_idle(state: tauri::State<'_, AppState>) -> Result<(), String> {
+        state
+            .control
+            .wait_for_idle()
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    #[tauri::command]
     pub async fn close(state: tauri::State<'_, AppState>) -> Result<(), String> {
         let mut result = state.close_result.subscribe();
         if !state
@@ -180,7 +189,7 @@ pub fn session_state_from_session(session: AgentSession) -> AppState {
     }
 }
 
-/// Install the fixture's state and a handler containing its three commands.
+/// Install the fixture's state and a handler containing its four commands.
 /// This replaces any prior invoke handler; use `session_state` and register all
 /// public commands in one handler when composing with application commands.
 pub fn configure<R: tauri::Runtime>(
@@ -193,6 +202,7 @@ pub fn configure<R: tauri::Runtime>(
         .invoke_handler(tauri::generate_handler![
             commands::prompt,
             commands::abort,
+            commands::wait_for_idle,
             commands::close
         ]))
 }
