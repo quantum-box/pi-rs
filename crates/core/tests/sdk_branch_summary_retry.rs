@@ -119,6 +119,24 @@ fn scheduled(attempt: u32, max_attempts: u32, delay_ms: u64) -> RetryPhase {
     }
 }
 
+#[test]
+fn branch_summary_retry_payloads_match_pi_for_webview_hosts() {
+    let events = [
+        scheduled(2, 3, 125),
+        RetryPhase::AttemptStarted,
+        RetryPhase::Finished,
+    ];
+    assert_eq!(
+        serde_json::to_value(events).unwrap(),
+        serde_json::json!([
+            {"type":"summarization_retry_scheduled", "attempt":2, "maxAttempts":3,
+             "delayMs":125, "errorMessage":"temporary outage"},
+            {"type":"summarization_retry_attempt_start", "source":"branchSummary"},
+            {"type":"summarization_retry_finished"}
+        ])
+    );
+}
+
 fn take_phases(events: &mut Receiver<RetryPhase>) -> Vec<RetryPhase> {
     let mut phases = Vec::new();
     loop {

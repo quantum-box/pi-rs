@@ -115,6 +115,45 @@ pub enum BranchSummaryRetryEvent {
     Finished,
 }
 
+// Pi adds the source only to the attempt-start event. Keep that constant
+// out of the Rust API while preserving the payload for Tauri consumers.
+impl serde::Serialize for BranchSummaryRetryEvent {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let len = match self {
+            Self::Scheduled { .. } => 5,
+            Self::AttemptStarted => 2,
+            Self::Finished => 1,
+        };
+        let mut event = serializer.serialize_struct("BranchSummaryRetryEvent", len)?;
+        match self {
+            Self::Scheduled {
+                attempt,
+                max_attempts,
+                delay_ms,
+                error_message,
+            } => {
+                event.serialize_field("type", "summarization_retry_scheduled")?;
+                event.serialize_field("attempt", attempt)?;
+                event.serialize_field("maxAttempts", max_attempts)?;
+                event.serialize_field("delayMs", delay_ms)?;
+                event.serialize_field("errorMessage", error_message)?;
+            }
+            Self::AttemptStarted => {
+                event.serialize_field("type", "summarization_retry_attempt_start")?;
+                event.serialize_field("source", "branchSummary")?;
+            }
+            Self::Finished => {
+                event.serialize_field("type", "summarization_retry_finished")?;
+            }
+        }
+        event.end()
+    }
+}
+
 tokio::task_local! {
     static BRANCH_SUMMARY_RETRY_EVENTS: BranchSummaryRetrySink;
 }

@@ -339,6 +339,12 @@ preparation errors, cancellation and dropped navigation futures. A summary
 that schedules no retry produces an empty stream. The navigation result and
 committed record report the outcome.
 
+Tauri commands can serialize each event directly. The `type` values are
+`summarization_retry_scheduled`, `summarization_retry_attempt_start`, and
+`summarization_retry_finished`. Only the second event includes
+`source: "branchSummary"`. The scheduled event includes the provider's error
+message. Treat it as private when forwarding it to a WebView.
+
 Use `abort_retry()` during backoff to stop before the next request.
 `abort_branch_summary()` also covers tree preparation and a dispatched
 summary. Either cancellation during backoff preserves the selected branch.
