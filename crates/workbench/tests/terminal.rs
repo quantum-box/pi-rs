@@ -2809,11 +2809,19 @@ fn terminal_color_and_hyperlink_capabilities_apply_at_startup_and_reload_in_both
 }
 
 fn spawn_capability_test_terminal(command: &mut Command) -> (File, Process) {
+    spawn_capability_test_terminal_sized(command, 110, 32)
+}
+
+fn spawn_capability_test_terminal_sized(
+    command: &mut Command,
+    columns: u16,
+    rows: u16,
+) -> (File, Process) {
     let mut master_fd = -1;
     let mut slave_fd = -1;
     let mut size = libc::winsize {
-        ws_row: 32,
-        ws_col: 110,
+        ws_row: rows,
+        ws_col: columns,
         ws_xpixel: 0,
         ws_ypixel: 0,
     };
@@ -10474,6 +10482,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         mcp_inspector_lists_servers_and_announced_tool_exposure,
         mcp_manager_handles_loopback_oauth_sign_in_and_sign_out,
         fast_edit_previews_render_in_regular_and_restored_fullscreen,
+        batched_edit_previews_in_short_regular_terminal_are_acknowledged,
         edit_preview_waits_for_the_matching_frame_and_cancellation_prevents_dispatch,
         edit_preview_stays_out_of_public_json_and_rpc,
         slow_large_edit_reports_omitted_preview_before_mutation,
@@ -10724,6 +10733,49 @@ print(json.dumps({"version":1,"response":{"Ok":result}}), flush=True)
         );
         server.join().unwrap();
     }
+}
+
+fn batched_edit_previews_in_short_regular_terminal_are_acknowledged() {
+    use serde_json::json;
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("sample.txt");
+    let original: String = (1..=8).map(|index| format!("original-{index}\n")).collect();
+    let expected: String = (1..=8).map(|index| format!("updated-{index}\n")).collect();
+    std::fs::write(&path, original).unwrap();
+    let edits = (1..=8)
+        .map(|index| json!({
+            "path": "sample.txt",
+            "edits": [{"oldText": format!("original-{index}"), "newText": format!("updated-{index}")}],
+        }))
+        .collect();
+    let (endpoint, server) = edit_preview_model(edits, 1);
+    let mut command = edit_preview_command(root.path(), &endpoint);
+    command.args(["--tui-mode", "regular", "--no-session"]);
+    // The first diff goes to scrollback while the pending call panels fill the viewport.
+    let (mut master, _process) = spawn_capability_test_terminal_sized(&mut command, 100, 15);
+    output_until(&mut master, |text| text.contains("Ctrl+O"));
+    master.write_all(b"edit all eight lines\r").unwrap();
+
+    let sgr = regex::Regex::new(r"\x1b\[[0-9;]*m").unwrap();
+    read_terminal_until(
+        &mut master,
+        Duration::from_secs(30),
+        "all eight edits to finish without a frame timeout",
+        |text| {
+            let plain = sgr.replace_all(text, "");
+            assert!(
+                !plain.contains("terminal did not display it before the deadline"),
+                "a written preview timed out waiting for its frame acknowledgement"
+            );
+            plain.contains("-1 original-1")
+                && plain.contains("+1 updated-1")
+                && plain.contains("Edit fixture finished")
+        },
+        String::new,
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+    server.join().unwrap();
 }
 
 fn read_edit_preview_events(

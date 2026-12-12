@@ -5258,13 +5258,16 @@ render_call_id: None,
         true
     }
 
-    fn take_presented_edit_previews(&mut self, lines: &[Line]) -> BTreeSet<uuid::Uuid> {
+    fn take_presented_edit_previews<'a>(
+        entries: &mut [Entry],
+        lines: impl IntoIterator<Item = &'a Line>,
+    ) -> BTreeSet<uuid::Uuid> {
         let operations: BTreeSet<_> = lines
-            .iter()
+            .into_iter()
             .filter_map(|line| line.edit_preview_frame)
             .collect();
         if !operations.is_empty() {
-            for entry in &mut self.lines {
+            for entry in entries {
                 if let Entry::Tool { parts, .. } = entry {
                     for part in parts {
                         if let ToolPart::EditPreview { awaiting_frame, .. } = part
@@ -5638,7 +5641,10 @@ render_call_id: None,
             }
         }
         out.finish()?;
-        Ok(self.take_presented_edit_previews(&lines[start..end]))
+        Ok(Self::take_presented_edit_previews(
+            &mut self.lines,
+            &lines[start..end],
+        ))
     }
     fn finish_regular(&mut self) -> Result<()> {
         if self.regular.started {
@@ -6081,7 +6087,7 @@ render_call_id: None,
                 self.regular.committed_rows += 1;
             }
         }
-        if committing {
+        let newly_written_prefix = if committing {
             let already_written = self.regular.live_prefix.len();
             for line in &pending[already_written..] {
                 line.draw(&mut out, width, color_mode)?;
@@ -6093,13 +6099,18 @@ render_call_id: None,
             self.regular.committed_rows += already_written;
             self.regular.live_prefix.clear();
             self.regular.committed = commit_end;
+            None
         } else if !modal {
-            for line in &live_prefix[self.regular.live_prefix.len()..] {
+            let start = self.regular.live_prefix.len();
+            for line in &live_prefix[start..] {
                 line.draw(&mut out, width, color_mode)?;
                 queue!(out, Print("\r\n"))?;
             }
             self.regular.live_prefix = live_prefix;
-        }
+            Some(start)
+        } else {
+            None
+        };
         let total_rows =
             self.regular.committed_rows + self.regular.live_prefix.len() + region_height;
         self.regular.max_rows = if redraw {
@@ -6170,7 +6181,12 @@ render_call_id: None,
         }
         self.regular.started = true;
         out.finish()?;
-        Ok(self.take_presented_edit_previews(&active))
+        let scrollback =
+            newly_written_prefix.map_or(&[][..], |start| &self.regular.live_prefix[start..]);
+        Ok(Self::take_presented_edit_previews(
+            &mut self.lines,
+            scrollback.iter().chain(&active),
+        ))
     }
 }
 

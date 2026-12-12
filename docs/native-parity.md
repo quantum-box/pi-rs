@@ -3669,10 +3669,10 @@ diagnostic in the call panel.
 
 The full bounded diff appears with either `expandTools` setting in regular and
 fullscreen terminal modes, including new edits in an OSC 7577-restored session.
-The worker waits for acknowledgement that the frontend flushed a frame with
-the preview in the visible transcript. If no frame arrives within two seconds,
-the worker reports the preview as omitted and proceeds. Cancellation during the
-wait prevents dispatch. A successful execution supplies the definitive diff.
+The worker waits for acknowledgement that the frontend flushed preview rows
+to the visible transcript or to regular terminal scrollback. If no frame arrives
+within two seconds, the worker reports the preview as omitted and proceeds.
+Cancellation during the wait prevents dispatch. A successful execution supplies the definitive diff.
 An identical preview and execution error still appears once with a call-only
 renderer. Inactive or replaced tools, tools excluded from the current turn
 (including read-only plan mode), RPC, JSON and print modes, and resumed history
