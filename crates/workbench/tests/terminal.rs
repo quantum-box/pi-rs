@@ -8579,7 +8579,19 @@ fn save_default_model_persists_provider_and_extends_scope() {
     master.write_all(b"/model\r").unwrap();
     output_until(&mut master, |text| text.contains("Select model"));
     master.write_all(b"ollama/second").unwrap();
-    output_until(&mut master, |text| text.contains("ollama/second"));
+    // The query alone is visible even when the scoped list has no matching row.
+    output_until(&mut master, |text| {
+        completed_frame(text, |frame| {
+            frame.contains("ollama/second") && frame.contains("No matches")
+        })
+    });
+    master.write_all(b"\t").unwrap();
+    output_until(&mut master, |text| {
+        completed_frame(text, |frame| {
+            let text = completion_terminal_text(frame);
+            text.contains("ollama/second") && text.contains("› second [ollama]")
+        })
+    });
     master.write_all(b"\x13").unwrap();
     output_until(&mut master, |text| {
         text.contains("Default model: ollama/second")

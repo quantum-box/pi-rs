@@ -3385,11 +3385,12 @@ opening a session. RPC restoration shares the CLI's model/scope selection logic.
 ### Session selector checkpoint
 
 The resume selector supports renaming with Ctrl+R, deletion with Ctrl+D and an
-explicit confirmation, and recent/fuzzy ordering with Ctrl+S. Session-specific
-keybinding overrides apply inside the selector. Active and managed sessions
-are protected from deletion. Renaming the active session updates its title.
-Editor Ctrl+D behavior remains separate from selector controls. Threaded
-parent/child grouping remains open.
+explicit confirmation, and threaded, recent and fuzzy ordering with Ctrl+S.
+Session-specific keybinding overrides apply inside the selector. Active and
+managed sessions are protected from deletion. Renaming the active session
+updates its title. Editor Ctrl+D behavior remains separate from selector
+controls. See the [threaded resume selector](#threaded-resume-selector-checkpoint)
+for parent and child ordering.
 
 ### Terminal editor and picker key parity
 
@@ -3416,7 +3417,10 @@ With configured scoped models, `/model` starts with that ordered list. The
 effective Tab binding switches between scoped and all models while preserving
 the query and caret. The accent color marks the active scope. This switches
 the visible list without changing the scope used for model cycling, its
-thinking overrides, or saved settings. A qualified native model query can
+thinking overrides, or saved settings. If a typed search has no matches
+in scope, Tab preserves the query and shows matching rows from the full
+catalog. Saving a new default there adds it to the enabled models.
+A qualified native model query supplied to the slash command can
 open the all-model list when its provider has a match there and none in
 scope. In `/scoped-models`, Ctrl+C with a nonempty query clears the query and
 clamps the selected row to the restored list. Ctrl+C on an empty query closes
