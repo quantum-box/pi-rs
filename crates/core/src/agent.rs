@@ -1258,21 +1258,25 @@ impl Agent<'_> {
             .clone()
             .or(pending_initial)
             .map(|content| (run_id, content));
-        // A saved reply can still finish an interrupted run. An idle resume
-        // uses a fresh UUID, so it has no previous run marker to check.
+        // Use the boundary after the last answer, not the incoming ID.
+        // An interrupted replay adds a Running marker to an already finished
+        // turn. Conversely, resume() can finish a saved turn with a fresh ID.
         let can_replay = effective_input.is_none()
             && recovered.is_none()
-            && !matches!(
-                branch.iter().rev().find_map(|record| match record.event {
-                    Event::Run { state, .. } if record.run_id == Some(run_id) => Some(state),
+            && branch
+                .iter()
+                .rev()
+                .find_map(|record| match record.event {
+                    Event::Run {
+                        state: RunState::Completed | RunState::Failed | RunState::Cancelled,
+                        ..
+                    } => Some(true),
+                    // Imported history may have no native run to finish.
+                    Event::Assistant { .. } => Some(record.run_id.is_none()),
                     _ => None,
-                }),
-                Some(
-                    RunState::Running
-                        | RunState::WaitingForOperation
-                        | RunState::WaitingForReconciliation
-                )
-            );
+                })
+                .unwrap_or(false);
+        let run_start = session.records().len();
         commit(
             session,
             Event::Run {
@@ -1405,7 +1409,11 @@ impl Agent<'_> {
                         // Start hooks may append entries for a future turn.
                         // Only the driver knows whether it reused an answer.
                         DriveReply::Saved(answer) => {
-                            replayed_reply = can_replay && !in_process_continuation;
+                            replayed_reply = can_replay
+                                && !in_process_continuation
+                                && !session.records()[run_start..].iter().any(|record| {
+                                    matches!(record.event, Event::TurnEndBoundaryApplied { .. })
+                                });
                             answer
                         }
                         DriveReply::Generated(answer) => answer,

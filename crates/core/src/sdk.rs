@@ -18258,6 +18258,104 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn interrupted_replay_and_unfinished_turn_have_distinct_settlements() {
+        struct PauseHook {
+            replay: bool,
+            hits: AtomicUsize,
+            paused: tokio::sync::Notify,
+        }
+        #[async_trait::async_trait]
+        impl Extension for PauseHook {
+            fn id(&self) -> &str {
+                "pause-settlement"
+            }
+            fn handles_lifecycle(&self) -> bool {
+                true
+            }
+            async fn lifecycle_with_host(
+                &self,
+                event: &crate::LifecycleEvent,
+                _: Option<&crate::ExtensionState>,
+                _: Arc<dyn crate::ToolHost>,
+            ) -> crate::ExtensionResult<()> {
+                let relevant = if self.replay {
+                    matches!(event, crate::LifecycleEvent::AgentStart { .. })
+                } else {
+                    matches!(event, crate::LifecycleEvent::TurnEnd { .. })
+                };
+                if relevant && self.hits.fetch_add(1, Ordering::SeqCst) == usize::from(self.replay)
+                {
+                    self.paused.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                Ok(())
+            }
+        }
+
+        for replay in [true, false] {
+            let model = Arc::new(EchoModel(AtomicUsize::new(0)));
+            let hook = Arc::new(PauseHook {
+                replay,
+                hits: AtomicUsize::new(0),
+                paused: tokio::sync::Notify::new(),
+            });
+            let mut session = SessionBuilder::new(model.clone(), "fixture")
+                .extension(hook.clone())
+                .unwrap()
+                .in_memory()
+                .unwrap();
+            let mut settlements = session.subscribe_run_settlement();
+            let mut observe = |_: Notification<'_>| {};
+            let id = Uuid::new_v4();
+            let input = if replay {
+                session
+                    .run(Some("first".into()), id, &mut observe)
+                    .await
+                    .unwrap();
+                assert_eq!(settlements.try_recv().unwrap().run_id, id);
+                None
+            } else {
+                Some("first".into())
+            };
+            {
+                let mut pending = Box::pin(session.run(input, id, &mut observe));
+                platform_time::timeout(std::time::Duration::from_secs(5), async {
+                    tokio::select! {
+                        result = &mut pending => panic!("callback did not pause: {result:?}"),
+                        _ = hook.paused.notified() => {}
+                    }
+                })
+                .await
+                .unwrap();
+            }
+            assert_eq!(
+                settlements.try_recv(),
+                Err(broadcast::error::TryRecvError::Empty)
+            );
+            if replay {
+                assert_eq!(
+                    session.run(None, id, &mut observe).await.unwrap(),
+                    "answer 1"
+                );
+            } else {
+                assert_eq!(session.resume().await.unwrap(), "answer 1");
+                assert_eq!(hook.hits.load(Ordering::SeqCst), 2);
+                assert!(!settlements.try_recv().unwrap().aborted);
+            }
+            assert_eq!(
+                settlements.try_recv(),
+                Err(broadcast::error::TryRecvError::Empty)
+            );
+            assert_eq!(session.resume().await.unwrap(), "answer 1");
+            assert_eq!(
+                settlements.try_recv(),
+                Err(broadcast::error::TryRecvError::Empty)
+            );
+            assert_eq!(model.0.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
     async fn aborted_undelivered_trigger_settles_only_after_restart() {
         struct BlockPreflight(tokio::sync::Notify);
 

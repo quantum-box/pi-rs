@@ -787,8 +787,9 @@ startup can resume its original ID. Its settlement is deferred while that ID
 stays pending, and the abort still releases idle waiters. Replaying a completed
 run's saved reply with `run(None, run_id, ...)` or `resume()` emits no new
 settlement, even when an extension queues a message for the next turn.
-A call that processes a queued follow-up or completes interrupted work can
-still publish settlement for that ID. Use `SessionControl::wait_for_idle()`
+Retrying an interrupted replay also skips publication. A call that processes
+a queued follow-up or completes an unfinished turn-end callback still publishes
+a settlement, even when recovery uses a fresh run ID. Use `SessionControl::wait_for_idle()`
 to wait for the SDK operation, including standalone compaction or tree navigation.
 
 A notification requires a run to reach its terminal boundary with its tool
